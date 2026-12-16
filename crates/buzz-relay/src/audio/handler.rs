@@ -17447,7 +17447,7 @@ mod tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    buzz_db::Scope::Home(tenant.community()),
                     &admin.public_key().to_hex(),
                     "admin",
                     None,
@@ -17480,7 +17480,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    buzz_db::Scope::Home(tenant.community()),
                     &admin.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -17519,7 +17519,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    buzz_db::Scope::Home(tenant.community()),
                     &owner.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
