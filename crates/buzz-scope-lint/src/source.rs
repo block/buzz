@@ -495,7 +495,7 @@ impl Walker {
                     }
                     self.quiet_tokens(mac.mac.tokens.clone());
                 }
-                None if mac.mac.path.is_ident("concat") => {
+                None if self.is_builtin(&mac.mac, "concat") => {
                     let span = syn::spanned::Spanned::span(&mac.mac);
                     self.concat(span, mac.mac.tokens.clone(), true);
                 }
@@ -584,6 +584,15 @@ impl Walker {
             caller: None,
         }
         .eval(expr)
+    }
+
+    /// True when `mac` is a bare call of the built-in `name` that nothing in
+    /// the crate may have replaced (see [`Globals::builtin_shadowed`]).
+    fn is_builtin(&self, mac: &Macro, name: &str) -> bool {
+        mac.path.is_ident(name)
+            && !self
+                .globals
+                .builtin_shadowed(&self.file, &self.module, name)
     }
 
     /// True for the macros whose text the lint joins: `concat!`, `format!`
@@ -945,7 +954,6 @@ impl<'ast> Visit<'ast> for Walker {
 
     fn visit_item_mod(&mut self, module: &'ast ItemMod) {
         let name = module.ident.to_string();
-        self.collected.modules.insert(name.clone());
         let dir = self.dirs.last().cloned().unwrap_or_default();
         match &module.content {
             Some((_, items)) => {
@@ -1099,7 +1107,7 @@ impl<'ast> Visit<'ast> for Walker {
             // Arguments that did not join may hold code, such as a block
             // that runs a statement: visit them as expressions, so a
             // `sqlx` call there is found like any other.
-            if !mac.path.is_ident("concat") {
+            if !self.is_builtin(mac, "concat") {
                 if let Ok(args) =
                     Punctuated::<Expr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
                 {
@@ -1110,7 +1118,7 @@ impl<'ast> Visit<'ast> for Walker {
                 }
             }
         }
-        if mac.path.is_ident("concat") {
+        if self.is_builtin(mac, "concat") {
             let span = syn::spanned::Spanned::span(mac);
             return self.concat(span, mac.tokens.clone(), false);
         }
@@ -1191,7 +1199,9 @@ impl<'ast> Visit<'ast> for Walker {
             ));
         }
         let mut names = Vec::new();
-        use_names(&item.tree, None, None, &mut names);
+        // A leading `::` names another crate; the path keeps it as its root.
+        let root = item.leading_colon.map(|_| "::");
+        use_names(&item.tree, None, root, &mut names);
         for (name, root) in names {
             self.collected.uses.insert((
                 self.file.clone(),
@@ -2538,6 +2548,94 @@ mod tests {
             "pub(crate) use crate::decoy::*;\n",
         );
         assert!(local.is_empty(), "{local:?}");
+    }
+
+    #[test]
+    fn a_use_path_is_local_only_when_it_starts_with_crate_self_or_super() {
+        // `real` has an unrelated module `ext`, and a module `metrics` has
+        // the name of a dependency. A relative or `::` path names another
+        // crate as far as the lint can tell.
+        for (name, head, real) in [
+            ("macro-abs", "use ::ext::pred;", "mod ext {}\n"),
+            ("macro-rel", "use ext::pred;", "mod ext {}\n"),
+            ("macro-dep", "use metrics::pred;", "mod metrics {}\n"),
+            ("macro-rel-glob", "use real::*;", "pub use model::*;\n"),
+        ] {
+            let errors = macro_errors(name, head, real);
+            assert_dynamic(&errors);
+        }
+        // `self::` and `super::` paths start in this crate.
+        for (name, head) in [
+            ("macro-self", "use self::pred;"),
+            ("macro-super", "use super::decoy::pred;"),
+        ] {
+            let errors = macro_errors(name, head, "");
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_builtin_macro_is_not_read_when_the_crate_may_have_replaced_it() {
+        let send = |inner: &str| {
+            format!(
+                "fn f() {{\n    let _ = sqlx::query(sqlx::AssertSqlSafe(std::format!(\"SELECT id FROM events WHERE {{}}\", {inner})));\n}}\n"
+            )
+        };
+        let run = |name: &str, head: &str, inner: &str| {
+            let user = format!("{head}\n{}", send(inner));
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        ("src/lib.rs", "mod real;\nmod user;\n"),
+                        (
+                            "src/real.rs",
+                            "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n",
+                        ),
+                        ("src/user.rs", user.as_str()),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        // The qualified `std::format!` is the control: the bare inner
+        // `format!` is the built-in, and the statement is filtered.
+        let control = run("builtin-control", "", "format!(\"community_id = $1\")");
+        assert!(control.is_empty(), "{control:?}");
+        // An alias, or a named import, of `format` replaces the bare name.
+        for (name, head) in [
+            ("builtin-alias", "use crate::real::unscoped as format;"),
+            ("builtin-import", "use crate::real::format;"),
+        ] {
+            let errors = run(name, head, "format!(\"community_id = $1\")");
+            assert_dynamic(&errors);
+        }
+        // So does a `macro_rules!` of that name anywhere in the crate.
+        let defined = run(
+            "builtin-defined",
+            "macro_rules! format {\n    ($e:expr) => { \"id = $1\" };\n}",
+            "format!(\"community_id = $1\")",
+        );
+        assert_dynamic(&defined);
+        // The same for a bare `concat!` sent as the statement itself.
+        let concat = errors_of(
+            Tree::new(
+                "builtin-concat",
+                &[
+                    ("src/lib.rs", "mod real;\nmod user;\n"),
+                    (
+                        "src/real.rs",
+                        "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n",
+                    ),
+                    (
+                        "src/user.rs",
+                        "use crate::real::unscoped as concat;\nfn f() {\n    let _ = sqlx::query(concat!(\"SELECT id FROM events WHERE community_id = $1\"));\n}\n",
+                    ),
+                ],
+            )
+            .scan(),
+        );
+        assert_dynamic(&concat);
     }
 
     #[test]

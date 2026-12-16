@@ -34,8 +34,8 @@ mod model;
 mod read;
 mod writer;
 
+pub use self::model::*;
 pub use fill::Warmed;
-pub use model::*;
 #[cfg(test)]
 pub(crate) use writer::flush;
 pub use writer::{flush_pending, set_writer_enabled};
