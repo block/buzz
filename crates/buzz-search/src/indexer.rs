@@ -1402,6 +1402,9 @@ impl Indexer {
         metrics::gauge!(INDEXER_ENABLED_GAUGE).set(0.0);
         metrics::gauge!(BACKFILL_ENABLED_GAUGE).set(0.0);
         metrics::gauge!(BACKFILL_CURSOR_GAUGE).set(0.0);
+        // The relay samples the queue only while it holds the lease.
+        metrics::gauge!(crate::outbox_metrics::OUTBOX_DEPTH_GAUGE).set(0.0);
+        metrics::gauge!(crate::outbox_metrics::INDEX_LAG_GAUGE).set(0.0);
     }
 
     /// Keep the lease holder's gauges over the queue reporting while

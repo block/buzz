@@ -256,6 +256,54 @@ async fn the_indexer_lease_hands_over() {
     index.delete().await.expect("delete index");
 }
 
+/// A relay that loses the indexer lease stops exporting the queue gauges it
+/// sampled while it held it, so a `max` across relays never reads a stale
+/// lag from a former lease holder.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
+    use buzz_search::outbox_metrics::{INDEX_LAG_GAUGE, OUTBOX_DEPTH_GAUGE};
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let indexer = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .run(),
+    );
+    wait_for_gauge(&scrape, INDEXER_ENABLED_GAUGE, 1).await;
+    // As the relay's sampler records while this relay holds the lease.
+    metrics::gauge!(OUTBOX_DEPTH_GAUGE).set(7.0);
+    metrics::gauge!(INDEX_LAG_GAUGE).set(42.0);
+
+    // End the lease's session: a session advisory lock on one bigint key,
+    // which pg_locks shows as its high and low halves.
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+             SELECT pg_terminate_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND classid = $1::bigint::oid AND objid = $2::bigint::oid \
+         ) ended",
+    )
+    .bind(0x4255_5A5A_i64)
+    .bind(0x5345_4152_i64)
+    .fetch_one(db.pool())
+    .await
+    .expect("end the lease session");
+    assert_eq!(ended, 1);
+
+    wait_for_gauge(&scrape, OUTBOX_DEPTH_GAUGE, 0).await;
+    wait_for_gauge(&scrape, INDEX_LAG_GAUGE, 0).await;
+    indexer.abort();
+    let _ = indexer.await;
+    index.delete().await.expect("delete index");
+}
+
 /// The lease holder keeps indexing while every serving writer connection is
 /// checked out: it runs its queries on its own pool, and the connection that
 /// won the lease left the serving pool. Two messages, one after the other,
