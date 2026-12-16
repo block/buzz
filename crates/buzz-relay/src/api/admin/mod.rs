@@ -6766,7 +6766,7 @@ mod postgres_tests {
             lease_token,
             cid,
             target_event_id.as_slice(),
-            None, // no such event, so no channel to match
+            Some(channel_id),
             None, // no parent
             None,
             &nostr::Keys::generate(),
