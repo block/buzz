@@ -329,7 +329,7 @@ async fn live_rows(
     pubkey_hex: &str,
     ids: &[Vec<u8>],
 ) -> StepResult<Vec<IndexRow>> {
-    let rows: Vec<(Vec<u8>, DateTime<Utc>, Option<Uuid>, i32, Vec<u8>)> = sqlx::query_as(
+    let rows: Vec<LiveRow> = sqlx::query_as(
         "SELECT mention.event_id, mention.event_created_at, ev.channel_id, ev.kind, ev.pubkey \
          FROM event_mentions mention \
          JOIN events ev ON ev.community_id = mention.community_id AND ev.id = mention.event_id \
@@ -347,18 +347,26 @@ async fn live_rows(
     .await?;
     Ok(rows
         .into_iter()
-        .map(
-            |(event_id, created_at, channel_id, kind, author)| IndexRow {
-                event_id,
-                created_at,
-                mention: Mention {
-                    channel_id: channel_id.unwrap_or(HOME_CHANNEL_ID),
-                    kind,
-                    author: hex::encode(author),
-                },
+        .map(|row| IndexRow {
+            event_id: row.event_id,
+            created_at: row.event_created_at,
+            mention: Mention {
+                channel_id: row.channel_id.unwrap_or(HOME_CHANNEL_ID),
+                kind: row.kind,
+                author: hex::encode(row.pubkey),
             },
-        )
+        })
         .collect())
+}
+
+/// What [`live_rows`] reads for one mention.
+#[derive(sqlx::FromRow)]
+struct LiveRow {
+    event_id: Vec<u8>,
+    event_created_at: DateTime<Utc>,
+    channel_id: Option<Uuid>,
+    kind: i32,
+    pubkey: Vec<u8>,
 }
 
 /// Live mentions through `bound` that have no index row, and whose recipient
