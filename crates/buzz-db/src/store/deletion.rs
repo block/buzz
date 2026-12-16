@@ -211,6 +211,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 3] = [
         "operator_commands",
         "target_community",
         "SET target_community = NULL, intent = jsonb_build_object('redacted', true), \
+         effects_pending = NULL, \
          receipt = CASE WHEN receipt IS NULL THEN NULL ELSE jsonb_build_object('redacted', true) END, \
          cancelled_by = CASE WHEN executed_at IS NULL AND cancelled_at IS NULL \
              THEN proposed_by ELSE cancelled_by END, \
@@ -2455,6 +2456,53 @@ impl DeletionStore {
             detail,
         )
         .await
+    }
+
+    /// Run a community's deletion through its Postgres purge with an empty
+    /// storage manifest, for tests outside this crate. Needs signer mode 1.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn purge_postgres_for_test(&self, community_host: &str) -> Result<()> {
+        let submitted = self
+            .submit(Some(community_host), "test-operator", None, None)
+            .await?;
+        let community = submitted.community_id;
+        let empty = |prefix: String| PrefixManifest {
+            prefix,
+            object_count: 0,
+            total_bytes: 0,
+            keys_digest: KeyStreamDigest::new().finish().0,
+        };
+        let storage = StorageManifest {
+            version: 4,
+            prefixes: vec![
+                empty(format!("_meta/{community}/")),
+                empty(format!("_uploads/{community}/")),
+                empty(format!("repos/{community}/")),
+            ],
+        };
+        let inventory = FrozenInventory {
+            schema: self.inventory_schema(community).await?,
+            storage,
+        };
+        self.freeze_inventory(submitted.id, &inventory).await?;
+        self.approve(submitted.id, "test-approver", None).await?;
+        let claim = self
+            .claim_specific(submitted.id, "test-executor", DEFAULT_LEASE_DURATION)
+            .await?
+            .ok_or_else(|| DbError::DeletionSafety("deletion claim lost".into()))?;
+        self.begin_quiescing(&claim.lease).await?;
+        let fence_generation = Some(self.fence(&claim.lease).await?);
+        let token = LeaseToken {
+            fence_generation,
+            ..claim.lease
+        };
+        self.freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await?;
+        self.mark_drained(&token).await?;
+        self.mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await?;
+        self.purge_postgres(&token).await?;
+        Ok(())
     }
 
     /// Purge every scoped PostgreSQL table in bounded batches, then write the
