@@ -386,8 +386,12 @@ struct Missing {
 /// The `pending` side lists the (community, event, time, recipient) tuples of
 /// the pending `user_mentions` items, once each. A row is covered when its own
 /// tuple is among them, so work queued for other rows does not hide a lost
-/// one. The payload is read defensively: an item the worker would refuse names
-/// nothing here.
+/// one. The payload is read the way the worker reads it, whole: an event id of
+/// 64 hex digits, an integer `created_at`, and an array whose every element is
+/// a string of 64 hex digits (the worker checks all of them before it writes
+/// any, and fails the item if one is not). An item the worker would refuse
+/// names nothing here, even for its valid recipients, because it can never
+/// repair them. Hex is lowercased as the worker lowercases it.
 ///
 /// A recipient counts when the worker can write it: 64 hex digits, which is
 /// all [`user_mentions::is_indexable`] checks (a public key is any 32 bytes).
@@ -400,15 +404,24 @@ async fn missing_rows(
     // scope-lint: fleet: validation covers every community's rows
     let (covered, uncovered): (i64, i64) = sqlx::query_as(
         "WITH pending AS ( \
-             SELECT DISTINCT item.community_id, item.payload->>'id' AS event_id, \
-                    CASE WHEN jsonb_typeof(item.payload->'created_at') = 'number' \
+             SELECT DISTINCT item.community_id, lower(item.payload->>'id') AS event_id, \
+                    CASE WHEN item.payload->>'created_at' ~ '^-?[0-9]+$' \
                          THEN (item.payload->>'created_at')::numeric END AS created_at, \
-                    recipient \
+                    lower(recipient) AS recipient \
              FROM outbox item \
              CROSS JOIN LATERAL jsonb_array_elements_text( \
                  CASE WHEN jsonb_typeof(item.payload->'recipients') = 'array' \
                       THEN item.payload->'recipients' ELSE '[]'::jsonb END) AS recipient \
-             WHERE item.kind = $4 AND item.state = 'pending') \
+             WHERE item.kind = $4 AND item.state = 'pending' \
+               AND jsonb_typeof(item.payload->'id') = 'string' \
+               AND item.payload->>'id' ~ '^[0-9a-fA-F]{64}$' \
+               AND jsonb_typeof(item.payload->'created_at') = 'number' \
+               AND item.payload->>'created_at' ~ '^-?[0-9]+$' \
+               AND jsonb_typeof(item.payload->'recipients') = 'array' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements(item.payload->'recipients') AS named(value) \
+                   WHERE jsonb_typeof(named.value) <> 'string' \
+                      OR named.value #>> '{}' !~ '^[0-9a-fA-F]{64}$')) \
          SELECT count(*) FILTER (WHERE pending.recipient IS NOT NULL), \
                 count(*) FILTER (WHERE pending.recipient IS NULL) \
          FROM event_mentions mention \
