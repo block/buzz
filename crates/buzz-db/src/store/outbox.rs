@@ -528,7 +528,7 @@ pub(crate) async fn enqueue_many_in_backfill(
             return Err(invalid("outbox payload is too large or holds a NUL"));
         }
     }
-    let communities: Vec<Uuid> = items.iter().map(|i| i.community.as_uuid()).collect();
+    let communities: Vec<Uuid> = items.iter().map(|i| *i.community.as_uuid()).collect();
     let channels: Vec<Uuid> = items
         .iter()
         .map(|i| i.channel_id.unwrap_or(HOME_CHANNEL_ID))
