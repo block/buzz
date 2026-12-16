@@ -107,7 +107,9 @@ async fn receive(
             )
         }
     };
-    if request_host(&headers).as_deref() != Some(state.delivery_host(&integration.community_host)) {
+    if request_host(&headers).as_deref()
+        != Some(state.delivery_host(integration.provider, &integration.community_host))
+    {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
     if integration.disabled_at.is_some() {
@@ -254,6 +256,15 @@ mod tests {
     }
 
     async fn fixture(provider: Provider, per_minute: u32) -> Fixture {
+        fixture_with_hosts(provider, per_minute, None, Default::default()).await
+    }
+
+    async fn fixture_with_hosts(
+        provider: Provider,
+        per_minute: u32,
+        public_host: Option<Arc<str>>,
+        provider_hosts: std::collections::HashMap<String, String>,
+    ) -> Fixture {
         let store = Arc::new(MemoryStore::default());
         let secrets =
             Arc::new(SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap());
@@ -288,7 +299,8 @@ mod tests {
             now: Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: crate::config::RelayScheme::Https,
-            public_host: None,
+            public_host,
+            provider_hosts: Arc::new(provider_hosts),
         };
         let public = crate::http::router(state);
         Fixture { public, store, id }
@@ -343,6 +355,39 @@ mod tests {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn provider_host_is_required_only_for_its_provider() {
+        for (provider, accepted, rejected) in [
+            (
+                Provider::Internal,
+                "internal-hooks.example.org",
+                "hooks.example.org",
+            ),
+            (
+                Provider::Github,
+                "hooks.example.org",
+                "internal-hooks.example.org",
+            ),
+        ] {
+            let fx = fixture_with_hosts(
+                provider,
+                100,
+                Some(Arc::from("hooks.example.org")),
+                [("internal".into(), "internal-hooks.example.org".into())].into(),
+            )
+            .await;
+            // No secret is installed: CONFLICT proves the request passed the host check.
+            assert_eq!(
+                deliver(&fx, accepted, b"secret", "d1", b"{}").await.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                deliver(&fx, rejected, b"secret", "d1", b"{}").await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
     }
 
     #[tokio::test]

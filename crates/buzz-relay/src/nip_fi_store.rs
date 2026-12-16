@@ -21,6 +21,8 @@ use chrono::{DateTime, Utc};
 use nostr::PublicKey;
 use tokio_util::sync::CancellationToken;
 
+use crate::handlers::scheduled_release::DisconnectSweepWatermark;
+
 /// Session advisory lock key for the deployment-wide NIP-FI table pruner
 /// (`b"BUZZNIPF"`).
 pub const NIP_FI_PRUNE_LOCK_KEY: i64 = 0x4255_5A5A_4E49_5046;
@@ -37,6 +39,7 @@ const PRUNE_BATCH_LIMIT: i64 = 500;
 
 /// Maximum batches per pass so a single wake never monopolizes the writer pool.
 const MAX_BATCHES_PER_PASS: usize = 20;
+const FULL_GRANT_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// PostgreSQL-backed [`CommandReplayGuard`] for NIP-FI disconnect commands.
 #[derive(Clone)]
@@ -236,12 +239,78 @@ pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
     Ok((replays_total, disconnects_total))
 }
 
-/// Deployment-wide single-leader background pruner for `nip_fi_command_replays`
-/// and `nip_fi_disconnects`.
+async fn disable_disconnected_grants(
+    db: &Db,
+    modes: &[NipFiDisconnectMode],
+    watermark: &mut DisconnectSweepWatermark,
+    cancel: &CancellationToken,
+) -> buzz_db::Result<u64> {
+    let after_recorded = watermark.after_recorded();
+    let mut observed_max = None;
+    let mut disabled = 0;
+    for _ in 0..MAX_BATCHES_PER_PASS {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let batch = db
+            .disable_disconnected_grants(modes, after_recorded, PRUNE_BATCH_LIMIT)
+            .await?;
+        disabled += batch.disabled;
+        if let Some(max) = batch.max_recorded {
+            observed_max = Some(observed_max.map_or(max, |prev: (i64, i32)| prev.min(max)));
+        }
+        if batch.drained {
+            watermark.record_drained(observed_max);
+            break;
+        }
+    }
+    Ok(disabled)
+}
+
+struct GrantSweep {
+    watermark: DisconnectSweepWatermark,
+    last_full: tokio::time::Instant,
+}
+
+impl GrantSweep {
+    fn new() -> Self {
+        Self {
+            watermark: DisconnectSweepWatermark::default(),
+            last_full: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn maintain(
+        &mut self,
+        db: &Db,
+        modes: &[NipFiDisconnectMode],
+        cancel: &CancellationToken,
+    ) {
+        // Revisit disconnects that raced with acceptance or a community fence.
+        if self.last_full.elapsed() >= FULL_GRANT_SWEEP_INTERVAL {
+            self.watermark.reset();
+            self.last_full = tokio::time::Instant::now();
+        }
+        match disable_disconnected_grants(db, modes, &mut self.watermark, cancel).await {
+            Ok(disabled) if disabled > 0 => {
+                tracing::debug!(disabled, "nip-fi pruner: disabled grants")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "nip-fi pruner: grant sweep failed"),
+        }
+    }
+}
+
+/// Single-leader background grant sweep and retention pruner for NIP-FI commands.
 ///
 /// Resigns leadership cleanly when `cancel` fires.
-pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
+pub async fn run_nip_fi_store_pruner(
+    db: Db,
+    modes: &[NipFiDisconnectMode],
+    cancel: CancellationToken,
+) {
     let mut leader: Option<SessionLeader> = None;
+    let mut grant_sweep = GrantSweep::new();
     loop {
         if cancel.is_cancelled() {
             return;
@@ -259,6 +328,7 @@ pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
                 Ok(Some(guard)) => {
                     tracing::info!("nip-fi pruner: acquired leader lock");
                     leader = Some(guard);
+                    grant_sweep = GrantSweep::new();
                 }
                 Ok(None) => {
                     tokio::select! {
@@ -276,6 +346,7 @@ pub async fn run_nip_fi_store_pruner(db: Db, cancel: CancellationToken) {
             }
         }
 
+        grant_sweep.maintain(&db, modes, &cancel).await;
         match prune_nip_fi_store_once(&db).await {
             Ok((replays, disconnects)) => {
                 if replays > 0 || disconnects > 0 {
@@ -357,7 +428,11 @@ mod postgres_tests {
         .unwrap();
 
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(run_nip_fi_store_pruner(db.clone(), cancel.clone()));
+        let task = tokio::spawn(run_nip_fi_store_pruner(
+            db.clone(),
+            buzz_db::scheduled_send::deferred_disconnect_modes(false),
+            cancel.clone(),
+        ));
 
         // Wait until the leader pruner finishes its initial pass.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

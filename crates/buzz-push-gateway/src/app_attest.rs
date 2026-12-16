@@ -11,7 +11,7 @@ mod error;
 mod proof;
 mod properties;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -26,6 +26,10 @@ const APPLE_APP_ATTEST_ROOT_PEM_SHA256: [u8; 32] = [
 pub struct VerifiedAttestation {
     pub key_id: Vec<u8>,
     pub public_key: Vec<u8>,
+    /// When the credential certificate had expired at verification time, its
+    /// notAfter (Unix seconds). Every check then held as of that moment, so the
+    /// proof may only recover the installation its exact request committed.
+    pub expired_at: Option<i64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedAssertion {
@@ -70,6 +74,16 @@ impl AppAttestVerifier {
             environment,
         })
     }
+    /// A production verifier trusting the test root instead of Apple's.
+    #[cfg(test)]
+    pub(crate) fn with_test_root(app_id: &str) -> Self {
+        Self {
+            app_id: app_id.to_owned(),
+            apple_root_cert_pem: testing::TEST_ROOT_CA_CERT_PEM.to_vec(),
+            environment: AppAttestEnvironment::Production,
+        }
+    }
+
     /// Exact server-selected environment accepted by this verifier.
     pub fn environment(&self) -> AppAttestEnvironment {
         self.environment
@@ -77,12 +91,14 @@ impl AppAttestVerifier {
 
     /// `client_data` is the exact canonical enrollment transcript represented by
     /// the challenge string passed to `attestKey`; callers must include every
-    /// authority-bearing enrollment field in it.
+    /// authority-bearing enrollment field in it. `now` is the current Unix
+    /// time; an expired credential certificate is reported, not rejected.
     pub fn verify_attestation(
         &self,
         attestation_b64: &str,
         key_id_b64: &str,
         client_data: &[u8],
+        now: i64,
     ) -> Result<VerifiedAttestation, AppAttestError> {
         if attestation_b64.len() > crate::model::MAX_APP_ATTESTATION_BYTES.div_ceil(3) * 4 {
             return Err(verification_error(
@@ -112,12 +128,14 @@ impl AppAttestVerifier {
             key_id_b64,
             &self.apple_root_cert_pem,
             matches_development(self.environment),
+            now,
         )
         .map_err(|error| verification_error("attestation", error))?;
         observe_properties("attestation", verified.flags, &verified.properties);
         Ok(VerifiedAttestation {
             key_id: verified.key_id,
             public_key: verified.public_key.to_vec(),
+            expired_at: verified.expired_at,
         })
     }
     pub fn verify_assertion(
@@ -282,8 +300,28 @@ mod tests {
             key_id_b64,
             root_cert_pem,
             false,
+            super::testing::now(),
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn expired_credential_certificate_is_reported_not_rejected() {
+        const DAY: i64 = 86_400;
+        let generated = super::testing::build_test_attestation("challenge", "TEAMID.app");
+        let attestation = STANDARD.encode(&generated.cbor);
+        let verifier = AppAttestVerifier::with_test_root("TEAMID.app");
+        let verify =
+            |now| verifier.verify_attestation(&attestation, &generated.key_id, b"challenge", now);
+        let now = super::testing::now();
+        let current = verify(now).unwrap();
+        assert_eq!(current.expired_at, None);
+        let later = verify(now + 366 * DAY).unwrap();
+        assert_eq!(later.public_key, current.public_key);
+        let expired_at = later.expired_at.unwrap();
+        assert!(now < expired_at && expired_at < now + 366 * DAY);
+        // Only expiry is relaxed: a leaf that is not yet valid stays rejected.
+        assert!(verify(now - 2 * DAY).is_err());
     }
 
     #[test]
@@ -304,6 +342,7 @@ mod tests {
                 &fixture.attestation_b64,
                 &fixture.key_id_b64,
                 fixture.challenge.as_bytes(),
+                super::testing::now(),
             )
             .expect("shipped gateway wrapper accepts the generated encoding");
         assert_eq!(verified.key_id.len(), 32);
@@ -326,7 +365,8 @@ mod tests {
             .verify_attestation(
                 &good.attestation_b64,
                 &good.key_id_b64,
-                good.challenge.as_bytes()
+                good.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
     }
@@ -350,6 +390,7 @@ mod tests {
                 &fixture.attestation_b64,
                 &fixture.key_id_b64,
                 fixture.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
     }
@@ -373,6 +414,7 @@ mod tests {
                 &fixture.attestation_b64,
                 &fixture.key_id_b64,
                 wrong_challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
     }
@@ -397,6 +439,7 @@ mod tests {
                 &fixture.attestation_b64,
                 &fixture.key_id_b64,
                 fixture.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
     }
@@ -411,7 +454,8 @@ mod tests {
             .verify_attestation(
                 &dev.attestation_b64,
                 &dev.key_id_b64,
-                dev.challenge.as_bytes()
+                dev.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_ok());
         let prod = fixture(GOOD_FIXTURE_JSON);
@@ -419,17 +463,24 @@ mod tests {
             .verify_attestation(
                 &prod.attestation_b64,
                 &prod.key_id_b64,
-                prod.challenge.as_bytes()
+                prod.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
         assert!(v
-            .verify_attestation(&dev.attestation_b64, &dev.key_id_b64, b"wrong challenge")
+            .verify_attestation(
+                &dev.attestation_b64,
+                &dev.key_id_b64,
+                b"wrong challenge",
+                super::testing::now()
+            )
             .is_err());
         assert!(v
             .verify_attestation(
                 &dev.attestation_b64,
                 &STANDARD.encode([0; 32]),
-                dev.challenge.as_bytes()
+                dev.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
         v.app_id = "OTHER.wrong.app".into();
@@ -437,7 +488,8 @@ mod tests {
             .verify_attestation(
                 &dev.attestation_b64,
                 &dev.key_id_b64,
-                dev.challenge.as_bytes()
+                dev.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
         v.app_id = dev.app_id;
@@ -446,7 +498,8 @@ mod tests {
             .verify_attestation(
                 &dev.attestation_b64,
                 &dev.key_id_b64,
-                dev.challenge.as_bytes()
+                dev.challenge.as_bytes(),
+                super::testing::now(),
             )
             .is_err());
     }
@@ -530,6 +583,7 @@ mod tests {
                         &STANDARD.encode(malicious),
                         &fixture.key_id_b64,
                         fixture.challenge.as_bytes(),
+                        super::testing::now(),
                     )
                     .is_err(),
                 "cross-environment nested statement accepted: {environment:?}"
@@ -540,7 +594,16 @@ mod tests {
     #[test]
     fn environment_parser_rejects_ambiguous_or_truncated_auth_data() {
         for data in [vec![], vec![0xa0], vec![0xa1, 0x68], vec![0xbf, 0xff]] {
-            assert!(proof::enroll(&data, b"challenge", "app", "key", b"root", false).is_err());
+            assert!(proof::enroll(
+                &data,
+                b"challenge",
+                "app",
+                "key",
+                b"root",
+                false,
+                super::testing::now()
+            )
+            .is_err());
         }
         let mut data = [0u8; 256];
         let mut encoder =
@@ -559,9 +622,16 @@ mod tests {
             .bytes(&auth)
             .unwrap();
         let length = encoder.writer().position();
-        assert!(
-            proof::enroll(&data[..length], b"challenge", "app", "key", b"root", false).is_err()
-        );
+        assert!(proof::enroll(
+            &data[..length],
+            b"challenge",
+            "app",
+            "key",
+            b"root",
+            false,
+            super::testing::now()
+        )
+        .is_err());
     }
 
     #[test]
@@ -581,6 +651,7 @@ mod tests {
                     &fixture.attestation_b64,
                     &key_id_b64,
                     fixture.challenge.as_bytes(),
+                    super::testing::now(),
                 )
                 .is_err());
         }

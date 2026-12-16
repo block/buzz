@@ -84,7 +84,8 @@ media access through the ordinary media endpoint.
 2. Deploy the new binary on every writer with mode `off`.
 3. Restart all writers in `shadow`; inspect
    `buzz_media_read_access_total{mode="shadow",reason="no_ref"}`,
-   `reason="not_member"`, and `reason="lookup_error"`, plus
+   `reason="not_member"`, `reason="lookup_error"`, `reason="capacity"` and
+   `reason="skipped"`, plus
    `buzz_media_publication_access_total`. Exercise avatars, icons, emoji,
    uploads, private messages and old attachments during a staging soak.
    Once all writers record uploaders successfully in shadow or enforce, run the
@@ -179,6 +180,15 @@ sequentially within that connection bound. Missing sidecars reject publication
 in enforce mode; shadow counts failures and accepts the write, including stale
 avatar metadata edits and upload-proof/publication-marker errors.
 
+In `shadow`, a read does not wait for authorization. The relay serves it and
+evaluates the policy in a background task, at most 64 at once per relay
+process. A read beyond that is never evaluated and counts `reason="skipped"`.
+Treat `skipped` as overload, like `capacity`: both mean lookups could not keep
+up, and enforce would refuse or delay those reads. A burst can show no
+`capacity` at all while most reads are skipped. Shadow adds no lookup time to
+reads, so judge enforce latency from the lookup duration and from the share of
+reads counted `capacity` or `skipped`, not from shadow read latency.
+
 Eight slots provide an upper bound of `8 / mean_lookup_seconds` lookups per
 second per pod before queueing (for example, 20 ms means about 400/s; 100 ms
 means about 80/s). A smaller writer pool reduces that bound proportionally.
@@ -191,8 +201,8 @@ every view. The synthetic query-plan times exclude storage/network/pool costs.
 
 During staging soak, abort enforcement if writer authorization acquire p95
 exceeds 50 ms for five minutes, event-write acquire p95 doubles its pre-rollout
-baseline, or media lookup_error/capacity refusal exceeds 0.1% of requests for
-five minutes. Investigate query latency, pool utilization and storage errors
+baseline, or media lookup_error, capacity or skipped reads exceed 0.1% of
+requests for five minutes. Investigate query latency, pool utilization and storage errors
 before retrying. Shadow failures must be repaired before enforce, since a failed
 recording does not establish possession. An off-mode upload omits the live
 Postgres uploader row. A later import can recover it if S3 retained a receipt.

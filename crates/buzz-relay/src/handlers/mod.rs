@@ -5,6 +5,9 @@ pub mod admin_action_worker;
 #[cfg(test)]
 mod admin_adds_postgres_tests;
 pub mod admin_outbox_worker;
+mod agent_grant;
+#[cfg(test)]
+mod agent_grant_postgres_tests;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
 #[cfg(test)]
@@ -18,6 +21,8 @@ pub mod close;
 pub mod coalesced_refresh;
 /// Command executor — transactional processing for command kinds.
 pub mod command_executor;
+#[cfg(test)]
+mod community_grants_postgres_tests;
 /// Relay-operator community provisioning HTTP support.
 pub mod community_provisioning;
 /// NIP-45 COUNT handler.

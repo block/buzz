@@ -99,7 +99,13 @@ BEGIN
             INSERT INTO activity_backfill_people
             WITH replies AS (
                 SELECT tm.channel_id, tm.root_event_id AS root_id, e.id, e.pubkey,
-                    e.received_at, tm.parent_event_id, tm.parent_event_created_at
+                    e.received_at, tm.parent_event_id, tm.parent_event_created_at,
+                    -- buzz_core::attention::earns_attention: a reply for
+                    -- agents only pulls no one else into its thread.
+                    NOT EXISTS (SELECT 1 FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(e.tags) = 'array' THEN e.tags
+                            ELSE '[]'::jsonb END) AS tag
+                        WHERE tag->>0 = 'audience' AND tag->>1 = 'agents') AS earns
                 FROM thread_metadata tm
                 JOIN events e ON e.community_id = tm.community_id
                     AND e.created_at = tm.event_created_at AND e.id = tm.event_id
@@ -118,6 +124,7 @@ BEGIN
                 JOIN events p ON p.community_id = community
                     AND p.created_at = r.parent_event_created_at
                     AND p.id = r.parent_event_id AND p.channel_id = r.channel_id
+                WHERE r.earns
                 UNION ALL
                 -- At most 64 of the people a reply tags, as the relay takes.
                 SELECT decode(m.pubkey_hex, 'hex'), r.channel_id, r.root_id, r.received_at,
@@ -128,6 +135,7 @@ BEGIN
                         AND m.pubkey_hex ~ '^[0-9a-f]{64}$'
                         AND m.pubkey_hex <> encode(r.pubkey, 'hex')
                     ORDER BY m.pubkey_hex LIMIT tagged_per_reply) m
+                WHERE r.earns
             )
             SELECT p.actor, p.channel_id, p.root_id, max(p.engaged_at), max(p.read_at),
                 (array_agg(p.read_id ORDER BY p.read_at DESC NULLS LAST))[1]
