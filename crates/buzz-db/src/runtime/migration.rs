@@ -2862,6 +2862,35 @@ mod postgres_tests {
         assert_eq!(present, (false, false, false, false, false));
     }
 
+    /// 20261216152000 adds the audit ordinal without touching existing rows:
+    /// a row written before it keeps a NULL ordinal and stays readable.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_adds_a_nullable_audit_ordinal_and_keeps_old_rows() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 20261214201220)
+            .await
+            .expect("apply migrations before the ordinal");
+        sqlx::query(
+            "INSERT INTO relay_operator_audit (actor_pubkey, target_pubkey, op, new_role) \
+             VALUES (decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), 'grant', 'operator')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed an audit row");
+        run_migrations(&pool).await.expect("apply 20261216152000");
+        let (rows, ordinals, unique_index): (i64, i64, bool) = sqlx::query_as(
+            "SELECT count(*), count(target_ordinal), \
+                    to_regclass('idx_relay_operator_audit_target_ordinal') IS NOT NULL \
+             FROM relay_operator_audit",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the audit table");
+        assert_eq!((rows, ordinals, unique_index), (1, 0, true));
+    }
+
     /// 0112 verifies a concurrently prebuilt revoked-invite index instead of
     /// failing on it, and refuses one with the wrong definition.
     #[tokio::test]
