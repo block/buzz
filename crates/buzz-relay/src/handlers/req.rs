@@ -143,12 +143,11 @@ pub async fn handle_admitted_req(
                 if !groups.is_empty() {
                     // One cached read of the reader's groups for every group
                     // the filter names (see `member_groups_cached`).
-                    match state
-                        .member_groups_cached(conn.tenant.community(), &pubkey_bytes)
+                    match reader_in_groups(&state, conn.tenant.community(), &pubkey_bytes, &groups)
                         .await
                     {
-                        Ok(mine) if groups.iter().all(|group| mine.contains(group)) => {}
-                        Ok(_) => not_in = Some(crate::addressed::NOT_IN_GROUP.to_string()),
+                        Ok(true) => {}
+                        Ok(false) => not_in = Some(crate::addressed::NOT_IN_GROUP.to_string()),
                         Err(e) => {
                             warn!(conn_id = %conn_id, error_kind = %e.kind(), "live mention group check failed");
                             not_in = Some(DATABASE_ERROR_CLOSED.to_string());
@@ -2136,6 +2135,50 @@ pub(crate) async fn claim_admitted_live(
         super::close::release_scope_topics(state, &conn.tenant, &replaced.scope).await;
     }
     Some(owner)
+}
+
+/// Whether `pubkey` is a member of every one of `groups`, each a group. The
+/// cached member set answers yes; a group it lacks is confirmed against the
+/// database before the subscription is refused, since the cache may predate
+/// the reader joining it on another pod (as
+/// [`confirm_requested_channel_access`] does for channels).
+async fn reader_in_groups(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey: &[u8],
+    groups: &[uuid::Uuid],
+) -> Result<bool, buzz_db::DbError> {
+    let mine = state.member_groups_cached(community, pubkey).await?;
+    let mut missing: Vec<uuid::Uuid> = groups
+        .iter()
+        .filter(|group| !mine.contains(group))
+        .copied()
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let scope = || buzz_db::Scope::Channels(community, missing.clone());
+    let members: HashSet<uuid::Uuid> = state
+        .db
+        .membership_pairs(scope(), &[pubkey.to_vec()])
+        .await?
+        .into_iter()
+        .map(|(channel_id, _)| channel_id)
+        .collect();
+    if members.len() < missing.len() {
+        return Ok(false);
+    }
+    let group_type = buzz_core::channel::ChannelType::Group.as_str();
+    let confirmed = state
+        .db
+        .named_only_channels_among(scope())
+        .await?
+        .into_iter()
+        .filter(|(id, channel_type)| channel_type == group_type && members.contains(id))
+        .count();
+    Ok(confirmed == missing.len())
 }
 
 /// How long Redis may take to confirm the addressed and global topics.

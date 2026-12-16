@@ -1321,8 +1321,9 @@ async fn relay_with_groups(on: bool) -> Fixture {
 /// mentions off a `#g` filter is refused as before.
 ///
 /// Mutation: drop the membership refusal from `handle_req`, the `g` keys
-/// from `addressed_event_keys`, or the group check from
-/// `gate_addressed_recipients` → RED.
+/// from `addressed_event_keys`, the group check from
+/// `gate_addressed_recipients`, or the database confirmation of a group the
+/// cached member set lacks → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn group_mentions_reach_current_members_live_and_in_history() {
@@ -1366,6 +1367,21 @@ async fn group_mentions_reach_current_members_live_and_in_history() {
         matches!(refused.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::NOT_IN_GROUP),
         "{refused:?}"
     );
+    // The refusal cached carol's groups. Added on another pod (written here
+    // with no invalidation), she is confirmed against the database rather
+    // than refused from that stale cache.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'member'::member_role)",
+    )
+    .bind(f.tenant.community().as_uuid())
+    .bind(team)
+    .bind(carol.public_key().to_bytes().to_vec())
+    .execute(f.state.db.pool())
+    .await
+    .expect("add carol behind the cache");
+    let joined = outsider.req(&f, "j", vec![group_mentions.clone()]).await;
+    assert!(matches!(joined.last(), Some(Frame::Eose)), "{joined:?}");
     // A channel id is not a group, even for a member of the channel: its
     // creator is refused.
     let stream =
