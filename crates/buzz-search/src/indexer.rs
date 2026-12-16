@@ -363,7 +363,7 @@ impl PassSettings {
 
 /// The drain workers a `buzz.relay.search.indexer-workers` value asks for under
 /// `ceiling`: a positive value clamped to `1..=ceiling`, otherwise `ceiling`.
-fn flag_workers(value: i64, ceiling: usize) -> usize {
+pub(crate) fn flag_workers(value: i64, ceiling: usize) -> usize {
     if value <= 0 {
         return ceiling;
     }

@@ -13,7 +13,7 @@
 //! read, then a version is taken from `search_index_version`. Outcomes:
 //!
 //! - **Done**: every target the item asks for holds the event.
-//! - **Fail**: the index refused this document for good (a per-item 400 or
+//! - **Fail**: some index refused this document for good (a per-item 400 or
 //!   413), or the payload is malformed. The replaced generation's backfill
 //!   rewrites every stored event, which is how an operator recovers.
 //! - **Defer**: everything else, so nothing that can heal ever fails an item:
@@ -22,14 +22,25 @@
 //!   partition, a fenced community, a database error. A deferral keeps the
 //!   attempt, and its delay grows with how long the item has waited.
 //!
-//! An untagged item writes every writable generation. If the `active` one holds
-//! the event but a `building` one does not (failed, still settling, or this
-//! build cannot write it), the flush queues an item tagged with that generation
-//! in the transaction that holds the locks, and the original is done, so a
-//! failing `building` index never holds up `active` and no write is lost.
+//! An untagged item writes every writable generation, and each generation
+//! settles on its own. While the `active` one is not written the item defers
+//! whole. Once it is, the item ends (done, or failed if any generation refused
+//! the document), and every other generation that missed the event for a
+//! transient reason (failed, still settling, or not writable by this build)
+//! gets an item tagged with it, queued in the transaction that holds the locks.
+//! A failing `building` index never holds up `active`, a refusal is never
+//! hidden behind another generation's success, and no write is lost.
+//!
+//! The handler answers inside its worker's deadline: a call waits for its
+//! flush for at most [`Config::with_lease`]'s share of the lease and defers
+//! instead, and a flush skips calls whose handler has already given up. The
+//! indexing flags of the legacy indexer apply too: no engine call is made
+//! while indexing is paused or the flag provider has not initialized, and
+//! `buzz.relay.search.indexer-workers` caps the communities written at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,7 +55,10 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time::Instant;
 use tracing::{debug, error, warn};
 
-use crate::indexer::{write_budget, BUILDING_INDEXED_DOCUMENTS_COUNTER, NEW_INDEX_SETTLE};
+use crate::indexer::{
+    flag_workers, write_budget, IndexerFlagsGetter, BUILDING_INDEXED_DOCUMENTS_COUNTER,
+    NEW_INDEX_SETTLE,
+};
 use crate::opensearch::{BulkOutcome, SearchIndex};
 use crate::SearchError;
 
@@ -60,6 +74,10 @@ const MAX_DEFER: Duration = Duration::from_secs(60);
 
 /// Wait before an item whose partition another batch held is claimed again.
 const BUSY_DEFER: Duration = Duration::from_secs(1);
+
+/// A write is not started with less time than this left before its calls give
+/// up: it could not finish.
+const MIN_WRITE_BUDGET: Duration = Duration::from_millis(50);
 
 /// The worker policy for [`INDEX_ITEM_KIND`]: batches of 500 (also the most
 /// handler calls at once), a lease that outlasts a flush of several
@@ -133,48 +151,110 @@ impl IndexBackend for SearchIndex {
 struct Call {
     item: ClaimedItem,
     reply: oneshot::Sender<Outcome>,
+    /// When the handler stops waiting and defers the item. Every wait and every
+    /// write for this call ends by then.
+    deadline: Instant,
+}
+
+impl Call {
+    /// The handler gave up: nobody reads the reply, so writing for it is waste.
+    fn abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+}
+
+/// How a [`SearchItemHandler`] runs.
+#[derive(Clone)]
+pub struct Config {
+    communities: usize,
+    lease: Duration,
+    flags: Option<IndexerFlagsGetter>,
+}
+
+impl Config {
+    /// At most `communities` communities (at least one) are written at once.
+    /// Size the indexer pool for it. The worker lease is [`policy`]'s.
+    pub fn new(communities: usize) -> Self {
+        Self {
+            communities: communities.max(1),
+            lease: policy().lease,
+            flags: None,
+        }
+    }
+
+    /// The lease of the worker running the handler. A call waits for its flush
+    /// for 85% of it, which leaves the worker's own margin and time to finish
+    /// the item; past that the item is deferred, never abandoned to a retry.
+    pub fn with_lease(mut self, lease: Duration) -> Self {
+        self.lease = lease;
+        self
+    }
+
+    /// Read the indexing flags at the start of every flush, as the legacy
+    /// indexer does at the start of every pass. Without it indexing is always
+    /// on, at the full community count.
+    pub fn with_flags(mut self, flags: IndexerFlagsGetter) -> Self {
+        self.flags = Some(flags);
+        self
+    }
+
+    fn wait(&self) -> Duration {
+        self.lease.mul_f64(0.85)
+    }
 }
 
 /// The `search.index` handler. Cheap to share by reference: it only holds the
 /// way to its flush task, which ends when the handler is dropped.
 pub struct SearchItemHandler {
     calls: mpsc::Sender<Call>,
+    wait: Duration,
 }
 
 impl SearchItemHandler {
     /// Start the flush task. `writes` is the outbox over the indexer's own
-    /// pool (its transactions stay open for a whole bulk request),
-    /// `generations` the registry, and `communities` how many communities one
-    /// flush writes at once: size the pool for it.
+    /// pool (its transactions stay open for a whole bulk request) and
+    /// `generations` the registry; `config` says how many communities one flush
+    /// writes at once, which flags apply and which lease the calls fit in.
     pub fn spawn<B: IndexBackend>(
         backend: B,
         writes: SearchOutboxStore,
         generations: SearchIndexStore,
-        communities: usize,
+        config: Config,
     ) -> Self {
         let (calls, received) = mpsc::channel(MAX_FLUSH_ITEMS * 2);
+        let wait = config.wait();
         let core = Arc::new(Core {
             backend,
             writes,
             generations,
-            permits: Arc::new(Semaphore::new(communities.max(1))),
+            communities: config.communities,
+            flags: config.flags,
         });
         tokio::spawn(flush_loop(core, received));
-        Self { calls }
+        Self { calls, wait }
     }
 }
 
 impl Handler for SearchItemHandler {
     async fn handle(&self, item: &ClaimedItem) -> Outcome {
+        // One deadline for admission, the flush and its writes, inside the
+        // worker's: a handler still waiting at the worker's deadline would turn
+        // slow-but-healthy writes into retries that use up the item's attempts.
+        let deadline = Instant::now() + self.wait;
         let (reply, answer) = oneshot::channel();
         let call = Call {
             item: item.clone(),
             reply,
+            deadline,
         };
-        if self.calls.send(call).await.is_err() {
-            return defer(item);
+        match tokio::time::timeout_at(deadline, self.calls.send(call)).await {
+            Ok(Ok(())) => {}
+            _ => return defer(item),
         }
-        answer.await.unwrap_or_else(|_| defer(item))
+        match tokio::time::timeout_at(deadline, answer).await {
+            Ok(Ok(outcome)) => outcome,
+            _ => defer(item),
+        }
     }
 }
 
@@ -198,7 +278,30 @@ struct Core<B: IndexBackend> {
     backend: B,
     writes: SearchOutboxStore,
     generations: SearchIndexStore,
-    permits: Arc<Semaphore>,
+    /// The most communities one flush writes at once.
+    communities: usize,
+    flags: Option<IndexerFlagsGetter>,
+}
+
+impl<B: IndexBackend> Core<B> {
+    /// The communities the next flush may write at once, or `None` while
+    /// indexing is paused or the flag provider has not initialized (until then
+    /// it answers with declared defaults, not the operator's values). A flag
+    /// reader that panics pauses the flush too: its items wait and are tried
+    /// again.
+    fn allowed_communities(&self) -> Option<usize> {
+        let Some(flags) = &self.flags else {
+            return Some(self.communities);
+        };
+        match std::panic::catch_unwind(AssertUnwindSafe(|| flags())) {
+            Ok(Some(read)) if read.indexing => Some(flag_workers(read.workers, self.communities)),
+            Ok(_) => None,
+            Err(_) => {
+                error!("search index flag evaluation panicked; search.index items wait");
+                None
+            }
+        }
+    }
 }
 
 async fn flush_loop<B: IndexBackend>(core: Arc<Core<B>>, mut received: mpsc::Receiver<Call>) {
@@ -228,8 +331,15 @@ struct GenerationTarget<T> {
 }
 
 async fn flush<B: IndexBackend>(core: &Arc<Core<B>>, calls: Vec<Call>) {
+    let Some(communities) = core.allowed_communities() else {
+        debug!("search indexing is paused; deferring search.index items");
+        for call in calls {
+            let _ = call.reply.send(defer(&call.item));
+        }
+        return;
+    };
     let mut entries = Vec::with_capacity(calls.len());
-    for call in calls {
+    for call in calls.into_iter().filter(|call| !call.abandoned()) {
         match IndexRequest::from_payload(&call.item.payload) {
             Some(request) => entries.push(Entry { call, request }),
             None => {
@@ -314,12 +424,16 @@ async fn flush<B: IndexBackend>(core: &Arc<Core<B>>, calls: Vec<Call>) {
         }
     }
 
+    // Flushes run one after another, so permits made per flush cap the writes
+    // at the limit in force when it started.
+    let permits = Arc::new(Semaphore::new(communities));
     let mut writes = tokio::task::JoinSet::new();
     for (community, entries) in by_community {
         let core = Arc::clone(core);
         let targets = Arc::clone(&targets);
+        let permits = Arc::clone(&permits);
         writes.spawn(async move {
-            let Ok(_permit) = core.permits.acquire().await else {
+            let Ok(_permit) = permits.acquire().await else {
                 return reply_all(entries, |entry| defer(&entry.call.item));
             };
             write_community(&core, &targets, community, entries).await;
@@ -357,6 +471,15 @@ async fn write_community<B: IndexBackend>(
     community: CommunityId,
     entries: Vec<Entry>,
 ) {
+    // Calls whose handler gave up while this community waited for its turn are
+    // not written: their items are claimed again.
+    let entries: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| !entry.call.abandoned())
+        .collect();
+    let Some(latest) = entries.iter().map(|entry| entry.call.deadline).max() else {
+        return;
+    };
     let requests: Vec<IndexRequest> = entries.iter().map(|entry| entry.request).collect();
     let write = match core.writes.begin_index_write(community, &requests).await {
         Ok(Some(write)) => write,
@@ -372,7 +495,8 @@ async fn write_community<B: IndexBackend>(
         .partition(|entry| !busy.contains(&entry.request.event_id));
     reply_all(deferred, |_| Outcome::Defer { after: BUSY_DEFER });
 
-    let deadline = Instant::now() + write_budget(write.idle_limit);
+    // The write budget, cut short where no call would still be listening.
+    let deadline = (Instant::now() + write_budget(write.idle_limit)).min(latest);
     let results = write_targets(targets, community, &write, &entries, deadline).await;
     let (outcomes, follow_ups) = settle(targets, &entries, &results);
 
@@ -427,6 +551,13 @@ async fn write_targets<T: WriteTarget>(
             .filter(|event| asked.contains(event))
             .collect();
         let budget = deadline.saturating_duration_since(Instant::now());
+        if budget < MIN_WRITE_BUDGET {
+            // Too late for any call to hear the answer: the item defers.
+            for event in &asked {
+                results.insert((generation, *event), Written::No);
+            }
+            continue;
+        }
         let outcome = client
             .write(community, &documents, &removed, write.version, budget)
             .await;
@@ -507,6 +638,13 @@ fn count_written(
 }
 
 /// The outcome of each entry, and the follow-up items the outcomes rely on.
+///
+/// Each generation settles on its own. A tagged item is its generation's
+/// result. An untagged item defers whole while `active` is not written: the
+/// retry rewrites everything, so nothing needs a record. Once `active` has an
+/// answer the item ends, failed if any generation refused the document, and
+/// each other generation that missed it for a transient reason gets a tagged
+/// follow-up first, so that no ending hides a write that can still happen.
 fn settle<T>(
     targets: &[GenerationTarget<T>],
     entries: &[Entry],
@@ -526,32 +664,43 @@ fn settle<T>(
     let mut follow_ups = Vec::new();
     for entry in entries {
         let event = &entry.request.event_id;
-        let outcome = match entry.request.generation {
-            Some(tag) => match result_of(tag, event) {
+        let outcome = match (entry.request.generation, active) {
+            (Some(tag), _) => match result_of(tag, event) {
                 Written::Yes => Outcome::Done,
                 Written::Refused => refused(),
                 Written::No => defer(&entry.call.item),
             },
-            None => match active.map(|generation| result_of(generation, event)) {
-                Some(Written::Yes) => {
+            (None, None) => defer(&entry.call.item),
+            (None, Some(active)) => {
+                let active_result = result_of(active, event);
+                if active_result == Written::No {
+                    defer(&entry.call.item)
+                } else {
+                    let mut any_refused = active_result == Written::Refused;
                     for target in targets {
                         let generation = target.generation.generation;
-                        if Some(generation) != active && result_of(generation, event) == Written::No
-                        {
-                            follow_ups.push(FollowUp {
+                        if generation == active {
+                            continue;
+                        }
+                        match result_of(generation, event) {
+                            Written::Yes => {}
+                            Written::Refused => any_refused = true,
+                            Written::No => follow_ups.push(FollowUp {
                                 channel_id: entry.call.item.channel_id,
                                 request: IndexRequest {
                                     generation: Some(generation),
                                     ..entry.request
                                 },
-                            });
+                            }),
                         }
                     }
-                    Outcome::Done
+                    if any_refused {
+                        refused()
+                    } else {
+                        Outcome::Done
+                    }
                 }
-                Some(Written::Refused) => refused(),
-                Some(Written::No) | None => defer(&entry.call.item),
-            },
+            }
         };
         outcomes.push(outcome);
     }

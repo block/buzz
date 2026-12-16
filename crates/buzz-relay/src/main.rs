@@ -736,13 +736,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let pool =
                 buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
-            // Every relay with an index address writes `search.index` outbox
-            // items; the lease holder alone runs the indexer.
+            // Every relay with an index address handles `search.index` outbox
+            // items; the lease holder alone runs the legacy indexer. The handler
+            // writes through a pool of its own, so it never waits for the
+            // legacy workers' connections, and it obeys the same flags: paused
+            // indexing and an uninitialized provider stop it, and
+            // `buzz.relay.search.indexer-workers` lowers its concurrency.
+            let item_pool =
+                buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
+                    .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
             let item_handler = buzz_search::index_items::SearchItemHandler::spawn(
                 index.clone(),
-                pool.search_outbox_store(),
-                pool.search_index_store(),
-                pool.workers(),
+                item_pool.search_outbox_store(),
+                item_pool.search_index_store(),
+                buzz_search::index_items::Config::new(item_pool.workers())
+                    .with_flags(search_indexer_flags_getter(&feature_flags)),
             );
             let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
                 .with_pool(&pool)
