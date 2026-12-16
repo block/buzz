@@ -21,6 +21,10 @@
 //! - User deletion deletes a user's rows with [`delete_user_rows`], in that
 //!   user's own transactions, and queues the same items for the rows of the
 //!   events it erases.
+//! - The backfill ([`crate::user_mentions_backfill`]) fills the interval
+//!   before activation. One of its batches is a transaction of the backfill
+//!   framework, not a [`CommunityTx`]; it covers the rows of one user at most,
+//!   and writes them through [`upsert_rows`], the statement the worker uses.
 //!
 //! # Items
 //!
@@ -459,38 +463,89 @@ pub(crate) async fn write_rows(
     mention: &Mention,
 ) -> Result<()> {
     require_user_scope(tx, pubkey_hex)?;
-    // The shared side of the identity-fence protocol, for both keys, before
-    // the fence is read: an erasure that installs a fence takes these locks
-    // exclusively, so it waits for this transaction, and its count then sees
-    // the row this transaction writes. Held until commit.
-    let mut identities = Vec::with_capacity(4);
-    for hex in [pubkey_hex, mention.author.as_str()] {
+    let community = tx.community();
+    upsert_rows(
+        tx.conn(),
+        community,
+        pubkey_hex,
+        &[IndexRow {
+            event_id: event_id.to_vec(),
+            created_at,
+            mention: mention.clone(),
+        }],
+    )
+    .await
+}
+
+/// One row to upsert into a user's index.
+pub(crate) struct IndexRow {
+    pub(crate) event_id: Vec<u8>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) mention: Mention,
+}
+
+/// Upsert `rows` of one user, in one statement, on `conn`, a READ COMMITTED
+/// transaction. Rows of one call must name distinct events. Both the worker
+/// (in the user's own transaction, one row at a time) and the backfill
+/// ([`crate::user_mentions_backfill`], a page of one user's rows) write
+/// through this function, so they share one upsert key, one set of values and
+/// one erasure protocol.
+///
+/// For the recipient and for every author in `rows` the call takes the shared
+/// side of the identity-fence protocol before the fence is read. An erasure
+/// that installs a fence takes those locks exclusively, so it waits for this
+/// transaction, and its count then sees the rows this transaction writes.
+/// Held until commit. A row whose recipient or author is under a fence is not
+/// written.
+pub(crate) async fn upsert_rows(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey_hex: &str,
+    rows: &[IndexRow],
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut identities = Vec::new();
+    let mut seen = BTreeSet::new();
+    let authors = rows.iter().map(|row| row.mention.author.as_str());
+    for hex in std::iter::once(pubkey_hex).chain(authors) {
+        if !seen.insert(hex) {
+            continue;
+        }
         let key = nostr::PublicKey::from_hex(hex)
             .map_err(|error| DbError::InvalidData(format!("fenced pubkey: {error}")))?;
         identities.push(FenceIdentity::user(key));
-        identities.push(FenceIdentity::agent(tx.community(), key));
+        identities.push(FenceIdentity::agent(community, key));
     }
-    crate::user_deletion_fences::lock_shared_on(tx.conn(), &identities).await?;
+    crate::user_deletion_fences::lock_shared_on(conn, &identities).await?;
+    let ids: Vec<&[u8]> = rows.iter().map(|row| row.event_id.as_slice()).collect();
+    let times: Vec<DateTime<Utc>> = rows.iter().map(|row| row.created_at).collect();
+    let channels: Vec<Uuid> = rows.iter().map(|row| row.mention.channel_id).collect();
+    let kinds: Vec<i32> = rows.iter().map(|row| row.mention.kind).collect();
+    let authors: Vec<&str> = rows.iter().map(|row| row.mention.author.as_str()).collect();
     sqlx::query(
         "INSERT INTO user_mentions \
          (community_id, pubkey_hex, event_id, event_created_at, channel_id, event_kind) \
-         SELECT $1, $2, $3, $4, $5, $6 \
+         SELECT $1, $2, r.event_id, r.created_at, r.channel_id, r.kind \
+         FROM unnest($3::bytea[], $4::timestamptz[], $5::uuid[], $6::int4[], $7::text[]) \
+              AS r(event_id, created_at, channel_id, kind, author) \
          WHERE NOT EXISTS ( \
              SELECT 1 FROM user_deletion_fences fence \
-             WHERE fence.pubkey = ANY($7) \
+             WHERE fence.pubkey = ANY(ARRAY[$2::text, r.author]) \
                AND (fence.scope_community_id IS NULL OR fence.scope_community_id = $1)) \
          ON CONFLICT (community_id, pubkey_hex, event_id) DO UPDATE SET \
          event_created_at = EXCLUDED.event_created_at, channel_id = EXCLUDED.channel_id, \
          event_kind = EXCLUDED.event_kind",
     )
-    .bind(tx.community().as_uuid())
+    .bind(community.as_uuid())
     .bind(pubkey_hex)
-    .bind(event_id)
-    .bind(created_at)
-    .bind(mention.channel_id)
-    .bind(mention.kind)
-    .bind(vec![pubkey_hex.to_owned(), mention.author.clone()])
-    .execute(tx.conn())
+    .bind(&ids)
+    .bind(&times)
+    .bind(&channels)
+    .bind(&kinds)
+    .bind(&authors)
+    .execute(conn)
     .await?;
     Ok(())
 }
