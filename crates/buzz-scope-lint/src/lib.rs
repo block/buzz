@@ -321,25 +321,40 @@ mod tests {
 
     const UNFILTERED: &str = "SELECT id FROM events WHERE id = $1";
 
-    /// A ratchet on the production inventory: `buzz-db` has no lint errors
-    /// and no more dynamic sites (sites that need a hand-checked `manual` or
-    /// `fleet` comment) than this. Lower the constant when the count drops,
-    /// and justify any raise in review: a raise means SQL the lint can no
-    /// longer see.
+    /// A ratchet on the production inventory: `buzz-db` has no lint errors,
+    /// no more dynamic sites (sites that need a hand-checked `manual` or
+    /// `fleet` comment) than the ceiling, and at least as many checked
+    /// statements as the floor.
+    ///
+    /// Lower the ceiling when the count drops, and justify any raise in
+    /// review: a raise means SQL the lint can no longer see. Lower the floor
+    /// only when you delete SQL on purpose. A PR that adds SQL never touches
+    /// the floor. The floor catches what the ceiling cannot: a site the
+    /// expander silently stops emitting lowers `statements` without raising
+    /// `dynamic_sites`.
     #[test]
-    fn the_buzz_db_dynamic_sites_do_not_grow() {
+    fn the_buzz_db_inventory_does_not_shrink_or_go_dynamic() {
         let report = lint(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../buzz-db"));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(
             report.dynamic_sites <= MAX_DYNAMIC_SITES,
-            "buzz-db has {} dynamic sites, over the ratchet of {MAX_DYNAMIC_SITES}. Lower the \
-             constant when the count drops, and justify any raise in review.",
+            "buzz-db has {} dynamic sites, over the ceiling of {MAX_DYNAMIC_SITES}. Lower the \
+             ceiling when the count drops, and justify any raise in review.",
             report.dynamic_sites,
+        );
+        assert!(
+            report.statements >= MIN_STATEMENTS,
+            "buzz-db has {} checked statements, under the floor of {MIN_STATEMENTS}. The lint \
+             may have stopped seeing a statement. Lower the floor only when you delete SQL on \
+             purpose; a PR that adds SQL never touches it.",
+            report.statements,
         );
     }
 
     /// The most dynamic sites `crates/buzz-db` may have.
     const MAX_DYNAMIC_SITES: usize = 133;
+    /// The fewest statements the lint must check in `crates/buzz-db`.
+    const MIN_STATEMENTS: usize = 1261;
 
     #[test]
     fn a_filtered_statement_needs_no_comment() {
