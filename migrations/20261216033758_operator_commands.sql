@@ -38,10 +38,12 @@ CREATE TABLE IF NOT EXISTS operator_commands (
     CONSTRAINT operator_commands_cancel_shape CHECK (
         (cancelled_by IS NULL) = (cancelled_at IS NULL)
     ),
+    -- No `IS NOT NULL` under an OR: pgschema drops such a CHECK from the
+    -- desired state.
     CONSTRAINT operator_commands_outcome_shape CHECK (
         (executed_at IS NULL) = (receipt IS NULL)
-        AND NOT (executed_at IS NOT NULL AND cancelled_at IS NOT NULL)
-        AND (effects_pending IS NULL OR executed_at IS NOT NULL)
+        AND (executed_at IS NULL OR cancelled_at IS NULL)
+        AND (effects_pending IS NULL OR NOT (executed_at IS NULL))
     )
 );
 
