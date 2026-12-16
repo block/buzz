@@ -293,7 +293,7 @@ The table below mirrors that tree for readers who are not at a terminal.
 | `agents` | `archive` | Archive an identity (NIP-IA kind 9035) |
 | | `unarchive` | Unarchive an identity (kind 9036) |
 | | `archived` | Read the relay's verified archive snapshot |
-| | `delete-record` | Delete your record for an agent (kind 30177), removing it from your Agents list |
+| | `delete-record` | Delete your record for an agent (kind 30177) from the relay |
 | `workflows` | `list` | List workflows |
 | | `get` | Get workflow definition |
 | | `create` | Create a workflow |
