@@ -2367,3 +2367,36 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
         "/query two #p values"
     );
 }
+
+/// `/count` answers a writer's own member-list entry from the roster only for
+/// the exact self-membership shape. A `#buzz-channel` value, which the parsed
+/// filter drops, keeps the ordinary path, where a writer counts nothing.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_self_membership_count_ignores_filters_with_bridge_extensions() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel = create_channel(&f.state, &f.tenant, &owner, &[&["visibility", "private"]]).await;
+    super::group_state_postgres_tests::put_role(
+        &f.state, &f.tenant, &owner, channel, &writer, "writer",
+    )
+    .await;
+    let own_entry = json!({
+        "kinds": [39002],
+        "#d": [channel.to_string()],
+        "#p": [writer.public_key().to_hex()],
+    });
+    assert_eq!(
+        bridge_count(bridge(&f, &writer, "/count", json!([own_entry.clone()])).await),
+        1,
+        "the self-membership shape answers from the roster"
+    );
+    let mut scoped = own_entry;
+    scoped["#buzz-channel"] = json!([channel.to_string()]);
+    assert_eq!(
+        bridge_count(bridge(&f, &writer, "/count", json!([scoped])).await),
+        0,
+        "a filter with a bridge extension takes the ordinary path"
+    );
+}

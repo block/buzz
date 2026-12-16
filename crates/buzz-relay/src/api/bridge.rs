@@ -888,6 +888,18 @@ fn resolve_read_route(raw: &Value) -> Result<ReadRoute, ()> {
     }
 }
 
+/// True when a raw `/count` filter has no key beyond the self-membership
+/// shape's (`kinds`, `#d`, `#p`, `limit`). The parsed `nostr::Filter` drops
+/// multi-letter tags such as `#buzz-channel` and the bridge's extension flags,
+/// which the ordinary path applies, so the shortcut must not answer a filter
+/// carrying one.
+fn only_self_count_keys(raw: &Value) -> bool {
+    raw.as_object().is_some_and(|keys| {
+        keys.keys()
+            .all(|key| matches!(key.as_str(), "kinds" | "#d" | "#p" | "limit"))
+    })
+}
+
 fn extract_buzz_channel(raw: &Value) -> Option<&str> {
     raw.get("#buzz-channel")
         .and_then(Value::as_array)
@@ -2825,8 +2837,9 @@ async fn count_member_events(
 
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
-        if let Some(channel) =
-            crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex)
+        if let Some(channel) = only_self_count_keys(raw)
+            .then(|| crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex))
+            .flatten()
         {
             let n = crate::handlers::count::self_membership_count(
                 state,
