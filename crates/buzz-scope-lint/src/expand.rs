@@ -23,8 +23,9 @@
 //!   the inline `mod` the expression is in). `crate::a::NAME` names the one
 //!   item of that name in module `a`. `Self::X`, `T::X`, `<T as Tr>::X`,
 //!   `super::` paths, names the module imports with `use`, items of a nested
-//!   or enclosing module reached by a bare name, associated consts and any
-//!   name with two items are dynamic;
+//!   or enclosing module reached by a bare name, a const declared in another
+//!   function's body, associated consts and any name with two items are
+//!   dynamic;
 //! - a call of a crate-local `macro_rules!` macro, when no earlier arm can
 //!   match (an arm with a repetition or a fragment the lint cannot check is
 //!   "unknown", and an unknown arm before the chosen one makes the call
@@ -86,6 +87,10 @@ pub struct ConstDef {
     pub file: PathBuf,
     /// The modules the item sits in, from the crate root.
     pub module: Vec<String>,
+    /// `None` for an item of the module. For one declared inside a block,
+    /// the id of the function whose body holds it (`usize::MAX` outside any
+    /// function): only that function may mean it by a bare name.
+    pub owner: Option<usize>,
     pub expr: Expr,
 }
 
@@ -437,14 +442,23 @@ impl Texts<'_> {
         {
             return None;
         }
+        // A const declared in a function body is seen only there. Another
+        // function of the module that means a module or glob-imported item
+        // of that name must not be given it. A same-named item of the module
+        // beside it makes two candidates: dynamic.
+        let current = self.function.or(self.caller).map(|function| function.id);
         let mut found = self
             .globals
             .consts
             .get(name)?
             .iter()
             .filter(|def| match module {
-                Some(module) => def.module == module,
-                None => def.file == self.file && def.module == self.module,
+                Some(module) => def.module == module && def.owner.is_none(),
+                None => {
+                    def.file == self.file
+                        && def.module == self.module
+                        && def.owner.is_none_or(|owner| Some(owner) == current)
+                }
             });
         let def = found.next().filter(|_| found.next().is_none())?;
         let item = Texts {

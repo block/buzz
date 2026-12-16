@@ -245,6 +245,8 @@ fn walk(lib: &Path, globals: Rc<Globals>) -> (Scan, Globals) {
             errors: Vec::new(),
             fragment: 0,
             functions: Vec::new(),
+            function_count: 0,
+            blocks: 0,
             executed: BTreeSet::new(),
             consts: Vec::new(),
             resolved: BTreeSet::new(),
@@ -338,6 +340,10 @@ struct Walker {
     fragment: usize,
     /// The functions being visited, innermost last.
     functions: Vec<Function>,
+    /// How many functions the walk has entered in this file.
+    function_count: usize,
+    /// How many blocks the walk is inside.
+    blocks: usize,
     /// Names passed as the text of a `sqlx` query call.
     executed: BTreeSet<String>,
     /// Consts whose text does not look like SQL, with the site each would
@@ -368,6 +374,9 @@ struct Walker {
 
 /// What the lint knows about the function it is in.
 pub(crate) struct Function {
+    /// Tells the functions of a file apart (the order the walk meets them),
+    /// the same in both walks.
+    pub(crate) id: usize,
     /// Its first statement is `scope.fleet_key()?;`.
     fleet: bool,
     /// The bindings in scope: the parameters, then those of each block
@@ -633,7 +642,9 @@ impl Walker {
                 }
             }
         }
+        self.function_count += 1;
         self.functions.push(Function {
+            id: self.function_count,
             fleet: starts_with_fleet_key(sig, block),
             scopes: vec![params],
             rebound: rebound_names(sig, block),
@@ -687,6 +698,11 @@ impl Walker {
                 .push(ConstDef {
                     file: self.file.clone(),
                     module: self.module.clone(),
+                    owner: match self.functions.last() {
+                        Some(function) => Some(function.id),
+                        None if self.blocks > 0 => Some(usize::MAX),
+                        None => None,
+                    },
                     expr: expr.clone(),
                 });
         }
@@ -972,7 +988,9 @@ impl<'ast> Visit<'ast> for Walker {
             }
             None => false,
         };
+        self.blocks += 1;
         visit::visit_block(self, block);
+        self.blocks -= 1;
         if scoped {
             if let Some(function) = self.functions.last_mut() {
                 function.scopes.pop();
@@ -2757,6 +2775,16 @@ mod tests {
             "id = $1",
         );
         assert_dynamic(&local);
+        // A const in a sibling function's body is not visible here: `f`
+        // uses the crate root's, through the glob.
+        let sibling = bare_name_errors(
+            "bare-sibling-local",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    fn g() {{\n        const FILTER: &str = \"community_id = $1\";\n    }}\n    {SEND_FILTER}}}\n"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&sibling);
         // A const of a nested module, reached by a bare name from its
         // parent without an import, is not resolved.
         let nested = bare_name_errors(
@@ -2800,6 +2828,16 @@ mod tests {
                 format!(
                     "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    const FILTER: &str = \"community_id = $1\";\n    {SEND_FILTER}}}\n"
                 ),
+            ),
+            (
+                "bare-fn-local-good",
+                true,
+                "mod other;\nfn f() {\n    const FILTER: &str = \"community_id = $1\";\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n".to_owned(),
+            ),
+            (
+                "bare-fn-local-bad",
+                false,
+                "mod other;\nfn f() {\n    const FILTER: &str = \"id = $1\";\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n".to_owned(),
             ),
             (
                 "bare-inline-bad",
