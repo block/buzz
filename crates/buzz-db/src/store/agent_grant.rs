@@ -417,7 +417,6 @@ async fn admin_held_elsewhere(
     grant: &RoleGrant<'_>,
 ) -> Result<bool> {
     let community = tx.community();
-    // scope-lint: manual: role_grant.community_id = $1 and grp.community_id matches it
     let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM events role_grant \
          JOIN channels grp ON grp.community_id = role_grant.community_id \
