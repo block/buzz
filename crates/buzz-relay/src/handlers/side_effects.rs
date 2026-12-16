@@ -987,7 +987,7 @@ pub async fn validate_admin_event(
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            // A group stays open, listed and permanent with admin_adds on.
+            // A group stays open, listed and permanent.
             // Its type never changes, so this needs no lock.
             if super::groups::is_group(&channel.channel_type) {
                 if let Some(error) = super::groups::tag_error(event) {
@@ -3199,8 +3199,8 @@ pub(crate) enum SelfJoinOutcome {
 }
 
 /// Join `pubkey` to an open, unarchived channel as a self-join: no inviter,
-/// the channel's `join_role`, and the kind:40099, 39000/39002 and 44100
-/// side effects of a kind:9021. Shared by the kind:9021 handler and the
+/// the channel's `join_role`, and the kind:40099 (not in a group),
+/// 39000/39002 and 44100 side effects of a kind:9021. Shared by the kind:9021 handler and the
 /// default-channel auto-join on new community memberships.
 pub(crate) async fn join_channel_as_self(
     tenant: &TenantContext,
@@ -3266,26 +3266,29 @@ pub(crate) async fn join_channel_as_self(
             None,
         )
         .await?;
-    announce_self_join(tenant, state, channel_id, pubkey).await?;
+    let group = super::groups::is_group(&channel.channel_type);
+    announce_self_join(tenant, state, channel_id, pubkey, group).await?;
     Ok(SelfJoinOutcome::Joined)
 }
 
 /// The side effects of a committed self-join: the membership cache, the
-/// `member_joined` kind:40099, kind:39000/39002 and kind:44100. Only the
-/// system message is fatal, as for kind:9021.
+/// `member_joined` kind:40099 (none in a group, `group`), kind:39000/39002
+/// and kind:44100. Only the system message is fatal, as for kind:9021.
 async fn announce_self_join(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
     pubkey: &[u8],
+    group: bool,
 ) -> anyhow::Result<()> {
     state.invalidate_membership(tenant, channel_id, pubkey);
 
     let actor_hex = hex::encode(pubkey);
-    emit_system_message(
+    emit_member_notice(
         tenant,
         state,
         channel_id,
+        group,
         serde_json::json!({
             "type": "member_joined",
             "actor": actor_hex,
@@ -3440,7 +3443,8 @@ async fn finish_default_channel_join(
         Ok(Some(_)) => {
             // Membership is durable now. Announcements keep their existing
             // failure handling; retries must not replay them for active members.
-            if let Err(error) = announce_self_join(tenant, state, channel, pubkey).await {
+            // Default channels are streams, never groups.
+            if let Err(error) = announce_self_join(tenant, state, channel, pubkey, false).await {
                 warn!(channel = %channel, error = %error, "default-channel announcement failed");
                 metrics::counter!("buzz_auto_join_failures_total").increment(1);
             }
@@ -3519,7 +3523,8 @@ async fn join_never_joined_channels(
             .await
         {
             Ok(None) => continue,
-            Ok(Some(_)) => announce_self_join(tenant, state, channel_id, pubkey).await,
+            // Auto-join channels are streams, never groups.
+            Ok(Some(_)) => announce_self_join(tenant, state, channel_id, pubkey, false).await,
             Err(e) => Err(e.into()),
         };
         match joined {
