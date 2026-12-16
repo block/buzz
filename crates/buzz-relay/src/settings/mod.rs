@@ -1721,7 +1721,7 @@ pub static DISCOVERY_REPAIR_LOOKBACK_HOURS: Startup<i64> = startup(
             raw,
         ))
     }),
-    "Missing channel discovery repair lookback at startup; 0 disables.",
+    "Missing channel discovery repair lookback at startup; 0 disables. A second startup pass over every channel adds the `community` tag (NIP-MA) to older kind:39000 events; 0 disables it too.",
 );
 pub static STORAGE_METRICS: Startup<crate::storage_sweep::StorageMetricsMode> = startup(
     "BUZZ_STORAGE_METRICS",

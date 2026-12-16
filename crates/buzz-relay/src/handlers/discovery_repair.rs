@@ -6,7 +6,9 @@
 //! clients cannot read its metadata, admins or roster, and a 1.x client
 //! refuses to confirm a DM it cannot see the roster of. Two paths repair
 //! that: reopening a DM checks the one DM it returns, and a startup sweep
-//! checks recently created channels.
+//! checks recently created channels. A second startup sweep, over every
+//! channel and not only recent ones, re-signs the kind:39000 that predates
+//! NIP-MA's `community` tag.
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -16,7 +18,9 @@ use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::side_effects::{emit_group_discovery_events, ReconcileSummary};
+use super::side_effects::{
+    emit_group_discovery_events, republish_untagged_group_metadata, ReconcileSummary,
+};
 use crate::state::AppState;
 
 /// Channels the startup sweep reads per statement.
@@ -151,6 +155,76 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
 
     metrics::counter!("buzz_channel_discovery_republished_total", "path" => "sweep")
         .increment(summary.repaired as u64);
+    if summary.failed > 0 {
+        metrics::counter!("buzz_channel_discovery_repair_failures_total")
+            .increment(summary.failed as u64);
+    }
+    Ok(summary)
+}
+
+/// Republish the kind:39000 of every live channel whose relay-signed one
+/// lacks the `community` tag (NIP-MA: a supporting relay puts it on every
+/// channel's metadata, so an owner can copy it into an upgrade list). The
+/// events it finds were signed before the relay did so and no event replaces
+/// them until the channel next changes, so this covers every channel, not
+/// the recent ones.
+///
+/// It reads [`SWEEP_PAGE`] candidates per statement and re-signs only the
+/// kind:39000, re-checking the tag behind its replacement lock before it
+/// writes ([`republish_untagged_group_metadata`]). Replicas that start
+/// together therefore re-sign a channel once between them, and the channel's
+/// admins and roster events are not rewritten. A channel whose repair fails
+/// is skipped, and the pass ends after one walk.
+pub async fn reconcile_untagged_channel_metadata(
+    state: &Arc<AppState>,
+) -> anyhow::Result<ReconcileSummary> {
+    reconcile_untagged_channel_metadata_paged(state, SWEEP_PAGE).await
+}
+
+/// [`reconcile_untagged_channel_metadata`], reading `page_size` channels per
+/// statement.
+pub(crate) async fn reconcile_untagged_channel_metadata_paged(
+    state: &Arc<AppState>,
+    page_size: i64,
+) -> anyhow::Result<ReconcileSummary> {
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let mut cursor = None;
+    let mut summary = ReconcileSummary::default();
+    loop {
+        let page = state
+            .db
+            .list_channels_with_untagged_metadata(Scope::Fleet, &relay_pubkey, cursor, page_size)
+            .await?;
+        for channel in &page {
+            let tenant = TenantContext::resolved(channel.community_id, channel.host.clone());
+            match republish_untagged_group_metadata(&tenant, state, channel.channel_id).await {
+                Ok(true) => {
+                    summary.repaired += 1;
+                    metrics::counter!(
+                        "buzz_channel_discovery_republished_total",
+                        "path" => "community_tag"
+                    )
+                    .increment(1);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    summary.failed += 1;
+                    warn!(
+                        community_id = %channel.community_id,
+                        channel_id = %channel.channel_id,
+                        %error,
+                        "channel metadata community tag repair failed"
+                    );
+                }
+            }
+        }
+        match page.last() {
+            Some(last) if page.len() as i64 == page_size => {
+                cursor = Some((last.community_id, last.channel_id));
+            }
+            _ => break,
+        }
+    }
     if summary.failed > 0 {
         metrics::counter!("buzz_channel_discovery_repair_failures_total")
             .increment(summary.failed as u64);
