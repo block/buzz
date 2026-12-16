@@ -368,6 +368,9 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+    /// Relay operator commands under dual control (propose, approve, cancel,
+    /// show, list) and data backfill controls. Signed with this CLI's key.
+    Operator(commands::operator::OperatorCmd),
     /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
     #[command(subcommand)]
     Raw(RawCmd),
@@ -3007,6 +3010,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
+        Cmd::Operator(sub) => commands::operator::dispatch(sub, client.credentials()).await,
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
     }
 }
@@ -3332,6 +3336,7 @@ mod tests {
             "messages",
             "moderation",
             "notes",
+            "operator",
             "pack",
             "patches",
             "pr",

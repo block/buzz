@@ -347,6 +347,41 @@ tag also travels on artifact revisions (kind 45010), where the relay checks its
 `kind=` conditions against the revision, so a credential scoped to other kinds
 gets `artifact auth kind mismatch`.
 
+## Operator commands
+
+`buzz operator` signs relay operator calls with the CLI's key (`--private-key`,
+`BUZZ_PRIVATE_KEY`, or the desktop signer). Each call is one NIP-98 request
+with no automatic retry. `--origin` (or `BUZZ_OPERATOR_ORIGIN`) is the base
+origin, without a path; `--api` picks the mount:
+
+- `--api operator` (default): `{origin}/operator/commands`, with the relay's
+  `RELAY_OPERATOR_API_ORIGIN` as the origin.
+- `--api admin`: `{origin}/api/admin/v1/commands`, with the relay's
+  `BUZZ_ADMIN_HOST` as the origin. Backfill controls need this one.
+
+Operator actions go through commands. `propose <kind>` creates one; with one
+required signer it runs now, with two it waits for a second operator's
+`approve <id>`. Kinds: `operator-upsert`, `operator-remove`,
+`service-operator-grant`, `service-operator-revoke`, `signer-mode`,
+`backfill-start`, `nip-fi-policy enable|disable --request <file>`,
+`membership-policy close|open`, `community-transfer`,
+`community-deletion-approve`, `user-deletion-approve` and `channel-rename`.
+Each propose takes `--id <uuid>` and prints the ID it uses (a new one when
+omitted); after a lost response, re-run it with that `--id` to replay the
+stored command. `channel-rename` sends a kind:9002 signed by whichever
+operator completes it. `cancel <id>`, `show <id>` and `list` (pending
+commands) complete the set.
+
+`backfill list|show <id>|pause|resume|retry|validate <id> [--request-id <uuid>]`
+calls `/api/admin/v1/backfills` directly (see `docs/data-backfills.md`).
+
+```sh
+buzz operator --origin https://operator.example.org \
+  propose operator-upsert --pubkey <hex> --role moderator
+buzz operator --origin https://operator.example.org approve <id>
+buzz operator --api admin --origin https://admin.example.org backfill list
+```
+
 ## Huddles
 
 `huddles list` and `huddles participants` rebuild huddle state from the relay-signed lifecycle
