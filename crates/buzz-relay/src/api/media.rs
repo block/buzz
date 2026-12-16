@@ -1079,6 +1079,13 @@ pub(crate) async fn serve_feedback_attachment(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // The CSP from serve_blob_for_tenant was derived from the stored sidecar
+    // MIME; re-derive it from the sniffed type so a forced attachment leaves
+    // with `default-src 'none'` rather than the sidecar's media/img allowance.
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(blob_content_security_policy(content_type)),
+    );
     Ok(response)
 }
 
@@ -1693,6 +1700,30 @@ mod tests {
                 "hostile/unrecognized bytes must force a download, never inline"
             );
         }
+    }
+
+    #[test]
+    fn feedback_attachment_csp_follows_sniffed_type_not_sidecar() {
+        // serve_feedback_attachment rewrites CSP from the sniffed policy's
+        // content type, so a forced attachment (e.g. a valid video/mp4, or a
+        // sidecar mislabelled image/png over non-raster bytes) must leave with
+        // the fully-locked policy, while a verified inline raster keeps only
+        // its img-src allowance.
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let (inline_type, _) = feedback_attachment_response_policy(&png);
+        assert_eq!(
+            blob_content_security_policy(inline_type),
+            "default-src 'none'; img-src 'self'"
+        );
+
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
+        let (attachment_type, disposition) = feedback_attachment_response_policy(mp4);
+        assert_eq!(disposition, "attachment");
+        assert_eq!(
+            blob_content_security_policy(attachment_type),
+            "default-src 'none'",
+            "a forced download must never carry a media/img CSP allowance"
+        );
     }
 
     #[test]
