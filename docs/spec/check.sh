@@ -464,6 +464,20 @@ fcheck fi-regrant-ok   NoRegrant
 fcheck fi-regrant      DeferredTrustCurrent  regrant
 fcheck fi-permissions  MembershipIndependent permissions
 
+fcheck fi-compat pass none NipFiCompatibility
+fcheck fi-mixed Independent neighbor NipFiCompatibility
+fcheck fi-skip-empty OrdinaryResult skip-empty NipFiCompatibility
+fcheck fi-force-empty OrdinaryAdmission force-empty NipFiCompatibility
+fcheck fi-ignore-scheme ExplicitResult ignore-scheme NipFiCompatibility
+fcheck fi-repair Repair skip-repair NipFiCompatibility
+fcheck fi-empty-missing NoMissingChange none NipFiCompatibility
+fcheck fi-empty-bearer NoBearerChange none NipFiCompatibility
+fcheck fi-off-explicit NoOffChange none NipFiCompatibility
+fcheck fi-shadow-explicit NoShadowChange none NipFiCompatibility
+fcheck fi-disabled-explicit NoUnmappedChange none NipFiCompatibility
+fcheck fi-mapped-virtual NoNewIssuer none NipFiCompatibility
+fcheck fi-unmapped-virtual NoVirtualOnly none NipFiCompatibility
+
 fcheck fi-disconnect pass none NipFiDisconnect
 fcheck fi-close-owner ScopedDisconnect owner NipFiDisconnect
 fcheck fi-close-audio ScopedDisconnect audio NipFiDisconnect
