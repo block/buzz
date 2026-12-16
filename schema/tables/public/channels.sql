@@ -8,7 +8,6 @@
 -- never reach another community's channel.
 
 CREATE TABLE channels (
-    slow_mode_seconds integer DEFAULT 0 NOT NULL,
     id              UUID NOT NULL DEFAULT gen_random_uuid(),
     community_id    UUID NOT NULL,
     name            VARCHAR(255) NOT NULL,
@@ -29,7 +28,6 @@ CREATE TABLE channels (
     topic_set_at    TIMESTAMPTZ,
     purpose         TEXT,
     purpose_set_by  BYTEA,
-    purpose_set_at  TIMESTAMPTZ,
     participant_hash BYTEA,
     ttl_seconds     INT,
     ttl_deadline    TIMESTAMPTZ,
@@ -98,5 +96,3 @@ CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(nam
 CREATE INDEX idx_channels_auto_join ON channels (community_id)
     WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
       AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;
-
-CREATE INDEX channels_pinned_idx ON channels (community_id);
