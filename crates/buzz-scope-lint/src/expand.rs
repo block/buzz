@@ -640,6 +640,11 @@ impl Texts<'_> {
                 if mac.path.segments.len() == 1 && self.macro_may_be_imported(&name) {
                     return None;
                 }
+                // A name the crate also gives to another macro with
+                // `use … as name` is not told apart from it by its path.
+                if self.globals.opaque.contains(&name) {
+                    return None;
+                }
                 if !pure_tokens(self.globals, mac.tokens.clone()) {
                     return None;
                 }
