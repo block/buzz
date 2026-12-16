@@ -73,7 +73,7 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ExprCall, ExprMethodCall, Item, ItemMod, LitStr, Macro, Meta, Token};
 
-use crate::expand::{self, ConstDef, Globals, MacroDef, Texts, BLOCK_GLOB, FOREIGN};
+use crate::expand::{self, ConstDef, Globals, MacroDef, Texts, BLOCK_GLOB};
 
 /// Something the lint must check or see annotated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,30 +850,27 @@ fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Sp
 }
 
 /// The names a `use` tree brings into scope (`use a::{b, c as d, e::{self}}`
-/// is `b`, `d`, `e`), and `*` for a glob, each with whether its path starts
-/// in this crate (`crate`, `self`, `super`, or a lone name such as
-/// `pub(crate) use name;`). `root` is that answer once the path's first
-/// segment is read.
+/// is `b`, `d`, `e`), and `*` for a glob, each with the first segment of its
+/// path (empty for `use name;`). `root` is that segment once it is read.
 fn use_names(
     tree: &syn::UseTree,
     parent: Option<&syn::Ident>,
-    root: Option<bool>,
-    names: &mut Vec<(String, bool)>,
+    root: Option<&str>,
+    names: &mut Vec<(String, String)>,
 ) {
-    let local = root.unwrap_or(true);
+    let first = root.unwrap_or_default().to_owned();
     match tree {
         syn::UseTree::Path(path) => {
-            let root = root.unwrap_or_else(|| {
-                matches!(path.ident.to_string().as_str(), "crate" | "self" | "super")
-            });
+            let ident = path.ident.to_string();
+            let root = root.unwrap_or(&ident);
             use_names(&path.tree, Some(&path.ident), Some(root), names);
         }
         syn::UseTree::Name(name) if name.ident == "self" => {
-            names.extend(parent.map(|parent| (parent.to_string(), local)));
+            names.extend(parent.map(|parent| (parent.to_string(), first)));
         }
-        syn::UseTree::Name(name) => names.push((name.ident.to_string(), local)),
-        syn::UseTree::Rename(rename) => names.push((rename.rename.to_string(), local)),
-        syn::UseTree::Glob(_) => names.push(("*".to_owned(), local)),
+        syn::UseTree::Name(name) => names.push((name.ident.to_string(), first)),
+        syn::UseTree::Rename(rename) => names.push((rename.rename.to_string(), first)),
+        syn::UseTree::Glob(_) => names.push(("*".to_owned(), first)),
         syn::UseTree::Group(group) => {
             for item in &group.items {
                 use_names(item, parent, root, names);
@@ -948,6 +945,7 @@ impl<'ast> Visit<'ast> for Walker {
 
     fn visit_item_mod(&mut self, module: &'ast ItemMod) {
         let name = module.ident.to_string();
+        self.collected.modules.insert(name.clone());
         let dir = self.dirs.last().cloned().unwrap_or_default();
         match &module.content {
             Some((_, items)) => {
@@ -1194,15 +1192,14 @@ impl<'ast> Visit<'ast> for Walker {
         }
         let mut names = Vec::new();
         use_names(&item.tree, None, None, &mut names);
-        for (name, local) in names {
-            if !local {
-                // From another crate, or a path the lint cannot place.
-                self.collected.imports.insert((
-                    self.file.clone(),
-                    self.module.clone(),
-                    format!("{FOREIGN}{name}"),
-                ));
-            }
+        for (name, root) in names {
+            self.collected.uses.insert((
+                self.file.clone(),
+                self.module.clone(),
+                name.clone(),
+                root,
+                self.blocks > 0,
+            ));
             // A glob inside a block shadows the module's items there.
             let name = if name == "*" && self.blocks > 0 {
                 BLOCK_GLOB.to_owned()
@@ -2453,6 +2450,42 @@ mod tests {
         // A glob inside a function body shadows the module's macros there.
         let local = macro_errors("macro-block-glob", "fn g() {\n    use ext::*;\n}", "");
         assert_dynamic(&local);
+    }
+
+    #[test]
+    fn a_macro_a_module_re_exports_from_another_crate_is_dynamic() {
+        // `real` re-exports a macro of another crate under the name of the
+        // decoy; the caller imports it from `real`, by a crate path.
+        let named = macro_errors(
+            "macro-reexport",
+            "use crate::real::pred;",
+            "pub(crate) use ext::pred;\n",
+        );
+        assert_dynamic(&named);
+        // The same through a glob that `real` re-exports, imported by name
+        // or by glob.
+        for (name, head) in [
+            ("macro-reexport-glob-named", "use crate::real::pred;"),
+            ("macro-reexport-glob-glob", "use crate::real::*;"),
+        ] {
+            let errors = macro_errors(name, head, "pub(crate) use ext::*;\n");
+            assert_dynamic(&errors);
+        }
+        // A glob from another crate that is private to a block re-exports
+        // nothing: a crate-path import of the decoy still expands it.
+        let block = macro_errors(
+            "macro-reexport-block",
+            "use crate::decoy::pred;",
+            "fn g() {\n    use ext::*;\n}\n",
+        );
+        assert!(block.is_empty(), "{block:?}");
+        // A glob of a module of this crate is not another crate's.
+        let local = macro_errors(
+            "macro-reexport-local",
+            "use crate::real::*;",
+            "pub(crate) use crate::decoy::*;\n",
+        );
+        assert!(local.is_empty(), "{local:?}");
     }
 
     #[test]
