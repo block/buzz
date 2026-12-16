@@ -235,7 +235,6 @@ impl Backfill for UserMentionsIndex {
 
 /// Defer until the activation marker is committed.
 async fn require_activation(conn: &mut PgConnection) -> StepResult<()> {
-    // scope-lint: fleet: the marker table is deployment-global
     let activated: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_mentions_activation)")
             .fetch_one(conn)
