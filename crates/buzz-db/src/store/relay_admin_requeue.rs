@@ -183,6 +183,7 @@ impl Db {
 
     /// The next page of movable rows after `cursor`.
     async fn read_candidates(&self, cursor: Option<RequeueCursor>) -> Result<Vec<LegacyRow>> {
+        // scope-lint: manual: relay_admin_outbox has no community_id; it is the retired operator-global queue, read by id or by page
         let rows = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT o.id, o.action_id, o.task_type, o.payload, o.dedup_key, o.created_at, \
                     (SELECT a.report_community_id FROM relay_admin_actions a \
@@ -227,6 +228,7 @@ impl Db {
         // Lock the row and read its state under the lock: another pod may have
         // leased, failed or finished it since the candidates were read, and a
         // retry it scheduled must not be undone by an older reading.
+        // scope-lint: manual: relay_admin_outbox has no community_id; it is the retired operator-global queue, read by id or by page
         let locked: Option<(i32, Option<DateTime<Utc>>)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT attempt_count, retry_after FROM relay_admin_outbox \
              WHERE id = $1 AND {MOVABLE} FOR UPDATE SKIP LOCKED"
@@ -268,6 +270,7 @@ impl Db {
 
     /// Mark a row that cannot be requeued failed, so passes stop picking it.
     async fn fail_legacy_row(&self, id: Uuid, reason: &str) -> Result<()> {
+        // scope-lint: manual: relay_admin_outbox has no community_id; it is the retired operator-global queue, read by id or by page
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE relay_admin_outbox \
              SET state = 'failed', error_message = $2, updated_at = now() \
@@ -836,9 +839,19 @@ mod postgres_tests {
             .await
             .expect("rename the actions table");
         let (id, _) = insert_legacy(&fx, Legacy::pending("reporter_notice")).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!looped.is_finished(), "the loop keeps running");
+
+        // With the actions table missing, a pass fails with an undefined-table
+        // error that is not the legacy table being gone.
+        let failed = fx
+            .db
+            .requeue_legacy_admin_outbox(Scope::Fleet, &mut None)
+            .await;
+        assert!(
+            matches!(&failed, Err(error) if is_missing_table(error)),
+            "a pass must fail with a missing-table error: {failed:?}"
+        );
         assert!(legacy_state(&fx, id).await.is_some());
+        assert!(!looped.is_finished(), "the loop keeps running");
 
         sqlx::query("ALTER TABLE relay_admin_actions_moved RENAME TO relay_admin_actions")
             .execute(&fx.db.pool)
