@@ -37,6 +37,9 @@ async fn sign(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Va
         .custom_created_at(Timestamp::from_secs(
             request["created_at"].as_u64().unwrap(),
         ));
+    if let Some(recipient) = request["dm_recipient"].as_str() {
+        event = event.tag(Tag::parse(["dm-recipient", recipient]).unwrap());
+    }
     if let Some(data) = post["message_data_json"].as_str() {
         event = event.tag(Tag::parse([MESSAGE_DATA_TAG, data]).unwrap());
     }

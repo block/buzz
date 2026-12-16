@@ -139,6 +139,9 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
             "channel_expr",
             "required when delivery_mode is caller_selects_channel",
         ),
+        Ok(ApplyOutcome::InvalidRoutingExpression(field, message)) => {
+            invalid_expression(field, message)
+        }
         Ok(ApplyOutcome::MissingSecret) => error(StatusCode::BAD_REQUEST, "secret_required"),
         Err(e) => store_error(e),
     }

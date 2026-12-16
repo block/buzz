@@ -4611,6 +4611,9 @@ async fn ingest_event_in_mode(
             .map_err(|e| {
                 error!(event_id = %event_id_hex, "DM message write failed: {e}");
                 match e.downcast_ref::<buzz_db::DbError>() {
+                    Some(buzz_db::DbError::DmRecipientMismatch) => {
+                        IngestError::Rejected("forbidden: DM recipient unavailable".into())
+                    }
                     Some(db) => {
                         IngestError::Internal(format!("error: database error: {}", db.kind()))
                     }
@@ -4633,6 +4636,9 @@ async fn ingest_event_in_mode(
             Ok(result) => result,
             Err(e) => {
                 return Err(match e {
+                    buzz_db::DbError::DmRecipientMismatch => {
+                        IngestError::Rejected("forbidden: DM recipient unavailable".into())
+                    }
                     buzz_db::DbError::AuthEventRejected => {
                         IngestError::Rejected("invalid: AUTH events cannot be stored".into())
                     }

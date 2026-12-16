@@ -45,6 +45,7 @@ fn memory_state() -> AppState {
             SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap(),
         ),
         user_management: None,
+        dm_communities: Default::default(),
         intake: IntakeLimits {
             max_body_bytes: 1024,
             timestamp_tolerance_seconds: 30,

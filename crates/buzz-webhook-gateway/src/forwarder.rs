@@ -247,7 +247,7 @@ impl Sender {
             let error = "signed event could not be journaled under this claim".into();
             return self.retry_or_fail(message, None, error, None);
         }
-        if message.caller_selected {
+        if message.caller_selected && message.dm_recipient.is_none() {
             if let Err(outcome) = self
                 .ensure_membership(message, &events, pubkey, &author)
                 .await

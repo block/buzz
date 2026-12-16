@@ -17,6 +17,7 @@ fn t0() -> DateTime<Utc> {
 fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
     ClaimedMessage {
         caller_selected: false,
+        dm_recipient: None,
         signed_event: None,
         required_author: None,
         follow_up: None,
@@ -732,6 +733,7 @@ async fn a_slow_attempt_is_requeued_before_the_claim_expires() {
 }
 
 mod caller_routing;
+mod dm_routing;
 
 mod registered_subscriptions;
 

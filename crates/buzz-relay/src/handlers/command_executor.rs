@@ -378,6 +378,9 @@ fn compute_definition_hash(json_str: &str) -> Vec<u8> {
 /// Map a DM write's refusal to the client's error.
 fn dm_write_error(e: DbError) -> IngestError {
     match e {
+        DbError::DmRecipientMismatch => {
+            IngestError::Rejected("forbidden: DM recipient unavailable".into())
+        }
         DbError::AccessDenied(m) => IngestError::Rejected(format!("forbidden: {m}")),
         DbError::InvalidData(m) => IngestError::Rejected(format!("invalid: {m}")),
         DbError::ChannelNotFound(_) => IngestError::Rejected("invalid: DM not found".into()),
@@ -593,6 +596,20 @@ async fn handle_dm_open(
         ));
     }
 
+    let guarded_recipient = buzz_core::dm_recipient::recipient(event)
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    if let Some(recipient) = guarded_recipient {
+        if include_history
+            || others.len() != 1
+            || others[0].as_slice() != recipient.as_bytes()
+            || recipient == state.relay_keypair.public_key()
+        {
+            return Err(IngestError::Rejected(
+                "invalid: DM recipient mismatch".into(),
+            ));
+        }
+    }
+
     // 2. The relay's moderation DM stays two-party. At most 9 people, the
     //    caller included; agents do not count. Only people share a DM's
     //    history.
@@ -621,7 +638,8 @@ async fn handle_dm_open(
     }
 
     // Persist the command event (idempotency) — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await? {
+    let mut tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await?
+    {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -639,17 +657,21 @@ async fn handle_dm_open(
     //    agents join a reopened DM: someone who left is not added back.
     let all_refs: Vec<&[u8]> = all_bytes.iter().map(|b| b.as_slice()).collect();
     let policy = agent_add_policy(&self_bytes);
-    let (channel, was_created) = state
-        .db
-        .open_dm(
-            Scope::Home(tenant.community()),
-            &all_refs,
-            &self_bytes,
-            include_history,
-            &policy,
-        )
-        .await
-        .map_err(dm_write_error)?;
+    let (channel, was_created) = if let Some(recipient) = guarded_recipient {
+        buzz_db::dm::open_recipient_dm(&mut tx, *auth.pubkey(), recipient, &policy).await
+    } else {
+        state
+            .db
+            .open_dm(
+                Scope::Home(tenant.community()),
+                &all_refs,
+                &self_bytes,
+                include_history,
+                &policy,
+            )
+            .await
+    }
+    .map_err(dm_write_error)?;
     let added = if was_created || !include_history {
         Vec::new()
     } else {
@@ -657,7 +679,7 @@ async fn handle_dm_open(
         grow_with_agents(tenant, state, channel.id, &self_bytes, &named_agents).await?
     };
 
-    // Finalize the idempotency record after the separate mutation succeeds.
+    // Commit the command before announcing its result.
     tx.commit()
         .await
         .map_err(|e| IngestError::Internal(format!("error: commit transaction: {e}")))?;
@@ -684,17 +706,14 @@ async fn handle_dm_open(
         announce_dm_additions(tenant, state, channel.id, &self_bytes, &added).await;
     }
 
-    // 5. Return response
+    let mut response = serde_json::json!({ "channel_id": channel.id, "created": was_created });
+    if let Some(recipient) = guarded_recipient {
+        response["dm_recipient"] = serde_json::json!(recipient);
+    }
     Ok(IngestResult {
         event_id: event.id.to_hex(),
         accepted: true,
-        message: format!(
-            "response:{}",
-            serde_json::json!({
-                "channel_id": channel.id.to_string(),
-                "created": was_created,
-            })
-        ),
+        message: format!("response:{response}"),
     })
 }
 
