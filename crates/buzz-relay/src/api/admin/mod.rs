@@ -1363,6 +1363,7 @@ async fn untimeout_member(
             &target_bytes,
             &principal.pubkey,
             actor_authority,
+            None,
         )
         .await?;
     if !lifted {

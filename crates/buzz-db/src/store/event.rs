@@ -3511,10 +3511,37 @@ impl Db {
         targets: &[crate::event::DeletionTarget<'_>],
         relay_signer: &nostr::Keys,
     ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
-        let (community, channel_id) = scope.channel_or_home_key()?;
+        self.insert_deletion_event_with_audit(
+            scope,
+            event,
+            thread_meta,
+            targets,
+            relay_signer,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`Db::insert_deletion_event`] that also records `audit` in
+    /// `moderation_actions` in the same commit when the deletion is newly
+    /// stored, so a moderator's removal is never left unattributed.
+    #[allow(clippy::too_many_arguments)]
+    #[datastore_span(name = "insert_deletion_event_with_audit", system = "postgresql")]
+    pub async fn insert_deletion_event_with_audit(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+        targets: &[crate::event::DeletionTarget<'_>],
+        relay_signer: &nostr::Keys,
+        audit: Option<crate::moderation::NewAction<'_>>,
+        standing: Option<&crate::relay_members::StandingCheck<'_>>,
+    ) -> Result<(StoredEvent, bool, Vec<bool>, Vec<StoredEvent>)> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            crate::WriteScope::channel_or_home(community, channel_id),
+            crate::WriteScope::channel_or_home(community_id, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3528,6 +3555,9 @@ impl Db {
         .await?;
         if inserted {
             crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+            if let Some(audit) = audit {
+                crate::moderation::insert_action_on(tx.conn(), community_id, audit).await?;
+            }
         }
         let mut deleted = Vec::with_capacity(targets.len());
         let mut messages = Vec::new();
@@ -3546,6 +3576,28 @@ impl Db {
         }
         let pin_lists =
             crate::pins::unpin_deleted_messages(&mut tx, &messages, relay_signer).await?;
+        if let Some(check) = standing {
+            // After the deletion's own writes, in the order every writer
+            // takes them: target and thread rows, the pin list, then the
+            // channel's TTL lock and the row the commit-time refresh updates,
+            // and the membership list last, as roster writers and settings
+            // edits do. Lock archived expiring rows too, since an unarchive
+            // can make the row eligible for refresh before commit. Permanent
+            // channels never need a row lock while the shared TTL lock is held.
+            if let Some(channel_id) = channel_id {
+                crate::channel_members::lock_channel_ttl_shared_in_transaction(&mut tx, channel_id)
+                    .await?;
+                sqlx::query(
+                    "SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
+                     AND ttl_seconds IS NOT NULL AND deleted_at IS NULL FOR NO KEY UPDATE",
+                )
+                .bind(community_id.as_uuid())
+                .bind(channel_id)
+                .execute(tx.conn())
+                .await?;
+            }
+            crate::relay_members::require_standing_on(tx.conn(), community_id, check).await?;
+        }
         tx.commit().await?;
         Ok((stored, inserted, deleted, pin_lists))
     }

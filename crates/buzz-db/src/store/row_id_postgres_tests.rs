@@ -182,7 +182,8 @@ async fn moderation_writers_bind_uuid_v7_ids() {
         f.community,
         &target,
         &actor,
-        "community"
+        "community",
+        None,
     )
     .await
     .expect("untimeout"));

@@ -7,7 +7,7 @@
 
 use buzz_core::channel::MAX_CHANNEL_PINS;
 use buzz_core::kind::{KIND_CHANNEL_PINS, KIND_PIN_MESSAGE, KIND_UNPIN_MESSAGE, PINNABLE_KINDS};
-use buzz_core::StoredEvent;
+use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -58,6 +58,17 @@ pub struct PinCommandWrite {
 
 /// Take the replacement lock of `channel_id`'s pin list, then read the pinned
 /// message IDs behind it, newest pin first.
+/// The advisory-lock key of `channel_id`'s pin list, which pin commands and
+/// message deletions hold until they commit.
+pub fn pin_list_lock_key(community: CommunityId, channel_id: Uuid, relay_pubkey: &[u8]) -> i64 {
+    crate::replaceable::event_replacement_lock_key(
+        community,
+        KIND_CHANNEL_PINS as i32,
+        relay_pubkey,
+        Some(channel_id.as_bytes().as_slice()),
+    )
+}
+
 async fn lock_pins(
     tx: &mut CommunityTx,
     channel_id: Uuid,

@@ -529,6 +529,108 @@ pub async fn update_relay_member_role(
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
+/// `actor`'s community role and grants, read on `tx` under the membership
+/// list lock: a grant change, demotion or removal either commits first and is
+/// seen here, or waits until `tx` commits. Like every roster writer's, the
+/// list lock must be the last lock `tx` takes, so call this after the
+/// transaction's other writes.
+pub(crate) async fn community_authority_at_commit(
+    tx: &mut crate::CommunityTx,
+    relay_pubkey: &[u8],
+    actor: &[u8],
+) -> Result<buzz_core::community::CommunityAuthority> {
+    let community = tx.community();
+    observability::observe_event_lock(
+        observability::LockType::Membership,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        lock_membership_list(tx.conn(), community, relay_pubkey),
+    )
+    .await?;
+    let row = sqlx::query(
+        "SELECT role, grants FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(hex::encode(actor))
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(match row {
+        Some(row) => {
+            let role: String = row.try_get("role")?;
+            let grants: Vec<String> = row.try_get("grants")?;
+            buzz_core::community::CommunityAuthority::new(Some(&role), &grants)
+        }
+        None => buzz_core::community::CommunityAuthority::default(),
+    })
+}
+
+/// A moderation write's authority, rechecked in the write's transaction under
+/// the membership-list lock every roster change takes before it commits
+/// ([`lock_membership_list`]). A grant change, role change, admission or
+/// removal therefore commits before the recheck and is judged by it, or waits
+/// until the write has committed. The recheck takes no row locks, so it cannot
+/// deadlock with a writer that holds roster rows.
+pub struct StandingCheck<'a> {
+    /// The member taking the action.
+    pub actor: &'a [u8],
+    /// The member the action applies to.
+    pub target: &'a [u8],
+    /// The relay's signing pubkey, which keys the membership-list lock.
+    pub relay_pubkey: &'a [u8],
+    /// Whether the actor, with the target's standing, may still act.
+    pub allows: &'a (dyn Fn(
+        &buzz_core::community::CommunityAuthority,
+        &buzz_core::community::CommunityAuthority,
+    ) -> bool
+             + Send
+             + Sync),
+}
+
+/// Takes the membership-list lock, reads both standings of `check`, and fails
+/// with [`DbError::AccessDenied`] when they no longer allow the action. A
+/// pubkey with no row has no authority.
+pub(crate) async fn require_standing_on(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    check: &StandingCheck<'_>,
+) -> Result<()> {
+    observability::observe_event_lock(
+        observability::LockType::Membership,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        lock_membership_list(&mut *conn, community, check.relay_pubkey),
+    )
+    .await?;
+    let actor = hex::encode(check.actor);
+    let target = hex::encode(check.target);
+    let rows = sqlx::query(
+        "SELECT pubkey, role, grants FROM relay_members \
+         WHERE community_id = $1 AND pubkey = ANY($2)",
+    )
+    .bind(community.as_uuid())
+    .bind([actor.clone(), target.clone()])
+    .fetch_all(&mut *conn)
+    .await?;
+    let authority = |pubkey: &str| -> Result<buzz_core::community::CommunityAuthority> {
+        for row in &rows {
+            if row.try_get::<String, _>("pubkey")? == pubkey {
+                let role: String = row.try_get("role")?;
+                let grants: Vec<String> = row.try_get("grants")?;
+                return Ok(buzz_core::community::CommunityAuthority::new(
+                    Some(&role),
+                    &grants,
+                ));
+            }
+        }
+        Ok(buzz_core::community::CommunityAuthority::default())
+    };
+    if (check.allows)(&authority(&actor)?, &authority(&target)?) {
+        Ok(())
+    } else {
+        Err(DbError::AccessDenied(
+            "moderation authority changed before the action committed".into(),
+        ))
+    }
+}
+
 /// The outcome of [`set_relay_member_grant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantResult {
@@ -1271,7 +1373,7 @@ pub(crate) async fn newest_membership_list_created_at(
 
 /// Take the community's membership list locks, in order: the community-wide
 /// lock, then the per-key lock. One statement, so one observed acquisition.
-pub(crate) async fn lock_membership_list(
+pub async fn lock_membership_list(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     signer_pubkey: &[u8],
