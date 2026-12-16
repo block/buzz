@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 // =============================================================================
-// schema-plan.mjs — review the plan pg-sprite makes for a change to schema/
+// schema-plan.mjs — review the plan pg-sprite makes for a schema change
 // =============================================================================
-// The schema plan workflow runs
+// The pg-sprite plan job in ci.yml runs, for each declarative schema
+// directory (schema/ and each gateway's),
 //
-//   pg-sprite diff --source-dir <base>/schema --target-dir schema --json
+//   pg-sprite diff --source-dir base/<dir> --target-dir <dir> --json
 //
 // which loads the base branch's schema into a scratch PostgreSQL and plans,
 // file by file, what it would run to reach this branch's schema. This script
-// reads that report, writes the plan to the job summary, and annotates each
+// reads those reports, writes the plan to the job summary, and annotates each
 // file that needs attention:
 //
 //   error    the change breaks docs/database.md, or the run itself failed.
 //            Rule 6: a change that rewrites a table (pg-sprite's background
-//            copy route), and a refusal pg-sprite will never lift.
+//            copy route, whether or not pg-sprite can run it yet), a change
+//            that blocks writes as written and has no online form pg-sprite
+//            can run, and a refusal pg-sprite will never lift.
 //   warning  the change is allowed but needs a reviewed step of its own:
 //            a drop (a contract step under Rule 5), a table removed from
 //            schema/ (the plan drops nothing for it), a change pg-sprite
@@ -23,9 +26,9 @@
 // Rules 1, 2 and 4 (no triggers, functions or foreign keys, and the schema/
 // layout) are `just migration-lint`'s job, so this script does not repeat
 // them. Anything it does not recognize fails the check: a new pg-sprite
-// route, outcome or refusal class needs a decision here first.
+// route, disposition, outcome or refusal class needs a decision here first.
 //
-// Usage: node scripts/schema-plan.mjs <report.json> <pg-sprite exit code>
+// Usage: node scripts/schema-plan.mjs <report.json> <pg-sprite exit code>...
 // =============================================================================
 
 import { appendFileSync, readFileSync } from "node:fs";
@@ -51,7 +54,7 @@ const REFUSAL_CLASSES = {
   environmental: "error",
   // pg-sprite found its own state incoherent.
   "invariant-violation": "error",
-  // A rule this check turned on refused the change, such as no foreign keys.
+  // A project rule passed to pg-sprite refused the change.
   "project-rule": "error",
 };
 
@@ -65,6 +68,20 @@ const OWNERS = {
 
 const KNOWN_OUTCOMES = new Set(["changes", "no_changes", "refused", "error"]);
 const KNOWN_ROUTES = new Set(["native", "copy-and-swap", "refuse"]);
+
+// What pg-sprite would do with each statement. Only `execute` runs: pg-sprite
+// exits 2 when any statement carries another, and its plan-report contract
+// says a consumer refuses a disposition it does not know.
+//
+//   rewrite-required  blocks writes as written, and pg-sprite built no
+//                     online form; `guidance` names the manual steps.
+//   unavailable       routed to the copy-and-swap rewrite, which pg-sprite
+//                     cannot run for this operation yet.
+//   refuse            refused; `class` says whether pg-sprite will lift it.
+const KNOWN_DISPOSITIONS = new Set(["execute", "rewrite-required", "unavailable", "refuse"]);
+
+// Where pg-sprite documents each `guidance` code, by its heading's anchor.
+const GUIDANCE_DOCS = "https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md";
 
 // reviewReport classifies a parsed pg-sprite directory report. `root` is the
 // checkout the report's paths are made relative to. Each finding carries a
@@ -110,14 +127,29 @@ export function reviewReport(report, { exitCode, root }) {
 
     let refusedStatements = 0;
     for (const statement of result.statements) {
+      const what = `\`${statement.kind}\` on \`${target}\``;
+      if (statement.disposition !== "execute") {
+        refusedStatements++;
+      }
       if (!KNOWN_ROUTES.has(statement.route)) {
-        fail(file, "Unknown to this check", `pg-sprite chose route "${statement.route}" for \`${statement.kind}\` on \`${target}\`, which this check does not know.`);
+        fail(file, "Unknown to this check", `pg-sprite chose route "${statement.route}" for ${what}, which this check does not know.`);
+        continue;
+      }
+      if (!KNOWN_DISPOSITIONS.has(statement.disposition)) {
+        fail(file, "Unknown to this check", `pg-sprite gave ${what} disposition "${statement.disposition}", which this check does not know.`);
         continue;
       }
       review.rows.push({ file, ...verdict(statement) });
       if (isRefused(statement)) {
-        refusedStatements++;
-        refusal(file, statement, `\`${statement.kind}\` on \`${target}\``, fail, warn);
+        refusal(file, statement, what, fail, warn);
+        continue;
+      }
+      if (statement.disposition === "rewrite-required") {
+        fail(file, "Rule 6: blocks writes as written", `${capitalize(what)} blocks writes while it runs, and pg-sprite has no online form it can run instead. ${manualSteps(statement.guidance)}`);
+        continue;
+      }
+      if (statement.disposition === "unavailable") {
+        fail(file, "Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`, and pg-sprite cannot run it online yet. Use the expand and contract steps in docs/database.md instead.`);
         continue;
       }
       if (statement.route === "copy-and-swap") {
@@ -142,18 +174,27 @@ export function reviewReport(report, { exitCode, root }) {
     fail(null, "Plan incomplete", "pg-sprite exited 2, which means it refused a file, and the plan names no refused file. Its log is in the \"Plan\" step.");
   }
 
+  const directory = report.directory ? path.relative(root, path.resolve(root, report.directory)) : "schema";
   for (const object of report.source_only ?? []) {
-    warn(null, "Removed from schema/", `\`${object}\` is gone from schema/, and the plan drops nothing for it. Drop it in a contract step of its own (Rule 5).`);
+    warn(null, `Removed from ${directory}/`, `\`${object}\` is gone from ${directory}/, and the plan drops nothing for it. Drop it in a contract step of its own (Rule 5).`);
   }
   return review;
 }
 
 // isRefused says whether pg-sprite refused a planned statement. A statement
 // refused by its route says so in both fields. One refused by a plan-level
-// rule, such as a foreign key under --refuse-foreign-keys, keeps the route it
-// would have run on and sets only the disposition.
+// rule keeps the route it would have run on and sets only the disposition.
 function isRefused(statement) {
   return statement.route === "refuse" || statement.disposition === "refuse";
+}
+
+// manualSteps points a rewrite-required statement at the steps pg-sprite
+// names for it.
+function manualSteps(guidance) {
+  if (!guidance) {
+    return "Split it into online steps by hand.";
+  }
+  return `Split it into the online steps pg-sprite calls \`${guidance}\`: ${GUIDANCE_DOCS}#${guidance}`;
 }
 
 // refusal records a refused statement or file by its refusal class.
@@ -175,10 +216,6 @@ function refusal(file, verdict, what, fail, warn) {
       fail(file, "pg-sprite never runs this form", `Write ${what} in a form pg-sprite can run online (\`${verdict.reason}\`).${detail}`);
       return;
     case "project-rule":
-      if (verdict.reason === "foreign-key-refused") {
-        fail(file, "Rule 2: no foreign keys", `${capitalize(what)} adds a foreign key. Remove it and check the reference in the application transaction instead.`);
-        return;
-      }
       fail(file, "Buzz schema rule", `A Buzz schema rule refused ${what} (\`${verdict.reason}\`).${detail}`);
       return;
     default:
@@ -215,7 +252,10 @@ function verdict(statement) {
   if (isRefused(statement)) {
     return { sql: statement.sql, verdict: "Refused", why: `\`${statement.reason}\``, exec: [] };
   }
-  if (statement.route === "copy-and-swap") {
+  if (statement.disposition === "rewrite-required") {
+    return { sql: statement.sql, verdict: "Blocks as written", why, exec: [] };
+  }
+  if (statement.route === "copy-and-swap" || statement.disposition === "unavailable") {
     return { sql: statement.sql, verdict: "Rewrites the table", why, exec: [] };
   }
   if (statement.destructive) {
@@ -254,6 +294,17 @@ function sentence(text) {
   return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
 }
 
+// mergeReviews combines the reviews of several schema directories into one,
+// so the summary has one result line for the whole change.
+export function mergeReviews(reviews) {
+  return {
+    errors: reviews.flatMap((r) => r.errors),
+    warnings: reviews.flatMap((r) => r.warnings),
+    rows: reviews.flatMap((r) => r.rows),
+    serverVersion: reviews.find((r) => r.serverVersion)?.serverVersion ?? null,
+  };
+}
+
 // renderSummary is the job summary's markdown. It leads with the result and
 // what needs a reviewer's attention, then lists every planned statement.
 // `context` names the pg-sprite version and the base branch for the header.
@@ -262,7 +313,7 @@ export function renderSummary(review, context = {}) {
   const header = [
     context.pgSpriteVersion ? `pg-sprite ${context.pgSpriteVersion}` : "pg-sprite",
     review.serverVersion ? `PostgreSQL ${review.serverVersion}` : null,
-    context.baseRef ? `planned from \`schema/\` on \`${context.baseRef}\`` : "planned from the base branch's `schema/`",
+    context.baseRef ? `planned from \`${context.baseRef}\`` : "planned from the base branch",
     "plan only, nothing ran",
   ].filter(Boolean);
   lines.push(header.join(" · "), "");
@@ -319,7 +370,7 @@ function banner({ errors, warnings, rows }) {
   if (rows.length === 0) {
     return ["✅ **No database change.** pg-sprite plans nothing for this PR."];
   }
-  return [`✅ **Every statement runs online.** ${count(rows.length, "statement", "statements")}, all allowed by docs/database.md.`];
+  return [`✅ **Every statement runs online.** ${count(rows.length, "statement", "statements")} planned.`];
 }
 
 // cellCode is inline code that survives a table cell: a pipe would end the
@@ -354,19 +405,18 @@ function escapeProperty(value) {
   return escapeData(value).replaceAll(":", "%3A").replaceAll(",", "%2C");
 }
 
+// main reviews one report per schema directory, each given as the report's
+// path followed by the exit code pg-sprite printed it with.
 function main(argv) {
-  if (argv.length !== 2 || !/^\d+$/.test(argv[1])) {
-    console.error("usage: node scripts/schema-plan.mjs <report.json> <pg-sprite exit code>");
+  const pairs = [];
+  for (let i = 0; i + 1 < argv.length; i += 2) {
+    pairs.push([argv[i], argv[i + 1]]);
+  }
+  if (argv.length === 0 || argv.length % 2 !== 0 || pairs.some(([, exit]) => !/^\d+$/.test(exit))) {
+    console.error("usage: node scripts/schema-plan.mjs <report.json> <pg-sprite exit code>...");
     return 2;
   }
-  const [reportPath, exit] = argv;
-  let report = null;
-  try {
-    report = JSON.parse(readFileSync(reportPath, "utf8"));
-  } catch (err) {
-    console.error(`read ${reportPath}: ${err.message}`);
-  }
-  const review = reviewReport(report, { exitCode: Number(exit), root: process.cwd() });
+  const review = mergeReviews(pairs.map(([reportPath, exit]) => reviewReport(readReport(reportPath), { exitCode: Number(exit), root: process.cwd() })));
   const summary = renderSummary(review, {
     pgSpriteVersion: process.env.PG_SPRITE_VERSION,
     baseRef: process.env.GITHUB_BASE_REF,
@@ -380,6 +430,17 @@ function main(argv) {
     console.log(line);
   }
   return review.errors.length > 0 ? 1 : 0;
+}
+
+// readReport parses a report, or returns null for one that is missing or
+// malformed, which the review fails as "No plan".
+function readReport(reportPath) {
+  try {
+    return JSON.parse(readFileSync(reportPath, "utf8"));
+  } catch (err) {
+    console.error(`read ${reportPath}: ${err.message}`);
+    return null;
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

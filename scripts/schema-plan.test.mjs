@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { annotations, renderSummary, reviewReport } from "./schema-plan.mjs";
+import { annotations, mergeReviews, renderSummary, reviewReport } from "./schema-plan.mjs";
 
 const root = "/work/buzz";
 const script = path.join(import.meta.dirname, "schema-plan.mjs");
@@ -20,7 +20,7 @@ function tableFile(name, statements, advisories = []) {
   return {
     path: `${root}/schema/tables/public/${name}.sql`,
     kind: "table",
-    outcome: statements.some((s) => s.route === "refuse") ? "refused" : statements.length ? "changes" : "no_changes",
+    outcome: statements.some((s) => s.disposition !== "execute") ? "refused" : statements.length ? "changes" : "no_changes",
     result: { schema: "public", table: name, statements, advisories },
   };
 }
@@ -30,6 +30,7 @@ const addColumn = {
   kind: "add-column",
   destructive: false,
   route: "native",
+  disposition: "execute",
   decisions: [{ operation: "ADD COLUMN slow_mode_seconds", route: "native", reason: "fast-default" }],
   exec_sql: ["ALTER TABLE public.channels ADD COLUMN slow_mode_seconds int DEFAULT 0 NOT NULL"],
 };
@@ -39,6 +40,7 @@ const addForeignKey = {
   kind: "add-foreign-key",
   destructive: false,
   route: "native",
+  disposition: "execute",
   decisions: [{ operation: "ADD CONSTRAINT fk", route: "native", reason: "safer-idiom" }],
   exec_sql: [
     "ALTER TABLE public.channel_members ADD CONSTRAINT fk FOREIGN KEY (channel_id) REFERENCES public.channels (id) NOT VALID",
@@ -52,6 +54,7 @@ const dropColumn = {
   drops: { kind: "column", name: "canvas", definition: "attnum 7: text" },
   destructive: true,
   route: "native",
+  disposition: "execute",
   decisions: [{ operation: "DROP COLUMN canvas", destructive: true, route: "native", reason: "metadata-only" }],
   exec_sql: ["ALTER TABLE public.channels DROP canvas"],
 };
@@ -61,6 +64,7 @@ const retype = {
   kind: "alter-type",
   destructive: false,
   route: "copy-and-swap",
+  disposition: "execute",
   decisions: [{ operation: "ALTER COLUMN max_members TYPE int8", route: "copy-and-swap", reason: "type-rewrite" }],
 };
 
@@ -97,7 +101,7 @@ test("a PR that changes nothing passes with an empty plan", () => {
   const got = review(report([tableFile("channels", [])], { summary: { files: 1, no_changes: 1 } }));
   assert.deepEqual(got, { errors: [], warnings: [], rows: [], serverVersion: null });
   const summary = renderSummary(got, { pgSpriteVersion: "v0.5.11", baseRef: "main" });
-  assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.11 · planned from `schema\/` on `main` · plan only, nothing ran\n/);
+  assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.11 · planned from `main` · plan only, nothing ran\n/);
   assert.match(summary, /\n✅ \*\*No database change\.\*\*/);
   assert.doesNotMatch(summary, /### Plan/);
 });
@@ -116,7 +120,7 @@ test("an online change passes and is shown as written", () => {
     },
   ]);
   const summary = renderSummary(got);
-  assert.match(summary, /\n✅ \*\*Every statement runs online\.\*\* 1 statement, all allowed by docs\/database\.md\./);
+  assert.match(summary, /\n✅ \*\*Every statement runs online\.\*\* 1 statement planned\.\n/);
   assert.match(
     summary,
     /\| `tables\/public\/channels\.sql` \| `ALTER TABLE public\.channels ADD COLUMN slow_mode_seconds int DEFAULT 0 NOT NULL` \| \*\*Online as written\*\*<br>PostgreSQL stores the default once: no row is rewritten\. \|/,
@@ -190,23 +194,51 @@ test("refusals pg-sprite will not lift fail the check", () => {
   }
 });
 
-test("a foreign key the run refuses fails the check with Rule 2", () => {
-  const statement = {
-    sql: "CREATE TABLE public.kids (id bigint PRIMARY KEY, parent_id bigint REFERENCES public.parents (id))",
-    kind: "create-table",
+test("a statement that blocks as written fails under Rule 6 and names pg-sprite's steps", () => {
+  const addUniqueColumn = {
+    sql: "ALTER TABLE public.channels ADD COLUMN slug text UNIQUE",
+    kind: "add-column",
     destructive: false,
     route: "native",
-    disposition: "refuse",
-    reason: "foreign-key-refused",
-    class: "project-rule",
+    disposition: "rewrite-required",
+    decisions: [{ operation: "ADD COLUMN slug", route: "native", reason: "safer-idiom" }],
+    guidance: "add-column-then-constraint",
   };
-  const got = review(report([{ ...tableFile("kids", [statement]), outcome: "refused" }]), 2);
+  const got = review(report([tableFile("channels", [addUniqueColumn])]), 2);
   assert.deepEqual(titled(got.errors), [[
-    "schema/tables/public/kids.sql",
-    "Rule 2: no foreign keys",
-    "`create-table` on `public.kids` adds a foreign key. Remove it and check the reference in the application transaction instead.",
+    "schema/tables/public/channels.sql",
+    "Rule 6: blocks writes as written",
+    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md#add-column-then-constraint",
   ]]);
   assert.deepEqual(got.warnings, []);
+  assert.deepEqual(got.rows[0], {
+    file: "schema/tables/public/channels.sql",
+    sql: addUniqueColumn.sql,
+    verdict: "Blocks as written",
+    why: "As written it blocks writes while it runs.",
+    exec: [],
+  });
+  const { guidance, ...noGuidance } = addUniqueColumn;
+  assert.match(review(report([tableFile("channels", [noGuidance])]), 2).errors[0].message, /Split it into online steps by hand\.$/);
+});
+
+test("a rewrite pg-sprite cannot run yet fails under Rule 6", () => {
+  const volatileDefault = {
+    sql: "ALTER TABLE public.channels ADD COLUMN joined timestamptz DEFAULT clock_timestamp()",
+    kind: "add-column",
+    destructive: false,
+    route: "copy-and-swap",
+    disposition: "unavailable",
+    decisions: [{ operation: "ADD COLUMN joined", route: "copy-and-swap", reason: "volatile-default" }],
+  };
+  const got = review(report([tableFile("channels", [volatileDefault])]), 2);
+  assert.deepEqual(titled(got.errors), [[
+    "schema/tables/public/channels.sql",
+    "Rule 6: rewrites the table",
+    "`ADD COLUMN joined` rewrites every row of `public.channels`, and pg-sprite cannot run it online yet. Use the expand and contract steps in docs/database.md instead.",
+  ]]);
+  assert.equal(got.rows[0].verdict, "Rewrites the table");
+  assert.equal(got.rows[0].why, "PostgreSQL computes the default for every row.");
 });
 
 test("a refused file with no refused statement fails closed", () => {
@@ -260,7 +292,15 @@ test("anything the check does not know fails it", () => {
   const unknownRoute = { ...addColumn, route: "teleport" };
   const unknownClass = { ...setExpression, class: "brand-new" };
   const unknownOutcome = { ...tableFile("channels", []), outcome: "maybe" };
+  const unknownDisposition = { ...addColumn, disposition: "later" };
+  const { disposition, ...noDisposition } = addColumn;
   assert.equal(review(report([tableFile("channels", [unknownRoute])])).errors.length, 1);
+  assert.deepEqual(titled(review(report([tableFile("channels", [unknownDisposition])]), 2).errors), [[
+    "schema/tables/public/channels.sql",
+    "Unknown to this check",
+    'pg-sprite gave `add-column` on `public.channels` disposition "later", which this check does not know.',
+  ]]);
+  assert.equal(review(report([tableFile("channels", [noDisposition])]), 2).errors.length, 1);
   assert.equal(review(report([tableFile("events", [unknownClass])]), 2).errors.length, 1);
   assert.equal(review(report([unknownOutcome])).errors.length, 1);
   assert.equal(review({ ...report([]), format_version: 2 }).errors.length, 1);
@@ -295,7 +335,37 @@ test("the command writes the summary and exits 1 on a failure", () => {
   assert.equal(run.status, 1, run.stderr);
   assert.match(run.stdout, /^::error file=schema\/tables\/public\/channels\.sql,title=Rule 6%3A rewrites the table::`ALTER COLUMN/m);
   assert.match(readFileSync(summaryPath, "utf8"), /### Fails the check/);
-  assert.match(readFileSync(summaryPath, "utf8"), /^pg-sprite v0\.5\.11 · planned from `schema\/` on `main` ·/m);
+  assert.match(readFileSync(summaryPath, "utf8"), /^pg-sprite v0\.5\.11 · planned from `main` ·/m);
+});
+
+test("the command reviews each schema directory's report in one summary", () => {
+  const gatewayRoot = `${root}/crates/buzz-push-gateway/schema`;
+  const gatewayFile = { ...tableFile("devices", [dropColumn]), path: `${gatewayRoot}/tables/public/devices.sql` };
+  const reports = [
+    [report([tableFile("channels", [addColumn])]), "0"],
+    [{ format_version: 1, directory: gatewayRoot, files: [gatewayFile] }, "0"],
+  ].map(([planned, exit], i) => {
+    const reportPath = path.join(dir, `plan-${i}.json`);
+    writeFileSync(reportPath, JSON.stringify(planned).replaceAll(root, dir));
+    return [reportPath, exit];
+  });
+  const env = { ...process.env };
+  delete env.GITHUB_STEP_SUMMARY;
+  const run = spawnSync(process.execPath, [script, ...reports.flat()], { cwd: dir, encoding: "utf8", env });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /\n⚠️ \*\*Passes with 1 warning\.\*\*/);
+  assert.match(run.stdout, /\| `tables\/public\/channels\.sql` \|/);
+  assert.match(run.stdout, /\| `crates\/buzz-push-gateway\/schema\/tables\/public\/devices\.sql` \|/);
+  assert.match(run.stdout, /^::warning file=crates\/buzz-push-gateway\/schema\/tables\/public\/devices\.sql,title=Drop needs a contract step::/m);
+  assert.equal(spawnSync(process.execPath, [script, reports[0][0]], { encoding: "utf8", env }).status, 2);
+});
+
+test("merged reviews keep every finding and the first server version", () => {
+  const merged = mergeReviews([
+    { errors: [{ title: "a" }], warnings: [], rows: [{ sql: "x" }], serverVersion: null },
+    { errors: [], warnings: [{ title: "b" }], rows: [{ sql: "y" }], serverVersion: "17.5" },
+  ]);
+  assert.deepEqual(merged, { errors: [{ title: "a" }], warnings: [{ title: "b" }], rows: [{ sql: "x" }, { sql: "y" }], serverVersion: "17.5" });
 });
 
 test("the command fails closed on a report it cannot read", () => {
