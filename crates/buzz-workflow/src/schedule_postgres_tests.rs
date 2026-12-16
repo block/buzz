@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_core::CommunityId;
-use buzz_db::workflow::WORKFLOW_SCHEDULE_KIND;
+use buzz_db::workflow::{
+    schedule_generation, ScheduledRunRequest, ScheduledRunStart, WORKFLOW_SCHEDULE_KIND,
+};
 use buzz_db::{Db, Scope};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -72,11 +74,12 @@ fn instant(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(Utc::now().timestamp() + secs, 0).expect("instant")
 }
 
-fn payload(id: Uuid, hash: &[u8], at: DateTime<Utc>) -> serde_json::Value {
+fn payload(id: Uuid, hash: &[u8], generation: &str, at: DateTime<Utc>) -> serde_json::Value {
     serde_json::json!({
         "workflow_id": id.to_string(),
         "scheduled_for": at.timestamp(),
         "definition_hash": hex::encode(hash),
+        "generation": generation,
     })
 }
 
@@ -109,9 +112,34 @@ impl Fixture {
         hash
     }
 
+    /// The creation generation of the stored workflow; empty when it has no row.
+    async fn generation(&self, id: Uuid) -> String {
+        let created: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT created_at FROM workflows WHERE community_id = $1 AND id = $2",
+        )
+        .bind(self.community.as_uuid())
+        .bind(id)
+        .fetch_optional(self.db.pool())
+        .await
+        .expect("generation");
+        created.map(schedule_generation).unwrap_or_default()
+    }
+
+    /// Fire the item of the stored workflow's current generation.
     async fn fire(&self, id: Uuid, hash: &[u8], at: DateTime<Utc>) -> ScheduleFire {
+        let generation = self.generation(id).await;
+        self.fire_generation(id, hash, &generation, at).await
+    }
+
+    async fn fire_generation(
+        &self,
+        id: Uuid,
+        hash: &[u8],
+        generation: &str,
+        at: DateTime<Utc>,
+    ) -> ScheduleFire {
         self.engine
-            .fire_schedule_item(self.community, &payload(id, hash, at))
+            .fire_schedule_item(self.community, &payload(id, hash, generation, at))
             .await
     }
 
@@ -124,8 +152,9 @@ impl Fixture {
     }
 
     async fn queued(&self, id: Uuid, hash: &[u8], at: DateTime<Utc>) -> bool {
+        let generation = self.generation(id).await;
         self.db
-            .schedule_item_exists(self.scope(), id, hash, at)
+            .schedule_item_exists(self.scope(), id, &generation, hash, at)
             .await
             .expect("item lookup")
     }
@@ -668,8 +697,8 @@ async fn the_sweep_queues_a_missing_item_once_and_fires_nothing() {
     assert_eq!(f.item_count(id).await, 0);
 
     let now = Utc::now();
-    f.engine.queue_missing_schedule_items(now).await;
-    f.engine.queue_missing_schedule_items(now).await;
+    f.engine.queue_missing_schedule_items(now, None, 500).await;
+    f.engine.queue_missing_schedule_items(now, None, 500).await;
     let next = next_fire_instant(&trigger_of(&trigger), now).expect("next");
     assert!(f.queued(id, &hash, next).await);
     assert_eq!(f.item_count(id).await, 1, "two passes queue one item");
@@ -688,10 +717,310 @@ async fn the_sweep_and_the_queue_agree_on_the_next_instant_after_a_fire() {
     let hash = f.store(id, "chain", &trigger, Some(due)).await;
     assert_eq!(f.fire(id, &hash, due).await, ScheduleFire::Done);
     // The sweep runs between the fire and the next instant.
-    f.engine.queue_missing_schedule_items(Utc::now()).await;
+    f.engine
+        .queue_missing_schedule_items(Utc::now(), None, 500)
+        .await;
     assert_eq!(
         f.item_count(id).await,
         2,
         "the fired item and one next item"
+    );
+}
+
+impl Fixture {
+    /// What the worker would hand `start_scheduled_run` for version `hash` of
+    /// the stored workflow, read now.
+    async fn request_for(&self, id: Uuid, hash: &[u8], at: DateTime<Utc>) -> OwnedRequest {
+        OwnedRequest {
+            workflow_id: id,
+            scheduled_for: at,
+            hash: hash.to_vec(),
+            generation: self.generation(id).await,
+            owner: self.owner.clone(),
+            channel: self.channel,
+            context: serde_json::json!({"channel_id": self.channel.to_string()}),
+        }
+    }
+
+    async fn start(&self, request: &OwnedRequest) -> ScheduledRunStart {
+        self.db
+            .start_scheduled_run(
+                self.scope(),
+                &ScheduledRunRequest {
+                    workflow_id: request.workflow_id,
+                    scheduled_for: request.scheduled_for,
+                    definition_hash: &request.hash,
+                    generation: &request.generation,
+                    owner_pubkey: &request.owner,
+                    channel_id: request.channel,
+                    trigger_context: &request.context,
+                },
+            )
+            .await
+            .expect("start run")
+    }
+}
+
+struct OwnedRequest {
+    workflow_id: Uuid,
+    scheduled_for: DateTime<Utc>,
+    hash: Vec<u8>,
+    generation: String,
+    owner: Vec<u8>,
+    channel: Uuid,
+    context: serde_json::Value,
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_edit_that_commits_after_the_lookup_cannot_fire_the_old_definition() {
+    let f = fixture().await;
+    let id = Uuid::new_v4();
+    let due = instant(-5);
+    let old = f.store(id, "edited", &cron("0 3 * * *"), Some(due)).await;
+    // The worker validated version A and now waits; an edit commits for the
+    // same boundary before it claims.
+    let request = f.request_for(id, &old, due).await;
+    let edited = f.store(id, "edited", &cron("0 4 * * *"), Some(due)).await;
+    assert_eq!(f.start(&request).await, ScheduledRunStart::Stale);
+    assert_eq!(f.runs(id).await, 0, "no run of the old definition");
+    assert!(
+        f.fire_instants(id).await.is_empty(),
+        "the stale attempt claimed nothing, so the new version owns the instant"
+    );
+    assert_eq!(f.fire(id, &edited, due).await, ScheduleFire::Done);
+    assert_eq!(f.runs(id).await, 1, "the new version fires the instant");
+
+    // A disable in between is the same.
+    let off = Uuid::new_v4();
+    let hash = f.store(off, "off", &cron("0 3 * * *"), Some(due)).await;
+    let request = f.request_for(off, &hash, due).await;
+    f.db.set_workflow_enabled(Scope::Community(f.community), off, false)
+        .await
+        .expect("disable");
+    assert_eq!(f.start(&request).await, ScheduledRunStart::Stale);
+    assert_eq!(f.runs(off).await, 0);
+    assert!(f.fire_instants(off).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_worker_waiting_on_a_row_lock_sees_the_edit_or_disable_that_commits_first() {
+    for disable in [false, true] {
+        let f = fixture().await;
+        let id = Uuid::new_v4();
+        let due = instant(-5);
+        let old = f.store(id, "locked", &cron("0 3 * * *"), Some(due)).await;
+        let generation = f.generation(id).await;
+
+        // An edit (or a disable) is in flight and holds the row.
+        let mut tx = f.db.pool().begin().await.expect("begin");
+        if disable {
+            sqlx::query("UPDATE workflows SET enabled = FALSE WHERE community_id = $1 AND id = $2")
+                .bind(f.community.as_uuid())
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .expect("disable");
+        } else {
+            sqlx::query(
+                "UPDATE workflows SET definition_hash = $3 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(f.community.as_uuid())
+            .bind(id)
+            .bind(vec![7_u8; 32])
+            .execute(&mut *tx)
+            .await
+            .expect("edit");
+        }
+        let engine = f.engine.clone();
+        let community = f.community;
+        let payload = payload(id, &old, &generation, due);
+        let worker =
+            tokio::spawn(async move { engine.fire_schedule_item(community, &payload).await });
+        // The worker read the old row, passed its checks and waits on the lock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.commit().await.expect("commit");
+        assert_eq!(worker.await.expect("worker"), ScheduleFire::Done);
+        assert_eq!(f.runs(id).await, 0, "disable={disable}: no stale run");
+        assert!(f.fire_instants(id).await.is_empty());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_run_insert_leaves_no_claim_and_the_retry_fires_once() {
+    let f = fixture().await;
+    let id = Uuid::new_v4();
+    let due = instant(-5);
+    let hash = f.store(id, "crash", &cron("0 3 * * *"), Some(due)).await;
+    sqlx::query(
+        "CREATE FUNCTION fail_run() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'run insert failed'; END $$",
+    )
+    .execute(f.db.pool())
+    .await
+    .expect("function");
+    sqlx::query(
+        "CREATE TRIGGER fail_run BEFORE INSERT ON workflow_runs \
+         FOR EACH ROW EXECUTE FUNCTION fail_run()",
+    )
+    .execute(f.db.pool())
+    .await
+    .expect("trigger");
+
+    assert!(matches!(
+        f.fire(id, &hash, due).await,
+        ScheduleFire::Retry(_)
+    ));
+    assert_eq!(f.runs(id).await, 0);
+    assert!(
+        f.fire_instants(id).await.is_empty(),
+        "the claim rolled back with the run"
+    );
+
+    sqlx::query("DROP TRIGGER fail_run ON workflow_runs")
+        .execute(f.db.pool())
+        .await
+        .expect("drop trigger");
+    assert_eq!(f.fire(id, &hash, due).await, ScheduleFire::Done);
+    assert_eq!(f.runs(id).await, 1, "the retry fires the instant");
+    assert_eq!(f.fire(id, &hash, due).await, ScheduleFire::Done);
+    assert_eq!(f.runs(id).await, 1, "and only once");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_recreated_workflow_does_not_run_off_the_old_rows_delayed_item() {
+    let f = fixture().await;
+    let id = Uuid::new_v4();
+    let trigger = cron("0 3 * * *");
+    let due = instant(-5);
+    let hash = f.store(id, "phoenix", &trigger, Some(due)).await;
+    let old_generation = f.generation(id).await;
+
+    f.db.delete_workflow_by_coordinate(
+        Scope::Community(f.community),
+        &f.owner,
+        &id.to_string(),
+        Utc::now().timestamp() + 10,
+    )
+    .await
+    .expect("delete");
+    // The same id and the same definition, back before its first instant.
+    let again = f.store(id, "phoenix", &trigger, Some(instant(3600))).await;
+    assert_eq!(hash, again, "identical definition");
+    assert_ne!(f.generation(id).await, old_generation);
+
+    assert_eq!(
+        f.fire_generation(id, &hash, &old_generation, due).await,
+        ScheduleFire::Done
+    );
+    assert_eq!(f.runs(id).await, 0, "the old row's item fires nothing");
+    assert!(f.fire_instants(id).await.is_empty());
+    assert_eq!(
+        f.fire(id, &hash, due).await,
+        ScheduleFire::Done,
+        "the new row's own item is a separate item"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_authority_read_is_retried_and_fires_once_when_it_recovers() {
+    let f = fixture().await;
+    let id = Uuid::new_v4();
+    let due = instant(-5);
+    let hash = f.store(id, "flaky", &cron("0 3 * * *"), Some(due)).await;
+
+    sqlx::query("ALTER TABLE channel_members RENAME TO channel_members_away")
+        .execute(f.db.pool())
+        .await
+        .expect("rename away");
+    assert!(
+        matches!(f.fire(id, &hash, due).await, ScheduleFire::Retry(_)),
+        "a failed lookup is not a denial"
+    );
+    assert_eq!(f.runs(id).await, 0);
+    assert!(f.fire_instants(id).await.is_empty(), "nothing was claimed");
+
+    sqlx::query("ALTER TABLE channel_members_away RENAME TO channel_members")
+        .execute(f.db.pool())
+        .await
+        .expect("rename back");
+    assert_eq!(f.fire(id, &hash, due).await, ScheduleFire::Done);
+    assert_eq!(f.runs(id).await, 1);
+    assert_eq!(f.fire(id, &hash, due).await, ScheduleFire::Done);
+    assert_eq!(f.runs(id).await, 1, "fired once");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_sweep_reaches_an_uncovered_workflow_behind_a_full_page_of_covered_ones() {
+    let f = fixture().await;
+    let trigger = cron("0 3 * * *");
+    let now = Utc::now();
+    let next = next_fire_instant(&trigger_of(&trigger), now).expect("next");
+    // Four workflows with one `created_at`; the greatest id is the uncovered
+    // one, behind a page of three covered ones.
+    let mut ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    ids.sort();
+    let tied = DateTime::from_timestamp(now.timestamp() - 3600, 0).expect("created_at");
+    let mut hashes = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        hashes.push(f.store(*id, &format!("tied {i}"), &trigger, None).await);
+    }
+    sqlx::query("UPDATE workflows SET created_at = $2 WHERE community_id = $1")
+        .bind(f.community.as_uuid())
+        .bind(tied)
+        .execute(f.db.pool())
+        .await
+        .expect("tie created_at");
+    for (id, hash) in ids.iter().zip(&hashes).take(3) {
+        f.db.enqueue_workflow_schedule(f.scope(), *id, &schedule_generation(tied), hash, next)
+            .await
+            .expect("cover");
+    }
+    assert_eq!(f.item_count(ids[3]).await, 0);
+
+    // A page of three would be all covered workflows if they were not left out.
+    let resume = f.engine.queue_missing_schedule_items(now, None, 3).await;
+    assert_eq!(f.item_count(ids[3]).await, 1, "the uncovered one is queued");
+    assert!(resume.is_none(), "a short page starts the next pass over");
+    for id in &ids[..3] {
+        assert_eq!(f.item_count(*id).await, 1, "covered ones are left alone");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_workflow_the_sweep_cannot_queue_does_not_pin_the_page() {
+    let f = fixture().await;
+    let (json, hash) = definition("bad cron", cron("not a cron"));
+    let broken =
+        f.db.create_workflow(f.scope(), &f.owner, "bad cron", &json, &hash)
+            .await
+            .expect("create");
+    let (json, hash) = definition("good", cron("0 3 * * *"));
+    let good =
+        f.db.create_workflow(f.scope(), &f.owner, "good", &json, &hash)
+            .await
+            .expect("create");
+    let now = Utc::now();
+
+    // The broken workflow is first in order and fills the page of one.
+    let resume = f.engine.queue_missing_schedule_items(now, None, 1).await;
+    assert_eq!(f.item_count(broken).await, 0);
+    assert_eq!(f.item_count(good).await, 0);
+    assert!(resume.is_some(), "a full page resumes after its last row");
+    // The next pass moves past it.
+    let resume = f
+        .engine
+        .queue_missing_schedule_items(now, resume.as_ref(), 1)
+        .await;
+    assert_eq!(f.item_count(good).await, 1, "the page moved on");
+    assert!(
+        resume.is_some(),
+        "page full again, wrap happens on the next read"
     );
 }

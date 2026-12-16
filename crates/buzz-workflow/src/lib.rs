@@ -198,31 +198,48 @@ impl WorkflowEngine {
         owner_pubkey: &[u8],
         def: &WorkflowDef,
     ) -> Result<(), WorkflowError> {
+        self.owner_authority(community_id, channel_id, owner_pubkey, def)
+            .await
+            .map_err(|e| match e {
+                AuthorityError::Lookup(msg) => WorkflowError::Unauthorized(msg),
+                AuthorityError::Denied(denial) => denial,
+            })
+    }
+
+    /// [`check_owner_authority`](Self::check_owner_authority), keeping a failed
+    /// lookup apart from a confirmed denial. A caller that can try again later
+    /// retries on [`AuthorityError::Lookup`] and gives up on
+    /// [`AuthorityError::Denied`].
+    pub(crate) async fn owner_authority(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        owner_pubkey: &[u8],
+        def: &WorkflowDef,
+    ) -> Result<(), AuthorityError> {
         let role = self
             .db
             .get_member_role(Scope::Channel(community_id, channel_id), owner_pubkey)
             .await
             .map_err(|e| {
-                WorkflowError::Unauthorized(format!(
-                    "owner authority lookup failed (fail-closed): {e}"
-                ))
+                AuthorityError::Lookup(format!("owner authority lookup failed (fail-closed): {e}"))
             })?;
         if !owner_authority_allows(role.as_deref(), def.requires_elevated_authority()) {
-            return Err(WorkflowError::Unauthorized(
+            return Err(AuthorityError::Denied(WorkflowError::Unauthorized(
                 "workflow owner lacks current channel authority".into(),
-            ));
+            )));
         }
         let restrictions = self
             .db
             .moderation_restriction_state(Scope::Home(community_id), owner_pubkey)
             .await
             .map_err(|e| {
-                WorkflowError::Unauthorized(format!(
+                AuthorityError::Lookup(format!(
                     "owner restriction lookup failed (fail-closed): {e}"
                 ))
             })?;
         if restrictions.banned {
-            return Err(WorkflowError::OwnerBanned);
+            return Err(AuthorityError::Denied(WorkflowError::OwnerBanned));
         }
         Ok(())
     }
@@ -695,6 +712,15 @@ fn event_is_reply(event: &nostr::Event) -> bool {
     buzz_core::nip10::parse_thread_markers(&event.tags)
         .reply
         .is_some()
+}
+
+/// Why [`WorkflowEngine::owner_authority`] did not allow a run.
+#[derive(Debug)]
+pub(crate) enum AuthorityError {
+    /// A database read failed, so the owner's authority is unknown.
+    Lookup(String),
+    /// The owner's authority was read and does not allow the run.
+    Denied(WorkflowError),
 }
 
 /// Pure authority decision for [`WorkflowEngine::check_owner_authority`].
@@ -2027,6 +2053,7 @@ steps:
                     "workflow_id": workflow_id.to_string(),
                     "scheduled_for": (Utc::now() - chrono::Duration::seconds(5)).timestamp(),
                     "definition_hash": hex::encode(&workflow.definition_hash),
+                    "generation": buzz_db::workflow::schedule_generation(workflow.created_at),
                 })
             }
         };

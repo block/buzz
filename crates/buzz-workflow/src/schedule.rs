@@ -18,12 +18,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_core::tenant::CommunityId;
-use buzz_db::workflow::{ScheduleItemTarget, ScheduleWorkflow, WorkflowRecord, WorkflowStatus};
+use buzz_db::workflow::{
+    schedule_generation, ScheduleItemTarget, ScheduleSweepCursor, ScheduleWorkflow,
+    ScheduledRunRequest, ScheduledRunStart, WorkflowRecord, WorkflowStatus,
+};
 use buzz_db::Scope;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::{executor, schema, WorkflowEngine};
+use crate::{executor, schema, AuthorityError, WorkflowEngine};
 
 /// How late a due item may fire. A later one is skipped, as a cron instant
 /// missed while no relay ran always was, and the next instant is queued.
@@ -39,6 +42,9 @@ const FIRE_RETENTION: chrono::Duration = chrono::Duration::days(7);
 
 /// How often the repair sweep looks for workflows with no item.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Workflows without an item one sweep pass reads.
+const SWEEP_PAGE: i64 = 500;
 
 /// What the queue should do with a due schedule item after
 /// [`WorkflowEngine::fire_schedule_item`].
@@ -134,28 +140,53 @@ fn live_schedule(workflow: WorkflowRecord) -> Option<LiveSchedule> {
 
 impl WorkflowEngine {
     /// Repair sweep, every 60 seconds: queue the fire item of every enabled
-    /// schedule workflow that has none for its next instant. Fires nothing.
+    /// schedule workflow that has none for its current version. Fires nothing.
     ///
     /// A workflow written or edited by a relay that predates the queue has no
     /// item, and neither has one re-enabled by a direct write. Once every
     /// writer queues its item this sweep, and its read of every community's
     /// workflows, goes.
+    ///
+    /// Each pass reads one page of the workflows that have no item, after the
+    /// place the last pass stopped, and wraps to the start after the last page.
+    /// A workflow that cannot be queued therefore delays the others by at most
+    /// one pass over the rest, never for good.
     pub async fn run(self: &Arc<Self>) {
         tracing::info!("WorkflowEngine schedule sweep started (60s)");
+        let mut cursor = None;
         loop {
             tokio::time::sleep(SWEEP_INTERVAL).await;
-            self.queue_missing_schedule_items(Utc::now()).await;
+            cursor = self
+                .queue_missing_schedule_items(Utc::now(), cursor.as_ref(), SWEEP_PAGE)
+                .await;
         }
     }
 
-    /// One pass of the sweep at `now`.
-    pub(crate) async fn queue_missing_schedule_items(&self, now: DateTime<Utc>) {
-        let workflows = match self.db.list_all_enabled_workflows(Scope::Fleet).await {
+    /// One pass of the sweep at `now`: queue the next instant of up to `page`
+    /// workflows that have no item, after `cursor`. Returns where the next pass
+    /// resumes, or `None` to start over.
+    pub(crate) async fn queue_missing_schedule_items(
+        &self,
+        now: DateTime<Utc>,
+        cursor: Option<&ScheduleSweepCursor>,
+        page: i64,
+    ) -> Option<ScheduleSweepCursor> {
+        let workflows = match self
+            .db
+            .list_unscheduled_workflows(Scope::Fleet, cursor, page)
+            .await
+        {
             Ok(workflows) => workflows,
             Err(e) => {
                 tracing::error!("Schedule sweep: failed to load workflows: {e}");
-                return;
+                return cursor.cloned();
             }
+        };
+        let resume = match workflows.last() {
+            Some(last) if i64::try_from(workflows.len()).is_ok_and(|n| n >= page) => {
+                Some(ScheduleSweepCursor::after(last))
+            }
+            _ => None,
         };
         for workflow in workflows {
             let Some(live) = live_schedule(workflow) else {
@@ -165,39 +196,39 @@ impl WorkflowEngine {
                 continue;
             };
             let workflow = &live.workflow;
-            let scope = workflow.scope();
-            match self
-                .db
-                .schedule_item_exists(scope.clone(), workflow.id, &workflow.definition_hash, next)
-                .await
-            {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(workflow_id = %workflow.id, "Schedule sweep: item lookup failed: {e}");
-                    continue;
-                }
-            }
             if let Err(e) = self
                 .db
-                .enqueue_workflow_schedule(scope, workflow.id, &workflow.definition_hash, next)
+                .enqueue_workflow_schedule(
+                    workflow.scope(),
+                    workflow.id,
+                    &schedule_generation(workflow.created_at),
+                    &workflow.definition_hash,
+                    next,
+                )
                 .await
             {
                 tracing::warn!(workflow_id = %workflow.id, "Schedule sweep: queuing an item failed: {e}");
             }
         }
+        resume
     }
 
     /// Fire the workflow a due `workflow.schedule` item names, then queue the
     /// item of its next instant.
     ///
     /// The item resolves to the live workflow, and finishes without firing when
-    /// the workflow was deleted, disabled, edited (its definition hash is not
-    /// the item's) or is no longer a schedule. The fire is claimed under its
-    /// instant before a run is created, so another relay or a retry of this
-    /// item never fires it twice; a retry that finds the claim taken still
-    /// queues the next item, so the chain survives a crash after the claim.
-    /// An instant more than five minutes late is skipped, not fired.
+    /// the workflow was deleted, recreated, disabled, edited (its definition
+    /// hash or creation generation is not the item's) or is no longer a
+    /// schedule. The fire is claimed under its instant, and its run created,
+    /// in one transaction that checks that match again under a lock on the
+    /// workflow row, so an edit that commits after the lookup cannot fire the
+    /// old definition, and no claim is ever left without its run. Another relay
+    /// or a retry of this item never fires an instant twice; a retry that finds
+    /// the claim taken still queues the next item, so the chain survives a
+    /// crash after the claim. An instant more than five minutes late is
+    /// skipped, not fired. A failed read of the owner's authority is retried
+    /// (the lateness limit bounds the retries); a confirmed denial skips the
+    /// instant.
     pub async fn fire_schedule_item(
         self: &Arc<Self>,
         community_id: CommunityId,
@@ -221,8 +252,10 @@ impl WorkflowEngine {
         else {
             return ScheduleFire::Done;
         };
-        // An edit queued its own item for the new version.
-        if workflow.definition_hash != target.definition_hash {
+        // An edit or a recreate queued its own item for the new version.
+        if workflow.definition_hash != target.definition_hash
+            || schedule_generation(workflow.created_at) != target.generation
+        {
             return ScheduleFire::Done;
         }
         let Some(live) = live_schedule(workflow) else {
@@ -238,8 +271,10 @@ impl WorkflowEngine {
             return ScheduleFire::Defer(early);
         }
         if now - target.scheduled_for <= MAX_FIRE_LATENESS {
-            if let Err(retry) = self.fire(&live, target.scheduled_for, now).await {
-                return retry;
+            match self.fire(&live, &target, now).await {
+                Ok(Fired::Stale) => return ScheduleFire::Done,
+                Ok(Fired::Fired | Fired::Skipped) => {}
+                Err(retry) => return retry,
             }
         } else {
             tracing::debug!(
@@ -261,6 +296,7 @@ impl WorkflowEngine {
                 .enqueue_workflow_schedule(
                     scope,
                     live.workflow.id,
+                    &target.generation,
                     &live.workflow.definition_hash,
                     next,
                 )
@@ -272,15 +308,14 @@ impl WorkflowEngine {
         ScheduleFire::Done
     }
 
-    /// Claim the fire of `scheduled_for` and start its run. `Ok` when the
-    /// instant was fired, was already claimed, or was denied; `Err` when a
-    /// failure left it unclaimed and the item should be tried again.
+    /// Claim the fire of `target.scheduled_for` and start its run. `Err` when
+    /// a failure left the instant unclaimed and the item should be tried again.
     async fn fire(
         self: &Arc<Self>,
         live: &LiveSchedule,
-        scheduled_for: DateTime<Utc>,
+        target: &ScheduleItemTarget,
         now: DateTime<Utc>,
-    ) -> Result<(), ScheduleFire> {
+    ) -> Result<Fired, ScheduleFire> {
         let LiveSchedule {
             workflow,
             def,
@@ -293,23 +328,18 @@ impl WorkflowEngine {
         };
         // SEC-006: recheck the owner's current channel authority BEFORE the
         // claim. A claim made after the gate would let a revoked owner's
-        // workflow consume the at-most-once slot of an instant.
-        if let Err(e) = self
-            .check_owner_authority(community_id, *channel_id, &workflow.owner_pubkey, def)
-            .await
-        {
-            self.log_owner_denial(community_id, workflow.id, trigger_type, &e);
-            return Ok(());
-        }
+        // workflow consume the at-most-once slot of an instant. A failed read
+        // is not a denial: the instant is tried again.
         match self
-            .db
-            .claim_scheduled_workflow_fire(workflow.scope(), workflow.id, scheduled_for)
+            .owner_authority(community_id, *channel_id, &workflow.owner_pubkey, def)
             .await
         {
-            Ok(Some(_)) => {}
-            // Another relay, or an earlier attempt of this item, fired it.
-            Ok(None) => return Ok(()),
-            Err(e) => return Err(ScheduleFire::Retry(format!("fire claim failed: {e}"))),
+            Ok(()) => {}
+            Err(AuthorityError::Lookup(msg)) => return Err(ScheduleFire::Retry(msg)),
+            Err(AuthorityError::Denied(denial)) => {
+                self.log_owner_denial(community_id, workflow.id, trigger_type, &denial);
+                return Ok(Fired::Skipped);
+            }
         }
         let trigger_ctx = executor::TriggerContext {
             channel_id: channel_id.to_string(),
@@ -317,43 +347,32 @@ impl WorkflowEngine {
             ..Default::default()
         };
         let trigger_ctx_json = match serde_json::to_value(&trigger_ctx) {
-            Ok(v) => Some(v),
+            Ok(v) => v,
             Err(e) => {
                 tracing::error!(workflow_id = %workflow.id, "Schedule: failed to serialize trigger context: {e}");
-                return Ok(());
+                return Ok(Fired::Skipped);
             }
+        };
+        let request = ScheduledRunRequest {
+            workflow_id: workflow.id,
+            scheduled_for: target.scheduled_for,
+            definition_hash: &target.definition_hash,
+            generation: &target.generation,
+            owner_pubkey: &workflow.owner_pubkey,
+            channel_id: *channel_id,
+            trigger_context: &trigger_ctx_json,
         };
         let run_id = match self
             .db
-            .create_workflow_run(
-                workflow.scope(),
-                workflow.id,
-                None, // no trigger event for a schedule
-                trigger_ctx_json.as_ref(),
-                &buzz_db::workflow::RunCause::Schedule,
-            )
+            .start_scheduled_run(workflow.scope(), &request)
             .await
         {
-            Ok(id) => id,
-            Err(e) => {
-                // The claim stays, its `workflow_run_id` NULL, so this instant
-                // is not fired again: at-most-once over exactly-once.
-                tracing::error!(workflow_id = %workflow.id, "Schedule: failed to create workflow run: {e}");
-                return Ok(());
-            }
+            Ok(ScheduledRunStart::Started(run_id)) => run_id,
+            Ok(ScheduledRunStart::Stale) => return Ok(Fired::Stale),
+            // Another relay, or an earlier attempt of this item, fired it.
+            Ok(ScheduledRunStart::AlreadyClaimed) => return Ok(Fired::Skipped),
+            Err(e) => return Err(ScheduleFire::Retry(format!("fire claim failed: {e}"))),
         };
-        // Link the claim to its run for forensics; the claim is the dedupe.
-        if let Err(e) = self
-            .db
-            .attach_scheduled_workflow_run(workflow.scope(), workflow.id, scheduled_for, run_id)
-            .await
-        {
-            tracing::warn!(
-                workflow_id = %workflow.id,
-                run_id = %run_id,
-                "Schedule: failed to attach run to scheduled-fire claim: {e}"
-            );
-        }
         tracing::info!(
             workflow_id = %workflow.id,
             run_id = %run_id,
@@ -369,8 +388,18 @@ impl WorkflowEngine {
                 .finalize_run(community_id, run_id, result, None)
                 .await;
         });
-        Ok(())
+        Ok(Fired::Fired)
     }
+}
+
+/// What [`WorkflowEngine::fire`] did with a due instant.
+enum Fired {
+    /// A run was created and started.
+    Fired,
+    /// Nothing was started: already claimed, or the owner is denied.
+    Skipped,
+    /// The workflow changed after the lookup; the item does nothing more.
+    Stale,
 }
 
 #[cfg(test)]

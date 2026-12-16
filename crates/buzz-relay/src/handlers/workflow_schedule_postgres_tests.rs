@@ -71,7 +71,7 @@ async fn tick_when_due(
     sqlx::query(
         "UPDATE outbox SET next_attempt_at = now() - interval '5 seconds', \
          dedup_key = split_part(dedup_key, ':', 1) || ':' || split_part(dedup_key, ':', 2) \
-                     || ':' || (extract(epoch FROM now())::bigint - 5)::text, \
+                     || ':' || split_part(dedup_key, ':', 3) || ':' || (extract(epoch FROM now())::bigint - 5)::text, \
          payload = jsonb_set(payload, '{scheduled_for}', \
                              to_jsonb(extract(epoch FROM now())::bigint - 5)) \
          WHERE community_id = $1 AND kind = $2 AND state = 'pending' \

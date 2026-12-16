@@ -11,7 +11,8 @@ mod deletion;
 mod schedule;
 pub use deletion::WorkflowDeletionOutcome;
 pub use schedule::{
-    upsert_workflow_scheduled, ScheduleItemTarget, ScheduleWorkflow, WORKFLOW_SCHEDULE_KIND,
+    schedule_generation, upsert_workflow_scheduled, ScheduleItemTarget, ScheduleSweepCursor,
+    ScheduleWorkflow, ScheduledRunRequest, ScheduledRunStart, WORKFLOW_SCHEDULE_KIND,
     WORKFLOW_SCHEDULE_MAX_ATTEMPTS,
 };
 
@@ -540,8 +541,8 @@ pub async fn list_enabled_channel_workflows(
 
 /// List all active, enabled workflows with a `schedule` trigger across all channels.
 ///
-/// Used by the schedule sweep, which queues the fire items that are missing. Filters by trigger type in SQL to avoid loading
-/// event-triggered workflows that the cron loop would immediately discard.
+/// No longer read by the schedule sweep, which pages [`list_unscheduled_workflows`]
+/// instead; the follow-up that removes the sweep removes this too. Filters by trigger type in SQL.
 /// Results are bounded to [`LIST_MAX_LIMIT`] rows.
 pub async fn list_all_enabled_workflows(pool: &PgPool) -> Result<Vec<WorkflowRecord>> {
     // scope-lint: fleet: the cron scheduler lists scheduled workflows in every community
