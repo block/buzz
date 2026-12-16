@@ -9,6 +9,7 @@ use buzz_core::CommunityId;
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 async fn connect() -> Db {
@@ -1544,6 +1545,42 @@ async fn index_write_refuses_a_community_being_deleted() {
         .is_none());
 }
 
+/// Whether `pool` ends up with `size` connections, all idle, within `within`.
+/// SQLx returns released connections to the pool asynchronously, so a read
+/// right after a drop can still see them checked out.
+async fn settles_idle(pool: &crate::SearchIndexerPool, size: u32, within: Duration) -> bool {
+    tokio::time::timeout(within, async {
+        loop {
+            let stats = pool.pool_stats();
+            if stats.size == size && stats.idle == size {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// One connection still checked out keeps a pool from settling idle, so the
+/// wait in the handoff test below fails for an old leader that holds one.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_held_checkout_keeps_an_indexer_pool_from_settling_idle() {
+    let config = DbConfig {
+        database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+            .expect("Postgres wrapper must provide an isolated database URL"),
+        ..DbConfig::default()
+    };
+    let pool = crate::SearchIndexerPool::connect(&config, 1).expect("indexer pool");
+    let first = pool.pool.acquire().await.expect("a connection");
+    let second = pool.pool.acquire().await.expect("a second connection");
+    drop(first);
+    assert!(!settles_idle(&pool, 2, Duration::from_millis(300)).await);
+    drop(second);
+    assert!(settles_idle(&pool, 2, Duration::from_secs(10)).await);
+}
+
 /// Every search indexer pool, whatever its relay's main pool, opens no
 /// connection until used and then holds at most workers + 2. A relay that stops
 /// leading keeps its idle ones until the reaper closes them, so while a
@@ -1610,8 +1647,11 @@ async fn indexer_pools_cap_at_workers_plus_two_each_through_a_handoff() {
     // Handoff: the old leader stops, its idle connections stay open, and the
     // follower leads: two legacy pools hold up to the cap each.
     held.clear();
-    let stats = leader_legacy.pool_stats();
-    assert_eq!((stats.size, stats.idle), (CAP, CAP));
+    assert!(
+        settles_idle(&leader_legacy, CAP, Duration::from_secs(10)).await,
+        "the old leader keeps its idle connections: {:?}",
+        leader_legacy.pool_stats()
+    );
     for _ in 0..CAP {
         held.push(
             follower_legacy
