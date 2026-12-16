@@ -103,7 +103,7 @@ const PASS_DRAIN_BUDGET: Duration = Duration::from_secs(10);
 /// index, and requests can fail for ten seconds. Writes are confirmed by
 /// index name, so the wait no longer guards against loss; it stays until
 /// that is verified on Serverless.
-const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
+pub(crate) const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
 
 /// Gauge the indexer lease holder sets to 1 while the active generation's
 /// index cannot be written (gone, created again without its write alias, or
@@ -1695,7 +1695,7 @@ impl Indexer {
 /// is idle meanwhile, so the write must end well before Postgres would end
 /// an idle transaction (`idle_limit`): past that the batch is lost with its
 /// request still in flight, and every retry is lost the same way.
-fn write_budget(idle_limit: Option<Duration>) -> Duration {
+pub(crate) fn write_budget(idle_limit: Option<Duration>) -> Duration {
     idle_limit.map_or(BULK_TIMEOUT, |limit| BULK_TIMEOUT.min(limit.mul_f64(0.75)))
 }
 
