@@ -441,6 +441,6 @@ test("merge queue selects every suite without path filter outputs", () => {
   );
   assert.equal(
     readFileSync(output, "utf8"),
-    "rust=true\ngit-gate=true\nweb=true\n",
+    "rust=true\ngit-gate=true\nweb=true\nschema=true\n",
   );
 });
