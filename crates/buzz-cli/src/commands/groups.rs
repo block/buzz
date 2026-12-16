@@ -985,11 +985,11 @@ mod tests {
             );
         };
         refused(
-            cmd_create_group(&client, "reviewers", None, &[], None, true).await,
+            cmd_create_group(&client, "reviewers", None, &[], true, None, true).await,
             "ignore --mentionable",
         );
         refused(
-            cmd_create_group(&client, "reviewers", None, &[], Some("rev"), false).await,
+            cmd_create_group(&client, "reviewers", None, &[], true, Some("rev"), false).await,
             "ignore --handle",
         );
         refused(
@@ -1008,7 +1008,7 @@ mod tests {
         }
         assert!(relay.submitted.lock().unwrap().is_empty());
 
-        cmd_create_group(&client, "reviewers", None, &[], None, false)
+        cmd_create_group(&client, "reviewers", None, &[], true, None, false)
             .await
             .unwrap();
         let submitted = relay.submitted.lock().unwrap().clone();
@@ -1022,9 +1022,17 @@ mod tests {
     #[tokio::test]
     async fn create_and_update_set_handle_and_mentionable() {
         let (client, relay) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
-        cmd_create_group(&client, "Reviewers", None, &[], Some("@Reviewers"), true)
-            .await
-            .unwrap();
+        cmd_create_group(
+            &client,
+            "Reviewers",
+            None,
+            &[],
+            true,
+            Some("@Reviewers"),
+            true,
+        )
+        .await
+        .unwrap();
         cmd_update_group(&client, GROUP, None, None, Some("design-2"), None)
             .await
             .unwrap();
@@ -1045,7 +1053,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, CliError::Usage(_)), "{bad:?}: {error:?}");
-            let error = cmd_create_group(&client, "r", None, &[], Some(bad), false)
+            let error = cmd_create_group(&client, "r", None, &[], true, Some(bad), false)
                 .await
                 .unwrap_err();
             assert!(matches!(error, CliError::Usage(_)), "{bad:?}: {error:?}");
@@ -1121,6 +1129,8 @@ mod tests {
             "--handle",
             "rev",
             "--mentionable",
+            "--admin-adds",
+            "false",
         ])
         .await
         .unwrap();
@@ -1140,6 +1150,8 @@ mod tests {
         let submitted = relay.submitted.lock().unwrap().clone();
         assert_eq!(tag_values(&submitted[0], "handle"), vec!["rev"]);
         assert_eq!(tag_values(&submitted[0], "mentionable"), vec!["true"]);
+        // `--admin-adds` from main sits beside the mention settings.
+        assert_eq!(tag_values(&submitted[0], "admin_adds"), vec!["false"]);
         assert_eq!(tag_values(&submitted[1], "handle"), vec!["rev2"]);
         assert_eq!(tag_values(&submitted[1], "mentionable"), vec!["false"]);
     }
