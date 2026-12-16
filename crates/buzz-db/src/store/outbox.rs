@@ -471,6 +471,8 @@ pub(crate) struct Carryover {
     /// When the item was first queued, which delivery signs its events with.
     /// `None` is now.
     pub created_at: Option<DateTime<Utc>>,
+    /// When the item is next due, exactly. `None` is `run_after` from now.
+    pub next_attempt_at: Option<DateTime<Utc>>,
 }
 
 /// [`enqueue_in_transaction`] for an item that moves in from another queue
@@ -493,7 +495,7 @@ pub(crate) async fn enqueue_carrying(
         "INSERT INTO outbox \
          (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
           max_attempts, next_attempt_at, expires_at, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $10, $7, now() + $8, now() + $9, \
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $10, $7, COALESCE($12, now() + $8), now() + $9, \
                  COALESCE($11, now())) \
          ON CONFLICT DO NOTHING",
     )
@@ -508,6 +510,7 @@ pub(crate) async fn enqueue_carrying(
     .bind(item.expires_after.map(interval))
     .bind(carryover.attempts.clamp(0, item.max_attempts - 1))
     .bind(carryover.created_at)
+    .bind(carryover.next_attempt_at)
     .execute(tx.conn())
     .await?
     .rows_affected();
