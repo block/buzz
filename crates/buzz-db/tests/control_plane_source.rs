@@ -83,12 +83,27 @@ const MOVED: &[Moved] = &[
                 item: "GLOBAL_OPERATIONS",
                 references: 1,
             },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
         ],
     },
     Moved {
         table: "relay_operator_audit",
         owner: "src/store/relay_operators.rs",
-        exceptions: &[],
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
     },
 ];
 

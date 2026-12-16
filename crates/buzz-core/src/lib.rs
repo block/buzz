@@ -10,6 +10,9 @@
 
 /// NIP-AM: Agent Turn Metric — payload type and encrypt/decrypt helpers.
 pub mod agent_turn_metric;
+/// Whether a message earns a person's attention: the one rule unread,
+/// mentions and DM resurfacing share.
+pub mod attention;
 /// Channel and membership enums shared across crates.
 pub mod channel;
 /// Community roles, grants and settings shared across crates.
@@ -38,6 +41,8 @@ pub mod kind;
 pub mod network;
 /// NIP-10 thread-marker parsing — shared `root`/`reply` marker resolver.
 pub mod nip10;
+/// NIP-FI mode and community rollout policy, shared by the relay and DB writes.
+pub mod nip_fi;
 /// Agent observer frame helpers.
 pub mod observer;
 /// NIP-AB device pairing — crypto primitives, message types, and errors.
@@ -48,6 +53,8 @@ pub mod presence;
 pub mod private_managed_agent;
 /// Canonical relay runtime identities.
 pub mod relay;
+/// Application-generated row ids (UUIDv7).
+pub mod row_id;
 /// Tenant identity — the server-resolved community key carried on scoped paths.
 pub mod tenant;
 /// NIP-CW thread-mode normalized newest-first window contract.
@@ -59,6 +66,7 @@ pub use error::VerificationError;
 pub use event::StoredEvent;
 pub use nostr::{Event, EventId, Filter, Keys, Kind, PublicKey};
 pub use presence::PresenceStatus;
+pub use row_id::new_row_id;
 pub use tenant::{normalize_host, CommunityId, TenantContext};
 pub use verification::verify_event;
 

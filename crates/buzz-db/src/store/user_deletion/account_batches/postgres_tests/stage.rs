@@ -31,6 +31,7 @@ async fn prepare(f: &Fixture) -> (EntityLease, Uuid) {
                 stage: "purge_account".into(),
                 community: Some(f.options.community),
                 inputs,
+                warning: None,
             }))
         })
         .await

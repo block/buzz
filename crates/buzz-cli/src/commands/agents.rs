@@ -1,91 +1,26 @@
 use buzz_core::kind::KIND_IA_ARCHIVED_LIST;
 use buzz_sdk::builders::{build_archive_identity_request, build_unarchive_identity_request};
-use nostr::PublicKey;
 use serde_json::json;
 
-use crate::agent_management::{build_create, build_update, CreateAgentDraft, UpdateAgentDraft};
 use crate::client::BuzzClient;
 use crate::error::CliError;
-use crate::validate::{read_or_stdin, validate_hex64};
-use crate::{AgentsCmd, RespondToArg};
+use crate::validate::validate_hex64;
+use crate::AgentsCmd;
+
+/// The error for the retired `draft-create` / `draft-update` commands, which
+/// run before credential resolution so they need no relay or identity.
+pub(crate) fn retired_draft() -> CliError {
+    CliError::Usage(
+        "Buzz Desktop no longer accepts agent drafts from the CLI, so nothing was sent. \
+         Use your agent_create tool to propose a new agent, or agent_update to propose \
+         changes to an existing one; the owner reviews and saves it in Buzz Desktop."
+            .into(),
+    )
+}
 
 pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), CliError> {
     match command {
-        AgentsCmd::DraftCreate {
-            channel,
-            display_name,
-            system_prompt,
-        } => {
-            let owner = require_owner(client)?;
-            let built = build_create(
-                client.credentials(),
-                &owner,
-                CreateAgentDraft {
-                    channel_id: channel,
-                    display_name,
-                    system_prompt: read_or_stdin(&system_prompt)?,
-                },
-            )
-            .await?;
-            let response = client.publish_ephemeral_event(built.event).await?;
-            let mut output: serde_json::Value = serde_json::from_str(&response)
-                .map_err(|e| CliError::Other(format!("invalid relay response: {e}")))?;
-            if let Some(obj) = output.as_object_mut() {
-                obj.insert("request_id".into(), built.request_id.into());
-                obj.insert("action".into(), built.action.into());
-                obj.insert("saved".into(), false.into());
-                obj.insert(
-                    "message".into(),
-                    "Draft sent to Buzz Desktop for owner review. Nothing changes until the owner saves it."
-                        .into(),
-                );
-            }
-            println!("{output}");
-            Ok(())
-        }
-
-        AgentsCmd::DraftUpdate {
-            channel,
-            agent_name,
-            display_name,
-            system_prompt,
-            runtime,
-            provider,
-            model,
-            respond_to,
-        } => {
-            let owner = require_owner(client)?;
-            let built = build_update(
-                client.credentials(),
-                &owner,
-                UpdateAgentDraft {
-                    channel_id: channel,
-                    agent_name,
-                    display_name,
-                    system_prompt: system_prompt.map(|v| read_or_stdin(&v)).transpose()?,
-                    runtime,
-                    provider,
-                    model,
-                    respond_to: respond_to.map(RespondToArg::to_wire),
-                },
-            )
-            .await?;
-            let response = client.publish_ephemeral_event(built.event).await?;
-            let mut output: serde_json::Value = serde_json::from_str(&response)
-                .map_err(|e| CliError::Other(format!("invalid relay response: {e}")))?;
-            if let Some(obj) = output.as_object_mut() {
-                obj.insert("request_id".into(), built.request_id.into());
-                obj.insert("action".into(), built.action.into());
-                obj.insert("saved".into(), false.into());
-                obj.insert(
-                    "message".into(),
-                    "Draft sent to Buzz Desktop for owner review. Nothing changes until the owner saves it."
-                        .into(),
-                );
-            }
-            println!("{output}");
-            Ok(())
-        }
+        AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. } => Err(retired_draft()),
 
         AgentsCmd::Archive {
             target_pubkey,
@@ -167,15 +102,6 @@ pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), Cli
 
         AgentsCmd::Archived => cmd_archived(client).await,
     }
-}
-
-/// Require `BUZZ_AUTH_TAG` and parse the owner pubkey from it. Used only by
-/// the `draft-create` and `draft-update` paths.
-fn require_owner(client: &BuzzClient) -> Result<PublicKey, CliError> {
-    let hex = client
-        .auth_tag_owner_hex()
-        .ok_or_else(|| CliError::Auth("agent draft requests require BUZZ_AUTH_TAG".into()))?;
-    PublicKey::parse(&hex).map_err(|e| CliError::Auth(format!("invalid owner attestation: {e}")))
 }
 
 /// Typed reason why NIP-OA owner-auth could not be extracted.
