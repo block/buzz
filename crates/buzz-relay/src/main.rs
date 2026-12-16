@@ -775,12 +775,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
     #[cfg(feature = "nip-fi-conformance-breakpoint")]
-    if buzz_relay::process_env::opt_in(
-        std::env::var("BUZZ_NIP_FI_CONFORMANCE_BREAKPOINT")
-            .ok()
-            .as_deref(),
-    ) {
-        let synthetic_fault = match std::env::var("BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT") {
+    if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
+        let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {
             Ok(raw) if !raw.trim().is_empty() => Some(
                 buzz_relay::conformance::SyntheticFault::parse(&raw)
                     .map_err(|e| anyhow::anyhow!(e))?,
