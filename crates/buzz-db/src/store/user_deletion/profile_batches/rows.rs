@@ -157,9 +157,16 @@ pub(super) async fn apply(
             .await?;
         changed
     } else {
+        // A claimed outbox item stays in the plan (its fingerprint includes the
+        // claim) but is never deleted: the worker still holds its payload.
+        let live = if op.table.name == "outbox" {
+            concat!(" AND NOT(", live_outbox_claim!("t."), ")")
+        } else {
+            ""
+        };
         // scope-lint: manual: table names are fixed consts; template has WHERE community_id = $1
         let sql = format!(
-            "DELETE FROM {} t WHERE community_id=$1 AND ({}) AND encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')=$3",
+            "DELETE FROM {} t WHERE community_id=$1 AND ({}) AND encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')=$3{live}",
             op.table.name, op.table.identity
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -171,9 +178,11 @@ pub(super) async fn apply(
             .rows_affected()
     };
     if changed != 1 {
-        return Err(invalid(
-            "selected profile row changed; current batch rolled back; re-preview",
-        ));
+        return Err(invalid(if op.table.name == "outbox" {
+            "selected profile row changed or is claimed by a worker; current batch rolled back; re-preview after its lease ends"
+        } else {
+            "selected profile row changed; current batch rolled back; re-preview"
+        }));
     }
     Ok(())
 }

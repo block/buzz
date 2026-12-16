@@ -394,8 +394,16 @@ async fn mutate(
         // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
         None => format!("DELETE FROM {}", op.table),
     };
+    // A claimed outbox item stays visible to planning but is never deleted: the
+    // worker still holds its payload. The check is part of the delete, so it
+    // sees the row the batch's `FOR UPDATE` locked.
+    let live = if op.table == "outbox" {
+        concat!(" AND NOT(", live_outbox_claim!(""), ")")
+    } else {
+        ""
+    };
     let sql = format!(
-        "{verb} WHERE {} AND ({}) AND ({})",
+        "{verb} WHERE {} AND ({}) AND ({}){live}",
         options.scope_sql(),
         op.selector,
         op.identity
@@ -409,7 +417,11 @@ async fn mutate(
             .await?
             .rows_affected();
         if changed != 1 {
-            return Err(invalid("selected row changed; current batch rolled back"));
+            return Err(invalid(if live.is_empty() {
+                "selected row changed; current batch rolled back"
+            } else {
+                "selected row changed or is claimed by a worker; current batch rolled back; retry after its lease ends"
+            }));
         }
     }
     Ok(())

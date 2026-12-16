@@ -919,7 +919,9 @@ async fn enqueue_batch(
             Ok(queued)
         }
         Err(error) => {
-            tx.rollback().await.expect("roll back enqueue");
+            // Commit, not roll back: whatever the refused call left behind
+            // must show up in the table, so a prefix insert is caught.
+            tx.commit().await.expect("commit refused enqueue");
             Err(error)
         }
     }

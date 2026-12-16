@@ -1,6 +1,22 @@
 //! User-specific submission and inventory preparation over the shared deletion tables.
 use crate::Db;
 use sqlx::PgPool;
+
+/// SQL for an outbox item a worker holds right now: claimed, with its lease
+/// not yet over. A claim keeps the item's payload in a worker's hands, so no
+/// stage deletes such an item; the argument is the column qualifier.
+macro_rules! live_outbox_claim {
+    ($q:literal) => {
+        concat!(
+            $q,
+            "state='pending' AND ",
+            $q,
+            "claim_id IS NOT NULL AND COALESCE(",
+            $q,
+            "next_attempt_at>clock_timestamp(),false)"
+        )
+    };
+}
 /// Which deletion stage handles each event kind; shared by every stage.
 #[macro_use]
 pub mod event_kinds;
