@@ -252,6 +252,7 @@ fn min_key() -> Key {
 /// index `idx_events_not_before` serves; the four-column ones fix the exact
 /// position, with the event id as the unique tiebreaker, so reminders that
 /// share a community, due time and `created_at` are each visited once.
+// scope-lint: fleet: a batch pages across communities and admits each one it repairs
 const PAGE_SQL: &str = "SELECT e.community_id, e.not_before, e.created_at, e.id, e.channel_id, \
                 NOT EXISTS (SELECT 1 FROM outbox o \
                             WHERE o.community_id = e.community_id \
@@ -279,7 +280,6 @@ async fn page_rows(
     through: &Key,
     limit: i64,
 ) -> StepResult<Vec<PageRow>> {
-    // scope-lint: fleet: a batch pages across communities and admits each one it repairs
     let rows = sqlx::query_as(PAGE_SQL)
         .bind(KIND_EVENT_REMINDER as i32)
         .bind(from.0)
