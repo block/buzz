@@ -1,0 +1,54 @@
+# Operator dual control
+
+A relay can require two operators for its most consequential operator actions. The setting is the **signer mode**: 1 (the default) or 2 total signers, proposer included. It is stored in the database (`operator_signer_mode`; no row means 1), so the relay, the deletion drain and manual workers all read one value.
+
+## What needs two operators
+
+In mode 2 these actions run only through an approved operator command:
+
+- relay roster changes, including granting or revoking the service operator role;
+- NIP-FI policy and members-only policy changes;
+- community ownership transfer, including legacy provisioning that sets an owner;
+- community and user deletion approval;
+- starting a backfill;
+- an operator channel rename that needs operator authority (an archived channel, or one the operator doesn't administer);
+- changing the signer mode.
+
+Everything else (moderation, throttles, backfill pause/resume/retry/validate, create-only provisioning, archive, deletion intake, invites, member changes) stays a single-operator action. A direct call to a two-operator route in mode 2 answers `409 {"error":"dual_control_required"}`. In mode 1 every route behaves as before.
+
+## Commands
+
+The command API is mounted on the admin host at `/api/admin/v1/commands` and on the operator origin at `/operator/commands`, with each host's usual NIP-98 authentication. Only explicit operators (configured keys or `operator` roster rows, without the owner fallback) can propose, approve or cancel.
+
+```sh
+buzz operator --origin https://ops.example propose operator-upsert --pubkey <hex> --role operator
+buzz operator --origin https://ops.example list
+buzz operator --origin https://ops.example approve <command-id>   # a different operator
+buzz operator --origin https://ops.example cancel <command-id>
+```
+
+- Completing the quorum executes the command in the same request: the proposal in mode 1, the approval in mode 2. The action and the command's receipt commit in one transaction.
+- Retrying with the same command ID returns the committed receipt. Reusing an ID with a different intent is refused.
+- Commands don't expire. Approval re-checks every signer's eligibility and the command's saved preconditions, and fails if they no longer hold. Any eligible operator can cancel a pending command.
+- For a channel rename, the operator who completes the quorum supplies the signed kind:9002; `buzz operator` builds it.
+
+## Changing the signer mode
+
+`buzz operator propose signer-mode --signers 2` raises the mode with the current single signer; lowering it from 2 needs two. A change runs only from a quiet state:
+
+- no other pending command;
+- no unresolved community deletion request;
+- no approved user deletion still running;
+- no outstanding delayed search-index cleanup.
+
+Read-only previews and user-deletion inventories nobody approved don't block. The relay also refuses any change that would leave fewer distinct eligible operator keys than the mode. A configured key and its roster copy count once, and service operators don't count.
+
+To activate: pause affected automation, reach the quiet state, confirm every relay and deletion worker runs this release and at least two human operator keys exist, switch to 2, grant service roles under two signers, then resume.
+
+## Service operators
+
+A service operator (such as kgoose) is a machine identity with one fixed role: reads, create-only provisioning, archive and unarchive, deletion intake, invites and member writes, plus ownership transfer guarded by `expected_owner_pubkey`, which it may run directly in mode 2. It has no roster authority, can't propose or approve commands and earns no quorum credit. A key can't be both a service operator and an ordinary operator. Service operators don't appear in the `/operators` roster.
+
+## Deletions in mode 2
+
+The drain still accepts intake but stops each owner request at `inventoried`, without automatic approval. Approve with `buzz operator propose community-deletion-approve` or `user-deletion-approve`, naming the inventory digest. Destructive claims require an approval linked to an executed command; a half-run deletion resumes against its recorded approval. `buzz-admin deletions approve --approved-by` is free text and is never treated as signed evidence in mode 2.
