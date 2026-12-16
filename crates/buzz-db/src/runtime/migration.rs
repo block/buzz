@@ -1619,6 +1619,9 @@ mod postgres_tests {
             "backfill_audit",
             "channel_import_jobs",
             "channel_import_event_map",
+            "operator_commands",
+            "operator_signer_mode",
+            "service_operators",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -1819,6 +1822,9 @@ mod postgres_tests {
             "push_gateway_delegations",
             "backfills",
             "backfill_audit",
+            "operator_commands",
+            "operator_signer_mode",
+            "service_operators",
         ] {
             assert_eq!(
                 constraints(&desired, table).await,
