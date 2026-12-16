@@ -565,6 +565,68 @@ async fn the_ttl_reaper_archives_the_directory_row_with_the_channel() {
     f.assert_mirrors().await;
 }
 
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_ttl_reaper_writes_many_directory_rows_in_one_statement() {
+    let f = Fixture::new().await;
+    let mut expired = Vec::new();
+    for n in 0..25 {
+        let id =
+            f.db.create_channel(
+                Scope::Home(f.community),
+                &format!("scratch-{n}"),
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &f.owner_bytes(),
+                Some(3600),
+            )
+            .await
+            .expect("ephemeral channel")
+            .id;
+        expired.push(id);
+    }
+    let permanent = f.open("keeper").await;
+    sqlx::query(
+        "UPDATE channels SET ttl_deadline = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND ttl_seconds IS NOT NULL",
+    )
+    .bind(f.community.as_uuid())
+    .execute(f.pool())
+    .await
+    .expect("expire the deadlines");
+
+    let reaped =
+        f.db.reap_expired_ephemeral_channels(Scope::Fleet)
+            .await
+            .expect("reap");
+    for id in &expired {
+        assert!(
+            reaped.iter().any(|r| r.channel_id == *id),
+            "{id} not reaped"
+        );
+        assert!(f.row(*id).await.archived);
+    }
+    assert!(!f.row(permanent).await.archived);
+    f.assert_mirrors().await;
+
+    // The reaper's transaction rewrote all 25 rows with one command: rows
+    // written by one statement share a command id (`cmin`); a statement per
+    // channel would leave 25 of them.
+    let commands: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT cmin::text) FROM channel_directory \
+         WHERE community_id = $1 AND archived_at IS NOT NULL",
+    )
+    .bind(f.community.as_uuid())
+    .fetch_one(f.pool())
+    .await
+    .expect("count the commands that wrote the rows");
+    assert_eq!(
+        commands, 1,
+        "the reaper wrote the rows in {commands} statements"
+    );
+}
+
 async fn dm_users(f: &Fixture, count: usize) -> Vec<Vec<u8>> {
     let mut keys = Vec::new();
     for _ in 0..count {
