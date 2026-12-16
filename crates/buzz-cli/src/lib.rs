@@ -635,6 +635,21 @@ Examples:\n  \
 buzz agents archived"
     )]
     Archived,
+    /// Delete your record for an agent (kind 30177), removing it from your
+    /// Agents list on every device
+    #[command(
+        after_help = "Publishes a NIP-09 deletion (kind 5) for the coordinate \
+30177:<your pubkey>:<agent pubkey>, as Buzz Desktop's Delete does. Use it for an \
+agent whose device is gone, where Desktop only shows the row read-only. It does \
+not archive the agent or remove it from channels: run `agents archive` and \
+`channels remove-member` for those.\n\n\
+Examples:\n  \
+buzz agents delete-record <AGENT_PUBKEY>"
+    )]
+    DeleteRecord {
+        /// Agent identity pubkey (hex)
+        agent_pubkey: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3360,6 +3375,7 @@ mod tests {
             vec![
                 "archive",
                 "archived",
+                "delete-record",
                 "draft-create",
                 "draft-update",
                 "unarchive"
@@ -3527,7 +3543,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
-            ("agents", 5),
+            ("agents", 6),
             ("canvas", 4),
             ("channels", 17),
             ("dms", 4),

@@ -1,5 +1,7 @@
-use buzz_core::kind::KIND_IA_ARCHIVED_LIST;
+use buzz_core::kind::{KIND_IA_ARCHIVED_LIST, KIND_MANAGED_AGENT};
 use buzz_sdk::builders::{build_archive_identity_request, build_unarchive_identity_request};
+use nostr::nips::nip01::Coordinate;
+use nostr::{EventBuilder, Kind, PublicKey, Tag};
 use serde_json::json;
 
 use crate::client::BuzzClient;
@@ -101,7 +103,71 @@ pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), Cli
         }
 
         AgentsCmd::Archived => cmd_archived(client).await,
+
+        AgentsCmd::DeleteRecord { agent_pubkey } => {
+            validate_hex64(&agent_pubkey)?;
+            cmd_delete_record(client, &agent_pubkey).await
+        }
     }
+}
+
+/// The owner's kind:30177 record coordinate for `agent`: `30177:<owner>:<agent>`.
+fn agent_record_coordinate(owner: &PublicKey, agent_hex: &str) -> Coordinate {
+    Coordinate::new(Kind::Custom(KIND_MANAGED_AGENT as u16), *owner)
+        .identifier(agent_hex.to_string())
+}
+
+/// NIP-09 deletion of one addressable coordinate: kind 5, one `a` tag, empty content.
+fn build_delete_record_event(coord: &Coordinate) -> Result<EventBuilder, CliError> {
+    let a_tag = Tag::parse(["a", &coord.to_string()])
+        .map_err(|e| CliError::Other(format!("failed to build tag: {e}")))?;
+    Ok(EventBuilder::new(Kind::EventDeletion, "").tags(vec![a_tag]))
+}
+
+/// Delete the caller's kind:30177 record for `agent_hex`. Reads first so a
+/// missing record is a clear not-found instead of a kind:5 for nothing.
+async fn cmd_delete_record(client: &BuzzClient, agent_hex: &str) -> Result<(), CliError> {
+    let me = client.public_key();
+    let filter = json!({
+        "kinds": [KIND_MANAGED_AGENT],
+        "authors": [me.to_hex()],
+        "#d": [agent_hex],
+        "limit": 1,
+    });
+    let raw = client.query(&filter).await?;
+    let events: Vec<nostr::Event> = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("failed to parse relay response: {e}")))?;
+    if events.is_empty() {
+        return Err(CliError::NotFound(format!(
+            "no agent record for {agent_hex} found for you ({}); nothing to delete",
+            me.to_hex()
+        )));
+    }
+
+    let coord = agent_record_coordinate(&me, agent_hex);
+    let event = client
+        .sign_event(build_delete_record_event(&coord)?)
+        .await?;
+    let event_id = event.id.to_hex();
+    let response = client.submit_event(event).await?;
+    let parsed: serde_json::Value = serde_json::from_str(&response)
+        .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({response})")))?;
+    if parsed.get("accepted").and_then(|v| v.as_bool()) != Some(true) {
+        let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        return Err(CliError::Other(format!(
+            "relay rejected deletion: {message}"
+        )));
+    }
+    println!(
+        "{}",
+        json!({
+            "ok": true,
+            "event_id": event_id,
+            "action": "delete-record",
+            "coordinate": coord.to_string(),
+        })
+    );
+    Ok(())
 }
 
 /// Typed reason why NIP-OA owner-auth could not be extracted.
@@ -1205,5 +1271,43 @@ mod tests {
             .expect("sign");
         let result = verify_archived_event(&event, &self_hex).expect("should pass");
         assert!(result.is_empty());
+    }
+
+    // --- delete-record ---
+
+    #[test]
+    fn delete_record_parses_agent_pubkey() {
+        use crate::Cli;
+        use clap::Parser;
+        let agent = hex64('b');
+        let cli = Cli::try_parse_from(["buzz", "agents", "delete-record", &agent])
+            .expect("agents delete-record must accept a pubkey");
+        match cli.command {
+            crate::Cmd::Agents(crate::AgentsCmd::DeleteRecord { agent_pubkey }) => {
+                assert_eq!(agent_pubkey, agent);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+    }
+
+    #[test]
+    fn delete_record_event_deletes_only_the_owner_record_coordinate() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('c');
+        let coord = agent_record_coordinate(&keys.public_key(), &agent);
+        let event = build_delete_record_event(&coord)
+            .expect("builder")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        assert_eq!(event.kind, Kind::EventDeletion);
+        assert!(event.content.is_empty());
+        let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(
+            tags,
+            vec![vec![
+                "a".to_string(),
+                format!("30177:{}:{agent}", keys.public_key().to_hex()),
+            ]]
+        );
     }
 }
