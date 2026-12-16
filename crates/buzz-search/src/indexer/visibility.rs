@@ -3,8 +3,7 @@
 //!
 //! [`crate::outbox_metrics`]'s index lag stops when the bulk write is
 //! acknowledged, but a written document is found by a search only after the
-//! index refreshes, which on a managed or serverless engine can take seconds
-//! more. So the indexer lease holder samples: when a batch it completed
+//! index refreshes, which on a managed cluster can take seconds more. So the indexer lease holder samples: when a batch it completed
 //! wrote a new message to the active generation, no probe is running and
 //! the last one started long enough ago, it starts one task that searches
 //! for that message (a non-real-time `_search` filtering on its id) until a

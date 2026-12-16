@@ -71,8 +71,7 @@ impl SearchIndex {
     /// Every index on the cluster named like a message index under this
     /// prefix (`{prefix}messages-v*`), whether or not it is recorded: what
     /// a relay from before generations, or anything else, may have created.
-    /// Lists every index and filters here: OpenSearch Serverless refuses a
-    /// wildcard in an index path with 403.
+    /// Lists every index and keeps those named so.
     pub async fn message_indexes(&self) -> Result<Vec<String>, SearchError> {
         let start = format!("{}messages-v", self.prefix);
         let response = self

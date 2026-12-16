@@ -1,9 +1,8 @@
 //! Getting the writable generations ready for a pass: recording the first
 //! one or adopting the index from before generations, creating a recorded
-//! index, waiting out a new index's settle time, and backing off a
-//! `building` generation that fails so indexing into `active` goes on.
+//! index, and backing off a `building` generation that fails so indexing
+//! into `active` goes on.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use buzz_db::search_index::{self, IndexGeneration, IndexState};
@@ -121,20 +120,18 @@ impl Indexer {
 
     /// Every writable generation (`active` and `building`) this pass writes,
     /// made ready: recorded (adopting the index from before generations, or
-    /// recording the first one), created with its write alias, and at least
-    /// the settle time old unless `settled` already names it.
+    /// recording the first one) and created with its write alias.
     ///
     /// Only the `active` generation is required for the pass: an `active`
     /// index this relay cannot write is an error that sets
     /// [`UNAVAILABLE_GAUGE`] and stops the pass; a ready `active` index clears
-    /// it. A `building` generation that is not yet created, still settling, or
-    /// broken is logged and omitted from the returned targets so live indexing
+    /// it. A `building` generation that is not yet created or broken is
+    /// logged and omitted from the returned targets so live indexing
     /// into `active` never pauses or stops. (`complete_for_generations`
     /// narrows `NULL` rows to any writable generation omitted here.)
     pub(super) async fn prepare(
         &self,
         lease: &LeaseGuard,
-        settled: &mut HashSet<i64>,
         building_backoff: &BuildingBackoff,
     ) -> Result<Result<Vec<Target>, PassOutcome>, IndexerError> {
         let generations = &self.generations;
@@ -174,7 +171,7 @@ impl Indexer {
         let mut targets = Vec::with_capacity(writable.len());
         for generation in writable {
             match self
-                .prepare_generation(lease, settled, building_backoff, generation)
+                .prepare_generation(lease, building_backoff, generation)
                 .await?
             {
                 Ok(Some(target)) => targets.push(target),
@@ -192,7 +189,6 @@ impl Indexer {
     async fn prepare_generation(
         &self,
         lease: &LeaseGuard,
-        settled: &mut HashSet<i64>,
         building_backoff: &BuildingBackoff,
         mut generation: IndexGeneration,
     ) -> Result<Result<Option<Target>, PassOutcome>, IndexerError> {
@@ -323,8 +319,8 @@ impl Indexer {
         }
 
         if generation.created_age.is_none() {
-            // The index exists now: its settle time starts here. If the
-            // generation is no longer writable (e.g. `abort` retired it while
+            // The index exists now: record that. If the generation is no
+            // longer writable (e.g. `abort` retired it while
             // we were creating the index), delete the orphan index and skip it.
             let still_writable = self.generations.mark_created(generation.generation).await?;
             if !still_writable {
@@ -344,30 +340,6 @@ impl Indexer {
                 return Ok(Ok(None));
             }
             generation.created_age = Some(Duration::ZERO);
-        }
-
-        if !settled.contains(&generation.generation) {
-            let age = generation.created_age.unwrap_or_default();
-            if is_building {
-                // Never pause live writes to `active` while a newly created
-                // `building` generation settles: omit it until its age reaches
-                // the settle time.
-                if age < self.new_index_settle {
-                    debug!(
-                        index = %generation.index_name,
-                        generation = generation.generation,
-                        remaining_ms = self.new_index_settle.saturating_sub(age).as_millis() as u64,
-                        "building search index is still settling; deferring writes to it"
-                    );
-                    return Ok(Ok(None));
-                }
-                settled.insert(generation.generation);
-            } else {
-                // Another relay may have created the active index and lost the
-                // lease before its wait ended.
-                tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
-                settled.insert(generation.generation);
-            }
         }
 
         Ok(Ok(Some(Target { generation, index })))

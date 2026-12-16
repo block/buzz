@@ -156,11 +156,7 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         .await
         .expect("insert");
     }
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let indexer = tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
     let service = service(&db, &index).with_index_registry(db.search_index_store());
 
     // Reported, never written, refused by searches, and no blue/green build
@@ -375,13 +371,7 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
         .await
         .expect("insert");
     }
-    let start = || {
-        tokio::spawn(
-            Indexer::new(db.clone(), index.clone())
-                .with_new_index_settle(Duration::ZERO)
-                .run(),
-        )
-    };
+    let start = || tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
     let service = service(&db, &index).with_index_registry(db.search_index_store());
     let lost = index.index_name().to_string();
     let indexer = start();
@@ -500,7 +490,6 @@ async fn a_busy_drain_yields_to_a_replaced_generation() {
         .expect("insert");
     let indexer = tokio::spawn(
         Indexer::new(db.clone(), proxy.index(&prefix))
-            .with_new_index_settle(Duration::ZERO)
             .with_batch_size(1)
             .with_pass_drain_budget(Duration::from_millis(100))
             .run(),

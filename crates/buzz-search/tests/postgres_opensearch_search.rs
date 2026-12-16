@@ -120,11 +120,7 @@ async fn admitted_messages_become_searchable() {
     let index = proxy.index(&prefix);
     let community = search_suite::mk_community(db.pool(), "sync.example").await;
     let keys = Keys::generate();
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let indexer = tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
 
     let kept = message(&keys, "syncword kept");
     db.insert_event(Scope::Home(community), &kept)
@@ -205,7 +201,6 @@ async fn the_indexer_lease_hands_over() {
     let (first_pool, second_pool) = (indexer_pool(), indexer_pool());
     let first = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_pool(&first_pool)
             .run(),
     );
@@ -222,7 +217,6 @@ async fn the_indexer_lease_hands_over() {
     // makes the follower assertion non-vacuous: keep it above that interval.
     let second = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_pool(&second_pool)
             .run(),
     );
@@ -267,15 +261,13 @@ async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
     let db = sync_db().await;
     let (index, _) = sync_index(&db).await;
     // Paused, so the queued rows stay queued.
-    let indexer = Indexer::new(db.clone(), index.clone())
-        .with_new_index_settle(Duration::ZERO)
-        .with_flags(Arc::new(|| {
-            Some(IndexerFlags {
-                indexing: false,
-                backfill: false,
-                workers: 1,
-            })
-        }));
+    let indexer = Indexer::new(db.clone(), index.clone()).with_flags(Arc::new(|| {
+        Some(IndexerFlags {
+            indexing: false,
+            backfill: false,
+            workers: 1,
+        })
+    }));
     let gauges = indexer.queue_gauges();
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
@@ -388,9 +380,7 @@ async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
             .expect("serving pool"),
     );
     let pool = indexer_pool();
-    let indexer = Indexer::new(serving.clone(), index.clone())
-        .with_new_index_settle(Duration::ZERO)
-        .with_pool(&pool);
+    let indexer = Indexer::new(serving.clone(), index.clone()).with_pool(&pool);
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -517,9 +507,7 @@ async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
     let flags = LiveIndexerFlags::new();
     flags.ready.store(false, Ordering::SeqCst);
     flags.indexing.store(false, Ordering::SeqCst);
-    let indexer = Indexer::new(db.clone(), index.clone())
-        .with_new_index_settle(Duration::ZERO)
-        .with_flags(flags.getter());
+    let indexer = Indexer::new(db.clone(), index.clone()).with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -572,9 +560,7 @@ async fn a_paused_backfill_still_indexes_new_messages() {
     db.enable_search_outbox().await.expect("enable outbox");
     let flags = LiveIndexerFlags::new();
     flags.backfill.store(false, Ordering::SeqCst);
-    let indexer = Indexer::new(db.clone(), index.clone())
-        .with_new_index_settle(Duration::ZERO)
-        .with_flags(flags.getter());
+    let indexer = Indexer::new(db.clone(), index.clone()).with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -652,7 +638,6 @@ async fn the_workers_flag_lowers_the_drain_workers() {
         Indexer::new(db.clone(), proxy.index(&prefix))
             .with_workers(4)
             .with_batch_size(1)
-            .with_new_index_settle(Duration::ZERO)
             .with_flags(flags.getter())
             .run(),
     );
@@ -844,11 +829,7 @@ async fn a_deleted_message_no_longer_matches() {
     let keys = Keys::generate();
     let channel = channel(&db, community, &keys).await;
     let service = service(&db, &index);
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let indexer = tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
 
     let doomed = channel_message(&keys, channel, 9, "deleteword doomed", &[], 0);
     let kept = channel_message(&keys, channel, 9, "deleteword kept", &[], 0);
@@ -882,11 +863,7 @@ async fn an_edited_message_matches_its_current_text() {
     let keys = Keys::generate();
     let channel = channel(&db, community, &keys).await;
     let service = service(&db, &index);
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let indexer = tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
 
     let original = channel_message(&keys, channel, 9, "oldword typo", &[], 0);
     db.insert_event(Scope::Channel(community, channel), &original)
@@ -1210,7 +1187,6 @@ async fn the_indexer_backfills_on_its_own() {
             Indexer::new(db.clone(), proxy.index(&prefix))
                 .with_batch_size(2)
                 .with_backfill_bound(2)
-                .with_new_index_settle(Duration::ZERO)
                 .run(),
         )
     };
@@ -1313,7 +1289,6 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
         Indexer::new(db.clone(), proxy.index(&prefix))
             .with_batch_size(2)
             .with_backfill_bound(2)
-            .with_new_index_settle(Duration::ZERO)
             .run(),
     );
     // Every backfill completes and is indexed.
@@ -2009,13 +1984,7 @@ async fn instances_started_together_elect_one_leader() {
         .await
         .expect("insert");
     let instances: Vec<_> = (0..4)
-        .map(|_| {
-            tokio::spawn(
-                Indexer::new(db.clone(), index.clone())
-                    .with_new_index_settle(Duration::ZERO)
-                    .run(),
-            )
-        })
+        .map(|_| tokio::spawn(Indexer::new(db.clone(), index.clone()).run()))
         .collect();
     let service = service(&db, &index);
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -2448,7 +2417,6 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
     //    every pass, `recoverable`'s parked row is still retried and cleared.
     let runner = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_parked_retry_interval(Duration::ZERO)
             .run(),
     );
@@ -2691,7 +2659,6 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
     let flags = LiveIndexerFlags::new();
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_spacing(Duration::ZERO)
             .with_flags(flags.getter())
             .run(),
@@ -2794,7 +2761,6 @@ async fn visibility_covers_a_paused_indexer() {
     let flags = LiveIndexerFlags::new();
     flags.indexing.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
-        .with_new_index_settle(Duration::ZERO)
         .with_visibility_probe_spacing(Duration::from_secs(60 * 60))
         .with_flags(flags.getter());
     let leading = indexer.leading();
@@ -2862,7 +2828,6 @@ async fn only_new_messages_are_sampled_and_a_probe_that_gives_up_still_records()
     let deadline = Duration::from_secs(3);
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_deadline(deadline)
             .with_visibility_probe_spacing(Duration::ZERO)
             .run(),
@@ -2937,7 +2902,6 @@ async fn a_probe_of_a_replaced_index_records_nothing() {
     let community = search_suite::mk_community(db.pool(), "visible-replaced.example").await;
     let task = tokio::spawn(
         Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_spacing(Duration::ZERO)
             .run(),
     );
@@ -3091,11 +3055,7 @@ async fn has_filters_index_query_and_follow_edits_in_opensearch() {
             .expect("insert");
     }
 
-    let task = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let task = tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
     let wait_and_refresh = || async {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {

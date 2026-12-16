@@ -84,7 +84,7 @@ async fn bootstrap_bluegreen_active_at(
         .await
         .expect("mark gen 1 created");
 
-    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let indexer = Indexer::new(db.clone(), base.clone());
     // Complete backfill & drain for gen 1 across all active communities.
     while db
         .search_outbox_store()
@@ -1001,11 +1001,7 @@ async fn bluegreen_prepare_generation_deletes_orphan_index_when_aborted_mid_crea
         })
         .await;
 
-    let task = tokio::spawn(
-        Indexer::new(db.clone(), proxy.index(prefix))
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let task = tokio::spawn(Indexer::new(db.clone(), proxy.index(prefix)).run());
 
     // Wait until the indexer's PUT created gen 2 in OpenSearch, while the
     // proxy holds the response before `prepare_generation` calls `mark_created`.
@@ -1106,7 +1102,6 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
     // Run the real lease-holding indexer loop with a small backfill bound.
     let task = tokio::spawn(
         Indexer::new(db.clone(), base.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_backfill_bound(2)
             .run(),
     );
