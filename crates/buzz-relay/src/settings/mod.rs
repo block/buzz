@@ -740,7 +740,7 @@ pub static OPENSEARCH_AWS_SIGV4_SERVICE: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE",
     SEARCH,
     utf8_optional!("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE"),
-    "Sign OpenSearch requests with AWS SigV4 for this service (es or aoss).",
+    "Sign OpenSearch requests with AWS SigV4 for this service: es (Amazon OpenSearch Service). Serverless (aoss) is not supported.",
 );
 pub static OPENSEARCH_AWS_REGION: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_AWS_REGION",
@@ -752,13 +752,13 @@ pub static OPENSEARCH_INDEX_SHARDS: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_INDEX_SHARDS",
     SEARCH,
     utf8_optional!("BUZZ_OPENSEARCH_INDEX_SHARDS"),
-    "Primary shards of each new index; unset takes the cluster's default. Not with aoss.",
+    "Primary shards of each new index; unset takes the cluster's default.",
 );
 pub static OPENSEARCH_INDEX_REPLICAS: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_INDEX_REPLICAS",
     SEARCH,
     utf8_optional!("BUZZ_OPENSEARCH_INDEX_REPLICAS"),
-    "Replicas of each new index; unset takes the cluster's default. Not with aoss.",
+    "Replicas of each new index; unset takes the cluster's default.",
 );
 pub static OPENSEARCH_INDEX_REFRESH_INTERVAL: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL",

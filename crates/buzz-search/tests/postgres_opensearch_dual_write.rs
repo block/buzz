@@ -1,6 +1,6 @@
 //! Live writes while a `building` generation is recorded beside the `active`
 //! one: the indexer fans each write out to both, splits a row whose targets
-//! diverge, and never lets a failing, settling or missing `building` index
+//! diverge, and never lets a failing or missing `building` index
 //! hold up indexing into `active`.
 //!
 //! Run locally with `just test-search`, or through `scripts/postgres-test-run.sh
@@ -263,7 +263,7 @@ async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired(
     .expect("insert retired outbox row");
 
     // Run the indexer loop briefly so `prepare()` creates gen 3 and drains the outbox.
-    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let indexer = Indexer::new(db.clone(), base.clone());
     let task = tokio::spawn(indexer.run());
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -622,7 +622,7 @@ async fn gone_building_index_does_not_stop_active_indexing() {
     let db = sync_db().await;
     let base = opensearch_client(&new_prefix());
     let (idx2, community, msg) = seed_active_and_building(&db, &base, true).await;
-    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let indexer = Indexer::new(db.clone(), base.clone());
     let task = tokio::spawn(indexer.run());
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -650,48 +650,6 @@ async fn gone_building_index_does_not_stop_active_indexing() {
         "outbox must hold one row tagged with the building generation and none with NULL"
     );
     idx2.delete().await.expect("delete gen 2");
-}
-
-/// A new `building` generation's settle wait must not pause live writes to
-/// an `active` generation that settled long ago.
-#[tokio::test]
-#[ignore = "requires Postgres and OpenSearch"]
-async fn building_settle_does_not_pause_active_indexing() {
-    let db = sync_db().await;
-    let base = opensearch_client(&new_prefix());
-    let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
-    let indexer =
-        Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::from_secs(20));
-    let task = tokio::spawn(indexer.run());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if outbox_rows_for_event(db.pool(), community, msg.id.as_bytes()).await
-                == vec![(Some(3), false)]
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("active generation must drain well before building's 20s settle finishes");
-    task.abort();
-    idx2.refresh().await.expect("refresh");
-    let svc2 = service(&db, &idx2);
-    assert_eq!(
-        find(&svc2, community, "activeisolatedword").await,
-        vec![*msg.id.as_bytes()],
-        "active generation must not wait out the building generation's settle time"
-    );
-    assert_eq!(
-        outbox_rows_for_event(db.pool(), community, msg.id.as_bytes()).await,
-        vec![(Some(3), false)],
-        "outbox must narrow to building gen 3 while it settles"
-    );
-    idx2.delete().await.expect("delete gen 2");
-    if let Ok(Some(gen3)) = db.search_index_store().get(3).await {
-        let _ = base.at(&gen3).delete().await;
-    }
 }
 
 /// Repeated transient failures on a `building` generation must back off and
@@ -924,7 +882,7 @@ async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
         .await
         .expect("get")
         .expect("gen 3");
-    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let indexer = Indexer::new(db.clone(), base.clone());
     let task = tokio::spawn(indexer.run());
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {

@@ -102,12 +102,11 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// second statement timeout and the desktop's 30 second request timeout, so
 /// the relay answers before its clients give up.
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bound on a bulk write, which is slower than a search: the first writes
-/// into a new Serverless index took 20 seconds. A write that times out is
-/// sent again while the first may still be applied late.
+/// Bound on a bulk write, which is slower than a search. A write that times
+/// out is sent again while the first may still be applied late.
 pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The status OpenSearch throttles with, notably Serverless while it scales.
+/// The status OpenSearch throttles with.
 const THROTTLED: u16 = 429;
 /// The status OpenSearch (or a proxy in front of it) returns when a bulk
 /// request exceeds its HTTP body size limit.
@@ -172,7 +171,6 @@ pub struct SearchIndex {
     prefix: String,
     write_alias: String,
     index: String,
-    is_serverless: bool,
     /// Found on the cluster rather than recorded: see
     /// [`SearchIndex::at_index`].
     unrecorded: bool,
@@ -190,7 +188,6 @@ impl std::fmt::Debug for SearchIndex {
         f.debug_struct("SearchIndex")
             .field("write_alias", &self.write_alias)
             .field("index", &self.index)
-            .field("is_serverless", &self.is_serverless)
             .field("mapping_version", &self.mapping_version)
             .finish_non_exhaustive()
     }
@@ -209,10 +206,6 @@ impl SearchIndex {
         if let Some((user, password)) = &config.basic_auth {
             transport = transport.auth(Credentials::Basic(user.clone(), password.clone()));
         }
-        let is_serverless = config
-            .aws_sigv4
-            .as_ref()
-            .is_some_and(|sigv4| sigv4.service == "aoss");
         if let Some(sigv4) = &config.aws_sigv4 {
             if config.basic_auth.is_some() {
                 return Err(SearchError::Engine(
@@ -239,7 +232,6 @@ impl SearchIndex {
                 "{}messages-v{PRE_GENERATIONS_MAPPING_VERSION}",
                 config.index_prefix
             ),
-            is_serverless,
             unrecorded: false,
             mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
             index_settings: config.index_settings.clone(),
@@ -309,12 +301,6 @@ impl SearchIndex {
             mapping_version: None,
             ..self.clone()
         }
-    }
-
-    /// Whether this client targets an Amazon OpenSearch Serverless (`aoss`)
-    /// collection, which does not expose `_refresh` or `_forcemerge`.
-    pub fn is_serverless(&self) -> bool {
-        self.is_serverless
     }
 
     /// Upsert `documents` and delete `removed` for one community through the
@@ -675,9 +661,7 @@ impl SearchIndex {
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
-        // A partly failed search is an error, not fewer hits. Serverless
-        // reports `_shards` as all zeros, so there only `timed_out` can
-        // catch it.
+        // A partly failed search is an error, not fewer hits.
         refuse_partial(&body, "search", OnTimeout::Timeout("search timed out"))?;
         let hits = body["hits"]["hits"]
             .as_array()
@@ -707,10 +691,6 @@ impl SearchIndex {
 
     /// Return up to `page_size` event IDs indexed for `community`, ordered
     /// ascending by hex `event_id` and paginated via `search_after`.
-    ///
-    /// Uses `_search` + `search_after` instead of `_delete_by_query` so the
-    /// same purge path works on both self-hosted OpenSearch and Amazon
-    /// OpenSearch Serverless (`aoss`).
     pub async fn list_community_event_ids(
         &self,
         community: CommunityId,
@@ -751,8 +731,7 @@ impl SearchIndex {
 
     /// Count all indexed documents in this index. Used by the blue/green
     /// `promote` document-count parity guard. Uses `_search` with `size: 0`
-    /// and `track_total_hits: true` so it works identically on Managed
-    /// OpenSearch and OpenSearch Serverless.
+    /// and `track_total_hits: true`.
     pub async fn count_documents(&self) -> Result<u64, SearchError> {
         self.count_matching(
             json!({ "match_all": {} }),
@@ -815,9 +794,9 @@ impl SearchIndex {
     /// 404). A search that timed out or failed on any shard is an error, not
     /// an answer.
     ///
-    /// Documents are routed by their id (bulk writes set no routing), so
-    /// outside Serverless, which has no shards to pick, the search is routed
-    /// by the id too and reaches only the one shard that can hold it.
+    /// Documents are routed by their id (bulk writes set no routing), so the
+    /// search is routed by the id too and reaches only the one shard that
+    /// can hold it.
     pub(crate) async fn searchable(
         &self,
         community: CommunityId,
@@ -836,14 +815,15 @@ impl SearchIndex {
         let indexes = [self.index.as_str()];
         let routing = [id.as_str()];
         let exchange = async {
-            let mut search = self
+            let response = self
                 .client
                 .search(SearchParts::Index(&indexes))
-                .request_timeout(timeout);
-            if !self.is_serverless {
-                search = search.routing(&routing);
-            }
-            let response = search.body(body).send().await.map_err(transport_error)?;
+                .request_timeout(timeout)
+                .routing(&routing)
+                .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
             if response.status_code().as_u16() == 404 {
                 return Ok(None);
             }
@@ -855,8 +835,6 @@ impl SearchIndex {
         else {
             return Ok(None);
         };
-        // Serverless reports `_shards` as all zeros, so there only
-        // `timed_out` can catch a partial answer.
         refuse_partial(
             &body,
             "visibility search",
@@ -1154,9 +1132,8 @@ mod tests {
     }
 
     /// A bulk item counts as written only in the index the client targets:
-    /// a success acknowledged by another index, as Serverless does for a
-    /// while after an index is replaced, or one naming no index, leaves its
-    /// row queued, even when the response reports no errors. So does an
+    /// a success acknowledged by another index, or one naming no index,
+    /// leaves its row queued, even when the response reports no errors. So does an
     /// error from another index, rather than parking the row; an error
     /// naming no index is classified as usual.
     #[tokio::test]
@@ -1178,8 +1155,8 @@ mod tests {
         assert_eq!(outcome.rejected, [[7; 32]]);
         assert_eq!(outcome.conflicts, 0);
 
-        // The Serverless case: every item succeeded, so `errors` is false,
-        // yet one landed in another index.
+        // Every item succeeded, so `errors` is false, yet one landed in
+        // another index.
         let outcome = write_answered_with(json!({ "errors": false, "items": [
             { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
             { "index": { "_index": "buzz-messages-v3-g1", "status": 201 } },

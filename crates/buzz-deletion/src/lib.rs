@@ -49,9 +49,7 @@ const LIST_PAGE_SIZE: usize = 1000;
 const SEARCH_PURGE_PAGE_SIZE: usize = 500;
 /// Settle window before accepting a zero count during community purge
 /// verification: covers a timed-out or lost-lease indexer bulk write still in
-/// flight on OpenSearch (`BULK_TIMEOUT` = 60s) plus margin (and Serverless
-/// write-to-searchable visibility lag, measured 0.7-19s, where `_refresh` is
-/// unavailable).
+/// flight on OpenSearch (`BULK_TIMEOUT` = 60s) plus margin.
 const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -2030,12 +2028,10 @@ async fn purge_search_index(
         search.prepare_purge().await.map_err(anyhow::Error::from)
     })
     .await?;
-    if !search.is_serverless() {
-        run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
-            search.refresh().await.map_err(anyhow::Error::from)
-        })
-        .await?;
-    }
+    run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+        search.refresh().await.map_err(anyhow::Error::from)
+    })
+    .await?;
     let community = token.community_id;
     let mut after: Option<[u8; 32]> = None;
     let mut deleted: u64 = 0;
@@ -2093,7 +2089,7 @@ async fn purge_search_index(
         }
         after = next_cursor;
     }
-    if deleted > 0 && !search.is_serverless() {
+    if deleted > 0 {
         run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
             search.refresh().await.map_err(anyhow::Error::from)
         })
@@ -2137,21 +2133,18 @@ async fn verify_search_index_absence(
     let community = token.community_id;
 
     // Wait out any timed-out or lost-lease indexer bulk write still in flight
-    // on OpenSearch (plus Serverless write-to-searchable lag where `_refresh`
-    // is unavailable), then refresh if supported and re-purge. If any
-    // stragglers appear, retry so a zero count is only accepted after a full
-    // quiet settle window.
+    // on OpenSearch, then refresh and re-purge. If any stragglers appear,
+    // retry so a zero count is only accepted after a full quiet settle
+    // window.
     sleep_while_leased(services.settle_delay, heartbeat_lost).await?;
-    if !search.is_serverless() {
-        run_guarded_external_step(
-            services,
-            token,
-            DeletionStage::CachePurged,
-            heartbeat_lost,
-            || async { search.refresh().await.map_err(anyhow::Error::from) },
-        )
-        .await?;
-    }
+    run_guarded_external_step(
+        services,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+        || async { search.refresh().await.map_err(anyhow::Error::from) },
+    )
+    .await?;
     let stragglers = purge_search_index(
         services,
         search,

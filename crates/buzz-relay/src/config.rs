@@ -1467,10 +1467,6 @@ mod tests {
         let url = ("BUZZ_OPENSEARCH_URL", "http://localhost:9200");
         let shards = ("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
         let refresh = ("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "5s");
-        let aoss = [
-            ("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss"),
-            ("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1"),
-        ];
         let index_settings = config(&[
             url,
             shards,
@@ -1494,21 +1490,16 @@ mod tests {
             "zero shards is a startup error"
         );
         assert!(config(&[shards]).is_err(), "index settings need a URL");
+        let serverless = config(&[
+            url,
+            ("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss"),
+            ("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1"),
+        ])
+        .expect_err("OpenSearch Serverless is a startup error");
         assert!(
-            config(&[url, shards, aoss[0], aoss[1]]).is_err(),
-            "shards with aoss signing is a startup error"
+            format!("{serverless:#}").contains("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE must be es"),
+            "{serverless:#}"
         );
-        let serverless = config(&[url, refresh, aoss[0], aoss[1]])
-            .expect("aoss signing with a refresh interval alone")
-            .opensearch
-            .expect("opensearch enabled")
-            .index_settings;
-        assert_eq!(
-            (serverless.shards, serverless.replicas),
-            (None, None),
-            "Serverless takes no counts"
-        );
-        assert_eq!(serverless.refresh_interval, "5s");
         assert!(
             config(&[url, ("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "-1")]).is_err(),
             "refresh -1 is a startup error"

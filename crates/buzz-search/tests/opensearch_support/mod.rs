@@ -298,7 +298,7 @@ pub async fn wait_until_backfilled(
 pub enum Bulk {
     /// Forward it.
     Pass,
-    /// Answer HTTP 429, as Serverless does while it scales.
+    /// Answer HTTP 429, as a throttling cluster does.
     Throttle,
     /// Answer HTTP 400 for the whole request, as OpenSearch does for an
     /// invalid bulk parameter or cluster-level rejection.
