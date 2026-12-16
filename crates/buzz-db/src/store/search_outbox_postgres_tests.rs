@@ -1543,3 +1543,84 @@ async fn index_write_refuses_a_community_being_deleted() {
         .expect("begin")
         .is_none());
 }
+
+/// Every search indexer pool, whatever its relay's main pool, opens no
+/// connection until used and then holds at most workers + 2. A relay that stops
+/// leading keeps its idle ones until the reaper closes them, so while a
+/// handoff overlaps the writer demand beyond the main pools is
+/// (relays + former leaders) x (workers + 2): each relay's handler pool, and
+/// the legacy pool of every current or former leader.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn indexer_pools_cap_at_workers_plus_two_each_through_a_handoff() {
+    const WORKERS: usize = 3;
+    const CAP: u32 = WORKERS as u32 + 2;
+    let config = DbConfig {
+        database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+            .expect("Postgres wrapper must provide an isolated database URL"),
+        max_connections: 2,
+        acquire_timeout_secs: 1,
+        ..DbConfig::default()
+    };
+    let main = Db::new(&config).await.expect("small main pool");
+    let pool = || crate::SearchIndexerPool::connect(&config, WORKERS).expect("indexer pool");
+    // Two relays, each with a legacy pool and a handler pool.
+    let (leader_legacy, leader_handler) = (pool(), pool());
+    let (follower_legacy, follower_handler) = (pool(), pool());
+    for pool in [
+        &leader_legacy,
+        &leader_handler,
+        &follower_legacy,
+        &follower_handler,
+    ] {
+        let stats = pool.pool_stats();
+        assert_eq!(
+            (stats.size, stats.max),
+            (0, CAP),
+            "lazy, and sized from the workers alone"
+        );
+    }
+
+    // The leader's legacy workers and both relays' handlers write at once.
+    let mut held = Vec::new();
+    for pool in [&leader_legacy, &leader_handler, &follower_handler] {
+        for _ in 0..CAP {
+            held.push(
+                pool.pool
+                    .acquire()
+                    .await
+                    .expect("a connection up to the cap"),
+            );
+        }
+        assert!(pool.pool.try_acquire().is_none(), "no more than the cap");
+        assert_eq!(pool.pool_stats().size, CAP);
+    }
+    assert_eq!(
+        follower_legacy.pool_stats().size,
+        0,
+        "a follower opens none"
+    );
+    // Claims and finishes keep using the main pool, which these do not touch.
+    assert!(main.pool().size() <= 2);
+    sqlx::query("SELECT 1")
+        .execute(main.pool())
+        .await
+        .expect("the main pool still serves");
+
+    // Handoff: the old leader stops, its idle connections stay open, and the
+    // follower leads: two legacy pools hold up to the cap each.
+    held.clear();
+    let stats = leader_legacy.pool_stats();
+    assert_eq!((stats.size, stats.idle), (CAP, CAP));
+    for _ in 0..CAP {
+        held.push(
+            follower_legacy
+                .pool
+                .acquire()
+                .await
+                .expect("the new leader's connection"),
+        );
+    }
+    assert_eq!(follower_legacy.pool_stats().size, CAP);
+    assert_eq!(leader_legacy.pool_stats().size, CAP);
+}

@@ -26,7 +26,7 @@ use buzz_core::CommunityId;
 use buzz_db::search_index::IndexGeneration;
 use buzz_db::search_outbox::{IndexRequest, SearchDocument, INDEX_ITEM_KIND};
 use buzz_db::{Db, Scope};
-use buzz_outbox::Worker;
+use buzz_outbox::{Claim, ClaimedItem, DbError, Finish, Finished, Queue, Worker};
 use buzz_search::index_items::{
     policy, Config, IndexBackend, SearchItemHandler, WriteTarget, MAX_ATTEMPTS,
 };
@@ -173,13 +173,68 @@ impl IndexBackend for Engine {
     }
 }
 
+/// The production outbox store with a claim that takes a set time, as a busy
+/// database makes it. The worker's deadline starts before the claim.
+struct SlowClaim {
+    store: buzz_db::outbox::OutboxStore,
+    delay: Duration,
+}
+
+impl Queue for SlowClaim {
+    async fn due_scopes(
+        &self,
+        kind: &'static str,
+        skip: &[CommunityId],
+        limit: i64,
+    ) -> Result<Vec<Scope>, DbError> {
+        Queue::due_scopes(&self.store, kind, skip, limit).await
+    }
+
+    async fn claim(
+        &self,
+        scope: &Scope,
+        kind: &'static str,
+        limit: i64,
+        lease: Duration,
+    ) -> Result<Claim, DbError> {
+        tokio::time::sleep(self.delay).await;
+        Queue::claim(&self.store, scope, kind, limit, lease).await
+    }
+
+    async fn finish(&self, item: &ClaimedItem, finish: Finish) -> Result<Finished, DbError> {
+        Queue::finish(&self.store, item, finish).await
+    }
+
+    async fn finished_scopes(
+        &self,
+        kind: &'static str,
+        done_age: Duration,
+        failed_age: Duration,
+        skip: &[CommunityId],
+        limit: i64,
+    ) -> Result<Vec<Scope>, DbError> {
+        Queue::finished_scopes(&self.store, kind, done_age, failed_age, skip, limit).await
+    }
+
+    async fn prune(
+        &self,
+        scope: &Scope,
+        kind: &'static str,
+        done_age: Duration,
+        failed_age: Duration,
+        limit: i64,
+    ) -> Result<u64, DbError> {
+        Queue::prune(&self.store, scope, kind, done_age, failed_age, limit).await
+    }
+}
+
 struct Fixture {
     db: Db,
     community: CommunityId,
     engine: Engine,
     /// What the relay's flag reader answers; `None` is an uninitialized provider.
     flags: Arc<Mutex<Option<IndexerFlags>>>,
-    worker: Worker<buzz_db::outbox::OutboxStore, SearchItemHandler>,
+    worker: Worker<SlowClaim, SearchItemHandler>,
 }
 
 /// Indexing on, workers at the startup count.
@@ -195,6 +250,8 @@ struct Setup {
     communities: usize,
     /// The worker's lease, which the handler's own deadline is a share of.
     lease: Duration,
+    /// How long each claim takes.
+    claim_delay: Duration,
 }
 
 impl Default for Setup {
@@ -202,6 +259,7 @@ impl Default for Setup {
         Self {
             communities: 2,
             lease: policy().lease,
+            claim_delay: Duration::ZERO,
         }
     }
 }
@@ -256,7 +314,10 @@ async fn fixture_with(setup: Setup) -> Fixture {
             .with_flags(Arc::new(move || *reader.lock().unwrap())),
     );
     let worker = Worker::new(
-        db.outbox_store(),
+        SlowClaim {
+            store: db.outbox_store(),
+            delay: setup.claim_delay,
+        },
         handler,
         buzz_outbox::Policy {
             lease: setup.lease,
@@ -710,18 +771,22 @@ async fn a_transient_active_miss_defers_the_item_whatever_building_says() {
     assert_eq!(f.state(id).await.as_deref(), Some("failed"));
 }
 
-/// One worker, four slow communities, a short lease: the handler defers what it
-/// cannot write inside its deadline, so no item is abandoned to a retry that
-/// uses an attempt, and what it can write is done.
+/// One worker, four slow communities, a short lease and a slow claim: the
+/// worker's deadline starts before the claim, so it can be reached before the
+/// handler's own. The items it abandons are deferred, not retried, so no item
+/// spends an attempt, and what could be written is done.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn slow_communities_defer_inside_the_lease() {
+    // The shortest lease a worker takes: its deadline is 4.5 s after the claim
+    // starts, the handler's 4.25 s after the claim ends, 0.5 s later.
     let mut f = fixture_with(Setup {
         communities: 1,
-        lease: Duration::from_secs(4),
+        lease: Duration::from_secs(5),
+        claim_delay: Duration::from_millis(500),
     })
     .await;
-    f.engine.set_delay(Duration::from_millis(700));
+    f.engine.set_delay(Duration::from_millis(800));
     let mut ids = Vec::new();
     for n in 0..4 {
         let community = if n == 0 {
