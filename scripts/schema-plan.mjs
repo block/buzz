@@ -67,85 +67,83 @@ const KNOWN_OUTCOMES = new Set(["changes", "no_changes", "refused", "error"]);
 const KNOWN_ROUTES = new Set(["native", "copy-and-swap", "refuse"]);
 
 // reviewReport classifies a parsed pg-sprite directory report. `root` is the
-// checkout the report's paths are made relative to.
+// checkout the report's paths are made relative to. Each finding carries a
+// short title, which the summary and the annotation lead with.
 export function reviewReport(report, { exitCode, root }) {
-  const review = { errors: [], warnings: [], files: [] };
-  const fail = (file, message) => review.errors.push({ file, message });
-  const warn = (file, message) => review.warnings.push({ file, message });
+  const review = { errors: [], warnings: [], rows: [], serverVersion: null };
+  const fail = (file, title, message) => review.errors.push({ file, title, message });
+  const warn = (file, title, message) => review.warnings.push({ file, title, message });
 
   if (exitCode !== EXIT_PLANNED && exitCode !== EXIT_REFUSED) {
-    fail(null, `pg-sprite exited ${exitCode}, so the plan is incomplete. Its log is in the "Plan" step.`);
+    fail(null, "Plan incomplete", `pg-sprite exited ${exitCode}. Its log is in the "Plan" step.`);
   }
   if (report === null || typeof report !== "object") {
-    fail(null, "pg-sprite printed no plan. Its log is in the \"Plan\" step.");
+    fail(null, "No plan", "pg-sprite printed no plan. Its log is in the \"Plan\" step.");
     return review;
   }
   if (report.format_version !== FORMAT_VERSION) {
-    fail(null, `pg-sprite printed plan format ${report.format_version}, and this check reads format ${FORMAT_VERSION}. Update scripts/schema-plan.mjs with the pg-sprite pin.`);
+    fail(null, "Plan format changed", `pg-sprite printed plan format ${report.format_version}, and this check reads format ${FORMAT_VERSION}. Update scripts/schema-plan.mjs with the pg-sprite pin.`);
     return review;
   }
 
   for (const entry of report.files ?? []) {
     const file = path.relative(root, path.resolve(root, entry.path));
     if (!KNOWN_OUTCOMES.has(entry.outcome)) {
-      fail(file, `pg-sprite reported outcome "${entry.outcome}", which this check does not know.`);
+      fail(file, "Unknown to this check", `pg-sprite reported outcome "${entry.outcome}", which this check does not know.`);
       continue;
     }
     if (entry.outcome === "error") {
-      fail(file, `pg-sprite could not plan this file: ${entry.error ?? "no reason given"}.`);
+      fail(file, "pg-sprite could not plan this file", sentence(entry.error ?? "no reason given"));
       continue;
     }
     const result = entry.result ?? {};
+    review.serverVersion ??= result.server_version ?? null;
     const target = qualifiedName(result);
 
     if (!Array.isArray(result.statements)) {
       // A file-level verdict: pg-sprite planned nothing for the file.
       if (entry.outcome === "refused") {
-        refusal(file, result, `this file`, fail, warn);
+        refusal(file, result, "this file", fail, warn);
       }
       continue;
     }
 
-    const statements = [];
     let refusedStatements = 0;
     for (const statement of result.statements) {
-      statements.push(planned(statement));
       if (!KNOWN_ROUTES.has(statement.route)) {
-        fail(file, `pg-sprite chose route "${statement.route}" for \`${statement.kind}\` on \`${target}\`, which this check does not know.`);
+        fail(file, "Unknown to this check", `pg-sprite chose route "${statement.route}" for \`${statement.kind}\` on \`${target}\`, which this check does not know.`);
         continue;
       }
+      review.rows.push({ file, ...verdict(statement) });
       if (isRefused(statement)) {
         refusedStatements++;
         refusal(file, statement, `\`${statement.kind}\` on \`${target}\``, fail, warn);
         continue;
       }
       if (statement.route === "copy-and-swap") {
-        fail(file, `Rule 6: ${operations(statement)} rewrites \`${target}\`. Use the expand and contract steps in docs/database.md instead.`);
+        fail(file, "Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`. Use the expand and contract steps in docs/database.md instead.`);
       }
       if (statement.destructive) {
-        warn(file, `Rule 5: ${operations(statement)} drops data from \`${target}\`. Ship it only as a contract step, after no running release reads it.`);
+        warn(file, "Drop needs a contract step", `${operations(statement)} deletes data from \`${target}\`. Ship it only after no running release reads it (Rule 5).`);
       }
     }
     if (entry.outcome === "refused" && refusedStatements === 0) {
-      fail(file, "pg-sprite refused this file, and this check found no refused statement in it. Its log is in the \"Plan\" step.");
+      fail(file, "Plan incomplete", "pg-sprite refused this file, and this check found no refused statement in it. Its log is in the \"Plan\" step.");
     }
     for (const advisory of result.advisories ?? []) {
       if (advisory.kind === "enum-label-kept") {
-        warn(file, `The plan keeps label \`${advisory.label}\` in \`${target}\`, because PostgreSQL cannot drop a label from an enum type.`);
+        warn(file, "Enum label stays", `\`${target}\` keeps label \`${advisory.label}\`, because PostgreSQL cannot drop a label from an enum type.`);
       }
-    }
-    if (statements.length > 0) {
-      review.files.push({ file, target, statements });
     }
   }
 
   const refusedFiles = (report.files ?? []).filter((entry) => entry.outcome === "refused");
   if (exitCode === EXIT_REFUSED && refusedFiles.length === 0) {
-    fail(null, "pg-sprite exited 2, which means it refused a file, and the plan names no refused file. Its log is in the \"Plan\" step.");
+    fail(null, "Plan incomplete", "pg-sprite exited 2, which means it refused a file, and the plan names no refused file. Its log is in the \"Plan\" step.");
   }
 
   for (const object of report.source_only ?? []) {
-    warn(null, `\`${object}\` is in the base branch's schema/ and not in this one. The plan drops nothing for it. A drop is a contract step (Rule 5) and needs a reviewed step of its own.`);
+    warn(null, "Removed from schema/", `\`${object}\` is gone from schema/, and the plan drops nothing for it. Drop it in a contract step of its own (Rule 5).`);
   }
   return review;
 }
@@ -163,45 +161,75 @@ function refusal(file, verdict, what, fail, warn) {
   const severity = REFUSAL_CLASSES[verdict.class];
   const detail = verdict.detail ? ` ${sentence(verdict.detail)}` : "";
   if (severity === undefined) {
-    fail(file, `pg-sprite refused ${what} with class "${verdict.class}" (${verdict.reason}), which this check does not know.${detail}`);
+    fail(file, "Unknown to this check", `pg-sprite refused ${what} with class "${verdict.class}" (${verdict.reason}), which this check does not know.${detail}`);
     return;
   }
   switch (verdict.class) {
     case "capability-boundary":
-      warn(file, `pg-sprite cannot run ${what} online yet (${verdict.reason}). Rule 6 needs a separately reviewed procedure for it, and the PR must name it.${detail}`);
+      warn(file, "pg-sprite cannot run this online yet", `${capitalize(what)} needs a separately reviewed procedure, and the PR must name it (Rule 6, \`${verdict.reason}\`).${detail}`);
       return;
     case "no-online-safety-problem":
-      warn(file, `pg-sprite does not plan ${what}. ${OWNERS[verdict.owner] ?? `Its owner is "${verdict.owner}"`} (${verdict.reason}).${detail}`);
+      warn(file, "Runs outside pg-sprite", `pg-sprite does not plan ${what}. ${OWNERS[verdict.owner] ?? `Its owner is "${verdict.owner}"`} (\`${verdict.reason}\`).${detail}`);
       return;
     case "by-design":
-      fail(file, `pg-sprite never runs ${what} in this form (${verdict.reason}). Write the change in a form it can run online.${detail}`);
+      fail(file, "pg-sprite never runs this form", `Write ${what} in a form pg-sprite can run online (\`${verdict.reason}\`).${detail}`);
       return;
     case "project-rule":
       if (verdict.reason === "foreign-key-refused") {
-        fail(file, `pg-sprite refused ${what} because it adds a foreign key. Buzz keeps foreign keys out of the database (Rule 2). Remove the foreign key and check the reference in the application transaction.`);
+        fail(file, "Rule 2: no foreign keys", `${capitalize(what)} adds a foreign key. Remove it and check the reference in the application transaction instead.`);
         return;
       }
-      fail(file, `A Buzz schema rule refused ${what} (${verdict.reason}).${detail}`);
+      fail(file, "Buzz schema rule", `A Buzz schema rule refused ${what} (\`${verdict.reason}\`).${detail}`);
       return;
     default:
-      fail(file, `pg-sprite stopped on ${what} (${verdict.class}: ${verdict.reason}). Rerun the check, and report it to pg-sprite if it fails again.${detail}`);
+      fail(file, "pg-sprite stopped", `pg-sprite stopped on ${what} (${verdict.class}: \`${verdict.reason}\`). Rerun the check, and report it to pg-sprite if it fails again.${detail}`);
   }
 }
 
-// planned is what the summary shows for one statement: the SQL the file asks
-// for and, when pg-sprite runs something else, what it runs instead.
-function planned(statement) {
+// What a decision's reason means for the table, in words. A reason missing
+// here is shown as pg-sprite's own name for it.
+const REASONS = {
+  "metadata-only": "Metadata only: no rows are read or rewritten.",
+  "online-idiom": "Already written in its online form.",
+  "fast-default": "PostgreSQL stores the default once: no row is rewritten.",
+  "binary-coercible": "PostgreSQL relabels the type: no row is rewritten.",
+  "safer-idiom": "As written it blocks writes while it runs.",
+  "type-rewrite": "The type change rewrites every row.",
+  "volatile-default": "PostgreSQL computes the default for every row.",
+  "generated-stored": "A stored generated column is computed for every row.",
+  "not-null-without-default": "Existing rows have no value for the column.",
+};
+
+// Statement kinds whose effect is clearer than their decision's reason.
+const KIND_REASONS = {
+  "create-table": "A new table locks nothing that exists.",
+  "add-enum-value": "A new enum label locks no table.",
+};
+
+// verdict is one row of the plan table: the statement, what pg-sprite does
+// with it, why, and the SQL it runs when that differs from the statement.
+function verdict(statement) {
   const exec = statement.exec_sql ?? [];
   const asWritten = exec.length === 1 && exec[0] === statement.sql;
-  let runs = "as written";
-  if (statement.route === "refuse") {
-    runs = "refused";
-  } else if (statement.route === "copy-and-swap") {
-    runs = "background copy";
-  } else if (!asWritten) {
-    runs = "rewritten";
+  const why = KIND_REASONS[statement.kind] ?? reasons(statement);
+  if (isRefused(statement)) {
+    return { sql: statement.sql, verdict: "Refused", why: `\`${statement.reason}\``, exec: [] };
   }
-  return { sql: statement.sql, runs, exec: asWritten ? [] : exec };
+  if (statement.route === "copy-and-swap") {
+    return { sql: statement.sql, verdict: "Rewrites the table", why, exec: [] };
+  }
+  if (statement.destructive) {
+    return { sql: statement.sql, verdict: "Drops data", why, exec: asWritten ? [] : exec };
+  }
+  if (!asWritten) {
+    return { sql: statement.sql, verdict: "Online in a safer form", why, exec };
+  }
+  return { sql: statement.sql, verdict: "Online as written", why, exec: [] };
+}
+
+function reasons(statement) {
+  const names = [...new Set((statement.decisions ?? []).map((d) => d.reason).filter(Boolean))];
+  return names.map((name) => REASONS[name] ?? `\`${name}\``).join(" ");
 }
 
 function operations(statement) {
@@ -217,64 +245,98 @@ function qualifiedName(result) {
   return result.schema ? `${result.schema}.${name}` : name;
 }
 
+function capitalize(text) {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function sentence(text) {
-  const trimmed = text.trim();
-  const capitalized = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  const capitalized = capitalize(text.trim());
   return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
 }
 
-// renderSummary is the job summary's markdown.
-export function renderSummary(review) {
-  const lines = ["## Schema plan", ""];
-  if (review.errors.length === 0 && review.warnings.length === 0 && review.files.length === 0) {
-    lines.push("pg-sprite plans no change to the database for this PR.", "");
+// renderSummary is the job summary's markdown. It leads with the result and
+// what needs a reviewer's attention, then lists every planned statement.
+// `context` names the pg-sprite version and the base branch for the header.
+export function renderSummary(review, context = {}) {
+  const lines = ["## pg-sprite plan", ""];
+  const header = [
+    context.pgSpriteVersion ? `pg-sprite ${context.pgSpriteVersion}` : "pg-sprite",
+    review.serverVersion ? `PostgreSQL ${review.serverVersion}` : null,
+    context.baseRef ? `planned from \`schema/\` on \`${context.baseRef}\`` : "planned from the base branch's `schema/`",
+    "plan only, nothing ran",
+  ].filter(Boolean);
+  lines.push(header.join(" · "), "");
+
+  const { errors, warnings, rows } = review;
+  lines.push(...banner(review), "");
+  if (errors.length === 0 && warnings.length === 0 && rows.length === 0) {
     return lines.join("\n");
   }
-  const section = (title, items) => {
+
+  const findings = (heading, items) => {
     if (items.length === 0) {
       return;
     }
-    lines.push(`### ${title}`, "");
-    for (const { file, message } of items) {
-      lines.push(file ? `- \`${file}\`: ${message}` : `- ${message}`);
+    lines.push(`### ${heading}`, "");
+    for (const { file, title, message } of items) {
+      lines.push(`**${title}**${file ? ` · \`${file}\`` : ""}  `, message, "");
+    }
+  };
+  findings("Fails the check", errors);
+  findings("Needs a reviewed step", warnings);
+
+  if (rows.length > 0) {
+    lines.push("### Plan", "", "| File | Statement | Verdict |", "|---|---|---|");
+    for (const row of rows) {
+      const runs = row.exec.length > 0 ? `<br>pg-sprite runs instead:<br>${steps(row.exec)}` : "";
+      lines.push(`| ${cellCode(row.file.replace(/^schema\//, ""))} | ${cellCode(row.sql)} | **${row.verdict}**<br>${cellText(row.why)}${runs} |`);
     }
     lines.push("");
-  };
-  section("Fails the check", review.errors);
-  section("Warnings", review.warnings);
-  if (review.files.length > 0) {
-    lines.push("### What pg-sprite would run", "");
-    for (const { file, target, statements } of review.files) {
-      lines.push(`#### \`${target}\` (\`${file}\`)`, "");
-      for (const { sql, runs, exec } of statements) {
-        lines.push(`${label(runs)}:`, "", "```sql", `${sql};`, "```", "");
-        if (exec.length > 0) {
-          lines.push("pg-sprite runs it as:", "", "```sql", ...exec.map((s) => `${s};`), "```", "");
-        }
-      }
-    }
   }
   return lines.join("\n");
 }
 
-function label(runs) {
-  switch (runs) {
-    case "as written":
-      return "Runs as written";
-    case "rewritten":
-      return "Runs in a safer form";
-    case "background copy":
-      return "Rewrites the table with a background copy";
-    default:
-      return "Refused";
+// steps lists the SQL pg-sprite runs in a table cell, numbered when there is
+// more than one statement.
+function steps(exec) {
+  if (exec.length === 1) {
+    return cellCode(exec[0]);
   }
+  return exec.map((sql, i) => `${i + 1}. ${cellCode(sql)}`).join("<br>");
+}
+
+// banner is the one-line result, as a GitHub alert so it stands out.
+function banner({ errors, warnings, rows }) {
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  if (errors.length > 0) {
+    return ["> [!CAUTION]", `> **Fails.** Fix ${errors.length === 1 ? "the finding" : `the ${errors.length} findings`} below before this PR merges.`];
+  }
+  if (warnings.length > 0) {
+    return ["> [!WARNING]", `> **Passes with ${count(warnings.length, "warning", "warnings")}.** ${warnings.length === 1 ? "It needs" : "Each needs"} a reviewed step before it ships.`];
+  }
+  if (rows.length === 0) {
+    return ["> [!NOTE]", "> **No database change.** pg-sprite plans nothing for this PR."];
+  }
+  return ["> [!TIP]", `> **Every statement runs online.** ${count(rows.length, "statement", "statements")}, all allowed by docs/database.md.`];
+}
+
+// cellCode is inline code that survives a table cell: a pipe would end the
+// cell, and a backtick in the SQL would end the code span.
+function cellCode(text) {
+  const fence = text.includes("`") ? "`` " : "`";
+  const close = fence === "`" ? "`" : " ``";
+  return `${fence}${text.replaceAll("|", "\\|").replaceAll("\n", " ")}${close}`;
+}
+
+function cellText(text) {
+  return text.replaceAll("|", "\\|").replaceAll("\n", " ");
 }
 
 // annotations are GitHub workflow commands that mark each finding on its file.
 export function annotations(review) {
-  const command = (level, { file, message }) => {
-    const props = file ? ` file=${escapeProperty(file)}` : "";
-    return `::${level}${props}::${escapeData(message)}`;
+  const command = (level, { file, title, message }) => {
+    const props = [file ? `file=${escapeProperty(file)}` : null, title ? `title=${escapeProperty(title)}` : null].filter(Boolean);
+    return `::${level}${props.length > 0 ? ` ${props.join(",")}` : ""}::${escapeData(message)}`;
   };
   return [
     ...review.errors.map((f) => command("error", f)),
@@ -303,7 +365,10 @@ function main(argv) {
     console.error(`read ${reportPath}: ${err.message}`);
   }
   const review = reviewReport(report, { exitCode: Number(exit), root: process.cwd() });
-  const summary = renderSummary(review);
+  const summary = renderSummary(review, {
+    pgSpriteVersion: process.env.PG_SPRITE_VERSION,
+    baseRef: process.env.GITHUB_BASE_REF,
+  });
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
   } else {

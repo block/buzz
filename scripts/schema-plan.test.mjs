@@ -91,75 +91,94 @@ const functionInTableFile = {
 
 const review = (r, exitCode = 0) => reviewReport(r, { exitCode, root });
 const files = (findings) => findings.map((f) => f.file);
+const titled = (findings) => findings.map((f) => [f.file, f.title, f.message]);
 
 test("a PR that changes nothing passes with an empty plan", () => {
   const got = review(report([tableFile("channels", [])], { summary: { files: 1, no_changes: 1 } }));
-  assert.deepEqual(got, { errors: [], warnings: [], files: [] });
-  assert.match(renderSummary(got), /pg-sprite plans no change to the database for this PR\./);
+  assert.deepEqual(got, { errors: [], warnings: [], rows: [], serverVersion: null });
+  const summary = renderSummary(got, { pgSpriteVersion: "v0.5.11", baseRef: "main" });
+  assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.11 · planned from `schema\/` on `main` · plan only, nothing ran\n/);
+  assert.match(summary, /> \[!NOTE\]\n> \*\*No database change\.\*\*/);
+  assert.doesNotMatch(summary, /### Plan/);
 });
 
 test("an online change passes and is shown as written", () => {
   const got = review(report([tableFile("channels", [addColumn])]));
   assert.deepEqual(got.errors, []);
   assert.deepEqual(got.warnings, []);
-  assert.deepEqual(got.files, [
+  assert.deepEqual(got.rows, [
     {
       file: "schema/tables/public/channels.sql",
-      target: "public.channels",
-      statements: [{ sql: addColumn.sql, runs: "as written", exec: [] }],
+      sql: addColumn.sql,
+      verdict: "Online as written",
+      why: "PostgreSQL stores the default once: no row is rewritten.",
+      exec: [],
     },
   ]);
-  assert.match(renderSummary(got), /Runs as written:\n\n```sql\nALTER TABLE public\.channels ADD COLUMN slow_mode_seconds/);
+  const summary = renderSummary(got);
+  assert.match(summary, /> \[!TIP\]\n> \*\*Every statement runs online\.\*\* 1 statement, all allowed by docs\/database\.md\./);
+  assert.match(
+    summary,
+    /\| `tables\/public\/channels\.sql` \| `ALTER TABLE public\.channels ADD COLUMN slow_mode_seconds int DEFAULT 0 NOT NULL` \| \*\*Online as written\*\*<br>PostgreSQL stores the default once: no row is rewritten\. \|/,
+  );
 });
 
 test("a change pg-sprite runs in a safer form shows both forms", () => {
   const got = review(report([tableFile("channel_members", [addForeignKey])]));
   assert.deepEqual(got.errors, []);
-  assert.deepEqual(got.files[0].statements[0], {
-    sql: addForeignKey.sql,
-    runs: "rewritten",
-    exec: addForeignKey.exec_sql,
-  });
+  assert.equal(got.rows[0].verdict, "Online in a safer form");
+  assert.deepEqual(got.rows[0].exec, addForeignKey.exec_sql);
   const summary = renderSummary(got);
-  assert.match(summary, /Runs in a safer form:/);
-  assert.match(summary, /pg-sprite runs it as:\n\n```sql\n.*NOT VALID;\nALTER TABLE "public"\."channel_members" VALIDATE CONSTRAINT "fk";\n```/);
+  assert.match(summary, /\*\*Online in a safer form\*\*<br>As written it blocks writes while it runs\.<br>pg-sprite runs instead:<br>1\. `.*NOT VALID`<br>2\. `ALTER TABLE "public"\."channel_members" VALIDATE CONSTRAINT "fk"` \|/);
 });
 
 test("a type change that rewrites the table fails under Rule 6", () => {
   const got = review(report([tableFile("channels", [retype])]));
   assert.deepEqual(files(got.errors), ["schema/tables/public/channels.sql"]);
-  assert.equal(
-    got.errors[0].message,
-    "Rule 6: `ALTER COLUMN max_members TYPE int8` rewrites `public.channels`. Use the expand and contract steps in docs/database.md instead.",
-  );
-  assert.equal(got.files[0].statements[0].runs, "background copy");
+  assert.deepEqual(titled(got.errors), [[
+    "schema/tables/public/channels.sql",
+    "Rule 6: rewrites the table",
+    "`ALTER COLUMN max_members TYPE int8` rewrites every row of `public.channels`. Use the expand and contract steps in docs/database.md instead.",
+  ]]);
+  assert.equal(got.rows[0].verdict, "Rewrites the table");
+  const summary = renderSummary(got);
+  assert.match(summary, /> \[!CAUTION\]\n> \*\*Fails\.\*\* Fix the finding below before this PR merges\./);
+  assert.match(summary, /### Fails the check\n\n\*\*Rule 6: rewrites the table\*\* · `schema\/tables\/public\/channels\.sql`  \n`ALTER COLUMN/);
 });
 
 test("a drop passes with a Rule 5 warning", () => {
   const got = review(report([tableFile("channels", [dropColumn])]));
   assert.deepEqual(got.errors, []);
-  assert.equal(
-    got.warnings[0].message,
-    "Rule 5: `DROP COLUMN canvas` drops data from `public.channels`. Ship it only as a contract step, after no running release reads it.",
-  );
+  assert.deepEqual(titled(got.warnings), [[
+    "schema/tables/public/channels.sql",
+    "Drop needs a contract step",
+    "`DROP COLUMN canvas` deletes data from `public.channels`. Ship it only after no running release reads it (Rule 5).",
+  ]]);
+  assert.equal(got.rows[0].verdict, "Drops data");
+  assert.match(renderSummary(got), /> \[!WARNING\]\n> \*\*Passes with 1 warning\.\*\* It needs a reviewed step before it ships\./);
 });
 
 test("a change pg-sprite cannot run online yet passes with a warning", () => {
   const got = review(report([tableFile("events", [setExpression])]), 2);
   assert.deepEqual(got.errors, []);
   assert.deepEqual(files(got.warnings), ["schema/tables/public/events.sql"]);
-  assert.match(got.warnings[0].message, /^pg-sprite cannot run `set-generated-expression` on `public\.events` online yet \(unsupported-statement\)\. Rule 6 needs a separately reviewed procedure/);
-  assert.equal(got.files[0].statements[0].runs, "refused");
+  assert.equal(got.warnings[0].title, "pg-sprite cannot run this online yet");
+  assert.equal(
+    got.warnings[0].message,
+    "`set-generated-expression` on `public.events` needs a separately reviewed procedure, and the PR must name it (Rule 6, `unsupported-statement`).",
+  );
+  assert.equal(got.rows[0].verdict, "Refused");
 });
 
 test("a statement pg-sprite leaves to an operator passes with a warning", () => {
   const got = review(report([functionInTableFile]), 2);
   assert.deepEqual(got.errors, []);
-  assert.equal(
-    got.warnings[0].message,
-    "pg-sprite does not plan this file. An operator runs it by hand (unsupported-statement). A desired file holds one CREATE TABLE, its indexes, and its row security; nothing was planned or executed.",
-  );
-  assert.deepEqual(got.files, []);
+  assert.deepEqual(titled(got.warnings), [[
+    "schema/tables/public/channel_pins.sql",
+    "Runs outside pg-sprite",
+    "pg-sprite does not plan this file. An operator runs it by hand (`unsupported-statement`). A desired file holds one CREATE TABLE, its indexes, and its row security; nothing was planned or executed.",
+  ]]);
+  assert.deepEqual(got.rows, []);
 });
 
 test("refusals pg-sprite will not lift fail the check", () => {
@@ -182,21 +201,19 @@ test("a foreign key the run refuses fails the check with Rule 2", () => {
     class: "project-rule",
   };
   const got = review(report([{ ...tableFile("kids", [statement]), outcome: "refused" }]), 2);
-  assert.deepEqual(
-    got.errors.map((e) => [e.file, e.message]),
-    [[
-      "schema/tables/public/kids.sql",
-      "pg-sprite refused `create-table` on `public.kids` because it adds a foreign key. Buzz keeps foreign keys out of the database (Rule 2). Remove the foreign key and check the reference in the application transaction.",
-    ]],
-  );
+  assert.deepEqual(titled(got.errors), [[
+    "schema/tables/public/kids.sql",
+    "Rule 2: no foreign keys",
+    "`create-table` on `public.kids` adds a foreign key. Remove it and check the reference in the application transaction instead.",
+  ]]);
   assert.deepEqual(got.warnings, []);
 });
 
 test("a refused file with no refused statement fails closed", () => {
   const got = review(report([{ ...tableFile("channels", [addColumn]), outcome: "refused" }]), 2);
   assert.deepEqual(
-    got.errors.map((e) => [e.file, e.message]),
-    [["schema/tables/public/channels.sql", 'pg-sprite refused this file, and this check found no refused statement in it. Its log is in the "Plan" step.']],
+    titled(got.errors),
+    [["schema/tables/public/channels.sql", "Plan incomplete", 'pg-sprite refused this file, and this check found no refused statement in it. Its log is in the "Plan" step.']],
   );
 });
 
@@ -220,8 +237,8 @@ test("a removed enum label and a removed table are warnings", () => {
   assert.deepEqual(
     got.warnings.map((w) => w.message),
     [
-      "The plan keeps label `expired` in `public.approval_status`, because PostgreSQL cannot drop a label from an enum type.",
-      "`table audit` is in the base branch's schema/ and not in this one. The plan drops nothing for it. A drop is a contract step (Rule 5) and needs a reviewed step of its own.",
+      "`public.approval_status` keeps label `expired`, because PostgreSQL cannot drop a label from an enum type.",
+      "`table audit` is gone from schema/, and the plan drops nothing for it. Drop it in a contract step of its own (Rule 5).",
     ],
   );
 });
@@ -231,8 +248,8 @@ test("a failed run fails the check", () => {
   assert.deepEqual(
     review(report([errored]), 1).errors.map((e) => e.message),
     [
-      'pg-sprite exited 1, so the plan is incomplete. Its log is in the "Plan" step.',
-      'pg-sprite could not plan this file: parse: syntax error at or near "TABEL".',
+      'pg-sprite exited 1. Its log is in the "Plan" step.',
+      'Parse: syntax error at or near "TABEL".',
     ],
   );
   assert.equal(review(null, 1).errors.length, 2);
@@ -251,10 +268,13 @@ test("anything the check does not know fails it", () => {
 
 test("annotations name the file and escape the message", () => {
   const got = annotations({
-    errors: [{ file: "schema/tables/public/a,b.sql", message: "50% done\nnext" }],
-    warnings: [{ file: null, message: "no file" }],
+    errors: [{ file: "schema/tables/public/a,b.sql", title: "Rule 6: rewrites", message: "50% done\nnext" }],
+    warnings: [{ file: null, title: "Removed", message: "no file" }],
   });
-  assert.deepEqual(got, ["::error file=schema/tables/public/a%2Cb.sql::50%25 done%0Anext", "::warning::no file"]);
+  assert.deepEqual(got, [
+    "::error file=schema/tables/public/a%2Cb.sql,title=Rule 6%3A rewrites::50%25 done%0Anext",
+    "::warning title=Removed::no file",
+  ]);
 });
 
 const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "schema-plan-")));
@@ -270,15 +290,34 @@ test("the command writes the summary and exits 1 on a failure", () => {
   const run = spawnSync(process.execPath, [script, reportPath, "0"], {
     cwd: dir,
     encoding: "utf8",
-    env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath },
+    env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, PG_SPRITE_VERSION: "v0.5.11", GITHUB_BASE_REF: "main" },
   });
   assert.equal(run.status, 1, run.stderr);
-  assert.match(run.stdout, /^::error file=schema\/tables\/public\/channels\.sql::Rule 6:/m);
+  assert.match(run.stdout, /^::error file=schema\/tables\/public\/channels\.sql,title=Rule 6%3A rewrites the table::`ALTER COLUMN/m);
   assert.match(readFileSync(summaryPath, "utf8"), /### Fails the check/);
+  assert.match(readFileSync(summaryPath, "utf8"), /^pg-sprite v0\.5\.11 · planned from `schema\/` on `main` ·/m);
 });
 
 test("the command fails closed on a report it cannot read", () => {
   const run = spawnSync(process.execPath, [script, path.join(dir, "missing.json"), "0"], { encoding: "utf8" });
   assert.equal(run.status, 1);
   assert.match(run.stdout, /pg-sprite printed no plan/);
+});
+
+test("a table cell keeps a pipe in the SQL inside its cell", () => {
+  const concat = { ...addColumn, sql: "ALTER TABLE public.channels ADD COLUMN label text DEFAULT 'a' || 'b'", exec_sql: undefined };
+  concat.exec_sql = [concat.sql];
+  const summary = renderSummary(review(report([tableFile("channels", [concat])])));
+  assert.match(summary, /DEFAULT 'a' \\\|\\\| 'b'`/);
+});
+
+test("a new table and a new enum label say what they lock", () => {
+  const createTable = { ...addColumn, sql: "CREATE TABLE public.pins (id bigint PRIMARY KEY)", kind: "create-table", decisions: [{ operation: "CREATE TABLE", route: "native", reason: "metadata-only" }] };
+  createTable.exec_sql = [createTable.sql];
+  const got = review(report([tableFile("pins", [createTable])]));
+  assert.equal(got.rows[0].why, "A new table locks nothing that exists.");
+  const addValue = { ...addColumn, sql: "ALTER TYPE public.channel_type ADD VALUE 'voice'", kind: "add-enum-value", decisions: [{ operation: "ADD VALUE voice", route: "native", reason: "metadata-only" }] };
+  addValue.exec_sql = [addValue.sql];
+  const enumFile = { path: `${root}/schema/types/channel_type.sql`, kind: "enum_type", outcome: "changes", result: { schema: "public", type: "channel_type", statements: [addValue] } };
+  assert.equal(review(report([enumFile])).rows[0].why, "A new enum label locks no table.");
 });

@@ -1,9 +1,9 @@
-name: schema plan
+name: schema
 
 # Plans every change to the declarative schema in schema/ with pg-sprite and
-# shows the plan in the job summary: the SQL that would run, the safer form
-# pg-sprite runs instead where it has one, and what needs a reviewed step of
-# its own. pg-sprite loads the base branch's schema/ into a scratch PostgreSQL
+# shows the plan in the job summary: the result first, then what needs a
+# reviewed step, then each statement with what pg-sprite does with it and
+# why. pg-sprite loads the base branch's schema/ into a scratch PostgreSQL
 # 17, the version Buzz's compose files run, so no database or secret is
 # needed, and the check works the same on pull requests from forks.
 #
@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   plan:
-    name: Plan schema changes
+    name: pg-sprite plan
     runs-on: ubuntu-latest
     # A plan of the whole schema takes under a minute; the rest is fetching
     # tools, which ci-hermit-retry.sh bounds.
@@ -73,4 +73,6 @@ jobs:
       - name: Review the plan
         env:
           PG_SPRITE_EXIT: ${{ steps.plan.outputs.exit }}
-        run: ./bin/node scripts/schema-plan.mjs "$RUNNER_TEMP/schema-plan.json" "$PG_SPRITE_EXIT"
+        run: |
+          PG_SPRITE_VERSION="$(./bin/pg-sprite --version)" \
+            ./bin/node scripts/schema-plan.mjs "$RUNNER_TEMP/schema-plan.json" "$PG_SPRITE_EXIT"
