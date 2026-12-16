@@ -696,12 +696,21 @@ async fn validate_intent(
                     "intent takes community_host, channel_id, expected_name and new_name",
                 ));
             };
-            Ok(state
+            // Resolve the host the way execution binds it, and require a
+            // target: an untargeted rename would escape the community purge.
+            let host = buzz_core::tenant::normalize_host(host);
+            let record = state
                 .db
-                .lookup_community_by_host_for_management(buzz_db::Scope::Fleet, host)
+                .lookup_community_by_host_for_management(buzz_db::Scope::Fleet, &host)
                 .await
                 .map_err(db_error)?
-                .map(|record| *record.id.as_uuid()))
+                .ok_or_else(|| {
+                    bad_request(
+                        "unknown_community_host",
+                        "no community is served at this host",
+                    )
+                })?;
+            Ok(Some(*record.id.as_uuid()))
         }
     }
 }

@@ -58,25 +58,31 @@ pub(super) async fn rename(
         )
     })?;
     check_event(event, &intent, signer)?;
-    let tenant = crate::tenant::bind_community(state, &intent.community_host)
-        .await
-        .map_err(|e| match e {
-            crate::tenant::BindError::UnmappedHost => refuse(
-                StatusCode::BAD_REQUEST,
-                "unknown_community_host",
-                "no community is served at this host",
-            ),
-            crate::tenant::BindError::Lookup(_) => refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "community lookup failed",
-            ),
-        })?;
+    // Execution checks the target the proposal recorded against the
+    // intent's host on the completion's own connection, so the rename lands
+    // in the community a purge will sever it from.
+    let host = buzz_core::tenant::normalize_host(&intent.community_host);
+    let mut completion = completion;
+    let community = completion.confirm_target_host(&host).await.map_err(|e| {
+        tracing::warn!(error = %e, "channel_rename target lookup failed");
+        refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "community lookup failed",
+        )
+    })?;
+    let community = community.ok_or_else(|| {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            "unknown_community_host",
+            "no community is served at this host",
+        )
+    })?;
     let (completion, write) = state
         .db
         .apply_channel_rename_command(
             completion,
-            buzz_db::Scope::Channel(tenant.community(), intent.channel_id),
+            buzz_db::Scope::Channel(community, intent.channel_id),
             event,
             &intent.expected_name,
             &intent.new_name,
@@ -102,7 +108,7 @@ pub(super) async fn rename(
             }
         })?;
     let receipt = json!({
-        "community_host": tenant.host(),
+        "community_host": host,
         "channel_id": intent.channel_id,
         "old_name": intent.expected_name,
         "new_name": intent.new_name,

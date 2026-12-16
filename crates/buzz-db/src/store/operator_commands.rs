@@ -248,6 +248,25 @@ pub struct CommandCompletion {
 }
 
 impl CommandCompletion {
+    /// The command's target community when it is still served at
+    /// `normalized_host`, read on this completion's transaction.
+    pub async fn confirm_target_host(
+        &mut self,
+        normalized_host: &str,
+    ) -> Result<Option<buzz_core::CommunityId>> {
+        let Some(target) = self.command.target_community else {
+            return Ok(None);
+        };
+        let found: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM communities WHERE id = $1 AND lower(host) = lower($2)",
+        )
+        .bind(target)
+        .bind(normalized_host)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(found.map(buzz_core::CommunityId::from_uuid))
+    }
+
     /// Record the receipt and commit the action with it.
     pub async fn finish(self, receipt: &Value) -> Result<OperatorCommand> {
         self.finish_with_effects(receipt, None).await
