@@ -13,8 +13,8 @@ pub struct ApiError {
 }
 
 #[derive(Serialize)]
-struct ErrorEnvelope {
-    error: ErrorBody,
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
     /// Typed result fields an error answer carries beside the envelope.
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -22,8 +22,8 @@ struct ErrorEnvelope {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ErrorBody {
-    code: &'static str,
+struct ErrorBody<'a> {
+    code: &'a str,
     message: String,
     request_id: uuid::Uuid,
 }
@@ -127,6 +127,54 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         self.into_response_with(serde_json::Map::new())
     }
+}
+
+/// The admin envelope for a refusal in the operator origin's flat form,
+/// `{"error": "<message>", "code": "<code>", ...}`: the shared command
+/// handlers and the dual-control gate answer that way on both hosts. Other
+/// fields stay beside the envelope; a body without a code takes the status's.
+pub(crate) fn nested(
+    (status, axum::Json(body)): (StatusCode, axum::Json<serde_json::Value>),
+) -> Response {
+    let mut extra = match body {
+        serde_json::Value::Object(object) => object,
+        _ => serde_json::Map::new(),
+    };
+    let message = match extra.remove("error") {
+        Some(serde_json::Value::String(message)) => message,
+        _ => "request failed".to_owned(),
+    };
+    let code = match extra.remove("code") {
+        Some(serde_json::Value::String(code)) => code,
+        _ => match status {
+            StatusCode::BAD_REQUEST => "invalid_request",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::CONFLICT => "conflict",
+            _ => "internal_error",
+        }
+        .to_owned(),
+    };
+    let mut response = (
+        status,
+        Json(ErrorEnvelope {
+            error: ErrorBody {
+                code: &code,
+                message,
+                request_id: uuid::Uuid::new_v4(),
+            },
+            extra,
+        }),
+    )
+        .into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Nostr"),
+        );
+    }
+    response
 }
 
 impl From<buzz_db::DbError> for ApiError {

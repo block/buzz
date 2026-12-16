@@ -338,7 +338,7 @@ pub(super) async fn control(
         )
         .await
         {
-            return Ok(refusal.into_response());
+            return Ok(super::error::nested(refusal));
         }
     }
     let request_id = body
