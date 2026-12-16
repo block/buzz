@@ -241,6 +241,8 @@ fn new_channel<'a>(created_by: &'a [u8], name: &'a str) -> NewChannel<'a> {
         labels: &[],
         unlisted: false,
         admin_adds: false,
+        handle: None,
+        mentionable: false,
         members: &[],
     }
 }
