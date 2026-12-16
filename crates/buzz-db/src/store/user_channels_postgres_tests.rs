@@ -67,9 +67,20 @@ impl Fixture {
     }
 
     async fn add(&self, channel: Uuid, who: &[u8], role: MemberRole) {
-        crate::channel_members::add_member(&self.db.pool, self.community, channel, who, role, None)
-            .await
-            .expect("add member");
+        self.add_as(channel, who, role, None).await;
+    }
+
+    async fn add_as(&self, channel: Uuid, who: &[u8], role: MemberRole, actor: Option<&[u8]>) {
+        crate::channel_members::add_member(
+            &self.db.pool,
+            self.community,
+            channel,
+            who,
+            role,
+            actor,
+        )
+        .await
+        .expect("add member");
     }
 
     /// The users of the queued items of `channel`, in queue order.
@@ -176,7 +187,8 @@ async fn membership_changes_queue_items_and_the_worker_writes_the_rows() {
     want.sort();
     assert_eq!(f.rows(channel).await, want);
 
-    f.add(channel, &ann, MemberRole::Admin).await;
+    f.add_as(channel, &ann, MemberRole::Admin, Some(&owner))
+        .await;
     f.drain(channel).await;
     assert!(f.rows(channel).await.contains(&row(&ann, "admin")));
 
