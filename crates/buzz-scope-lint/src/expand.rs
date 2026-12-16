@@ -72,10 +72,6 @@ const MAX_TOKENS: usize = 20_000;
 /// the module for the whole block.
 pub const BLOCK_GLOB: &str = "*block";
 
-/// Prefixes the import name of a `use` whose path does not start in this
-/// crate (`use real::name;`, `use other::*;`).
-pub const FOREIGN: &str = "foreign:";
-
 /// What a first walk of the crate learns, so a second one can expand names
 /// and macros that are declared after (or in another module than) their use.
 #[derive(Default, Clone)]
@@ -88,8 +84,21 @@ pub struct Globals {
     /// Names a module brings in with `use`, as `(file, module, name)`; a
     /// glob is the name `*`, or [`BLOCK_GLOB`] inside a block.
     pub(crate) imports: HashSet<(PathBuf, Vec<String>, String)>,
+    /// Every `use` leaf as `(file, module, name, first path segment, in a
+    /// block)`; the first segment is empty for `use name;`.
+    pub(crate) uses: HashSet<(PathBuf, Vec<String>, String, String, bool)>,
+    /// The names of all the crate's modules.
+    pub(crate) modules: HashSet<String>,
     /// Macros whose body names SQL text (see [`Globals::finish`]).
     sqlish: HashSet<String>,
+    /// Names some `use` brings in from outside the crate (see
+    /// [`Globals::finish`]).
+    foreign_names: HashSet<String>,
+    /// The modules with a glob `use` from outside the crate.
+    foreign_glob_modules: HashSet<(PathBuf, Vec<String>)>,
+    /// True when any module has such a glob outside a block: it may
+    /// re-export any macro to the modules that import from it.
+    foreign_glob_anywhere: bool,
 }
 
 #[derive(Clone)]
@@ -159,6 +168,8 @@ impl Globals {
         }
         self.opaque.extend(other.opaque);
         self.imports.extend(other.imports);
+        self.uses.extend(other.uses);
+        self.modules.extend(other.modules);
     }
 
     /// Works out which macros name SQL: a literal in the body that looks
@@ -187,6 +198,24 @@ impl Globals {
             }
         }
         self.sqlish = sqlish;
+        // A `use` starts in this crate with `crate`, `self`, `super`, a lone
+        // name (`pub(crate) use name;`) or the name of one of its modules.
+        // Anything else is another crate (or a path the lint cannot place).
+        for (file, module, name, root, block) in &self.uses {
+            let local = matches!(root.as_str(), "" | "crate" | "self" | "super")
+                || self.modules.contains(root);
+            if local {
+                continue;
+            }
+            if name != "*" {
+                self.foreign_names.insert(name.clone());
+            } else {
+                self.foreign_glob_modules
+                    .insert((file.clone(), module.clone()));
+                // A `use` in a block is private to it: it re-exports nothing.
+                self.foreign_glob_anywhere |= !block;
+            }
+        }
     }
 
     /// True when `name` is a crate-local macro.
@@ -483,17 +512,27 @@ impl Texts<'_> {
     }
 
     /// True when a bare call `name!` may mean another macro than the one the
-    /// lint finds by name. Macros are found by name across the crate, so a
-    /// rename (`use real::unscoped as name;`) anywhere, a glob in a block,
-    /// or a `use` of `name` or a glob that does not start in this crate
-    /// (which may bring in any macro) puts the call in doubt. A `use` that
-    /// starts in this crate brings in only a crate macro of that name, and
+    /// lint finds by name. Macros are found by name across the crate, so
+    /// these put the call in doubt:
+    /// - a rename (`use real::unscoped as name;`) anywhere;
+    /// - a `use` of `name` from outside the crate anywhere (another module
+    ///   may re-export it: `pub(crate) use ext::name;`);
+    /// - a glob in a block of the caller's module, or a glob from outside
+    ///   the crate in it;
+    /// - a glob from outside the crate in any module, when the caller's
+    ///   module imports `name` or has a glob (it may import from the module
+    ///   that re-exports it).
+    ///
+    /// A `use` that starts in this crate brings in only a crate macro, and
     /// two macros of one name are already dynamic.
     fn macro_may_be_imported(&self, name: &str) -> bool {
-        self.globals.opaque.contains(name)
+        let globals = self.globals;
+        let here = (self.file.to_path_buf(), self.module.to_vec());
+        globals.opaque.contains(name)
+            || globals.foreign_names.contains(name)
             || self.imports(BLOCK_GLOB)
-            || self.imports(&format!("{FOREIGN}*"))
-            || self.imports(&format!("{FOREIGN}{name}"))
+            || globals.foreign_glob_modules.contains(&here)
+            || (globals.foreign_glob_anywhere && (self.imports(name) || self.imports("*")))
     }
 
     fn mac(&self, mac: &syn::Macro, depth: usize) -> Option<Vec<(Span, String)>> {
