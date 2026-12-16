@@ -761,7 +761,7 @@ fn command_error(status: StatusCode, value: Option<&Value>) -> CliError {
             let (code, message) = if error.is_object() {
                 (error["code"].as_str(), error["message"].as_str())
             } else {
-                (error.as_str(), value["message"].as_str())
+                (value["code"].as_str(), error.as_str())
             };
             let code = code.unwrap_or("no error code");
             match message {
@@ -1521,13 +1521,13 @@ mod tests {
 
     #[test]
     fn command_errors_keep_the_contract_code() {
-        let reused = json!({ "error": "command_id_reused", "message": "different intent" });
+        let reused = json!({ "error": "different intent", "code": "command_id_reused" });
         assert!(matches!(
             command_error(StatusCode::CONFLICT, Some(&reused)),
             CliError::Conflict(m) if m == "command_id_reused: different intent"
         ));
         assert!(matches!(
-            command_error(StatusCode::NOT_FOUND, Some(&json!({ "error": "not_found" }))),
+            command_error(StatusCode::NOT_FOUND, Some(&json!({ "code": "not_found" }))),
             CliError::NotFound(m) if m == "not_found"
         ));
         assert!(matches!(
