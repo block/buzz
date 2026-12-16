@@ -8,13 +8,8 @@ Skills:
 | Skill | Purpose |
 |-------|---------|
 | `buzz-cli` | Agent-first `buzz` CLI against a relay |
-| `buzz-dev-mcp` | Developer MCP server (`shell`, files, images, todos) |
 | `buzz-relay-dev` | Hermit/`just` local relay development and CI |
 | `buzz-workflows` | YAML workflow create / trigger / approve |
-
-The plugin does not bundle the `buzz-dev-mcp` server, since the binary is built
-from this repository. The `buzz-dev-mcp` skill explains how to build it
-(`cargo build -p buzz-dev-mcp`) and register it in your MCP client.
 
 ## Install
 
