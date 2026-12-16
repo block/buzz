@@ -20,11 +20,6 @@
 //! finish write is retried, and the retry publishes again (system-message
 //! fan-out, the notice DM dispatch and its membership hint). Clients dedupe
 //! by event id.
-//!
-//! The legacy `relay_admin_outbox` table is only drained. Relays that predate
-//! the generic outbox queued deliveries there, and may still do so during a
-//! rolling deploy, so [`run_legacy_drain`] keeps delivering its rows until a
-//! later release drops the table. Both paths run the same deliveries.
 
 use buzz_db::relay_admin_actions::ADMIN_DELIVERY_KIND;
 use buzz_db::Scope;
@@ -34,11 +29,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
-
-use buzz_db::relay_admin_actions::OutboxRecord;
 
 use crate::state::AppState;
 
@@ -78,7 +70,7 @@ pub fn worker(state: &Arc<AppState>) -> Worker<buzz_outbox::OutboxStore, AdminDe
     Worker::new(state.db.outbox_store(), handler(state), policy())
 }
 
-/// One delivery to make, whichever table queued it.
+/// One delivery to make.
 pub(crate) struct Delivery {
     /// The enforcement action the delivery belongs to.
     pub action_id: Uuid,
@@ -89,17 +81,6 @@ pub(crate) struct Delivery {
     /// When it was queued. Signing time of the events it emits, so a retry
     /// produces the same event ids.
     pub created_at: DateTime<Utc>,
-}
-
-impl From<&OutboxRecord> for Delivery {
-    fn from(row: &OutboxRecord) -> Self {
-        Self {
-            action_id: row.action_id,
-            task_type: row.task_type.clone(),
-            payload: row.payload.clone(),
-            created_at: row.created_at,
-        }
-    }
 }
 
 impl TryFrom<&ClaimedItem> for Delivery {
@@ -161,155 +142,7 @@ impl Handler for AdminDeliveryHandler {
     }
 }
 
-/// Lease duration of a legacy row: if the worker pod dies mid-delivery,
-/// another pod picks up the row once the lease expires.
-const LEASE_SECS: i64 = 30;
-/// Legacy rows claimed per tick.
-const BATCH_SIZE: i64 = 16;
-
-/// Drain the legacy `relay_admin_outbox` table until `shutdown` is cancelled.
-/// Idle, it polls on a backoff of up to 10 seconds, one cheap indexed read,
-/// until a release drops the table. Once cancelled it claims no more rows,
-/// and rows it claimed but has not started are given back (see
-/// [`drain_legacy_batch`]).
-pub async fn run_legacy_drain(state: Arc<AppState>, shutdown: CancellationToken) {
-    let worker_id = format!("admin-outbox-{}", Uuid::new_v4());
-    info!(worker_id = %worker_id, "Legacy admin outbox drain started");
-
-    let mut idle_delay = Duration::from_millis(500);
-
-    while !shutdown.is_cancelled() {
-        let pause = match drain_legacy_batch(&state, &worker_id, &shutdown).await {
-            Err(()) => Duration::from_secs(5),
-            Ok(0) => {
-                // Back off exponentially when idle, capped at 10 s.
-                let pause = idle_delay;
-                idle_delay = (idle_delay * 2).min(Duration::from_secs(10));
-                pause
-            }
-            Ok(_) => {
-                idle_delay = Duration::from_millis(500);
-                continue;
-            }
-        };
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            () = shutdown.cancelled() => {}
-        }
-    }
-    info!(worker_id = %worker_id, "Legacy admin outbox drain stopped");
-}
-
-/// Claim one batch of legacy rows and deliver each. Returns how many rows it
-/// claimed, or `Err` when the claim failed. A cancelled `shutdown` claims
-/// nothing.
-pub(crate) async fn drain_legacy_batch(
-    state: &Arc<AppState>,
-    worker_id: &str,
-    shutdown: &CancellationToken,
-) -> Result<usize, ()> {
-    if shutdown.is_cancelled() {
-        return Ok(0);
-    }
-    let lease_until = Utc::now() + chrono::Duration::seconds(LEASE_SECS);
-    let batch = state
-        .db
-        .claim_pending_admin_outbox_batch(Scope::Fleet, worker_id, lease_until, BATCH_SIZE)
-        .await
-        .map_err(|e| error!(worker_id = %worker_id, "Admin outbox claim failed: {e}"))?;
-    let claimed = batch.len();
-    deliver_claimed(state, batch, shutdown).await;
-    Ok(claimed)
-}
-
-/// Deliver claimed legacy rows one after another. Once `shutdown` is
-/// cancelled the rows not yet started are given back, due at once and with
-/// their attempts untouched, so another pod takes them without waiting out
-/// the lease. The row in flight finishes.
-pub(crate) async fn deliver_claimed(
-    state: &Arc<AppState>,
-    batch: Vec<OutboxRecord>,
-    shutdown: &CancellationToken,
-) {
-    for row in batch {
-        if shutdown.is_cancelled() {
-            match state
-                .db
-                .release_admin_outbox_row(Scope::Fleet, row.id, row.claim_token)
-                .await
-            {
-                Ok(_) => {}
-                // The lease still ends, and then another pod claims the row.
-                Err(e) => warn!(outbox_id = %row.id, "Outbox release failed: {e}"),
-            }
-            continue;
-        }
-        deliver_one(state, &row).await;
-    }
-}
-
-/// Attempt to deliver one legacy outbox row and update its state.
-/// Made pub(crate) for integration tests.
-pub(crate) async fn deliver_one(state: &Arc<AppState>, row: &OutboxRecord) {
-    let result = deliver(state, &Delivery::from(row)).await;
-
-    match result {
-        Ok(()) => {
-            match state
-                .db
-                .mark_admin_outbox_delivered(Scope::Fleet, row.id, row.claim_token)
-                .await
-            {
-                Ok(true) => {
-                    info!(
-                        outbox_id = %row.id,
-                        action_id = %row.action_id,
-                        task_type = %row.task_type,
-                        "Outbox row delivered"
-                    );
-                }
-                Ok(false) => {
-                    // Ownership was lost before we could mark delivered (lease expired,
-                    // another worker reclaimed and may have already completed this row).
-                    // Stop processing — the row is in safe hands.
-                    warn!(
-                        outbox_id = %row.id,
-                        "Outbox mark_delivered: ownership lost (stale worker), stopping"
-                    );
-                }
-                Err(e) => {
-                    warn!(outbox_id = %row.id, "mark_delivered failed: {e}");
-                }
-            }
-        }
-        Err(e) => {
-            warn!(
-                outbox_id = %row.id,
-                action_id = %row.action_id,
-                task_type = %row.task_type,
-                error = %e,
-                "Outbox delivery failed"
-            );
-            match state
-                .db
-                .fail_admin_outbox_row(Scope::Fleet, row.id, row.claim_token, &e)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    // Ownership lost — another worker holds this row now. Don't
-                    // double-record the failure.
-                    warn!(outbox_id = %row.id, "fail_outbox_row: ownership lost (stale worker)");
-                }
-                Err(db_err) => {
-                    error!(outbox_id = %row.id, "fail_outbox_row DB call failed: {db_err}");
-                }
-            }
-        }
-    }
-}
-
-/// Make `delivery`, whichever table queued it.
+/// Make `delivery`.
 async fn deliver(state: &Arc<AppState>, delivery: &Delivery) -> Result<(), String> {
     match delivery.task_type.as_str() {
         "tombstone" => deliver_tombstone(state, delivery).await,

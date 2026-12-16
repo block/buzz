@@ -75,15 +75,9 @@ pub const CONTROL_PLANE_TABLES: &[&str] = &[
 /// rows, keyed by `report_community_id` instead of `community_id`.
 ///
 /// Each entry is `(table, predicate)`; the predicate binds the community as
-/// `$1`. Rows go child before parent: outbox rows before their actions, and
-/// both before `moderation_reports`.
-pub const RELAY_ADMIN_TABLES: &[(&str, &str)] = &[
-    (
-        "relay_admin_outbox",
-        "action_id IN (SELECT id FROM relay_admin_actions WHERE report_community_id = $1)",
-    ),
-    ("relay_admin_actions", "report_community_id = $1"),
-];
+/// `$1`. Rows go before `moderation_reports`.
+pub const RELAY_ADMIN_TABLES: &[(&str, &str)] =
+    &[("relay_admin_actions", "report_community_id = $1")];
 
 /// Most rows one PostgreSQL purge transaction deletes or updates.
 ///
@@ -10376,8 +10370,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(unlisted, 1, "deletion does not touch an unlisted table");
     }
 
-    /// Seed one report-backed and one direct staff action, each with an outbox
-    /// row, in `community`. Returns the action ids.
+    /// Seed one report-backed and one direct staff action in `community`.
+    /// Returns the action ids.
     async fn seed_relay_admin_rows(db: &Db, community: Uuid) -> [Uuid; 2] {
         let report_id: Uuid = sqlx::query_scalar(
             "INSERT INTO moderation_reports \
@@ -10407,24 +10401,14 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .fetch_one(&db.pool)
             .await
             .expect("seed relay admin action");
-            sqlx::query(
-                "INSERT INTO relay_admin_outbox (action_id, task_type, state) \
-                 VALUES ($1, 'reporter_notice', 'delivered')",
-            )
-            .bind(action_id)
-            .execute(&db.pool)
-            .await
-            .expect("seed relay admin outbox");
             *slot = action_id;
         }
         ids
     }
 
-    async fn relay_admin_row_counts(db: &Db, community: Uuid) -> (i64, i64) {
-        sqlx::query_as(
-            "SELECT (SELECT count(*) FROM relay_admin_actions WHERE report_community_id = $1), \
-                    (SELECT count(*) FROM relay_admin_outbox o JOIN relay_admin_actions a \
-                       ON a.id = o.action_id WHERE a.report_community_id = $1)",
+    async fn relay_admin_row_count(db: &Db, community: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM relay_admin_actions WHERE report_community_id = $1",
         )
         .bind(community)
         .fetch_one(&db.pool)
@@ -11393,7 +11377,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("batched purge");
 
         assert_eq!(deleted["events"], 7);
-        assert_eq!(deleted["relay_admin_outbox"], 2);
         assert_eq!(deleted["relay_admin_actions"], 2);
         let events = |owner: Uuid| {
             let pool = db.pool.clone();
@@ -12511,9 +12494,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
     }
 
-    /// Report-backed staff actions FK `moderation_reports`, and outbox rows FK
-    /// their action. Purge must delete the community's report-backed and direct
-    /// rows in FK order and leave other communities' rows alone.
+    /// Purge must delete the community's report-backed and direct staff
+    /// actions and leave other communities' rows alone.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn purge_postgres_succeeds_with_relay_admin_action_rows() {
@@ -12586,7 +12568,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .inventory_schema(request.community_id)
             .await
             .expect("inventory");
-        assert_eq!(live.row_counts.get("relay_admin_outbox"), Some(&2));
         assert_eq!(live.row_counts.get("relay_admin_actions"), Some(&2));
 
         store
@@ -12641,10 +12622,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             serde_json::to_value(approvals_after).unwrap()
         );
 
-        assert_eq!(deleted.get("relay_admin_outbox"), Some(&2));
         assert_eq!(deleted.get("relay_admin_actions"), Some(&2));
-        assert_eq!(relay_admin_row_counts(&db, community).await, (0, 0));
-        assert_eq!(relay_admin_row_counts(&db, bystander).await, (2, 2));
+        assert_eq!(relay_admin_row_count(&db, community).await, 0);
+        assert_eq!(relay_admin_row_count(&db, bystander).await, 2);
 
         // Logical verification must prove these tables empty too: a straggler
         // direct action (not write-fenced, no report FK) fails the proof.

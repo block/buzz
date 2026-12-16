@@ -1302,18 +1302,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     ));
     info!("Admin outbox delivery worker started");
 
-    // Relays that predate the generic outbox queued deliveries in
-    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
-    // what is left there until a later release drops the table.
-    outbox_workers.push((
-        "legacy admin outbox drain",
-        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
-            Arc::clone(&state),
-            outbox_shutdown.clone(),
-        )),
-    ));
-    info!("Legacy admin outbox drain started");
-
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
     // Crash safety: a process that died between claim and finalization leaves
