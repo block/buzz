@@ -168,6 +168,7 @@ impl crate::ControlPlane {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
+        // scope-lint: fleet: resolve one community by host, then read its bound issuers
         let row = sqlx::query(
             r#"
             SELECT c.host,
@@ -214,6 +215,7 @@ impl crate::ControlPlane {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
+        // scope-lint: fleet: find unbound active communities across the fleet by host suffix
         let rows = sqlx::query(
             r#"
             SELECT c.id, c.host
@@ -334,6 +336,7 @@ impl crate::ControlPlane {
             crate::observability::WriterOperation::Bootstrap,
         )
         .await?;
+        // scope-lint: fleet: read which of the given hosts have a bound issuer, across communities
         let bound = sqlx::query_scalar(
             r#"
             SELECT c.host
@@ -374,6 +377,7 @@ impl crate::ControlPlane {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
+        // scope-lint: fleet: load the issuer bindings of all active communities for the registry
         let mut stream = sqlx::query_as::<_, (String, String)>(
             r#"
             SELECT c.host, b.issuer
@@ -412,6 +416,7 @@ impl crate::ControlPlane {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
+        // scope-lint: fleet: read the bound issuers of the community with this host
         let issuers = sqlx::query_scalar::<_, String>(
             r#"
             SELECT b.issuer
