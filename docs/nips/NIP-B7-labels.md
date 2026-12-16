@@ -38,6 +38,7 @@ An upload's authorization event (signing fields omitted):
 
 - A client MAY add one `usage` tag to an authorization event whose `t` tag is `upload` or `media`, and MUST NOT add more than one.
 - A client SHOULD omit the tag when no value fits.
+- The tag describes every blob the event authorizes. A client uploading blobs with different usages signs an event for each.
 - The tag is a hint. It never changes the blob's hash or URL, so clients publish and fetch the blob as they would without it.
 
 ## Servers
@@ -51,8 +52,10 @@ An upload's authorization event (signing fields omitted):
 The hint is a tag in the authorization event, not a request header:
 
 - The authorization event already belongs to the upload protocol, and it is signed with the upload it describes.
-- Servers ignore authorization tags they don't know, so a client can send the tag to any server.
+- Servers that implement this NIP accept the tag with any value, so clients can add values without breaking them. [BUD-11][] doesn't say how other servers treat a tag it doesn't define, so this NIP can't promise they ignore it.
 - A browser sends a new request header only after a CORS preflight allows it, and every proxy between client and server would have to forward it. The `Authorization` header already reaches the server.
+
+[NIP-96][] uploads carried a similar hint, the `media_type` form field (`avatar` or `banner`). Blossom uploads have no form fields, so the hint moves into the authorization event.
 
 It is one `usage` tag rather than [NIP-32][] `L` and `l` labels. NIP-32 labels describe events for other readers, under a namespace that tells them apart. This hint has one reader, the server receiving the upload, and the event carrying it is never published.
 
@@ -68,3 +71,4 @@ A client that signs authorization events through a generic Blossom library needs
 [BUD-11]: https://github.com/hzrd149/blossom/blob/master/buds/11.md
 [NIP-B7]: https://github.com/nostr-protocol/nips/blob/master/B7.md
 [NIP-32]: https://github.com/nostr-protocol/nips/blob/master/32.md
+[NIP-96]: https://github.com/nostr-protocol/nips/blob/master/96.md

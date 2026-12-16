@@ -106,22 +106,29 @@ pub(super) fn items(batch: &Value) -> Result<&Vec<Value>> {
 
 // SQL identifiers and key expressions are exclusively from this static list.
 // JSON keys are bound parameters, never interpolated SQL or caller input.
+// It is also the table list content cleanup declares to the table registry.
+pub(super) const SELECTIONS: &[(&str, &str)] = &[
+    ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
+    ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
+    ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
+    ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
+    ("push_wake_outbox", "id=($2->>'id')::uuid"),
+    ("operator_listener_outbox", "id=($2->>'id')::uuid"),
+    ("workflows", "id=($2->>'id')::uuid"),
+    ("workflow_runs", "id=($2->>'id')::uuid"),
+    ("workflow_approvals", "token=decode($2->>'token','hex')"),
+    ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
+    ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
+    ("scheduled_sends", "author=decode($2->>'author','hex') AND schedule_id=$2->>'schedule_id'"),
+];
+
 pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
-    Ok(match item["table"].as_str() {
-        Some("events") => ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
-        Some("reactions") => ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
-        Some("event_mentions") => ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
-        Some("push_match_queue") => ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
-        Some("push_wake_outbox") => ("push_wake_outbox", "id=($2->>'id')::uuid"),
-        Some("operator_listener_outbox") => ("operator_listener_outbox", "id=($2->>'id')::uuid"),
-        Some("workflows") => ("workflows", "id=($2->>'id')::uuid"),
-        Some("workflow_runs") => ("workflow_runs", "id=($2->>'id')::uuid"),
-        Some("workflow_approvals") => ("workflow_approvals", "token=decode($2->>'token','hex')"),
-        Some("scheduled_workflow_fires") => ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
-        Some("push_leases") => ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
-        Some("scheduled_sends") => ("scheduled_sends", "author=decode($2->>'author','hex') AND schedule_id=$2->>'schedule_id'"),
-        _ => return Err(invalid("unknown internal batch table")),
-    })
+    let table = item["table"].as_str();
+    SELECTIONS
+        .iter()
+        .copied()
+        .find(|(name, _)| Some(*name) == table)
+        .ok_or_else(|| invalid("unknown internal batch table"))
 }
 
 pub(super) async fn execute_owned_batch(
