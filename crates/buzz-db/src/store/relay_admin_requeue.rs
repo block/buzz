@@ -158,7 +158,7 @@ impl Db {
                 Err(error) if error.is_connection_unavailable() => return Err(error),
                 Err(DbError::InvalidData(reason)) => RowOutcome::Unmovable(reason),
                 Err(error) => {
-                    warn!(legacy_id = %row.id, %error, "requeueing a legacy admin outbox row failed");
+                    warn!(legacy_id = %row.id, error_kind = %error.kind(), "requeueing a legacy admin outbox row failed");
                     continue;
                 }
             };
@@ -310,7 +310,7 @@ impl Db {
                         continue;
                     }
                 }
-                Err(error) => warn!(%error, "legacy admin outbox requeue pass failed"),
+                Err(error) => warn!(error_kind = %error.kind(), "legacy admin outbox requeue pass failed"),
             }
             let jitter = interval.mul_f64(rand::random::<f64>() / 10.0);
             tokio::select! {
