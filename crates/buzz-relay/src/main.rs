@@ -1095,18 +1095,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Bring every mentionable group's kind:39000 in line with the
     // mentionable-groups switch, which may have changed since it was written.
     // Background, like the repair above; replicas that race on one group are
-    // fenced by its replacement locks.
+    // fenced by its replacement locks. A pass that cannot refresh every group
+    // is retried with backoff until one does.
     {
         let refresh_state = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Err(error) =
-                buzz_relay::handlers::discovery_repair::reconcile_mentionable_group_flags(
-                    &refresh_state,
-                )
-                .await
-            {
-                warn!(%error, "mentionable group discovery refresh failed");
-            }
+            buzz_relay::handlers::discovery_repair::reconcile_mentionable_group_flags_until_clean(
+                &refresh_state,
+            )
+            .await;
         });
     }
 

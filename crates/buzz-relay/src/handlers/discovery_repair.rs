@@ -10,10 +10,11 @@
 
 use buzz_db::Scope;
 use std::sync::Arc;
+use std::time::Duration;
 
 use buzz_core::tenant::TenantContext;
 use chrono::{DateTime, Utc};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::side_effects::{emit_group_discovery_events, ReconcileSummary};
@@ -158,6 +159,71 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
     Ok(summary)
 }
 
+/// Runs [`reconcile_mentionable_group_flags`] until a pass repairs every
+/// group it finds out of line, backing off with jitter between passes, for at
+/// most [`RECONCILE_MAX_PASSES`] passes. Each pass re-reads which groups are
+/// still out of line from the database, so a group whose refresh failed is
+/// retried by the next pass and one fixed meanwhile by an edit is skipped.
+/// A group that keeps failing is left to the next restart or edit, which
+/// read the same database record, rather than swept for as long as the relay
+/// runs.
+pub async fn reconcile_mentionable_group_flags_until_clean(state: &Arc<AppState>) {
+    let clean = retry_until_clean(RECONCILE_MAX_PASSES, || async {
+        reconcile_mentionable_group_flags(state)
+            .await
+            .map(|summary| summary.failed)
+    })
+    .await;
+    if !clean {
+        error!(
+            passes = RECONCILE_MAX_PASSES,
+            "mentionable group discovery refresh gave up; the next restart or edit retries"
+        );
+    }
+}
+
+/// Runs `pass` until it reports no failures, at most `max_passes` times,
+/// sleeping with jittered backoff between passes. Returns whether a pass was
+/// clean.
+async fn retry_until_clean<F, Fut>(max_passes: usize, mut pass: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<usize>>,
+{
+    let mut delay = RECONCILE_RETRY_START;
+    for attempt in 1..=max_passes {
+        match pass().await {
+            Ok(0) => return true,
+            Ok(failed) => warn!(
+                attempt,
+                failed, "mentionable group discovery refresh incomplete"
+            ),
+            Err(error) => warn!(attempt, %error, "mentionable group discovery refresh failed"),
+        }
+        if attempt == max_passes {
+            break;
+        }
+        let jitter =
+            Duration::from_millis(rand::random::<u64>() % (delay.as_millis() as u64 / 2 + 1));
+        tokio::time::sleep(delay + jitter).await;
+        delay = next_reconcile_delay(delay);
+    }
+    false
+}
+
+/// The first wait before a retry of the mentionable-groups refresh.
+const RECONCILE_RETRY_START: Duration = Duration::from_secs(5);
+/// The longest wait between its retries.
+const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(300);
+/// How many passes it makes before leaving the rest to the next restart:
+/// six backoff steps to the cap, then three passes at the cap (about 25
+/// minutes in all).
+const RECONCILE_MAX_PASSES: usize = 10;
+
+fn next_reconcile_delay(delay: Duration) -> Duration {
+    (delay * 2).min(RECONCILE_RETRY_MAX)
+}
+
 /// Republish kind:39000 for every group whose live snapshot disagrees with
 /// what the relay publishes now: the `mentionable` flag while the group is
 /// stored as mentionable, is not archived and the relay has group mentions
@@ -211,4 +277,47 @@ pub async fn reconcile_mentionable_group_flags(
         );
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The retry wait doubles from the start and stops at the cap.
+    /// Mutation: drop the cap → RED.
+    #[test]
+    fn reconcile_retry_backs_off_to_a_cap() {
+        let mut delay = RECONCILE_RETRY_START;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            waits.push(delay.as_secs());
+            delay = next_reconcile_delay(delay);
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
+    }
+
+    /// A pass that keeps failing is retried a bounded number of times, then
+    /// given up; a clean pass stops at once.
+    /// Mutations: drop the pass limit, or keep going after a clean pass → RED.
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_retry_stops() {
+        let mut passes = 0;
+        let clean = retry_until_clean(4, || {
+            passes += 1;
+            async { Ok(1) }
+        })
+        .await;
+        assert!(!clean);
+        assert_eq!(passes, 4);
+
+        let mut passes = 0;
+        let clean = retry_until_clean(4, || {
+            passes += 1;
+            let failed = if passes < 3 { 1 } else { 0 };
+            async move { Ok(failed) }
+        })
+        .await;
+        assert!(clean);
+        assert_eq!(passes, 3);
+    }
 }
