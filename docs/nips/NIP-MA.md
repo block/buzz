@@ -223,12 +223,13 @@ and initial `p` members MUST be rejected, so nothing is silently dropped or
 turned into requests. An upgraded channel starts from the list that
 upgraded it.
 
-Until the relay accepts the authority's first list, the creator may delete
-the channel with kind:9008. Nobody is an owner yet, so without this a
-channel whose authority never publishes (a mistyped key, or a service that
-never comes online) could never be deleted, and a group would keep its name
-for good. Once the relay accepts a list, only its owners can delete the
-channel.
+For a channel created with an authority, until the relay accepts that
+authority's first list, the creator may delete the channel with kind:9008.
+Nobody is an owner yet, so without this a channel whose authority never
+publishes (a mistyped key, or a service that never comes online) could
+never be deleted, and a group would keep its name for good. Once the relay
+accepts a list, only its owners can delete the channel. An upgraded
+channel never needs this: the upgrade list names its owners.
 
 The authority doesn't need to be a channel member. It still has to be
 allowed on the relay (NIP-42 and the community's admission rules). It may
@@ -740,8 +741,9 @@ close. These are known and accepted.
   handing to a mistyped or unreachable key leaves the channel with an
   authority nobody holds, and no owner can recover it. An authority SHOULD
   confirm it can reach the next key before handing off. At creation the
-  same mistake is recoverable: until the relay accepts the first list, the
-  creator can delete the channel (see [What the relay does with it](#what-the-relay-does-with-it)).
+  same mistake is recoverable: until the relay accepts the authority's
+  first list, the creator can delete the channel (see
+  [What the relay does with it](#what-the-relay-does-with-it)).
 - **Kind:39000 is discovery only,** before and after any change. An update
   to it never moves a reader's pin.
 

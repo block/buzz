@@ -418,7 +418,10 @@ relay always keeps three rules for it:
   added, so a key added before its owner is first recorded counts as a
   person and stays in the group. A group takes no posts, so a kind:9000 that
   asks for the [`writer`](#writer-role) role is refused too, with
-  `a group has no writer role`.
+  `a group has no writer role`. A group with a membership authority
+  (NIP-MA) is the exception: the relay applies the authority's list as
+  published. The authority should keep the group people-only, but its list
+  is the one that counts, so nothing enforces that.
 
 Anyone can create a group and becomes its owner. A group takes only the
 kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021
