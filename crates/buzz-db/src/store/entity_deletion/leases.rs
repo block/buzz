@@ -258,15 +258,21 @@ pub(in crate::store) async fn validate_approved_inventory(
     Ok(())
 }
 
-/// Two-signer mode executes only an inventory an operator command approved.
+/// Two-signer mode executes only an inventory that an executed
+/// `user_deletion_approve` command approved for this request and digest.
 async fn require_command_approval(
     tx: &mut sqlx::PgConnection,
     request: &EntityRequest,
 ) -> Result<()> {
     let digest = validated_inventory_digest(request)?;
     let linked: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM entity_deletion_approvals
-         WHERE request_id = $1 AND inventory_digest = $2 AND command_id IS NOT NULL)",
+        "SELECT EXISTS (SELECT 1 FROM entity_deletion_approvals approval
+         JOIN operator_commands command ON command.id = approval.command_id
+          AND command.kind = 'user_deletion_approve'
+          AND command.executed_at IS NOT NULL
+          AND (command.intent->>'request_id')::uuid = approval.request_id
+          AND command.intent->>'inventory_digest' = approval.inventory_digest
+         WHERE approval.request_id = $1 AND approval.inventory_digest = $2)",
     )
     .bind(request.id)
     .bind(digest)

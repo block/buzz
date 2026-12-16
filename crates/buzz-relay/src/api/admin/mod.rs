@@ -12,7 +12,7 @@ mod backfills;
 mod channel_owner;
 mod commands;
 mod direct;
-mod error;
+pub(crate) mod error;
 mod migration;
 mod reads;
 
@@ -1058,6 +1058,7 @@ async fn upsert_operator(
             buzz_db::DbError::LastOperator => ApiError::conflict(
                 "operation would remove the last relay operator — add a replacement operator first",
             ),
+            buzz_db::DbError::DualControlRequired => ApiError::dual_control_required(),
             _ => ApiError::internal(),
         })?;
 
@@ -1123,6 +1124,7 @@ async fn delete_operator(
             buzz_db::DbError::LastOperator => ApiError::conflict(
                 "operation would remove the last relay operator — add a replacement operator first",
             ),
+            buzz_db::DbError::DualControlRequired => ApiError::dual_control_required(),
             _ => ApiError::internal(),
         })?;
     if !removed {

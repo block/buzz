@@ -22,6 +22,9 @@ use crate::error::{DbError, Result};
 /// Advisory-lock key serializing mode changes with mode-dependent writes.
 pub(crate) const SIGNER_MODE_LOCK: &str = "operator_signer_mode";
 
+/// The command kind that changes the signer mode.
+const SIGNER_MODE_KIND: &str = "signer_mode";
+
 /// Why the store refused a command step. The relay maps each to a 409 code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CommandRefusal {
@@ -37,9 +40,6 @@ pub enum CommandRefusal {
     /// Mode 2 needs a second, different operator.
     #[error("the approver must differ from the proposer")]
     SameSigner,
-    /// Mode 2 completes on approval, mode 1 on proposal.
-    #[error("this command needs a second operator's approval")]
-    ApprovalRequired,
     /// A signer-mode change found other pending work.
     #[error("the signer mode changes only from a quiet state")]
     NotQuiet,
@@ -190,6 +190,17 @@ pub(crate) async fn signer_mode_for_write(tx: &mut sqlx::PgConnection) -> Result
     read_mode(&mut *tx).await
 }
 
+/// Refuse a direct (non-command) write of an action the signer mode
+/// reserves for commands: [`DbError::DualControlRequired`] in mode 2. Holds
+/// the mode lock shared for the rest of `tx`, so the write commits under the
+/// mode it checked. Command completions never call this.
+pub(crate) async fn require_single_signer(tx: &mut sqlx::PgConnection) -> Result<()> {
+    if signer_mode_for_write(tx).await? > 1 {
+        return Err(DbError::DualControlRequired);
+    }
+    Ok(())
+}
+
 async fn read_mode(executor: impl sqlx::PgExecutor<'_>) -> Result<u8> {
     let signers: Option<i16> = sqlx::query_scalar("SELECT signers FROM operator_signer_mode")
         .fetch_optional(executor)
@@ -237,8 +248,6 @@ pub struct CommandCompletion {
 }
 
 impl CommandCompletion {
-    /// Change the signer mode inside a completing `signer_mode` command.
-    /// Runs only from a quiet state and, when raising, only with enough
     /// Record the receipt and commit the action with it.
     pub async fn finish(self, receipt: &Value) -> Result<OperatorCommand> {
         self.finish_with_effects(receipt, None).await
@@ -295,6 +304,20 @@ async fn step(
     signer: &[u8],
     approving: bool,
 ) -> Result<Step> {
+    // A command's kind never changes, so it can be read before any lock. A
+    // signer-mode change takes the mode lock exclusively up front: taking it
+    // shared and upgrading later would deadlock two concurrent mode changes.
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM operator_commands WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if kind.as_deref() == Some(SIGNER_MODE_KIND) {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(SIGNER_MODE_LOCK)
+            .execute(&mut *tx)
+            .await?;
+    }
     let signers = signer_mode_for_write(&mut tx).await?;
     let command = fetch(&mut *tx, id, true)
         .await?
@@ -384,7 +407,10 @@ impl crate::ControlPlane {
         .bind(new.proposed_by)
         .execute(&mut *tx)
         .await?;
-        let existing = fetch(&mut *tx, new.id, true)
+        // Kind, intent and proposer never change, so this read takes no
+        // lock: `step` locks the row after the mode lock, the order an
+        // approval takes them in.
+        let existing = fetch(&mut *tx, new.id, false)
             .await?
             .ok_or_else(|| DbError::NotFound(format!("operator command {}", new.id)))?;
         if existing.kind != new.kind

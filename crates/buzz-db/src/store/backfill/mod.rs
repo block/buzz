@@ -374,7 +374,14 @@ impl BackfillStore {
     ) -> Result<Audited<Control>> {
         let id = definition.id();
         let action = OperatorAction::Start;
-        let mut tx = self.begin(request).await?;
+        let mut tx = self.pool.begin().await?;
+        if let Some(request) = request {
+            // An operator start is an `Operators` action; an automatic start
+            // is not. The mode lock comes before the request lock, the order
+            // a `backfill_start` command takes them in.
+            crate::store::operator_commands::require_single_signer(&mut tx).await?;
+            operator::lock_request(&mut tx, request).await?;
+        }
         set_batch_timeouts(&mut tx, limits).await?;
         let tx = match request {
             Some(request) => {

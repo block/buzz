@@ -85,6 +85,16 @@ impl ApiError {
         }
     }
 
+    /// The 409 `dual_control_required` answer for a direct write the store
+    /// refused under the mode lock; the same body as the early gate's.
+    pub fn dual_control_required() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "dual_control_required",
+            message: crate::api::commands::DUAL_CONTROL_REQUIRED.to_owned(),
+        }
+    }
+
     pub fn internal() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,

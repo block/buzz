@@ -285,3 +285,104 @@ async fn any_operator_cancels_a_pending_command_and_it_never_executes() {
         CommandRefusal::Cancelled
     );
 }
+
+async fn set_mode_two(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO operator_signer_mode (singleton, signers, command_id) \
+         VALUES (true, 2, gen_random_uuid())",
+    )
+    .execute(pool)
+    .await
+    .expect("set signer mode");
+}
+
+fn dual_control_required(result: crate::Result<impl Sized>) {
+    match result {
+        Err(DbError::DualControlRequired) => {}
+        Err(other) => panic!("expected dual_control_required, got {other}"),
+        Ok(_) => panic!("expected dual_control_required"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn mode_two_refuses_direct_roster_writes_inside_their_transaction() {
+    let (cp, pool, _scratch) = fixture("oc_direct_roster").await;
+    operator(&pool, A).await;
+    operator(&pool, B).await;
+    set_mode_two(&pool).await;
+    dual_control_required(cp.upsert_relay_operator(&C, "operator", &A, false).await);
+    dual_control_required(cp.upsert_relay_operator(&B, "moderator", &A, false).await);
+    dual_control_required(cp.remove_relay_operator(&B, &A, false).await);
+    let roster: Vec<(Vec<u8>, String)> =
+        sqlx::query_as("SELECT pubkey, role FROM relay_operators ORDER BY pubkey")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        roster,
+        vec![
+            (A.to_vec(), "operator".to_string()),
+            (B.to_vec(), "operator".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn mode_two_refuses_direct_policy_and_transfer_writes() {
+    let (_cp, pool, _scratch) = fixture("oc_direct_policy").await;
+    let db = crate::Db::from_pool(pool.clone());
+    set_mode_two(&pool).await;
+    let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+    let scope = || crate::Scope::Home(community);
+    dual_control_required(
+        db.set_community_require_relay_membership(scope(), "a.example.org", true)
+            .await,
+    );
+    let owner = "11".repeat(32);
+    let request = crate::community_auth::PolicyRequest {
+        tuple: crate::community_auth::UpgradeRequest {
+            operation_id: Uuid::new_v4(),
+            community_id: *community.as_uuid(),
+            expected_host: "a.example.org".into(),
+            actor_pubkey: owner.clone(),
+            expected_owner_pubkey: owner.clone(),
+            expected_issuer: "issuer.example.org".into(),
+            operator_pubkey: "22".repeat(32),
+        },
+        requires_nip_fi: true,
+        expected_policy_generation: 0,
+        expected_requires_nip_fi: false,
+    };
+    dual_control_required(
+        db.set_community_nip_fi_policy(scope(), &request, Ok(()))
+            .await,
+    );
+    let keys = nostr::Keys::generate();
+    dual_control_required(
+        db.transfer_ownership_single_signer(scope(), &"33".repeat(32), &owner, &keys)
+            .await,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn concurrent_signer_mode_changes_serialize_without_deadlock() {
+    let (cp, pool, _scratch) = fixture("oc_mode_race").await;
+    operator(&pool, A).await;
+    for _ in 0..5 {
+        let (first, second) = tokio::join!(
+            switch(&cp, Uuid::new_v4(), &A, None, 1),
+            switch(&cp, Uuid::new_v4(), &A, None, 1),
+        );
+        // Each completion takes the mode lock exclusively before anything
+        // else, so the second waits for the first instead of deadlocking.
+        for result in [first, second] {
+            match result {
+                Ok(()) | Err(DbError::OperatorCommand(CommandRefusal::NotQuiet)) => {}
+                Err(other) => panic!("a concurrent mode change failed: {other}"),
+            }
+        }
+    }
+}

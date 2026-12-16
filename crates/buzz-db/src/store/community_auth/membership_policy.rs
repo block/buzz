@@ -45,6 +45,7 @@ impl Db {
         )
         .await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
+        crate::store::operator_commands::require_single_signer(&mut tx).await?;
         let outcome = self
             .set_community_require_relay_membership_in_transaction(
                 &mut tx,

@@ -969,16 +969,30 @@ pub async fn transfer_community(
         .await?;
     }
     let request = TransferIntent::parse(&body)?;
-    let write = state
-        .db
-        .transfer_ownership(
-            Scope::Home(request.community),
-            &request.new_owner_pubkey,
-            &request.expected_owner_pubkey,
-            &state.relay_keypair,
-        )
-        .await
-        .map_err(|e| internal_error(&format!("transfer ownership: {e}")))?;
+    let scope = Scope::Home(request.community);
+    let (new_owner, expected_owner) = (&request.new_owner_pubkey, &request.expected_owner_pubkey);
+    let write = if operator.is_service() {
+        state
+            .db
+            .transfer_ownership(scope, new_owner, expected_owner, &state.relay_keypair)
+            .await
+    } else {
+        // Repeats the mode check under the mode lock in the transfer's
+        // transaction.
+        state
+            .db
+            .transfer_ownership_single_signer(
+                scope,
+                new_owner,
+                expected_owner,
+                &state.relay_keypair,
+            )
+            .await
+    }
+    .map_err(|e| match e {
+        buzz_db::DbError::DualControlRequired => crate::api::commands::dual_control_required(),
+        e => internal_error(&format!("transfer ownership: {e}")),
+    })?;
     deliver_membership_list(&state, request.community, write.snapshot).await;
     Ok(Json(request.response(write.outcome)?))
 }
