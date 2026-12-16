@@ -204,12 +204,18 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
 const PROVENANCE_TABLES: [(&str, &str, &str); 3] = [
     // Operator commands are deployment-global audit; the intent and receipt
     // can carry community data (such as channel names), so they are redacted
-    // while id, kind, signers and timestamps stay.
+    // while id, kind, signers and timestamps stay. A still-pending command
+    // is cancelled (on its proposer's behalf) so it cannot later be approved
+    // against a redacted intent.
     (
         "operator_commands",
         "target_community",
         "SET target_community = NULL, intent = jsonb_build_object('redacted', true), \
-         receipt = CASE WHEN receipt IS NULL THEN NULL ELSE jsonb_build_object('redacted', true) END",
+         receipt = CASE WHEN receipt IS NULL THEN NULL ELSE jsonb_build_object('redacted', true) END, \
+         cancelled_by = CASE WHEN executed_at IS NULL AND cancelled_at IS NULL \
+             THEN proposed_by ELSE cancelled_by END, \
+         cancelled_at = CASE WHEN executed_at IS NULL AND cancelled_at IS NULL \
+             THEN now() ELSE cancelled_at END",
     ),
     (
         "product_feedback",

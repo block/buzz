@@ -442,3 +442,81 @@ async fn mode_two_user_claim_needs_a_command_approval() {
         .expect("resume");
     assert_eq!(resumed.generation, lease.generation + 1);
 }
+
+/// A command still pending when its community is purged is cancelled by the
+/// purge, so a later approval is refused instead of executing a redacted
+/// intent, and the deployment is not left with an approvable orphan.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn purge_cancels_a_pending_command_for_the_community() {
+    let (db, store, _scratch) = scratch_store("dc_m2_purge_pending").await;
+    raise_to_two(&db).await.expect("raise mode");
+    let (request, inventory) = inventoried_request(&db, &store).await;
+    let community = *request.community_id.as_uuid();
+    let cp = db.control_plane();
+    let pending = Uuid::new_v4();
+    let intent = json!({ "channel": "old-name", "new_name": "new-name" });
+    let step = cp
+        .propose_operator_command(NewCommand {
+            id: pending,
+            kind: "channel_rename",
+            intent: &intent,
+            target_community: Some(community),
+            proposed_by: &PROPOSER,
+        })
+        .await
+        .expect("propose");
+    assert!(matches!(step, Step::Pending(_)));
+
+    let digest = store
+        .inspect(request.id)
+        .await
+        .unwrap()
+        .request
+        .inventory_digest
+        .expect("frozen digest");
+    assert!(
+        approve_by_command(&db, Uuid::new_v4(), false, request.id, &digest)
+            .await
+            .expect("approve deletion")
+    );
+    let claim = store
+        .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+        .await
+        .expect("claim")
+        .expect("won claim");
+    store.begin_quiescing(&claim.lease).await.expect("quiesce");
+    let generation = store.fence(&claim.lease).await.expect("fence");
+    let token = LeaseToken {
+        fence_generation: Some(generation),
+        ..claim.lease
+    };
+    store
+        .freeze_destructive_storage_manifest(&token, &inventory.storage)
+        .await
+        .expect("freeze destructive storage");
+    store.mark_drained(&token).await.expect("drain");
+    store
+        .mark_bindings_removed(&token, json!({"keys": 0}))
+        .await
+        .expect("bindings");
+    store.purge_postgres(&token).await.expect("purge postgres");
+
+    let command = cp
+        .get_operator_command(pending)
+        .await
+        .unwrap()
+        .expect("audit row survives");
+    assert_eq!(command.target_community, None);
+    assert_eq!(command.intent, json!({ "redacted": true }));
+    assert!(command.cancelled_at.is_some(), "purge cancels it");
+    assert!(command.executed_at.is_none() && command.receipt.is_none());
+    assert!(matches!(
+        cp.approve_operator_command(pending, &APPROVER).await,
+        Err(DbError::OperatorCommand(
+            crate::store::operator_commands::CommandRefusal::Cancelled
+        ))
+    ));
+    let after = cp.get_operator_command(pending).await.unwrap().unwrap();
+    assert!(after.approved_by.is_none() && after.executed_at.is_none());
+}
