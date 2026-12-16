@@ -657,7 +657,9 @@ out only for the rest of that tick. The crate has no SQL: `Queue` is the storage
 is the first. Finalizing a report enforcement queues its tombstone, kick
 notice and moderation notices as items of kind `relay_admin` in the same
 transaction, in the channel they are about or the community's home; the worker
-delivers them with five attempts and keeps done records for 30 days.
+delivers them with five attempts and keeps done records for 30 days. The
+legacy table, `relay_admin_outbox`, is no longer read or written, and a later
+release drops it; community deletion skips it once it is gone.
 
 The reminder worker (`handlers/reminder_delivery.rs`) handles `reminder.due`
 items. Storing a reminder (`kind:30300` with a `not_before`) queues one item per

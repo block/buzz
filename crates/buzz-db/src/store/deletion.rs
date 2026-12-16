@@ -75,9 +75,20 @@ pub const CONTROL_PLANE_TABLES: &[&str] = &[
 /// rows, keyed by `report_community_id` instead of `community_id`.
 ///
 /// Each entry is `(table, predicate)`; the predicate binds the community as
-/// `$1`. Rows go before `moderation_reports`.
-pub const RELAY_ADMIN_TABLES: &[(&str, &str)] =
-    &[("relay_admin_actions", "report_community_id = $1")];
+/// `$1`. Rows go child before parent: outbox rows before their actions, and
+/// both before `moderation_reports`.
+///
+/// `relay_admin_outbox` is retired: nothing reads or writes it, and a later
+/// release drops it. Every use of this list goes through
+/// [`live_relay_admin_tables_on`], which leaves out a table that no longer
+/// exists, so deletion works on either side of the drop.
+pub const RELAY_ADMIN_TABLES: &[(&str, &str)] = &[
+    (
+        "relay_admin_outbox",
+        "action_id IN (SELECT id FROM relay_admin_actions WHERE report_community_id = $1)",
+    ),
+    ("relay_admin_actions", "report_community_id = $1"),
+];
 
 /// Most rows one PostgreSQL purge transaction deletes or updates.
 ///
@@ -1421,12 +1432,16 @@ impl DeletionStore {
                 .await?
                 .known
         };
+        let relay_admin_tables = {
+            let mut conn = self.pool.acquire().await?;
+            live_relay_admin_tables_on(&mut conn).await?
+        };
         let mut row_counts = BTreeMap::new();
         for table in &live_tables {
             let sql = format!("SELECT count(*)::BIGINT FROM {table} WHERE community_id = $1");
             row_counts.insert(table.clone(), self.count_tenant_rows(sql, community).await?);
         }
-        for (table, predicate) in RELAY_ADMIN_TABLES {
+        for (table, predicate) in relay_admin_tables {
             let sql = format!("SELECT count(*)::BIGINT FROM {table} WHERE {predicate}");
             row_counts.insert(
                 (*table).to_owned(),
@@ -2499,11 +2514,12 @@ impl DeletionStore {
                 .await?;
         }
 
-        let pending = {
+        let (pending, relay_admin_tables) = {
             let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
             let pending = live_pending_tables_on(&mut tx).await?;
+            let relay_admin_tables = live_relay_admin_tables_on(&mut tx).await?;
             tx.commit().await?;
-            pending
+            (pending, relay_admin_tables)
         };
         // Staff enforcement rows are operator-global, so the scoped loop never
         // sees them. They go before moderation_reports (child before parent),
@@ -2513,7 +2529,7 @@ impl DeletionStore {
         // the fence, and the search indexer's reset deletes every
         // search_backfill row without community admission. The fence stops
         // all other writes to the scoped tables, so their batches do not lock.
-        let units = RELAY_ADMIN_TABLES
+        let units = relay_admin_tables
             .iter()
             .map(|(table, predicate)| (*table, *predicate, true))
             .chain(
@@ -2796,11 +2812,12 @@ impl DeletionStore {
             )));
         }
         let pending = live_pending_tables_on(&mut tx).await?;
+        let relay_admin_tables = live_relay_admin_tables_on(&mut tx).await?;
         let scoped = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(&pending)
             .map(|table| (*table, "community_id = $1"));
-        for (table, predicate) in scoped.chain(RELAY_ADMIN_TABLES.iter().copied()) {
+        for (table, predicate) in scoped.chain(relay_admin_tables) {
             // scope-lint: manual: every table uses community_id = $1 or a relay-admin predicate
             let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate} LIMIT 1)");
             let remains: bool = sqlx::query_scalar(AssertSqlSafe(sql))
@@ -4100,6 +4117,32 @@ async fn live_pending_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static 
         .iter()
         .copied()
         .filter(|table| live.contains(*table))
+        .collect())
+}
+
+/// The [`RELAY_ADMIN_TABLES`] that exist, in list order. Call under the shared
+/// schema/destruction lock so the answer holds until the transaction ends.
+async fn live_relay_admin_tables_on(
+    conn: &mut PgConnection,
+) -> Result<Vec<(&'static str, &'static str)>> {
+    let names: Vec<&str> = RELAY_ADMIN_TABLES.iter().map(|(table, _)| *table).collect();
+    let live: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p')
+          AND c.relname = ANY($1)
+        "#,
+    )
+    .bind(&names)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(RELAY_ADMIN_TABLES
+        .iter()
+        .copied()
+        .filter(|(table, _)| live.iter().any(|name| name == table))
         .collect())
 }
 
@@ -10370,8 +10413,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(unlisted, 1, "deletion does not touch an unlisted table");
     }
 
-    /// Seed one report-backed and one direct staff action in `community`.
-    /// Returns the action ids.
+    /// Seed one report-backed and one direct staff action, each with an outbox
+    /// row, in `community`. Returns the action ids.
     async fn seed_relay_admin_rows(db: &Db, community: Uuid) -> [Uuid; 2] {
         let report_id: Uuid = sqlx::query_scalar(
             "INSERT INTO moderation_reports \
@@ -10401,14 +10444,24 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .fetch_one(&db.pool)
             .await
             .expect("seed relay admin action");
+            sqlx::query(
+                "INSERT INTO relay_admin_outbox (action_id, task_type, state) \
+                 VALUES ($1, 'reporter_notice', 'delivered')",
+            )
+            .bind(action_id)
+            .execute(&db.pool)
+            .await
+            .expect("seed relay admin outbox");
             *slot = action_id;
         }
         ids
     }
 
-    async fn relay_admin_row_count(db: &Db, community: Uuid) -> i64 {
-        sqlx::query_scalar(
-            "SELECT count(*) FROM relay_admin_actions WHERE report_community_id = $1",
+    async fn relay_admin_row_counts(db: &Db, community: Uuid) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM relay_admin_actions WHERE report_community_id = $1), \
+                    (SELECT count(*) FROM relay_admin_outbox o JOIN relay_admin_actions a \
+                       ON a.id = o.action_id WHERE a.report_community_id = $1)",
         )
         .bind(community)
         .fetch_one(&db.pool)
@@ -11377,6 +11430,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("batched purge");
 
         assert_eq!(deleted["events"], 7);
+        assert_eq!(deleted["relay_admin_outbox"], 2);
         assert_eq!(deleted["relay_admin_actions"], 2);
         let events = |owner: Uuid| {
             let pool = db.pool.clone();
@@ -12494,8 +12548,9 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
     }
 
-    /// Purge must delete the community's report-backed and direct staff
-    /// actions and leave other communities' rows alone.
+    /// Report-backed staff actions FK `moderation_reports`, and outbox rows FK
+    /// their action. Purge must delete the community's report-backed and direct
+    /// rows in FK order and leave other communities' rows alone.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn purge_postgres_succeeds_with_relay_admin_action_rows() {
@@ -12568,6 +12623,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .inventory_schema(request.community_id)
             .await
             .expect("inventory");
+        assert_eq!(live.row_counts.get("relay_admin_outbox"), Some(&2));
         assert_eq!(live.row_counts.get("relay_admin_actions"), Some(&2));
 
         store
@@ -12622,9 +12678,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             serde_json::to_value(approvals_after).unwrap()
         );
 
+        assert_eq!(deleted.get("relay_admin_outbox"), Some(&2));
         assert_eq!(deleted.get("relay_admin_actions"), Some(&2));
-        assert_eq!(relay_admin_row_count(&db, community).await, 0);
-        assert_eq!(relay_admin_row_count(&db, bystander).await, 2);
+        assert_eq!(relay_admin_row_counts(&db, community).await, (0, 0));
+        assert_eq!(relay_admin_row_counts(&db, bystander).await, (2, 2));
 
         // Logical verification must prove these tables empty too: a straggler
         // direct action (not write-fenced, no report FK) fails the proof.
@@ -12662,6 +12719,53 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .verify_postgres_logically_deleted(&token)
             .await
             .expect("verify after straggler removed");
+    }
+
+    /// `relay_admin_outbox` is retired and a later release drops it. A
+    /// deletion that runs after the drop must inventory, purge and verify
+    /// without it, and still delete the community's staff actions.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn community_deletion_succeeds_after_relay_admin_outbox_is_dropped() {
+        let (db, store, _scratch) = scratch_store("deletion_outbox_dropped").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        seed_relay_admin_rows(&db, community).await;
+        sqlx::query("DROP TABLE relay_admin_outbox")
+            .execute(&db.pool)
+            .await
+            .expect("drop the retired outbox");
+
+        let live = store
+            .inventory_schema(request.community_id)
+            .await
+            .expect("inventory without the table");
+        assert!(!live.row_counts.contains_key("relay_admin_outbox"));
+        assert_eq!(live.row_counts.get("relay_admin_actions"), Some(&2));
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let deleted = store
+            .purge_postgres(&token)
+            .await
+            .expect("purge without the table");
+        assert!(!deleted.contains_key("relay_admin_outbox"));
+        assert_eq!(deleted.get("relay_admin_actions"), Some(&2));
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM relay_admin_actions WHERE report_community_id = $1",
+        )
+        .bind(community)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count staff actions");
+        assert_eq!(remaining, 0);
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify without the table");
     }
 
     /// A database bootstrapped from `schema/schema.sql` (the pgschema

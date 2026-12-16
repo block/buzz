@@ -121,6 +121,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/community_deletion_executor_heartbeats.sql
 \i tables/public/relay_operators.sql
 \i tables/public/relay_admin_actions.sql
+\i tables/public/relay_admin_outbox.sql
 \i tables/public/operator_listener_pubkeys.sql
 \i tables/public/operator_listener_outbox.sql
 \i tables/public/relay_operator_audit.sql
@@ -156,6 +157,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/community_deletion_executor_heartbeats.sql
 \i seeds/relay_operators.sql
 \i seeds/relay_admin_actions.sql
+\i seeds/relay_admin_outbox.sql
 \i seeds/operator_listener_pubkeys.sql
 \i seeds/operator_listener_outbox.sql
 \i seeds/relay_operator_audit.sql

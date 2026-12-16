@@ -207,6 +207,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Content deletes the user's reactions; profile deletes reactions on profile events."),
     t("relay_admin_actions", Keep, &[],
         "Moderation and enforcement history."),
+    t("relay_admin_outbox", Keep, &[],
+        "Legacy moderation delivery queue, no longer read or written; a later release drops it. \
+         Payloads name the moderator and target, as the kept relay_admin_actions do."),
     t("relay_invites", Handled, &[PurgeAccount],
         "Delete invites the user created."),
     t("relay_members", Handled, &[PurgeAccount],

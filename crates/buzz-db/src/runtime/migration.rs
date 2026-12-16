@@ -1568,6 +1568,7 @@ mod postgres_tests {
             "relay_members",
             "relay_invites",
             "relay_admin_actions",
+            "relay_admin_outbox",
             "relay_operator_audit",
             "community_auth_upgrades",
             "entity_deletion_approvals",
@@ -1645,15 +1646,6 @@ mod postgres_tests {
         }
         assert_eq!(delivery_types(&desired).await, Vec::<String>::new());
         assert_eq!(delivery_types(&migrated).await, Vec::<String>::new());
-        // Migration 20261216150616 dropped relay_admin_outbox, and schema/ declares none.
-        async fn retired_outbox(pool: &PgPool) -> bool {
-            sqlx::query_scalar("SELECT to_regclass('public.relay_admin_outbox') IS NOT NULL")
-                .fetch_one(pool)
-                .await
-                .expect("look up the retired outbox")
-        }
-        assert!(!retired_outbox(&desired).await);
-        assert!(!retired_outbox(&migrated).await);
         async fn media_edit_index(pool: &PgPool) -> (String, String, String) {
             sqlx::query_as("SELECT pg_get_indexdef(indexrelid),indoption::text,pg_get_expr(indexprs,indrelid) FROM pg_index WHERE indexrelid='public.idx_events_media_edit_target'::regclass AND indisvalid AND indisready AND indislive")
                 .fetch_one(pool).await.expect("valid media edit index")
@@ -2855,51 +2847,6 @@ mod postgres_tests {
         .await
         .expect("look up dropped objects");
         assert_eq!(present, (false, false, false, false, false));
-    }
-
-    /// 20261216150616 drops relay_admin_outbox with lock budgets and without
-    /// `CASCADE`, so an unexpected dependent fails the migration.
-    #[test]
-    fn migration_drops_relay_admin_outbox_without_cascade() {
-        let migration = MIGRATOR
-            .iter()
-            .find(|migration| migration.version == 20261216150616)
-            .expect("migration 20261216150616 is embedded");
-        assert_eq!(migration.description, "drop relay admin outbox");
-        let sql = normalize_sql(migration.sql.as_ref());
-        assert!(sql.contains("set local lock_timeout = '300ms';"), "{sql}");
-        assert!(
-            sql.contains("drop table if exists relay_admin_outbox;"),
-            "{sql}"
-        );
-        assert!(!sql.contains("cascade"), "{sql}");
-    }
-
-    /// Migration 20261216150616 discards the rows of the retired queue, pending
-    /// ones included: the drop must not depend on the table being empty.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn migration_drops_populated_relay_admin_outbox() {
-        let pool = connect_test_pool().await;
-        reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 126)
-            .await
-            .expect("apply migrations through 0126");
-        sqlx::query(
-            "INSERT INTO relay_admin_outbox (action_id, task_type, payload, state) \
-             VALUES ($1, 'tombstone', '{}'::jsonb, 'pending')",
-        )
-        .bind(uuid::Uuid::new_v4())
-        .execute(&pool)
-        .await
-        .expect("seed a pending delivery");
-        run_migrations(&pool).await.expect("apply 20261216150616");
-        let present: bool =
-            sqlx::query_scalar("SELECT to_regclass('relay_admin_outbox') IS NOT NULL")
-                .fetch_one(&pool)
-                .await
-                .expect("look up the dropped table");
-        assert!(!present);
     }
 
     /// 0112 verifies a concurrently prebuilt revoked-invite index instead of

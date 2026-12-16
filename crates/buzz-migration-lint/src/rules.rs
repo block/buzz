@@ -56,8 +56,6 @@ pub(crate) fn operator_global_tables(sql: &str) -> BTreeSet<String> {
         "community_deletion_executor_heartbeats",
         "relay_operators",
         "relay_admin_actions",
-        // Dropped by 20261216150616. The lint reads every migration, so 0036
-        // still needs this entry.
         "relay_admin_outbox",
         "relay_operator_audit",
         "storage_accounting_snapshots",
