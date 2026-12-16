@@ -480,12 +480,6 @@ pub static USER_MENTIONS_INDEX: Startup<bool> = startup(
     strict_bool!("BUZZ_USER_MENTIONS_INDEX", false),
     "Run the per-user mentions index worker; turn on one release after the table ships.",
 );
-pub static USER_CHANNELS_INDEX: Startup<bool> = startup(
-    "BUZZ_USER_CHANNELS_INDEX",
-    DATABASE,
-    strict_bool!("BUZZ_USER_CHANNELS_INDEX", false),
-    "Run the per-user channel index worker; turn on one release after the table ships.",
-);
 
 // ── Access ─────────────────────────────────────────────────────────────────
 
@@ -1790,7 +1784,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &PARTITION_MANAGER_CREATE_ENABLED,
     &PARTITION_MANAGER_ADVANCE_ENABLED,
     &USER_MENTIONS_INDEX,
-    &USER_CHANNELS_INDEX,
     &REQUIRE_AUTH_TOKEN,
     &PUBKEY_ALLOWLIST,
     &REQUIRE_RELAY_MEMBERSHIP,

@@ -280,13 +280,6 @@ pub struct Config {
     /// table, once no older executor can run.
     pub user_mentions_index: bool,
 
-    /// Run the per-user channel index worker (`BUZZ_USER_CHANNELS_INDEX`).
-    /// Off by default. Membership changes queue the index's work whatever this
-    /// says; the worker is the `user_channels` table's only writer, so turn it
-    /// on one release after the release that lists the table in every
-    /// community-deletion executor (`docs/database.md`, tenant-table rollout).
-    pub user_channels_index: bool,
-
     /// Inter-relay mesh configuration (`BUZZ_MESH`, `BUZZ_MESH_BIND_ADDR`).
     /// Opt-in: mesh forms only when `BUZZ_MESH=on` is explicit. The default
     /// (absent/off) is exact single-instance behavior — no bind, no Redis
@@ -790,7 +783,6 @@ impl Config {
 
         // The index worker is the table's only writer; see the field doc.
         let user_mentions_index = env.get(&settings::USER_MENTIONS_INDEX).map_err(get)?;
-        let user_channels_index = env.get(&settings::USER_CHANNELS_INDEX).map_err(get)?;
 
         // Mesh opt-in: default OFF. An image upgrade with untouched env must
         // not bind a new UDP port or write a new Redis key.
@@ -1154,7 +1146,6 @@ impl Config {
             require_relay_membership,
             huddle_audio_available,
             user_mentions_index,
-            user_channels_index,
             mesh,
             mesh_demo_echo,
             relay_owner_pubkey,
@@ -1863,10 +1854,6 @@ mod tests {
         assert!(
             !config.user_mentions_index,
             "the user mentions index worker must default off until every deletion executor purges its table"
-        );
-        assert!(
-            !config.user_channels_index,
-            "the user channels index worker must default off until every deletion executor purges its table"
         );
     }
 
@@ -3176,18 +3163,6 @@ mod tests {
             !config.huddle_audio_available,
             "BUZZ_HUDDLE_AUDIO_AVAILABLE=false must disable huddle audio (multi-pod deployments)"
         );
-    }
-
-    #[test]
-    fn user_channels_index_worker_is_opt_in() {
-        let _guards = env_guards();
-        std::env::set_var("BUZZ_USER_CHANNELS_INDEX", "on");
-        let on = Config::from_env().expect("config");
-        std::env::set_var("BUZZ_USER_CHANNELS_INDEX", "maybe");
-        let invalid = Config::from_env();
-        std::env::remove_var("BUZZ_USER_CHANNELS_INDEX");
-        assert!(on.user_channels_index);
-        assert!(matches!(invalid, Err(ConfigError::InvalidValue(_))));
     }
 
     #[test]

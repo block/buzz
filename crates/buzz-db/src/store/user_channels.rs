@@ -56,11 +56,10 @@
 //! # Rollout
 //!
 //! Items always queue; they are an ordinary outbox kind, so no process needs a
-//! setting for the paths to queue them. The worker (`BUZZ_USER_CHANNELS_INDEX`,
-//! default off) is the table's only writer. It is turned on one release after
-//! the release that lists the table in the deletion executor, and a backfill
-//! fills in the memberships that exist before then. Items queued meanwhile
-//! wait in the outbox and are applied when the worker starts.
+//! setting for the paths to queue them. The worker always runs and is the
+//! table's only writer, so items do not pile up. No reader uses the table
+//! yet, and a backfill fills in the memberships that exist before the worker
+//! first ran.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
