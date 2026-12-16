@@ -135,7 +135,6 @@ pub(super) async fn lock_and_find_disabled(
     let modes: Vec<_> = modes.iter().map(|mode| mode.as_str()).collect();
     // Use one snapshot after taking the locks: the sweep may mark the grant and
     // let the pruner delete the fence while this transaction is waiting.
-    // scope-lint: manual: a.community_id = $1; the fence macro matches operator-global disconnects
     let disabled = sqlx::query_scalar(concat!(
         "SELECT a.event_id FROM agent_grant_admissions a \
          WHERE a.community_id = $1 AND a.event_id = ANY($2) \

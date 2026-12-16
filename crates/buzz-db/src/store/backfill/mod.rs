@@ -249,7 +249,6 @@ impl BackfillStore {
     /// lifecycle, bound, checkpoint or claim.
     pub async fn register(&self, id: &BackfillId, description: &str) -> Result<BackfillRecord> {
         let description = bounded_description(description);
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "INSERT INTO backfills (id, description) VALUES ($1, $2) \
              ON CONFLICT (id) DO UPDATE SET description = EXCLUDED.description RETURNING ",
@@ -264,7 +263,6 @@ impl BackfillStore {
 
     /// The row for `id`, read fresh.
     pub async fn get(&self, id: &BackfillId) -> Result<Option<BackfillRecord>> {
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -280,7 +278,6 @@ impl BackfillStore {
     pub async fn list(&self) -> Result<Vec<BackfillRecord>> {
         // The table holds one row per definition ever shipped: application
         // code bounds it.
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let rows = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -403,7 +400,6 @@ impl BackfillStore {
             }
         };
         let mut tx = BackfillTx { tx };
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -490,7 +486,6 @@ impl BackfillStore {
         } else {
             BackfillState::Validating
         };
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "UPDATE backfills SET state = $2, upper_bound = $3, attempts = 0, retry_at = NULL, \
                  last_error = NULL, started_at = clock_timestamp(), generation = generation + 1, \
@@ -516,7 +511,6 @@ impl BackfillStore {
         id: &BackfillId,
         request: &OperatorRequest,
     ) -> Result<Audited<Control>> {
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = 'paused', claim_owner = NULL, claim_until = NULL, \
                  generation = generation + 1, updated_at = clock_timestamp() \
@@ -540,7 +534,6 @@ impl BackfillStore {
         id: &BackfillId,
         request: &OperatorRequest,
     ) -> Result<Audited<Control>> {
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = ",
             resume_state!(),
@@ -567,7 +560,6 @@ impl BackfillStore {
         id: &BackfillId,
         request: &OperatorRequest,
     ) -> Result<Audited<Control>> {
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = CASE WHEN started_at IS NULL THEN 'pending' ELSE ",
             resume_state!(),
@@ -641,7 +633,6 @@ impl BackfillStore {
         // The pick runs once as a materialized CTE. As a FROM subquery the
         // planner may rescan it per joined row, and each rescan can lock and
         // claim another row that this call never returns.
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "WITH picked AS MATERIALIZED (SELECT c.id FROM backfills c WHERE c.id = ANY($1) AND ",
             claimable!("c"),
@@ -859,7 +850,6 @@ impl BackfillStore {
 
     /// The row, when `claim` is still current on it.
     async fn current(&self, tx: &mut BackfillTx, claim: &Claim) -> Result<Option<BackfillRecord>> {
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -893,7 +883,6 @@ impl BackfillStore {
         // [`ExecutionLimits::validated`]) the write ends inside the claim.
         set_batch_timeouts(&mut tx, limits).await?;
         lock_row(&mut tx, &claim.id).await?;
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "UPDATE backfills SET ",
             failure_accounting!("$5::text", "$6", "$7", "$8"),
@@ -1117,7 +1106,6 @@ async fn record_start_failure(
     policy: &RetryPolicy,
     operator: bool,
 ) -> Result<Control> {
-    // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
     let recorded = sqlx::query(concat!(
         "UPDATE backfills SET ",
         failure_accounting!("$4::text", "$5", "$6", "$7"),

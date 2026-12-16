@@ -51,7 +51,6 @@ pub(super) async fn select(
     // A snapshot can name a target only as a survivor's replacement (`p[2]`); it
     // still needs a rebuild once the account phase clears that replacement.
     // The statement budget bounds the fallback tag scan; no new schema is required.
-    // scope-lint: manual: filters events by community_id = $1; profile_kinds! is a literal list
     let candidate_sql=concat!("SELECT id,created_at,kind,encode(pubkey,'hex') AS author,channel_id,
         CASE WHEN pg_column_size(tags)<=65536 THEN tags END AS tags,
         jsonb_build_object('id',id,'created_at',created_at) AS key,encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') AS fingerprint
@@ -62,7 +61,6 @@ pub(super) async fn select(
           OR (kind=13535 AND tag->>0='p' AND lower(tag->>2)=ANY($3::text[]))))
         ORDER BY created_at,id LIMIT $4");
     // Bound payload memory before materializing candidate tags. The query remains read-only.
-    // scope-lint: manual: budget wraps candidate_sql, which filters events by community_id = $1
     let budget_sql = format!("SELECT count(*) AS count, COALESCE(sum(pg_column_size(tags)),0)::bigint AS bytes FROM ({candidate_sql}) candidates");
     let budget = sqlx::query(sqlx::AssertSqlSafe(budget_sql))
         .bind(scope.community)
@@ -78,7 +76,6 @@ pub(super) async fn select(
             "profile candidates exceed item or 32 MiB payload budget",
         ));
     }
-    // scope-lint: manual: candidate_sql filters events by community_id = $1
     let candidates = sqlx::query(candidate_sql)
         .bind(scope.community)
         .bind(&scope.bytes)

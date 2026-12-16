@@ -103,7 +103,6 @@ fn parse(row: &sqlx::postgres::PgRow) -> Result<IndexGeneration> {
 
 /// The generation searches read, if one is recorded.
 pub async fn active<'e>(executor: impl PgExecutor<'e>) -> Result<Option<IndexGeneration>> {
-    // scope-lint: manual: search_index_generations is not a tenant table; one global registry
     let sql = format!("SELECT {COLUMNS} FROM search_index_generations WHERE state = 'active'");
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_optional(executor)
@@ -116,7 +115,6 @@ pub async fn active<'e>(executor: impl PgExecutor<'e>) -> Result<Option<IndexGen
 /// Every generation the indexer writes (`active` and `building`), oldest first.
 pub async fn writable<'e>(executor: impl PgExecutor<'e>) -> Result<Vec<IndexGeneration>> {
     let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
         "SELECT {COLUMNS} FROM search_index_generations \
          WHERE state IN ('active', 'building') ORDER BY generation"
     );
@@ -132,7 +130,6 @@ pub async fn writable<'e>(executor: impl PgExecutor<'e>) -> Result<Vec<IndexGene
 /// first. Community deletion purges each.
 pub async fn live(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
     let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
         "SELECT {COLUMNS} FROM search_index_generations \
          WHERE state <> 'retired' ORDER BY generation"
     );
@@ -146,7 +143,6 @@ pub async fn live(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
 
 /// Every recorded generation, oldest first.
 pub async fn all(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
-    // scope-lint: manual: search_index_generations is not a tenant table; one global registry
     let sql = format!("SELECT {COLUMNS} FROM search_index_generations ORDER BY generation");
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(pool)
@@ -302,7 +298,6 @@ pub async fn start(
         .await?;
     let names = names(next);
     let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
         "INSERT INTO search_index_generations \
              (generation, index_name, write_alias, mapping_version, state) \
          VALUES ($1, $2, $3, $4, 'building') RETURNING {COLUMNS}"
@@ -404,7 +399,6 @@ pub async fn promote(
         .execute(&mut *tx)
         .await?;
     let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
         "UPDATE search_index_generations \
          SET state = 'active', promoted_at = now() \
          WHERE generation = $1 RETURNING {COLUMNS}"
@@ -477,7 +471,6 @@ pub async fn replace(
         .await?;
     let names = names(next);
     let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
         "INSERT INTO search_index_generations \
              (generation, index_name, write_alias, mapping_version, state) \
          VALUES ($1, $2, $3, $4, 'active') RETURNING {COLUMNS}"
@@ -496,7 +489,6 @@ pub async fn replace(
 
 /// A recorded generation by number.
 pub async fn get(pool: &PgPool, generation: i64) -> Result<Option<IndexGeneration>> {
-    // scope-lint: manual: search_index_generations is not a tenant table; one global registry
     let sql = format!("SELECT {COLUMNS} FROM search_index_generations WHERE generation = $1");
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(generation)

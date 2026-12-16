@@ -72,7 +72,6 @@ impl UserDeletionStore {
             inventory["skip_account"] = true.into();
         }
         let digest = inventory_digest(&inventory)?;
-        // scope-lint: manual: updates operator-global entity_deletion_requests by ID.
         let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE entity_deletion_requests
              SET status = 'inventoried', inventory_manifest = $2, inventory_digest = $3,
@@ -94,7 +93,6 @@ impl UserDeletionStore {
         let id = uuid::Uuid::new_v4();
         // Keep the original request and preview IDs in the existing preview target format.
         let mut tx = self.pool.begin().await?;
-        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let preview: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO entity_deletion_requests
                  (id, target, requested_by, reason, status, inventory_manifest, inventory_digest)

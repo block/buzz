@@ -2204,7 +2204,6 @@ pub async fn listed_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) AND {}",
         crate::store::channel::LISTED_CHANNEL_SQL

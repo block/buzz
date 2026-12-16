@@ -40,6 +40,7 @@
 //! `const`, `static` or macro it covers the whole item. A comment that
 //! covers nothing it is needed for fails, so stale ones do not pile up.
 
+mod expand;
 pub mod source;
 pub mod sql;
 
