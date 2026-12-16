@@ -1,10 +1,10 @@
 -- The per-user channel index; see schema/tables/public/user_channels.sql.
 -- Its writer is an outbox worker, which writes one user's rows per
 -- transaction under community admission (docs/database.md). A new, empty
--- table: the backfill and the readers are separate steps. The worker is off
--- by default (BUZZ_USER_CHANNELS_INDEX); this release ships the table, its
--- deletion coverage and the queueing of work, and a later release turns the
--- writer on.
+-- table: the backfill and the readers are separate steps. This release ships
+-- the table, its deletion coverage, the queueing of work and the worker, and
+-- every relay that runs it starts writing rows, so every deletion executor
+-- must already list the table (chart README, Upgrades).
 SET LOCAL lock_timeout = '5s';
 CREATE TABLE user_channels (
     community_id UUID NOT NULL,
