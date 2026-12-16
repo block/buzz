@@ -183,6 +183,7 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
             };
             let outcome = self
                 .db
+                .control_plane()
                 .claim_nip_fi_disconnect(self.mode, &db_claim)
                 .await
                 .map_err(internal_store_error)?;
@@ -198,6 +199,7 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
         Box::pin(async move {
             let rows = self
                 .db
+                .control_plane()
                 .load_active_nip_fi_denies(
                     self.mode,
                     issuer,
@@ -217,6 +219,7 @@ pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
     let mut replays_total = 0u64;
     for _ in 0..MAX_BATCHES_PER_PASS {
         let deleted = db
+            .control_plane()
             .prune_expired_nip_fi_command_replays(PRUNE_BATCH_LIMIT)
             .await?;
         replays_total += deleted;
@@ -228,6 +231,7 @@ pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
     let mut disconnects_total = 0u64;
     for _ in 0..MAX_BATCHES_PER_PASS {
         let deleted = db
+            .control_plane()
             .prune_expired_nip_fi_disconnects(PRUNE_BATCH_LIMIT)
             .await?;
         disconnects_total += deleted;

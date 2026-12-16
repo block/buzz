@@ -736,7 +736,8 @@ async fn cmd_warm_activity() -> Result<i32> {
 async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
     let db = connect_db().await?;
     let feedback = db
-        .list_product_feedback(Scope::Fleet, i64::from(limit))
+        .control_plane()
+        .list_product_feedback(i64::from(limit))
         .await?;
     println!("{}", serde_json::to_string_pretty(&feedback)?);
     Ok(0)

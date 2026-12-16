@@ -359,28 +359,6 @@ impl Db {
             .bind(community.as_uuid()).fetch_optional(&mut *connection).await?)
     }
 
-    /// Recover any policy receipt for its original authenticated operator.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    pub async fn community_auth_policy_status(
-        &self,
-        scope: Scope,
-        operation: Uuid,
-        operator: &str,
-    ) -> Result<Option<PolicyRecord>> {
-        scope.fleet_key()?;
-        let mut connection = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
-        )
-        .await?;
-        let record: Option<PolicyRecord> = sqlx::query_as(RECEIPT)
-            .bind(operation)
-            .fetch_optional(&mut *connection)
-            .await?;
-        Ok(record.filter(|record| record.acceptance.operator_pubkey == operator))
-    }
-
     /// Apply a compare-and-set policy intent; identical committed replay is read-only.
     ///
     /// Scope: [`Scope::Home`], for the community `request` names.
@@ -552,6 +530,26 @@ impl Db {
             .await?;
         tx.commit().await?;
         Ok(PolicyOutcome::Accepted(Box::new(record)))
+    }
+}
+
+impl crate::ControlPlane {
+    /// Recover any policy receipt for its original authenticated operator.
+    pub async fn community_auth_policy_status(
+        &self,
+        operation: Uuid,
+        operator: &str,
+    ) -> Result<Option<PolicyRecord>> {
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let record: Option<PolicyRecord> = sqlx::query_as(RECEIPT)
+            .bind(operation)
+            .fetch_optional(&mut *connection)
+            .await?;
+        Ok(record.filter(|record| record.acceptance.operator_pubkey == operator))
     }
 }
 

@@ -1781,16 +1781,6 @@ pub async fn deploy_kick_member(
     }
 }
 
-/// Update product_feedback status.
-pub async fn update_feedback_status(pool: &PgPool, id: Uuid, status: &str) -> Result<bool> {
-    let result = sqlx::query("UPDATE product_feedback SET status = $2 WHERE id = $1")
-        .bind(id)
-        .bind(status)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
-}
-
 /// Immutable input of a report-less ("direct") staff action.
 #[derive(Debug, Clone, Copy)]
 pub struct DirectActionInput<'a> {
@@ -2121,32 +2111,6 @@ impl crate::Db {
         find_direct_action(&self.pool, input).await
     }
 
-    /// Advance an action from 'pending' to 'enforcing'.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "begin_enforcing_action", system = "postgresql")]
-    pub async fn begin_enforcing_action(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
-        begin_enforcing(&self.pool, action_id).await
-    }
-
-    /// Commit the core mutation step (advance step_marker to 'mutation_committed').
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "commit_action_mutation_step", system = "postgresql")]
-    pub async fn commit_action_mutation_step(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
-        commit_mutation_step(&self.pool, action_id).await
-    }
-
     /// Finalize enforcement: action → succeeded, report → terminal status,
     /// and enqueue outbox delivery rows atomically.
     ///
@@ -2304,64 +2268,6 @@ impl crate::Db {
         .await
     }
 
-    /// Acquire the action mutation lease (prevents concurrent double-mutation).
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "acquire_admin_action_lease", system = "postgresql")]
-    pub async fn acquire_admin_action_lease(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-        lease_until: chrono::DateTime<chrono::Utc>,
-    ) -> Result<LeaseResult> {
-        scope.fleet_key()?;
-        acquire_action_lease(&self.pool, action_id, lease_until).await
-    }
-
-    /// Release the action mutation lease. No-op if caller no longer holds the token.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "release_admin_action_lease", system = "postgresql")]
-    pub async fn release_admin_action_lease(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-        lease_token: uuid::Uuid,
-    ) -> Result<()> {
-        scope.fleet_key()?;
-        release_action_lease(&self.pool, action_id, lease_token).await
-    }
-
-    /// Claim a batch of stranded `relay_admin_actions` for the action recovery worker.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "claim_stranded_admin_action_batch", system = "postgresql")]
-    pub async fn claim_stranded_admin_action_batch(
-        &self,
-        scope: Scope,
-        worker_id: &str,
-        lease_until: chrono::DateTime<chrono::Utc>,
-        batch_size: i64,
-    ) -> Result<Vec<StrandedActionClaim>> {
-        scope.fleet_key()?;
-        claim_stranded_action_batch(&self.pool, worker_id, lease_until, batch_size).await
-    }
-
-    /// Record a pre-mutation enforcement failure (keeps report in 'processing').
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "record_action_failure", system = "postgresql")]
-    pub async fn record_action_failure(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-        lease_token: uuid::Uuid,
-        error: &str,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
-        record_failure(&self.pool, action_id, lease_token, error).await
-    }
-
     /// Cancel a pre-mutation failed action (returns report to 'open'),
     /// attributing the cancel to `cancelled_by`.
     ///
@@ -2403,19 +2309,6 @@ impl crate::Db {
             reason,
         )
         .await
-    }
-
-    /// Fetch an action record by ID.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "get_admin_action", system = "postgresql")]
-    pub async fn get_admin_action(
-        &self,
-        scope: Scope,
-        action_id: uuid::Uuid,
-    ) -> Result<Option<AdminActionRecord>> {
-        scope.fleet_key()?;
-        get_action(&self.pool, action_id).await
     }
 
     /// Mark a legacy outbox record as delivered, fenced by the claim token.
@@ -2500,19 +2393,70 @@ impl crate::Db {
         )
         .await
     }
+}
 
-    /// Update product_feedback status (operator-managed lifecycle).
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "update_feedback_status", system = "postgresql")]
-    pub async fn update_feedback_status(
+impl crate::ControlPlane {
+    /// Advance an action from 'pending' to 'enforcing'.
+    #[datastore_span(name = "begin_enforcing_action", system = "postgresql")]
+    pub async fn begin_enforcing_action(&self, action_id: uuid::Uuid) -> Result<bool> {
+        begin_enforcing(&self.pool, action_id).await
+    }
+
+    /// Commit the core mutation step (advance step_marker to 'mutation_committed').
+    #[datastore_span(name = "commit_action_mutation_step", system = "postgresql")]
+    pub async fn commit_action_mutation_step(&self, action_id: uuid::Uuid) -> Result<bool> {
+        commit_mutation_step(&self.pool, action_id).await
+    }
+
+    /// Acquire the action mutation lease (prevents concurrent double-mutation).
+    #[datastore_span(name = "acquire_admin_action_lease", system = "postgresql")]
+    pub async fn acquire_admin_action_lease(
         &self,
-        scope: Scope,
-        id: uuid::Uuid,
-        status: &str,
+        action_id: uuid::Uuid,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<LeaseResult> {
+        acquire_action_lease(&self.pool, action_id, lease_until).await
+    }
+
+    /// Release the action mutation lease. No-op if caller no longer holds the token.
+    #[datastore_span(name = "release_admin_action_lease", system = "postgresql")]
+    pub async fn release_admin_action_lease(
+        &self,
+        action_id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+    ) -> Result<()> {
+        release_action_lease(&self.pool, action_id, lease_token).await
+    }
+
+    /// Claim a batch of stranded `relay_admin_actions` for the action recovery worker.
+    #[datastore_span(name = "claim_stranded_admin_action_batch", system = "postgresql")]
+    pub async fn claim_stranded_admin_action_batch(
+        &self,
+        worker_id: &str,
+        lease_until: chrono::DateTime<chrono::Utc>,
+        batch_size: i64,
+    ) -> Result<Vec<StrandedActionClaim>> {
+        claim_stranded_action_batch(&self.pool, worker_id, lease_until, batch_size).await
+    }
+
+    /// Record a pre-mutation enforcement failure (keeps report in 'processing').
+    #[datastore_span(name = "record_action_failure", system = "postgresql")]
+    pub async fn record_action_failure(
+        &self,
+        action_id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        error: &str,
     ) -> Result<bool> {
-        scope.fleet_key()?;
-        update_feedback_status(&self.pool, id, status).await
+        record_failure(&self.pool, action_id, lease_token, error).await
+    }
+
+    /// Fetch an action record by ID.
+    #[datastore_span(name = "get_admin_action", system = "postgresql")]
+    pub async fn get_admin_action(
+        &self,
+        action_id: uuid::Uuid,
+    ) -> Result<Option<AdminActionRecord>> {
+        get_action(&self.pool, action_id).await
     }
 }
 

@@ -105,6 +105,230 @@ const MOVED: &[Moved] = &[
             },
         ],
     },
+    Moved {
+        table: "nip_fi_command_replays",
+        owner: "src/store/nip_fi_disconnect.rs",
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "nip_fi_disconnects",
+        owner: "src/store/nip_fi_disconnect.rs",
+        exceptions: &[
+            // A tenant read of the disconnect record: the scheduled-send sweep predicate
+            // asks whether a disconnect fenced a schedule. It is a read, and it runs
+            // under the per-target shared lock the owner module exports.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "latest_disconnect_recorded",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    // Not a table: the owner module's own name. Tenant code that calls the lock
+    // helpers or the fence macro serializes with the disconnect claim without
+    // naming the tables, so this entry pins those calls too.
+    Moved {
+        table: "nip_fi_disconnect",
+        owner: "src/store/nip_fi_disconnect.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root, and its public types are
+            // re-exported by name.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 2,
+            },
+            // Grant admission takes the shared per-target lock before it admits, so a
+            // concurrent disconnect claim waits for it. It names no table.
+            Exception {
+                file: "src/store/agent_grant/admission.rs",
+                item: "",
+                references: 1,
+            },
+            // Scheduled-send release uses the same lock helpers and the fence predicate.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "community_nip_fi_issuers",
+        owner: "src/store/nip_fi_binding.rs",
+        exceptions: &[
+            // The policy receipt read joins the bound issuers to report whether the
+            // receipt is still pending.
+            Exception {
+                file: "src/store/community_auth.rs",
+                item: "RECEIPT",
+                references: 1,
+            },
+            // The known cross-scope write: a policy change checks the bound issuer, updates
+            // the community row and writes its receipt in one tenant transaction under
+            // the deletion lock, the host lease and the owner row locks. Splitting it
+            // means idempotent steps.
+            Exception {
+                file: "src/store/community_auth.rs",
+                item: "set_community_nip_fi_policy",
+                references: 1,
+            },
+            // The community-deletion catalog names the table in its expected and purge
+            // lists. It deletes the community's rows in the deletion transaction.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "EXPECTED_SCOPED_TABLES",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "PURGE_SCOPED_TABLES",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "community_auth_upgrades",
+        owner: "src/store/community_auth.rs",
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    // Only the fleet-keyed state steps are on `ControlPlane`. The steps that
+    // write an action with moderation, membership or event rows in one
+    // transaction are in the owner file on `Db` (see the owner's `impl Db`).
+    Moved {
+        table: "relay_admin_actions",
+        owner: "src/store/relay_admin_actions.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 1,
+            },
+            // The admin report DTO is built from the action record type.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "from_record",
+                references: 1,
+            },
+            // The operator report detail read joins the report's active action. It is a
+            // cross-community read.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "get_report",
+                references: 1,
+            },
+            // The community-deletion catalog lists the action table and purges it with
+            // the community's other rows.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "RELAY_ADMIN_TABLES",
+                references: 2,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 2,
+            },
+        ],
+    },
+    Moved {
+        table: "product_feedback",
+        owner: "src/store/product_feedback.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 1,
+            },
+            // The operator feedback list joins the community host for display.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "list_feedback",
+                references: 1,
+            },
+            // The operator feedback read joins the community host for display.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "get_feedback",
+                references: 1,
+            },
+            // The community-deletion catalog lists the table as not purged by community
+            // id, and clears its provenance column instead.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "EXCLUDED_SCOPED_TABLES",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "PROVENANCE_TABLES",
+                references: 1,
+            },
+            // User deletion deletes and scrubs the feedback a deleted account submitted,
+            // as a deployment-global account batch (`GlobalCommand`) and a tenant
+            // account batch.
+            //
+            // The key column and cursor for the batch selector.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "pagination",
+                references: 1,
+            },
+            // The global batch delete.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "GLOBAL_OPERATIONS",
+                references: 1,
+            },
+            // The tenant batch scrub.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "OPERATIONS",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
 ];
 
 /// Every place outside the owner that names a moved table, as problems:

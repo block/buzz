@@ -153,18 +153,16 @@ impl Db {
         tx.commit().await?;
         Ok(outcome)
     }
+}
 
+impl crate::ControlPlane {
     /// Read a community's binding by host, regardless of lifecycle state.
     /// `None` when no community has this host.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "lookup_nip_fi_binding_by_host", system = "postgresql")]
     pub async fn lookup_nip_fi_binding_by_host(
         &self,
-        scope: Scope,
         normalized_host: &str,
     ) -> Result<Option<NipFiBindingRecord>> {
-        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -204,17 +202,13 @@ impl Db {
     /// `.<host_suffix>` and sorts after `after`, in host order. Callers apply
     /// the exact one-label rule. Archived communities are included on purpose:
     /// unarchiving must not leave a community that cannot log in.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_unbound_nip_fi_communities", system = "postgresql")]
     pub async fn list_unbound_nip_fi_communities(
         &self,
-        scope: Scope,
         host_suffix: &str,
         after: &str,
         limit: i64,
     ) -> Result<Vec<CommunityRecord>> {
-        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -265,16 +259,12 @@ impl Db {
     /// returns its error and leaves the communities before it bound, so the
     /// retry is to run the backfill again, which skips them. Returns the number
     /// of new rows.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "bind_nip_fi_issuers_to_active", system = "postgresql")]
     pub async fn bind_nip_fi_issuers_to_active(
         &self,
-        scope: Scope,
         communities: &[CommunityId],
         issuers: &[String],
     ) -> Result<u64> {
-        scope.fleet_key()?;
         if communities.is_empty() || issuers.is_empty() {
             return Ok(0);
         }
@@ -290,7 +280,7 @@ impl Db {
         Ok(inserted)
     }
 
-    /// One community's step of [`Db::bind_nip_fi_issuers_to_active`].
+    /// One community's step of [`Self::bind_nip_fi_issuers_to_active`].
     async fn bind_nip_fi_issuers_to_one_active(
         &self,
         community: CommunityId,
@@ -337,11 +327,8 @@ impl Db {
     }
 
     /// The subset of `hosts` whose community holds at least one binding.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "nip_fi_bound_hosts", system = "postgresql")]
-    pub async fn nip_fi_bound_hosts(&self, scope: Scope, hosts: &[String]) -> Result<Vec<String>> {
-        scope.fleet_key()?;
+    pub async fn nip_fi_bound_hosts(&self, hosts: &[String]) -> Result<Vec<String>> {
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Bootstrap,
@@ -370,21 +357,17 @@ impl Db {
 #[error("row cap of {0} exceeded")]
 pub struct RowCapExceeded(pub usize);
 
-impl Db {
+impl crate::ControlPlane {
     /// Read every binding of an active community to an issuer in `registry`,
     /// on the primary, as `(host, issuer)` rows, one per community-issuer
     /// pair. It is one `SELECT`, so every row comes from the same statement
     /// snapshot. The read stops at the `max_rows + 1`st row and fails.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_nip_fi_binding_snapshot", system = "postgresql")]
     pub async fn load_nip_fi_binding_snapshot(
         &self,
-        scope: Scope,
         registry: &[String],
         max_rows: usize,
     ) -> Result<std::result::Result<Vec<(String, String)>, RowCapExceeded>> {
-        scope.fleet_key()?;
         use futures_util::StreamExt;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
@@ -418,16 +401,12 @@ impl Db {
     /// `normalized_host`, on the primary. Empty when the host is unknown,
     /// inactive, or bound only to unregistered issuers. The primary key
     /// `(community_id, issuer)` bounds the result at `registry.len()` rows.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "lookup_nip_fi_admission_binding", system = "postgresql")]
     pub async fn lookup_nip_fi_admission_binding(
         &self,
-        scope: Scope,
         normalized_host: &str,
         registry: &[String],
     ) -> Result<Vec<String>> {
-        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -479,7 +458,8 @@ mod postgres_tests {
     }
 
     async fn bound(db: &Db, host: &str) -> Option<Vec<String>> {
-        db.lookup_nip_fi_binding_by_host(Scope::Fleet, host)
+        db.control_plane()
+            .lookup_nip_fi_binding_by_host(host)
             .await
             .expect("lookup binding")
             .map(|record| record.issuers)
@@ -509,7 +489,8 @@ mod postgres_tests {
             .id;
         crate::test_support::quiesce_community_for_tests(&db.pool, deleting).await;
         assert_eq!(
-            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &[deleting, control], &issuers())
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(&[deleting, control], &issuers())
                 .await
                 .expect("a deleting community is skipped, not an error"),
             1
@@ -548,7 +529,8 @@ mod postgres_tests {
             let db = db.clone();
             let ids = ids.clone();
             tokio::spawn(async move {
-                db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+                db.control_plane()
+                    .bind_nip_fi_issuers_to_active(&ids, &issuers())
                     .await
             })
         };
@@ -568,14 +550,16 @@ mod postgres_tests {
         blocker.rollback().await.expect("release");
 
         assert_eq!(
-            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(&ids, &issuers())
                 .await
                 .expect("rerun"),
             2,
             "the rerun binds the two left and skips the first"
         );
         assert_eq!(
-            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(&ids, &issuers())
                 .await
                 .expect("duplicate run"),
             0
@@ -934,7 +918,8 @@ mod postgres_tests {
             .await
             .expect("seed");
         let listed = db
-            .list_unbound_nip_fi_communities(Scope::Fleet, &suffix, "", 1000)
+            .control_plane()
+            .list_unbound_nip_fi_communities(&suffix, "", 1000)
             .await
             .expect("list unbound");
         assert_eq!(listed.len(), 1);
@@ -944,7 +929,8 @@ mod postgres_tests {
             .await
             .expect("operator bind between list and insert");
         assert_eq!(
-            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &[listed[0].id], &issuers())
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(&[listed[0].id], &issuers())
                 .await
                 .expect("backfill insert"),
             0
@@ -971,7 +957,8 @@ mod postgres_tests {
         }
 
         let found = db
-            .list_unbound_nip_fi_communities(Scope::Fleet, &suffix, "", 1000)
+            .control_plane()
+            .list_unbound_nip_fi_communities(&suffix, "", 1000)
             .await
             .expect("list unbound");
         assert_eq!(
@@ -979,31 +966,36 @@ mod postgres_tests {
             [unbound.as_str()]
         );
         assert!(db
-            .list_unbound_nip_fi_communities(Scope::Fleet, &suffix, &unbound, 1000)
+            .control_plane()
+            .list_unbound_nip_fi_communities(&suffix, &unbound, 1000)
             .await
             .expect("page after the last host")
             .is_empty());
         let ids = [found[0].id];
         assert_eq!(
-            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(&ids, &issuers())
                 .await
                 .expect("bind"),
             1
         );
         assert_eq!(
-            db.bind_nip_fi_issuers_to_active(Scope::Fleet, &ids, &issuers())
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(&ids, &issuers())
                 .await
                 .expect("rebind"),
             0
         );
         assert!(db
-            .list_unbound_nip_fi_communities(Scope::Fleet, &suffix, "", 1000)
+            .control_plane()
+            .list_unbound_nip_fi_communities(&suffix, "", 1000)
             .await
             .expect("relist")
             .is_empty());
 
         assert_eq!(
-            db.nip_fi_bound_hosts(Scope::Fleet, &[unbound.to_uppercase(), elsewhere.clone()])
+            db.control_plane()
+                .nip_fi_bound_hosts(&[unbound.to_uppercase(), elsewhere.clone()])
                 .await
                 .expect("bound hosts"),
             std::slice::from_ref(&unbound)
@@ -1035,7 +1027,8 @@ mod postgres_tests {
     }
 
     async fn snapshot_hosts(db: &Db, registry: &[String]) -> Vec<String> {
-        db.load_nip_fi_binding_snapshot(Scope::Fleet, registry, 100_000)
+        db.control_plane()
+            .load_nip_fi_binding_snapshot(registry, 100_000)
             .await
             .expect("snapshot")
             .expect("under cap")
@@ -1045,7 +1038,8 @@ mod postgres_tests {
     }
 
     async fn admission(db: &Db, host: &str, registry: &[String]) -> Vec<String> {
-        db.lookup_nip_fi_admission_binding(Scope::Fleet, host, registry)
+        db.control_plane()
+            .lookup_nip_fi_admission_binding(host, registry)
             .await
             .expect("admission lookup")
     }
@@ -1130,13 +1124,15 @@ mod postgres_tests {
             .expect("seed");
         }
         assert_eq!(
-            db.load_nip_fi_binding_snapshot(Scope::Fleet, &registry, 1)
+            db.control_plane()
+                .load_nip_fi_binding_snapshot(&registry, 1)
                 .await
                 .expect("load"),
             Err(RowCapExceeded(1))
         );
         assert_eq!(
-            db.load_nip_fi_binding_snapshot(Scope::Fleet, &registry, 2)
+            db.control_plane()
+                .load_nip_fi_binding_snapshot(&registry, 2)
                 .await
                 .expect("load")
                 .expect("at cap")
