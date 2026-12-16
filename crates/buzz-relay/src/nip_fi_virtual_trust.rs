@@ -26,8 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::nip_fi_core::NipFiSession;
 use crate::state::AppState;
 
-/// Maximum interval between grant-table rescans on each pod, the backstop for
-/// a missed peer notification.
+/// Maximum sleep before a grant-table scan. Scan time is additional.
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Maximum downward jitter fraction applied to poll intervals after the first
@@ -281,9 +280,8 @@ fn poll_delay(first_tick: bool, jitter_unit: f64) -> Duration {
     POLL_INTERVAL.mul_f64(scale)
 }
 
-/// Rescan sockets against the grant table at most every [`POLL_INTERVAL`], so
-/// a pod that missed a notification still closes revoked sockets. Pods with no
-/// virtual sessions skip the database read on each tick.
+/// Rescan sockets after each sleep to catch missed peer notifications.
+/// Pods with no virtual sessions skip the database read.
 pub async fn run_virtual_trust_poller(state: Arc<AppState>, cancel: CancellationToken) {
     let mut first_tick = true;
     loop {

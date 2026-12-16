@@ -1819,8 +1819,8 @@ impl Db {
     /// with the generation captured at acceptance. Returns how many were
     /// cancelled and whether none remain.
     ///
-    /// The release worker sweeps a bounded number of batches each pass. Grants
-    /// can change independently of the policy version.
+    /// When NIP-FI evaluates JWTs, the worker sweeps a bounded number of batches
+    /// each pass. Release itself checks the grant in every mode.
     #[datastore_span(name = "cancel_ungranted_schedules", system = "postgresql")]
     pub async fn cancel_ungranted_schedules(&self, now: i64, limit: i64) -> Result<(u64, bool)> {
         let mut conn =

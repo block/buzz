@@ -50,6 +50,10 @@ fn parse_command(event: &Event, expected_audience: &str, now: u64) -> Option<Com
     for tag in event.tags.iter() {
         match tag.as_slice() {
             [name, value] if name == "p" && target.is_none() => {
+                // The signed p tag must use canonical lowercase hex.
+                if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    return None;
+                }
                 let key = PublicKey::from_hex(value).ok()?;
                 key.xonly().ok()?;
                 target = Some(key);
@@ -258,7 +262,10 @@ mod tests {
     #[test]
     fn direct_commands_require_exact_audience_freshness_and_signature() {
         let signer = Keys::generate();
-        let target = Keys::generate().public_key();
+        // Fixed valid key with alphabetic digits for the case check.
+        let target =
+            PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+                .unwrap();
         let tags = vec![
             Tag::parse(["p", target.to_hex().as_str()]).unwrap(),
             Tag::parse(["aud", AUDIENCE]).unwrap(),
@@ -267,6 +274,14 @@ mod tests {
             (KIND_NIP_FI_ALLOWLIST_ADD, true),
             (KIND_NIP_FI_ALLOWLIST_REMOVE, false),
         ] {
+            let mut uppercase = tags.clone();
+            uppercase[0] = Tag::parse(["p", &target.to_hex().to_ascii_uppercase()]).unwrap();
+            let noncanonical = signed_command(kind, &signer, uppercase, "", NOW);
+            assert!(
+                parse_command(&noncanonical, AUDIENCE, NOW).is_none(),
+                "uppercase target"
+            );
+
             let event = signed_command(kind, &signer, tags.clone(), "", NOW);
             let command = parse_command(&event, AUDIENCE, NOW).unwrap();
             assert_eq!(command.target, target);
