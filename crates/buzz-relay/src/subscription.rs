@@ -153,7 +153,8 @@ impl SubscriptionScope {
     }
 
     fn add_channel(&mut self, channel_id: Uuid) {
-        // Sorted, so equal sets compare equal whatever the request order.
+        // Sorted, so equal sets compare equal whatever the request order and
+        // `matches_channel` can binary-search.
         if let Err(at) = self.channels.binary_search(&channel_id) {
             self.channels.insert(at, channel_id);
         }
@@ -179,7 +180,8 @@ impl SubscriptionScope {
                 .addressed
                 .as_ref()
                 .is_some_and(|access| access.permits(channel_id));
-        let named = route.reaches_channel_scopes() && self.channels.contains(&channel_id);
+        let named =
+            route.reaches_channel_scopes() && self.channels.binary_search(&channel_id).is_ok();
         // Fail closed: a delivery any addressed scope makes is gated.
         (addressed || named).then_some(addressed)
     }
@@ -1467,9 +1469,10 @@ mod tests {
     fn multi_channel_subscription_fans_out_only_requested_channels() {
         let registry = SubscriptionRegistry::new();
         let conn_id = Uuid::new_v4();
-        let channel_a = Uuid::new_v4();
-        let channel_b = Uuid::new_v4();
-        let unrelated = Uuid::new_v4();
+        // Fixed IDs in descending order, so the scope must sort them.
+        let channel_a = Uuid::from_u128(2);
+        let channel_b = Uuid::from_u128(1);
+        let unrelated = Uuid::from_u128(3);
         let sub_id = "multi-channel".to_string();
         let filters = vec![Filter::new()
             .kind(Kind::TextNote)
@@ -1504,6 +1507,48 @@ mod tests {
         assert!(registry
             .fan_out(&make_stored_event(Kind::TextNote, None))
             .is_empty());
+    }
+
+    #[test]
+    fn subscription_at_the_channel_cap_fans_out_only_its_channels() {
+        let registry = SubscriptionRegistry::new();
+        let conn_id = Uuid::new_v4();
+        let sub_id = "channel-cap".to_string();
+        // Fixed IDs, registered in reverse so the scope must sort them.
+        let channels: Vec<Uuid> = (1..=2048).rev().map(Uuid::from_u128).collect();
+        let (first, middle, last) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(1024),
+            Uuid::from_u128(2048),
+        );
+        let outsider = Uuid::from_u128(4096);
+        let filters = vec![Filter::new().kind(Kind::TextNote).custom_tags(
+            SingleLetterTag::lowercase(Alphabet::H),
+            channels.iter().map(Uuid::to_string),
+        )];
+
+        registry.register_channels_scoped(
+            test_community(),
+            conn_id,
+            sub_id.clone(),
+            filters,
+            channels,
+        );
+
+        let delivers = |channel_id| {
+            registry.fan_out(&make_stored_event(Kind::TextNote, Some(channel_id)))
+                == vec![(conn_id, sub_id.clone())]
+        };
+        assert!(delivers(first));
+        assert!(delivers(middle));
+        assert!(delivers(last));
+        assert!(!delivers(outsider));
+
+        registry.remove_channel_subscriptions(conn_id, middle);
+
+        assert!(delivers(first));
+        assert!(!delivers(middle));
+        assert!(delivers(last));
     }
 
     #[test]

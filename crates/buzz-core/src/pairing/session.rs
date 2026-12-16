@@ -521,6 +521,21 @@ impl PairingSession {
         }
     }
 
+    /// (Target) Reject the payload event from the source without decrypting it,
+    /// e.g. when its `content` exceeds an application's bound. Returns the
+    /// `complete` event with `success: false` to publish; the session is then
+    /// [`SessionState::Aborted`].
+    pub fn reject_payload(&mut self, event: &Event) -> Result<Event, PairingError> {
+        self.check_expired()?;
+        self.expect_state(SessionState::Transferring)?;
+        self.expect_role(Role::Target)?;
+        self.validate_event_from_peer(event)?;
+        let complete = self.build_event(&PairingMessage::Complete { success: false })?;
+        self.record_event(event);
+        self.state = SessionState::Aborted;
+        Ok(complete)
+    }
+
     /// (Target) Build the `complete` event to publish.
     pub fn send_complete(&mut self) -> Result<Event, PairingError> {
         self.send_complete_with_result(true)
@@ -1499,6 +1514,45 @@ mod tests {
             .expect("real payload must succeed after wrong-type rejection");
         assert_eq!(pt, PayloadType::Nsec);
         assert_eq!(*data, "nsec1test");
+    }
+
+    /// A rejected payload is never decrypted, aborts the target, and yields
+    /// a `complete(false)` the source reports as a failure.
+    #[test]
+    fn reject_payload_aborts_with_complete_failure() {
+        let (mut source, qr) = PairingSession::new_source("wss://relay.test".into());
+        let (mut target, offer_event) = PairingSession::new_target(&qr).expect("target");
+        let _ = source.handle_offer(&offer_event).expect("offer");
+        let sas_confirm = source.confirm_sas().expect("confirm");
+        let _ = target
+            .handle_sas_confirm(&sas_confirm)
+            .expect("sas-confirm");
+        target.confirm_target_sas().expect("target confirm");
+        // The source sends a real payload, so it waits for `complete`.
+        let _ = source
+            .send_payload(PayloadType::Nsec, Zeroizing::new("nsec1test".into()))
+            .expect("payload");
+        // Oversize plain text: decrypting it would fail, so this proves
+        // `reject_payload` never tries.
+        let payload = EventBuilder::new(Kind::Custom(PAIRING_KIND), "x".repeat(11_013))
+            .tags([Tag::public_key(target.pubkey())])
+            .sign_with_keys(&source.keys)
+            .unwrap();
+
+        let complete = target.reject_payload(&payload).expect("reject payload");
+        assert_eq!(target.state(), SessionState::Aborted);
+        assert!(target.handle_payload(&payload).is_err());
+        assert!(
+            target.send_complete().is_err(),
+            "a rejected batch cannot report success"
+        );
+
+        assert!(matches!(
+            source.handle_complete(&complete),
+            Err(PairingError::UnexpectedMessage { expected, got })
+                if expected == "complete(success=true)" && got == "complete(success=false)"
+        ));
+        assert_eq!(source.state(), SessionState::Aborted);
     }
 
     /// `complete(success: false)` transitions to Aborted and does NOT

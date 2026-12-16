@@ -59,6 +59,14 @@ confirmation, not app runs.
    If later edits change behavior, remove it and return the PR to draft until the
    affected steps are redone.
 
+If an upgrade requires operator action, add an **Upgrade notes** section to
+the PR before requesting review. Write it for someone running their own Buzz
+instance. State which installations are affected, when operators need to act,
+what they need to do, and how they can verify it is safe to proceed. Link
+public documentation for longer procedures. Keep environment names, internal
+topology, contacts, schedules, and private links in the affected deployment's
+private coordination channel.
+
 ## Reviewing
 
 - Before reviewing, read [VISION.md](VISION.md), the `VISION_*.md` docs for the affected surface, and the PR's stated goal and linked
@@ -101,7 +109,7 @@ This repository (`block/buzz`) holds the relay and the web pages it serves (invi
 | [block/buzz-mobile](https://github.com/block/buzz-mobile) | iOS and Android app |
 | [block/buzz-plugins](https://github.com/block/buzz-plugins) | Directory of publicly installable Buzz plugins |
 
-See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. File issues in the repo that holds the code.
+See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. Every NIP spec lives in block/buzz `docs/nips/`, and its formal models in `docs/formal/nip-<name>/`; never in block/buzz-app or block/buzz-mobile. File issues in the repo that holds the code.
 
 ---
 

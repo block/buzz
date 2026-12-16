@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 mod community_memberships;
 mod memberships;
+mod mentions;
 mod operations;
 mod ownership;
 mod scope;
@@ -20,6 +21,24 @@ pub use scope::{AccountCommunityScope, AccountScope};
 
 #[cfg(test)]
 mod postgres_tests;
+
+/// Every table community account cleanup changes, from [`OPERATIONS`], for
+/// the table registry's check. `user_mentions` is deleted outside
+/// `OPERATIONS`, by `mentions::delete_user_mentions`; keep it listed by hand.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    OPERATIONS
+        .iter()
+        .map(|op| op.table)
+        .chain(["user_mentions"])
+        .collect()
+}
+
+/// Every table the global account command changes, from [`GLOBAL_OPERATIONS`].
+#[cfg(test)]
+pub(super) fn global_cleaned_tables() -> Vec<&'static str> {
+    GLOBAL_OPERATIONS.iter().map(|op| op.table).collect()
+}
 
 /// Scope and output bounds for the offline account command.
 pub struct AccountBatchOptions {
@@ -169,11 +188,17 @@ impl UserDeletionStore {
                         break;
                     }
                     batch(writer, options, op, &keys, &summary)?;
-                    mutate(&mut tx, options, op, &keys).await?;
-                    if let Some((lease, id)) = stage {
-                        validate_stage(&mut tx, lease, id, options).await?;
+                    if op.table == "event_mentions" && options.community.is_some() {
+                        // These rows are channel data: their index rows are
+                        // cleaned up by queued items, not here.
+                        self.mutate_mentions(tx, options, op, &keys, stage).await?;
+                    } else {
+                        mutate(&mut tx, options, op, &keys).await?;
+                        if let Some((lease, id)) = stage {
+                            validate_stage(&mut tx, lease, id, options).await?;
+                        }
+                        tx.commit().await?;
                     }
-                    tx.commit().await?;
                     summary.items += keys.len() as u32;
                     summary.batches += 1;
                     line(
@@ -186,10 +211,17 @@ impl UserDeletionStore {
                     break;
                 }
             }
+            // The user's own index rows go last, in transactions of that
+            // user's own.
+            if summary.supported_scope_exhausted {
+                self.delete_user_mentions(options, writer, stage, &mut summary)
+                    .await?;
+            }
             // Independent absence checks; never infer completion from counters.
             if summary.supported_scope_exhausted {
                 let mut verify_tx = self.pool.begin().await?;
                 timeouts(&mut verify_tx).await?;
+                Self::verify_user_mentions(&mut verify_tx, options).await?;
                 for op in operations {
                     if !select(&mut verify_tx, options, op, None, false, &summary)
                         .await?
@@ -228,6 +260,9 @@ impl UserDeletionStore {
                 if !summary.supported_scope_exhausted {
                     break;
                 }
+            }
+            if summary.supported_scope_exhausted {
+                Self::preview_user_mentions(&mut tx, options, writer, &mut summary).await?;
             }
             tx.commit().await?;
         }
