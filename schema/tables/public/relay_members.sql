@@ -8,6 +8,8 @@ CREATE TABLE relay_members (
     role        TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
     added_by    TEXT,
     auto_join_pending UUID,
+    -- Community grants (such as maintainer) set with kind:9034.
+    grants      TEXT[] NOT NULL DEFAULT '{}',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (community_id, pubkey)

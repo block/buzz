@@ -117,6 +117,13 @@ pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 /// generation is skipped (settling, backing off, or broken).
 pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
 
+/// Counter of documents the indexer wrote (`op="write"`) to or removed
+/// (`op="remove"`) from the `building` generation's index. It is apart from
+/// `buzz_search_indexed_documents_total`, which counts the `active` generation
+/// only, so summing that counter by `op` does not count a dual-written
+/// document twice. It shows a blue/green build's write throughput.
+pub const BUILDING_INDEXED_DOCUMENTS_COUNTER: &str = "buzz_search_building_indexed_documents_total";
+
 /// The indexer flags' values for one pass, as the relay reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexerFlags {
@@ -1138,6 +1145,8 @@ impl Indexer {
         let mut total_removed = 0u64;
         let mut active_written = 0u64;
         let mut active_removed = 0u64;
+        let mut building_written = 0u64;
+        let mut building_removed = 0u64;
         let mut total_failed = 0u64;
         let mut total_parked = 0u64;
         let mut any_throttled = false;
@@ -1164,6 +1173,9 @@ impl Indexer {
                     if item.is_active {
                         active_written += written;
                         active_removed += removed;
+                    } else {
+                        building_written += written;
+                        building_removed += removed;
                     }
                     total_failed += outcome.failed.len() as u64;
                     total_parked += outcome.rejected.len() as u64;
@@ -1292,12 +1304,16 @@ impl Indexer {
         if let (Some(probe), Some((index, generation, message))) = (probe, sample) {
             probe.offer(index, generation, community, message);
         }
-        // Count the active generation only so throughput metrics do not double
-        // while a building generation is dual-written.
+        // Count each generation on its own counter so throughput metrics do not
+        // double while a building generation is dual-written.
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
             .increment(active_written);
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
             .increment(active_removed);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "write")
+            .increment(building_written);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "remove")
+            .increment(building_removed);
         report.batches += 1;
         report.written += total_written;
         report.removed += total_removed;

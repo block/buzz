@@ -657,7 +657,7 @@ An independent security audit of this protocol is planned. Until an audit is com
 
 ## Formal Verification
 
-A Tamarin model of the protocol lives at [NIP-AB.spthy](../../crates/buzz-core/src/pairing/NIP-AB.spthy). The model focuses on the security-critical core of the protocol:
+A Tamarin model of the protocol lives at [NIP-AB.spthy](../formal/nip-ab/NIP-AB.spthy). The model focuses on the security-critical core of the protocol:
 
 - QR distribution of `session_secret` and `source_ephemeral_pubkey`
 - `offer` authentication via possession of the QR secret
@@ -719,7 +719,7 @@ Those behaviors remain normative in this document and in the Rust implementation
 Run the proof with:
 
 ```bash
-tamarin-prover --prove crates/buzz-core/src/pairing/NIP-AB.spthy
+tamarin-prover --prove docs/formal/nip-ab/NIP-AB.spthy
 ```
 
 ## Cryptographic Primitives

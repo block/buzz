@@ -152,6 +152,7 @@ async fn exercise(store: Arc<dyn Store>) {
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
         public_host: Some(Arc::from("hooks.example.org")),
+        provider_hosts: Default::default(),
     };
     let first = crate::router(state.clone());
     let second = crate::router(state);
@@ -695,7 +696,7 @@ async fn owner_list_pages_by_encoded_size() {
             ..Default::default()
         },
     };
-    let url = |id| format!("https://example.org/v1/webhooks/{id}");
+    let url = |id, _provider| format!("https://example.org/v1/webhooks/{id}");
     let page = owned_page(stream::iter([Ok(entry(1)), Ok(entry(2))]), false, url)
         .await
         .ok()
@@ -730,8 +731,12 @@ async fn public_management_postgres() {
 
 const ORIGIN: &str = "https://gateway.example.org";
 
-fn app(store: Arc<MemoryStore>, address: &str, shared: HashMap<String, SharedSources>) -> Router {
-    crate::router(AppState {
+fn app_state(
+    store: Arc<MemoryStore>,
+    address: &str,
+    shared: HashMap<String, SharedSources>,
+) -> AppState {
+    AppState {
         store,
         secrets: Arc::new(
             SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
@@ -754,7 +759,8 @@ fn app(store: Arc<MemoryStore>, address: &str, shared: HashMap<String, SharedSou
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
         public_host: None,
-    })
+        provider_hosts: Default::default(),
+    }
 }
 
 struct Harness {
@@ -819,7 +825,7 @@ impl Harness {
         });
         let store = Arc::new(MemoryStore::default());
         Self {
-            app: app(store.clone(), &address, shared),
+            app: crate::router(app_state(store.clone(), &address, shared)),
             store,
             address,
             owner,
@@ -831,7 +837,7 @@ impl Harness {
     /// Restart the gateway on the same store and relay with a different shared-source setting.
     fn reconfigure(&mut self, shared: SharedSources) {
         let shared = HashMap::from([(self.address.clone(), shared)]);
-        self.app = app(self.store.clone(), &self.address, shared);
+        self.app = crate::router(app_state(self.store.clone(), &self.address, shared));
     }
 
     async fn save(
@@ -877,6 +883,44 @@ impl Harness {
             "provider": provider,
             "message_expr": "payload.message",
         })
+    }
+}
+
+#[tokio::test]
+async fn delivery_urls_follow_provider_hosts() {
+    for (provider, host) in [
+        ("internal", "internal-hooks.example.org"),
+        ("github", "hooks.example.org"),
+    ] {
+        let mut h = Harness::new().await;
+        let mut state = app_state(h.store.clone(), &h.address, HashMap::new());
+        state.public_host = Some(Arc::from("hooks.example.org"));
+        state.provider_hosts = Arc::new(HashMap::from([(
+            "internal".into(),
+            "internal-hooks.example.org".into(),
+        )]));
+        h.app = crate::router(state);
+        let mut config = h.configure(provider, 1);
+        config["secret"] = "example-test-secret".into();
+        let (status, created) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let expected = format!(
+            "https://{host}/v1/webhooks/{}",
+            created["id"].as_str().unwrap()
+        );
+        assert_eq!(created["delivery_url"], expected);
+        let path = "/v1/integrations";
+        let header = signed_header(&h.owner, "GET", &format!("{ORIGIN}{path}"), Some(b""));
+        let request = Request::get(path)
+            .header("host", "gateway.example.org")
+            .header(AUTHORIZATION, header)
+            .body(Body::empty())
+            .unwrap();
+        let response = h.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["integrations"][0]["delivery_url"], expected);
     }
 }
 
