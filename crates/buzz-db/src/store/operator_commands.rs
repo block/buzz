@@ -97,6 +97,10 @@ pub struct OperatorCommand {
     pub executed_at: Option<DateTime<Utc>>,
     /// The executed action's result.
     pub receipt: Option<Value>,
+    /// The effect after commit the executed command still owes, if any:
+    /// written with the receipt, cleared by
+    /// [`crate::ControlPlane::clear_operator_command_effects`].
+    pub effects_pending: Option<Value>,
 }
 
 impl OperatorCommand {
@@ -130,7 +134,8 @@ pub struct NewCommand<'a> {
 macro_rules! columns {
     () => {
         "id, kind, intent, target_community, proposed_by, proposed_at, \
-         approved_by, approved_at, cancelled_by, cancelled_at, executed_at, receipt"
+         approved_by, approved_at, cancelled_by, cancelled_at, executed_at, receipt, \
+         effects_pending"
     };
 }
 
@@ -148,6 +153,7 @@ fn decode(row: &sqlx::postgres::PgRow) -> std::result::Result<OperatorCommand, s
         cancelled_at: row.try_get("cancelled_at")?,
         executed_at: row.try_get("executed_at")?,
         receipt: row.try_get("receipt")?,
+        effects_pending: row.try_get("effects_pending")?,
     })
 }
 
@@ -234,14 +240,26 @@ impl CommandCompletion {
     /// Change the signer mode inside a completing `signer_mode` command.
     /// Runs only from a quiet state and, when raising, only with enough
     /// Record the receipt and commit the action with it.
-    pub async fn finish(mut self, receipt: &Value) -> Result<OperatorCommand> {
+    pub async fn finish(self, receipt: &Value) -> Result<OperatorCommand> {
+        self.finish_with_effects(receipt, None).await
+    }
+
+    /// [`Self::finish`], also recording the effect after commit the command
+    /// now owes, so a replay can run it if this request does not.
+    pub async fn finish_with_effects(
+        mut self,
+        receipt: &Value,
+        effects: Option<&Value>,
+    ) -> Result<OperatorCommand> {
         let row = sqlx::query(concat!(
-            "UPDATE operator_commands SET executed_at = now(), receipt = $2 \
+            "UPDATE operator_commands \
+             SET executed_at = now(), receipt = $2, effects_pending = $3 \
              WHERE id = $1 RETURNING ",
             columns!()
         ))
         .bind(self.command.id)
         .bind(receipt)
+        .bind(effects)
         .fetch_one(&mut *self.tx)
         .await?;
         let command = decode(&row)?;
@@ -385,6 +403,28 @@ impl crate::ControlPlane {
         step(begin(&self.pool).await?, id, approver, true).await
     }
 
+    /// Take up again a completion whose transaction an action lost (a
+    /// bounded capture that timed out), as the same step: the approval when
+    /// it carried one, else the proposal, whose row the lost transaction may
+    /// have inserted. Answers what the command is now; another request may
+    /// have completed it meanwhile.
+    #[datastore_span(name = "resume_operator_command", system = "postgresql")]
+    pub async fn resume_operator_command(&self, lost: &OperatorCommand) -> Result<Step> {
+        match &lost.approved_by {
+            Some(approver) => self.approve_operator_command(lost.id, approver).await,
+            None => {
+                self.propose_operator_command(NewCommand {
+                    id: lost.id,
+                    kind: &lost.kind,
+                    intent: &lost.intent,
+                    target_community: lost.target_community,
+                    proposed_by: &lost.proposed_by,
+                })
+                .await
+            }
+        }
+    }
+
     /// Cancel a pending command. Cancelling twice is a no-op; an executed
     /// command cannot be cancelled.
     #[datastore_span(name = "cancel_operator_command", system = "postgresql")]
@@ -412,6 +452,17 @@ impl crate::ControlPlane {
         };
         tx.commit().await?;
         Ok(command)
+    }
+
+    /// Record that an executed command's outstanding effect completed (or
+    /// was superseded), so replays stop running it.
+    #[datastore_span(name = "clear_operator_command_effects", system = "postgresql")]
+    pub async fn clear_operator_command_effects(&self, id: Uuid) -> Result<()> {
+        sqlx::query("UPDATE operator_commands SET effects_pending = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Whether `pubkey` holds the service operator role.

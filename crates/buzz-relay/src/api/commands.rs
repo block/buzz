@@ -11,9 +11,12 @@
 //! and on the operator origin (`/operator/commands`); each mount
 //! authenticates with its own NIP-98 check and passes the signer in. The
 //! action and its receipt commit in one transaction
-//! ([`CommandCompletion`]); effects after commit (cache invalidation, socket
-//! sweeps, live list delivery, discovery publication) run after it and again
-//! on every replay, so each is safe to repeat.
+//! ([`CommandCompletion`]). An effect after commit (policy cache
+//! invalidation, a members-only sweep, discovery publication) is recorded
+//! with the receipt as `effects_pending` and cleared once it completes; a
+//! replay returns the receipt and runs only an effect still outstanding,
+//! re-evaluated against current state. A transfer's live membership-list
+//! delivery is best effort and not persisted: the next fetch is correct.
 
 mod deletion;
 mod rename;
@@ -332,10 +335,24 @@ fn config_keys(state: &AppState) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Render a command for the API.
-async fn render(state: &AppState, command: &OperatorCommand) -> Value {
+/// Render a command for the API, reading the current signer mode and, for an
+/// executed `nip_fi_policy`, the policy's live state.
+async fn render_one(state: &AppState, command: &OperatorCommand) -> Value {
     let signers = state.db.control_plane().operator_signer_mode().await.ok();
-    json!({
+    let live = match (Kind::parse(&command.kind), &command.receipt) {
+        (Some(Kind::NipFiPolicy), Some(_)) => {
+            let operator = hex::encode(&command.proposed_by);
+            community_policy::live_readback(state, &command.intent, &operator).await
+        }
+        _ => None,
+    };
+    render(command, signers, live)
+}
+
+/// Render a command for the API. `receipt` is the result saved at execution
+/// (history); `live`, when present, is the current state of what it changed.
+fn render(command: &OperatorCommand, signers: Option<u8>, live: Option<Value>) -> Value {
+    let mut rendered = json!({
         "id": command.id,
         "kind": command.kind,
         "intent": command.intent,
@@ -348,9 +365,14 @@ async fn render(state: &AppState, command: &OperatorCommand) -> Value {
         "cancelled_at": command.cancelled_at,
         "executed_at": command.executed_at,
         "receipt": command.receipt,
+        "effects_pending": command.effects_pending,
         "status": command.status().as_str(),
         "signers_required": signers,
-    })
+    });
+    if let Some(live) = live {
+        rendered["live"] = live;
+    }
+    rendered
 }
 
 fn parse_id(id: &str) -> Result<Uuid, Error> {
@@ -379,10 +401,11 @@ pub(crate) async fn list(
         .list_pending_operator_commands()
         .await
         .map_err(db_error)?;
-    let mut commands = Vec::with_capacity(pending.len());
-    for command in &pending {
-        commands.push(render(state, command).await);
-    }
+    // Pending commands have no receipt, so nothing live to read.
+    let commands: Vec<Value> = pending
+        .iter()
+        .map(|command| render(command, Some(signers), None))
+        .collect();
     Ok(Json(json!({ "signers": signers, "commands": commands })))
 }
 
@@ -399,7 +422,7 @@ pub(crate) async fn get(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    Ok(Json(render(state, &command).await))
+    Ok(Json(render_one(state, &command).await))
 }
 
 /// `POST {base}/{id}/{action}`.
@@ -531,12 +554,12 @@ async fn cancel(
         .cancel_operator_command(id, &by)
         .await
         .map_err(db_error)?;
-    Ok(Json(render(state, &command).await))
+    Ok(Json(render_one(state, &command).await))
 }
 
 /// Finish a propose or approve step: execute a completed quorum, then run
-/// the effects after commit. A replayed (already executed) command runs its
-/// effects again.
+/// its effects after commit. A replayed (already executed) command runs only
+/// an effect still outstanding.
 async fn complete(
     state: &Arc<AppState>,
     kind: Kind,
@@ -545,18 +568,26 @@ async fn complete(
     signer: &nostr::PublicKey,
 ) -> Result<Json<Value>, Error> {
     let command = match step {
-        Step::Pending(command) => return Ok(Json(render(state, &command).await)),
-        Step::Done(command) => {
-            after_commit(state, kind, &command, None).await?;
+        Step::Pending(command) => return Ok(Json(render_one(state, &command).await)),
+        Step::Done(mut command) => {
+            run_pending_effects(state, &mut command, true).await?;
             command
         }
         Step::Execute(completion) => {
-            let (command, snapshot) = execute(state, kind, completion, event, signer).await?;
-            after_commit(state, kind, &command, snapshot).await?;
+            let (mut command, snapshot) = execute(state, kind, completion, event, signer).await?;
+            if let (Kind::CommunityTransfer, Some(community)) = (kind, command.target_community) {
+                crate::api::operator::deliver_membership_list(
+                    state,
+                    buzz_core::CommunityId::from_uuid(community),
+                    snapshot,
+                )
+                .await;
+            }
+            run_pending_effects(state, &mut command, false).await?;
             command
         }
     };
-    Ok(Json(render(state, &command).await))
+    Ok(Json(render_one(state, &command).await))
 }
 
 /// Check an intent's shape before it is stored, and name its community.
@@ -674,6 +705,7 @@ async fn execute(
     let mut completion = completion;
     let intent = completion.command.intent.clone();
     let mut snapshot = None;
+    let mut effects = None;
     let receipt = match kind {
         Kind::OperatorUpsert => roster_upsert(state, &mut completion, &intent).await?,
         Kind::OperatorRemove => roster_remove(state, &mut completion, &intent).await?,
@@ -717,10 +749,17 @@ async fn execute(
         }
         Kind::NipFiPolicy => {
             let operator = hex::encode(&completion.command.proposed_by);
-            community_policy::execute_command(state, &mut completion.tx, &intent, operator).await?
+            let receipt =
+                community_policy::execute_command(state, &mut completion.tx, &intent, operator)
+                    .await?;
+            effects = Some(json!({ "effect": EFFECT_INVALIDATE_POLICY }));
+            receipt
         }
         Kind::MembershipPolicy => {
-            membership_policy::execute_command(state, &mut completion.tx, &intent).await?
+            let (receipt, changed) =
+                membership_policy::execute_command(state, &mut completion.tx, &intent).await?;
+            effects = Some(json!({ "effect": EFFECT_MEMBERSHIP, "changed": changed }));
+            receipt
         }
         Kind::CommunityTransfer => {
             let (done, receipt, list) = transfer(state, completion, &intent).await?;
@@ -735,52 +774,64 @@ async fn execute(
             deletion::approve_user(state, &mut completion, &intent, signer).await?
         }
         Kind::ChannelRename => {
-            rename::rename(state, &mut completion, &intent, event, signer).await?
+            let receipt = rename::rename(state, &mut completion, &intent, event, signer).await?;
+            effects = Some(json!({ "effect": EFFECT_PUBLISH_DISCOVERY }));
+            receipt
         }
     };
-    let command = completion.finish(&receipt).await.map_err(db_error)?;
+    let command = completion
+        .finish_with_effects(&receipt, effects.as_ref())
+        .await
+        .map_err(db_error)?;
     Ok((command, snapshot))
 }
 
-/// The effects of an executed command after its commit, from its intent and
-/// receipt. Each is safe to repeat; a replay runs them again. `snapshot` is
-/// the membership list a transfer just committed (none on replay: the next
-/// fetch already returns it).
-async fn after_commit(
+/// `effects_pending` names: drop the community's cached policy.
+const EFFECT_INVALIDATE_POLICY: &str = "invalidate_policy_cache";
+/// Drop the cached policy when `changed`, and while the community is still
+/// members-only, this pod's live non-member sockets.
+const EFFECT_MEMBERSHIP: &str = "membership_policy";
+/// Publish the renamed channel's discovery events.
+const EFFECT_PUBLISH_DISCOVERY: &str = "publish_discovery";
+
+/// Run an executed command's outstanding effect, then clear it. A failed
+/// effect stays outstanding for the next replay. On `replay`, the effect is
+/// re-evaluated against current state: a members-only sweep whose policy
+/// has since reopened is superseded and only cleared.
+async fn run_pending_effects(
     state: &Arc<AppState>,
-    kind: Kind,
-    command: &OperatorCommand,
-    snapshot: Option<buzz_core::StoredEvent>,
+    command: &mut OperatorCommand,
+    replay: bool,
 ) -> Result<(), Error> {
-    let Some(receipt) = command.receipt.as_ref() else {
+    let (Some(effects), Some(receipt)) = (&command.effects_pending, &command.receipt) else {
         return Ok(());
     };
-    match kind {
-        Kind::NipFiPolicy => {
+    let done = match effects["effect"].as_str() {
+        Some(EFFECT_INVALIDATE_POLICY) => {
             if let Some((id, host)) = community_policy::command_target(&command.intent) {
                 community_policy::after_commit(state, id, &host);
             }
+            true
         }
-        Kind::MembershipPolicy => membership_policy::after_commit(state, receipt, true).await?,
-        Kind::CommunityTransfer => {
-            if let Some(community) = command.target_community {
-                crate::api::operator::deliver_membership_list(
-                    state,
-                    buzz_core::CommunityId::from_uuid(community),
-                    snapshot,
-                )
-                .await;
-            }
+        Some(EFFECT_MEMBERSHIP) => {
+            let changed = effects["changed"].as_bool().unwrap_or(true);
+            membership_policy::after_commit(state, receipt, changed, replay).await?;
+            true
         }
-        Kind::ChannelRename => rename::after_commit(state, receipt).await,
-        Kind::OperatorUpsert
-        | Kind::OperatorRemove
-        | Kind::ServiceOperatorGrant
-        | Kind::ServiceOperatorRevoke
-        | Kind::SignerMode
-        | Kind::BackfillStart
-        | Kind::CommunityDeletionApprove
-        | Kind::UserDeletionApprove => {}
+        Some(EFFECT_PUBLISH_DISCOVERY) => rename::after_commit(state, receipt).await,
+        other => {
+            tracing::error!(command = %command.id, effect = ?other, "unknown pending effect");
+            false
+        }
+    };
+    if done {
+        state
+            .db
+            .control_plane()
+            .clear_operator_command_effects(command.id)
+            .await
+            .map_err(db_error)?;
+        command.effects_pending = None;
     }
     Ok(())
 }

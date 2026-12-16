@@ -577,6 +577,7 @@ async fn nip_fi_policy_command_applies_and_reads_back_in_both_modes() {
     let community_id = created["community_id"].as_str().unwrap().to_owned();
     let path = "/operator/communities/nip-fi-policy";
 
+    let mut first = None;
     for (mode, generation, desired) in [(1, 1, true), (2, 2, false)] {
         set_signer_mode(&state, mode).await;
         let operation_id = Uuid::new_v4();
@@ -590,7 +591,7 @@ async fn nip_fi_policy_command_applies_and_reads_back_in_both_modes() {
         if desired {
             intent["expected_issuer"] = ISSUER.into();
         }
-        let command = run(&state, mode, &a, &b, "nip_fi_policy", intent).await;
+        let command = run(&state, mode, &a, &b, "nip_fi_policy", intent.clone()).await;
         let receipt = &command["receipt"]["receipt"];
         assert_eq!(receipt["operation_id"], json!(operation_id), "{command}");
         assert_eq!(receipt["operator_pubkey"], a.public_key().to_hex());
@@ -611,7 +612,115 @@ async fn nip_fi_policy_command_applies_and_reads_back_in_both_modes() {
         assert_eq!(live["expected_policy_generation"], generation);
         assert_eq!(live["expected_requires_nip_fi"], desired);
         assert_eq!(receipt["current_policy_generation"], generation);
+        first.get_or_insert((command["id"].clone(), intent));
     }
+
+    // Replaying the first command returns its saved receipt as history and
+    // the live state, which the second command has since moved on.
+    let (id, intent) = first.unwrap();
+    let id: Uuid = id.as_str().unwrap().parse().unwrap();
+    let (status, replay) = propose(&state, &a, id, "nip_fi_policy", intent).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["receipt"]["receipt"]["current_policy_generation"], 1);
+    assert_eq!(replay["receipt"]["receipt"]["requires_nip_fi"], true);
+    assert_eq!(replay["live"]["receipt"]["current_policy_generation"], 2);
+    assert_eq!(replay["live"]["receipt"]["current_requires_nip_fi"], false);
+    assert_eq!(replay["live"]["effective_required"], false, "{replay}");
+}
+
+/// A live socket in `community` authenticated as a fresh non-member; its
+/// token is cancelled when the relay drops it.
+fn non_member_socket(state: &AppState, community: Uuid) -> tokio_util::sync::CancellationToken {
+    let conn_id = Uuid::new_v4();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    state.conn_manager.register(
+        conn_id,
+        tokio::sync::mpsc::channel(32).0,
+        tokio::sync::mpsc::channel(4).0,
+        tokio::sync::mpsc::channel(1).0,
+        None,
+        cancel.clone(),
+        buzz_core::CommunityId::from_uuid(community),
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        Arc::new(tokio::sync::Mutex::new(Default::default())),
+        3,
+        crate::state::CommunityConnectionControl::new(tokio_util::sync::CancellationToken::new()),
+    );
+    let pubkey = Keys::generate().public_key().to_bytes().to_vec();
+    state.conn_manager.set_authenticated_pubkey(conn_id, pubkey);
+    cancel
+}
+
+/// Mark `id`'s members-only sweep outstanding, as a failed sweep leaves it.
+async fn owe_sweep(state: &AppState, id: Uuid) {
+    sqlx::query(
+        "UPDATE operator_commands SET effects_pending = \
+         '{\"effect\":\"membership_policy\",\"changed\":true}' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(state.db.pool())
+    .await
+    .expect("owe sweep");
+}
+
+/// Closing a community sweeps its non-members once and clears the effect. A
+/// replay runs only an outstanding sweep, and only while the community is
+/// still members-only: after a later reopen it disconnects nobody.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn membership_replay_runs_only_an_outstanding_current_sweep() {
+    let a = Keys::generate();
+    let (mut state, _scratch) = relay("cmd_membership_replay", &a).await;
+    // Members-only communities need a stable relay key.
+    Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config).relay_private_key =
+        Some(Keys::generate().secret_key().to_secret_hex());
+    let owner = Keys::generate();
+    let (host, community_id) = community(&state, &a, &owner).await;
+    let policy = |closed: bool| {
+        json!({
+            "community_id": community_id, "expected_host": host,
+            "require_relay_membership": closed,
+        })
+    };
+
+    let swept = non_member_socket(&state, community_id);
+    let close = Uuid::new_v4();
+    let (status, closed) = propose(&state, &a, close, "membership_policy", policy(true)).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert!(swept.is_cancelled(), "closing drops the non-member");
+    assert!(closed["effects_pending"].is_null(), "{closed}");
+
+    // A completed sweep is not repeated by a replay.
+    let kept = non_member_socket(&state, community_id);
+    let (status, replay) = propose(&state, &a, close, "membership_policy", policy(true)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert!(!kept.is_cancelled(), "a replay repeats no completed sweep");
+
+    // An outstanding sweep runs on replay while the community is closed.
+    owe_sweep(&state, close).await;
+    propose(&state, &a, close, "membership_policy", policy(true)).await;
+    assert!(kept.is_cancelled(), "the outstanding sweep runs");
+
+    // After a reopen, the old close's outstanding sweep is superseded.
+    owe_sweep(&state, close).await;
+    let reopened = propose(
+        &state,
+        &a,
+        Uuid::new_v4(),
+        "membership_policy",
+        policy(false),
+    )
+    .await;
+    assert_eq!(reopened.0, StatusCode::OK, "{}", reopened.1);
+    let current = non_member_socket(&state, community_id);
+    let (status, replay) = propose(&state, &a, close, "membership_policy", policy(true)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert!(
+        !current.is_cancelled(),
+        "a superseded close disconnects nobody"
+    );
+    assert!(replay["effects_pending"].is_null(), "{replay}");
+    assert_eq!(replay["receipt"], closed["receipt"]);
 }
 
 /// The admin-host mount answers command refusals in the admin envelope;
@@ -662,8 +771,8 @@ async fn command_refusals_use_each_hosts_envelope() {
     assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
 }
 
-/// A retry with the same id replays the receipt and re-runs only the
-/// post-commit effects; concurrent approvals execute once.
+/// A retry with the same id replays the receipt and runs no completed
+/// effect again; concurrent approvals execute once.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn retries_replay_and_concurrent_approvals_execute_once() {
@@ -908,7 +1017,9 @@ async fn service_operator_makes_only_its_role_calls() {
         (
             "POST",
             "/operator/communities/members".into(),
-            Some(json!({"community_id": community_id.to_string(), "pubkey": member, "action": "add"})),
+            Some(
+                json!({"community_id": community_id.to_string(), "pubkey": member, "action": "add"}),
+            ),
         ),
         ("GET", "/operator/commands".into(), None),
         (
