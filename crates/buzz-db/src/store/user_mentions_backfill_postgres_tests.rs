@@ -629,7 +629,10 @@ async fn a_full_queue_defers_the_batch_until_the_worker_drains_it() {
 
 /// Seed `count` live mentions of `who` by one author, in bulk.
 async fn seed_mentions(f: &Fixture, who: &Keys, author: &Keys, count: i32, label: &str) {
-    let created: DateTime<Utc> = Utc::now() - chrono::Duration::hours(1);
+    // Whole seconds, as an event's `created_at` is: the worker finds the event
+    // by that exact time.
+    let created: DateTime<Utc> =
+        DateTime::from_timestamp(Utc::now().timestamp() - 3600, 0).expect("a valid time");
     sqlx::query(
         "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
                              channel_id) \
