@@ -274,7 +274,6 @@ async fn set_channels(mut admitted: AdmittedCommunity<'_>, groups: &[&Position])
     let created: Vec<DateTime<Utc>> = groups.iter().map(|group| group.event_created_at).collect();
     let events: Vec<Vec<u8>> = groups.iter().map(|group| group.event_id.clone()).collect();
     let pubkeys: Vec<Vec<u8>> = groups.iter().map(|group| group.pubkey.clone()).collect();
-    // scope-lint: fleet: each row is matched by its own primary-key prefix
     sqlx::query(
         "UPDATE reactions r SET channel_id = COALESCE( \
              (SELECT e.channel_id FROM events e \
