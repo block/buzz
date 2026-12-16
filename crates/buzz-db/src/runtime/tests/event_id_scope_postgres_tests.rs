@@ -176,6 +176,11 @@ async fn a_legacy_null_channel_row_is_a_home_row() {
         .is_none());
 }
 
+fn sorted(mut got: Vec<&str>) -> Vec<&str> {
+    got.sort_unstable();
+    got
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn batch_and_hydration_reads_drop_events_of_other_channels() {
@@ -190,10 +195,6 @@ async fn batch_and_hydration_reads_drop_events_of_other_channels() {
             .filter(|(_, found)| *found)
             .map(|(event, _)| event.content.as_str())
             .collect();
-        let sorted = |mut got: Vec<&str>| {
-            got.sort_unstable();
-            got
-        };
         let mut want = want;
         want.sort_unstable();
         let batch = fx.db.get_events_by_ids(scope.clone(), &ids).await.unwrap();
