@@ -160,23 +160,90 @@ async fn admitted_messages_become_searchable() {
         hit["_source"].get("content").is_none(),
         "a hit never returns message text: {hit}"
     );
-    let document: serde_json::Value = raw_client()
-        .get(GetParts::IndexId(
-            &generation.index_name,
-            &format!("{}:{}", community.as_uuid(), kept.id.to_hex()),
-        ))
-        .send()
-        .await
-        .expect("get document")
-        .json()
-        .await
-        .expect("document body");
+    let stored = |event: Event| {
+        let name = generation.index_name.clone();
+        async move {
+            raw_client()
+                .get(GetParts::IndexId(
+                    &name,
+                    &format!("{}:{}", community.as_uuid(), event.id.to_hex()),
+                ))
+                .send()
+                .await
+                .expect("get document")
+                .json::<serde_json::Value>()
+                .await
+                .expect("document body")
+        }
+    };
+    let document = stored(kept.clone()).await;
     assert_eq!(document["found"], true);
     assert_eq!(document["_source"]["kind"], 9);
     assert_eq!(
         document["_source"]["content"], "syncword kept",
         "the stored document keeps the message text: {document}"
     );
+    assert_eq!(document["_source"]["open"], false, "{document}");
+
+    // A message in a listed open channel is stored `open`. Making the channel
+    // private queues the channel's re-queue job; once it runs and the
+    // indexer drains, the stored document follows.
+    let aimed = index.at(&generation);
+    let owner = keys.public_key().to_bytes();
+    let channel = buzz_db::channel::create_channel(
+        db.pool(),
+        community,
+        "syncopen",
+        buzz_db::channel::ChannelType::Stream,
+        buzz_db::channel::ChannelVisibility::Open,
+        None,
+        &owner,
+        None,
+        &[],
+        false,
+    )
+    .await
+    .expect("create channel")
+    .id;
+    let in_channel = message(&keys, "syncword in channel");
+    db.insert_event(Scope::Channel(community, channel), &in_channel)
+        .await
+        .expect("insert");
+    wait_until_indexed(&db, &aimed).await;
+    assert_eq!(stored(in_channel.clone()).await["_source"]["open"], true);
+    buzz_db::channel::update_channel(
+        db.pool(),
+        community,
+        channel,
+        buzz_db::channel::ChannelUpdate {
+            visibility: Some("private".into()),
+            ..Default::default()
+        },
+        &owner,
+    )
+    .await
+    .expect("make private");
+    let (store, requeuer) = (db.outbox_store(), db.search_channel_requeuer());
+    let claim = store
+        .claim_due(
+            &Scope::Channel(community, channel),
+            &[search_outbox::CHANNEL_REQUEUE_KIND],
+            10,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("claim");
+    assert_eq!(claim.items.len(), 1, "one job for the change");
+    requeuer.apply(&claim.items[0]).await.expect("run job");
+    store
+        .finish(
+            &claim.items[0],
+            buzz_db::outbox::Finish::Done { keep: false },
+        )
+        .await
+        .expect("finish");
+    wait_until_indexed(&db, &aimed).await;
+    assert_eq!(stored(in_channel).await["_source"]["open"], false);
 
     indexer.abort();
     index.at(&generation).delete().await.expect("delete index");
@@ -2199,6 +2266,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
         author_owner: None,
         mentions: Vec::new(),
         has: Vec::new(),
+        open: false,
     };
     let ahead = next_version(&db).await + 1_000;
     let planted = index
@@ -2280,6 +2348,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
         author_owner: None,
         mentions: Vec::new(),
         has: Vec::new(),
+        open: false,
     };
     let ahead = next_version(&db).await + 1_000;
     let planted = index

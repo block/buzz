@@ -235,6 +235,7 @@ impl Fixture {
             thread_root: None,
             mentions: Vec::new(),
             has: Vec::new(),
+            open: false,
         };
         self.index
             .write(
@@ -1375,6 +1376,7 @@ async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
             thread_root: None,
             mentions: Vec::new(),
             has: has.into_iter().map(String::from).collect(),
+            open: true,
         };
         async move {
             index

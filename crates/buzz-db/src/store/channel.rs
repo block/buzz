@@ -505,6 +505,28 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
     "visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
      AND deleted_at IS NULL";
 
+/// SQL that is true for a listed open channel: open, not unlisted and not
+/// deleted. `table` prefixes each column: a table alias with its dot, or
+/// empty. It is the predicate of
+/// [`crate::channel_members::get_listed_open_channels_read_at`].
+pub(crate) fn listed_open_channel_sql(table: &str) -> String {
+    format!("{table}visibility = 'open' AND NOT {table}unlisted AND {table}deleted_at IS NULL")
+}
+
+/// SQL that is true for a channel every reader of its community reads: a
+/// listed open channel ([`listed_open_channel_sql`]) of a legacy type, the
+/// open half of [`crate::channel_members::get_listed_open_channel_ids`]. A
+/// search document's `open` field
+/// ([`crate::search_outbox::SearchDocument::open`]) holds it. `table` is as
+/// for [`listed_open_channel_sql`].
+pub(crate) fn open_to_every_reader_sql(table: &str) -> String {
+    format!(
+        "({} AND {})",
+        listed_open_channel_sql(table),
+        legacy_channel_type_sql(&format!("{table}channel_type"))
+    )
+}
+
 /// Names of the starter channels that released desktop and mobile apps join
 /// every invitee into by kind:9021, matching by name.
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
@@ -1386,6 +1408,9 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     admin_adds: bool,
     name: String,
     channel_type: String,
+    /// Whether every reader reads the channel ([`open_to_every_reader_sql`]),
+    /// as of the lock or this writer's last change to it.
+    open: bool,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1422,6 +1447,17 @@ impl ChannelSettingsWriter<'_> {
     /// (for example, storing the event that requested the change).
     pub(crate) fn tx(&mut self) -> &mut crate::CommunityTx {
         self.tx
+    }
+
+    /// Record whether every reader now reads the channel. When that changed,
+    /// queue the job that re-indexes its messages, whose search documents
+    /// carry it, in this transaction.
+    async fn set_open(&mut self, open: bool) -> Result<()> {
+        if open != self.open {
+            crate::search_outbox::enqueue_channel_in_transaction(self.tx, self.channel_id).await?;
+            self.open = open;
+        }
+        Ok(())
     }
 
     /// Refuse `updates` if this lock does not cover them. This catches a
@@ -1509,18 +1545,20 @@ async fn lock_channel_row(
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
     #[allow(clippy::type_complexity)]
-    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+    let (previous_visibility, archived, listed, admin_adds, name, channel_type, open): (
         String,
         bool,
         bool,
         bool,
         String,
         String,
+        bool,
     ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
-             name, channel_type::text \
+             name, channel_type::text, {open} \
              FROM channels \
-             WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
+             WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE",
+        open = open_to_every_reader_sql(""),
     )))
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1538,6 +1576,7 @@ async fn lock_channel_row(
         admin_adds,
         name,
         channel_type,
+        open,
     })
 }
 
@@ -1639,6 +1678,22 @@ async fn update_channel_on(
         .map_err(|e| listed_name_taken(e, Some(updates.name.as_deref().unwrap_or(&w.name))))?;
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
+    }
+    // Only visibility and `unlisted` change whether every reader reads the
+    // channel; its type never changes and a delete is `soft_delete_on`.
+    if crate::search_outbox::is_enabled()
+        && (updates.visibility.is_some() || updates.unlisted.is_some())
+    {
+        // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {} is a column predicate
+        let open: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM channels WHERE community_id = $1 AND id = $2",
+            open_to_every_reader_sql("")
+        )))
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_one(tx.conn())
+        .await?;
+        w.set_open(open).await?;
     }
     Ok(())
 }
@@ -2126,7 +2181,8 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
-    Ok(())
+    // No reader reads a deleted channel by default.
+    w.set_open(false).await
 }
 
 /// Archive ephemeral channels whose TTL deadline has passed.

@@ -1137,10 +1137,11 @@ struct Expected {
     mentions: Vec<String>,
     created_at: i64,
     content: String,
+    open: bool,
 }
 
 /// id, kind, pubkey, channel, created_at, channel type, agent owner, thread root,
-/// mentions, content.
+/// mentions, content, open.
 type ExpectedRow = (
     Vec<u8>,
     i32,
@@ -1152,6 +1153,7 @@ type ExpectedRow = (
     Option<Vec<u8>>,
     Vec<String>,
     String,
+    bool,
 );
 /// id, created_at, channel, tags, content of a live edit.
 type EditRow = (Vec<u8>, i64, Option<Uuid>, Value, String);
@@ -1165,7 +1167,10 @@ async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<Str
                     ARRAY(SELECT m.pubkey_hex::text FROM event_mentions m \
                           WHERE m.community_id = e.community_id AND m.event_id = e.id \
                           ORDER BY 1), \
-                    e.content \
+                    e.content, \
+                    COALESCE(c.visibility = 'open' AND NOT c.unlisted AND c.deleted_at IS NULL \
+                             AND c.channel_type::text IN ('stream', 'forum', 'dm', 'workflow'), \
+                             false) \
              FROM events e \
              LEFT JOIN channels c ON c.community_id = e.community_id AND c.id = e.channel_id \
              LEFT JOIN users u ON u.community_id = e.community_id AND u.pubkey = e.pubkey \
@@ -1217,6 +1222,7 @@ async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<Str
                 root,
                 mentions,
                 content,
+                open,
             )| {
                 let id = hex::encode(id);
                 let content = latest
@@ -1234,6 +1240,7 @@ async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<Str
                         mentions,
                         created_at,
                         content,
+                        open,
                     },
                 )
             },
@@ -1366,6 +1373,7 @@ async fn verify(db: &Db, world: &World, index: &str) -> Vec<String> {
                 "thread_root": row.thread_root,
                 "mentions": row.mentions,
                 "created_at": row.created_at,
+                "open": row.open,
             });
             if *source != fields {
                 violations.push(format!("{event}: fields {source} want {fields}"));

@@ -113,6 +113,12 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Whether this process queues index changes: [`enable`] or
+/// [`enable_if_indexed`] turned the outbox on.
+pub(crate) fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// Turn the outbox on, for the life of the process, if this database's
 /// search index is maintained, and return whether it is on. For processes
 /// other than the relay that change searchable events (account deletion),
@@ -277,6 +283,197 @@ pub(crate) async fn enqueue_author_in_transaction(
     Ok(())
 }
 
+/// The generic outbox (`crate::outbox`) kind of the job that queues every
+/// live searchable message of one channel, a chunk per run. A change to
+/// whether every reader reads a channel ([`SearchDocument::open`]) queues it
+/// in the transaction that makes the change; [`ChannelRequeuer`] runs it.
+pub const CHANNEL_REQUEUE_KIND: &str = "search.channel_requeue";
+
+/// Events one [`CHANNEL_REQUEUE_KIND`] run reads, so one run's transaction
+/// stays small however many messages the channel holds.
+const CHANNEL_REQUEUE_CHUNK: i64 = 2_000;
+
+/// Queue a [`CHANNEL_REQUEUE_KIND`] job for `channel` in `tx`, which changes
+/// whether every reader reads it. The job starts from the channel's newest
+/// event once `tx` commits, so the indexer reads every message's channel
+/// state after this change. A job already running from an earlier change
+/// keeps going; this one queues every message again from the start.
+pub(crate) async fn enqueue_channel_in_transaction(
+    tx: &mut CommunityTx,
+    channel: Uuid,
+) -> Result<()> {
+    if !is_enabled() {
+        return Ok(());
+    }
+    enqueue_channel_requeue(tx, channel, None).await
+}
+
+/// Where a [`CHANNEL_REQUEUE_KIND`] run starts: just past the last event the
+/// run before it read, in the order newest first (`created_at` descending,
+/// then `id` ascending). `None` starts at the channel's newest event.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RequeueCursor {
+    /// The event's `created_at`, in microseconds since the epoch.
+    created_at: i64,
+    /// The event id, as lowercase hex.
+    id: String,
+}
+
+/// A [`CHANNEL_REQUEUE_KIND`] item's payload.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct RequeuePayload {
+    after: Option<RequeueCursor>,
+}
+
+async fn enqueue_channel_requeue(
+    tx: &mut CommunityTx,
+    channel: Uuid,
+    after: Option<RequeueCursor>,
+) -> Result<()> {
+    // A follow-up's key is its cursor: a run that is retried after it
+    // committed queues no second follow-up while the first is pending.
+    let dedup_key = after
+        .as_ref()
+        .map(|cursor| format!("{}:{}", cursor.created_at, cursor.id));
+    let payload = serde_json::to_value(RequeuePayload { after })
+        .map_err(|error| crate::DbError::InvalidData(format!("requeue payload: {error}")))?;
+    crate::outbox::enqueue_in_transaction(
+        tx,
+        &crate::outbox::NewOutboxItem {
+            channel_id: Some(channel),
+            kind: CHANNEL_REQUEUE_KIND,
+            dedup_key: dedup_key.as_deref(),
+            payload: &payload,
+            // A dropped job would leave documents with a stale `open`, so a
+            // failure only delays it, at the worker's capped backoff.
+            max_attempts: i32::MAX,
+            run_after: std::time::Duration::ZERO,
+            expires_after: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Runs [`CHANNEL_REQUEUE_KIND`] outbox items. Clone is cheap.
+#[derive(Debug, Clone)]
+pub struct ChannelRequeuer {
+    pool: PgPool,
+    chunk: i64,
+}
+
+impl crate::Db {
+    /// A runner for [`CHANNEL_REQUEUE_KIND`] items.
+    pub fn search_channel_requeuer(&self) -> ChannelRequeuer {
+        ChannelRequeuer {
+            pool: self.pool.clone(),
+            chunk: CHANNEL_REQUEUE_CHUNK,
+        }
+    }
+}
+
+impl ChannelRequeuer {
+    /// This runner reading `chunk` events per run. Tests use a small one.
+    #[cfg(test)]
+    pub(crate) fn with_chunk(mut self, chunk: i64) -> Self {
+        self.chunk = chunk;
+        self
+    }
+
+    /// Do one run of `item`: in one transaction, queue the live searchable
+    /// events among the next chunk of the channel's events in
+    /// `search_outbox`, and, when the chunk was full, queue the item that
+    /// continues after it. Each run reads at most one chunk through
+    /// `idx_events_community_channel_created`, and the cursor only moves
+    /// on, so the chain ends. Safe to run twice: the indexer re-reads every
+    /// queued event, so a duplicate row costs only a second write.
+    ///
+    /// An item that cannot be read is an [`crate::DbError::InvalidData`] that
+    /// no retry will fix; any other error leaves the item to run again.
+    pub async fn apply(&self, item: &crate::outbox::ClaimedItem) -> Result<()> {
+        let invalid = |reason: String| crate::DbError::InvalidData(reason);
+        if item.kind != CHANNEL_REQUEUE_KIND {
+            return Err(invalid(format!(
+                "not a {CHANNEL_REQUEUE_KIND} item: {}",
+                item.kind
+            )));
+        }
+        let channel = item
+            .channel_id
+            .ok_or_else(|| invalid(format!("a {CHANNEL_REQUEUE_KIND} item needs a channel")))?;
+        let payload: RequeuePayload = serde_json::from_value(item.payload.clone())
+            .map_err(|error| invalid(format!("{CHANNEL_REQUEUE_KIND} payload: {error}")))?;
+        let after = payload
+            .after
+            .map(|cursor| -> Result<(DateTime<Utc>, Vec<u8>)> {
+                let created_at = DateTime::<Utc>::from_timestamp_micros(cursor.created_at)
+                    .ok_or_else(|| invalid(format!("cursor time {}", cursor.created_at)))?;
+                let id = hex::decode(&cursor.id)
+                    .map_err(|error| invalid(format!("cursor id: {error}")))?;
+                Ok((created_at, id))
+            })
+            .transpose()?;
+
+        let community = item.community;
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.pool,
+            crate::WriteScope::Channel(community, channel),
+            crate::observability::WriterOperation::Maintenance,
+        )
+        .await?;
+        // Newest first, so the messages searched most get the new state
+        // first. Deleted and unsearchable events count toward the chunk, so
+        // a run reads at most `chunk` index entries whatever they hold.
+        let page = "SELECT created_at, id, kind = ANY($3) AND deleted_at IS NULL \
+                    FROM events WHERE community_id = $1 AND channel_id = $2";
+        let order = "ORDER BY created_at DESC, id LIMIT $4";
+        let sql = match after {
+            None => format!("{page} {order}"),
+            Some(_) => {
+                format!("{page} AND created_at <= $5 AND (created_at < $5 OR id > $6) {order}")
+            }
+        };
+        // scope-lint: manual: both forms read events WHERE community_id = $1 AND channel_id = $2
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(SEARCHABLE_KINDS.as_slice())
+            .bind(self.chunk);
+        if let Some((created_at, id)) = after {
+            query = query.bind(created_at).bind(id);
+        }
+        let rows: Vec<(DateTime<Utc>, Vec<u8>, bool)> = query.fetch_all(tx.conn()).await?;
+
+        let (ids, created): (Vec<&[u8]>, Vec<DateTime<Utc>>) = rows
+            .iter()
+            .filter(|(_, _, searchable)| *searchable)
+            .map(|(created_at, id, _)| (id.as_slice(), *created_at))
+            .unzip();
+        if !ids.is_empty() {
+            sqlx::query(
+                "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
+                 SELECT $1, k.id, k.created_at \
+                 FROM unnest($2::bytea[], $3::timestamptz[]) AS k(id, created_at)",
+            )
+            .bind(community.as_uuid())
+            .bind(&ids)
+            .bind(&created)
+            .execute(tx.conn())
+            .await?;
+        }
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= self.chunk;
+        if let (true, Some((created_at, id, _))) = (full, rows.last()) {
+            let cursor = RequeueCursor {
+                created_at: created_at.timestamp_micros(),
+                id: hex::encode(id),
+            };
+            enqueue_channel_requeue(&mut tx, channel, Some(cursor)).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
 /// The current state of a queued event, as the index should hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchDocument {
@@ -306,6 +503,12 @@ pub struct SearchDocument {
     /// Sorted, deduplicated content and attachment facets (`"code"`, `"file"`,
     /// `"image"`, `"link"`, `"video"`).
     pub has: Vec<String>,
+    /// Whether the event's channel is one every reader of the community
+    /// reads: a listed open channel of a legacy type, the open half of
+    /// [`crate::channel_members::get_listed_open_channel_ids`]. False for a
+    /// channel-less event. A change that flips it queues the channel's
+    /// messages (see [`CHANNEL_REQUEUE_KIND`]).
+    pub open: bool,
 }
 
 /// One claimed row in [`SearchOutboxBatch`].
@@ -1251,6 +1454,7 @@ async fn read_documents_with_xmin(
                 COALESCE(edit.content, e.content) AS content, \
                 COALESCE(edit.tags, e.tags) AS tags, \
                 c.channel_type::text AS channel_type, \
+                COALESCE({open}, false) AS open, \
                 u.agent_owner_pubkey AS author_owner, \
                 t.root_event_id, \
                 ARRAY(SELECT m.pubkey_hex::text FROM event_mentions m \
@@ -1273,6 +1477,7 @@ async fn read_documents_with_xmin(
           AND t.event_created_at = e.created_at AND t.event_id = e.id \
          WHERE e.deleted_at IS NULL AND e.kind = ANY($4)",
         target = crate::store::media::edit_target("ed"),
+        open = crate::store::channel::open_to_every_reader_sql("c."),
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())
@@ -1304,6 +1509,7 @@ async fn read_documents_with_xmin(
                 .transpose()?,
             mentions: row.try_get("mentions")?,
             has,
+            open: row.try_get("open")?,
         };
         documents.push((document, row.try_get("event_xmin")?));
     }

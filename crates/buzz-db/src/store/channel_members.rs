@@ -1987,13 +1987,11 @@ pub async fn get_listed_open_channels_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        r#"
-        SELECT id, channel_type::text
-        FROM channels
-        WHERE community_id = $1 AND visibility = 'open' AND NOT unlisted AND deleted_at IS NULL
-        "#,
-    )
+    // scope-lint: manual: channels WHERE community_id = $1; {} is a column predicate
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, channel_type::text FROM channels WHERE community_id = $1 AND {}",
+        crate::store::channel::listed_open_channel_sql("")
+    )))
     .bind(community_id.as_uuid())
     .fetch_all(&mut *connection)
     .await?;
