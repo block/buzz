@@ -351,20 +351,25 @@ jobs:
         run: scripts/ci-hermit-retry.sh sh -c './bin/pg-sprite --version && ./bin/node --version'
       - name: Test the plan review
         run: ./bin/node --test scripts/schema-plan.test.mjs
-      # One diff per schema directory. pg-sprite downloads its scratch
-      # PostgreSQL build on first use and checks it against the SHA-256 it
-      # pins. It exits 0 when every file planned, 2 when some file was
-      # refused, and 1 when the run failed; the next step reads each exit
-      # code with its report.
+      # One diff per schema directory, each with the paths it leaves out:
+      # pg-sprite refuses an --exclude pattern that matches nothing. It
+      # downloads its scratch PostgreSQL build on first use and checks it
+      # against the SHA-256 it pins. It exits 0 when every file planned, 2
+      # when some file was refused, and 1 when the run failed; the next step
+      # reads each exit code with its report.
       - name: Plan
         run: |
           set +e
-          for dir in schema crates/buzz-push-gateway/schema crates/buzz-webhook-gateway/schema; do
+          for entry in \
+            schema:seeds,schema.sql \
+            crates/buzz-push-gateway/schema:schema.sql \
+            crates/buzz-webhook-gateway/schema:schema.sql; do
+            dir="${entry%%:*}"
             report="$RUNNER_TEMP/plan-${dir//\//-}.json"
             ./bin/pg-sprite diff \
               --source-dir "base/$dir" \
               --target-dir "$dir" \
-              --exclude seeds,schema.sql \
+              --exclude "${entry#*:}" \
               --scratch-version 17 \
               --json > "$report"
             printf '%s\n%s\n' "$report" "$?" >> "$RUNNER_TEMP/plan-reports"
