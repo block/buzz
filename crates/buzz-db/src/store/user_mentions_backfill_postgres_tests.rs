@@ -802,8 +802,9 @@ async fn validation_waits_for_the_worker_that_has_not_caught_up() {
 
 /// A live mention with no index row and no item that names it is a violation,
 /// with its count and no row data, however much unrelated work is queued. A
-/// recipient the index cannot hold does not count, and repairing the hole
-/// lets validation succeed.
+/// recipient the index cannot hold does not count, nor does an item the worker
+/// refuses whole (a bad recipient beside the valid one), and repairing the
+/// hole lets validation succeed.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_missing_row_that_no_item_names_fails_validation_among_unrelated_work() {
@@ -831,6 +832,11 @@ async fn a_missing_row_that_no_item_names_fails_validation_among_unrelated_work(
         serde_json::json!({"id": id, "created_at": secs + 1, "recipients": [a.public_key().to_hex()]}),
         serde_json::json!({"id": id, "created_at": secs, "recipients": [other]}),
         serde_json::json!({"id": id, "created_at": "soon", "recipients": "everyone"}),
+        // Items the worker refuses whole: one bad recipient spoils the item,
+        // even for the valid recipient it names beside it.
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex(), "bad"]}),
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex(), 7]}),
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex(), "z".repeat(64)]}),
     ] {
         queue_item(&f, payload).await;
     }
@@ -857,10 +863,11 @@ async fn a_missing_row_that_no_item_names_fails_validation_among_unrelated_work(
     let detail = record.validation_detail.expect("detail");
     assert!(detail.starts_with("1 live mentions"), "{detail}");
 
-    // An item that names the row makes validation wait instead.
+    // An item the worker can run that names the row makes validation wait
+    // instead. The worker lowercases recipients, so upper case counts.
     queue_item(
         &f,
-        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex()]}),
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex().to_uppercase()]}),
     )
     .await;
     fresh(
