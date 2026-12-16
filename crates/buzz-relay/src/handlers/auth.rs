@@ -962,8 +962,13 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // owner link or grant removal is either seen here or closes the
             // bound socket.
             if let Some(assertion) = &conn.nip_fi_assertion {
-                if let Some(class) =
-                    crate::nip_fi_core::virtual_admission_denial(&state, assertion, owner).await
+                if let Some(class) = crate::nip_fi_core::virtual_admission_denial(
+                    &state,
+                    conn.tenant.community(),
+                    assertion,
+                    owner,
+                )
+                .await
                 {
                     deny_admission(&conn, &attempt, &event_id_hex, virtual_denial(class));
                     return;

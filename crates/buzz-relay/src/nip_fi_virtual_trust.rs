@@ -52,17 +52,17 @@ pub(crate) async fn live_grant_current(
 /// Whether `grant` still carries its generation in shared storage; `Ok(true)`
 /// when there is no virtual grant to check.
 async fn grant_current(state: &AppState, grant: Option<&Grant>) -> Result<bool, buzz_db::DbError> {
-    let Some((issuer, principal, generation)) = grant else {
+    let Some((community, principal, generation)) = grant else {
         return Ok(true);
     };
     state
         .db
-        .nip_fi_virtual_grant_current(issuer, principal, *generation)
+        .nip_fi_virtual_grant_current(buzz_db::Scope::Home(*community), principal, *generation)
         .await
 }
 
-/// A virtual grant as `(issuer, principal, generation)`.
-type Grant = (String, [u8; 32], i64);
+/// A live virtual grant as `(community, principal, generation)`.
+type Grant = (buzz_core::CommunityId, [u8; 32], i64);
 
 /// An audio socket's admitted virtual grant, checked before each media frame
 /// it sends or receives, the audio twin of the root per-frame gate.
@@ -74,16 +74,18 @@ pub(crate) struct AudioLiveGrant {
 }
 
 impl AudioLiveGrant {
-    /// The gate for an authenticated audio socket; `None` for a JWT or Off
-    /// session, which this does not govern.
+    /// The gate for a socket authenticated in `community`; `None` for a JWT
+    /// or Off session, which this does not govern.
     pub(crate) fn new(
         state: &Arc<AppState>,
+        community: buzz_core::CommunityId,
         control: &crate::state::CommunityConnectionControl,
     ) -> Option<Self> {
+        let (principal, generation) = control.virtual_grant()?;
         Some(Self {
             state: Arc::clone(state),
             control: control.clone(),
-            grant: control.virtual_grant()?,
+            grant: (community, principal, generation),
         })
     }
 

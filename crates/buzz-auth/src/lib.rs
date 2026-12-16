@@ -76,11 +76,10 @@ pub use rate_limit::{ip_rate_limit_key, rate_limit_key, LimitType, RateLimitResu
 pub use scope::{parse_scopes, Scope};
 
 pub use nip_fi::{
-    build_delegated_virtual_assertion_event, build_delegated_virtual_assertion_event_with_auth_tag,
-    build_self_virtual_assertion_event, command_replay_key, default_delegation_conditions,
-    encode_virtual_assertion_header, encode_virtual_assertion_payload, is_virtual_issuer,
-    validate_nip_fi_config, validate_nip_fi_config_allow_empty_registry,
-    verify_virtual_issuer_event, verify_virtual_issuer_event_at, virtual_issuer_audience,
+    build_delegated_virtual_assertion_event, build_self_virtual_assertion_event,
+    command_replay_key, default_delegation_conditions, encode_virtual_assertion_header,
+    is_virtual_issuer, validate_nip_fi_config, validate_nip_fi_config_allow_empty_registry,
+    verify_virtual_issuer_event, virtual_assertion_principal, virtual_issuer_audience,
     virtual_issuer_id, ActorClass, AssertionKeySet, AssertionPolicyId, BindRefusal,
     CanonicalCapabilities, ClaimOutcome, ClientSubjectPosture, CommandClaim, CommandError,
     CommandIssuerPolicy, CommandPolicyError, CommandReplayGuard, CommandResult, CommandVerifier,

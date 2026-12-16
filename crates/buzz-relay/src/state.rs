@@ -270,14 +270,14 @@ impl CommunityConnectionControl {
         }
     }
 
-    /// The virtual grant this socket was admitted under, as `(issuer,
-    /// principal, generation)`; `None` for a JWT session or before auth.
-    pub(crate) fn virtual_grant(&self) -> Option<(String, [u8; 32], i64)> {
+    /// The virtual grant this socket was admitted under, as `(principal,
+    /// generation)`; `None` for a JWT session or before auth.
+    pub(crate) fn virtual_grant(&self) -> Option<([u8; 32], i64)> {
         let identity = self.proven_identity.read().ok()?;
         let identity = identity.as_ref()?;
-        let (issuer, principal, generation) =
+        let (_, principal, generation) =
             identity.nip_fi.as_ref()?.virtual_grant(&identity.pubkey)?;
-        Some((issuer.to_owned(), principal, generation))
+        Some((principal, generation))
     }
 
     /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
@@ -1103,15 +1103,15 @@ impl ConnectionManager {
             .then(|| entry.admitted_owner.get().is_some())
     }
 
-    /// The virtual grant `conn_id` was admitted under, as `(issuer, principal,
-    /// generation)`; `None` for a JWT session or before AUTH.
-    pub(crate) fn virtual_grant(&self, conn_id: Uuid) -> Option<(String, [u8; 32], i64)> {
+    /// The virtual grant `conn_id` was admitted under, as `(community,
+    /// principal, generation)`: the community its Host resolved to at the
+    /// handshake, which admitted it. `None` for a JWT session or before AUTH.
+    pub(crate) fn virtual_grant(&self, conn_id: Uuid) -> Option<(CommunityId, [u8; 32], i64)> {
         let entry = self.connections.get(&conn_id)?;
         let proven = entry.authenticated_pubkey.read().ok()?;
         let session = entry.nip_fi.read().ok()?;
-        let (issuer, principal, generation) =
-            session.as_ref()?.virtual_grant(proven.as_deref()?)?;
-        Some((issuer.to_owned(), principal, generation))
+        let (_, principal, generation) = session.as_ref()?.virtual_grant(proven.as_deref()?)?;
+        Some((entry.community_id, principal, generation))
     }
 
     /// Mark `conn_id` admitted, once AUTH has succeeded.

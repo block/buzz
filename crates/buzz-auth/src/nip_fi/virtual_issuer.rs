@@ -22,10 +22,7 @@
 //! externally indistinguishable.
 
 use super::assertion::{ActorClass, RevalidationDependencies, VerifiedAssertion};
-use super::config::{
-    hash_field, AssertionPolicyId, TransportContractId, MAX_ASSERTION_AGE_SECONDS,
-    MAX_SKEW_SECONDS, MAX_URI_LEN,
-};
+use super::config::{hash_field, AssertionPolicyId, TransportContractId, MAX_URI_LEN};
 use super::verifier::{parse_unique_object, VerifierError};
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
@@ -134,9 +131,10 @@ pub enum VirtualIssuerPolicyError {
 ///   `allowed_keys` (`ActorClass::Agent`, `owner = Some(owner)`), and the agent
 ///   key itself need not be listed.
 ///
-/// An empty `allowed_keys` set disables the virtual issuer for this community:
-/// every event rejects with [`VerifierError::UnknownIssuer`]
-/// (`403 evidence_rejected`).
+/// The operator switch, not this set, enables the issuer. The relay passes
+/// only the grant that could admit the event ([`virtual_assertion_principal`]),
+/// so an empty set trusts no key: every event rejects with
+/// [`VerifierError::UnknownIssuer`] (`403 evidence_rejected`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualIssuerPolicy {
     expected_aud: String,
@@ -169,11 +167,13 @@ impl VirtualIssuerPolicy {
     }
 
     /// Override clock skew and maximum assertion age bounds.
-    pub fn with_time_bounds(
+    #[cfg(test)]
+    pub(crate) fn with_time_bounds(
         mut self,
         skew_seconds: u64,
         maximum_assertion_age_seconds: u64,
     ) -> Result<Self, VirtualIssuerPolicyError> {
+        use super::config::{MAX_ASSERTION_AGE_SECONDS, MAX_SKEW_SECONDS};
         if skew_seconds > MAX_SKEW_SECONDS {
             return Err(VirtualIssuerPolicyError::InvalidSkew);
         }
@@ -198,20 +198,10 @@ impl VirtualIssuerPolicy {
         virtual_issuer_id(&self.expected_aud)
     }
 
-    /// The community's allowlisted keys.
-    pub const fn allowed_keys(&self) -> &BTreeSet<PublicKey> {
-        &self.allowed_keys
-    }
-
     /// Whether `pubkey` is in this community's allowlist (eligible to sign in
     /// for itself as `Client` or vouch for its `Agent`s via scoped NIP-OA).
     pub fn trusts(&self, pubkey: &PublicKey) -> bool {
         self.allowed_keys.contains(pubkey)
-    }
-
-    /// Whether any key is allowlisted for this community.
-    pub fn is_enabled(&self) -> bool {
-        !self.allowed_keys.is_empty()
     }
 
     /// Configured clock skew in seconds.
@@ -255,17 +245,24 @@ pub fn verify_virtual_issuer_event(
     verify_virtual_issuer_event_at(encoded_b64, policy, Utc::now())
 }
 
-/// Verify a base64-encoded NIP-FI virtual-issuer event against `policy` at an
-/// explicit wall-clock instant `now`.
-///
-/// Every failure returns a [`VerifierError`] whose [`VerifierError::denial_class`]
-/// is [`super::denial::DenialClass::EvidenceRejected`] (`403`).
-pub fn verify_virtual_issuer_event_at(
-    encoded_b64: &str,
-    policy: &VirtualIssuerPolicy,
-    now: DateTime<Utc>,
-) -> Result<VerifiedAssertion, VerifierError> {
-    // 1. Bounded base64 decode before any JSON parsing.
+/// The key whose grant could admit this event: the `auth` tag's owner, else
+/// the signer. Read before any signature check, so the relay can fetch that
+/// one grant and then verify against it; never a proof of either key. `None`
+/// for a carrier the verifier rejects before trust is consulted.
+pub fn virtual_assertion_principal(encoded_b64: &str) -> Option<PublicKey> {
+    let decoded = decode_carrier(encoded_b64).ok()?;
+    let raw_obj = parse_unique_object(&decoded).ok()?;
+    validate_raw_event_object(&raw_obj).ok()?;
+    let key = match parse_raw_tags(&raw_obj).ok()?.auth {
+        Some((owner, _, _)) => owner,
+        None => raw_obj.get("pubkey")?.as_str()?,
+    };
+    parse_lowercase_hex_pubkey(key).ok()
+}
+
+/// Bounded standard-base64 decode of a carrier to UTF-8 JSON bytes, before
+/// any JSON parsing.
+fn decode_carrier(encoded_b64: &str) -> Result<Vec<u8>, VerifierError> {
     if encoded_b64.is_empty()
         || encoded_b64.len() > MAX_VIRTUAL_EVENT_B64_BYTES
         || encoded_b64.bytes().any(|b| b.is_ascii_whitespace())
@@ -281,6 +278,21 @@ pub fn verify_virtual_issuer_event_at(
     if std::str::from_utf8(&decoded).is_err() {
         return Err(VerifierError::MalformedToken);
     }
+    Ok(decoded)
+}
+
+/// Verify a base64-encoded NIP-FI virtual-issuer event against `policy` at an
+/// explicit wall-clock instant `now`.
+///
+/// Every failure returns a [`VerifierError`] whose [`VerifierError::denial_class`]
+/// is [`super::denial::DenialClass::EvidenceRejected`] (`403`).
+fn verify_virtual_issuer_event_at(
+    encoded_b64: &str,
+    policy: &VirtualIssuerPolicy,
+    now: DateTime<Utc>,
+) -> Result<VerifiedAssertion, VerifierError> {
+    // 1. Bounded base64 decode before any JSON parsing.
+    let decoded = decode_carrier(encoded_b64)?;
 
     // 2. Duplicate-rejecting JSON object parse + closed NIP-01 field set +
     //    strict lowercase hex check on id, pubkey, sig.
@@ -780,7 +792,7 @@ pub fn build_delegated_virtual_assertion_event(
 /// Build and sign a delegated (`ActorClass::Agent`) virtual-issuer assertion
 /// event (`kind:27236`) attaching a pre-signed NIP-OA `auth` tag (for example
 /// produced by an external KMS/HSM holding the owner key).
-pub fn build_delegated_virtual_assertion_event_with_auth_tag(
+fn build_delegated_virtual_assertion_event_with_auth_tag(
     agent_keys: &Keys,
     expected_aud: &str,
     created_at: u64,
@@ -808,9 +820,7 @@ pub fn build_delegated_virtual_assertion_event_with_auth_tag(
 
 /// Encode a signed virtual-issuer event into the standard RFC 4648 base64
 /// payload (the part after `"Nostr "` in `Nostr-Federated-Identity`).
-pub fn encode_virtual_assertion_payload(
-    event: &Event,
-) -> Result<String, VirtualAssertionBuildError> {
+fn encode_virtual_assertion_payload(event: &Event) -> Result<String, VirtualAssertionBuildError> {
     let json = serde_json::to_vec(event)
         .map_err(|e| VirtualAssertionBuildError::Encoding(e.to_string()))?;
     if json.len() > MAX_VIRTUAL_EVENT_BYTES {

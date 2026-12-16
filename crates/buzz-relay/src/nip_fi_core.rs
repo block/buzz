@@ -108,13 +108,14 @@ enum Issuers {
 }
 
 /// The tenant-bound community whose virtual issuer an event must name, with
-/// its active grants (`key -> generation`) read once at resolution: the same
-/// snapshot decides trust and the generation an admitted session captures.
+/// the one grant that could admit the presented event, `(key, generation)`,
+/// read once at resolution: the same row decides trust and the generation an
+/// admitted session captures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VirtualCommunity {
     pub(crate) community: buzz_core::CommunityId,
     pub(crate) audience: String,
-    pub(crate) grants: std::collections::BTreeMap<[u8; 32], i64>,
+    pub(crate) grant: Option<([u8; 32], i64)>,
 }
 
 /// Whether a JWT-bound community also runs a virtual issuer. A failed
@@ -127,33 +128,46 @@ pub(crate) enum VirtualIssuer {
 }
 
 impl VirtualIssuer {
-    /// The Host's switch, then its community's grants. Either read failing
-    /// is `Unavailable`, never `Off`: a failed lookup establishes no absence.
+    /// The Host's tenant binding, then [`VirtualIssuer::read`]. A failed
+    /// lookup is `Unavailable`, never `Off`: it establishes no absence.
     async fn lookup(state: &crate::state::AppState, headers: &HeaderMap) -> Self {
-        let policy = match crate::nip_fi_nostr_policy::resolve_request(state, headers).await {
-            Ok(Some(policy)) => policy,
-            Ok(None) => return Self::Off,
-            Err(_) => return Self::Unavailable,
-        };
-        // Missing or non-event evidence needs the bound audience for denial,
-        // but cannot use a virtual grant.
-        if !matches!(extract_evidence(headers), Ok(AttachedEvidence::Event(_))) {
-            return Self::On(VirtualCommunity {
-                community: policy.community,
-                audience: policy.audience,
-                grants: Default::default(),
-            });
+        match crate::nip_fi_nostr_policy::resolve_bound(state, headers).await {
+            Ok(Some(tenant)) => Self::read(&state.db, &tenant, headers).await,
+            Ok(None) => Self::Off,
+            Err(_) => Self::Unavailable,
         }
-        match state
-            .db
-            .nip_fi_virtual_community_grants(buzz_db::Scope::Home(policy.community))
+    }
+
+    /// One read for `tenant`: its operator switch and the grant of the one
+    /// key that could admit the presented event, its NIP-OA owner else its
+    /// signer. The verifier still proves that key; this only chooses the row.
+    /// Missing or non-event evidence reads no grant, but still needs the
+    /// bound audience for its denial.
+    pub(crate) async fn read(
+        db: &buzz_db::Db,
+        tenant: &buzz_core::TenantContext,
+        headers: &HeaderMap,
+    ) -> Self {
+        let Some(audience) = crate::nip_fi_nostr_policy::audience(tenant) else {
+            return Self::Off;
+        };
+        let candidate = match extract_evidence(headers) {
+            Ok(AttachedEvidence::Event(event)) => {
+                buzz_auth::virtual_assertion_principal(event).map(|key| key.to_bytes())
+            }
+            _ => None,
+        };
+        let scope = buzz_db::Scope::Home(tenant.community());
+        match db
+            .nip_fi_virtual_candidate(scope, tenant.host(), candidate.as_ref())
             .await
         {
-            Ok(grants) => Self::On(VirtualCommunity {
-                community: policy.community,
-                audience: policy.audience,
-                grants: grants.into_iter().collect(),
+            Ok(Some(generation)) => Self::On(VirtualCommunity {
+                community: tenant.community(),
+                audience,
+                grant: candidate.zip(generation),
             }),
+            Ok(None) => Self::Off,
             Err(_) => Self::Unavailable,
         }
     }
@@ -367,7 +381,9 @@ pub(crate) fn evaluate_attached_assertion(
 /// from an issuer it does not authorize, so "disabled here" is not an oracle.
 ///
 /// The admitted assertion carries the generation of the grant that trusted
-/// it: the delegating owner's for an Agent, the signer's for a Client.
+/// it: the delegating owner's for an Agent, the signer's for a Client. The
+/// verifier trusts only the resolved grant's key, and that key must be the
+/// verified principal.
 fn verify_attached_event(
     event: &str,
     virtual_issuer: Result<Option<&VirtualCommunity>, DenialClass>,
@@ -378,18 +394,20 @@ fn verify_attached_event(
         Ok(Some(community)) => community,
     };
     let keys = community
-        .grants
-        .keys()
-        .filter_map(|key| nostr::PublicKey::from_slice(key).ok());
+        .grant
+        .iter()
+        .filter_map(|(key, _)| nostr::PublicKey::from_slice(key).ok());
     let policy = buzz_auth::VirtualIssuerPolicy::new(community.audience.clone(), keys)
         .map_err(|_| VerifierError::UnknownIssuer)?;
     let assertion = buzz_auth::verify_virtual_issuer_event(event, &policy)?;
+    // The policy trusts only the grant's key, so this match cannot fail
+    // today; it keeps a wider policy from stamping another key's generation.
     let principal = virtual_principal(&assertion).ok_or(VerifierError::UnknownIssuer)?;
-    let generation = community
-        .grants
-        .get(&principal)
+    let (_, generation) = community
+        .grant
+        .filter(|(key, _)| *key == principal)
         .ok_or(VerifierError::UnknownIssuer)?;
-    Ok(assertion.with_grant_generation(*generation))
+    Ok(assertion.with_grant_generation(generation))
 }
 
 /// The key whose grant admits a virtual assertion: the delegating owner of
@@ -406,11 +424,14 @@ fn virtual_principal(assertion: &VerifiedAssertion) -> Option<[u8; 32]> {
 /// `admitted_owner` is the owner the site read for the proven key
 /// ([`crate::handlers::auth::admitted_owner`]): self evidence from a key with
 /// any owner is refused, so an agent key enters only delegated. Then the
-/// grant the assertion captured must still be current in shared storage, so a
-/// removal committed since resolution admits nothing. `None` admits; a JWT
-/// assertion is not governed. [agent-key exclusivity, LiveTrustCurrent]
+/// grant the assertion captured must still be current in the serving
+/// `community`, so a removal committed since resolution admits nothing.
+/// Generations come from one sequence, so one captured in another community
+/// never matches. `None` admits; a JWT assertion is not governed.
+/// [agent-key exclusivity, LiveTrustCurrent]
 pub(crate) async fn virtual_admission_denial(
     state: &crate::state::AppState,
+    community: buzz_core::CommunityId,
     assertion: &VerifiedAssertion,
     admitted_owner: Option<[u8; 32]>,
 ) -> Option<DenialClass> {
@@ -427,7 +448,7 @@ pub(crate) async fn virtual_admission_denial(
     }
     match state
         .db
-        .nip_fi_virtual_grant_current(assertion.identity().issuer(), &principal, generation)
+        .nip_fi_virtual_grant_current(buzz_db::Scope::Home(community), &principal, generation)
         .await
     {
         Ok(true) => None,
@@ -1250,7 +1271,7 @@ pub(crate) mod tests {
         VirtualCommunity {
             community: buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(7)),
             audience: audience.to_owned(),
-            grants: Default::default(),
+            grant: None,
         }
     }
 
@@ -1444,14 +1465,11 @@ pub(crate) mod tests {
 
         const AUD: &str = "https://virtual.example.org";
 
-        fn community(grants: &[(&Keys, i64)]) -> ResolvedCommunity {
+        fn community(grant: Option<(&Keys, i64)>) -> ResolvedCommunity {
             ResolvedCommunity::virtual_only(VirtualCommunity {
                 community: buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(7)),
                 audience: AUD.to_owned(),
-                grants: grants
-                    .iter()
-                    .map(|(k, g)| (k.public_key().to_bytes(), *g))
-                    .collect(),
+                grant: grant.map(|(k, g)| (k.public_key().to_bytes(), g)),
             })
         }
 
@@ -1485,13 +1503,13 @@ pub(crate) mod tests {
         }
 
         // A listed signer is admitted as itself and captures its own grant's
-        // generation; an unlisted one is an unknown issuer. Mutation:
-        // stamping a constant generation, or skipping the grant lookup.
+        // generation; a signer presented with another key's grant is an
+        // unknown issuer. Mutations: stamping a constant generation, or
+        // trusting a key other than the resolved grant's.
         #[test]
         fn self_evidence_captures_the_signers_generation() {
             let client = Keys::generate();
-            let other = Keys::generate();
-            let c = community(&[(&client, 41), (&other, 42)]);
+            let c = community(Some((&client, 41)));
             let assertion = evaluate_attached_assertion(&self_header(&client), &c, None).unwrap();
             assert!(assertion.is_virtual_issuer());
             assert_eq!(assertion.owner(), None);
@@ -1517,17 +1535,36 @@ pub(crate) mod tests {
         fn delegated_evidence_captures_the_owners_generation() {
             let agent = Keys::generate();
             let owner = Keys::generate();
-            let c = community(&[(&owner, 7)]);
+            let c = community(Some((&owner, 7)));
             let assertion =
                 evaluate_attached_assertion(&delegated_header(&agent, &owner), &c, None).unwrap();
             assert_eq!(assertion.owner(), Some(owner.public_key()));
             assert_eq!(assertion.asserted_key(), Some(agent.public_key()));
             assert_eq!(assertion.grant_generation(), Some(7));
 
-            let c = community(&[(&agent, 9)]);
+            let c = community(Some((&agent, 9)));
             assert!(
                 evaluate_attached_assertion(&delegated_header(&agent, &owner), &c, None).is_err()
             );
+        }
+
+        // Resolution reads only the grant that could admit the carrier: a
+        // delegation's owner, else the signer; no key for a malformed one.
+        // Mutation: choosing the signer of a delegated event reads the
+        // agent's row, so its owner's grant never admits it.
+        #[test]
+        fn the_candidate_is_the_owner_else_the_signer() {
+            let (client, agent, owner) = (Keys::generate(), Keys::generate(), Keys::generate());
+            let carrier = |h: HeaderMap| match extract_evidence(&h) {
+                Ok(AttachedEvidence::Event(event)) => buzz_auth::virtual_assertion_principal(event),
+                other => panic!("event evidence: {other:?}"),
+            };
+            assert_eq!(carrier(self_header(&client)), Some(client.public_key()));
+            assert_eq!(
+                carrier(delegated_header(&agent, &owner)),
+                Some(owner.public_key())
+            );
+            assert_eq!(buzz_auth::virtual_assertion_principal("eyJ9"), None);
         }
 
         // An enabled community with no grants admits nobody, and a JWT
@@ -1537,7 +1574,7 @@ pub(crate) mod tests {
         fn no_grant_admits_nothing() {
             let client = Keys::generate();
             assert_eq!(
-                evaluate_attached_assertion(&self_header(&client), &community(&[]), None)
+                evaluate_attached_assertion(&self_header(&client), &community(None), None)
                     .unwrap_err()
                     .denial_class(),
                 DenialClass::EvidenceRejected
@@ -1704,35 +1741,26 @@ pub(crate) mod tests {
                 headers
             }
 
-            /// The assertion `signer` presents, verified against the grants
+            /// The assertion `signer` presents, verified against the grant
             /// stored now: self evidence, or delegated from `owner`.
             pub(crate) async fn assertion(
                 &self,
                 signer: &Keys,
                 owner: Option<&Keys>,
             ) -> VerifiedAssertion {
-                evaluate_attached_assertion(
-                    &self.carrier(signer, owner),
-                    &self.resolved().await,
-                    None,
-                )
-                .expect("listed signer verifies")
+                let headers = self.carrier(signer, owner);
+                evaluate_attached_assertion(&headers, &self.resolved(&headers).await, None)
+                    .expect("listed signer verifies")
             }
 
-            /// The community as resolution sees it now.
-            pub(crate) async fn resolved(&self) -> ResolvedCommunity {
-                ResolvedCommunity::virtual_only(VirtualCommunity {
-                    community: self.community,
-                    audience: self.audience.clone(),
-                    grants: self
-                        .state
-                        .db
-                        .nip_fi_virtual_community_grants(self.scope())
-                        .await
-                        .expect("grant read")
-                        .into_iter()
-                        .collect(),
-                })
+            /// The community as resolution sees it now for `headers`,
+            /// through the production read.
+            pub(crate) async fn resolved(&self, headers: &HeaderMap) -> ResolvedCommunity {
+                let tenant = buzz_core::TenantContext::resolved(self.community, self.host());
+                match VirtualIssuer::read(&self.state.db, &tenant, headers).await {
+                    VirtualIssuer::On(community) => ResolvedCommunity::virtual_only(community),
+                    other => panic!("allowlist must be on: {other:?}"),
+                }
             }
         }
 
@@ -1759,19 +1787,19 @@ pub(crate) mod tests {
 
             let first = f.assertion(&client, None).await;
             assert_eq!(
-                virtual_admission_denial(&f.state, &first, None).await,
+                virtual_admission_denial(&f.state, f.community, &first, None).await,
                 None,
                 "current self grant admits"
             );
             assert_eq!(
-                virtual_admission_denial(&f.state, &first, Some(other)).await,
+                virtual_admission_denial(&f.state, f.community, &first, Some(other)).await,
                 Some(Denied),
                 "self evidence from an owned key is refused"
             );
 
             f.edit(&client, false).await;
             assert_eq!(
-                virtual_admission_denial(&f.state, &first, None).await,
+                virtual_admission_denial(&f.state, f.community, &first, None).await,
                 Some(Denied),
                 "removal denies"
             );
@@ -1779,12 +1807,12 @@ pub(crate) mod tests {
             let second = f.assertion(&client, None).await;
             assert_ne!(first.grant_generation(), second.grant_generation());
             assert_eq!(
-                virtual_admission_denial(&f.state, &first, None).await,
+                virtual_admission_denial(&f.state, f.community, &first, None).await,
                 Some(Denied),
                 "regrant keeps the old denied"
             );
             assert_eq!(
-                virtual_admission_denial(&f.state, &second, None).await,
+                virtual_admission_denial(&f.state, f.community, &second, None).await,
                 None,
                 "regrant admits the new"
             );
@@ -1792,31 +1820,31 @@ pub(crate) mod tests {
             let delegated = f.assertion(&agent, Some(&owner)).await;
             let stored = Some(owner.public_key().to_bytes());
             assert_eq!(
-                virtual_admission_denial(&f.state, &delegated, stored).await,
+                virtual_admission_denial(&f.state, f.community, &delegated, stored).await,
                 None,
                 "delegated under its owner"
             );
             f.set_enabled(f.host(), false).await;
             f.set_enabled(f.host(), true).await;
             assert_eq!(
-                virtual_admission_denial(&f.state, &delegated, stored).await,
+                virtual_admission_denial(&f.state, f.community, &delegated, stored).await,
                 Some(Denied),
                 "re-enable issues fresh generations"
             );
             assert_eq!(
-                virtual_admission_denial(&f.state, &second, None).await,
+                virtual_admission_denial(&f.state, f.community, &second, None).await,
                 Some(Denied)
             );
             let renewed = f.assertion(&agent, Some(&owner)).await;
             assert_eq!(
-                virtual_admission_denial(&f.state, &renewed, stored).await,
+                virtual_admission_denial(&f.state, f.community, &renewed, stored).await,
                 None,
                 "re-enable admits evidence verified under the new generation"
             );
             let renewed = f.assertion(&client, None).await;
             assert_ne!(second.grant_generation(), renewed.grant_generation());
             assert_eq!(
-                virtual_admission_denial(&f.state, &renewed, None).await,
+                virtual_admission_denial(&f.state, f.community, &renewed, None).await,
                 None,
                 "re-enable admits fresh self evidence"
             );
@@ -1834,7 +1862,7 @@ pub(crate) mod tests {
             let assertion = f.assertion(&client, None).await;
             pool.close().await;
             assert_eq!(
-                virtual_admission_denial(&f.state, &assertion, None).await,
+                virtual_admission_denial(&f.state, f.community, &assertion, None).await,
                 Some(DenialClass::AuthorizationUnavailable)
             );
         }

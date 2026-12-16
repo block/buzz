@@ -734,12 +734,12 @@ pub(super) async fn is_admission_fenced(
 }
 
 /// Whether a virtual-issuer admission lost its grant: the principal (the
-/// recorded owner of an agent, else the author) no longer holds a grant under
-/// `issuer` carrying `generation`. Locks the grant row `FOR SHARE`, so a
-/// removal serializes with this transaction. Expiry plays no part.
+/// recorded owner of an agent, else the author) no longer holds a grant in
+/// the transaction's community carrying `generation`. Locks the grant row
+/// `FOR SHARE`, so a removal serializes with this transaction. Expiry plays
+/// no part.
 async fn is_grant_withdrawn(
-    conn: &mut sqlx::PgConnection,
-    issuer: &str,
+    tx: &mut CommunityTx,
     generation: Option<i64>,
     author: &[u8; 32],
     owner: Option<[u8; 32]>,
@@ -748,7 +748,8 @@ async fn is_grant_withdrawn(
         return Ok(false);
     };
     let principal = owner.as_ref().unwrap_or(author);
-    Ok(!virtual_grant_is_current(conn, issuer, principal, generation).await?)
+    let community = tx.community();
+    Ok(!virtual_grant_is_current(tx.conn(), community, principal, generation).await?)
 }
 
 /// Write `instruction` over the locked head of its address.
@@ -800,39 +801,38 @@ async fn write_instruction(
     // `admitted_at <= recorded_at` holds on the shared storage clock so the
     // disconnect sweep and release-time check cancel it before execution.
     let grant_generation = instruction.nip_fi.and_then(|fi| fi.grant_generation);
-    let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) = if let Some(fi) =
-        instruction.nip_fi
-    {
-        let (admitted_secs, admitted_nanos) = fi.admission.on_storage_clock(tx.conn()).await?;
-        let owner = fi
-            .admission_owner
-            .or_else(|| instruction.active.and_then(|a| a.owner));
-        if is_admission_fenced(
-            tx.conn(),
-            instruction.disconnect_modes,
-            fi.issuer,
-            fi.iat_secs,
-            fi.iat_nanos,
-            admitted_secs,
-            admitted_nanos,
-            &author,
-            owner,
-        )
-        .await?
-            || is_grant_withdrawn(tx.conn(), fi.issuer, fi.grant_generation, &author, owner).await?
-        {
-            return Ok((InstructionOutcome::Disconnected, false));
-        }
-        (
-            Some(fi.issuer),
-            Some(fi.iat_secs),
-            Some(fi.iat_nanos),
-            Some(admitted_secs),
-            Some(admitted_nanos),
-        )
-    } else {
-        (None, None, None, None, None)
-    };
+    let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) =
+        if let Some(fi) = instruction.nip_fi {
+            let (admitted_secs, admitted_nanos) = fi.admission.on_storage_clock(tx.conn()).await?;
+            let owner = fi
+                .admission_owner
+                .or_else(|| instruction.active.and_then(|a| a.owner));
+            if is_admission_fenced(
+                tx.conn(),
+                instruction.disconnect_modes,
+                fi.issuer,
+                fi.iat_secs,
+                fi.iat_nanos,
+                admitted_secs,
+                admitted_nanos,
+                &author,
+                owner,
+            )
+            .await?
+                || is_grant_withdrawn(tx, fi.grant_generation, &author, owner).await?
+            {
+                return Ok((InstructionOutcome::Disconnected, false));
+            }
+            (
+                Some(fi.issuer),
+                Some(fi.iat_secs),
+                Some(fi.iat_nanos),
+                Some(admitted_secs),
+                Some(admitted_nanos),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
 
     // If an existing pending send is already fenced by a disconnect record that
     // the background sweep has not yet cancelled, a fresh valid login MUST NOT
@@ -868,8 +868,7 @@ async fn write_instruction(
                     stored_owner,
                 )
                 .await?
-                    || is_grant_withdrawn(tx.conn(), s_iss, stored_grant, &author, stored_owner)
-                        .await?
+                    || is_grant_withdrawn(tx, stored_grant, &author, stored_owner).await?
                 {
                     cancel_schedules_in_transaction(
                         tx,
@@ -1219,7 +1218,7 @@ where
         {
             return Ok(MarkSentOutcome::Disconnected);
         }
-        if is_grant_withdrawn(tx.conn(), fi.issuer, fi.grant_generation, &author, fi.owner).await? {
+        if is_grant_withdrawn(tx, fi.grant_generation, &author, fi.owner).await? {
             return Ok(MarkSentOutcome::Disconnected);
         }
     }

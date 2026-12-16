@@ -2,17 +2,9 @@
 
 use axum::http::{header, HeaderMap, StatusCode};
 use buzz_auth::{nip_fi::provision::canonical_authority, DenialClass};
-use buzz_core::{CommunityId, TenantContext};
+use buzz_core::TenantContext;
 
 use crate::state::AppState;
-
-/// The host-bound identity used to read a community's Nostr allowlist.
-pub struct ResolvedNostrPolicy {
-    /// Community selected by the host binding.
-    pub community: CommunityId,
-    /// Exact audience a signed assertion or management command must carry.
-    pub audience: String,
-}
 
 /// Derive an exact canonical NIP-FI audience from the bound tenant.
 pub(crate) fn audience(tenant: &TenantContext) -> Option<String> {
@@ -21,30 +13,9 @@ pub(crate) fn audience(tenant: &TenantContext) -> Option<String> {
     Some(audience)
 }
 
-/// Resolve the virtual issuer only for a host-bound community whose
-/// operator-controlled switch is on. Lookup failures remain unavailable.
-pub async fn resolve_request(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<Option<ResolvedNostrPolicy>, DenialClass> {
-    let Some(tenant) = resolve_bound(state, headers).await? else {
-        return Ok(None);
-    };
-    let Some(audience) = audience(&tenant) else {
-        return Ok(None);
-    };
-    let enabled = state
-        .db
-        .nip_fi_allowlist_enabled(buzz_db::Scope::Home(tenant.community()), tenant.host())
-        .await
-        .map_err(|_| DenialClass::AuthorizationUnavailable)?;
-    Ok((enabled == Some(true)).then_some(ResolvedNostrPolicy {
-        community: tenant.community(),
-        audience,
-    }))
-}
-
-async fn resolve_bound(
+/// The tenant the request's Host is bound to, `None` for an unbound Host.
+/// A failed lookup is unavailable, never absent.
+pub(crate) async fn resolve_bound(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<TenantContext>, DenialClass> {

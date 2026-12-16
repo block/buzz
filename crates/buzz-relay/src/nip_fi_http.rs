@@ -702,7 +702,13 @@ async fn virtual_http_denial<X>(
             Err(denial) => return Some(denial.class),
         },
     };
-    crate::nip_fi_core::virtual_admission_denial(state, assertion, owner).await
+    crate::nip_fi_core::virtual_admission_denial(
+        state,
+        virtual_community.community,
+        assertion,
+        owner,
+    )
+    .await
 }
 
 /// Record the verdict enforce would reach for a request whose NIP-98 step
@@ -2304,7 +2310,7 @@ mod tests {
                     &NoDenyMapConfigured,
                     Some(&f.state),
                 );
-                with_resolved_community(Ok(f.resolved().await), admission)
+                with_resolved_community(Ok(f.resolved(&headers).await), admission)
                     .await
                     .map(drop)
                     .map_err(|response| response.status())
@@ -2471,7 +2477,7 @@ mod tests {
                 )
                 .await
                 .expect("seed stored owner"));
-            let community = Ok(f.resolved().await);
+            let community = Ok(f.resolved(&f.carrier(&client, None)).await);
             let (self_signed, owned_self, delegated) = (
                 f.assertion(&client, None).await,
                 f.assertion(&owned, None).await,

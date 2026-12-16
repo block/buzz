@@ -1,6 +1,9 @@
 use super::*;
 use crate::nip_fi::command::{CommandIssuerPolicy, CommandPolicyError};
-use crate::nip_fi::config::{FreshnessClass, IssuerPolicy, IssuerPolicyError, TokenClass};
+use crate::nip_fi::config::{
+    FreshnessClass, IssuerPolicy, IssuerPolicyError, TokenClass, MAX_ASSERTION_AGE_SECONDS,
+    MAX_SKEW_SECONDS,
+};
 use crate::nip_fi::denial::DenialClass;
 use crate::nip_fi::jwks::JwksSourceContract;
 use jsonwebtoken::Algorithm;
@@ -244,7 +247,6 @@ fn single_allowlist_permits_both_self_and_delegation_for_same_listed_key() {
 fn disabled_empty_policy_rejects_with_evidence_rejected() {
     let client = Keys::generate();
     let disabled = VirtualIssuerPolicy::new(AUD_A.to_owned(), []).unwrap();
-    assert!(!disabled.is_enabled());
     let event =
         build_self_virtual_assertion_event(&client, AUD_A, NOW_SECS, NOW_SECS + 120).unwrap();
     let payload = encode_virtual_assertion_payload(&event).unwrap();

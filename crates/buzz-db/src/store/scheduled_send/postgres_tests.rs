@@ -1511,7 +1511,7 @@ async fn allowlisted_community(db: &Db) -> (CommunityId, Keys, String) {
 /// key's generation after the edit (`None` once removed).
 async fn edit_grant(
     db: &Db,
-    (community, owner, issuer): &(CommunityId, Keys, String),
+    (community, owner, _): &(CommunityId, Keys, String),
     key: &[u8; 32],
     add: bool,
 ) -> Option<i64> {
@@ -1535,7 +1535,7 @@ async fn edit_grant(
         ),
         "list edit refused"
     );
-    db.nip_fi_virtual_grant(issuer, key)
+    db.nip_fi_virtual_grant(crate::Scope::Home(*community), key)
         .await
         .expect("grant read")
 }

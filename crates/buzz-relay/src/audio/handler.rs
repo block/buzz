@@ -913,7 +913,8 @@ async fn run_active_audio_connection(
             .as_ref()
             .map(crate::nip_fi_core::NipFiSession::from_assertion),
     );
-    let live_grant = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &control);
+    let live_grant =
+        crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, tenant.community(), &control);
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_deny_set_check(tenant.community()).await;
     if let Some(assertion) = &nip_fi_assertion {
@@ -1167,11 +1168,14 @@ async fn run_active_audio_connection(
         control.bind_owner(owner);
     }
     let virtual_denial = match (&owner, &nip_fi_assertion) {
-        (Ok(owner), Some(assertion)) => {
-            crate::nip_fi_core::virtual_admission_denial(&state, assertion, *owner)
-                .await
-                .map(crate::handlers::auth::virtual_denial)
-        }
+        (Ok(owner), Some(assertion)) => crate::nip_fi_core::virtual_admission_denial(
+            &state,
+            tenant.community(),
+            assertion,
+            *owner,
+        )
+        .await
+        .map(crate::handlers::auth::virtual_denial),
         _ => None,
     };
     let denial = match owner {
@@ -4313,7 +4317,8 @@ mod tests {
                 7,
             )),
         );
-        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &control)
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(7));
+        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &control)
             .expect("virtual session is gated");
         assert!(
             !gate.admits().await,
@@ -4333,7 +4338,7 @@ mod tests {
             )),
         );
         assert!(
-            crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &jwt).is_none(),
+            crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &jwt).is_none(),
             "a JWT session is not gated"
         );
     }
@@ -8438,11 +8443,11 @@ mod tests {
                 }
             };
             let gate = |key: nostr::PublicKey| {
-                let (state, issuer) = (Arc::clone(&state), issuer.clone());
+                let (state, issuer, scope) = (Arc::clone(&state), issuer.clone(), scope.clone());
                 async move {
                     let generation = state
                         .db
-                        .nip_fi_virtual_grant(&issuer, key.as_bytes())
+                        .nip_fi_virtual_grant(scope, key.as_bytes())
                         .await
                         .expect("grant read")
                         .expect("grant active");
@@ -8453,8 +8458,12 @@ mod tests {
                             issuer, None, generation,
                         )),
                     );
-                    let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, &control)
-                        .expect("virtual session is gated");
+                    let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(
+                        &state,
+                        community.id,
+                        &control,
+                    )
+                    .expect("virtual session is gated");
                     (control, gate)
                 }
             };
