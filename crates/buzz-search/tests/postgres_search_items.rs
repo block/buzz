@@ -18,6 +18,7 @@ mod opensearch_support;
 mod search_suite;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,8 +28,9 @@ use buzz_db::search_outbox::{IndexRequest, SearchDocument, INDEX_ITEM_KIND};
 use buzz_db::{Db, Scope};
 use buzz_outbox::Worker;
 use buzz_search::index_items::{
-    policy, IndexBackend, SearchItemHandler, WriteTarget, MAX_ATTEMPTS,
+    policy, Config, IndexBackend, SearchItemHandler, WriteTarget, MAX_ATTEMPTS,
 };
+use buzz_search::indexer::IndexerFlags;
 use buzz_search::opensearch::BulkOutcome;
 use buzz_search::SearchError;
 use nostr::{Event, Keys};
@@ -66,6 +68,11 @@ struct Engine {
     behavior: Arc<Mutex<std::collections::HashMap<i64, Behavior>>>,
     requests: Arc<Mutex<Vec<Request>>>,
     unwritable: Arc<Mutex<HashSet<i64>>>,
+    /// How long each request takes; it ends early, as an error, at its budget.
+    delay: Arc<Mutex<Duration>>,
+    in_flight: Arc<AtomicUsize>,
+    /// The most requests that were in flight at once.
+    peak: Arc<AtomicUsize>,
 }
 
 impl Engine {
@@ -79,6 +86,14 @@ impl Engine {
 
     fn clear(&self) {
         self.requests.lock().unwrap().clear();
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
+    fn take_peak(&self) -> usize {
+        self.peak.swap(0, Ordering::SeqCst)
     }
 }
 
@@ -94,8 +109,16 @@ impl WriteTarget for Target {
         documents: &[SearchDocument],
         removed: &[[u8; 32]],
         version: i64,
-        _budget: Duration,
+        budget: Duration,
     ) -> Result<BulkOutcome, SearchError> {
+        let delay = *self.engine.delay.lock().unwrap();
+        let now = self.engine.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.engine.peak.fetch_max(now, Ordering::SeqCst);
+        let slept = tokio::time::timeout(budget, tokio::time::sleep(delay)).await;
+        self.engine.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if slept.is_err() {
+            return Err(SearchError::Engine("request timed out".into()));
+        }
         let behavior = self
             .engine
             .behavior
@@ -154,12 +177,42 @@ struct Fixture {
     db: Db,
     community: CommunityId,
     engine: Engine,
+    /// What the relay's flag reader answers; `None` is an uninitialized provider.
+    flags: Arc<Mutex<Option<IndexerFlags>>>,
     worker: Worker<buzz_db::outbox::OutboxStore, SearchItemHandler>,
+}
+
+/// Indexing on, workers at the startup count.
+const FLAGS_ON: IndexerFlags = IndexerFlags {
+    indexing: true,
+    backfill: true,
+    workers: 0,
+};
+
+/// How a fixture's handler and worker are set up.
+struct Setup {
+    /// Communities the handler writes at once, before any flag lowers it.
+    communities: usize,
+    /// The worker's lease, which the handler's own deadline is a share of.
+    lease: Duration,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            communities: 2,
+            lease: policy().lease,
+        }
+    }
 }
 
 /// A database with generation 1 retired, 2 active and 3 building, both of the
 /// last two old enough to write, and a worker over a stand-in engine.
 async fn fixture() -> Fixture {
+    fixture_with(Setup::default()).await
+}
+
+async fn fixture_with(setup: Setup) -> Fixture {
     let db = sync_db().await;
     let community = search_suite::mk_community(db.pool(), "items.example").await;
     for (generation, state) in [(1, "retired"), (2, "active"), (3, "building")] {
@@ -189,32 +242,52 @@ async fn fixture() -> Fixture {
                 .unwrap_or_else(|_| search_suite::TEST_DB_URL.into()),
             ..buzz_db::DbConfig::default()
         },
-        2,
+        setup.communities,
     )
     .expect("indexer pool");
+    let flags = Arc::new(Mutex::new(Some(FLAGS_ON)));
+    let reader = Arc::clone(&flags);
     let handler = SearchItemHandler::spawn(
         engine.clone(),
         pool.search_outbox_store(),
         pool.search_index_store(),
-        2,
+        Config::new(setup.communities)
+            .with_lease(setup.lease)
+            .with_flags(Arc::new(move || *reader.lock().unwrap())),
     );
-    let worker = Worker::new(db.outbox_store(), handler, policy());
+    let worker = Worker::new(
+        db.outbox_store(),
+        handler,
+        buzz_outbox::Policy {
+            lease: setup.lease,
+            ..policy()
+        },
+    );
     Fixture {
         db,
         community,
         engine,
+        flags,
         worker,
     }
 }
 
 impl Fixture {
     async fn stored(&self, content: &str) -> Event {
+        self.stored_in(self.community, content).await
+    }
+
+    async fn stored_in(&self, community: CommunityId, content: &str) -> Event {
         let event = message(&Keys::generate(), content);
         self.db
-            .insert_event(Scope::Home(self.community), &event)
+            .insert_event(Scope::Home(community), &event)
             .await
             .expect("insert event");
         event
+    }
+
+    async fn add_community(&self, host: &str) -> CommunityId {
+        search_suite::mk_community(self.db.pool(), host).await
     }
 
     fn request(event: &Event, generation: Option<i64>) -> IndexRequest {
@@ -230,13 +303,21 @@ impl Fixture {
     }
 
     async fn queue_payload(&self, payload: serde_json::Value) -> Uuid {
+        self.queue_payload_in(self.community, payload).await
+    }
+
+    async fn queue_in(&self, community: CommunityId, request: IndexRequest) -> Uuid {
+        self.queue_payload_in(community, request.payload()).await
+    }
+
+    async fn queue_payload_in(&self, community: CommunityId, payload: serde_json::Value) -> Uuid {
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO outbox (community_id, channel_id, id, kind, payload, state, attempts, \
                                  max_attempts, next_attempt_at, created_at) \
              VALUES ($1, $2, $3, $4, $5, 'pending', 0, $6, now(), now())",
         )
-        .bind(self.community.as_uuid())
+        .bind(community.as_uuid())
         .bind(Uuid::nil())
         .bind(id)
         .bind(INDEX_ITEM_KIND)
@@ -551,4 +632,183 @@ async fn a_malformed_payload_fails() {
 
     assert_eq!(f.state(id).await.as_deref(), Some("failed"));
     assert!(f.engine.requests().is_empty());
+}
+
+/// The `active` index holds the event and `building` refuses it for good: the
+/// refusal is not hidden behind the success, the item fails. Nothing is queued
+/// for it, since retrying cannot help.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_refusal_by_building_fails_the_item_though_active_holds() {
+    let mut f = fixture().await;
+    f.engine.set(3, Behavior::RefuseDocuments);
+    let event = f.stored("building refuses").await;
+    let id = f.queue(Fixture::request(&event, None)).await;
+
+    f.tick().await;
+
+    assert_eq!(f.state(id).await.as_deref(), Some("failed"));
+    assert!(f.pending_followups().await.is_empty());
+    let mut generations: Vec<i64> = f.engine.requests().iter().map(|r| r.generation).collect();
+    generations.sort_unstable();
+    assert_eq!(generations, vec![2, 3]);
+}
+
+/// `active` refuses the document for good while `building` is down: the item
+/// fails, and the `building` write that can still happen is queued first and
+/// goes through once `building` is back.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_refusal_by_active_still_queues_the_building_write() {
+    let mut f = fixture().await;
+    f.engine.set(2, Behavior::RefuseDocuments);
+    f.engine.set(3, Behavior::Down);
+    let event = f.stored("active refuses, building is down").await;
+    let id = f.queue(Fixture::request(&event, None)).await;
+
+    f.tick().await;
+
+    assert_eq!(f.state(id).await.as_deref(), Some("failed"));
+    assert_eq!(
+        f.pending_followups().await,
+        vec![Fixture::request(&event, Some(3))]
+    );
+
+    f.engine.set(3, Behavior::Healthy);
+    f.engine.clear();
+    f.make_due().await;
+    f.tick().await;
+    let requests = f.engine.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].generation, 3);
+    assert_eq!(requests[0].documents, vec![event.id.to_bytes()]);
+    assert!(f.pending_followups().await.is_empty());
+}
+
+/// While `active` is transiently down nothing ends: the whole item defers, and
+/// a refusal by `building` surfaces once the retry reaches `active`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_transient_active_miss_defers_the_item_whatever_building_says() {
+    let mut f = fixture().await;
+    f.engine.set(2, Behavior::Down);
+    f.engine.set(3, Behavior::RefuseDocuments);
+    let event = f.stored("active is down, building refuses").await;
+    let id = f.queue(Fixture::request(&event, None)).await;
+
+    f.tick().await;
+
+    assert_eq!(f.item(id).await, Some(("pending".to_owned(), 0)));
+    assert_eq!(
+        f.pending_followups().await,
+        vec![Fixture::request(&event, None)]
+    );
+
+    f.engine.set(2, Behavior::Healthy);
+    f.make_due().await;
+    f.tick().await;
+    assert_eq!(f.state(id).await.as_deref(), Some("failed"));
+}
+
+/// One worker, four slow communities, a short lease: the handler defers what it
+/// cannot write inside its deadline, so no item is abandoned to a retry that
+/// uses an attempt, and what it can write is done.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn slow_communities_defer_inside_the_lease() {
+    let mut f = fixture_with(Setup {
+        communities: 1,
+        lease: Duration::from_secs(4),
+    })
+    .await;
+    f.engine.set_delay(Duration::from_millis(700));
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        let community = if n == 0 {
+            f.community
+        } else {
+            f.add_community(&format!("slow{n}.example")).await
+        };
+        let event = f.stored_in(community, &format!("slow {n}")).await;
+        ids.push(f.queue_in(community, Fixture::request(&event, None)).await);
+    }
+
+    f.tick().await;
+
+    let (mut done, mut pending) = (0, 0);
+    for id in ids {
+        match f.item(id).await {
+            None => done += 1,
+            Some((state, attempts)) => {
+                assert_eq!((state.as_str(), attempts), ("pending", 0));
+                pending += 1;
+            }
+        }
+    }
+    assert!(done >= 1, "nothing was written");
+    assert!(pending >= 1, "the test did not run out of time");
+}
+
+/// While indexing is paused, or the flag provider has not initialized, items
+/// defer before any engine call; once it is enabled the same item drains.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn paused_indexing_defers_before_the_engine() {
+    let mut f = fixture().await;
+    let event = f.stored("while paused").await;
+    let id = f.queue(Fixture::request(&event, None)).await;
+
+    let paused = IndexerFlags {
+        indexing: false,
+        ..FLAGS_ON
+    };
+    for flags in [Some(paused), None] {
+        *f.flags.lock().unwrap() = flags;
+        f.tick().await;
+        assert_eq!(f.item(id).await, Some(("pending".to_owned(), 0)));
+        assert!(f.engine.requests().is_empty());
+        f.make_due().await;
+    }
+
+    *f.flags.lock().unwrap() = Some(FLAGS_ON);
+    f.tick().await;
+    assert_eq!(f.item(id).await, None);
+    assert!(!f.engine.requests().is_empty());
+}
+
+/// The live `indexer-workers` flag caps the communities written at once on the
+/// next flush.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_live_worker_limit_caps_concurrent_writes() {
+    let mut f = fixture_with(Setup {
+        communities: 3,
+        ..Setup::default()
+    })
+    .await;
+    f.engine.set_delay(Duration::from_millis(150));
+    let mut communities = vec![f.community];
+    for n in 1..4 {
+        communities.push(f.add_community(&format!("limit{n}.example")).await);
+    }
+
+    for (workers, expected) in [(0, None), (1, Some(1))] {
+        *f.flags.lock().unwrap() = Some(IndexerFlags {
+            workers,
+            ..FLAGS_ON
+        });
+        for community in &communities {
+            let event = f.stored_in(*community, "limited").await;
+            f.queue_in(*community, Fixture::request(&event, None)).await;
+        }
+        f.engine.take_peak();
+
+        f.tick().await;
+
+        let peak = f.engine.take_peak();
+        match expected {
+            Some(limit) => assert_eq!(peak, limit),
+            None => assert!(peak > 1 && peak <= 3, "peak {peak}"),
+        }
+    }
 }
