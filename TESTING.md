@@ -80,8 +80,10 @@ accessory-route cases exercise their production handlers. The matrix creates
 unique tenant hosts and identities. Unset `BUZZ_KLIPY_API_KEY`: GIF controls
 assert the exact provider-disabled response without contacting a provider.
 The malformed JPEG and invalid Git-push repository-name controls assert their
-validation responses. Git reads, workflow, media-read and invite-revoke
-controls assert exact missing-resource responses. Successful reads and writes
+validation responses. Git reads, workflow and media-read controls assert exact
+missing-resource responses. The invite-revoke control asserts the direct
+creator can revoke the seeded invite and the owner-linked agent receives the
+exact direct-membership refusal. Successful reads
 must return their expected JSON shape, including invite list, activity, and
 mentions responses.
 Ordinary-member routes also run a clear delegated-agent control.
