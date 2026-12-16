@@ -74,7 +74,7 @@ async fn bootstrap_bluegreen_active_at(
     };
     let gen1 = db
         .search_index_store()
-        .register_first(names1, version, false)
+        .register_first(names1, version)
         .await
         .expect("register gen 1");
     let idx1 = base.at(&gen1);

@@ -91,7 +91,7 @@ pub async fn recorded_raw_index(
     assert!(response.status_code().is_success());
     let store = db.search_index_store();
     let generation = store
-        .register_first(names, version, false)
+        .register_first(names, version)
         .await
         .expect("record generation 1");
     store

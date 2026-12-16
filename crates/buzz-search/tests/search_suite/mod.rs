@@ -216,7 +216,6 @@ pub async fn recorded_index(db: &buzz_db::Db, base: &SearchIndex) -> SearchIndex
         .register_first(
             base.generation_names(1),
             buzz_search::opensearch::MAPPING_VERSION as i32,
-            false,
         )
         .await
         .expect("record generation 1");

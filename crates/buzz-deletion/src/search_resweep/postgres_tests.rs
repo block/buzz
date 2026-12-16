@@ -255,7 +255,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
 /// Bulk writes that land after verification passed, in any index the purge
 /// covers, are removed by the drain's re-sweep once the request has been
 /// finished long enough, counted on its checkpoint, and reported. Mutation oracles: drop the re-sweep's
-/// purge, or purge only the configured index → a planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
+/// purge, or purge only the recorded generations → a planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn resweep_removes_documents_written_after_verification() {
@@ -280,7 +280,6 @@ async fn resweep_removes_documents_written_after_verification() {
         fixture.db.pool(),
         fixture.index.generation_names(1),
         buzz_search::opensearch::MAPPING_VERSION as i32,
-        false,
     )
     .await
     .expect("record an index generation");

@@ -26,79 +26,10 @@ use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
 use uuid::Uuid;
 
 use opensearch_support::{
-    active_index, find, generation_states, message, message_at, new_prefix, opensearch_client,
-    opensearch_url, raw_client, raw_exists, recorded_raw_index, search, series_text, service,
-    sync_db, sync_index, unsupported_version, wait_until_backfilled, wait_until_found, Bulk, Proxy,
+    active_index, generation_states, message, message_at, new_prefix, opensearch_url, raw_client,
+    raw_exists, recorded_raw_index, search, series_text, service, sync_db, sync_index,
+    unsupported_version, wait_until_backfilled, wait_until_found, Bulk, Proxy,
 };
-
-/// A relay neither adopts, writes into nor searches the index behind the
-/// alias when it has a mapping version the relay does not support: `ensure`,
-/// which the indexer runs before every pass, refuses it and names the fix,
-/// and a search fails. Once that index is deleted, `ensure` creates the
-/// configured one and indexing resumes.
-#[tokio::test]
-#[ignore = "requires Postgres and OpenSearch"]
-async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
-    let db = sync_db().await;
-    let prefix = new_prefix();
-    let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
-    let response = raw_client()
-        .indices()
-        .create(IndicesCreateParts::Index(&unsupported_index))
-        .body(serde_json::json!({
-            // Fields a search reads, in another version's shape.
-            "mappings": { "properties": {
-                "content": { "type": "text" },
-                "community": { "type": "keyword" },
-                "event_id": { "type": "keyword" },
-                "kind": { "type": "integer" },
-                "created_at": { "type": "date", "format": "epoch_second" }
-            } },
-            "aliases": { format!("{prefix}messages"): {} }
-        }))
-        .send()
-        .await
-        .expect("create unsupported index");
-    assert!(response.status_code().is_success());
-    let index = opensearch_client(&prefix);
-
-    let refused = index
-        .ensure()
-        .await
-        .expect_err("an unsupported index is refused");
-    assert!(
-        refused.to_string().contains(&unsupported_index),
-        "{refused}"
-    );
-    let community = search_suite::mk_community(db.pool(), "versioned.example").await;
-    let service = service(&db, &index);
-    search(&service, community, "versioned")
-        .await
-        .expect_err("a search does not read an unsupported index");
-
-    raw_client()
-        .indices()
-        .delete(opensearch::indices::IndicesDeleteParts::Index(&[
-            &unsupported_index,
-        ]))
-        .send()
-        .await
-        .expect("delete unsupported index");
-    index.ensure().await.expect("create the configured index");
-    db.insert_event(
-        Scope::Home(community),
-        &message(&Keys::generate(), "versioned"),
-    )
-    .await
-    .expect("insert");
-    Indexer::new(db.clone(), index.clone())
-        .drain()
-        .await
-        .expect("drain");
-    index.refresh().await.expect("refresh");
-    assert_eq!(find(&service, community, "versioned").await.len(), 1);
-    index.delete().await.expect("delete index");
-}
 
 /// An unsupported active index: a recorded generation of a mapping version
 /// this build does not support (a newer release's, after a rollback) is never

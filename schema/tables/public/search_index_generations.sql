@@ -7,10 +7,10 @@
 -- alias. `building` is a replacement being filled while `active` serves,
 -- `retiring` one replaced but possibly still searched, `retired` one whose
 -- index is gone. At most one row is `building` and one `active`.
--- `index_created_at` is when the index was created (or adopted), on the
--- Postgres clock; NULL until then. `promoted_at` is when a `building`
--- generation was promoted to `active`, on the Postgres clock; NULL for
--- generations that were not promoted. Deployment-global: no community_id.
+-- `index_created_at` is when the index was created, on the Postgres clock;
+-- NULL until then. `promoted_at` is when a `building` generation was
+-- promoted to `active`, on the Postgres clock; NULL for generations that
+-- were not promoted. Deployment-global: no community_id.
 
 CREATE TABLE search_index_generations (
     generation       BIGINT PRIMARY KEY CHECK (generation > 0),
