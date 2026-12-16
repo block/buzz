@@ -2428,6 +2428,58 @@ mod tests {
     }
 
     #[test]
+    fn a_mutable_reference_is_not_the_text_it_points_at() {
+        let send = "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));";
+        // The binding is not `mut` and bound once, but `*q = …` writes
+        // through the reference.
+        let written = source_errors(
+            "mut-ref-write",
+            &[
+                "fn f() {",
+                "    let q = &mut \"community_id = $1\";",
+                "    *q = \"id = $1\";",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&written);
+        // The same with a type annotation, and for a parenthesized `&mut`.
+        let typed = source_errors(
+            "mut-ref-typed",
+            &[
+                "fn f() {",
+                "    let q: &mut &str = &mut \"community_id = $1\";",
+                "    *q = \"id = $1\";",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&typed);
+        let paren = source_errors(
+            "mut-ref-paren",
+            &[
+                "fn f() {",
+                "    let q = (&mut \"community_id = $1\");",
+                "    *q = \"id = $1\";",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&paren);
+        // A shared reference still reads the text.
+        let good = source_errors(
+            "shared-ref-good",
+            &["fn f() {", "    let q = &\"community_id = $1\";", send, "}"],
+        );
+        assert!(good.is_empty(), "{good:?}");
+        let bad = source_errors(
+            "shared-ref-bad",
+            &["fn f() {", "    let q = &\"id = $1\";", send, "}"],
+        );
+        assert_unfiltered(&bad);
+    }
+
+    #[test]
     fn a_macro_call_is_dynamic_when_its_name_may_be_imported() {
         let unscoped =
             "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n";

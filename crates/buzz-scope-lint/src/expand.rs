@@ -363,7 +363,9 @@ impl Texts<'_> {
         let span = syn::spanned::Spanned::span(expr);
         match expr {
             Expr::Lit(literal) => Some(vec![(span, literal_text(&literal.lit)?)]),
-            Expr::Reference(inner) => self.expr(&inner.expr, depth),
+            // A shared reference reads the text it points at. A `&mut` may be
+            // written through (`*q = "…"`), so its value is not the text.
+            Expr::Reference(inner) if inner.mutability.is_none() => self.expr(&inner.expr, depth),
             Expr::Paren(inner) => self.expr(&inner.expr, depth),
             Expr::Group(inner) => self.expr(&inner.expr, depth),
             Expr::Macro(mac) => self.mac(&mac.mac, depth),
