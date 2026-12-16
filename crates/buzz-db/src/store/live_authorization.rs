@@ -53,6 +53,7 @@ async fn fetch_authorization_rows(
     );
     // The only interpolation is the integer millisecond value of the
     // compile-time deadline above; no request data enters this SQL.
+    // scope-lint: manual: only sets the transaction-local timeout; touches no tenant tables.
     let mut tx = guard
         .connection
         .begin_with(sqlx::AssertSqlSafe(begin))
@@ -125,6 +126,7 @@ async fn live_authorization_state_batch(
         .iter()
         .map(|target| target.session_owner_pubkey.map(|owner| owner.to_vec()))
         .collect::<Vec<_>>();
+    // scope-lint: fleet: revalidates a bounded list of tenants; all reads join on the requested community ID.
     let rows = fetch_authorization_rows(pool, sqlx::query(
         r#"
         WITH requested AS (
