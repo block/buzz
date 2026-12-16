@@ -200,6 +200,7 @@ relay:
   # another volume supplied by the platform) and must not collide with built-ins.
   extraVolumeMounts: []
 
+  # Every relay env var is listed in docs/relay-settings.md.
   extraEnv: []
   extraEnvFrom: []
 

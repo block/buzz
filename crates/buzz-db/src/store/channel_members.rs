@@ -3,6 +3,8 @@
 //! Membership mutations share one advisory-lock namespace. Relay-authored
 //! roster snapshots hold that same lock through replacement publication.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -12,6 +14,7 @@ use crate::error::{DbError, Result};
 use crate::{CommunityTx, Db, ReadAt, Scope};
 use buzz_core::{
     kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
+    nip_fi::CommunityPolicy,
     CommunityId, StoredEvent,
 };
 use buzz_datastore_tracing::datastore_span;
@@ -131,6 +134,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
     channel_id: Uuid,
     tags: &serde_json::Value,
 ) -> Result<()> {
+    // scope-lint: roster: roster validation checks every member, writers included
     let verdict: i32 = sqlx::query_scalar(
         r#"
         SELECT CASE WHEN EXISTS (
@@ -140,7 +144,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
                    OR COALESCE(roster_tag.tag_json->>1, '') !~ '^[0-9a-fA-F]{64}$'
                    OR roster_tag.tag_json->>2 <> ''
                    OR COALESCE(roster_tag.tag_json->>3, '')
-                      NOT IN ('owner', 'admin', 'bot', 'member', 'guest'))
+                      NOT IN ('owner', 'admin', 'bot', 'member', 'guest', 'writer'))
         ) THEN 1
         WHEN
             (SELECT COALESCE(array_agg(encode(cm.pubkey, 'hex') || ':' || cm.role::text
@@ -258,7 +262,10 @@ impl ChannelMembershipLocks<'_> {
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member'::member_role, $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
@@ -386,7 +393,8 @@ pub async fn channel_write_settings_in_transaction(
     Ok(settings)
 }
 
-/// Check whether a pubkey is an active channel member on a caller-owned transaction.
+/// Check whether a pubkey is an active channel member with read authority on a
+/// caller-owned transaction. A writer is not: see [`is_member`].
 ///
 /// Runs the same query as `is_member` but within the caller's transaction so
 /// the read is serialized with any concurrent membership writes on the same lock.
@@ -399,7 +407,8 @@ pub async fn is_member_in_transaction(
     let row = sqlx::query(
         "SELECT COUNT(*) as cnt FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL",
+         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer'",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -533,13 +542,18 @@ impl LockedMemberSnapshot {
         .await?;
         // A superseded roster is deleted, not soft-deleted.
         // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
-        sqlx::query(supersede_sql)
+        let retired = sqlx::query_as(supersede_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
             .bind(pubkey.as_slice())
             .bind(channel_id)
-            .execute(self.tx.conn())
+            .fetch_all(self.tx.conn())
             .await?;
+        crate::user_mentions::stage_removed(
+            &mut self.tx,
+            &crate::user_mentions::removed_from_rows(retired),
+        )
+        .await?;
         let received_at = Utc::now();
         let sig = event.sig.serialize();
         let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
@@ -753,7 +767,11 @@ pub async fn put_members(
     // sequence against concurrent membership writes and archives of this
     // channel.
     lock_channel_for_member_put(&mut tx, channel_id).await?;
-    let results = put_members_on(&mut tx, channel_id, targets, invited_by).await?;
+    let actor = invited_by.map(|pubkey| MemberPutActor {
+        pubkey,
+        invite_refusals: None,
+    });
+    let results = put_members_on(&mut tx, channel_id, targets, actor).await?;
     tx.commit().await?;
     Ok(results)
 }
@@ -877,8 +895,7 @@ pub enum MemberPutEventWrite {
 /// The locks of [`put_members`] come first, so a second copy of the event
 /// waits for the first and then finds it stored.
 pub(crate) async fn put_members_with_event(
-    pool: &PgPool,
-    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+    db: &Db,
     community_id: CommunityId,
     channel_id: Uuid,
     event: &nostr::Event,
@@ -887,12 +904,12 @@ pub(crate) async fn put_members_with_event(
 ) -> Result<MemberPutEventWrite> {
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
-        pool,
+        &db.pool,
         crate::WriteScope::Channel(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    tx.set_push_enqueue(push_enqueue);
+    tx.set_push_enqueue(db.push_enqueue.clone());
     lock_channel_for_member_put(&mut tx, channel_id).await?;
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
@@ -910,7 +927,17 @@ pub(crate) async fn put_members_with_event(
     crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
 
     let actor = event.pubkey.to_bytes();
-    let results = put_members_on(&mut tx, channel_id, targets, Some(&actor)).await?;
+    let keys: Vec<_> = targets
+        .iter()
+        .map(|target| target.pubkey.to_vec())
+        .collect();
+    let invite_refusals =
+        channel_invite_refusals(&mut tx, &keys, &actor, db.nip_fi_community_policy).await?;
+    let actor = MemberPutActor {
+        pubkey: &actor,
+        invite_refusals: Some(&invite_refusals),
+    };
+    let results = put_members_on(&mut tx, channel_id, targets, Some(actor)).await?;
     if results.iter().all(Result::is_err) {
         tx.rollback().await?;
         return Ok(MemberPutEventWrite::Refused(
@@ -952,6 +979,70 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
+// Under `owner_only`, the recorded NIP-OA owner and the owners, admins and
+// members of the active admin group's roster may place the agent through
+// kind:9000 invites and kind:9007 initial membership.
+pub(super) async fn channel_invite_refusals(
+    tx: &mut CommunityTx,
+    targets: &[Vec<u8>],
+    actor: &[u8],
+    nip_fi_policy: CommunityPolicy,
+) -> Result<HashMap<Vec<u8>, &'static str>> {
+    if targets.iter().all(|target| target == actor) {
+        return Ok(HashMap::new());
+    }
+    let community = tx.community();
+    let policies: Vec<(Vec<u8>, String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT pubkey, channel_add_policy::text, agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND pubkey <> $3 \
+           AND channel_add_policy <> 'anyone' \
+         ORDER BY pubkey FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(targets)
+    .bind(actor)
+    .fetch_all(tx.conn())
+    .await?;
+    let mut refusals = HashMap::new();
+    let mut needs_delegation = Vec::new();
+    for (agent, policy, owner) in policies {
+        match (policy.as_str(), owner.as_deref()) {
+            ("nobody", _) => {
+                refusals.insert(
+                    agent,
+                    "policy:nobody — this agent has disabled external channel additions",
+                );
+            }
+            ("owner_only", None) => {
+                refusals.insert(agent, "policy:owner_only — agent has no owner set");
+            }
+            ("owner_only", Some(owner)) if owner != actor => needs_delegation.push(agent),
+            _ => {}
+        }
+    }
+    let delegated =
+        crate::agent_grant::lock_agent_admin_grants(tx, actor, &needs_delegation, nip_fi_policy)
+            .await?;
+    refusals.extend(
+        needs_delegation
+            .into_iter()
+            .filter(|agent| !delegated.contains(agent))
+            .map(|agent| {
+                (
+                    agent,
+                    "policy:owner_only — only the agent owner or an admin delegate can add this agent",
+                )
+            }),
+    );
+    Ok(refusals)
+}
+
+#[derive(Clone, Copy)]
+struct MemberPutActor<'a> {
+    pubkey: &'a [u8],
+    invite_refusals: Option<&'a HashMap<Vec<u8>, &'static str>>,
+}
+
 /// The decisions and upsert of [`put_members`], on a transaction that holds
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
@@ -959,8 +1050,10 @@ async fn put_members_on(
     tx: &mut CommunityTx,
     channel_id: Uuid,
     targets: &[MemberPut<'_>],
-    invited_by: Option<&[u8]>,
+    invitation: Option<MemberPutActor<'_>>,
 ) -> Result<Vec<Result<PutMemberResult>>> {
+    let invited_by = invitation.map(|actor| actor.pubkey);
+    let invite_refusals = invitation.and_then(|actor| actor.invite_refusals);
     let community_id = tx.community();
     let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
     let archived = channel.archived_at.is_some();
@@ -973,6 +1066,7 @@ async fn put_members_on(
     if let Some(actor) = invited_by {
         involved.push(actor.to_vec());
     }
+    // scope-lint: roster: role changes read the current role of any member, writers included
     let mut roles: std::collections::HashMap<Vec<u8>, String> = sqlx::query(
         "SELECT pubkey, role::text AS role FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey = ANY($3) AND removed_at IS NULL",
@@ -1035,6 +1129,10 @@ async fn put_members_on(
                 }
             };
 
+        if let Some(reason) = invite_refusals.and_then(|refusals| refusals.get(target.pubkey)) {
+            decided.push(Err(DbError::AccessDenied((*reason).into())));
+            continue;
+        }
         let was_owner = current_role.as_deref() == Some("owner");
         let is_owner = effective_role == MemberRole::Owner;
         // Defense-in-depth, mirroring `remove_member`: a demotion must not
@@ -1088,7 +1186,10 @@ async fn put_members_on(
             SELECT $1, $2, t.pubkey, t.role::member_role, $5
             FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
@@ -1127,6 +1228,7 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
     match denial {
         D::NotAMember => "private channel requires an invite from an active member",
         D::ElevatedRoleGrant => "only owners/admins may grant elevated roles",
+        D::WriterGrant => "only owners/admins may grant the writer role",
         D::OwnershipChange => "only owners may grant ownership or change an owner's role",
         D::GuestCannotAdd => "only members can add people in this channel",
         D::SelfJoinAboveJoinRole => {
@@ -1223,6 +1325,26 @@ async fn actor_may_remove_member(
     )
 }
 
+async fn delegated_channel_removal(
+    tx: &mut CommunityTx,
+    agent: &[u8],
+    actor: &[u8],
+    nip_fi_policy: CommunityPolicy,
+) -> Result<bool> {
+    let (community, channel_id) = Scope::from(tx.scope()).channel_key()?;
+    if get_channel_tx(tx.conn(), community, channel_id)
+        .await?
+        .channel_type
+        == "dm"
+    {
+        return Ok(false);
+    }
+    let grants =
+        crate::agent_grant::lock_agent_admin_grants(tx, actor, &[agent.to_vec()], nip_fi_policy)
+            .await?;
+    Ok(grants.contains(agent))
+}
+
 /// Apply a removal on an admitted transaction holding the membership lock.
 async fn remove_member_on(
     tx: &mut CommunityTx,
@@ -1241,6 +1363,13 @@ async fn remove_member_on(
         let actor_role: MemberRole = actor_role_str.parse().map_err(|_| {
             DbError::InvalidData(format!("invalid role in database: {actor_role_str}"))
         })?;
+        if actor_role == MemberRole::Writer {
+            // Removing someone else is not a poster's write, even for an
+            // agent's owner. A writer may only leave.
+            return Err(DbError::AccessDenied(
+                "a writer may not remove other members".to_string(),
+            ));
+        }
         if target_role.as_deref() == Some("owner") && actor_role != MemberRole::Owner {
             return Err(DbError::AccessDenied(
                 "only owners may remove another owner".to_string(),
@@ -1273,6 +1402,7 @@ async fn remove_member_on(
         }
     }
 
+    // scope-lint: roster: removal applies to any active member, writers included
     let result = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1295,7 +1425,16 @@ async fn remove_member_on(
     Ok(())
 }
 
-/// Returns `true` if the given pubkey is an active member of the channel.
+/// Returns `true` if the given pubkey is an active member of the channel with
+/// read authority.
+///
+/// This is the one definition of "is a member" for every read, fan-out and
+/// notification decision, and so are the other membership readers below
+/// ([`get_active_membership_ids_read_at`], [`membership_pairs`],
+/// [`get_member_channels_read_at`], [`get_readable_named_only_channels`],
+/// [`get_accessible_channels`]): a `writer` row is active and counts for write
+/// authority (see [`get_member_role`]) but never for read authority. A writer
+/// reads only what a non-member reads in an open channel.
 pub async fn is_member(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1310,7 +1449,8 @@ pub async fn is_member(
     let row = sqlx::query(
         "SELECT COUNT(*) as cnt FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL",
+         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer'",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1321,7 +1461,8 @@ pub async fn is_member(
     Ok(cnt > 0)
 }
 
-/// Up to `limit` channel IDs for which [`is_member`] is true, with the read's connection
+/// Up to `limit` channel IDs for which [`is_member`] is true (never a channel the
+/// pubkey is only a writer in), with the read's connection
 /// checkout time. Unlike discovery's [`get_member_channel_ids`], this includes
 /// every channel type and does not grant open-channel access to non-members.
 /// A result of `limit` rows may be incomplete; callers must not cache it as a full set.
@@ -1340,7 +1481,8 @@ pub async fn get_active_membership_ids_read_at(
     let value = sqlx::query_scalar(
         "SELECT cm.channel_id FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL LIMIT $3",
+         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer' LIMIT $3",
     )
     .bind(community_id.as_uuid())
     .bind(pubkey)
@@ -1379,6 +1521,7 @@ pub async fn get_active_membership_ids_bulk_read_at(
            SELECT cm.channel_id FROM channel_members cm \
            JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
            WHERE cm.community_id = $1 AND cm.pubkey = u.pubkey AND cm.removed_at IS NULL \
+             AND cm.role::text <> 'writer' \
            LIMIT $3 \
          ) m",
     )
@@ -1589,7 +1732,8 @@ pub async fn membership_pairs(
     let rows = sqlx::query(
         "SELECT cm.channel_id, cm.pubkey FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = ANY($3) AND cm.removed_at IS NULL",
+         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = ANY($3) AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer'",
     )
     .bind(community_id.as_uuid())
     .bind(channel_ids)
@@ -1698,6 +1842,7 @@ pub async fn get_members_bulk(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: the member list includes writers; callers gate it on read access
     let rows = sqlx::query(
         r#"
         SELECT cm.channel_id, cm.pubkey, cm.role::text AS role, cm.joined_at, cm.invited_by, cm.removed_at
@@ -1775,7 +1920,8 @@ pub async fn get_member_channel_ids(
         .implicit)
 }
 
-/// Every channel where the pubkey is an active member, split by type, with
+/// Every channel where the pubkey is an active member with read authority (not
+/// a writer), split by type, with
 /// when its connection was checked out. Its implicit half is
 /// [`get_member_channel_ids`]; its named-only half is the member part of
 /// [`get_readable_named_only_channels`].
@@ -1802,6 +1948,7 @@ pub async fn get_member_channels_read_at(
           AND c.id = ANY(ARRAY(
             SELECT cm.channel_id FROM channel_members cm
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+              AND cm.role::text <> 'writer'
           ))
         "#,
     )
@@ -1958,6 +2105,7 @@ fn named_only_channels_sql(with_named: bool) -> String {
                    SELECT 1 FROM channel_members cm
                    WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
                      AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                     AND cm.role::text <> 'writer'
                  ) AS opt_in
           FROM channels c
           WHERE c.community_id = $1 AND c.id = ANY($3)
@@ -1975,6 +2123,7 @@ fn named_only_channels_sql(with_named: bool) -> String {
             AND c.id = ANY(ARRAY(
               SELECT cm.channel_id FROM channel_members cm
               WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                AND cm.role::text <> 'writer'
             ))
             AND c.deleted_at IS NULL AND NOT {legacy_types}
           UNION ALL
@@ -2100,6 +2249,7 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
     )
     .await?;
     // scope-lint: fleet: the roster reconciler finds large rosters in every community
+    // scope-lint: roster: roster size counts every member, writers included
     let rows = sqlx::query(
         r#"
         WITH large_rosters AS (
@@ -2163,6 +2313,7 @@ async fn get_active_role_tx(
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<Option<String>> {
+    // scope-lint: roster: the role lookup behind the write gate must see writers
     let row = sqlx::query(
         "SELECT role::text AS role FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
@@ -2294,6 +2445,7 @@ pub async fn get_accessible_channels(
         FROM channels c
         LEFT JOIN channel_members cm
             ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
+               AND cm.role::text <> 'writer'
         WHERE c.community_id = $1 AND c.deleted_at IS NULL
           {membership_clause}
           AND (c.channel_type != 'dm' OR cm.hidden_at IS NULL)
@@ -2406,23 +2558,14 @@ async fn get_users_bulk_with_operation(
     }
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
 
-    // scope-lint: manual: users filtered by WHERE community_id = $1; only placeholders are formatted
-    // Build a parameterised IN clause: ($2, $3, ...); $1 is community_id.
-    let placeholders = (2..(pubkeys.len() + 2))
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
+    let rows = sqlx::query(
         "SELECT pubkey, display_name, avatar_url, nip05_handle \
-         FROM users WHERE community_id = $1 AND pubkey IN ({placeholders})"
-    );
-
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(community_id.as_uuid());
-    for pk in pubkeys {
-        q = q.bind(pk);
-    }
-
-    let rows = q.fetch_all(&mut *connection).await?;
+         FROM users WHERE community_id = $1 AND pubkey = ANY($2)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(pubkeys)
+    .fetch_all(&mut *connection)
+    .await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2460,6 +2603,7 @@ pub async fn get_member_count(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: the member count includes writers
     let row = sqlx::query(
         "SELECT COUNT(*) as cnt FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
     )
@@ -2488,20 +2632,16 @@ pub async fn get_member_counts_bulk(
     )
     .await?;
 
-    // scope-lint: manual: channel_members is filtered by WHERE community_id = bound first
-    let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+    // scope-lint: roster: the member counts include writers, as in get_member_count
+    let rows = sqlx::query(
         "SELECT channel_id, COUNT(*) as cnt FROM channel_members \
-         WHERE community_id = ",
-    );
-    qb.push_bind(community_id.as_uuid());
-    qb.push(" AND removed_at IS NULL AND channel_id IN (");
-    let mut sep = qb.separated(", ");
-    for id in channel_ids {
-        sep.push_bind(*id);
-    }
-    qb.push(") GROUP BY channel_id");
-
-    let rows = qb.build().fetch_all(&mut *connection).await?;
+         WHERE community_id = $1 AND removed_at IS NULL AND channel_id = ANY($2) \
+         GROUP BY channel_id",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_ids)
+    .fetch_all(&mut *connection)
+    .await?;
 
     let mut map = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
@@ -2512,9 +2652,11 @@ pub async fn get_member_counts_bulk(
     Ok(map)
 }
 
-/// Get the active role of a pubkey in a channel.
+/// Get the active role of a pubkey in a channel, **including `writer`**.
 ///
-/// Returns `None` if the pubkey is not an active member.
+/// Returns `None` if the pubkey is not an active member. This is write
+/// authority's source: a writer row is active here and nowhere in the read
+/// membership queries above. Do not use `role.is_some()` as "may read".
 pub async fn get_member_role(
     pool: &PgPool,
     community_id: CommunityId,
@@ -2526,6 +2668,7 @@ pub async fn get_member_role(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: roster: the role lookup behind the write gate must see writers
     let row = sqlx::query(
         "SELECT cm.role::text AS role FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
@@ -2630,6 +2773,32 @@ impl Db {
         put_first_member(&self.pool, community_id, channel_id, pubkey).await
     }
 
+    /// Preview agent policies and delegated grants for kind:9000 and kind:9007.
+    /// The write checks them again before committing any membership changes.
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "channel_invite_refusals", system = "postgresql")]
+    pub async fn channel_invite_refusals(
+        &self,
+        scope: Scope,
+        targets: &[Vec<u8>],
+        actor: &[u8],
+    ) -> Result<HashMap<Vec<u8>, &'static str>> {
+        let community = scope.home_key()?;
+        if targets.iter().all(|target| target == actor) {
+            return Ok(HashMap::new());
+        }
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let refusals =
+            channel_invite_refusals(&mut tx, targets, actor, self.nip_fi_community_policy).await?;
+        tx.commit().await?;
+        Ok(refusals)
+    }
+
     /// Stores a kind:9000 `event` and applies its [`put_members`] writes,
     /// with the event's author as the actor, in one transaction (see
     /// [`put_members_with_event`]).
@@ -2644,16 +2813,7 @@ impl Db {
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<MemberPutEventWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
-        put_members_with_event(
-            &self.pool,
-            self.push_enqueue.clone(),
-            community_id,
-            channel_id,
-            event,
-            targets,
-            thread_meta,
-        )
-        .await
+        put_members_with_event(self, community_id, channel_id, event, targets, thread_meta).await
     }
 
     /// Store a signed Solo role command, its membership change, and both
@@ -2868,6 +3028,15 @@ impl Db {
             return Ok((stored, false));
         }
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
+        let actor_may_remove_target = actor_may_remove_target
+            || (pubkey != actor.as_slice()
+                && delegated_channel_removal(
+                    &mut tx,
+                    pubkey,
+                    &actor,
+                    self.nip_fi_community_policy,
+                )
+                .await?);
         remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
         tx.commit().await?;
         Ok((stored, true))
@@ -3517,6 +3686,84 @@ mod postgres_tests {
             users[0].display_name.as_deref(),
             Some("community-a-profile")
         );
+    }
+
+    /// An input list with a repeated key, a key nobody has and a key of
+    /// another community returns one row per matching key.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn get_users_bulk_returns_one_row_per_matching_key() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let other = CommunityId::from_uuid(make_test_community(&pool).await);
+        let (present, elsewhere, missing) = (random_pubkey(), random_pubkey(), random_pubkey());
+        ensure_user(&pool, community, &present)
+            .await
+            .expect("ensure user");
+        ensure_user(&pool, other, &elsewhere)
+            .await
+            .expect("ensure user elsewhere");
+
+        let users = get_users_bulk(
+            &pool,
+            community,
+            &[
+                present.clone(),
+                present.clone(),
+                elsewhere.clone(),
+                missing.clone(),
+            ],
+        )
+        .await
+        .expect("bulk fetch users");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].pubkey, present);
+    }
+
+    /// Counts cover active members of the named channels only: a removed
+    /// member, an unnamed channel, the same channel id in another community
+    /// and a channel with no members are all left out.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn get_member_counts_bulk_counts_active_members_of_named_channels() {
+        let pool = setup_pool().await;
+        let community = make_test_community(&pool).await;
+        let other = make_test_community(&pool).await;
+        let (named, unnamed, empty) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let insert_member = |community: Uuid, channel: Uuid, removed: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO channel_members (community_id, channel_id, pubkey, removed_at) \
+                     VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+                )
+                .bind(community)
+                .bind(channel)
+                .bind(random_pubkey())
+                .bind(removed)
+                .execute(&pool)
+                .await
+                .expect("insert member");
+            }
+        };
+        for (community, channel, removed) in [
+            (community, named, false),
+            (community, named, false),
+            (community, named, true),
+            (community, unnamed, false),
+            (other, named, false),
+        ] {
+            insert_member(community, channel, removed).await;
+        }
+
+        let counts = get_member_counts_bulk(
+            &pool,
+            CommunityId::from_uuid(community),
+            &[named, named, empty],
+        )
+        .await
+        .expect("bulk member counts");
+        assert_eq!(counts, std::collections::HashMap::from([(named, 2)]));
     }
 
     #[tokio::test]
@@ -4268,6 +4515,168 @@ mod postgres_tests {
         assert_eq!(owners, 1, "channel must still have its owner");
     }
 
+    /// A `writer` holds a membership row with write authority only: every
+    /// shared read of "who may read this channel" excludes it, in a private
+    /// channel, while an open channel stays readable to it as to anyone. Only
+    /// an owner or admin grants it, and it may leave but not remove others.
+    ///
+    /// Mutation: drop `AND cm.role::text <> 'writer'` from any read helper
+    /// (`is_member`, `membership_pairs`, `get_accessible_channel_ids`,
+    /// `get_member_channels_read_at`, `get_accessible_channels`) and the
+    /// matching assertion fails.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn writer_has_write_authority_and_no_read_authority() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let member = random_pubkey();
+        let writer = random_pubkey();
+        let outsider = random_pubkey();
+        for pk in [&owner, &member, &writer, &outsider] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let mut channels = Vec::new();
+        for (name, visibility) in [
+            ("writer-private", ChannelVisibility::Private),
+            ("writer-open", ChannelVisibility::Open),
+        ] {
+            let channel = create_test_channel(
+                &pool,
+                community_id,
+                name,
+                ChannelType::Stream,
+                visibility,
+                None,
+                &owner,
+                None,
+            )
+            .await
+            .expect("create channel");
+            add_member(
+                &pool,
+                community,
+                channel.id,
+                &member,
+                MemberRole::Member,
+                Some(&owner),
+            )
+            .await
+            .expect("add member");
+            channels.push(channel.id);
+        }
+        let (private, open) = (channels[0], channels[1]);
+
+        // Granting: a member cannot, an owner can.
+        let err = add_member(
+            &pool,
+            community,
+            private,
+            &writer,
+            MemberRole::Writer,
+            Some(&member),
+        )
+        .await
+        .expect_err("a member must not grant writer");
+        assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+        for channel in [private, open] {
+            let added = add_member(
+                &pool,
+                community,
+                channel,
+                &writer,
+                MemberRole::Writer,
+                Some(&owner),
+            )
+            .await
+            .expect("an owner grants writer");
+            assert_eq!(added.role, "writer");
+        }
+
+        // Write authority is the role row.
+        for channel in [private, open] {
+            assert_eq!(
+                get_member_role(&pool, community, channel, &writer)
+                    .await
+                    .expect("role")
+                    .as_deref(),
+                Some("writer")
+            );
+        }
+
+        // Read authority: none from the membership, in every shared read.
+        for channel in [private, open] {
+            assert!(
+                !is_member(&pool, community, channel, &writer)
+                    .await
+                    .expect("is_member"),
+                "a writer is not a reader of {channel}"
+            );
+        }
+        let pairs = membership_pairs(
+            &pool,
+            community,
+            &[private, open],
+            &[writer.clone(), member.clone()],
+        )
+        .await
+        .expect("pairs");
+        assert!(pairs.iter().all(|(_, pk)| pk != &writer), "{pairs:?}");
+        assert_eq!(pairs.len(), 2, "the member keeps both: {pairs:?}");
+
+        let accessible = get_accessible_channel_ids(&pool, community, &writer)
+            .await
+            .expect("accessible ids");
+        assert!(!accessible.contains(&private), "private stays unreadable");
+        assert!(accessible.contains(&open), "an open channel stays readable");
+        let member_channels = get_member_channels_read_at(&pool, community, &writer)
+            .await
+            .expect("member channels");
+        assert!(
+            member_channels.value.implicit.is_empty(),
+            "a writer is a reader of nothing through membership: {:?}",
+            member_channels.value
+        );
+        let listed = get_accessible_channels(&pool, community, &writer, None, None)
+            .await
+            .expect("accessible channels");
+        let listed: Vec<Uuid> = listed.iter().map(|c| c.channel.id).collect();
+        assert!(!listed.contains(&private), "{listed:?}");
+        assert!(listed.contains(&open), "{listed:?}");
+        let listed = get_accessible_channels(&pool, community, &writer, None, Some(true))
+            .await
+            .expect("member-only channels");
+        assert!(listed.is_empty(), "member-only is a read: {listed:?}");
+        let snapshot = get_active_membership_ids_read_at(&pool, community, &writer, 100)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.value.is_empty(), "{:?}", snapshot.value);
+
+        // The member and the outsider are unchanged by the writer's presence.
+        assert!(is_member(&pool, community, private, &member).await.unwrap());
+        assert!(!is_member(&pool, community, private, &outsider)
+            .await
+            .unwrap());
+
+        // A writer cannot remove another member, but can leave.
+        let err = remove_member(&pool, community, private, &member, &writer)
+            .await
+            .expect_err("a writer must not remove others");
+        assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+        remove_member(&pool, community, private, &writer, &writer)
+            .await
+            .expect("a writer may leave");
+        assert_eq!(
+            get_member_role(&pool, community, private, &writer)
+                .await
+                .expect("role"),
+            None
+        );
+    }
+
     /// A member may promote a guest to member, as they may add a new member.
     /// They still cannot grant an elevated role, and a guest or non-member
     /// cannot promote anyone.
@@ -4556,12 +4965,14 @@ mod postgres_tests {
             }
         };
 
+        let db = Db::from_pool(pool.clone());
+        let scope = Scope::Channel(community, channel.id);
         // A non-member may not add anyone to a private channel.
         let refused = event(&outsider);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &refused, &targets, None)
-                .await
-                .expect("refused write");
+        let write = db
+            .put_members_with_event(scope.clone(), &refused, &targets, None)
+            .await
+            .expect("refused write");
         assert!(
             matches!(&write, MemberPutEventWrite::Refused(errors)
                 if matches!(errors.as_slice(), [DbError::AccessDenied(_)])),
@@ -4576,10 +4987,10 @@ mod postgres_tests {
         );
 
         let added = event(&owner);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("applied write");
+        let write = db
+            .put_members_with_event(scope.clone(), &added, &targets, None)
+            .await
+            .expect("applied write");
         let MemberPutEventWrite::Applied { results, .. } = write else {
             panic!("expected the event to apply");
         };
@@ -4591,10 +5002,10 @@ mod postgres_tests {
         remove_member(&pool, community, channel.id, &person, &owner_pk)
             .await
             .expect("remove person");
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("duplicate write");
+        let write = db
+            .put_members_with_event(scope, &added, &targets, None)
+            .await
+            .expect("duplicate write");
         assert!(matches!(write, MemberPutEventWrite::Duplicate(_)));
         assert_eq!(
             get_member_role(&pool, community, channel.id, &person)
@@ -4940,8 +5351,15 @@ mod postgres_tests {
                     pubkey: &invitee,
                     requested: None,
                 }];
-                put_members_with_event(&add_pool, None, community, channel_id, &add, &targets, None)
-                    .await
+                put_members_with_event(
+                    &Db::from_pool(add_pool),
+                    community,
+                    channel_id,
+                    &add,
+                    &targets,
+                    None,
+                )
+                .await
             }
         });
         crate::test_support::wait_for_lock_wait(&pool, "put-members-event-archive-race").await;

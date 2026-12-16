@@ -36,14 +36,14 @@ where
 {
     // Install ring as the process-level rustls CryptoProvider. Required because the
     // release workflow builds all binaries in one cargo invocation, which unifies
-    // features across the workspace and enables *both* ring (from buzz-acp/buzz-dev-mcp)
+    // features across the workspace and enables *both* ring (from buzz-relay)
     // and aws-lc-rs (from reqwest's rustls feature via hyper-rustls). With both on,
     // rustls cannot auto-select a provider, and any code that reaches
     // ClientConfig::builder() — specifically the WSS path in publish_ephemeral_event
-    // used by `agents draft-create`, `agents draft-update`, and `users set-presence`
-    // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: when
-    // buzz-dev-mcp delegates to run_from_args, it has already installed ring; the
-    // double-install returns Err and is harmless.
+    // used by `users set-presence`
+    // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: an
+    // embedding caller may have installed ring already; the double-install
+    // returns Err and is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = match parse_args(args) {
@@ -283,7 +283,7 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Draft owner-reviewed agent creation and updates
+    /// Archive, unarchive, and list archived agent identities
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Send, read, search, and manage messages
@@ -552,59 +552,19 @@ async fn run_auth(_: AuthCmd, _: Option<&str>) -> Result<(), CliError> {
     ))
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum RespondToArg {
-    #[value(name = "owner-only")]
-    OwnerOnly,
-    #[value(name = "anyone")]
-    Anyone,
-}
-
-impl RespondToArg {
-    fn to_wire(self) -> String {
-        match self {
-            Self::OwnerOnly => "owner-only",
-            Self::Anyone => "anyone",
-        }
-        .to_string()
-    }
-}
-
 #[derive(Subcommand)]
 pub enum AgentsCmd {
-    /// Open a prefilled create-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftCreate {
-        /// Current channel UUID; the new agent is added here after save
-        #[arg(long)]
-        channel: String,
-        /// Proposed agent name
-        #[arg(long)]
-        display_name: String,
-        /// Proposed instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
-    /// Open a prefilled edit-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftUpdate {
-        /// Current channel UUID
-        #[arg(long)]
-        channel: String,
-        /// Current name of the personal agent to update
-        #[arg(long)]
-        agent_name: String,
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Replacement instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: Option<String>,
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_enum)]
-        respond_to: Option<RespondToArg>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
     /// Submit a NIP-IA archive request for an identity (kind 9035)
     #[command(
@@ -705,7 +665,7 @@ pub enum MessagesCmd {
         /// Attach file(s) — uploads and includes as imeta tags
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Pubkey to mention (hex or npub; repeatable). Supplying any explicit identity permits unresolved or ambiguous @Name text as presentation-only; uniquely resolved member names still notify.
+        /// Pubkey to mention (hex or npub; repeatable). Write each recipient's tag in the text as `@username` (or the name `users get` shows): send refuses an @name that wouldn't show as their tag, and an untagged recipient beside an @name that matches no one or several members.
         #[arg(long = "mention")]
         mentions: Vec<String>,
     },
@@ -1200,8 +1160,17 @@ pub enum ChannelsCmd {
         /// File with one member pubkey per line (`-` reads stdin)
         #[arg(long)]
         pubkeys_file: Option<String>,
-        /// Role for everyone added (owner, admin, member, guest, bot); also
-        /// changes the role of people who are already members
+        /// Role for everyone added (owner, admin, member, guest, bot, writer);
+        /// also changes the role of people who are already members. `writer`
+        /// can post, reply and react in the channel but cannot read it; only
+        /// owners and admins grant it. A writer's key reads nothing, so in a
+        /// private channel every command that reads first fails for it:
+        /// `messages send` with an `@` in the text, `--mention` or
+        /// `--reply-to` (each reads the member list or the parent event),
+        /// `messages edit`, `messages delete` and `reactions remove`
+        /// (each looks up an event), and `reactions add` sends no `p` tag for
+        /// the target's author. A plain `messages send` works. See the
+        /// Writer role section of NOSTR.md.
         #[arg(long)]
         role: Option<String>,
     },
@@ -2943,6 +2912,10 @@ pub(crate) async fn connect(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    if let Cmd::Agents(AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. }) = cli.command
+    {
+        return Err(commands::agents::retired_draft());
+    }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {

@@ -120,7 +120,13 @@ async fn historical_claim_protects_shared_file_and_bad_claim_aborts_before_delet
         };
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            run_handler(&db, &media, ALICE, true, &mut Vec::new()),
+            run_handler(
+                &db,
+                &HandlerStorage::new(Some(&media)),
+                ALICE,
+                true,
+                &mut Vec::new(),
+            ),
         )
         .await;
         let _ = stop.send(());

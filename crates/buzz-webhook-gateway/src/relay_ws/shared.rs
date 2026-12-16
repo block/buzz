@@ -83,10 +83,13 @@ impl SharedSockets {
         tokio::spawn(async move {
             let connection = custodian.connect(key.0.as_str(), key.1).await;
             drop(custodian);
-            if let Ok(connection) = connection {
-                ready.send_replace(true);
-                // Dropping the receiver signals every reader and outstanding publisher.
-                let _ = serve(connection, &mut pending).await;
+            match connection {
+                Ok(connection) => {
+                    ready.send_replace(true);
+                    // Dropping the receiver signals every reader and outstanding publisher.
+                    let _ = serve(connection, &mut pending).await;
+                }
+                Err(error) => warn_connect_failure(&error),
             }
             drop(pending);
             drop(ready);
@@ -109,6 +112,25 @@ impl SharedSockets {
     }
 }
 
+fn warn_connect_failure(error: &WsClientError) {
+    let upgrade_status = error.upgrade_rejection().map(|(status, _)| status);
+    let reason = match error {
+        WsClientError::WebSocket(_) if upgrade_status.is_some() => "upgrade_rejected",
+        WsClientError::WebSocket(_) => "websocket",
+        WsClientError::Json(_) => "invalid_json",
+        WsClientError::EventBuilder(_) => "event_builder",
+        WsClientError::Url(_) => "invalid_url",
+        WsClientError::Timeout => "timeout",
+        WsClientError::ConnectionClosed => "connection_closed",
+        WsClientError::PolicyClose(_) => "policy_close",
+        WsClientError::UnexpectedMessage(_) => "unexpected_message",
+        WsClientError::AuthFailed(_) => "authentication",
+        WsClientError::EventRejected(_) => "event_rejected",
+        WsClientError::NoAuthChallenge => "missing_auth_challenge",
+    };
+    tracing::warn!(reason, upgrade_status, "relay WebSocket connection failed");
+}
+
 /// A caller's view of the shared socket. Dropping it closes its subscriptions.
 pub(crate) struct SharedSession {
     commands: mpsc::Sender<Command>,
@@ -125,6 +147,7 @@ struct Route {
 
 enum Command {
     Request {
+        verb: &'static str,
         wire: String,
         route: Route,
         filters: Vec<Value>,
@@ -176,12 +199,26 @@ impl SharedSession {
     }
 
     pub(super) fn request(&mut self, id: &str, filters: Vec<Value>) -> Result<(), WsClientError> {
+        self.route_request("REQ", id, filters)
+    }
+
+    pub(crate) fn count(&mut self, id: &str, filter: Value) -> Result<(), WsClientError> {
+        self.route_request("COUNT", id, vec![filter])
+    }
+
+    fn route_request(
+        &mut self,
+        verb: &'static str,
+        id: &str,
+        filters: Vec<Value>,
+    ) -> Result<(), WsClientError> {
         let wire = self
             .ids
             .entry(id.to_owned())
             .or_insert_with(|| Uuid::new_v4().to_string())
             .clone();
         self.queue(Command::Request {
+            verb,
             wire,
             route: Route {
                 name: id.to_owned(),
@@ -199,7 +236,7 @@ impl SharedSession {
         Ok(())
     }
 
-    pub(super) async fn next(&mut self) -> Result<RelayMessage, WsClientError> {
+    pub(crate) async fn next(&mut self) -> Result<RelayMessage, WsClientError> {
         tokio::select! {
             biased;
             _ = self.commands.closed() => Err(WsClientError::ConnectionClosed),
@@ -249,6 +286,7 @@ impl Pending {
         }
         match command {
             Command::Request {
+                verb,
                 wire,
                 route,
                 filters,
@@ -260,7 +298,7 @@ impl Pending {
                     };
                     return route.deliver(closed);
                 }
-                let mut frame = vec![json!("REQ"), json!(wire)];
+                let mut frame = vec![json!(verb), json!(wire)];
                 frame.extend(filters);
                 self.routes.insert(wire, route);
                 send(connection, Value::Array(frame)).await
@@ -286,6 +324,14 @@ impl Pending {
             RelayMessage::Ok(ok) => {
                 if let Some((_, receipt)) = self.receipts.remove(&ok.event_id) {
                     let _ = receipt.reply.send(ok.clone());
+                }
+            }
+            RelayMessage::Count {
+                subscription_id, ..
+            } => {
+                if let Some(route) = self.routes.remove(subscription_id) {
+                    subscription_id.clone_from(&route.name);
+                    route.deliver(message)?;
                 }
             }
             RelayMessage::Event {

@@ -86,19 +86,25 @@ impl Seed {
         .expect("insert mention");
     }
 
+    /// Reports the row in its own channel, or in the home channel (the nil
+    /// UUID) when it has none, as the relay's writer does.
     async fn report(&self, pool: &PgPool, id: &[u8]) {
-        sqlx::query(
-            "INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey, \
-                                             target_kind, target_event_id, report_type) \
-             VALUES ($1, $2, $3, 'event', $4, 'other')",
+        let inserted = sqlx::query(
+            "INSERT INTO moderation_reports (community_id, channel_id, report_event_id, \
+                                             reporter_pubkey, target_kind, target_event_id, \
+                                             report_type) \
+             SELECT $1, COALESCE(e.channel_id, $5), $2, $3, 'event', $4, 'other' \
+             FROM events e WHERE e.community_id = $1 AND e.id = $4",
         )
         .bind(self.community)
         .bind([0x77u8; 32].as_slice())
         .bind(USER.as_slice())
         .bind(id)
+        .bind(Uuid::nil())
         .execute(pool)
         .await
         .expect("insert report");
+        assert_eq!(inserted.rows_affected(), 1, "the reported row must exist");
     }
 
     async fn ids(&self, pool: &PgPool) -> Vec<Vec<u8>> {

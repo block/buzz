@@ -59,6 +59,7 @@ async fn fixture() -> Fixture {
                 stage: "delete_owned_community".into(),
                 community: Some(*community.as_uuid()),
                 inputs: json!({"target": target, "community": item}),
+                warning: None,
             }))
         })
         .await

@@ -124,6 +124,26 @@ async fn media_discovery_and_sharing_use_indexes_without_current_membership() {
             "missing {expected}: {plan}"
         );
     }
+    let explain = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {COMMUNITIES_SQL}");
+    let hashes: Vec<_> = actual.iter().map(|(hash, _)| hash.clone()).collect();
+    let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+        .bind(&hashes)
+        .bind("")
+        .bind(uuid::Uuid::nil())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    indexes.clear();
+    inspect(&plan[0]["Plan"], &mut indexes);
+    for expected in [
+        "idx_media_uploaders_hash_actor",
+        "idx_audit_media_hash_actor",
+    ] {
+        assert!(
+            indexes.iter().any(|index| index == expected),
+            "missing {expected}: {plan}"
+        );
+    }
     // Exercise inline creation on a populated table and verification of the
     // already-built indexes. A wrong prebuild must fail, not be accepted by name.
     let migration = include_str!("../../../../../migrations/0092_media_evidence_indexes.sql");

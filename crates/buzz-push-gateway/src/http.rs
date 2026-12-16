@@ -329,12 +329,12 @@ async fn enroll(State(s): State<AppState>, body: Bytes) -> Response {
         Some(v) => v,
         None => return error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
-    let verified = match verify_enrollment_attestation(&s, &r, signed.as_bytes()) {
+    let verified = match verify_enrollment_attestation(&s, &r, signed.as_bytes(), now) {
         Ok(value) => value,
         Err(response) => return response,
     };
     let fingerprint = endpoint_fingerprint(platform, &token);
-    match s
+    let existing = match s
         .authority
         .matching_installation(
             &verified.key_id,
@@ -345,7 +345,22 @@ async fn enroll(State(s): State<AppState>, body: Bytes) -> Response {
         )
         .await
     {
-        Ok(Some(existing)) if existing.app_attest_public_key == verified.public_key => {
+        Ok(existing) => existing,
+        Err(e) => return authority_error(e),
+    };
+    // A client replays its exact committed request until it learns the
+    // outcome, possibly after the attestation certificate has expired. An
+    // expired proof still holds as of its expiry, so it may recover the
+    // installation that request committed, and nothing else.
+    match (existing, verified.expired_at) {
+        (Some(existing), expired_at) if existing.app_attest_public_key == verified.public_key => {
+            if let Some(expired_at) = expired_at {
+                tracing::info!(
+                    expired_at,
+                    now,
+                    "Enrollment replay recovered its installation after the App Attest certificate expired"
+                );
+            }
             return (
                 StatusCode::CREATED,
                 Json(InstallationEnrollResponse {
@@ -356,9 +371,19 @@ async fn enroll(State(s): State<AppState>, body: Bytes) -> Response {
             )
                 .into_response();
         }
-        Ok(Some(_)) => return installation_conflict(),
-        Ok(None) => {}
-        Err(e) => return authority_error(e),
+        (_, Some(expired_at)) => {
+            tracing::warn!(
+                operation = "attestation",
+                reason = "certificate",
+                detail = %format_args!(
+                    "certificate expired at {expired_at} (now {now}) and no committed installation matches"
+                ),
+                "App Attest verification rejected"
+            );
+            return error(StatusCode::UNAUTHORIZED, "invalid_attestation");
+        }
+        (Some(_), None) => return installation_conflict(),
+        (None, None) => {}
     }
     let ciphertext = match s.token_keyring.seal(&token) {
         Ok(v) => v,
@@ -402,6 +427,9 @@ async fn enroll(State(s): State<AppState>, body: Bytes) -> Response {
 struct VerifiedKey {
     key_id: Vec<u8>,
     public_key: Vec<u8>,
+    /// Set when the proof held only as of this moment (an expired App Attest
+    /// certificate); such a proof may only recover a committed installation.
+    expired_at: Option<i64>,
 }
 
 /// Verify the enrollment's one attestation against the exact transcript.
@@ -414,6 +442,7 @@ fn verify_enrollment_attestation(
     s: &AppState,
     r: &InstallationEnrollRequest,
     transcript: &[u8],
+    now: i64,
 ) -> Result<VerifiedKey, Response> {
     let rejected = || error(StatusCode::UNAUTHORIZED, "invalid_attestation");
     if let Some(attestation) = &r.attestation {
@@ -421,11 +450,12 @@ fn verify_enrollment_attestation(
         let verified = s
             .application
             .app_attest
-            .verify_attestation(attestation, key_id, transcript)
+            .verify_attestation(attestation, key_id, transcript, now)
             .map_err(|_| rejected())?;
         return Ok(VerifiedKey {
             key_id: verified.key_id,
             public_key: verified.public_key,
+            expired_at: verified.expired_at,
         });
     }
     let android = s.application.android.as_ref().ok_or_else(rejected)?;
@@ -451,6 +481,7 @@ fn verify_enrollment_attestation(
     .then(|| VerifiedKey {
         key_id: Sha256::digest(&proven.public_key).to_vec(),
         public_key: proven.public_key,
+        expired_at: None,
     })
     .ok_or_else(rejected)
 }
@@ -1409,3 +1440,6 @@ mod transcript_vector_tests {
 #[cfg(test)]
 #[path = "http_android_tests.rs"]
 mod android_tests;
+#[cfg(test)]
+#[path = "http_ios_tests.rs"]
+mod ios_tests;

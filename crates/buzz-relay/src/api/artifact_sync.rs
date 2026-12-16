@@ -44,6 +44,8 @@ struct Token {
     reader: String,
     query: String,
     at: DateTime<Utc>,
+    // Community access stamp. This relay never moves it, but an older relay
+    // moves it on a channel access change, so a moved stamp still resets.
     policy: DateTime<Utc>,
     since: Option<DateTime<Utc>>,
     position: Option<Position>,
@@ -226,6 +228,9 @@ async fn execute(
         if previous.at < now - Duration::days(CHECKPOINT_DAYS) {
             return Err(reset("checkpoint_expired"));
         }
+        // An older relay records a channel access change only in this stamp,
+        // without the channel rows that replay or remove it. This check can go
+        // once no relay that moves the stamp writes channel settings.
         if previous.policy != policy {
             return Err(reset("policy_changed"));
         }

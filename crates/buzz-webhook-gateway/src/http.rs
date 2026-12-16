@@ -2,16 +2,18 @@
 use crate::config::RelayScheme;
 use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
-use crate::store::Store;
+use crate::store::{Provider, Store};
 use axum::{
-    extract::State,
+    extract::{MatchedPath, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::get,
-    Router,
+    Extension, Router,
 };
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -36,11 +38,21 @@ pub struct AppState {
     pub public_scheme: RelayScheme,
     /// Configured public intake hostname.
     pub public_host: Option<Arc<str>>,
+    /// Provider-specific public intake hostnames.
+    pub provider_hosts: Arc<HashMap<String, String>>,
 }
 
 impl AppState {
-    pub(crate) fn delivery_host<'a>(&'a self, community_host: &'a str) -> &'a str {
-        self.public_host.as_deref().unwrap_or(community_host)
+    pub(crate) fn delivery_host<'a>(
+        &'a self,
+        provider: Provider,
+        community_host: &'a str,
+    ) -> &'a str {
+        self.provider_hosts
+            .get(provider.as_str())
+            .map(String::as_str)
+            .or(self.public_host.as_deref())
+            .unwrap_or(community_host)
     }
 }
 
@@ -53,8 +65,50 @@ pub struct IntakeLimits {
     pub timestamp_tolerance_seconds: i64,
 }
 
+#[derive(Clone, Copy)]
+struct ErrorCode(&'static str);
+
 pub(crate) fn error(status: StatusCode, code: &'static str) -> Response {
-    (status, Json(serde_json::json!({ "error": code }))).into_response()
+    error_with_details(status, code, serde_json::json!({}))
+}
+
+pub(crate) fn error_with_details(
+    status: StatusCode,
+    code: &'static str,
+    mut details: serde_json::Value,
+) -> Response {
+    details["error"] = code.into();
+    (status, Extension(ErrorCode(code)), Json(details)).into_response()
+}
+
+async fn log_http_error(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let request_id = request.headers().get("x-request-id").cloned();
+    let response = next.run(request).await;
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        // Use the route template even when a path segment or query contains a secret.
+        let route = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+        let request_id = request_id
+            .as_ref()
+            .and_then(|id| id.to_str().ok())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
+        let error_code = response.extensions().get::<ErrorCode>().map(|code| code.0);
+        let status = status.as_u16();
+        if status >= 500 {
+            tracing::error!(%method, route, status, error_code, request_id, "webhook gateway HTTP request failed");
+        } else {
+            tracing::warn!(%method, route, status, error_code, request_id, "webhook gateway HTTP request failed");
+        }
+    }
+    response
 }
 
 async fn live() -> Json<serde_json::Value> {
@@ -84,7 +138,8 @@ pub fn router(state: AppState) -> Router {
     if state.user_management.is_some() {
         app = app.merge(crate::management::user::routes());
     }
-    app.with_state(state)
+    app.layer(middleware::from_fn(log_http_error))
+        .with_state(state)
 }
 
 /// Build the private router for health probes and Prometheus scrapes.
@@ -94,6 +149,7 @@ pub fn private_router(state: AppState, handle: PrometheusHandle) -> Router {
         .route("/_readiness", get(ready))
         .with_state(state)
         .route("/metrics", get(scrape_metrics).with_state(handle))
+        .layer(middleware::from_fn(log_http_error))
 }
 
 async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
@@ -153,6 +209,7 @@ mod tests {
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
             public_host: None,
+            provider_hosts: Default::default(),
         };
         let public = router(state.clone());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -184,11 +241,8 @@ mod tests {
             json!({"error":"not_ready"})
         );
     }
-    #[tokio::test]
-    async fn private_router_reports_draining_and_rejects_intake() {
-        let draining = CancellationToken::new();
-        draining.cancel();
-        let state = AppState {
+    fn memory_state() -> AppState {
+        AppState {
             store: Arc::new(crate::store::MemoryStore::default()),
             secrets: Arc::new(
                 SecretKeyring::new(vec![
@@ -203,10 +257,17 @@ mod tests {
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),
             now: Utc::now,
-            draining,
+            draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
             public_host: None,
-        };
+            provider_hosts: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn private_router_reports_draining_and_rejects_intake() {
+        let state = memory_state();
+        state.draining.cancel();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let private = private_router(state, recorder.handle());
         assert_eq!(

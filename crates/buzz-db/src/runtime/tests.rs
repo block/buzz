@@ -1004,6 +1004,30 @@ fn channel_cursor_predicate_is_not_budget_gated() {
     ));
 }
 
+/// Channel-less rows store the home id, and a home row skips the application
+/// floor check, so a read pinned to the home id is no covered-read proof.
+#[test]
+fn a_home_id_pin_is_no_covered_read_proof() {
+    let cursor = Some((chrono::Utc::now(), vec![1u8; 32]));
+    assert!(matches!(
+        RoutePredicate::from_channel_cursor(HOME_CHANNEL_ID, &cursor),
+        RoutePredicate::Bounded
+    ));
+
+    let mut q = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+    q.until = Some(chrono::Utc::now());
+    q.channel_id = Some(HOME_CHANNEL_ID);
+    assert!(matches!(
+        RoutePredicate::for_query(&q, true),
+        RoutePredicate::Bounded
+    ));
+    q.channel_id = Some(Uuid::new_v4());
+    assert!(matches!(
+        RoutePredicate::for_query(&q, true),
+        RoutePredicate::BoundedOrCovered { .. }
+    ));
+}
+
 /// D5 wiring: `read_pool_stats().max` must be the READER pool's own
 /// ceiling, not the writer's — `buzz_db_read_pool_active / _max` is the
 /// operator's utilisation signal and inheriting the writer's max hides
@@ -2011,6 +2035,7 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
         mode: crate::search::SearchMode::FullText,
         sort: crate::search::SearchSort::Newest,
         from: None,
+        has: Vec::new(),
     };
     let reader = crate::git_visibility::Reader {
         pubkey: owner.public_key().to_bytes(),
@@ -2033,6 +2058,53 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
     assert_eq!(
         hydrated[0].event.id, repo.id,
         "positive Git hydration control"
+    );
+    // A writer of the bound channel is shown none of its Git metadata.
+    let set_role = |role: &'static str| {
+        let pools = [writer.clone(), replica.clone()];
+        async move {
+            for pool in pools {
+                sqlx::query("UPDATE channel_members SET role = $3::member_role WHERE community_id=$1 AND channel_id=$2")
+                    .bind(community.as_uuid())
+                    .bind(channel)
+                    .bind(role)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    set_role("writer").await;
+    assert!(
+        search
+            .hydrate_git_visible(Scope::Community(community), &hit_key, reader.clone())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a writer reads no Git metadata of its channel"
+    );
+    // Nor is it sent that metadata live.
+    let live = Db::from_pools(writer.clone(), replica.clone());
+    let stored = buzz_core::StoredEvent::new(repo.clone(), None);
+    let recipient = || crate::git_visibility::Recipient {
+        id: Uuid::nil(),
+        pubkey: owner.public_key().to_bytes(),
+        channel_ids: None,
+    };
+    assert!(
+        live.git_metadata_recipients(community, &stored, &[recipient()])
+            .await
+            .unwrap()
+            .is_empty(),
+        "a writer receives no Git metadata of its channel"
+    );
+    set_role("owner").await;
+    assert_eq!(
+        live.git_metadata_recipients(community, &stored, &[recipient()])
+            .await
+            .unwrap(),
+        [Uuid::nil()],
+        "positive live Git delivery control"
     );
     sqlx::query(
         "UPDATE channel_members SET removed_at = now() WHERE community_id=$1 AND channel_id=$2",
@@ -4301,6 +4373,9 @@ mod auto_join_index_postgres_tests;
 #[cfg(unix)]
 #[path = "tests/superseded_relay_lists_postgres_tests.rs"]
 mod superseded_relay_lists_postgres_tests;
+
+#[path = "tests/moderation_not_null_postgres_tests.rs"]
+mod moderation_not_null_postgres_tests;
 
 #[path = "tests/reader_pool_postgres_tests.rs"]
 mod reader_pool_postgres_tests;

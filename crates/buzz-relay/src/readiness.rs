@@ -54,23 +54,27 @@ const DEPENDENCY_SAMPLE_STALE_AFTER: Duration = DEPENDENCY_SAMPLE_INTERVAL.satur
 /// Readiness answers a local lifecycle question, so this set cannot grow with
 /// the number of shared dependencies the relay talks to.
 #[cfg(test)]
-pub(crate) const READINESS_REASON_LABELS: [&str; 2] = ["ready", "shutting_down"];
+pub(crate) const READINESS_REASON_LABELS: [&str; 3] =
+    ["ready", "shutting_down", "backfills_incomplete"];
 
 /// Maximum raw Prometheus series emitted by readiness and its dependency
 /// diagnostics for one pod.
 ///
-/// - 2 probe reasons
+/// - 3 probe reasons
 /// - 11 valid dependency/outcome pairs (Postgres 5, Redis 3, catalog 3)
 /// - 4 histograms x (15 configured buckets + `+Inf` + count + sum) = 72
 /// - 2 readiness gauges (overall lifecycle + completion epoch)
 #[cfg(test)]
-pub(crate) const READINESS_RAW_SERIES_PER_POD: usize = 2 + 11 + (4 * 18) + 1 + 1;
+pub(crate) const READINESS_RAW_SERIES_PER_POD: usize = 3 + 11 + (4 * 18) + 1 + 1;
 
 /// Terminal outcome of one readiness probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadinessReason {
     Ready,
     ShuttingDown,
+    /// A required automatic backfill has not completed. See
+    /// `docs/data-backfills.md`.
+    BackfillsIncomplete,
 }
 
 impl ReadinessReason {
@@ -78,6 +82,7 @@ impl ReadinessReason {
         match self {
             Self::Ready => "ready",
             Self::ShuttingDown => "shutting_down",
+            Self::BackfillsIncomplete => "backfills_incomplete",
         }
     }
 
@@ -847,7 +852,7 @@ mod tests {
             .map(DeletionCatalogOutcome::label),
             ["success", "operation_timeout", "operation_error"]
         );
-        assert_eq!(READINESS_RAW_SERIES_PER_POD, 87);
+        assert_eq!(READINESS_RAW_SERIES_PER_POD, 88);
     }
 
     #[test]
@@ -1574,7 +1579,12 @@ mod tests {
     #[test]
     fn readiness_reason_labels_are_the_closed_lifecycle_set() {
         assert_eq!(
-            [ReadinessReason::Ready, ReadinessReason::ShuttingDown].map(ReadinessReason::label),
+            [
+                ReadinessReason::Ready,
+                ReadinessReason::ShuttingDown,
+                ReadinessReason::BackfillsIncomplete,
+            ]
+            .map(ReadinessReason::label),
             READINESS_REASON_LABELS
         );
     }

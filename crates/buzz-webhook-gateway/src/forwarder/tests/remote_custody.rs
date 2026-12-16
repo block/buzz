@@ -58,6 +58,8 @@ async fn auth(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Va
 #[allow(clippy::result_large_err)]
 #[tokio::test]
 async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
+    const COMMUNITY: &str = "example.org";
+    const RELAY_ORIGIN: &str = "wss://example.org/";
     let agent = Keys::generate();
     let author = agent.public_key();
     let registration = Registration {
@@ -65,14 +67,14 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         owner: Keys::generate().public_key(),
         secret: Some(vec![1]),
     };
-    let (store, key) = seed_message("localhost", Some(registration), Some(CARD)).await;
+    let (store, key) = seed_message(COMMUNITY, Some(registration), Some(CARD)).await;
     let (custody, relay) = tokio::try_join!(
         TcpListener::bind("127.0.0.1:0"),
         TcpListener::bind("127.0.0.1:0")
     )
     .unwrap();
     let base = Url::parse(&format!("http://{}/", custody.local_addr().unwrap())).unwrap();
-    let port = relay.local_addr().unwrap().port();
+    let relay_addr = relay.local_addr().unwrap().to_string().parse().unwrap();
     let signs = Arc::new(AtomicUsize::new(0));
     let assertions = Arc::new(AtomicUsize::new(0));
     let issued = assertions.clone();
@@ -81,7 +83,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         .route(
             "/sign-relay-auth",
             post(move |state, Json(request): Json<Value>| async move {
-                assert_eq!(request["community_url"], format!("wss://localhost:{port}/"));
+                assert_eq!(request["community_url"], RELAY_ORIGIN);
                 auth(state, Json(request)).await
             }),
         )
@@ -91,7 +93,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
                 let n = issued.fetch_add(1, Ordering::SeqCst);
                 async move {
                     assert_eq!(request["agent_pubkey"], author.to_hex());
-                    assert_eq!(request["community_url"], format!("wss://localhost:{port}/"));
+                    assert_eq!(request["community_url"], RELAY_ORIGIN);
                     Json(json!({"assertion":format!("token-{n}")}))
                 }
             }),
@@ -109,6 +111,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
             let (stream, _) = relay.accept().await.unwrap();
             let mut ws =
                 tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
+                    assert_eq!(req.headers()["host"], COMMUNITY);
                     assert_eq!(
                         req.headers()["nostr-federated-identity"],
                         format!("Bearer token-{attempt}")
@@ -130,7 +133,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
             assert!(proof
                 .tags
                 .iter()
-                .any(|tag| tag.as_slice() == ["relay", &format!("wss://localhost:{port}/")]));
+                .any(|tag| tag.as_slice() == ["relay", RELAY_ORIGIN]));
             assert!(proof
                 .tags
                 .iter()
@@ -161,14 +164,11 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         }
         events
     });
-    let signer = GatewayKeySigner::configured(
-        None,
-        Some(
-            RemoteSigner::new(base, true)
-                .unwrap()
-                .with_auth_scheme(Some(RelayScheme::Https)),
-        ),
-    );
+    let remote = RemoteSigner::new(base, true)
+        .unwrap()
+        .with_auth_scheme(Some(RelayScheme::Https))
+        .with_relay_ws_connect_addr(Some(relay_addr));
+    let signer = GatewayKeySigner::configured(None, Some(remote));
     let mut worker = forwarder(
         store.clone(),
         FakeRelay::new(vec![]),
@@ -176,7 +176,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         one_second_later,
     );
     worker.client = Arc::new(crate::relay_client::NetworkRelayClient::new().unwrap());
-    worker.scheme = RelayScheme::HttpOnPort(port.try_into().unwrap());
+    worker.scheme = RelayScheme::Http;
     assert_eq!(worker.run_once().await.unwrap(), 1);
     let queued = store.message(&key).unwrap();
     assert_eq!(queued.state, DeliveryState::Queued);
@@ -359,4 +359,33 @@ async fn default_custody_receives_original_origin() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     peer.await.unwrap();
     server.abort();
+}
+
+/// A custodian that offers several encodings picks one from `Accept`.
+#[tokio::test]
+async fn custody_requests_ask_for_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let accepted = Arc::new(Mutex::new(None));
+    let seen = accepted.clone();
+    let api = Router::new().route(
+        "/relay-assertion",
+        post(move |headers: axum::http::HeaderMap| async move {
+            *seen.lock().unwrap() = headers.get(axum::http::header::ACCEPT).cloned();
+            StatusCode::SERVICE_UNAVAILABLE
+        }),
+    );
+    let custody = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+    let session = RemoteSigner::new(base, true)
+        .unwrap()
+        .session("wss://example.org", Keys::generate().public_key())
+        .await;
+
+    assert!(session.is_err());
+    assert_eq!(
+        accepted.lock().unwrap().as_ref().unwrap(),
+        "application/json"
+    );
+    custody.abort();
 }

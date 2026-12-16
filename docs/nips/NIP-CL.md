@@ -468,6 +468,9 @@ There is one entry per active membership in the requested type set:
 
 - Roles retain `owner`, `admin`, `member`, `bot`, and `guest`. A guest remains
   read-only under existing send-time policy; membership is not a write grant.
+  A membership with the write-only role `writer` carries no read authority and
+  MUST NOT appear: the projection is a read, and a writer reads no channel
+  through its membership.
 - Open, private, unlisted and explicitly requested system memberships are
   included. Open channels where the viewer is not a member are excluded.
 - Archived channels are included with `archived:true`; deleted channels and
@@ -711,7 +714,8 @@ peers' public keys or profiles.
 
 There is one entry per matching membership. Preserve the subject's role
 (`owner`, `admin`, `member`, `bot` or `guest`); include archived channels with
-`archived:true`. Exclude removed memberships, deleted channels, private or
+`archived:true`. A membership with the write-only role `writer` is not listed:
+it carries no read authority. Exclude removed memberships, deleted channels, private or
 unlisted channels, DMs and system channels, even when the requester is a
 member too. Channel names and other metadata remain in kind 39000 under
 existing read rules.
