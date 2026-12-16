@@ -23,6 +23,8 @@ use super::{
 mod fixtures;
 use fixtures::*;
 
+#[path = "nip_fi_nostr_compat.rs"]
+mod compat_postgres_tests;
 #[path = "nip_fi_nostr_live_audio.rs"]
 mod live_audio_postgres_tests;
 #[path = "nip_fi_nostr_live_use.rs"]
