@@ -1307,10 +1307,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // joins itself first; this is the durable retry that needs no sign-in.
     outbox_workers.push((
         "default-channel join worker",
-        tokio::spawn(buzz_relay::handlers::default_channel_join_worker::run_worker(
-            Arc::clone(&state),
-            outbox_shutdown.clone(),
-        )),
+        tokio::spawn(
+            buzz_relay::handlers::default_channel_join_worker::run_worker(
+                Arc::clone(&state),
+                outbox_shutdown.clone(),
+            ),
+        ),
     ));
     info!("Default-channel join worker started");
 

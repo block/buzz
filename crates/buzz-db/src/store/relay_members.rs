@@ -284,14 +284,16 @@ pub(crate) fn new_default_channel_token() -> Uuid {
 /// `channels`. Each channel step then runs in its own channel transaction.
 ///
 /// The dedup key is the token, so the item is queued once however often the
-/// admission is retried, and a re-admission (a new token) queues its own.
+/// admission is retried, and a re-admission (a new token) queues its own. The
+/// payload carries the token too, so a late item from an older admission can
+/// tell it is not the current one and do nothing.
 pub(crate) async fn enqueue_default_channel_join(
     tx: &mut crate::CommunityTx,
     pubkey: &str,
     token: Uuid,
 ) -> Result<()> {
     let key = token.to_string();
-    let payload = serde_json::json!({ "pubkey": pubkey });
+    let payload = serde_json::json!({ "pubkey": pubkey, "token": key });
     crate::outbox::enqueue_in_transaction(
         tx,
         &crate::outbox::NewOutboxItem {
@@ -1507,9 +1509,6 @@ pub async fn rewrite_nip43_membership_list(
 pub struct PendingDefaultChannelJoin {
     /// Generation checked before writing or completing this work.
     pub token: Uuid,
-    /// When this admission joined the roster: a leave made at or after it is
-    /// the member's own and survives the work.
-    pub admitted_at: DateTime<Utc>,
     /// Original actor; `invite` denotes a self-claim.
     pub added_by: Option<String>,
 }
@@ -1530,7 +1529,7 @@ async fn pending_default_channel_join_on(
     pubkey: &str,
 ) -> Result<Option<PendingDefaultChannelJoin>> {
     Ok(sqlx::query_as(
-        "SELECT auto_join_pending AS token, created_at AS admitted_at, added_by FROM relay_members \
+        "SELECT auto_join_pending AS token, added_by FROM relay_members \
          WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending IS NOT NULL",
     )
     .bind(community.as_uuid())

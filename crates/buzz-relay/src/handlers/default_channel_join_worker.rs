@@ -38,6 +38,34 @@ impl Handler for DefaultChannelJoinHandler {
                 error: "default-channel item names no member".to_owned(),
             };
         };
+        let Some(token) = item
+            .payload
+            .get("token")
+            .and_then(|value| value.as_str())
+            .and_then(|value| value.parse::<uuid::Uuid>().ok())
+        else {
+            return Outcome::Fail {
+                error: "default-channel item names no admission".to_owned(),
+            };
+        };
+        // The item belongs to one admission. A removal or re-admission since
+        // then makes it a no-op, so a late item never completes the next
+        // admission, which has its own item.
+        match self
+            .state
+            .db
+            .pending_default_channel_join(Scope::Home(item.community), pubkey)
+            .await
+        {
+            Ok(Some(current)) if current.token == token => {}
+            Ok(_) => return Outcome::Done,
+            Err(error) => {
+                return Outcome::Retry {
+                    error: format!("admission lookup failed: {error}"),
+                    after: None,
+                }
+            }
+        }
         let host = match self
             .state
             .db

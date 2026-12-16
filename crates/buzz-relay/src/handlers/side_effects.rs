@@ -3332,7 +3332,10 @@ pub(crate) async fn auto_join_default_channels(
 
 /// One idempotent pass over the default-channel work of a member's current
 /// roster admission: a home read of the admission, then one channel
-/// transaction per channel, then a home step that finishes it. It runs from
+/// transaction per channel, then a home step that finishes it. Each channel
+/// transaction re-checks the admission token under a roster fence (see
+/// `put_pending_default_member`), so a removal or re-admission that commits
+/// after the read wins over this pass. It runs from
 /// three triggers (the admitting request, the member's next AUTH, and the
 /// durable `relay_member.default_channels` outbox item), so every step must
 /// tolerate running again and late.
@@ -3407,17 +3410,6 @@ pub(crate) async fn finish_default_channel_joins(
             },
             None => None,
         };
-        // Home step before each channel step: a removal or re-admission since
-        // this pass read the admission ends it. The channel step below holds no
-        // roster lock, so a removal committing after this read still leaves its
-        // one membership row, as a removal after a completed join does.
-        let current = state
-            .db
-            .pending_default_channel_join(Scope::Home(tenant.community()), pubkey_hex)
-            .await?;
-        if current.is_none_or(|current| current.token != admission.token) {
-            return Ok(());
-        }
         if let Err(error) =
             finish_default_channel_join(tenant, state, channel.id, &pubkey, &admission).await
         {
@@ -3445,10 +3437,10 @@ async fn finish_default_channel_join(
 ) -> anyhow::Result<()> {
     match state
         .db
-        .put_default_member(
+        .put_pending_default_member(
             Scope::Channel(tenant.community(), channel),
             pubkey,
-            admission.admitted_at,
+            admission.token,
         )
         .await
     {
