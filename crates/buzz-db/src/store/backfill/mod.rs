@@ -31,7 +31,7 @@ use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 
-pub use definition::{AnyBackfill, Backfill, BackfillTx, BoxFuture, StepResult};
+pub use definition::{AdmittedCommunity, AnyBackfill, Backfill, BackfillTx, BoxFuture, StepResult};
 pub use example::{EventPosition, EventsWalk, EXAMPLE_BACKFILL_ID};
 pub use types::{
     BackfillId, BackfillRecord, BackfillState, Batch, BatchOutcome, BatchProgress, Claim, Control,
