@@ -130,6 +130,35 @@ const MOVED: &[Moved] = &[
                 item: "latest_disconnect_recorded",
                 references: 1,
             },
+            // The next four are reads of the disconnect record that build the query
+            // with `concat!` from a literal and the fence macro. The scan counts the
+            // literal, so each site is pinned: a fifth, or one fewer, fails.
+            //
+            // The check that a disconnect fences a scheduled send's admission.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "is_admission_fenced",
+                references: 1,
+            },
+            // The sweep that cancels pending sends a disconnect fenced.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "cancel_disconnected_schedules",
+                references: 1,
+            },
+            // Grant admission reads which grants a disconnect already covers, after it
+            // takes the shared locks.
+            Exception {
+                file: "src/store/agent_grant/admission.rs",
+                item: "lock_and_find_disabled",
+                references: 1,
+            },
+            // The grant sweep finds the grants a disconnect covers, across communities.
+            Exception {
+                file: "src/store/agent_grant/admission.rs",
+                item: "disable_disconnected_grants",
+                references: 1,
+            },
             // The user-deletion table registry names every table to record
             // its deletion policy. It runs no SQL.
             Exception {
@@ -154,16 +183,24 @@ const MOVED: &[Moved] = &[
                 references: 2,
             },
             // Grant admission takes the shared per-target lock before it admits, so a
-            // concurrent disconnect claim waits for it. It names no table.
+            // concurrent disconnect claim waits for it. It names no table. `HELPERS`
+            // checks that this is exactly one qualified call.
             Exception {
                 file: "src/store/agent_grant/admission.rs",
-                item: "",
+                item: "lock_and_find_disabled",
                 references: 1,
             },
-            // Scheduled-send release uses the same lock helpers and the fence predicate.
+            // Scheduled-send release imports the fence macro and the clock helper.
             Exception {
                 file: "src/store/scheduled_send.rs",
                 item: "",
+                references: 1,
+            },
+            // Scheduled-send release takes the same shared lock, one qualified call
+            // that `HELPERS` checks.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "mark_schedule_sent_in_transaction",
                 references: 1,
             },
         ],
@@ -416,14 +453,30 @@ struct Helper {
     writers: &'static [(&'static str, &'static str)],
 }
 
-const HELPERS: &[Helper] = &[Helper {
-    name: "enqueue_mentions_in_transaction",
-    owner: "src/store/operator_listener.rs",
-    writers: &[
-        ("src/store/event.rs", "insert_event_in_transaction"),
-        ("src/store/event.rs", "insert_event_with_thread_metadata_tx"),
-    ],
-}];
+const HELPERS: &[Helper] = &[
+    Helper {
+        name: "enqueue_mentions_in_transaction",
+        owner: "src/store/operator_listener.rs",
+        writers: &[
+            ("src/store/event.rs", "insert_event_in_transaction"),
+            ("src/store/event.rs", "insert_event_with_thread_metadata_tx"),
+        ],
+    },
+    Helper {
+        name: "lock_nip_fi_targets_shared",
+        owner: "src/store/nip_fi_disconnect.rs",
+        writers: &[
+            (
+                "src/store/agent_grant/admission.rs",
+                "lock_and_find_disabled",
+            ),
+            (
+                "src/store/scheduled_send.rs",
+                "mark_schedule_sent_in_transaction",
+            ),
+        ],
+    },
+];
 
 /// Problems with how code outside the owner reaches a helper: any import of
 /// it, a call from a function that is not a listed writer, and a listed
@@ -691,6 +744,100 @@ fn a_whole_identifier_match_ignores_longer_names() {
         ],
     );
     assert_eq!(tree.problems(FIXTURE_MOVED), Vec::<String>::new());
+}
+
+/// A query built with `concat!` from a literal and a macro, the way the
+/// fence macro builds its predicate. The literal still names the table.
+const MIXED_ALLOWED: &str = concat!(
+    "pub fn allowed() -> String {\n",
+    "    concat!(\"DELETE FROM moved_table WHERE \", fence!()).to_owned()\n",
+    "}\n",
+);
+
+#[test]
+fn a_listed_mixed_concat_site_passes() {
+    let tree = Tree::new(
+        "mixed-clean",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", MIXED_ALLOWED),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    assert_eq!(tree.problems(FIXTURE_MOVED), Vec::<String>::new());
+}
+
+#[test]
+fn a_new_mixed_concat_site_fails() {
+    let tree = Tree::new(
+        "mixed-added",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", MIXED_ALLOWED),
+            (
+                "src/store/added.rs",
+                "pub fn added() -> String { concat!(\"SELECT 1 FROM moved_table WHERE \", fence!()).to_owned() }\n",
+            ),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/added.rs `added` names it 1 time(s)"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_second_mixed_concat_site_in_a_listed_function_fails() {
+    let tree = Tree::new(
+        "mixed-second",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                concat!(
+                    "pub fn allowed() -> (String, String) {\n",
+                    "    (concat!(\"DELETE FROM moved_table WHERE \", fence!()).to_owned(),\n",
+                    "     concat!(\"SELECT 1 FROM moved_table WHERE \", fence!()).to_owned())\n",
+                    "}\n",
+                ),
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/allowed.rs `allowed` names it 2 time(s)"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_listed_mixed_concat_site_that_went_away_fails() {
+    let tree = Tree::new(
+        "mixed-stale",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                "pub fn allowed() -> String { fence!().to_owned() }\n",
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("drop the exception"), "{problems:?}");
 }
 
 const FIXTURE_HELPERS: &[Helper] = &[Helper {

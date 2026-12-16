@@ -587,6 +587,7 @@ impl Walker {
         if self.fragment > 0 && !executed {
             return;
         }
+        let tokens_again = tokens.clone();
         match concat_text(tokens) {
             Concat::Text(text) if executed => {
                 self.mention(span, text.clone());
@@ -594,6 +595,12 @@ impl Walker {
             }
             Concat::Text(text) => self.literal(span, text),
             Concat::Mixed(first) => {
+                // The literals still name tables, so count them as mentions.
+                let mut literals = Vec::new();
+                string_literals(tokens_again, &mut literals);
+                for (span, text) in literals {
+                    self.mention(span, text);
+                }
                 if executed || first.as_deref().is_some_and(is_sql) {
                     self.site(
                         span,
@@ -1287,6 +1294,24 @@ fn concat_text(tokens: TokenStream) -> Concat {
         Concat::Text(texts.into_iter().flatten().collect())
     } else {
         Concat::Mixed(texts.into_iter().next().flatten())
+    }
+}
+
+/// The string literals in `tokens`, including those inside groups.
+fn string_literals(tokens: TokenStream, out: &mut Vec<(Span, String)>) {
+    for token in tokens {
+        match token {
+            TokenTree::Literal(literal) => {
+                let span = literal.span();
+                if let Ok(text) =
+                    syn::parse2::<LitStr>(TokenStream::from(TokenTree::Literal(literal)))
+                {
+                    out.push((span, text.value()));
+                }
+            }
+            TokenTree::Group(group) => string_literals(group.stream(), out),
+            _ => {}
+        }
     }
 }
 
@@ -2073,6 +2098,38 @@ mod tests {
                 at("lib.rs", 4, "f"),
                 at("lib.rs", 5, "g"),
                 at("other.rs", 1, "h"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mixed_concat_records_its_literals_as_mentions() {
+        let tree = Tree::new(
+            "mixed-concat",
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "macro_rules! fence { () => { \"\" }; }\n",
+                    "fn f() -> String { concat!(\"SELECT 1 FROM moved \", fence!()).into() }\n",
+                    "const Q: &str = concat!(\"SELECT 1 FROM moved\", fence!(), \" WHERE x\");\n",
+                    "fn g() { let _ = sqlx::query(concat!(\"DELETE FROM moved\", fence!())); }\n",
+                    "fn h() { let _ = concat!(\"no table\", fence!()); }\n",
+                ),
+            )],
+        );
+        let scan = tree.scan();
+        let lines: Vec<(usize, String)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("moved"))
+            .map(|mention| (mention.line, mention.item.clone()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (2, "f".to_owned()),
+                (3, "Q".to_owned()),
+                (4, "g".to_owned())
             ]
         );
     }
