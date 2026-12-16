@@ -26,9 +26,18 @@ use tokio_util::sync::CancellationToken;
 use crate::nip_fi_core::NipFiSession;
 use crate::state::AppState;
 
-/// How often each pod rescans its sockets against the grant table, the
-/// backstop for a missed peer notification.
+/// Maximum interval between grant-table rescans on each pod, the backstop for
+/// a missed peer notification.
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum downward jitter fraction applied to poll intervals after the first
+/// tick, decorrelating pods across the fleet without exceeding
+/// [`POLL_INTERVAL`].
+const POLL_JITTER_FRACTION: f64 = 0.2;
+
+/// Maximum number of concurrent Redis publishes in flight for one virtual
+/// revocation batch.
+const MAX_PUBLISH_CONCURRENCY: usize = 8;
 
 /// Whether the virtual grant connection `conn_id` was admitted under still
 /// carries its generation. `Ok(true)` for a JWT session or one not yet
@@ -105,6 +114,10 @@ pub(crate) async fn audio_frame_admitted(gate: Option<&AudioLiveGrant>) -> bool 
 
 /// Close this pod's sockets admitted under `retired`, then tell peers to do
 /// the same. Call after the retiring transaction commits.
+///
+/// Peer notifications run inside one spawned task with bounded concurrency so
+/// disabling a large allowlist never fans out an unbounded number of tasks or
+/// Redis publishes.
 pub async fn revoke_virtual_grants(state: &Arc<AppState>, retired: &[RetiredGrant]) {
     if retired.is_empty() {
         return;
@@ -114,16 +127,42 @@ pub async fn revoke_virtual_grants(state: &Arc<AppState>, retired: &[RetiredGran
         tracing::debug!(closed, "nip-fi virtual revocation: closed sessions");
     }
     let channel = crate::api::nip_fi::disconnect_publish_channel(state.config.nip_fi.mode);
-    for grant in retired {
-        let pubsub = Arc::clone(&state.pubsub);
-        let message = revocation_message(grant);
-        state.nip_fi_publish_tasks.spawn(async move {
-            if let Err(e) = pubsub.publish_nip_fi_disconnect(channel, &message).await {
+    let pubsub = Arc::clone(&state.pubsub);
+    let messages: Vec<_> = retired.iter().map(revocation_message).collect();
+    state.nip_fi_publish_tasks.spawn(async move {
+        publish_bounded(messages, MAX_PUBLISH_CONCURRENCY, |message| {
+            let pubsub = Arc::clone(&pubsub);
+            async move {
+                pubsub
+                    .publish_nip_fi_disconnect(channel, &message)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        })
+        .await;
+    });
+}
+
+/// Publish a batch of revocation messages with bounded concurrency, logging
+/// individual failures so one error never aborts the remaining notifications.
+async fn publish_bounded<F, Fut>(
+    messages: Vec<buzz_pubsub::NipFiDisconnect>,
+    concurrency: usize,
+    publish: F,
+) where
+    F: Fn(buzz_pubsub::NipFiDisconnect) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use futures_util::stream::{self, StreamExt as _};
+    stream::iter(messages)
+        .for_each_concurrent(concurrency.max(1), |message| async {
+            if let Err(e) = publish(message).await {
                 // The poll closes peers' sockets; trust never waits on this.
                 tracing::warn!("nip-fi virtual revocation: publish failed: {e}");
             }
-        });
-    }
+        })
+        .await;
 }
 
 /// The disconnect message for a retired grant. `until` is unused: a virtual
@@ -191,9 +230,22 @@ fn close_retired(state: &AppState, retired: &[RetiredGrant]) -> usize {
     close_where(state, |grant| retired.contains(&grant))
 }
 
+/// Whether this pod currently holds any root or audio socket admitted under
+/// a virtual grant.
+fn has_virtual_sessions(state: &AppState) -> bool {
+    let is_virtual =
+        |session: &NipFiSession, proven: &[u8]| session.virtual_grant(proven).is_some();
+    state.conn_manager.any_nip_fi_session(is_virtual)
+        || state.community_connections.any_nip_fi_session(is_virtual)
+}
+
 /// Close every socket whose virtual grant no longer carries the generation it
-/// was admitted under, reading the grant table once.
+/// was admitted under, reading the grant table once. Skips the database read
+/// completely when this pod holds no virtual-grant sockets.
 pub(crate) async fn close_withdrawn_sessions(state: &AppState) -> Result<usize, buzz_db::DbError> {
+    if !has_virtual_sessions(state) {
+        return Ok(0);
+    }
     let active: HashSet<(String, [u8; 32], i64)> = state
         .db
         .nip_fi_virtual_grants()
@@ -214,13 +266,30 @@ fn close_where(state: &AppState, retired: impl Fn((&str, [u8; 32], i64)) -> bool
         + state.community_connections.disconnect_nip_fi_where(matches)
 }
 
-/// Rescan sockets against the grant table every [`POLL_INTERVAL`], so a pod
-/// that missed a notification still closes revoked sockets.
+/// Delay before the next grant-table rescan.
+///
+/// The first tick waits the full [`POLL_INTERVAL`] (30 s); subsequent ticks
+/// jitter down by up to 20% (`24..=30 s`), decorrelating pods across the fleet
+/// while strictly preserving the 30 s upper bound.
+fn poll_delay(first_tick: bool, jitter_unit: f64) -> Duration {
+    if first_tick {
+        return POLL_INTERVAL;
+    }
+    let scale = 1.0 - jitter_unit.clamp(0.0, 1.0) * POLL_JITTER_FRACTION;
+    POLL_INTERVAL.mul_f64(scale)
+}
+
+/// Rescan sockets against the grant table at most every [`POLL_INTERVAL`], so
+/// a pod that missed a notification still closes revoked sockets. Pods with no
+/// virtual sessions skip the database read on each tick.
 pub async fn run_virtual_trust_poller(state: Arc<AppState>, cancel: CancellationToken) {
+    let mut first_tick = true;
     loop {
+        let delay = poll_delay(first_tick, rand::random::<f64>());
+        first_tick = false;
         tokio::select! {
             () = cancel.cancelled() => return,
-            () = tokio::time::sleep(POLL_INTERVAL) => {}
+            () = tokio::time::sleep(delay) => {}
         }
         match close_withdrawn_sessions(&state).await {
             Ok(0) => {}
@@ -453,5 +522,126 @@ mod tests {
         );
         assert!(live_grant_current(&state, jwt).await.expect("no read"));
         assert!(live_grant_current(&state, virt).await.is_err());
+    }
+
+    /// A pod with no virtual sessions (empty, or holding only JWT root and
+    /// audio sockets) skips the grant-table read completely; adding either a
+    /// root or an audio virtual socket reaches the database.
+    /// Mutations: removing the `has_virtual_sessions` guard makes the idle and
+    /// JWT cases error against the unreachable DB; dropping either registry
+    /// makes that transport's virtual socket return `Ok(0)`.
+    #[tokio::test]
+    async fn close_withdrawn_sessions_skips_database_without_virtual_sessions() {
+        let root_state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        assert_eq!(close_withdrawn_sessions(&root_state).await.unwrap(), 0);
+
+        let _jwt_root = root(
+            &root_state.conn_manager,
+            [1u8; 32],
+            NipFiSession::new("https://idp.example.org", None),
+        );
+        let (_jwt_audio_cancel, _jwt_audio_guard) = audio(
+            &root_state,
+            [2u8; 32],
+            NipFiSession::new("https://idp.example.org", None),
+        );
+        assert_eq!(close_withdrawn_sessions(&root_state).await.unwrap(), 0);
+
+        let _virt_root = root(
+            &root_state.conn_manager,
+            [3u8; 32],
+            NipFiSession::virtual_for_test(ISSUER, None, 7),
+        );
+        assert!(
+            close_withdrawn_sessions(&root_state).await.is_err(),
+            "root virtual session must trigger the grant-table read"
+        );
+
+        let audio_state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let (_virt_audio_cancel, _virt_audio_guard) = audio(
+            &audio_state,
+            [4u8; 32],
+            NipFiSession::virtual_for_test(ISSUER, None, 8),
+        );
+        assert!(
+            close_withdrawn_sessions(&audio_state).await.is_err(),
+            "audio virtual session must trigger the grant-table read"
+        );
+    }
+
+    /// Retiring many grants spawns exactly one background publish task, and
+    /// `publish_bounded` caps in-flight publishes at `MAX_PUBLISH_CONCURRENCY`
+    /// while delivering every remaining message even when individual publishes
+    /// fail.
+    /// Mutations: spawning one task per grant fails the task-count assertion;
+    /// removing the concurrency bound lets `max_in_flight` exceed the cap.
+    #[tokio::test]
+    async fn revoke_virtual_grants_bounds_tasks_and_publish_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = crate::state::tests::test_state().await;
+        let batch: Vec<RetiredGrant> = (1u8..=20).map(|i| retired([i; 32], i64::from(i))).collect();
+        revoke_virtual_grants(&state, &batch).await;
+        assert_eq!(
+            state.nip_fi_publish_tasks.len(),
+            1,
+            "a batch of retired grants must spawn one publish task, not one per grant"
+        );
+        state.nip_fi_publish_tasks.close();
+        state.nip_fi_publish_tasks.wait().await;
+
+        let messages: Vec<_> = batch.iter().map(revocation_message).collect();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        publish_bounded(messages, MAX_PUBLISH_CONCURRENCY, |message| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let completed = Arc::clone(&completed);
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+                if message.virtual_generation.unwrap_or(0) % 3 == 0 {
+                    Err("simulated redis publish failure".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(completed.load(Ordering::SeqCst), batch.len());
+        let observed_max = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_max > 1 && observed_max <= MAX_PUBLISH_CONCURRENCY,
+            "expected bounded concurrency in 2..={MAX_PUBLISH_CONCURRENCY}, got {observed_max}"
+        );
+    }
+
+    /// The first poll waits the full 30 s interval; subsequent polls jitter
+    /// strictly inside `[24s, 30s]` so pods decorrelate without exceeding the
+    /// 30 s upper bound.
+    #[test]
+    fn poll_delay_preserves_first_tick_and_thirty_second_upper_bound() {
+        for jitter in [-1.0, 0.0, 0.5, 1.0, 2.0] {
+            assert_eq!(poll_delay(true, jitter), POLL_INTERVAL);
+        }
+        let min_expected = POLL_INTERVAL.mul_f64(1.0 - POLL_JITTER_FRACTION);
+        assert_eq!(poll_delay(false, 0.0), POLL_INTERVAL);
+        assert_eq!(poll_delay(false, 1.0), min_expected);
+        assert_eq!(poll_delay(false, -0.5), POLL_INTERVAL);
+        assert_eq!(poll_delay(false, 1.5), min_expected);
+        let mid = poll_delay(false, 0.5);
+        assert!(mid > min_expected && mid < POLL_INTERVAL);
     }
 }

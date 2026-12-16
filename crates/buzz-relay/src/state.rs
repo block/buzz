@@ -133,6 +133,16 @@ pub(crate) struct CommunityConnectionControl {
 }
 
 impl CommunityConnectionControl {
+    fn matches_nip_fi(&self, matches: impl Fn(&NipFiSession, &[u8]) -> bool) -> bool {
+        self.proven_identity.read().is_ok_and(|identity| {
+            identity.as_ref().is_some_and(|id| {
+                id.nip_fi
+                    .as_ref()
+                    .is_some_and(|session| matches(session, &id.pubkey))
+            })
+        })
+    }
+
     pub(crate) fn new(cancel: CancellationToken) -> Self {
         let (reason_tx, _reason_rx) = watch::channel(None);
         Self {
@@ -581,6 +591,17 @@ impl CommunityConnectionRegistry {
         })
     }
 
+    /// Whether any connected socket matches a predicate over its NIP-FI session
+    /// and proven key, without closing any socket.
+    pub(crate) fn any_nip_fi_session(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> bool {
+        self.connections
+            .iter()
+            .any(|entry| entry.value().1.matches_nip_fi(&matches))
+    }
+
     /// The `disconnect_nip_fi` scan for any predicate over a socket's NIP-FI
     /// session and proven key; the same denial transition closes each match.
     pub(crate) fn disconnect_nip_fi_where(
@@ -589,21 +610,7 @@ impl CommunityConnectionRegistry {
     ) -> usize {
         let mut closed = 0;
         for entry in self.connections.iter() {
-            let matches = entry
-                .value()
-                .1
-                .proven_identity
-                .read()
-                .ok()
-                .and_then(|v| {
-                    v.as_ref().map(|id| {
-                        id.nip_fi
-                            .as_ref()
-                            .is_some_and(|session| matches(session, &id.pubkey))
-                    })
-                })
-                .unwrap_or(false);
-            if matches {
+            if entry.value().1.matches_nip_fi(&matches) {
                 let control = &entry.value().1;
                 control.disconnect_nip_fi();
                 closed += 1;
@@ -937,6 +944,18 @@ pub struct ConnectionManager {
     /// after the drain snapshot self-signal, so no upgrade-vs-shutdown
     /// interleaving can produce a connection that misses the restart close.
     draining: AtomicBool,
+}
+
+impl ConnEntry {
+    fn matches_nip_fi(&self, matches: impl Fn(&NipFiSession, &[u8]) -> bool) -> bool {
+        self.authenticated_pubkey.read().is_ok_and(|stored| {
+            stored.as_deref().is_some_and(|proven| {
+                self.nip_fi
+                    .read()
+                    .is_ok_and(|session| session.as_ref().is_some_and(|s| matches(s, proven)))
+            })
+        })
+    }
 }
 
 impl ConnectionManager {
@@ -1320,6 +1339,17 @@ impl ConnectionManager {
         })
     }
 
+    /// Whether any connected socket matches a predicate over its NIP-FI session
+    /// and proven key, without closing any socket.
+    pub(crate) fn any_nip_fi_session(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> bool {
+        self.connections
+            .iter()
+            .any(|entry| entry.matches_nip_fi(&matches))
+    }
+
     /// The `disconnect_nip_fi` scan for any predicate over a connection's
     /// NIP-FI session and proven key; the same denial transition closes each
     /// match.
@@ -1329,19 +1359,7 @@ impl ConnectionManager {
     ) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
-            let matches = entry
-                .authenticated_pubkey
-                .read()
-                .ok()
-                .map(|stored| {
-                    stored.as_deref().is_some_and(|proven| {
-                        entry.nip_fi.read().is_ok_and(|session| {
-                            session.as_ref().is_some_and(|s| matches(s, proven))
-                        })
-                    })
-                })
-                .unwrap_or(false);
-            if matches {
+            if entry.matches_nip_fi(&matches) {
                 // Winner-only enqueue on the terminal channel, then cancel.
                 entry
                     .community_control
