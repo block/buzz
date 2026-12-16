@@ -14,8 +14,10 @@ fn actor(s: &str) -> ActorLabel {
     ActorLabel(s.to_owned())
 }
 
-fn collector() -> (BreakpointFiTracer, Arc<Mutex<Vec<(usize, String)>>>) {
-    let hits: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+type BreakpointHits = Arc<Mutex<Vec<(usize, String)>>>;
+
+fn collector() -> (BreakpointFiTracer, BreakpointHits) {
+    let hits = BreakpointHits::default();
     let hits_clone = Arc::clone(&hits);
     let tracer = BreakpointFiTracer::with_handler(move |err, idx, _step| {
         hits_clone
