@@ -671,6 +671,17 @@ once. An item whose version was replaced, deleted or delivered finishes without
 publishing. The scan now only queues items for reminders written before the
 queue; it stays until they are backfilled.
 
+The schedule worker (`handlers/workflow_schedule.rs`) handles `workflow.schedule`
+items. Storing an enabled cron or interval workflow queues one item per
+definition version in the same transaction, due at its next fire instant. The
+handler resolves the item to the live workflow and finishes without firing when
+the workflow was deleted, disabled, edited or is no longer a schedule. It fires
+under the `scheduled_workflow_fires` claim (at most once per instant, across
+relays and retries), prunes that workflow's old claims, and queues the item of
+the next instant. The engine's 60-second sweep now only queues items that are
+missing, for workflows written by a relay that predates the queue; it stays
+until they are backfilled.
+
 **Does NOT:** run the other per-feature outboxes (push wake and match queue,
 operator-listener mentions, search indexing). They keep their own tables until
 each moves here in its own change.
@@ -738,7 +749,7 @@ Note: Both `TriggerDef` and `ActionDef` use serde internally-tagged enums. Trigg
 
 **Approval gates:** `request_approval` action returns `StepResult::Suspended` with a generated UUID token, but the engine does not yet persist the token or resume execution — runs that hit an approval gate are marked as failed (🚧 WF-08). `execute_from_step()` exists for future resumption support.
 
-**Cron scheduler:** loop ticks every 60 seconds, evaluates cron expressions with window-based matching, and creates workflow runs for matched triggers. Fully implemented.
+**Schedule triggers:** each cron or interval workflow has an outbox item due at its next fire instant (cron expressions in UTC; intervals on epoch-aligned boundaries). A relay worker fires it under an at-most-once claim and queues the next. Fully implemented.
 
 **Deletion and recreation:** An authorized kind:5 `a`-tag deletion commits its
 public event, executable workflow removal, and visible kind:30620 removal in one

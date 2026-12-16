@@ -1190,15 +1190,24 @@ async fn handle_workflow_def(
         )));
     }
 
+    // A schedule workflow's first fire is queued in the same transaction as the
+    // row, so an edit that changes the schedule queues its own item (the old
+    // version's item no longer matches the row and is dropped when it comes due).
+    let first_fire = if def.enabled {
+        buzz_workflow::next_fire_instant(&def.trigger, chrono::Utc::now())
+    } else {
+        None
+    };
     state
         .db
-        .upsert_workflow(
+        .upsert_workflow_scheduled(
             Scope::Channel(community_id, channel_id),
             workflow_id,
             &self_bytes,
             &workflow_name,
             &definition_json_final,
             &hash,
+            first_fire,
         )
         .await
         .map_err(|e| match e {

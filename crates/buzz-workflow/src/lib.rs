@@ -36,11 +36,13 @@
 pub mod action_sink;
 pub mod error;
 pub mod executor;
+mod schedule;
 pub mod schema;
 
 pub use action_sink::{ActionSink, ActionSinkError, SentMessage};
 pub use error::{PartialProgress, WorkflowError};
 pub use executor::ExecutionResult;
+pub use schedule::{next_fire_instant, ScheduleFire};
 pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 
 /// Tracing target for withheld agent mentions. It sits under `buzz_relay` so
@@ -55,8 +57,6 @@ use buzz_core::kind::{event_kind_u32, is_workflow_execution_kind, KIND_REACTION}
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunStatus;
 use buzz_db::{Db, Scope};
-use chrono::{DateTime, Utc};
-use dashmap::DashMap;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -115,13 +115,6 @@ pub struct WorkflowEngine {
     pub(crate) config: WorkflowConfig,
     /// Semaphore enforcing `config.max_concurrent` simultaneous workflow runs.
     pub(crate) run_semaphore: Arc<Semaphore>,
-    /// Last-fired timestamps for interval-triggered workflows, keyed by
-    /// `(community_id, workflow_id)`. The same workflow UUID can exist in two
-    /// communities (the PK is `(community_id, id)`); keying by bare id would let
-    /// one community's interval fire suppress the other's for the interval.
-    /// In-memory only — lost on restart. Missed fires during downtime are
-    /// not replayed (acceptable for MVP).
-    pub(crate) last_fired: DashMap<(CommunityId, Uuid), DateTime<Utc>>,
     /// Action sink for executing side-effects (SendMessage, etc.).
     /// Late-initialized via [`set_action_sink`] after `AppState` construction.
     pub(crate) action_sink: OnceLock<Arc<dyn ActionSink>>,
@@ -160,7 +153,6 @@ impl WorkflowEngine {
             db,
             config,
             run_semaphore,
-            last_fired: DashMap::new(),
             action_sink: OnceLock::new(),
             workflow_cache: moka::sync::Cache::builder()
                 .max_capacity(10_000)
@@ -532,309 +524,6 @@ impl WorkflowEngine {
 
         Ok(())
     }
-
-    /// Interval prefilter: decide whether the interval workflow should fire this
-    /// tick, applying the cold-start anchor seed as a side effect.
-    ///
-    /// `last` is the resolved anchor (in-memory entry if present, else the
-    /// durable `latest_scheduled_workflow_fire` read). Returns `true` to proceed
-    /// to the durable claim, `false` to suppress this tick.
-    ///
-    /// Cold-start liveness: a brand-new interval workflow has no in-memory entry
-    /// AND no prior claim, so `last` is `None`. `interval_should_fire` then reads
-    /// `last = now` and suppresses — correct for the first tick (wait a full
-    /// interval), but the in-memory anchor is only written *after* a successful
-    /// claim, and no claim is attempted until the prefilter passes. Without
-    /// seeding, every subsequent tick repeats with `last = None` and the workflow
-    /// suppresses forever. So on the `None` suppress path we seed `now`: the next
-    /// tick counts from a real anchor and the workflow fires after one interval.
-    /// We seed ONLY when `last` was `None`; when `last` is `Some` we are correctly
-    /// mid-interval and must not advance the anchor, or it would never elapse.
-    fn interval_prefilter_should_fire(
-        &self,
-        community_id: CommunityId,
-        workflow_id: Uuid,
-        dur: &str,
-        last: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> bool {
-        interval_prefilter_should_fire(&self.last_fired, community_id, workflow_id, dur, last, now)
-    }
-
-    /// Background loop for scheduled (cron/interval) triggers.
-    ///
-    /// Ticks every 60 seconds. For each active workflow with a `Schedule`
-    /// trigger, checks whether the cron expression or interval has elapsed
-    /// and spawns execution if so.
-    ///
-    /// Uses window-based matching for cron expressions to handle tick drift:
-    /// `schedule.after(&(now - 60s)).next() <= now` instead of `includes(now)`.
-    ///
-    /// Interval tracking is anchored on the durable scheduled-fire claim:
-    /// `last_fired` is an in-memory pre-filter, but the
-    /// `(community_id, workflow_id, scheduled_for)` claim row is the
-    /// at-most-once boundary across pods and restarts. On the first tick after
-    /// a restart the interval anchor is seeded from
-    /// `latest_scheduled_workflow_fire` so a process bounce cannot double-fire
-    /// within an interval.
-    pub async fn run(self: &Arc<Self>) {
-        tracing::info!("WorkflowEngine cron loop started (60s tick)");
-
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-
-            self.cron_tick(Utc::now()).await;
-        }
-    }
-
-    /// One pass of the cron loop at `now`: fire every enabled schedule
-    /// workflow that is due, then prune the interval clock.
-    pub(crate) async fn cron_tick(self: &Arc<Self>, now: DateTime<Utc>) {
-        let workflows = match self.db.list_all_enabled_workflows(Scope::Fleet).await {
-            Ok(wf) => wf,
-            Err(e) => {
-                tracing::error!("Cron tick: failed to load workflows: {e}");
-                return;
-            }
-        };
-
-        for workflow in &workflows {
-            // The same workflow UUID may exist in another community; carry
-            // the row's owning community through fire-tracking, run creation,
-            // and execution so a fire/run never crosses tenants.
-            let community_id = workflow.community_id;
-            let def: schema::WorkflowDef = match serde_json::from_value(workflow.definition.clone())
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!(
-                        workflow_id = %workflow.id,
-                        "Cron tick: failed to parse workflow definition: {e}"
-                    );
-                    continue;
-                }
-            };
-
-            if !def.enabled {
-                continue;
-            }
-
-            // Fix 2: skip workflows with no channel_id — an empty channel_id
-            // causes silent downstream failures when the run tries to act on a channel.
-            let Some(channel_id) = workflow.channel_id else {
-                tracing::warn!(
-                    workflow_id = %workflow.id,
-                    "Cron tick: skipping schedule workflow with no channel_id"
-                );
-                continue;
-            };
-
-            // Resolve the *deterministic* schedule instant this tick is
-            // firing for. `scheduled_for` is computed identically on every
-            // pod (cron's own scheduled time, or the interval bucket
-            // boundary) so all pods collide on a single durable claim —
-            // never `now`, which is per-pod and would let every pod fire.
-            let (scheduled_for, trigger_type) = match &def.trigger {
-                schema::TriggerDef::Schedule {
-                    cron: Some(expr),
-                    interval: None,
-                } => match cron_fire_instant(expr, now, 60, workflow.id) {
-                    Some(instant) => (instant, "cron"),
-                    None => continue,
-                },
-                schema::TriggerDef::Schedule {
-                    cron: None,
-                    interval: Some(dur),
-                } => {
-                    // Cheap pre-filter: skip the claim attempt when the
-                    // in-memory clock says we're clearly mid-interval. The
-                    // durable claim below is the real at-most-once boundary;
-                    // this only avoids a DB write every tick. Seed the
-                    // anchor from the DB on the first tick after restart so
-                    // a process bounce can't double-fire within an interval.
-                    let last = match self.last_fired.get(&(community_id, workflow.id)) {
-                        Some(t) => Some(*t),
-                        None => match self
-                            .db
-                            .latest_scheduled_workflow_fire(workflow.scope(), workflow.id)
-                            .await
-                        {
-                            Ok(anchor) => anchor,
-                            Err(e) => {
-                                // Fail closed: a missing anchor reads as
-                                // last_fired = now in interval_should_fire,
-                                // so this tick is suppressed and the next
-                                // tick retries. Surface the read failure so
-                                // a persistently-unreadable anchor is visible
-                                // rather than silently stalling the schedule.
-                                tracing::warn!(
-                                    community_id = %community_id,
-                                    workflow_id = %workflow.id,
-                                    "Cron tick: failed to read interval restart anchor, \
-                                     suppressing this tick: {e}"
-                                );
-                                None
-                            }
-                        },
-                    };
-                    if !self.interval_prefilter_should_fire(
-                        community_id,
-                        workflow.id,
-                        dur,
-                        last,
-                        now,
-                    ) {
-                        continue;
-                    }
-                    match interval_fire_instant(dur, now, workflow.id) {
-                        Some(instant) => (instant, "interval"),
-                        None => continue,
-                    }
-                }
-                _ => continue, // Non-schedule triggers handled by on_event()
-            };
-
-            // SEC-006: recheck the owner's current channel authority
-            // BEFORE the durable claim. Placing the gate after the claim
-            // would let a revoked owner's workflow consume the
-            // at-most-once fire slot (claims are never re-fired), turning
-            // revocation into a denial-of-fire for a later re-enable.
-            if let Err(e) = self
-                .check_owner_authority(community_id, channel_id, &workflow.owner_pubkey, &def)
-                .await
-            {
-                self.log_owner_denial(community_id, workflow.id, trigger_type, &e);
-                continue;
-            }
-
-            // Durable at-most-once claim — the cross-pod fire boundary.
-            // The loser receives `None` and skips BEFORE any run creation or
-            // side effect. `community_id` is the workflow row's own
-            // community (server provenance from the scan), never client
-            // input; the claim binds `(community_id, workflow_id,
-            // scheduled_for)` so a duplicate workflow UUID in another
-            // community claims independently.
-            match self
-                .db
-                .claim_scheduled_workflow_fire(workflow.scope(), workflow.id, scheduled_for)
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    // Another pod (or an earlier tick this pod) already
-                    // claimed this instant. Still advance the in-memory
-                    // interval clock so we don't re-attempt the claim every
-                    // tick for the rest of the interval.
-                    if trigger_type == "interval" {
-                        self.last_fired.insert((community_id, workflow.id), now);
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        workflow_id = %workflow.id,
-                        "Cron tick: scheduled-fire claim failed: {e}"
-                    );
-                    continue;
-                }
-            }
-
-            // Fix 5: handle serialization errors explicitly rather than silently
-            // dropping the trigger context with .ok().
-            let trigger_ctx = executor::TriggerContext {
-                channel_id: channel_id.to_string(),
-                timestamp: now.timestamp().to_string(),
-                ..Default::default()
-            };
-            let trigger_ctx_json = match serde_json::to_value(&trigger_ctx) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    tracing::error!(
-                        workflow_id = %workflow.id,
-                        "Cron tick: failed to serialize trigger context: {e}"
-                    );
-                    continue;
-                }
-            };
-
-            let run_id = match self
-                .db
-                .create_workflow_run(
-                    workflow.scope(),
-                    workflow.id,
-                    None, // no trigger event for cron
-                    trigger_ctx_json.as_ref(),
-                    &buzz_db::workflow::RunCause::Schedule,
-                )
-                .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::error!(
-                        workflow_id = %workflow.id,
-                        "Cron tick: failed to create workflow run: {e}"
-                    );
-                    // The claim is held but the run failed to create. The
-                    // claim row intentionally stays (its `workflow_run_id`
-                    // NULL) so this instant is not re-fired: at-most-once is
-                    // preserved over exactly-once on transient run-insert
-                    // failures.
-                    continue;
-                }
-            };
-
-            // Link the won claim to its run for ops/audit forensics. The
-            // claim row already guarantees dedupe; this is best-effort.
-            if let Err(e) = self
-                .db
-                .attach_scheduled_workflow_run(workflow.scope(), workflow.id, scheduled_for, run_id)
-                .await
-            {
-                tracing::warn!(
-                    workflow_id = %workflow.id,
-                    run_id = %run_id,
-                    "Cron tick: failed to attach run to scheduled-fire claim: {e}"
-                );
-            }
-
-            // Update last_fired AFTER a successful claim+insert so that a
-            // failure doesn't suppress the next tick for the full interval.
-            // Only needed for interval triggers — cron uses window-based
-            // matching which already prevents double-fire within the same
-            // minute, and the durable claim backstops both.
-            if trigger_type == "interval" {
-                self.last_fired.insert((community_id, workflow.id), now);
-            }
-
-            // Fix 6: log the specific trigger type (cron vs interval).
-            tracing::info!(
-                workflow_id = %workflow.id,
-                run_id = %run_id,
-                trigger = trigger_type,
-                "Cron trigger fired"
-            );
-
-            let engine = Arc::clone(self);
-            let def_clone = def.clone();
-            let ctx_clone = trigger_ctx.clone();
-            tokio::spawn(async move {
-                let result =
-                    executor::execute_run(&engine, community_id, run_id, &def_clone, &ctx_clone)
-                        .await;
-                engine
-                    .finalize_run(community_id, run_id, result, None)
-                    .await;
-            });
-        }
-
-        // Fix 1: prune stale last_fired entries for workflows that are no longer
-        // active/enabled. Without this the DashMap grows monotonically as
-        // workflows are deleted or disabled. Keyed by `(community_id, id)` so
-        // entries are matched to the same scope they were inserted under.
-        let active_ids: std::collections::HashSet<(CommunityId, Uuid)> =
-            workflows.iter().map(|w| (w.community_id, w.id)).collect();
-        self.last_fired.retain(|key, _| active_ids.contains(key));
-    }
 }
 
 /// The cache behind [`WorkflowEngine::ban_denial_warned`]: an entry expires
@@ -865,132 +554,6 @@ fn should_warn_owner_denial(
         .entry((community_id, workflow_id))
         .or_insert(())
         .is_fresh()
-}
-
-/// Find the cron schedule instant that fired within the `window_secs`-wide
-/// window ending at `now`, if any.
-///
-/// Uses window-based matching: finds the next scheduled time after
-/// `(now - window_secs)` and returns it when it falls at or before `now`.
-/// This tolerates tick drift gracefully — a 61s tick won't miss a
-/// minute-granularity cron expression. The returned instant is the cron's own
-/// scheduled time (not `now`), so every pod evaluating the same expression in
-/// the same window computes the *same* value — making it a safe, deterministic
-/// claim anchor for cross-pod at-most-once firing.
-///
-/// Returns `None` (and logs a warning) if the expression is invalid or nothing
-/// is due in the window.
-fn cron_fire_instant(
-    expr: &str,
-    now: DateTime<Utc>,
-    window_secs: i64,
-    workflow_id: Uuid,
-) -> Option<DateTime<Utc>> {
-    let normalized = schema::normalize_cron(expr);
-    match normalized.parse::<cron::Schedule>() {
-        Ok(sched) => {
-            let window_start = now - chrono::Duration::seconds(window_secs);
-            sched.after(&window_start).next().filter(|t| *t <= now)
-        }
-        Err(e) => {
-            tracing::warn!(
-                workflow_id = %workflow_id,
-                "Cron tick: invalid cron expression '{expr}': {e}"
-            );
-            None
-        }
-    }
-}
-
-/// Quantize `now` to the interval bucket boundary, yielding a deterministic
-/// claim anchor that every pod computes identically within the same bucket.
-///
-/// The boundary is `floor(now / interval) * interval` from the Unix epoch.
-/// Because the scheduler ticks every 60s and interval schedules are minutes or
-/// longer, bounded cross-pod clock skew keeps all pods inside the same bucket,
-/// so they collide on one `(community, workflow, scheduled_for)` claim — only
-/// one wins and creates the run. Returns `None` if the duration is unparseable
-/// or non-positive (the caller skips firing).
-fn interval_fire_instant(
-    dur: &str,
-    now: DateTime<Utc>,
-    workflow_id: Uuid,
-) -> Option<DateTime<Utc>> {
-    match executor::parse_duration_secs(dur) {
-        Ok(interval_secs) if interval_secs > 0 => {
-            let secs = interval_secs as i64;
-            let bucket = (now.timestamp().div_euclid(secs)) * secs;
-            DateTime::from_timestamp(bucket, 0)
-        }
-        Ok(_) => {
-            tracing::warn!(
-                workflow_id = %workflow_id,
-                "Cron tick: interval duration is zero — skipping"
-            );
-            None
-        }
-        Err(e) => {
-            tracing::warn!(
-                workflow_id = %workflow_id,
-                "Cron tick: invalid interval '{dur}': {e}"
-            );
-            None
-        }
-    }
-}
-
-/// Check whether an interval trigger should fire based on the last-fired time.
-///
-/// `last_fired` is `None` on the first tick after startup — in that case we
-/// default to `now`, which prevents an immediate fire and waits a full interval.
-///
-/// Returns `false` (and logs a warning) if the duration string is invalid.
-fn interval_should_fire(
-    dur: &str,
-    last_fired: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    workflow_id: Uuid,
-) -> bool {
-    match executor::parse_duration_secs(dur) {
-        Ok(interval_secs) => {
-            // Default to now on first tick — prevents immediate fire after startup.
-            let last = last_fired.unwrap_or(now);
-            let elapsed = (now - last).num_seconds().unsigned_abs();
-            elapsed >= interval_secs
-        }
-        Err(e) => {
-            tracing::warn!(
-                workflow_id = %workflow_id,
-                "Cron tick: invalid interval '{dur}': {e}"
-            );
-            false
-        }
-    }
-}
-
-/// Interval prefilter decision + cold-start anchor seed. See the
-/// [`WorkflowEngine::interval_prefilter_should_fire`] wrapper for the liveness
-/// rationale. Free function over the `last_fired` map so it is unit-testable
-/// without a `Db`/Postgres: the only state it touches is the in-memory anchor.
-///
-/// Returns `true` to fire, `false` to suppress. On the cold-start `None` suppress
-/// path it seeds `now` so the next tick has a real anchor; it never advances an
-/// existing (`Some`) anchor, which is mid-interval and must elapse on its own.
-fn interval_prefilter_should_fire(
-    last_fired: &DashMap<(CommunityId, Uuid), DateTime<Utc>>,
-    community_id: CommunityId,
-    workflow_id: Uuid,
-    dur: &str,
-    last: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> bool {
-    if interval_should_fire(dur, last, now, workflow_id) {
-        return true;
-    }
-    if last.is_none() {
-        last_fired.insert((community_id, workflow_id), now);
-    }
-    false
 }
 
 /// Check emoji and filter-expression conditions that determine whether a
@@ -1173,276 +736,12 @@ fn trigger_matches_event(trigger: &TriggerDef, kind_u32: u32) -> bool {
 }
 
 #[cfg(test)]
+mod schedule_postgres_tests;
+
+#[cfg(test)]
 mod postgres_tests {
     use super::*;
-
-    #[test]
-    fn cron_fire_instant_matches_within_window() {
-        // "every minute" cron — should always fire within a 60s window.
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:30Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let wf_id = Uuid::new_v4();
-        // The matched instant is the minute boundary 12:00:00, NOT `now`.
-        assert_eq!(
-            cron_fire_instant("* * * * *", now, 60, wf_id),
-            Some(
-                chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc)
-            ),
-            "every-minute cron should return the minute boundary as the anchor"
-        );
-    }
-
-    #[test]
-    fn cron_fire_instant_returns_none_for_invalid_expr() {
-        let now = Utc::now();
-        let wf_id = Uuid::new_v4();
-        assert!(
-            cron_fire_instant("not-a-cron", now, 60, wf_id).is_none(),
-            "invalid cron should return None"
-        );
-    }
-
-    #[test]
-    fn cron_fire_instant_returns_none_outside_window() {
-        // Fixed time: 2026-06-15 14:30:00 UTC (a Sunday in June)
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T14:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let wf_id = Uuid::new_v4();
-        // "0 0 1 1 *" = midnight on Jan 1 only — June 15 is definitely outside.
-        assert!(
-            cron_fire_instant("0 0 1 1 *", now, 60, wf_id).is_none(),
-            "Jan-1-only cron should not fire on June 15"
-        );
-    }
-
-    #[test]
-    fn cron_fire_instant_at_exact_minute_boundary() {
-        // Fixed time: exactly 09:00:00 UTC. Cron "0 9 * * *" fires at 09:00.
-        // Window [08:59:00, 09:00:00] should contain the fire time.
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let wf_id = Uuid::new_v4();
-        assert_eq!(
-            cron_fire_instant("0 9 * * *", now, 60, wf_id),
-            Some(now),
-            "cron should fire at exact minute boundary, anchored on 09:00:00"
-        );
-    }
-
-    #[test]
-    fn cron_fire_instant_within_drift_window_anchors_on_scheduled_time() {
-        // Fixed time: 09:00:45 UTC (45s drift). Cron "0 9 * * *" fires at 09:00.
-        // Window [08:59:45, 09:00:45] should still contain 09:00:00. Critically,
-        // the anchor is the *scheduled* 09:00:00 — not the drifted `now` — so a
-        // second pod ticking at 09:00:50 computes the identical claim key.
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:00:45Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let wf_id = Uuid::new_v4();
-        assert_eq!(
-            cron_fire_instant("0 9 * * *", now, 60, wf_id),
-            Some(
-                chrono::DateTime::parse_from_rfc3339("2026-06-15T09:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc)
-            ),
-            "cron anchor must be the scheduled instant, stable across pod tick drift"
-        );
-    }
-
-    #[test]
-    fn cron_fire_instant_returns_none_just_outside_window() {
-        // Fixed time: 09:01:01 UTC. Cron "0 9 * * *" fires at 09:00:00.
-        // Window [09:00:01, 09:01:01] does NOT contain 09:00:00.
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:01:01Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let wf_id = Uuid::new_v4();
-        assert!(
-            cron_fire_instant("0 9 * * *", now, 60, wf_id).is_none(),
-            "cron should not fire 61s after the scheduled time"
-        );
-    }
-
-    #[test]
-    fn interval_fire_instant_quantizes_to_bucket_boundary() {
-        // Two pods ticking at different sub-interval offsets must compute the
-        // *same* bucket boundary so they collide on one claim. 1h interval,
-        // epoch-aligned: 12:34:56 and 12:59:01 both floor to 12:00:00.
-        let wf_id = Uuid::new_v4();
-        let a = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:34:56Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let b = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:59:01Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let bucket = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(interval_fire_instant("1h", a, wf_id), Some(bucket));
-        assert_eq!(interval_fire_instant("1h", b, wf_id), Some(bucket));
-        // Next hour is a distinct bucket.
-        let c = chrono::DateTime::parse_from_rfc3339("2026-06-15T13:00:10Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let next_bucket = chrono::DateTime::parse_from_rfc3339("2026-06-15T13:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(interval_fire_instant("1h", c, wf_id), Some(next_bucket));
-    }
-
-    #[test]
-    fn interval_fire_instant_returns_none_for_invalid_duration() {
-        let now = Utc::now();
-        let wf_id = Uuid::new_v4();
-        assert!(interval_fire_instant("not-a-duration", now, wf_id).is_none());
-    }
-
-    #[test]
-    fn interval_should_fire_returns_false_on_first_tick() {
-        // When last_fired is None (first tick), defaults to now → elapsed = 0 → false.
-        let now = Utc::now();
-        let wf_id = Uuid::new_v4();
-        assert!(
-            !interval_should_fire("1h", None, now, wf_id),
-            "first tick should not fire immediately"
-        );
-    }
-
-    #[test]
-    fn interval_should_fire_returns_true_after_interval_elapsed() {
-        let wf_id = Uuid::new_v4();
-        let now = Utc::now();
-        // last_fired was 2 hours ago; interval is 1h → should fire.
-        let last = now - chrono::Duration::hours(2);
-        assert!(
-            interval_should_fire("1h", Some(last), now, wf_id),
-            "should fire after interval elapsed"
-        );
-    }
-
-    #[test]
-    fn interval_should_fire_returns_false_before_interval_elapsed() {
-        let wf_id = Uuid::new_v4();
-        let now = Utc::now();
-        // last_fired was 30 minutes ago; interval is 1h → should not fire.
-        let last = now - chrono::Duration::minutes(30);
-        assert!(
-            !interval_should_fire("1h", Some(last), now, wf_id),
-            "should not fire before interval elapsed"
-        );
-    }
-
-    #[test]
-    fn interval_should_fire_returns_false_for_invalid_duration() {
-        let now = Utc::now();
-        let wf_id = Uuid::new_v4();
-        assert!(
-            !interval_should_fire("not-a-duration", None, now, wf_id),
-            "invalid duration should return false"
-        );
-    }
-
-    #[test]
-    fn interval_should_fire_at_exact_boundary() {
-        let wf_id = Uuid::new_v4();
-        let now = Utc::now();
-        // last_fired was exactly 1 hour ago; interval is 1h → should fire (elapsed >= interval).
-        let last = now - chrono::Duration::hours(1);
-        assert!(
-            interval_should_fire("1h", Some(last), now, wf_id),
-            "should fire at exact interval boundary"
-        );
-    }
-
-    // ── Interval cold-start liveness (Max's blocker on the scheduled lane) ──
-    // A brand-new interval workflow has no in-memory anchor and no prior durable
-    // claim, so the prefilter resolves `last = None`. Without seeding, every tick
-    // reads `None`, suppresses, and writes nothing — the workflow never fires.
-    // `interval_prefilter_should_fire` must seed `now` on that first suppress so a
-    // real anchor exists for the next tick.
-
-    #[test]
-    fn interval_cold_start_seeds_anchor_then_fires_after_one_interval() {
-        let map: DashMap<(CommunityId, Uuid), DateTime<Utc>> = DashMap::new();
-        let community = CommunityId::from_uuid(Uuid::new_v4());
-        let wf = Uuid::new_v4();
-        let t0 = Utc::now();
-
-        // Tick 1 (cold start): no in-memory entry, DB anchor is None → last = None.
-        let fired_1 = interval_prefilter_should_fire(&map, community, wf, "1h", None, t0);
-        assert!(!fired_1, "first tick must suppress (wait a full interval)");
-        let seeded = map.get(&(community, wf)).map(|v| *v);
-        assert_eq!(
-            seeded,
-            Some(t0),
-            "first suppressed tick must seed the anchor to `now`, else it suppresses forever"
-        );
-
-        // Tick 2, mid-interval: caller now passes the seeded anchor as `last`.
-        let t1 = t0 + chrono::Duration::minutes(30);
-        let last = map.get(&(community, wf)).map(|v| *v);
-        let fired_2 = interval_prefilter_should_fire(&map, community, wf, "1h", last, t1);
-        assert!(!fired_2, "still mid-interval → suppress");
-        assert_eq!(
-            map.get(&(community, wf)).map(|v| *v),
-            Some(t0),
-            "mid-interval suppress must NOT advance the anchor (or it would never elapse)"
-        );
-
-        // Tick 3, one interval elapsed → fire.
-        let t2 = t0 + chrono::Duration::hours(1);
-        let last = map.get(&(community, wf)).map(|v| *v);
-        let fired_3 = interval_prefilter_should_fire(&map, community, wf, "1h", last, t2);
-        assert!(
-            fired_3,
-            "after one full interval the cold-started workflow must fire"
-        );
-    }
-
-    #[test]
-    fn interval_prefilter_does_not_advance_existing_anchor_on_suppress() {
-        // Regression for the inverse bug: if a `Some` anchor were re-seeded to
-        // `now` on every suppressed tick, the interval would never elapse.
-        let map: DashMap<(CommunityId, Uuid), DateTime<Utc>> = DashMap::new();
-        let community = CommunityId::from_uuid(Uuid::new_v4());
-        let wf = Uuid::new_v4();
-        let now = Utc::now();
-        let anchor = now - chrono::Duration::minutes(10); // 10m into a 1h interval
-        map.insert((community, wf), anchor);
-
-        let fired = interval_prefilter_should_fire(&map, community, wf, "1h", Some(anchor), now);
-        assert!(!fired, "mid-interval suppress");
-        assert_eq!(
-            map.get(&(community, wf)).map(|v| *v),
-            Some(anchor),
-            "existing anchor must be preserved exactly, not advanced to now"
-        );
-    }
-
-    #[test]
-    fn interval_prefilter_passes_through_a_due_fire_without_touching_anchor() {
-        // When the interval has elapsed the prefilter returns true and leaves the
-        // anchor to the post-claim update path (which writes `now` only on a won
-        // claim), so the prefilter must not seed here.
-        let map: DashMap<(CommunityId, Uuid), DateTime<Utc>> = DashMap::new();
-        let community = CommunityId::from_uuid(Uuid::new_v4());
-        let wf = Uuid::new_v4();
-        let now = Utc::now();
-        let anchor = now - chrono::Duration::hours(2); // overdue on a 1h interval
-
-        let fired = interval_prefilter_should_fire(&map, community, wf, "1h", Some(anchor), now);
-        assert!(fired, "overdue interval must fire");
-        assert!(
-            map.get(&(community, wf)).is_none(),
-            "a firing tick must not seed via the prefilter; the post-claim path owns the write"
-        );
-    }
+    use chrono::Utc;
 
     #[test]
     fn workflow_config_defaults() {
@@ -2087,7 +1386,7 @@ steps:
             })
     }
 
-    async fn setup_db() -> buzz_db::Db {
+    pub(crate) async fn setup_db() -> buzz_db::Db {
         buzz_db::Db::new(&buzz_db::DbConfig {
             database_url: test_database_url(),
             ..Default::default()
@@ -2098,7 +1397,11 @@ steps:
 
     /// Create a community, a channel owned by `creator`, and add `member` as a
     /// plain member. Returns `(community, channel)`.
-    async fn setup_channel(db: &buzz_db::Db, creator: &[u8], member: &[u8]) -> (CommunityId, Uuid) {
+    pub(crate) async fn setup_channel(
+        db: &buzz_db::Db,
+        creator: &[u8],
+        member: &[u8],
+    ) -> (CommunityId, Uuid) {
         let host = format!("sec006-{}.example", Uuid::new_v4().simple());
         let community = match db
             .create_community_with_owner(
@@ -2383,129 +1686,6 @@ steps:
         assert!(
             !should_warn_owner_denial(&warned, community, wf_a, &banned),
             "and is suppressed again for the next interval"
-        );
-    }
-
-    fn schedule_def(name: &str) -> String {
-        serde_json::json!({
-            "name": name,
-            "trigger": {"on": "schedule", "cron": "* * * * *"},
-            "steps": [{"id": "s1", "action": "send_message", "text": "tick"}],
-            "enabled": true,
-        })
-        .to_string()
-    }
-
-    /// A cron tick must skip a banned owner's workflow and an agent-owned
-    /// workflow whose human owner is banned, without consuming either
-    /// workflow's scheduled-fire claim: once unbanned, a tick for the same
-    /// instant fires them. An unbanned workflow on the same tick still fires.
-    ///
-    /// `cron_tick` scans every enabled workflow in the database. The
-    /// PostgreSQL lane gives each test process its own database
-    /// (`scripts/postgres-test-wrapper.sh`), and the assertions read only
-    /// this test's workflows, so another test's schedules cannot affect it.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn cron_tick_skips_banned_owners_without_consuming_the_claim() {
-        let db = setup_db().await;
-        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
-        let member = nostr::Keys::generate().public_key().to_bytes().to_vec();
-        let (community, channel_id) = setup_channel(&db, &creator, &member).await;
-
-        let human = nostr::Keys::generate().public_key().to_bytes().to_vec();
-        let agent = nostr::Keys::generate().public_key().to_bytes().to_vec();
-        db.ensure_user(Scope::Home(community), &human)
-            .await
-            .expect("human user");
-        db.ensure_user(Scope::Home(community), &agent)
-            .await
-            .expect("agent user");
-        assert!(db
-            .set_agent_owner(Scope::Home(community), &agent, &human)
-            .await
-            .expect("set agent owner"));
-        db.add_member(
-            Scope::Channel(community, channel_id),
-            &agent,
-            buzz_db::channel::MemberRole::Member,
-            Some(&creator),
-        )
-        .await
-        .expect("add agent member");
-
-        let mut workflows = Vec::new();
-        for (owner, name, secret) in [
-            (&member, "cron-banned-owner", [0u8; 32]),
-            (&agent, "cron-banned-agent-owner", [1u8; 32]),
-            (&creator, "cron-control", [2u8; 32]),
-        ] {
-            let id = db
-                .create_workflow(
-                    Scope::Channel(community, channel_id),
-                    owner,
-                    name,
-                    &schedule_def(name),
-                    &secret,
-                )
-                .await
-                .expect("create workflow");
-            workflows.push(id);
-        }
-        let [banned_wf, agent_wf, control_wf] =
-            <[Uuid; 3]>::try_from(workflows).expect("three workflows created");
-        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
-        let run_count = |workflow_id| {
-            let db = db.clone();
-            async move {
-                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
-                    .await
-                    .expect("list runs")
-                    .len()
-            }
-        };
-
-        db.ban_community_member(Scope::Home(community), &member, &creator, None, None)
-            .await
-            .expect("ban owner");
-        db.ban_community_member(Scope::Home(community), &human, &creator, None, None)
-            .await
-            .expect("ban agent's human owner");
-        let now = Utc::now();
-        engine.cron_tick(now).await;
-        assert_eq!(run_count(banned_wf).await, 0, "banned owner must not fire");
-        assert_eq!(
-            run_count(agent_wf).await,
-            0,
-            "an agent whose human owner is banned must not fire"
-        );
-        assert_eq!(
-            run_count(control_wf).await,
-            1,
-            "an unbanned workflow on the same tick still fires"
-        );
-
-        for pubkey in [&member, &human] {
-            assert!(db
-                .unban_community_member(Scope::Home(community), pubkey, &creator)
-                .await
-                .expect("unban"));
-        }
-        engine.cron_tick(now).await;
-        assert_eq!(
-            run_count(banned_wf).await,
-            1,
-            "the denied tick must not have consumed the owner's claim"
-        );
-        assert_eq!(
-            run_count(agent_wf).await,
-            1,
-            "the denied tick must not have consumed the agent's claim"
-        );
-        assert_eq!(
-            run_count(control_wf).await,
-            1,
-            "the control's claim for this instant is already taken"
         );
     }
 
@@ -2835,12 +2015,29 @@ steps:
             Some(RunCause::Event(outsider_bytes.clone()))
         );
 
-        // The first tick fires the cron and seeds the interval anchor; the
-        // interval fires once a full interval has elapsed.
-        let now = Utc::now();
-        engine.cron_tick(now).await;
-        assert_eq!(latest_cause(cron_wf).await, Some(RunCause::Schedule));
-        engine.cron_tick(now + chrono::Duration::seconds(61)).await;
-        assert_eq!(latest_cause(interval_wf).await, Some(RunCause::Schedule));
+        // A due schedule item fires its workflow with the schedule cause.
+        let due = |workflow_id| {
+            let db = db.clone();
+            async move {
+                let workflow = db
+                    .get_workflow(Scope::Community(community), workflow_id)
+                    .await
+                    .expect("workflow");
+                serde_json::json!({
+                    "workflow_id": workflow_id.to_string(),
+                    "scheduled_for": (Utc::now() - chrono::Duration::seconds(5)).timestamp(),
+                    "definition_hash": hex::encode(&workflow.definition_hash),
+                })
+            }
+        };
+        for workflow_id in [cron_wf, interval_wf] {
+            assert_eq!(
+                engine
+                    .fire_schedule_item(community, &due(workflow_id).await)
+                    .await,
+                ScheduleFire::Done
+            );
+            assert_eq!(latest_cause(workflow_id).await, Some(RunCause::Schedule));
+        }
     }
 }
