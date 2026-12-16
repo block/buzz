@@ -111,3 +111,9 @@ CREATE UNIQUE INDEX idx_channels_group_handle ON channels (community_id, handle)
 CREATE INDEX idx_channels_auto_join ON channels (community_id)
     WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
       AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;
+-- The channels that name a membership authority (NIP-MA): the lookup of the
+-- private channels whose kind:39000 a user reads as the authority
+-- (`Db::group_metadata_channels`). Partial, so it holds only those rows.
+-- Created by migration 20261215020000.
+CREATE INDEX idx_channels_membership_authority ON channels (community_id, membership_authority)
+    WHERE membership_authority IS NOT NULL AND deleted_at IS NULL;

@@ -1770,13 +1770,15 @@ mod postgres_tests {
                 );
             }
         }
-        // The name indexes (0083, 0122) and the default-channel index (20261209192103)
-        // are compared on their own for that reason.
+        // The name indexes (0083, 0122), the default-channel index (20261209192103) and
+        // the membership-authority index (20261215020000) are compared on their own
+        // for that reason.
         for (index, migration) in [
             ("idx_channels_listed_name", "0083"),
             ("idx_channels_group_name", "0122"),
             ("idx_channels_auto_join", "20261209192103"),
             ("idx_channels_group_handle", "20261215152500"),
+            ("idx_channels_membership_authority", "20261215020000"),
         ] {
             let named = |shapes: Vec<(String, String, String)>| {
                 shapes

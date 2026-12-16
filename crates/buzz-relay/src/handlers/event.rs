@@ -475,11 +475,40 @@ async fn check_channel_fanout_access(
         .await;
     let mut allowed = Vec::with_capacity(recipients.len());
     let mut unverified = Vec::new();
+    let mut outsiders = Vec::new();
     for (found, pubkey) in recipients {
         if members.members.contains(&pubkey) {
             allowed.push(found);
         } else if members.unverified.contains(&pubkey) {
             unverified.push(found);
+        } else {
+            outsiders.push((found, pubkey));
+        }
+    }
+    // A private authority channel's metadata is also read by its authority,
+    // and by its creator until the authority's first list (NIP-MA), whom the
+    // membership check leaves out. No other kind of the channel is.
+    if !outsiders.is_empty() && kind == buzz_core::kind::KIND_NIP29_GROUP_METADATA {
+        let candidates: Vec<Vec<u8>> = outsiders.iter().map(|(_, pubkey)| pubkey.clone()).collect();
+        match state
+            .db
+            .group_metadata_readers(
+                buzz_db::Scope::Channel(community_id, channel_id),
+                &candidates,
+            )
+            .await
+        {
+            Ok(readers) => {
+                for (found, pubkey) in outsiders {
+                    if readers.contains(&pubkey) {
+                        allowed.push(found);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(%channel_id, error_kind = %e.kind(), "group metadata fan-out: reader lookup failed");
+                unverified.extend(outsiders.into_iter().map(|(found, _)| found));
+            }
         }
     }
     FanoutAccess {

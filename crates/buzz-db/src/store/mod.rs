@@ -167,6 +167,11 @@ mod admin_adds_postgres_tests;
 #[cfg(test)]
 mod membership_authority_postgres_tests;
 
+mod authority_metadata;
+
+#[cfg(test)]
+mod authority_metadata_postgres_tests;
+
 #[cfg(test)]
 mod row_id_postgres_tests;
 

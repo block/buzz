@@ -65,6 +65,8 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_id,
         kinds,
         pubkey,
+        // Read only for kind:39000, a channel row these lookups never read.
+        group_metadata_channels: _,
         since,
         until,
         limit,
