@@ -295,8 +295,9 @@ async fn mentionable_follows_the_switch_and_group_authority() {
         let metadata = metadata_event_id(&on, &tenant, id).await;
         assert_eq!(found.contains(&metadata), expected, "{id}: {found:?}");
     }
-    // A client that echoes every `t` after the type back as labels, the
-    // discovery tag included, still edits the group; the tag is no label.
+    // The discovery tag follows `P`, so the labels (the `t`s between the
+    // type and `P`) never include it. A client that echoes it back as a
+    // label still edits the group, and the group publishes no such label.
     edit_channel(
         &on,
         &tenant,
@@ -306,24 +307,19 @@ async fn mentionable_follows_the_switch_and_group_authority() {
     )
     .await
     .expect("labels echoed with the discovery tag");
-    let t_values: Vec<String> = group_state_tags(&on, &tenant, group, 39000)
+    let identity: Vec<String> = group_state_tags(&on, &tenant, group, 39000)
         .await
         .into_iter()
-        .filter(|tag| tag.len() == 2 && tag[0] == "t")
-        .map(|tag| tag[1].clone())
+        .filter(|tag| tag.len() == 2 && (tag[0] == "t" || tag[0] == "P"))
+        .map(|tag| {
+            if tag[0] == "P" {
+                "P".to_owned()
+            } else {
+                tag[1].clone()
+            }
+        })
         .collect();
-    assert_eq!(t_values, ["group", "design", "mentionable"]);
-    // Echoed alone, the discovery tag means every label was removed.
-    edit_channel(&on, &tenant, &owner, group, &[&["t", "mentionable"]])
-        .await
-        .expect("labels cleared by echoing only the discovery tag");
-    let t_values: Vec<String> = group_state_tags(&on, &tenant, group, 39000)
-        .await
-        .into_iter()
-        .filter(|tag| tag.len() == 2 && tag[0] == "t")
-        .map(|tag| tag[1].clone())
-        .collect();
-    assert_eq!(t_values, ["group", "mentionable"]);
+    assert_eq!(identity, ["group", "design", "P", "mentionable"]);
 
     // Turning it off works with the switch off; archiving drops it too.
     edit_channel(&off, &tenant, &owner, group, &[&["mentionable", "false"]])

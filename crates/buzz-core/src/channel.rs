@@ -122,11 +122,9 @@ pub const MAX_CHANNEL_PINS: usize = 250;
 pub const RESERVED_CHANNEL_LABELS: &[&str] =
     &["stream", "forum", "dm", "workflow", "system", "group"];
 
-/// The `t` value a mentionable group's kind:39000 also carries, after its
-/// type and labels, so `{"kinds":[39000],"#t":["mentionable"]}` finds every
-/// mentionable group. It is not a label: the relay drops it from the labels
-/// a kind:9007 or kind:9002 sends, so a client that echoes every `t` after
-/// the first back as labels keeps working.
+/// The `t` value a mentionable group's kind:39000 also carries, after `P`,
+/// so `{"kinds":[39000],"#t":["mentionable"]}` finds every mentionable group.
+/// Following `P`, it is never read as a label (NIP-CL identity tags).
 pub const MENTIONABLE_GROUP_TAG: &str = "mentionable";
 
 /// Why a set of channel labels was refused.

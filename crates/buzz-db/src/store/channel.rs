@@ -1237,12 +1237,14 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     {
         tags.push(tag(&["t", label]));
     }
+    tags.push(tag(&["P", &hex::encode(&channel.created_by)]));
     // A mentionable group is also findable by `#t:["mentionable"]`, so a
-    // client lists every one in one read.
-    if mentionable && channel.channel_type == ChannelType::Group.as_str() {
+    // client lists every one in one read. It follows `P`, so a reader that
+    // takes the `t`s before `P` as labels (NIP-CL identity tags) never sees
+    // it as one.
+    if mentionable && is_group {
         tags.push(tag(&["t", buzz_core::channel::MENTIONABLE_GROUP_TAG]));
     }
-    tags.push(tag(&["P", &hex::encode(&channel.created_by)]));
     // Creation time, so readers can pick the oldest of two channels. The
     // event's own created_at changes on every edit.
     tags.push(tag(&[
@@ -3074,12 +3076,26 @@ mod group_metadata_tag_tests {
         let tags = group_metadata_tags(&group, &[]);
         assert!(tags.contains(&handle));
         assert!(tags.contains(&mentionable));
-        let t_values: Vec<&str> = tags
+        // NIP-CL identity order: type, labels, `P`, and only then the
+        // discovery tag, so it is never read as a label.
+        let mut labelled = group.clone();
+        labelled.labels = vec!["design".into()];
+        let creator = "01".repeat(32);
+        let labelled_tags = group_metadata_tags(&labelled, &[]);
+        let order: Vec<Vec<&str>> = labelled_tags
             .iter()
-            .filter(|t| t[0] == "t")
-            .map(|t| t[1].as_str())
+            .filter(|t| t[0] == "t" || t[0] == "P")
+            .map(|t| t.iter().map(String::as_str).collect())
             .collect();
-        assert_eq!(t_values, ["group", "mentionable"]);
+        assert_eq!(
+            order,
+            [
+                vec!["t", "group"],
+                vec!["t", "design"],
+                vec!["P", creator.as_str()],
+                vec!["t", "mentionable"],
+            ]
+        );
         // An archived group is not published as mentionable.
         let mut archived = group.clone();
         archived.archived_at = Some(chrono::Utc::now());

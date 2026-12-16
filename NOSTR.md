@@ -502,32 +502,27 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   keeps its handle.
 - kind:39000 publishes `["handle", "<handle>"]`, and while the group is
   mentionable, not archived, and the relay has group mentions on, a bare
-  `["mentionable"]`
-  and a `["t", "mentionable"]` after
-  its type and labels, so `{"kinds": [39000], "#t": ["mentionable"]}` finds
-  every mentionable group; that filter opts in to groups like
-  `#t:["group"]` does. `mentionable` is not a label: a kind:9007 or
-  kind:9002 that sends it back among a channel's `t` tags has it ignored, so
-  a client that echoes every `t` after the first as labels does not fail. A
-  client shows `t` values after the first as labels except `mentionable`,
-  and checks that the first `t` is `group` and that the bare flag is
-  present before it lists a group as mentionable. A group's label stored as
-  `mentionable` before this release is not published; a stream or forum
-  keeps publishing it. Either way it is dropped on the next label edit. `[["t", "mentionable"]]` alone clears the labels, like
-  `["t", ""]`.
+  `["mentionable"]` and a `["t", "mentionable"]` after `P`, so
+  `{"kinds": [39000], "#t": ["mentionable"]}` finds every mentionable group;
+  that filter opts in to groups like `#t:["group"]` does. Because it follows
+  `P`, it is never read as a label. A stream or forum may still carry a
+  `mentionable` label, so a client lists a channel as a mentionable group
+  only when its first `t` is `group` and it has the bare flag. A read
+  returns at most the relay's NIP-11 `max_limit` events, so a client pages
+  with `until` to list them all. A group's label stored as `mentionable` is
+  not published; a stream or forum keeps publishing it.
 - A connection whose token is limited to some channels may still read the
   stored kind:39000 of every mentionable group, as it may look up a profile
   to `p` someone: a filter whose only kind is 39000 and that has
   `#t:["mentionable"]`, alone or with the group's `#d`, reads them, so only
   snapshots that still advertise the group are returned. `#t` must hold
-  only that value. It reads nothing else of a group outside
-  its channels, not its members (kind:39002), no group that is not
-  mentionable, and no later kind:39000 of such a group live.
+  only that value. It reads nothing else of a group outside its channels:
+  not its members (kind:39002), no group that is not mentionable, and no
+  later kind:39000 of such a group live.
 - A group created before handles existed has no handle until an owner or
-  admin sets one, turns `mentionable` on, or edits its name, about,
-  labels, `join_role` or another column setting; that edit stores its
-  default. Archiving, unarchiving and topic or purpose edits alone do
-  not. So a
+  admin sets one, turns `mentionable` on, or edits its name, about, labels,
+  `join_role` or another column setting; that edit stores its default.
+  Archiving, unarchiving and topic or purpose edits alone do not. So a
   mentionable group always has a handle, and a published handle never
   changes unless an owner or admin changes it.
 

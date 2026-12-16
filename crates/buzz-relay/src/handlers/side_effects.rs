@@ -2811,15 +2811,9 @@ pub(crate) fn channel_labels_from_tags(
     event: &Event,
 ) -> Option<Result<Vec<String>, buzz_core::channel::ChannelLabelError>> {
     let mut values = Vec::new();
-    let mut has_t = false;
     for tag in event.tags.iter() {
         if tag.kind() == nostr::TagKind::t() {
-            has_t = true;
             match tag.content() {
-                // A mentionable group's discovery tag, not a label: a client
-                // that echoes every `t` after the type back as labels sends it.
-                // Echoed alone, it means the client removed every label.
-                Some(buzz_core::channel::MENTIONABLE_GROUP_TAG) => {}
                 Some(value) => values.push(value),
                 None => {
                     return Some(Err(buzz_core::channel::ChannelLabelError::Invalid(
@@ -2829,10 +2823,8 @@ pub(crate) fn channel_labels_from_tags(
             }
         }
     }
-    if !has_t {
+    if values.is_empty() {
         None
-    } else if values.is_empty() {
-        Some(Ok(Vec::new()))
     } else {
         Some(buzz_core::channel::parse_channel_labels(values))
     }
