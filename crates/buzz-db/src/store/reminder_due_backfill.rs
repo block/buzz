@@ -28,10 +28,17 @@
 //! reminder delivered or replaced after its item was queued is never published
 //! twice or late.
 //!
-//! Start it only after every relay that writes reminders queues their items:
-//! a relay that still writes none after the bound is captured leaves rows the
-//! backfill never visits, and validation then fails.
-//! [`Db::reminder_due_backfill_readiness`] answers whether the scan can go.
+//! Start it only after every relay that writes reminders queues their items.
+//! A relay that still writes reminders without items after the bound is
+//! captured is only partly caught. Such a row at a position the walk already
+//! passed (below the checkpoint) is never visited, and validation, which reads
+//! every position through the bound, fails on it. Such a row above the bound is
+//! neither visited nor validated, so the backfill can complete while it has no
+//! item. Completion alone therefore does not prove every reminder is covered:
+//! [`Db::reminder_due_backfill_readiness`] is the proof the scan can go. It
+//! reads every reminder now, whatever its position, and also counts a reminder
+//! whose only items ended without delivering (failed or exhausted), which no
+//! worker will claim again.
 
 use std::num::NonZeroU32;
 
@@ -224,7 +231,7 @@ impl Backfill for ReminderDueItems {
             let Some(bound) = bound else {
                 return Ok(Validation::Holds);
             };
-            let missing = count_without_item(tx.conn(), Some(&bound.key()?)).await?;
+            let missing = count_without_item(tx.conn(), &bound.key()?).await?;
             Ok(if missing == 0 {
                 Validation::Holds
             } else {
@@ -241,20 +248,11 @@ fn min_key() -> Key {
     (Uuid::nil(), i64::MIN, DateTime::UNIX_EPOCH, Vec::new())
 }
 
-/// Up to `limit` pending reminders in `[from, through]` (`(from, through]`
-/// when `from_inclusive` is false), in walk order, each with whether it lacks
-/// a due item. The two-column prefix comparisons are what the partial index
-/// serves; the four-column ones fix the exact position.
-async fn page_rows(
-    conn: &mut PgConnection,
-    from: &Key,
-    from_inclusive: bool,
-    through: &Key,
-    limit: i64,
-) -> StepResult<Vec<PageRow>> {
-    // scope-lint: fleet: a batch pages across communities and admits each one it repairs
-    let rows = sqlx::query_as(
-        "SELECT e.community_id, e.not_before, e.created_at, e.id, e.channel_id, \
+/// The page of a batch. The two-column row comparisons are what the partial
+/// index `idx_events_not_before` serves; the four-column ones fix the exact
+/// position, with the event id as the unique tiebreaker, so reminders that
+/// share a community, due time and `created_at` are each visited once.
+const PAGE_SQL: &str = "SELECT e.community_id, e.not_before, e.created_at, e.id, e.channel_id, \
                 NOT EXISTS (SELECT 1 FROM outbox o \
                             WHERE o.community_id = e.community_id \
                               AND o.channel_id = COALESCE(e.channel_id, $12) \
@@ -268,44 +266,56 @@ async fn page_rows(
            AND ($6 OR (e.community_id, e.not_before, e.created_at, e.id) <> ($2, $3, $4, $5)) \
            AND (e.community_id, e.not_before) <= ($7, $8) \
            AND (e.community_id, e.not_before, e.created_at, e.id) <= ($7, $8, $9, $10) \
-         ORDER BY e.community_id, e.not_before, e.created_at, e.id LIMIT $11",
-    )
-    .bind(KIND_EVENT_REMINDER as i32)
-    .bind(from.0)
-    .bind(from.1)
-    .bind(from.2)
-    .bind(&from.3)
-    .bind(from_inclusive)
-    .bind(through.0)
-    .bind(through.1)
-    .bind(through.2)
-    .bind(&through.3)
-    .bind(limit)
-    .bind(HOME_CHANNEL_ID)
-    .bind(REMINDER_DUE_KIND)
-    .fetch_all(conn)
-    .await?;
+         ORDER BY e.community_id, e.not_before, e.created_at, e.id LIMIT $11";
+
+/// Up to `limit` pending reminders in `[from, through]` (`(from, through]`
+/// when `from_inclusive` is false), in walk order, each with whether it lacks
+/// a due item. The two-column prefix comparisons are what the partial index
+/// serves; the four-column ones fix the exact position.
+async fn page_rows(
+    conn: &mut PgConnection,
+    from: &Key,
+    from_inclusive: bool,
+    through: &Key,
+    limit: i64,
+) -> StepResult<Vec<PageRow>> {
+    // scope-lint: fleet: a batch pages across communities and admits each one it repairs
+    let rows = sqlx::query_as(PAGE_SQL)
+        .bind(KIND_EVENT_REMINDER as i32)
+        .bind(from.0)
+        .bind(from.1)
+        .bind(from.2)
+        .bind(&from.3)
+        .bind(from_inclusive)
+        .bind(through.0)
+        .bind(through.1)
+        .bind(through.2)
+        .bind(&through.3)
+        .bind(limit)
+        .bind(HOME_CHANNEL_ID)
+        .bind(REMINDER_DUE_KIND)
+        .fetch_all(conn)
+        .await?;
     Ok(rows)
 }
 
-/// Pending reminders that have no due item, through `bound` when given, in
-/// every community.
+/// Pending reminders that have no due item, through `bound`, in every
+/// community. An item in any state counts as covered: it holds the dedup key.
 async fn count_without_item(
     conn: &mut PgConnection,
-    bound: Option<&Key>,
+    bound: &Key,
 ) -> std::result::Result<i64, sqlx::Error> {
-    let unbounded = bound.is_none();
-    let through = bound.cloned().unwrap_or_else(min_key);
+    let through = bound;
     // scope-lint: fleet: the check covers every community's pending reminders
     let count = sqlx::query_scalar(
         "SELECT count(*) FROM events e \
          WHERE e.kind = $1 AND e.not_before IS NOT NULL \
            AND e.deleted_at IS NULL AND e.delivered_at IS NULL \
-           AND ($6 OR (e.community_id, e.not_before, e.created_at, e.id) <= ($2, $3, $4, $5)) \
+           AND (e.community_id, e.not_before, e.created_at, e.id) <= ($2, $3, $4, $5) \
            AND NOT EXISTS (SELECT 1 FROM outbox o \
                            WHERE o.community_id = e.community_id \
-                             AND o.channel_id = COALESCE(e.channel_id, $7) \
-                             AND o.kind = $8 \
+                             AND o.channel_id = COALESCE(e.channel_id, $6) \
+                             AND o.kind = $7 \
                              AND o.dedup_key = encode(e.id, 'hex'))",
     )
     .bind(KIND_EVENT_REMINDER as i32)
@@ -313,7 +323,6 @@ async fn count_without_item(
     .bind(through.1)
     .bind(through.2)
     .bind(&through.3)
-    .bind(unbounded)
     .bind(HOME_CHANNEL_ID)
     .bind(REMINDER_DUE_KIND)
     .fetch_one(conn)
@@ -328,20 +337,54 @@ pub struct ReminderDueReadiness {
     pub completed: bool,
     /// Pending reminders, in any community, that have no due item now.
     pub pending_without_item: i64,
+    /// Pending reminders whose items have all ended (`done` or `failed`): no
+    /// worker will claim them again, and once the items are pruned they look
+    /// like [`Self::pending_without_item`].
+    pub pending_with_only_finished_items: i64,
 }
 
 impl ReminderDueReadiness {
-    /// The backfill completed and no pending reminder lacks an item.
+    /// The backfill completed, and every pending reminder has an item a worker
+    /// can still claim.
     pub fn is_ready(&self) -> bool {
-        self.completed && self.pending_without_item == 0
+        self.completed
+            && self.pending_without_item == 0
+            && self.pending_with_only_finished_items == 0
     }
 }
 
+/// Pending reminders in every community with no due item, and with only items
+/// that ended.
+async fn count_unserved(conn: &mut PgConnection) -> std::result::Result<(i64, i64), sqlx::Error> {
+    // scope-lint: fleet: the check covers every community's pending reminders
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE i.total = 0), \
+                count(*) FILTER (WHERE i.total > 0 AND i.waiting = 0) \
+         FROM events e \
+         CROSS JOIN LATERAL ( \
+             SELECT count(*) AS total, count(*) FILTER (WHERE o.state = 'pending') AS waiting \
+             FROM outbox o \
+             WHERE o.community_id = e.community_id \
+               AND o.channel_id = COALESCE(e.channel_id, $2) \
+               AND o.kind = $3 \
+               AND o.dedup_key = encode(e.id, 'hex')) i \
+         WHERE e.kind = $1 AND e.not_before IS NOT NULL \
+           AND e.deleted_at IS NULL AND e.delivered_at IS NULL",
+    )
+    .bind(KIND_EVENT_REMINDER as i32)
+    .bind(HOME_CHANNEL_ID)
+    .bind(REMINDER_DUE_KIND)
+    .fetch_one(conn)
+    .await
+}
+
 impl Db {
-    /// Whether every pending reminder has a due item: the backfill
-    /// [`REMINDER_DUE_BACKFILL_ID`] is `completed`, and no pending reminder
-    /// lacks an item now. The relay's catch-up scan may be removed once this
-    /// is ready on a deployment whose relays all queue items.
+    /// Whether every pending reminder has a due item a worker can claim: the
+    /// backfill [`REMINDER_DUE_BACKFILL_ID`] is `completed`, no pending
+    /// reminder lacks an item now, and none has only items that ended. It reads
+    /// every reminder, not only those under the backfill's bound. The relay's
+    /// catch-up scan may be removed once this is ready on a deployment whose
+    /// relays all queue items.
     ///
     /// Scope: [`Scope::Fleet`]. The count reads every community.
     #[datastore_span(name = "reminder_due_backfill_readiness", system = "postgresql")]
@@ -358,10 +401,12 @@ impl Db {
             .await?
             .is_some_and(|record| record.state == BackfillState::Completed);
         let mut conn = self.pool.acquire().await?;
-        let pending_without_item = count_without_item(&mut conn, None).await?;
+        let (pending_without_item, pending_with_only_finished_items) =
+            count_unserved(&mut conn).await?;
         Ok(ReminderDueReadiness {
             completed,
             pending_without_item,
+            pending_with_only_finished_items,
         })
     }
 }
