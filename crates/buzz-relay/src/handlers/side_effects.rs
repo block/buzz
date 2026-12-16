@@ -983,7 +983,9 @@ pub async fn validate_admin_event(
             }
 
             // Validate label (`t`) values before storage.
-            if let Some(labels) = channel_labels_from_tags(event) {
+            if let Some(labels) =
+                channel_labels_from_tags(event, super::groups::is_group(&channel.channel_type))
+            {
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
@@ -2629,7 +2631,20 @@ pub(crate) async fn persist_edit_metadata(
         }
     }
     // All `t` tags together form the new label set. `["t", ""]` alone clears it.
-    if let Some(labels) = channel_labels_from_tags(event) {
+    // A channel's type never changes, so it is read only when a `t` value
+    // depends on it (a group's echoed discovery tag).
+    let group = echoes_mentionable_tag(event)
+        && super::groups::is_group(
+            &state
+                .db
+                .get_channel_for_event_write(buzz_db::Scope::Channel(
+                    tenant.community(),
+                    channel_id,
+                ))
+                .await?
+                .channel_type,
+        );
+    if let Some(labels) = channel_labels_from_tags(event, group) {
         edit.columns.labels = Some(labels.map_err(|e| anyhow::anyhow!("{e}"))?);
     }
     // A relay operator may rename a listed channel, archived ones included,
@@ -2807,13 +2822,24 @@ async fn resubscribe_members_after_unarchive(
 /// `None` when the event has no `t` tag. kind:9007 uses it for the initial
 /// labels and kind:9002 for a replacement set. A `t` tag without a value is
 /// refused.
+///
+/// For a group (`group`), a `mentionable` value is its discovery tag echoed
+/// back by a client that reads every `t` after the type as a label, not a
+/// label: it is dropped before the labels are counted, so a group at the
+/// label limit can still be edited. A group never publishes such a label
+/// anyway. Echoed alone, it clears the labels, like `["t", ""]`. Other
+/// channel types keep it as a label.
 pub(crate) fn channel_labels_from_tags(
     event: &Event,
+    group: bool,
 ) -> Option<Result<Vec<String>, buzz_core::channel::ChannelLabelError>> {
     let mut values = Vec::new();
+    let mut has_t = false;
     for tag in event.tags.iter() {
         if tag.kind() == nostr::TagKind::t() {
+            has_t = true;
             match tag.content() {
+                Some(buzz_core::channel::MENTIONABLE_GROUP_TAG) if group => {}
                 Some(value) => values.push(value),
                 None => {
                     return Some(Err(buzz_core::channel::ChannelLabelError::Invalid(
@@ -2823,11 +2849,22 @@ pub(crate) fn channel_labels_from_tags(
             }
         }
     }
-    if values.is_empty() {
+    if !has_t {
         None
+    } else if values.is_empty() {
+        Some(Ok(Vec::new()))
     } else {
         Some(buzz_core::channel::parse_channel_labels(values))
     }
+}
+
+/// Whether an event names the group discovery value among its `t` tags, so
+/// that reading its labels depends on the channel type.
+fn echoes_mentionable_tag(event: &Event) -> bool {
+    event.tags.iter().any(|tag| {
+        tag.kind() == nostr::TagKind::t()
+            && tag.content() == Some(buzz_core::channel::MENTIONABLE_GROUP_TAG)
+    })
 }
 
 /// The channel type a kind:9007 asks for: `stream` without a `channel_type`
@@ -2982,10 +3019,11 @@ async fn handle_create_group(
     let actor_bytes = event.pubkey.to_bytes().to_vec();
     let description = extract_tag_value(event, "about");
     let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
-    let labels = channel_labels_from_tags(event)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .unwrap_or_default();
+    let labels =
+        channel_labels_from_tags(event, channel_type == buzz_db::channel::ChannelType::Group)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .unwrap_or_default();
     let unlisted = create_flag_from_tags(event, "unlisted")?;
     let admin_adds = super::groups::create_admin_adds(
         channel_type,

@@ -3922,10 +3922,13 @@ async fn ingest_event_in_mode(
                 })?,
                 None => channel_type.default_visibility(),
             };
-        let labels = super::side_effects::channel_labels_from_tags(&event)
-            .transpose()
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
-            .unwrap_or_default();
+        let labels = super::side_effects::channel_labels_from_tags(
+            &event,
+            channel_type == buzz_db::channel::ChannelType::Group,
+        )
+        .transpose()
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
+        .unwrap_or_default();
         let unlisted = super::side_effects::create_flag_from_tags(&event, "unlisted")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")

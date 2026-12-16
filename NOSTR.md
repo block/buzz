@@ -509,8 +509,13 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   `mentionable` label, so a client lists a channel as a mentionable group
   only when its first `t` is `group` and it has the bare flag. A read
   returns at most the relay's NIP-11 `max_limit` events, so a client pages
-  with `until` to list them all. A group's label stored as `mentionable` is
-  not published; a stream or forum keeps publishing it.
+  with `until` plus `before_id` (the last event's `created_at` and `id`) to
+  list them all; `until` alone can skip events that share a second. A
+  group's label stored as `mentionable` is not published; a stream or forum
+  keeps publishing it. A kind:9007 or kind:9002 that sends
+  `["t", "mentionable"]` for a group, as a client that reads every `t` after
+  the first as a label does, has it dropped before labels are counted; sent
+  alone, it clears the group's labels, like `["t", ""]`.
 - A connection whose token is limited to some channels may still read the
   stored kind:39000 of every mentionable group, as it may look up a profile
   to `p` someone: a filter whose only kind is 39000 and that has

@@ -320,6 +320,43 @@ async fn mentionable_follows_the_switch_and_group_authority() {
         })
         .collect();
     assert_eq!(identity, ["group", "design", "P", "mentionable"]);
+    let labels_of = |tags: Vec<Vec<String>>| -> Vec<String> {
+        tags.into_iter()
+            .skip_while(|tag| tag[0] != "t")
+            .skip(1)
+            .take_while(|tag| tag[0] != "P")
+            .filter(|tag| tag[0] == "t")
+            .map(|tag| tag[1].clone())
+            .collect()
+    };
+    // A client that echoes a group's full eight labels plus the discovery
+    // tag sends nine `t` values; the discovery value is dropped before the
+    // labels are counted, so the edit is not refused as too many labels.
+    let eight: Vec<String> = (1..=8).map(|i| format!("l{i}")).collect();
+    let mut echoed: Vec<[&str; 2]> = eight.iter().map(|l| ["t", l.as_str()]).collect();
+    echoed.push(["t", "mentionable"]);
+    let echoed: Vec<&[&str]> = echoed.iter().map(|t| &t[..]).collect();
+    edit_channel(&on, &tenant, &owner, group, &echoed)
+        .await
+        .expect("eight labels echoed with the discovery tag");
+    assert_eq!(
+        labels_of(group_state_tags(&on, &tenant, group, 39000).await),
+        eight
+    );
+    // Echoed alone, the discovery tag clears a group's labels.
+    edit_channel(&on, &tenant, &owner, group, &[&["t", "mentionable"]])
+        .await
+        .expect("labels cleared by echoing only the discovery tag");
+    assert!(labels_of(group_state_tags(&on, &tenant, group, 39000).await).is_empty());
+    assert!(published_mentionable(&on, &tenant, group).await);
+    // A stream keeps `mentionable` as an ordinary label.
+    edit_channel(&on, &tenant, &owner, stream, &[&["t", "mentionable"]])
+        .await
+        .expect("a stream labelled mentionable");
+    assert_eq!(
+        labels_of(group_state_tags(&on, &tenant, stream, 39000).await),
+        ["mentionable"]
+    );
 
     // Turning it off works with the switch off; archiving drops it too.
     edit_channel(&off, &tenant, &owner, group, &[&["mentionable", "false"]])
