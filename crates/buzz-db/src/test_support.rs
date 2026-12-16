@@ -409,6 +409,7 @@ pub(crate) async fn insert_historical_event_with_thread_metadata(
 /// [`EXPECTED_SCOPED_TABLES`]: crate::deletion::EXPECTED_SCOPED_TABLES
 /// [`PENDING_SCOPED_TABLES`]: crate::deletion::PENDING_SCOPED_TABLES
 pub(crate) async fn stand_in_later_expected_tables(pool: &sqlx::PgPool) {
+    stand_in_signer_mode(pool).await;
     for table in crate::deletion::EXPECTED_SCOPED_TABLES {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(format!("public.{table}"))
@@ -424,6 +425,32 @@ pub(crate) async fn stand_in_later_expected_tables(pool: &sqlx::PgPool) {
             .expect("stand in for a later table");
         }
     }
+}
+
+/// Give a schema pinned before the operator-commands migration what every
+/// signer-mode read, approval write and deletion claim needs: the signer-mode
+/// table (absent row: mode 1), the approvals' `command_id` column and the
+/// command columns a claim joins on.
+pub(crate) async fn stand_in_signer_mode(pool: &sqlx::PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS operator_signer_mode (
+             singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
+             signers SMALLINT NOT NULL CHECK (signers IN (1, 2)),
+             command_id UUID NOT NULL,
+             updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+         CREATE TABLE IF NOT EXISTS operator_commands (
+             id UUID PRIMARY KEY,
+             kind TEXT NOT NULL,
+             intent JSONB NOT NULL,
+             executed_at TIMESTAMPTZ);
+         ALTER TABLE IF EXISTS community_deletion_approvals
+             ADD COLUMN IF NOT EXISTS command_id UUID;
+         ALTER TABLE IF EXISTS entity_deletion_approvals
+             ADD COLUMN IF NOT EXISTS command_id UUID;",
+    )
+    .execute(pool)
+    .await
+    .expect("stand in for the signer mode");
 }
 
 /// Move a community fixture into a deletion lifecycle state the way the
