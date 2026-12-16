@@ -14,7 +14,7 @@ In mode 2 these actions run only through an approved operator command:
 - an operator channel rename that needs operator authority (an archived channel, or one the operator doesn't administer);
 - changing the signer mode.
 
-Everything else (moderation, throttles, backfill pause/resume/retry/validate, create-only provisioning, archive, deletion intake, invites, member changes) stays a single-operator action. A direct call to a two-operator route in mode 2 answers `409 {"error":"dual_control_required"}`. In mode 1 every route behaves as before.
+Everything else (moderation, throttles, backfill pause/resume/retry/validate, create-only provisioning, archive, deletion intake, invites, member changes) stays a single-operator action. A direct call to a two-operator route in mode 2 answers `409` with code `dual_control_required`: flat on the operator origin (`{"error":"<message>","code":"dual_control_required"}`) and nested on the admin host (`{"error":{"code":"dual_control_required","message":"<message>","requestId":"…"}}`). In mode 1 every route behaves as before.
 
 ## Commands
 
