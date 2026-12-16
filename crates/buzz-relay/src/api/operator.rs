@@ -501,18 +501,10 @@ pub async fn provision_community(
         )
     })?;
     // Legacy convergence can rotate an existing owner: an ownership change,
-    // never a service operator's, and a command's in mode 2.
-    if !request.create_only {
-        if operator.is_service() {
-            return Err(service_forbidden(&slot));
-        }
-        if request.initial_owner_pubkey.is_some() {
-            crate::api::commands::require_single(
-                &state,
-                crate::api::commands::Action::ProvisionOwnerRotation,
-            )
-            .await?;
-        }
+    // never a service operator's. In mode 2 the owner write itself refuses a
+    // replacement (`dual_control_required`); a first owner still lands.
+    if !request.create_only && operator.is_service() {
+        return Err(service_forbidden(&slot));
     }
 
     match crate::handlers::community_provisioning::provision_community(&state, &operator, request)
@@ -543,6 +535,11 @@ pub async fn provision_community(
             StatusCode::CONFLICT,
             "relay_key_required",
             &msg,
+        )),
+        Err(msg) if msg.starts_with("dual_control_required:") => Err(coded_api_error(
+            StatusCode::CONFLICT,
+            "dual_control_required",
+            crate::api::commands::DUAL_CONTROL_REQUIRED,
         )),
         Err(msg) if msg.starts_with("limit_reached:") => {
             Err(coded_api_error(StatusCode::CONFLICT, "limit_reached", &msg))
