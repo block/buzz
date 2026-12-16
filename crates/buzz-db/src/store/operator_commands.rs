@@ -163,18 +163,21 @@ async fn fetch(
     lock: bool,
 ) -> Result<Option<OperatorCommand>> {
     let sql = if lock {
+        // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community
         concat!(
             "SELECT ",
             columns!(),
             " FROM operator_commands WHERE id = $1 FOR UPDATE"
         )
     } else {
+        // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community
         concat!(
             "SELECT ",
             columns!(),
             " FROM operator_commands WHERE id = $1"
         )
     };
+    // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community
     let row = sqlx::query(sql).bind(id).fetch_optional(executor).await?;
     Ok(row.as_ref().map(decode).transpose()?)
 }
@@ -257,6 +260,7 @@ impl CommandCompletion {
         let Some(target) = self.command.target_community else {
             return Ok(None);
         };
+        // scope-lint: manual: reads the communities row itself by id = $1 (the command's target community)
         let found: Option<Uuid> = sqlx::query_scalar(concat!(
             "SELECT id FROM communities WHERE id = $1 AND lower(host) = lower($2) AND ",
             super::community::serving_community!()
@@ -280,6 +284,7 @@ impl CommandCompletion {
         receipt: &Value,
         effects: Option<&Value>,
     ) -> Result<OperatorCommand> {
+        // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community
         let row = sqlx::query(concat!(
             "UPDATE operator_commands \
              SET executed_at = now(), receipt = $2, effects_pending = $3 \
@@ -365,6 +370,7 @@ async fn step(
     if command.proposed_by == signer {
         return Err(DbError::OperatorCommand(CommandRefusal::SameSigner));
     }
+    // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community
     let row = sqlx::query(concat!(
         "UPDATE operator_commands SET approved_by = $2, approved_at = now() \
          WHERE id = $1 RETURNING ",
@@ -397,6 +403,7 @@ impl crate::ControlPlane {
     /// Commands waiting for a quorum or cancel, oldest first.
     #[datastore_span(name = "list_pending_operator_commands", system = "postgresql")]
     pub async fn list_pending_operator_commands(&self) -> Result<Vec<OperatorCommand>> {
+        // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community; lists every pending command by design
         let rows = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -485,6 +492,7 @@ impl crate::ControlPlane {
             }
             CommandStatus::Cancelled => command,
             CommandStatus::Pending => decode(
+                // scope-lint: manual: operator_commands is a deployment-global table keyed by command id, not per community
                 &sqlx::query(concat!(
                     "UPDATE operator_commands SET cancelled_by = $2, cancelled_at = now() \
                      WHERE id = $1 RETURNING ",
