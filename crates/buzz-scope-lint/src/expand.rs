@@ -29,8 +29,10 @@
 //! - a call of a crate-local `macro_rules!` macro, when no earlier arm can
 //!   match (an arm with a repetition or a fragment the lint cannot check is
 //!   "unknown", and an unknown arm before the chosen one makes the call
-//!   dynamic) and whose expansion joins. A macro's own names are hygienic,
-//!   so a name an expansion shares with a local of the caller is dynamic;
+//!   dynamic) and whose expansion joins. A bare call is dynamic when its
+//!   name may mean an imported macro (see `Texts::macro_may_be_imported`). A
+//!   macro's own names are hygienic, so a name an expansion shares with a
+//!   local of the caller is dynamic;
 //! - `if` (not `if let`), `match` (arms that bind no name) and blocks that
 //!   are a single expression, when every value joins (each branch is a
 //!   variant, so a statement with a branch per text is checked per text).
@@ -69,6 +71,10 @@ const MAX_TOKENS: usize = 20_000;
 /// The import name of a glob `use` inside a block, which shadows the items of
 /// the module for the whole block.
 pub const BLOCK_GLOB: &str = "*block";
+
+/// Prefixes the import name of a `use` whose path does not start in this
+/// crate (`use real::name;`, `use other::*;`).
+pub const FOREIGN: &str = "foreign:";
 
 /// What a first walk of the crate learns, so a second one can expand names
 /// and macros that are declared after (or in another module than) their use.
@@ -433,13 +439,7 @@ impl Texts<'_> {
         }
         // A bare name may mean an item the module imports, not the one const
         // of that name in the file.
-        let imported = |name: &str| {
-            self.globals.imports.contains(&(
-                self.file.to_path_buf(),
-                self.module.to_vec(),
-                name.to_owned(),
-            ))
-        };
+        let imported = |name: &str| self.imports(name);
         if module.is_none() && (imported(name) || imported(BLOCK_GLOB)) {
             return None;
         }
@@ -470,6 +470,30 @@ impl Texts<'_> {
         let mut texts = Vec::new();
         merge(&mut texts, item.expr(&def.expr, depth + 1)?)?;
         Some(texts.into_iter().map(|(_, text)| (at, text)).collect())
+    }
+
+    /// True when this module has a `use` that brings in `name` (a glob is
+    /// the name `*`).
+    fn imports(&self, name: &str) -> bool {
+        self.globals.imports.contains(&(
+            self.file.to_path_buf(),
+            self.module.to_vec(),
+            name.to_owned(),
+        ))
+    }
+
+    /// True when a bare call `name!` may mean another macro than the one the
+    /// lint finds by name. Macros are found by name across the crate, so a
+    /// rename (`use real::unscoped as name;`) anywhere, a glob in a block,
+    /// or a `use` of `name` or a glob that does not start in this crate
+    /// (which may bring in any macro) puts the call in doubt. A `use` that
+    /// starts in this crate brings in only a crate macro of that name, and
+    /// two macros of one name are already dynamic.
+    fn macro_may_be_imported(&self, name: &str) -> bool {
+        self.globals.opaque.contains(name)
+            || self.imports(BLOCK_GLOB)
+            || self.imports(&format!("{FOREIGN}*"))
+            || self.imports(&format!("{FOREIGN}{name}"))
     }
 
     fn mac(&self, mac: &syn::Macro, depth: usize) -> Option<Vec<(Span, String)>> {
@@ -511,6 +535,9 @@ impl Texts<'_> {
                 Some(vec![(path.span(), text)])
             }
             _ if self.globals.is_macro(&name) => {
+                if mac.path.segments.len() == 1 && self.macro_may_be_imported(&name) {
+                    return None;
+                }
                 if !pure_tokens(self.globals, mac.tokens.clone()) {
                     return None;
                 }

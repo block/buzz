@@ -73,7 +73,7 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ExprCall, ExprMethodCall, Item, ItemMod, LitStr, Macro, Meta, Token};
 
-use crate::expand::{self, ConstDef, Globals, MacroDef, Texts, BLOCK_GLOB};
+use crate::expand::{self, ConstDef, Globals, MacroDef, Texts, BLOCK_GLOB, FOREIGN};
 
 /// Something the lint must check or see annotated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,19 +850,33 @@ fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Sp
 }
 
 /// The names a `use` tree brings into scope (`use a::{b, c as d, e::{self}}`
-/// is `b`, `d`, `e`), and `*` for a glob.
-fn use_names(tree: &syn::UseTree, parent: Option<&syn::Ident>, names: &mut Vec<String>) {
+/// is `b`, `d`, `e`), and `*` for a glob, each with whether its path starts
+/// in this crate (`crate`, `self`, `super`, or a lone name such as
+/// `pub(crate) use name;`). `root` is that answer once the path's first
+/// segment is read.
+fn use_names(
+    tree: &syn::UseTree,
+    parent: Option<&syn::Ident>,
+    root: Option<bool>,
+    names: &mut Vec<(String, bool)>,
+) {
+    let local = root.unwrap_or(true);
     match tree {
-        syn::UseTree::Path(path) => use_names(&path.tree, Some(&path.ident), names),
-        syn::UseTree::Name(name) if name.ident == "self" => {
-            names.extend(parent.map(ToString::to_string));
+        syn::UseTree::Path(path) => {
+            let root = root.unwrap_or_else(|| {
+                matches!(path.ident.to_string().as_str(), "crate" | "self" | "super")
+            });
+            use_names(&path.tree, Some(&path.ident), Some(root), names);
         }
-        syn::UseTree::Name(name) => names.push(name.ident.to_string()),
-        syn::UseTree::Rename(rename) => names.push(rename.rename.to_string()),
-        syn::UseTree::Glob(_) => names.push("*".to_owned()),
+        syn::UseTree::Name(name) if name.ident == "self" => {
+            names.extend(parent.map(|parent| (parent.to_string(), local)));
+        }
+        syn::UseTree::Name(name) => names.push((name.ident.to_string(), local)),
+        syn::UseTree::Rename(rename) => names.push((rename.rename.to_string(), local)),
+        syn::UseTree::Glob(_) => names.push(("*".to_owned(), local)),
         syn::UseTree::Group(group) => {
             for item in &group.items {
-                use_names(item, parent, names);
+                use_names(item, parent, root, names);
             }
         }
     }
@@ -1179,8 +1193,16 @@ impl<'ast> Visit<'ast> for Walker {
             ));
         }
         let mut names = Vec::new();
-        use_names(&item.tree, None, &mut names);
-        for name in names {
+        use_names(&item.tree, None, None, &mut names);
+        for (name, local) in names {
+            if !local {
+                // From another crate, or a path the lint cannot place.
+                self.collected.imports.insert((
+                    self.file.clone(),
+                    self.module.clone(),
+                    format!("{FOREIGN}{name}"),
+                ));
+            }
             // A glob inside a block shadows the module's items there.
             let name = if name == "*" && self.blocks > 0 {
                 BLOCK_GLOB.to_owned()
@@ -2382,6 +2404,88 @@ mod tests {
                 (3, "SELECT 1 FROM u WHERE p = 2".to_owned()),
             ]
         );
+    }
+
+    /// `user.rs` sends `SELECT id FROM events WHERE {pred!()}`, after `head`.
+    /// `lib.rs` declares the modules `decoy`, `real` and `user`; `decoy.rs`
+    /// defines `pred!` as a scoped predicate, `real.rs` is `real`.
+    fn macro_errors(name: &str, head: &str, real: &str) -> Vec<String> {
+        let user = format!(
+            "{head}\nfn f() {{\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{}}\", pred!())));\n}}\n"
+        );
+        errors_of(
+            Tree::new(
+                name,
+                &[
+                    ("src/lib.rs", "mod decoy;\nmod real;\nmod user;\n"),
+                    (
+                        "src/decoy.rs",
+                        "macro_rules! pred {\n    () => { \"community_id = $1\" };\n}\n",
+                    ),
+                    ("src/real.rs", real),
+                    ("src/user.rs", user.as_str()),
+                ],
+            )
+            .scan(),
+        )
+    }
+
+    #[test]
+    fn a_macro_call_is_dynamic_when_its_name_may_be_imported() {
+        let unscoped =
+            "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n";
+        // A rename, relative or from the crate root: the decoy is the only
+        // macro named `pred`, but not the one the call means.
+        for (name, head) in [
+            ("macro-alias", "use real::unscoped as pred;"),
+            ("macro-alias-crate", "use crate::real::unscoped as pred;"),
+            ("macro-alias-group", "use crate::real::{unscoped as pred};"),
+        ] {
+            let errors = macro_errors(name, head, unscoped);
+            assert_dynamic(&errors);
+        }
+        // A named import that starts outside this crate, beside the decoy.
+        let named = macro_errors("macro-named", "use real::pred;", "pub use ext::pred;\n");
+        assert_dynamic(&named);
+        // A glob that starts outside this crate.
+        let glob = macro_errors("macro-glob", "use real::*;", "pub use ext::*;\n");
+        assert_dynamic(&glob);
+        // A glob inside a function body shadows the module's macros there.
+        let local = macro_errors("macro-block-glob", "fn g() {\n    use ext::*;\n}", "");
+        assert_dynamic(&local);
+    }
+
+    #[test]
+    fn a_macro_call_without_an_import_that_could_shadow_it_still_expands() {
+        // The one macro of the name, with no import at all.
+        let own = |name: &str, filter: &str| {
+            let user = format!(
+                "macro_rules! pred {{\n    () => {{ \"{filter}\" }};\n}}\nfn f() {{\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{}}\", pred!())));\n}}\n"
+            );
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        ("src/lib.rs", "mod user;\n"),
+                        ("src/user.rs", user.as_str()),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        let good = own("macro-own-good", "community_id = $1");
+        assert!(good.is_empty(), "{good:?}");
+        assert_unfiltered(&own("macro-own-bad", "id = $1"));
+        // An import or glob that starts in this crate brings in only that
+        // crate's macros: the one named `pred` (the decoy, here).
+        for (name, head) in [
+            ("macro-local-named", "use crate::decoy::pred;"),
+            ("macro-local-glob", "use super::*;"),
+            ("macro-local-self", "use crate::decoy::*;"),
+        ] {
+            let errors = macro_errors(name, head, "");
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
     }
 
     #[test]
