@@ -493,11 +493,10 @@ impl Walker {
         match arg {
             Expr::Macro(mac) if self.expandable(&mac.mac) => match self.static_texts(arg) {
                 Some(texts) => {
+                    self.resolved_mentions(&mac.mac, &texts);
                     for (span, text) in texts {
-                        self.mention(span, text.clone());
                         self.site(span, SiteKind::Sql(text));
                     }
-                    self.quiet_tokens(mac.mac.tokens.clone());
                 }
                 None if self.is_builtin(&mac.mac, "concat") => {
                     let span = syn::spanned::Spanned::span(&mac.mac);
@@ -624,6 +623,19 @@ impl Walker {
         expand::macro_name(mac).is_some_and(|name| {
             name == "concat" || name == "format" || self.globals.is_macro(&name)
         })
+    }
+
+    /// Records what a macro call whose text resolved names. A built-in
+    /// `concat!` is one reference, by its joined text, so a name split
+    /// across its parts is still found and a whole one is counted once.
+    /// Any other macro is read by its arguments, as before it was expanded.
+    fn resolved_mentions(&mut self, mac: &Macro, texts: &[(Span, String)]) {
+        if !self.is_builtin(mac, "concat") {
+            return self.quiet_tokens(mac.tokens.clone());
+        }
+        let joined: Vec<&str> = texts.iter().map(|(_, text)| text.as_str()).collect();
+        let span = syn::spanned::Spanned::span(mac);
+        self.mention(span, joined.join("\n"));
     }
 
     /// Reads macro arguments for mentions only: their text is part of a
@@ -1125,6 +1137,7 @@ impl<'ast> Visit<'ast> for Walker {
                 mac: mac.clone(),
             });
             if let Some(texts) = self.static_texts(&expr) {
+                self.resolved_mentions(mac, &texts);
                 // The statement is joined whole; its parts are not.
                 if self.fragment == 0 {
                     for (span, text) in texts {
@@ -1133,7 +1146,7 @@ impl<'ast> Visit<'ast> for Walker {
                         }
                     }
                 }
-                return self.quiet_tokens(mac.tokens.clone());
+                return;
             }
             let sqlish = expand::macro_name(mac).is_some_and(|name| self.globals.is_sqlish(&name));
             if forced || (sqlish && self.fragment == 0) {
@@ -3154,6 +3167,42 @@ mod tests {
         let good = control("qualified-plain-good", "community_id = $1");
         assert!(good.is_empty(), "{good:?}");
         assert_unfiltered(&control("qualified-plain-bad", "id = $1"));
+    }
+
+    #[test]
+    fn a_resolved_concat_is_one_mention_by_its_joined_text() {
+        let scan = scan_source(
+            "concat-mentions",
+            &[
+                "fn split() {",
+                "    let _ = concat!(\"SELECT * FROM relay_\", \"operators\");",
+                "}",
+                "fn whole() {",
+                "    let _ = sqlx::query(concat!(\"SELECT * FROM relay_operators\", \" WHERE id = $1\"));",
+                "}",
+                "const BY_ID: &str = \"id = $1\";",
+                "fn formatted() {",
+                "    let _ = format!(\"SELECT * FROM relay_operators WHERE {BY_ID}\");",
+                "}",
+            ],
+        );
+        let mut found: Vec<(usize, String)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("relay_operators"))
+            .map(|mention| (mention.line, mention.item.clone()))
+            .collect();
+        found.sort();
+        // One reference per call: the split name is found, the whole one is
+        // not counted twice, and `format!` is read by its text as before.
+        assert_eq!(
+            found,
+            [
+                (2, "split".to_owned()),
+                (5, "whole".to_owned()),
+                (9, "formatted".to_owned()),
+            ]
+        );
     }
 
     #[test]
