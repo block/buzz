@@ -3103,6 +3103,57 @@ mod tests {
     }
 
     #[test]
+    fn a_qualified_macro_call_is_dynamic_when_the_crate_renames_a_macro_to_its_name() {
+        let call = |name: &str, real: &str| {
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        (
+                            "src/lib.rs",
+                            "mod decoy;\nmod real;\nfn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", crate::real::pred!())));\n}\n",
+                        ),
+                        (
+                            "src/decoy.rs",
+                            "macro_rules! pred {\n    () => { \"community_id = $1\" };\n}\n",
+                        ),
+                        ("src/real.rs", real),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        // `crate::real::pred!` is `unscoped`, not the decoy `pred`.
+        let renamed = call(
+            "qualified-alias",
+            "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped as pred;\n",
+        );
+        assert_dynamic(&renamed);
+        // With no rename, the qualified call still expands.
+        let control = |name: &str, filter: &str| {
+            let real = format!(
+                "macro_rules! pred {{\n    () => {{ \"{filter}\" }};\n}}\npub(crate) use pred;\n"
+            );
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        (
+                            "src/lib.rs",
+                            "mod real;\nfn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", crate::real::pred!())));\n}\n",
+                        ),
+                        ("src/real.rs", real.as_str()),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        let good = control("qualified-plain-good", "community_id = $1");
+        assert!(good.is_empty(), "{good:?}");
+        assert_unfiltered(&control("qualified-plain-bad", "id = $1"));
+    }
+
+    #[test]
     fn a_macro_that_does_not_expand_is_dynamic_only_when_it_builds_sql() {
         let scan = scan_source(
             "unexpandable",
