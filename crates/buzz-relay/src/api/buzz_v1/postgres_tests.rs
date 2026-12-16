@@ -341,13 +341,20 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
     let auth = proof(&actor, &host, &path, "GET", None);
     let result = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
-    // The whole row: nothing else is sent.
+    // The whole row: nothing else is sent. Unread, it is read through the
+    // account's start; read, through the message marked.
     let row = |unread: bool| {
+        let read_through = if unread {
+            json!({"id":null,"at":-2_208_988_800_i64})
+        } else {
+            json!({"id":event,"at":result_at(&result.1)})
+        };
         json!({"kind":"channel","id":channel,"channel_id":channel,
             "at":result_at(&result.1),
             "preview":{"id":event,"pubkey":author,"created_at":created_at,
                 "text":"read state"},
-            "unread":unread,"state":"default"})
+            "unread":unread,"state":"default",
+            "read_through":read_through,"unread_from":null})
     };
     assert_eq!(result.1["rows"], json!([row(true)]));
     assert_eq!(result.1["removed"], json!([]));

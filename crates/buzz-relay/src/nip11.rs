@@ -310,6 +310,8 @@ impl RelayInfo {
             // or nothing changes. A relay without it ignores or refuses the
             // tag, so a client checks this before sending it.
             "buzz-dm-agents".to_string(),
+            // kind:9034 community grants (NOSTR.md, Community maintainers).
+            "buzz-community-maintainers".to_string(),
         ];
         if advertise_search_has {
             // Bridge `/query` search accepts `search_has: ["link" | "media" |
