@@ -19,6 +19,7 @@ macro_rules! serving_community {
 }
 pub(super) use serving_community;
 
+// scope-lint: manual: host lookup on the communities table itself; resolving a host to its community is what sets scope
 pub(super) const SERVING_HOST_QUERY: &str = concat!(
     "SELECT id, host, requires_nip_fi, policy_generation,
     require_relay_membership
