@@ -41,7 +41,7 @@ impl SyntheticFault {
             "admit_disabled" => Ok(Self::AdmitDisabled),
             "impl_bug" => Ok(Self::ImplBug),
             other => Err(format!(
-                "unsupported BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT value {other:?}; expected "admit_disabled" or "impl_bug""
+                r#"unsupported BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT value {other:?}; expected "admit_disabled" or "impl_bug""#
             )),
         }
     }
