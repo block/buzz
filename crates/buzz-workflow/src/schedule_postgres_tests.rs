@@ -815,6 +815,10 @@ async fn a_worker_waiting_on_a_row_lock_sees_the_edit_or_disable_that_commits_fi
 
         // An edit (or a disable) is in flight and holds the row.
         let mut tx = f.db.pool().begin().await.expect("begin");
+        let editor: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("backend pid");
         if disable {
             sqlx::query("UPDATE workflows SET enabled = FALSE WHERE community_id = $1 AND id = $2")
                 .bind(f.community.as_uuid())
@@ -838,8 +842,28 @@ async fn a_worker_waiting_on_a_row_lock_sees_the_edit_or_disable_that_commits_fi
         let payload = payload(id, &old, &generation, due);
         let worker =
             tokio::spawn(async move { engine.fire_schedule_item(community, &payload).await });
-        // The worker read the old row, passed its checks and waits on the lock.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The worker read the old row and passed its checks: wait, within a
+        // bound, until its claim of the row is blocked behind the editor.
+        let mut blocked = false;
+        for _ in 0..200 {
+            blocked = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                 WHERE a.datname = current_database() AND $1 = ANY(pg_blocking_pids(a.pid)) \
+                 AND a.query LIKE '%FOR SHARE%')",
+            )
+            .bind(editor)
+            .fetch_one(f.db.pool())
+            .await
+            .expect("blocking pids");
+            if blocked || worker.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            blocked,
+            "disable={disable}: the worker's claim never waited on the row lock"
+        );
         tx.commit().await.expect("commit");
         assert_eq!(worker.await.expect("worker"), ScheduleFire::Done);
         assert_eq!(f.runs(id).await, 0, "disable={disable}: no stale run");
