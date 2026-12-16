@@ -75,8 +75,14 @@ relay_url=${BUZZ_RELAY_URL:-wss://$host}
 buzz=${BUZZ_CLI:-buzz}
 plan_sql="$(cd "$(dirname "$0")" && pwd)/plan_duplicate_listed_channel_renames.sql"
 
-signers=$(psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -A -t \
-    -c "SELECT COALESCE((SELECT signers FROM operator_signer_mode), 1)")
+# The script runs while the listed-name migration waits for it, so later
+# migrations, the signer-mode table among them, may not have run yet: no
+# table means one signer.
+query() { psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -A -t -c "$1"; }
+signers=1
+if [[ $(query "SELECT to_regclass('public.operator_signer_mode') IS NOT NULL") == t ]]; then
+    signers=$(query "SELECT COALESCE((SELECT signers FROM operator_signer_mode), 1)")
+fi
 if [[ $signers -ge 2 ]] && ! $dry_run; then
     : "${BUZZ_OPERATOR_ORIGIN:?set BUZZ_OPERATOR_ORIGIN: with two signers renames are operator commands}"
 fi
