@@ -390,6 +390,12 @@ pub(crate) async fn provision_community(
             buzz_db::relay_members::ProvisionOwnerResult::DeletionPending => {
                 return Err("owner_conflict: community deletion is pending".to_string());
             }
+            buzz_db::relay_members::ProvisionOwnerResult::DualControlRequired => {
+                return Err(format!(
+                    "dual_control_required: {}",
+                    crate::api::commands::DUAL_CONTROL_REQUIRED
+                ));
+            }
         }
         fan_out_membership_snapshot(state, record.id, &record.host, write.snapshot).await;
     }

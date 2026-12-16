@@ -131,6 +131,10 @@ impl Action {
     }
 }
 
+/// The message of every `dual_control_required` refusal.
+pub(crate) const DUAL_CONTROL_REQUIRED: &str =
+    "this relay requires two operators for this action: propose it as an operator command";
+
 /// Refuse a direct `Operators` action in mode 2 with 409
 /// `dual_control_required`. Mode 1, and every `Single` action, pass.
 pub(crate) async fn require_single(state: &AppState, action: Action) -> Result<(), Error> {
@@ -154,7 +158,7 @@ pub(crate) async fn require_single(state: &AppState, action: Action) -> Result<(
         return Err(refuse(
             StatusCode::CONFLICT,
             "dual_control_required",
-            "this relay requires two operators for this action: propose it as an operator command",
+            DUAL_CONTROL_REQUIRED,
         ));
     }
     Ok(())
@@ -233,10 +237,13 @@ impl Kind {
     }
 }
 
-fn refuse(status: StatusCode, error: &str, message: impl Into<String>) -> Error {
+/// A refusal in the operator origin's flat envelope,
+/// `{"error": "<message>", "code": "<code>"}`. The admin host nests it into
+/// its own envelope (`admin::error::nested`).
+pub(crate) fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Error {
     (
         status,
-        Json(json!({ "error": error, "message": message.into() })),
+        Json(json!({ "error": message.into(), "code": code })),
     )
 }
 

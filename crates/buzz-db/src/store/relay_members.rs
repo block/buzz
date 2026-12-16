@@ -673,6 +673,7 @@ pub async fn bootstrap_owner(
         owner_pubkey,
         relay_keypair,
         observability::WriterOperation::Bootstrap,
+        false,
     )
     .await?;
     match write.outcome {
@@ -685,6 +686,10 @@ pub async fn bootstrap_owner(
         )),
         ProvisionOwnerResult::DeletionPending => Err(DbError::AccessDenied(
             "community deletion is pending".to_string(),
+        )),
+        // Startup bootstrap is not gated by the signer mode.
+        ProvisionOwnerResult::DualControlRequired => Err(DbError::AccessDenied(
+            "owner rotation needs an operator command".to_string(),
         )),
     }
 }
@@ -737,10 +742,7 @@ async fn lock_owner_mutation_admission(
 
     let changes_existing_owner = match mode {
         OwnerMutationMode::Transfer => true,
-        OwnerMutationMode::Converge => {
-            !(existing_owners.is_empty()
-                || existing_owners.len() == 1 && existing_owners[0] == proposed_owner)
-        }
+        OwnerMutationMode::Converge => replaces_owner(&existing_owners, proposed_owner),
     };
     if !changes_existing_owner {
         return Ok(OwnerMutationAdmission::Allowed(existing_owners));
@@ -758,6 +760,13 @@ async fn lock_owner_mutation_admission(
     }
 
     Ok(OwnerMutationAdmission::Allowed(existing_owners))
+}
+
+/// Whether making `proposed_owner` the owner replaces an existing owner: a
+/// first owner, or the sole owner again, replaces nobody.
+fn replaces_owner(existing_owners: &[String], proposed_owner: &str) -> bool {
+    !(existing_owners.is_empty()
+        || existing_owners.len() == 1 && existing_owners[0] == proposed_owner)
 }
 
 /// Whether `community` has a non-aborted deletion request.
@@ -781,6 +790,7 @@ async fn bootstrap_owner_with_operation(
     owner_pubkey: &str,
     relay_keypair: &nostr::Keys,
     operation: observability::WriterOperation,
+    gate_rotation: bool,
 ) -> Result<MembershipWrite<ProvisionOwnerResult>> {
     let pubkey = owner_pubkey.to_ascii_lowercase();
     let connection = observability::acquire_writer(pool, operation).await?;
@@ -801,6 +811,19 @@ async fn bootstrap_owner_with_operation(
     match lock_owner_mutation_admission(&mut tx, community, &pubkey, OwnerMutationMode::Converge)
         .await?
     {
+        // Replacing an owner is an ownership change: in signer mode 2 only
+        // a command makes it. The mode is read under its shared lock, so a
+        // switch to mode 2 either commits first and is seen, or waits.
+        OwnerMutationAdmission::Allowed(existing)
+            if gate_rotation
+                && replaces_owner(&existing, &pubkey)
+                && crate::store::operator_commands::signer_mode_for_write(&mut tx).await? >= 2 =>
+        {
+            tx.rollback().await?;
+            return Ok(MembershipWrite::unchanged(
+                ProvisionOwnerResult::DualControlRequired,
+            ));
+        }
         OwnerMutationAdmission::Allowed(_) => {}
         OwnerMutationAdmission::NotFound | OwnerMutationAdmission::LifecycleConflict => {
             tx.rollback().await?;
@@ -892,6 +915,9 @@ pub enum ProvisionOwnerResult {
     LifecycleConflict,
     /// Durable deletion intent exists and wins over owner convergence.
     DeletionPending,
+    /// The call would replace an existing owner in signer mode 2, where
+    /// only an approved command changes ownership.
+    DualControlRequired,
 }
 
 /// Default maximum number of communities a single pubkey can own. Enforced at
@@ -1944,6 +1970,7 @@ impl Db {
             owner_pubkey,
             relay_keypair,
             observability::WriterOperation::Authorization,
+            true,
         )
         .await
     }
@@ -2944,6 +2971,55 @@ mod postgres_tests {
             ProvisionOwnerResult::Applied
         );
         assert_role(&pool, community, &owner, "owner").await;
+    }
+
+    /// In signer mode 2, operator provisioning still sets a first owner and
+    /// converges the sole owner, but refuses to replace one.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn provision_owner_in_mode_two_refuses_only_owner_replacement() {
+        let admin = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.into());
+        let (pool, _scratch) =
+            crate::test_support::ScratchDb::migrated(&admin, "provision_owner_mode2").await;
+        sqlx::query(
+            "INSERT INTO operator_signer_mode (singleton, signers, command_id) \
+             VALUES (true, 2, gen_random_uuid())",
+        )
+        .execute(&pool)
+        .await
+        .expect("set signer mode");
+        let community = make_test_community(&pool).await;
+        let db = Db::from_pool(pool.clone());
+        let keys = nostr::Keys::generate();
+        let (owner, other) = (test_pubkey(), test_pubkey());
+        let provision = |pubkey: String| {
+            let db = db.clone();
+            let keys = keys.clone();
+            async move {
+                db.provision_owner(Scope::Home(community), &pubkey, &keys)
+                    .await
+                    .expect("provision owner")
+                    .outcome
+            }
+        };
+
+        assert_eq!(
+            provision(owner.clone()).await,
+            ProvisionOwnerResult::Applied
+        );
+        assert_eq!(
+            provision(owner.clone()).await,
+            ProvisionOwnerResult::Applied
+        );
+        assert_eq!(
+            provision(other.clone()).await,
+            ProvisionOwnerResult::DualControlRequired
+        );
+        assert_role(&pool, community, &owner, "owner").await;
+        assert!(get_relay_member(&pool, community, &other)
+            .await
+            .expect("get other")
+            .is_none());
     }
 
     /// Transferring a community with no owner row returns `NoOwner`.
