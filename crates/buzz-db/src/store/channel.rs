@@ -430,7 +430,10 @@ async fn insert_channel_rows(
     // GROUP_HANDLE_INDEX refuses when taken, or its default.
     let handle = if channel_type == ChannelType::Group {
         Some(match handle {
-            Some(handle) => handle.to_owned(),
+            Some(handle) => {
+                lock_group_handles(tx.conn(), community_id).await?;
+                handle.to_owned()
+            }
             None => default_group_handle(tx.conn(), community_id, name).await?,
         })
     } else if mentionable || handle.is_some() {
@@ -555,28 +558,37 @@ const GROUP_HANDLE_INDEX: &str = "idx_channels_group_handle";
 /// How many suffixed candidates [`default_group_handle`] checks per read.
 const GROUP_HANDLE_CANDIDATES: u32 = 100;
 
+/// Serializes every write of a group handle in a community, explicit or
+/// default, until the transaction ends: a default picked under it sees every
+/// handle another writer is about to commit, so it takes the next free one
+/// rather than failing on [`GROUP_HANDLE_INDEX`]. An explicit handle that
+/// another writer took first still fails there. Groups and handle edits are
+/// rare, so the community-wide lock costs nothing in practice.
+async fn lock_group_handles(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("buzz_group_handles:{}", community_id.as_uuid()))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// The default handle of a group named `name`: the first of `base`,
 /// `base-2`, `base-3`, … that no group in the community holds, where `base`
 /// comes from the name ([`buzz_core::channel::group_handle_from_name`],
 /// [`buzz_core::channel::group_handle_candidate`]). Reads on the writer's
 /// transaction, a hundred candidates at a time; there are fewer groups than
-/// candidates it would ever need. A concurrent writer that takes the same
-/// handle first makes [`GROUP_HANDLE_INDEX`] refuse this write.
+/// candidates it would ever need. It holds [`lock_group_handles`], so a
+/// default never loses to another writer's handle and refuses an event that
+/// named none.
 async fn default_group_handle(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
     name: &str,
 ) -> Result<String> {
-    // Default handles are picked one at a time per community, so two writers
-    // never pick the same free candidate and refuse an event that named no
-    // handle. Groups are created rarely; explicit handles take no lock.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!(
-            "buzz_group_default_handle:{}",
-            community_id.as_uuid()
-        ))
-        .execute(&mut *conn)
-        .await?;
+    lock_group_handles(conn, community_id).await?;
     let base = buzz_core::channel::group_handle_from_name(name);
     let mut first = 1u32;
     loop {
@@ -1734,6 +1746,9 @@ async fn update_channel_on(
     // A group created before handles existed gets its default on its first
     // settings edit (any kind:9002 but an archive or unarchive alone), so a
     // mentionable group always has a handle. A handle is never cleared.
+    if w.channel_type == ChannelType::Group.as_str() && updates.handle.is_some() {
+        lock_group_handles(tx.conn(), community_id).await?;
+    }
     if w.channel_type == ChannelType::Group.as_str()
         && updates.handle.is_none()
         && w.handle.is_none()
@@ -3937,6 +3952,84 @@ mod postgres_tests {
             drop(first);
         }
         second.await.expect("second create task")
+    }
+
+    /// A group created with its default handle beside an open create that
+    /// names that handle waits for it, then takes the next free one instead
+    /// of failing: explicit handles and defaults share one lock.
+    /// Mutation: drop `lock_group_handles` from the explicit-handle path →
+    /// the default create fails with `GroupHandleTaken`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_default_handle_beside_an_open_explicit_one_takes_the_next_free_handle() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let creator = Keys::generate();
+        let creator_bytes = creator.public_key().to_bytes().to_vec();
+        let group = |name: &'static str, handle: Option<&'static str>| NewChannel {
+            name,
+            channel_type: ChannelType::Group,
+            visibility: ChannelVisibility::Open,
+            admin_adds: true,
+            handle,
+            ..new_channel(&creator_bytes, &[])
+        };
+
+        let mut first = crate::begin_community_write_transaction(
+            &pool,
+            community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .expect("begin explicit create");
+        assert!(insert_channel_rows(
+            &mut first,
+            Uuid::new_v4(),
+            group("Ops", Some("design")),
+            CommunityPolicy::default()
+        )
+        .await
+        .expect("explicit create's rows"));
+
+        let second_id = Uuid::new_v4();
+        let second = tokio::spawn({
+            let (creator, creator_bytes) = (creator.clone(), creator_bytes.clone());
+            async move {
+                let pool = crate::test_support::named_pool("group-handle-race").await;
+                let db = Db::from_pool(pool);
+                create_channel_with_event(
+                    &db,
+                    community,
+                    second_id,
+                    NewChannel {
+                        name: "Design",
+                        channel_type: ChannelType::Group,
+                        visibility: ChannelVisibility::Open,
+                        admin_adds: true,
+                        ..new_channel(&creator_bytes, &[])
+                    },
+                    &create_event(&creator, second_id),
+                )
+                .await
+                .map(|_| ())?;
+                Ok::<_, DbError>(
+                    select_channel(&mut *db.pool().acquire().await?, community, second_id)
+                        .await?
+                        .handle,
+                )
+            }
+        });
+        crate::test_support::wait_for_lock_wait(&pool, "group-handle-race").await;
+        assert!(
+            !second.is_finished(),
+            "the default waits for the explicit handle"
+        );
+        first.commit().await.expect("commit explicit create");
+        let handle = second
+            .await
+            .expect("default create task")
+            .expect("default create");
+        assert_eq!(handle.as_deref(), Some("design-2"));
     }
 
     #[tokio::test]

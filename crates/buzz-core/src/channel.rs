@@ -93,17 +93,18 @@ pub fn group_handle_from_name(name: &str) -> String {
 pub const DEFAULT_GROUP_HANDLE: &str = "group";
 
 /// `base` with the suffix `-n` (none for `n` 1), cut so the whole stays
-/// within [`MAX_GROUP_HANDLE_CHARS`]: the `n`th candidate for a default
-/// handle whose earlier candidates are taken.
+/// within [`MAX_GROUP_HANDLE_CHARS`] characters: the `n`th candidate for a
+/// default handle whose earlier candidates are taken. `base` is normally
+/// [`group_handle_from_name`]'s output (ASCII); any other input is cut on a
+/// character boundary, never inside one.
 pub fn group_handle_candidate(base: &str, n: u32) -> String {
+    let fit = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
     if n <= 1 {
-        return base.to_owned();
+        return fit(base, MAX_GROUP_HANDLE_CHARS);
     }
     let suffix = format!("-{n}");
-    let keep = MAX_GROUP_HANDLE_CHARS
-        .saturating_sub(suffix.len())
-        .min(base.len());
-    format!("{}{suffix}", base[..keep].trim_end_matches('-'))
+    let kept = fit(base, MAX_GROUP_HANDLE_CHARS.saturating_sub(suffix.len()));
+    format!("{}{suffix}", kept.trim_end_matches('-'))
 }
 
 /// Maximum number of labels on one channel.
@@ -1486,5 +1487,9 @@ mod tests {
         assert_eq!(parse_group_handle(&candidate), Ok(candidate.clone()));
         let full = "a".repeat(64);
         assert_eq!(group_handle_candidate(&full, 3).len(), 64);
+        // Input that is not ASCII is cut on a character boundary.
+        let wide = "é".repeat(64);
+        assert_eq!(group_handle_candidate(&wide, 3).chars().count(), 64);
+        assert_eq!(group_handle_candidate(&wide, 1).chars().count(), 64);
     }
 }

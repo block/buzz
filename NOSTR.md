@@ -516,9 +516,13 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   edit drops it. `[["t", "mentionable"]]` alone clears the labels, like
   `["t", ""]`.
 - A connection whose token is limited to some channels may still read the
-  stored kind:39000 of every mentionable group, by `#t:["mentionable"]` or
-  by naming it, as it may look up a profile to `p` someone: a filter whose
-  only kind is 39000 reads them. It reads nothing else of a group outside
+  stored kind:39000 of every mentionable group, as it may look up a profile
+  to `p` someone: a filter whose only kind is 39000 and that has
+  `#t:["mentionable"]`, alone or with the group's `#d`, reads them, so only
+  snapshots that still advertise the group are returned. `#t` must hold
+  only that value. (A group labelled `mentionable` before this release
+  carries that `t` until its next label edit, so for it this binding holds
+  only once the label is gone.) It reads nothing else of a group outside
   its channels, not its members (kind:39002), no group that is not
   mentionable, and no later kind:39000 of such a group live.
 - A group created before handles existed has no handle until an owner or

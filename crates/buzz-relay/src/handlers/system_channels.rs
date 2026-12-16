@@ -49,7 +49,10 @@ pub(crate) struct NamedOnlyChannels {
     groups: Vec<Uuid>,
     /// Mentionable groups outside a channel-scoped token's channels. The
     /// token may still read their kind:39000, as it may read a person's
-    /// profile, so it can find a group to mention; nothing else of them.
+    /// profile, so it can find a group to mention; nothing else of them. Only
+    /// a filter that asks `#t:["mentionable"]` reads them, so the snapshot
+    /// itself must still advertise the group: one written after it stopped
+    /// being mentionable is left out by the same query.
     token_metadata_groups: Vec<Uuid>,
 }
 
@@ -120,15 +123,18 @@ impl NamedOnlyChannels {
     }
 }
 
-/// Whether `filter` has `#t:["mentionable"]`.
-fn filter_asks_for_mentionable(filter: &Filter) -> bool {
+/// Whether `filter`'s `#t` is exactly `["mentionable"]`. `#t` values are
+/// OR'd, so another value beside it would match snapshots that no longer
+/// advertise the group.
+fn filter_asks_only_for_mentionable(filter: &Filter) -> bool {
     filter
         .generic_tags
         .get(&SingleLetterTag::lowercase(Alphabet::T))
         .is_some_and(|values| {
-            values
-                .iter()
-                .any(|value| value == buzz_core::channel::MENTIONABLE_GROUP_TAG)
+            values.len() == 1
+                && values
+                    .iter()
+                    .all(|value| value == buzz_core::channel::MENTIONABLE_GROUP_TAG)
         })
 }
 
@@ -309,14 +315,15 @@ pub(crate) fn filter_channel_scope<'a>(
         candidates.extend(&named_only.groups);
     }
     // A scoped token reads a mentionable group's stored kind:39000 only: a
-    // filter whose kinds are exactly that, naming the group or opting in
-    // with `#t:["mentionable"]`. Live routes leave these groups out
-    // (`filter_live_scope`), since a group may stop being mentionable.
-    if filter_is_metadata_only(filter) {
+    // filter whose kinds are exactly that and that asks `#t:["mentionable"]`,
+    // alone or with the group's `#d`. The filter's own `#t` then binds the
+    // read to snapshots that still advertise the group, in the same query, so
+    // a group that stops being mentionable between this check and the read
+    // is not returned. Live routes leave these groups out
+    // (`filter_live_scope`).
+    if filter_is_metadata_only(filter) && filter_asks_only_for_mentionable(filter) {
         readable.extend(&named_only.token_metadata_groups);
-        if filter_asks_for_mentionable(filter) {
-            candidates.extend(&named_only.token_metadata_groups);
-        }
+        candidates.extend(&named_only.token_metadata_groups);
     }
     let mut seen: HashSet<Uuid> = implicit.iter().copied().collect();
     let extra: Vec<Uuid> = candidates
@@ -490,21 +497,16 @@ pub(crate) async fn readable_named_only_channels_for_filters(
     if let Some(allowed) = token_channel_ids {
         // A scoped token may still find mentionable groups to mention, as it
         // may look up profiles to `p` someone: it reads their kind:39000.
-        // Only the groups a metadata-only filter could reach: every group
-        // for `#t:["mentionable"]`, otherwise the ones it names.
-        let metadata: Vec<&Filter> = filters
-            .iter()
-            .filter(|filter| filter_is_metadata_only(filter))
-            .collect();
-        let opts_in = metadata
-            .iter()
-            .any(|filter| filter_asks_for_mentionable(filter));
+        // Only a metadata-only filter that asks `#t:["mentionable"]` reaches
+        // them (see `filter_channel_scope`).
+        let opts_in = filters.iter().any(|filter| {
+            filter_is_metadata_only(filter) && filter_asks_only_for_mentionable(filter)
+        });
         let outside: Vec<Uuid> = readable
             .groups
             .iter()
             .copied()
             .filter(|_| opts_in)
-            .chain(metadata.iter().flat_map(|filter| named_channels(filter)))
             .filter(|id| !allowed.contains(id))
             .collect::<HashSet<_>>()
             .into_iter()
@@ -860,10 +862,10 @@ mod tests {
 
     /// A scoped token's read of a mentionable group outside its channels
     /// is historical only: the live scope leaves it out, and only a
-    /// kind:39000-only filter naming it or asking `#t:["mentionable"]`
-    /// reads it.
-    /// Mutation: drop the exclusion from `filter_live_scope`, or let
-    /// `#t:["group"]` or a mixed-kind filter reach the group → RED.
+    /// kind:39000-only filter asking `#t:["mentionable"]` (alone or with the
+    /// group's `#d`) reads it.
+    /// Mutation: drop the exclusion from `filter_live_scope`, or let a bare
+    /// `#d`, `#t:["group"]` or a mixed-kind filter reach the group → RED.
     #[test]
     fn token_metadata_groups_are_read_by_metadata_filters_and_never_live() {
         let open = Uuid::new_v4();
@@ -875,13 +877,21 @@ mod tests {
         };
         let d = group.to_string();
         for (f, reads) in [
-            (serde_json::json!({"kinds": [39000], "#d": [d]}), true),
+            (serde_json::json!({"kinds": [39000], "#d": [d]}), false),
+            (
+                serde_json::json!({"kinds": [39000], "#d": [d], "#t": ["mentionable"]}),
+                true,
+            ),
             (
                 serde_json::json!({"kinds": [39000], "#t": ["mentionable"]}),
                 true,
             ),
             (
                 serde_json::json!({"kinds": [39000], "#t": ["group"]}),
+                false,
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["mentionable", "group"]}),
                 false,
             ),
             (

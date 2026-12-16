@@ -434,7 +434,7 @@ async fn scoped_req_event_ids(
 
 /// A token limited to some channels can still find a mentionable group to
 /// mention, as it can look up a profile to `p` someone: it reads the
-/// group's kind:39000 by `#t:["mentionable"]` or by naming it. It reads
+/// group's kind:39000 by `#t:["mentionable"]`, alone or with its `#d`. It reads
 /// nothing else of the group (not its roster), and no group that is not
 /// mentionable; with the switch off, nothing changes.
 /// Mutation: drop `token_metadata_groups` from `filter_channel_scope`, or
@@ -473,11 +473,23 @@ async fn a_scoped_token_finds_mentionable_groups_by_metadata_only() {
     assert!(!found.contains(&quiet_meta), "{found:?}");
     let named = read(
         &on,
-        serde_json::json!({"kinds": [39000], "#d": [team.to_string(), quiet.to_string()]}),
+        serde_json::json!({
+            "kinds": [39000],
+            "#d": [team.to_string(), quiet.to_string()],
+            "#t": ["mentionable"],
+        }),
     )
     .await;
     assert!(named.contains(&team_meta), "{named:?}");
     assert!(!named.contains(&quiet_meta), "{named:?}");
+    // A bare `#d` is not the way in: only `#t:["mentionable"]` binds the read
+    // to a snapshot that still advertises the group.
+    let bare = read(
+        &on,
+        serde_json::json!({"kinds": [39000], "#d": [team.to_string()]}),
+    )
+    .await;
+    assert!(!bare.contains(&team_meta), "{bare:?}");
     // Its roster and any other kind stay closed, also beside kind:39000.
     for filter in [
         serde_json::json!({"kinds": [39002], "#d": [team.to_string()]}),
@@ -495,6 +507,29 @@ async fn a_scoped_token_finds_mentionable_groups_by_metadata_only() {
     )
     .await;
     assert!(!off_found.contains(&team_meta), "{off_found:?}");
+
+    // The group stops being advertised after the token's check passes: here
+    // it is still stored as mentionable, but its current kind:39000 was
+    // written without the flag (by a relay with group mentions off), as when
+    // an owner turns `mentionable` off and edits `about` between the check
+    // and the read. The scoped read returns nothing of it.
+    edit_channel(
+        &off,
+        &tenant,
+        &owner,
+        team,
+        &[&["about", "after the check"]],
+    )
+    .await
+    .expect("an edit that publishes no flag");
+    let after = metadata_event_id(&on, &tenant, team).await;
+    for filter in [
+        serde_json::json!({"kinds": [39000], "#t": ["mentionable"]}),
+        serde_json::json!({"kinds": [39000], "#d": [team.to_string()], "#t": ["mentionable"]}),
+    ] {
+        let found = read(&on, filter.clone()).await;
+        assert!(!found.contains(&after), "{filter}: {found:?}");
+    }
 }
 
 /// kind:39000 says a group is mentionable only while the relay routes group
