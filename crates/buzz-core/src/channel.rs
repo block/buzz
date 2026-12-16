@@ -440,9 +440,9 @@ pub enum ChannelType {
     /// kinds 39000-39003.
     System,
     /// A named list of people (a Buzz group). Always open, so anyone in the
-    /// community reads its name, description and members; only owners and
-    /// admins add people (`admin_adds` is always on); and only people, never
-    /// agents, are members. Like a system channel it is named-only: the relay
+    /// community reads its name, description and members; by default only
+    /// owners and admins add people (`admin_adds` is on unless turned off);
+    /// and only people, never agents, are members. Like a system channel it is named-only: the relay
     /// leaves it out of queries unless a filter names it, or asks for groups
     /// with `#t:["group"]` on kinds 39000-39003.
     Group,

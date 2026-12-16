@@ -520,8 +520,7 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
 
 /// The channel types that may turn `admin_adds` on. Other types admit people
-/// on paths that never read it: a DM grows by kind:41011, for one. A group
-/// always has it on.
+/// on paths that never read it: a DM grows by kind:41011, for one.
 const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
     [ChannelType::Stream, ChannelType::Forum, ChannelType::Group];
 

@@ -447,7 +447,12 @@ pub(crate) fn self_membership_channel(filter: &Filter, caller_hex: &str) -> Opti
     if !only(nostr::Alphabet::P)?.eq_ignore_ascii_case(caller_hex) {
         return None;
     }
-    only(nostr::Alphabet::D)?.parse().ok()
+    let d = only(nostr::Alphabet::D)?;
+    // Only the hyphenated form a 39002 carries in its `d` tag: `parse` also
+    // takes the braced, simple and urn forms, which name no stored entry.
+    d.parse::<uuid::Uuid>()
+        .ok()
+        .filter(|channel| channel.to_string() == *d)
 }
 
 /// 1 when `pubkey` holds an active role in `channel`, a writer's included;
@@ -526,11 +531,45 @@ mod tests {
                 ),
                 me_hex.clone(),
             ),
+            (
+                "an id",
+                probe().id(nostr::EventId::all_zeros()),
+                me_hex.clone(),
+            ),
             ("an author", probe().author(other), me_hex.clone()),
             ("a search", probe().search("x"), me_hex.clone()),
             (
                 "a time bound",
                 probe().since(nostr::Timestamp::from(1)),
+                me_hex.clone(),
+            ),
+            (
+                "an upper time bound",
+                probe().until(nostr::Timestamp::from(1)),
+                me_hex.clone(),
+            ),
+            (
+                "no kinds at all",
+                Filter::new()
+                    .kinds(Vec::<nostr::Kind>::new())
+                    .custom_tag(d, channel.to_string())
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "a channel in another uuid form",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, channel.simple().to_string())
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "a channel in braces",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, channel.braced().to_string())
+                    .custom_tag(p, me.to_hex()),
                 me_hex.clone(),
             ),
             (

@@ -7,11 +7,15 @@
 //!   the community reads its name, description and members (a kind:9007 or
 //!   kind:9002 that would make it private or unlisted, or give it a `ttl`,
 //!   is refused);
-//! - only its owners and admins add people: `admin_adds` is always on (a
-//!   kind:9007 or kind:9002 that turns it off is refused);
 //! - its members are **people**, never agents: a kind:9007 from an agent, or
-//!   one that names an agent, and a kind:9000 that adds an agent or asks for
-//!   the `bot` role, are refused.
+//!   one that names an agent, a kind:9000 that adds an agent or asks for the
+//!   `bot` role, and a kind:9021 from an agent, are refused.
+//!
+//! Who may add people is a channel setting, as in any open channel.
+//! `admin_adds` is on unless a kind:9007 or kind:9002 turns it off. While it
+//! is on, only owners and admins add people and nobody joins on their own.
+//! Once it is off, a kind:9021 and a member's kind:9000 follow the channel
+//! rules: `join_role`, `channel_add_policy` and the rest.
 //!
 //! A group is a list, not a chat: it takes only the kinds that manage it
 //! ([`takes_kind`]), so nobody can post into it.
@@ -42,9 +46,6 @@ pub(crate) const GROUP_MUST_BE_OPEN: &str = "a group is always open";
 pub(crate) const GROUP_MUST_BE_LISTED: &str = "a group is always listed";
 /// Refusal for a group that would expire.
 pub(crate) const GROUP_NEVER_EXPIRES: &str = "a group never expires (no ttl)";
-/// Refusal for a group that would let members add people.
-pub(crate) const GROUP_ADMIN_ADDS_REQUIRED: &str =
-    "a group always lets only owners and admins add people (admin_adds)";
 /// Refusal for an agent in a group.
 pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
 /// Refusal for the write-only `writer` role in a group, which takes no posts.
@@ -66,7 +67,8 @@ pub(crate) const GROUP_TAKES_NO_POSTS: &str = "a group is a list of people and t
 /// Whether a group takes events of `kind`: only the kinds that create,
 /// edit, delete or change the members of a group, plus deletions (kind:5
 /// and kind:9005), so an admin can still remove anything that got in. A
-/// kind:9021 is taken so that its refusal names `admin_adds`. A group takes
+/// kind:9021 is taken: with `admin_adds` off a person joins by it, and with
+/// it on its refusal names `admin_adds`. A group takes
 /// none of them with content (see [`create_admin_adds`] for a create): each
 /// would be another post.
 pub(crate) fn takes_kind(kind: u32) -> bool {
@@ -86,11 +88,12 @@ pub(crate) fn takes_kind(kind: u32) -> bool {
 
 /// The `admin_adds` a new channel gets, or why its kind:9007 is refused.
 /// `admin_adds` is the value its tags ask for, `false` when absent. A group
-/// is open, listed and permanent and has `admin_adds` on, whatever the event
-/// leaves out (a group's default visibility is open); a tag that asks
-/// otherwise ([`tag_error`]) is refused rather than ignored, and so is one
-/// with content, which a group takes on none of its kinds ([`takes_kind`]).
-/// Other types keep what they ask for.
+/// is open, listed and permanent, whatever the event leaves out (a group's
+/// default visibility is open); a tag that asks otherwise ([`tag_error`]) is
+/// refused rather than ignored, and so is one with content, which a group
+/// takes on none of its kinds ([`takes_kind`]). A group keeps `admin_adds`
+/// on unless the event turns it off: absent means on. Other types keep what
+/// they ask for.
 pub(crate) fn create_admin_adds(
     channel_type: ChannelType,
     event: &Event,
@@ -102,14 +105,18 @@ pub(crate) fn create_admin_adds(
     if !event.content.is_empty() {
         return Err(GROUP_TAKES_NO_POSTS);
     }
-    match tag_error(event) {
-        Some(error) => Err(error),
-        None => Ok(true),
+    if let Some(error) = tag_error(event) {
+        return Err(error);
     }
+    let asked = event
+        .tags
+        .iter()
+        .any(|tag| tag.kind().to_string() == "admin_adds");
+    Ok(!asked || admin_adds)
 }
 
 /// Why a kind:9007 or kind:9002 tag would break a group: it makes the group
-/// private or unlisted, gives it a `ttl`, or turns `admin_adds` off. Values
+/// private or unlisted, or gives it a `ttl`. Values
 /// are validated elsewhere; this only reads the ones that would break a
 /// group. `["unlisted", "false"]` and an empty `ttl` (no expiry) are fine.
 pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
@@ -118,7 +125,6 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
             ("visibility", Some("private")) => return Some(GROUP_MUST_BE_OPEN),
             ("unlisted", Some("true")) => return Some(GROUP_MUST_BE_LISTED),
             ("ttl", Some(ttl)) if !ttl.is_empty() => return Some(GROUP_NEVER_EXPIRES),
-            ("admin_adds", Some("false")) => return Some(GROUP_ADMIN_ADDS_REQUIRED),
             _ => {}
         }
     }
@@ -136,6 +142,22 @@ pub(crate) fn put_error(
         return Some(GROUP_NO_WRITERS);
     }
     (requested == Some(MemberRole::Bot) || agent_owner.is_some()).then_some(GROUP_PEOPLE_ONLY)
+}
+
+/// Refuses a kind:9021 from `pubkey` into a group when they are an agent,
+/// with [`put_error`]'s people-only check. A join asks for no role, and the
+/// `member` or `guest` a channel's `join_role` gives is one `put_error` takes.
+pub(crate) async fn require_person_joining(
+    state: &Arc<AppState>,
+    community: CommunityId,
+    pubkey: &[u8],
+) -> anyhow::Result<Option<&'static str>> {
+    let policies = state
+        .db
+        .get_agent_channel_policies(buzz_db::Scope::Home(community), &[pubkey.to_vec()])
+        .await?;
+    let owner = policies.get(pubkey).and_then(|(_, owner)| owner.as_deref());
+    Ok(put_error(None, owner))
 }
 
 /// Refuses a group create whose creator or initial members include an agent.
@@ -187,15 +209,20 @@ mod tests {
         );
     }
 
-    /// Mutation: return `Ok(admin_adds)` for groups, or drop the
+    /// A group create keeps `admin_adds` on unless it turns it off, and
+    /// stays open, listed and permanent. Other types keep what they ask for.
+    /// Mutation: return `Ok(true)` for every group create → RED; return
+    /// `Ok(admin_adds)` when the tag is absent → RED; or drop the
     /// `tag_error` refusal → RED.
     #[test]
-    fn a_group_create_is_open_with_admin_adds_on() {
+    fn a_group_create_is_open_and_keeps_admin_adds_unless_turned_off() {
         let none = event(&[]);
         let off = event(&[&["admin_adds", "false"]]);
         let on = event(&[&["admin_adds", "true"]]);
         let private = event(&[&["visibility", "private"]]);
         let unlisted = event(&[&["unlisted", "true"]]);
+        let ttl = event(&[&["ttl", "3600"]]);
+        // Absent means on: the caller's parse of a missing tag is `false`.
         assert_eq!(
             create_admin_adds(ChannelType::Group, &none, false),
             Ok(true)
@@ -203,15 +230,23 @@ mod tests {
         assert_eq!(create_admin_adds(ChannelType::Group, &on, true), Ok(true));
         assert_eq!(
             create_admin_adds(ChannelType::Group, &off, false),
-            Err(GROUP_ADMIN_ADDS_REQUIRED)
+            Ok(false)
         );
+        for (refused, reason) in [
+            (&private, GROUP_MUST_BE_OPEN),
+            (&unlisted, GROUP_MUST_BE_LISTED),
+            (&ttl, GROUP_NEVER_EXPIRES),
+        ] {
+            assert_eq!(
+                create_admin_adds(ChannelType::Group, refused, false),
+                Err(reason)
+            );
+        }
+        // A refused tag stays refused beside `admin_adds` off.
+        let off_private = event(&[&["admin_adds", "false"], &["visibility", "private"]]);
         assert_eq!(
-            create_admin_adds(ChannelType::Group, &private, false),
+            create_admin_adds(ChannelType::Group, &off_private, false),
             Err(GROUP_MUST_BE_OPEN)
-        );
-        assert_eq!(
-            create_admin_adds(ChannelType::Group, &unlisted, false),
-            Err(GROUP_MUST_BE_LISTED)
         );
         // Other types keep what they ask for.
         assert_eq!(
@@ -225,17 +260,17 @@ mod tests {
         assert_eq!(create_admin_adds(ChannelType::System, &on, true), Ok(true));
     }
 
+    /// Mutation: drop the `ttl`, `unlisted` or `visibility` arm of
+    /// `tag_error`, or refuse `admin_adds` again → RED.
     #[test]
-    fn a_group_may_not_be_closed_hidden_expired_or_opened_to_member_adds() {
+    fn a_group_may_not_be_closed_hidden_or_expired() {
         for (tags, expected) in [
             (
                 &[&["visibility", "private"][..]][..],
                 Some(GROUP_MUST_BE_OPEN),
             ),
-            (
-                &[&["admin_adds", "false"][..]][..],
-                Some(GROUP_ADMIN_ADDS_REQUIRED),
-            ),
+            (&[&["admin_adds", "false"][..]][..], None),
+            (&[&["admin_adds", "true"][..]][..], None),
             (&[&["unlisted", "true"][..]][..], Some(GROUP_MUST_BE_LISTED)),
             (&[&["ttl", "3600"][..]][..], Some(GROUP_NEVER_EXPIRES)),
             (

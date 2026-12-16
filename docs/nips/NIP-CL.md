@@ -299,7 +299,7 @@ channels; `"#t": ["group", "system"]` asks for both.
 | My groups | `{"kinds": [39002], "#p": ["<me>"], "#t": ["group"]}`, then their kind:39000 by `#d` |
 
 A relay that supports groups keeps every group open, listed and permanent,
-with only owners and admins adding people, and refuses agents as members (see Buzz's NOSTR.md,
+with `admin_adds` on unless turned off, and refuses agents as members (see Buzz's NOSTR.md,
 "Groups"). Membership notices about a group carry `["t", "group"]` and reach
 only a filter whose `#t` has `group`. The compact membership modes below do
 not include groups in version 1.

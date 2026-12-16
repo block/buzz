@@ -3991,9 +3991,10 @@ async fn ingest_event_in_mode(
             }
         }
         // With `admin_adds` on, only a non-member's join is refused: an
-        // active member's join changes nothing and succeeds. A group refuses
-        // every join: a member's would change nothing but still be stored in
-        // the open group, where anyone who names it reads it.
+        // active member's join changes nothing and succeeds. A group with
+        // `admin_adds` on refuses every join: a member's would change nothing
+        // but still be stored in the open group, where anyone who names it
+        // reads it. With it off, a group follows the channel rules.
         if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
             if ch.admin_adds
                 && (super::groups::is_group(&ch.channel_type)
@@ -4005,6 +4006,23 @@ async fn ingest_event_in_mode(
                 return Err(IngestError::Rejected(
                     "restricted: only owners and admins can add people to this channel".into(),
                 ));
+            }
+            // A group's members are people, so its join gets the same check
+            // as a kind:9000 (`put_error`).
+            if super::groups::is_group(&ch.channel_type) {
+                let refusal = super::groups::require_person_joining(
+                    state,
+                    tenant.community(),
+                    &event.pubkey.to_bytes(),
+                )
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "group join people check failed");
+                    IngestError::Internal("error: membership lookup failed".into())
+                })?;
+                if let Some(error) = refusal {
+                    return Err(IngestError::Rejected(format!("invalid: {error}")));
+                }
             }
         }
     }
