@@ -51,6 +51,8 @@ const REFUSAL_CLASSES = {
   environmental: "error",
   // pg-sprite found its own state incoherent.
   "invariant-violation": "error",
+  // A rule this check turned on refused the change, such as no foreign keys.
+  "project-rule": "error",
 };
 
 // Who pg-sprite says runs work it does not plan, as a sentence for the summary.
@@ -105,13 +107,15 @@ export function reviewReport(report, { exitCode, root }) {
     }
 
     const statements = [];
+    let refusedStatements = 0;
     for (const statement of result.statements) {
       statements.push(planned(statement));
       if (!KNOWN_ROUTES.has(statement.route)) {
         fail(file, `pg-sprite chose route "${statement.route}" for \`${statement.kind}\` on \`${target}\`, which this check does not know.`);
         continue;
       }
-      if (statement.route === "refuse") {
+      if (isRefused(statement)) {
+        refusedStatements++;
         refusal(file, statement, `\`${statement.kind}\` on \`${target}\``, fail, warn);
         continue;
       }
@@ -121,6 +125,9 @@ export function reviewReport(report, { exitCode, root }) {
       if (statement.destructive) {
         warn(file, `Rule 5: ${operations(statement)} drops data from \`${target}\`. Ship it only as a contract step, after no running release reads it.`);
       }
+    }
+    if (entry.outcome === "refused" && refusedStatements === 0) {
+      fail(file, "pg-sprite refused this file, and this check found no refused statement in it. Its log is in the \"Plan\" step.");
     }
     for (const advisory of result.advisories ?? []) {
       if (advisory.kind === "enum-label-kept") {
@@ -132,10 +139,23 @@ export function reviewReport(report, { exitCode, root }) {
     }
   }
 
+  const refusedFiles = (report.files ?? []).filter((entry) => entry.outcome === "refused");
+  if (exitCode === EXIT_REFUSED && refusedFiles.length === 0) {
+    fail(null, "pg-sprite exited 2, which means it refused a file, and the plan names no refused file. Its log is in the \"Plan\" step.");
+  }
+
   for (const object of report.source_only ?? []) {
     warn(null, `\`${object}\` is in the base branch's schema/ and not in this one. The plan drops nothing for it. A drop is a contract step (Rule 5) and needs a reviewed step of its own.`);
   }
   return review;
+}
+
+// isRefused says whether pg-sprite refused a planned statement. A statement
+// refused by its route says so in both fields. One refused by a plan-level
+// rule, such as a foreign key under --refuse-foreign-keys, keeps the route it
+// would have run on and sets only the disposition.
+function isRefused(statement) {
+  return statement.route === "refuse" || statement.disposition === "refuse";
 }
 
 // refusal records a refused statement or file by its refusal class.
@@ -155,6 +175,13 @@ function refusal(file, verdict, what, fail, warn) {
       return;
     case "by-design":
       fail(file, `pg-sprite never runs ${what} in this form (${verdict.reason}). Write the change in a form it can run online.${detail}`);
+      return;
+    case "project-rule":
+      if (verdict.reason === "foreign-key-refused") {
+        fail(file, `pg-sprite refused ${what} because it adds a foreign key. Buzz keeps foreign keys out of the database (Rule 2). Remove the foreign key and check the reference in the application transaction.`);
+        return;
+      }
+      fail(file, `A Buzz schema rule refused ${what} (${verdict.reason}).${detail}`);
       return;
     default:
       fail(file, `pg-sprite stopped on ${what} (${verdict.class}: ${verdict.reason}). Rerun the check, and report it to pg-sprite if it fails again.${detail}`);

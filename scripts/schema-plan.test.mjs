@@ -163,12 +163,49 @@ test("a statement pg-sprite leaves to an operator passes with a warning", () => 
 });
 
 test("refusals pg-sprite will not lift fail the check", () => {
-  for (const cls of ["by-design", "environmental", "invariant-violation"]) {
+  for (const cls of ["by-design", "environmental", "invariant-violation", "project-rule"]) {
     const statement = { ...setExpression, class: cls };
     const got = review(report([tableFile("events", [statement])]), 2);
     assert.deepEqual(files(got.errors), ["schema/tables/public/events.sql"], cls);
     assert.deepEqual(got.warnings, [], cls);
   }
+});
+
+test("a foreign key the run refuses fails the check with Rule 2", () => {
+  const statement = {
+    sql: "CREATE TABLE public.kids (id bigint PRIMARY KEY, parent_id bigint REFERENCES public.parents (id))",
+    kind: "create-table",
+    destructive: false,
+    route: "native",
+    disposition: "refuse",
+    reason: "foreign-key-refused",
+    class: "project-rule",
+  };
+  const got = review(report([{ ...tableFile("kids", [statement]), outcome: "refused" }]), 2);
+  assert.deepEqual(
+    got.errors.map((e) => [e.file, e.message]),
+    [[
+      "schema/tables/public/kids.sql",
+      "pg-sprite refused `create-table` on `public.kids` because it adds a foreign key. Buzz keeps foreign keys out of the database (Rule 2). Remove the foreign key and check the reference in the application transaction.",
+    ]],
+  );
+  assert.deepEqual(got.warnings, []);
+});
+
+test("a refused file with no refused statement fails closed", () => {
+  const got = review(report([{ ...tableFile("channels", [addColumn]), outcome: "refused" }]), 2);
+  assert.deepEqual(
+    got.errors.map((e) => [e.file, e.message]),
+    [["schema/tables/public/channels.sql", 'pg-sprite refused this file, and this check found no refused statement in it. Its log is in the "Plan" step.']],
+  );
+});
+
+test("exit 2 with no refused file fails closed", () => {
+  const got = review(report([tableFile("channels", [addColumn])]), 2);
+  assert.deepEqual(
+    got.errors.map((e) => e.message),
+    ['pg-sprite exited 2, which means it refused a file, and the plan names no refused file. Its log is in the "Plan" step.'],
+  );
 });
 
 test("a removed enum label and a removed table are warnings", () => {
