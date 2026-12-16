@@ -100,7 +100,7 @@ pub async fn set_community_membership_policy(
 /// run in [`after_commit`].
 pub(crate) async fn execute_command(
     state: &AppState,
-    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    completion: &mut buzz_db::operator_commands::CommandCompletion,
     intent: &Value,
 ) -> Result<(Value, bool), Error> {
     let body = serde_json::to_vec(intent).map_err(|_| invalid())?;
@@ -108,7 +108,7 @@ pub(crate) async fn execute_command(
     let outcome = state
         .db
         .set_community_require_relay_membership_in_transaction(
-            tx,
+            &mut completion.tx,
             Scope::Home(CommunityId::from_uuid(request.community_id)),
             &request.expected_host,
             request.require_relay_membership,

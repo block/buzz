@@ -776,14 +776,14 @@ async fn execute(
         Kind::NipFiPolicy => {
             let operator = hex::encode(&completion.command.proposed_by);
             let receipt =
-                community_policy::execute_command(state, &mut completion.tx, &intent, operator)
+                community_policy::execute_command(state, &mut completion, &intent, operator)
                     .await?;
             effects = Some(json!({ "effect": EFFECT_INVALIDATE_POLICY }));
             receipt
         }
         Kind::MembershipPolicy => {
             let (receipt, changed) =
-                membership_policy::execute_command(state, &mut completion.tx, &intent).await?;
+                membership_policy::execute_command(state, &mut completion, &intent).await?;
             effects = Some(json!({ "effect": EFFECT_MEMBERSHIP, "changed": changed }));
             receipt
         }

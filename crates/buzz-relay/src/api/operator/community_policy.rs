@@ -123,10 +123,10 @@ pub(crate) fn after_commit(state: &AppState, community_id: Uuid, host: &str) {
 }
 
 /// The `nip_fi_policy` command: the route's body as `intent`, applied on
-/// `tx` for the proposing `operator`, who keeps the operation's readback.
+/// `completion`'s transaction for the proposing `operator`, who keeps the operation's readback.
 pub(crate) async fn execute_command(
     state: &AppState,
-    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    completion: &mut buzz_db::operator_commands::CommandCompletion,
     intent: &Value,
     operator: String,
 ) -> Result<Value, Error> {
@@ -134,7 +134,12 @@ pub(crate) async fn execute_command(
     let (intent, preflight) = prepare(state, &body, operator)?;
     let outcome = state
         .db
-        .set_community_nip_fi_policy_in_transaction(tx, scope(&intent), &intent, preflight)
+        .set_community_nip_fi_policy_in_transaction(
+            &mut completion.tx,
+            scope(&intent),
+            &intent,
+            preflight,
+        )
         .await
         .map_err(unavailable)?;
     accepted(state, outcome)
