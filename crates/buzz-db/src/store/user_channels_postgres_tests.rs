@@ -146,7 +146,7 @@ impl Fixture {
 }
 
 fn sorted(users: &[&[u8; 32]]) -> Vec<String> {
-    let mut users: Vec<String> = users.iter().map(|user| hex::encode(user)).collect();
+    let mut users: Vec<String> = users.iter().map(hex::encode).collect();
     users.sort();
     users
 }
