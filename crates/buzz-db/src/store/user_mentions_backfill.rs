@@ -17,10 +17,14 @@
 //!
 //! # Source set and order
 //!
-//! Every `event_mentions` row, in primary-key order `(community_id,
-//! pubkey_hex, event_id)`. The position is that key, with the event id in hex,
-//! which sorts like the bytes it stands for. Hex pubkeys are written
-//! lowercase, so PostgreSQL's order of them and Rust's agree.
+//! Every `event_mentions` row, in the order `(community_id, event_id,
+//! pubkey_hex)`. The first two are a UUID and a byte string, which no
+//! collation changes, and `idx_event_mentions_community_event` serves them.
+//! The recipient only orders the rows of one event, and is compared as bytes
+//! (`COLLATE "C"`), as Rust compares it. So PostgreSQL's order of positions
+//! and Rust's agree under any database collation, without the primary key
+//! index (which is in the database's default collation) having to serve a
+//! bytewise comparison. The position is that key, with the event id in hex.
 //!
 //! # Gate
 //!
@@ -53,17 +57,30 @@
 //!
 //! The postcondition: every live `event_mentions` row through the bound has a
 //! `user_mentions` row, unless its recipient or its author is under an erasure
-//! fence, or its recipient is not a key the index can hold. The rows are the
-//! worker's, so validation normally runs while items are still queued: a
-//! missing row while `user_mentions` items are queued defers validation, which
-//! retries later without using an attempt. A missing row with nothing queued
-//! is a violation, reported with its count (at most [`VALIDATION_SAMPLE`]).
+//! fence, or its recipient is not a key the index can hold (the worker's own
+//! rule, [`user_mentions::is_indexable`]).
+//!
+//! The rows are the worker's, so validation normally runs while items are
+//! still queued. One statement reads the missing rows and, for each, whether a
+//! pending item names that exact row (same community, event, time and
+//! recipient). One statement has one snapshot, so a worker that commits a row
+//! and finishes its item while validation runs cannot make a covered row look
+//! uncovered. A missing row that no pending item covers is a violation,
+//! whatever else is queued. If every missing row is covered, validation defers:
+//! it retries later without using an attempt. The statement streams the rows
+//! that pass a cheap shape check, and the exact key rule runs in Rust on each
+//! one, with no limit before it.
+//!
+//! The framework gives validation no resume point, so its cost is the whole
+//! pass in one statement under the validation timeout; see the PR for its
+//! measured cost.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -87,17 +104,15 @@ const BATCH_LIMIT: u32 = 500;
 /// worker. The count stops here, so its cost is bounded too.
 const QUEUE_LIMIT: i64 = 10_000;
 
-/// Most missing rows validation reads to count.
-const VALIDATION_SAMPLE: i64 = 1_000;
-
 /// A row of `event_mentions`, by its primary key. The derived order is the
-/// order the backfill visits rows in.
+/// order the backfill visits rows in, and the order SQL uses: see "Source set
+/// and order" in the module documentation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UserMentionsPosition {
     community_id: Uuid,
-    pubkey_hex: String,
-    /// The event id, in hex.
+    /// The event id, in lowercase hex.
     event_id: String,
+    pubkey_hex: String,
 }
 
 impl UserMentionsPosition {
@@ -105,8 +120,8 @@ impl UserMentionsPosition {
     fn start() -> Self {
         Self {
             community_id: Uuid::nil(),
-            pubkey_hex: String::new(),
             event_id: String::new(),
+            pubkey_hex: String::new(),
         }
     }
 }
@@ -149,7 +164,7 @@ impl Backfill for UserMentionsIndex {
             // scope-lint: fleet: the bound covers every community's rows
             let last: Option<(Uuid, String, String)> = sqlx::query_as(
                 "SELECT community_id, pubkey_hex, encode(event_id, 'hex') FROM event_mentions \
-                 ORDER BY community_id DESC, pubkey_hex DESC, event_id DESC LIMIT 1",
+                 ORDER BY community_id DESC, event_id DESC, pubkey_hex COLLATE \"C\" DESC LIMIT 1",
             )
             .fetch_optional(tx.conn())
             .await?;
@@ -194,8 +209,8 @@ impl Backfill for UserMentionsIndex {
             };
             let last = UserMentionsPosition {
                 community_id: last.community_id,
-                pubkey_hex: last.pubkey_hex.clone(),
                 event_id: hex::encode(&last.event_id),
+                pubkey_hex: last.pubkey_hex.clone(),
             };
             let items = u32::try_from(rows.len())
                 .map_err(|_| StepError::blocked("batch read more rows than its limit"))?;
@@ -216,19 +231,17 @@ impl Backfill for UserMentionsIndex {
             let Some(bound) = bound else {
                 return Ok(Validation::Holds);
             };
-            let missing = count_missing(tx.conn(), bound).await?;
-            if missing == 0 {
-                return Ok(Validation::Holds);
+            match missing_rows(tx.conn(), bound).await? {
+                Missing { uncovered, .. } if uncovered > 0 => Ok(Validation::Violated(format!(
+                    "{uncovered} live mentions through the bound have no index row and no \
+                     queued item"
+                ))),
+                Missing { covered, .. } if covered > 0 => Err(StepError::deferred(format!(
+                    "{covered} mentions through the bound are not indexed yet and the index \
+                     worker has items queued for them"
+                ))),
+                Missing { .. } => Ok(Validation::Holds),
             }
-            if items_queued(tx.conn()).await? {
-                return Err(StepError::deferred(format!(
-                    "{missing} mentions through the bound are not indexed yet and the \
-                     index worker still has items queued"
-                )));
-            }
-            Ok(Validation::Violated(format!(
-                "{missing} live mentions through the bound have no index row"
-            )))
         })
     }
 }
@@ -270,16 +283,20 @@ async fn page(
     let rows = sqlx::query_as(
         "SELECT community_id, pubkey_hex, event_id, event_created_at, channel_id \
          FROM event_mentions \
-         WHERE (community_id, pubkey_hex, event_id) > ($1, $2, decode($3, 'hex')) \
-           AND (community_id, pubkey_hex, event_id) <= ($4, $5, decode($6, 'hex')) \
-         ORDER BY community_id, pubkey_hex, event_id LIMIT $7",
+         WHERE (community_id, event_id) >= ($1, decode($2, 'hex')) \
+           AND ((community_id, event_id) > ($1, decode($2, 'hex')) \
+                OR pubkey_hex COLLATE \"C\" > $3) \
+           AND (community_id, event_id) <= ($4, decode($5, 'hex')) \
+           AND ((community_id, event_id) < ($4, decode($5, 'hex')) \
+                OR pubkey_hex COLLATE \"C\" <= $6) \
+         ORDER BY community_id, event_id, pubkey_hex COLLATE \"C\" LIMIT $7",
     )
     .bind(after.community_id)
-    .bind(&after.pubkey_hex)
     .bind(&after.event_id)
+    .bind(&after.pubkey_hex)
     .bind(through.community_id)
-    .bind(&through.pubkey_hex)
     .bind(&through.event_id)
+    .bind(&through.pubkey_hex)
     .bind(limit)
     .fetch_all(conn)
     .await?;
@@ -354,18 +371,58 @@ async fn queue_is_full(conn: &mut PgConnection) -> StepResult<bool> {
     Ok(pending >= QUEUE_LIMIT)
 }
 
-/// Live mentions through `bound` that have no index row, and whose recipient
-/// and author are not under an erasure fence, counted up to
-/// [`VALIDATION_SAMPLE`]. A recipient the index cannot hold is not counted.
-async fn count_missing(conn: &mut PgConnection, bound: &UserMentionsPosition) -> StepResult<usize> {
+/// The live mentions through the bound that have no index row, and whose
+/// recipient and author are not under an erasure fence, that the index can
+/// hold.
+struct Missing {
+    /// Rows a pending item names.
+    covered: u64,
+    /// Rows no pending item names.
+    uncovered: u64,
+}
+
+/// Read the missing rows and, in the same statement and so the same snapshot,
+/// whether a pending item names each of them.
+///
+/// The `pending` side lists the (community, event, time, recipient) tuples of
+/// the pending `user_mentions` items, once each. A row is covered when its own
+/// tuple is among them, so work queued for other rows does not hide a lost
+/// one. The payload is read defensively: an item the worker would refuse names
+/// nothing here.
+///
+/// The shape check keeps only recipients that look like a key; the exact rule
+/// ([`user_mentions::is_indexable`], which includes a curve check that SQL
+/// cannot do here) runs in Rust on every row that remains, and nothing limits
+/// the rows before it.
+async fn missing_rows(
+    conn: &mut PgConnection,
+    bound: &UserMentionsPosition,
+) -> StepResult<Missing> {
     // scope-lint: fleet: validation covers every community's rows
-    let recipients: Vec<String> = sqlx::query_scalar(
-        "SELECT mention.pubkey_hex FROM event_mentions mention \
+    let mut rows = sqlx::query_as::<_, (String, bool)>(
+        "WITH pending AS ( \
+             SELECT DISTINCT item.community_id, item.payload->>'id' AS event_id, \
+                    CASE WHEN jsonb_typeof(item.payload->'created_at') = 'number' \
+                         THEN (item.payload->>'created_at')::numeric END AS created_at, \
+                    recipient \
+             FROM outbox item \
+             CROSS JOIN LATERAL jsonb_array_elements_text( \
+                 CASE WHEN jsonb_typeof(item.payload->'recipients') = 'array' \
+                      THEN item.payload->'recipients' ELSE '[]'::jsonb END) AS recipient \
+             WHERE item.kind = $4 AND item.state = 'pending') \
+         SELECT mention.pubkey_hex, pending.recipient IS NOT NULL AS covered \
+         FROM event_mentions mention \
          JOIN events ev ON ev.community_id = mention.community_id AND ev.id = mention.event_id \
           AND ev.created_at = mention.event_created_at \
-         WHERE (mention.community_id, mention.pubkey_hex, mention.event_id) \
-                   <= ($1, $2, decode($3, 'hex')) \
+         LEFT JOIN pending ON pending.community_id = mention.community_id \
+          AND pending.event_id = encode(mention.event_id, 'hex') \
+          AND pending.created_at = extract(epoch FROM mention.event_created_at)::numeric \
+          AND pending.recipient = mention.pubkey_hex \
+         WHERE (mention.community_id, mention.event_id) <= ($1, decode($2, 'hex')) \
+           AND ((mention.community_id, mention.event_id) < ($1, decode($2, 'hex')) \
+                OR mention.pubkey_hex COLLATE \"C\" <= $3) \
            AND ev.deleted_at IS NULL \
+           AND mention.pubkey_hex ~ '^[0-9a-fA-F]{64}$' \
            AND NOT EXISTS ( \
                SELECT 1 FROM user_mentions indexed \
                WHERE indexed.community_id = mention.community_id \
@@ -375,29 +432,26 @@ async fn count_missing(conn: &mut PgConnection, bound: &UserMentionsPosition) ->
                SELECT 1 FROM user_deletion_fences fence \
                WHERE fence.pubkey = ANY(ARRAY[mention.pubkey_hex::text, encode(ev.pubkey, 'hex')]) \
                  AND (fence.scope_community_id IS NULL \
-                      OR fence.scope_community_id = mention.community_id)) \
-         LIMIT $4",
+                      OR fence.scope_community_id = mention.community_id))",
     )
     .bind(bound.community_id)
-    .bind(&bound.pubkey_hex)
     .bind(&bound.event_id)
-    .bind(VALIDATION_SAMPLE)
-    .fetch_all(conn)
-    .await?;
-    Ok(recipients
-        .iter()
-        .filter(|recipient| user_mentions::is_indexable(recipient))
-        .count())
-}
-
-/// Whether any `user_mentions` outbox item is waiting for the worker.
-async fn items_queued(conn: &mut PgConnection) -> StepResult<bool> {
-    // scope-lint: fleet: a plain existence scan of the queue, across communities
-    let queued = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM outbox WHERE kind = $1 AND state = 'pending')",
-    )
+    .bind(&bound.pubkey_hex)
     .bind(user_mentions::OUTBOX_KIND)
-    .fetch_one(conn)
-    .await?;
-    Ok(queued)
+    .fetch(conn);
+    let mut missing = Missing {
+        covered: 0,
+        uncovered: 0,
+    };
+    while let Some((recipient, covered)) = rows.try_next().await? {
+        if !user_mentions::is_indexable(&recipient) {
+            continue;
+        }
+        if covered {
+            missing.covered += 1;
+        } else {
+            missing.uncovered += 1;
+        }
+    }
+    Ok(missing)
 }

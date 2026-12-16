@@ -8,10 +8,11 @@
 //! does before a relay turns the index on.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use nostr::{EventBuilder, Keys, Kind, Timestamp};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{inactive_fixture, mention, now, Fixture};
@@ -232,6 +233,66 @@ async fn assert_index_matches_truth(f: &Fixture) {
     .await
     .expect("index");
     assert_eq!(index, truth);
+}
+
+/// Wait, for a bounded time, until some backend is blocked on backend `pid`.
+async fn wait_until_blocked_on(pool: &PgPool, pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE pid <> $1 AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .expect("blocking pids");
+        if blocked > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no backend became blocked on backend {pid}");
+}
+
+async fn backend(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("pid")
+}
+
+/// Queue a pending `user_mentions` item by hand, with `payload`.
+async fn queue_item(f: &Fixture, payload: serde_json::Value) {
+    sqlx::query(
+        "INSERT INTO outbox (community_id, channel_id, id, kind, payload, state, attempts, \
+                             max_attempts, next_attempt_at, created_at) \
+         VALUES ($1, $2, gen_random_uuid(), $3, $4, 'pending', 0, 1, now(), now())",
+    )
+    .bind(f.community.as_uuid())
+    .bind(Uuid::nil())
+    .bind(OUTBOX_KIND)
+    .bind(payload)
+    .execute(&f.db.pool)
+    .await
+    .expect("queue an item");
+}
+
+/// Copy the `event_mentions` rows of `who` into `user_mentions`, as the worker
+/// would have written them.
+async fn write_index_rows(f: &Fixture, who: &Keys) {
+    sqlx::query(
+        "INSERT INTO user_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                                    channel_id, event_kind) \
+         SELECT community_id, pubkey_hex, event_id, event_created_at, \
+                COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'), event_kind \
+         FROM event_mentions WHERE community_id = $1 AND pubkey_hex = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(who.public_key().to_hex())
+    .execute(&f.db.pool)
+    .await
+    .expect("write index rows");
 }
 
 /// Keys whose hex pubkey sorts after (`above`) or before `other`.
@@ -739,15 +800,17 @@ async fn validation_waits_for_the_worker_that_has_not_caught_up() {
     assert_index_matches_truth(&f).await;
 }
 
-/// A live mention with no index row and nothing queued is a violation, with
-/// its count and no row data.
+/// A live mention with no index row and no item that names it is a violation,
+/// with its count and no row data, however much unrelated work is queued. A
+/// recipient the index cannot hold does not count, and repairing the hole
+/// lets validation succeed.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_missing_row_with_nothing_queued_fails_validation() {
+async fn a_missing_row_that_no_item_names_fails_validation_among_unrelated_work() {
     let f = inactive_fixture().await;
-    let a = Keys::generate();
-    f.write_message(&by(&Keys::generate(), &[&a], now()), true)
-        .await;
+    let (a, author) = (Keys::generate(), Keys::generate());
+    let message = by(&author, &[&a], now());
+    f.write_message(&message, true).await;
     activate(&f.db.pool).await.expect("activate");
     let run = Run::new(&f).await;
     let claim = run.started().await;
@@ -758,6 +821,32 @@ async fn a_missing_row_with_nothing_queued_fails_validation() {
         .execute(&f.db.pool)
         .await
         .expect("lose the row");
+    // Pending work that does not name the lost row: another event, another
+    // time, another recipient, and another community.
+    let id = hex::encode(message.id.as_bytes());
+    let secs = message.created_at.as_secs();
+    let other = Keys::generate().public_key().to_hex();
+    for payload in [
+        serde_json::json!({"id": hex::encode([9u8; 32]), "created_at": secs, "recipients": [a.public_key().to_hex()]}),
+        serde_json::json!({"id": id, "created_at": secs + 1, "recipients": [a.public_key().to_hex()]}),
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [other]}),
+        serde_json::json!({"id": id, "created_at": "soon", "recipients": "everyone"}),
+    ] {
+        queue_item(&f, payload).await;
+    }
+    sqlx::query(
+        "INSERT INTO outbox (community_id, channel_id, id, kind, payload, state, attempts, \
+                             max_attempts, next_attempt_at, created_at) \
+         SELECT gen_random_uuid(), $1, gen_random_uuid(), $2, $3, 'pending', 0, 1, now(), now()",
+    )
+    .bind(Uuid::nil())
+    .bind(OUTBOX_KIND)
+    .bind(
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex()]}),
+    )
+    .execute(&f.db.pool)
+    .await
+    .expect("another community's item");
 
     assert_eq!(
         run.validate(&claim).await,
@@ -767,6 +856,255 @@ async fn a_missing_row_with_nothing_queued_fails_validation() {
     assert_eq!(record.state, BackfillState::Failed);
     let detail = record.validation_detail.expect("detail");
     assert!(detail.starts_with("1 live mentions"), "{detail}");
+
+    // An item that names the row makes validation wait instead.
+    queue_item(
+        &f,
+        serde_json::json!({"id": id, "created_at": secs, "recipients": [a.public_key().to_hex()]}),
+    )
+    .await;
+    fresh(
+        run.store
+            .retry(Backfill::id(&run.definition), &op())
+            .await
+            .expect("retry"),
+    );
+    let claim = run.claim().await;
+    assert_eq!(
+        run.validate(&claim).await,
+        ValidationOutcome::Failed(Disposition::RetryScheduled)
+    );
+    assert_eq!(run.row().await.attempts, 0, "waiting uses no attempt");
+
+    // Repair the hole: the item goes with it.
+    write_index_rows(&f, &a).await;
+    sqlx::query("DELETE FROM outbox WHERE community_id = $1 AND kind = $2")
+        .bind(f.community.as_uuid())
+        .bind(OUTBOX_KIND)
+        .execute(&f.db.pool)
+        .await
+        .expect("drop the items");
+    let claim = run.claim().await;
+    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+}
+
+/// The filter that drops recipients the index cannot hold runs before any
+/// limit: a thousand malformed recipients do not hide one valid hole.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_hole_behind_a_thousand_malformed_recipients_is_found() {
+    let f = inactive_fixture().await;
+    let (a, b, author) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let first = by(&author, &[&b], now() - 20);
+    f.write_message(&first, true).await;
+    // Off-curve keys: 64 hex digits that name no public key.
+    let mut malformed = Vec::new();
+    while malformed.len() < 1000 {
+        let candidate = hex::encode(rand::random::<[u8; 32]>());
+        if !crate::user_mentions::is_indexable(&candidate) {
+            malformed.push(candidate);
+        }
+    }
+    sqlx::query(
+        "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                                     channel_id, event_kind) \
+         SELECT m.community_id, k, m.event_id, m.event_created_at, m.channel_id, m.event_kind \
+         FROM event_mentions m, unnest($2::text[]) k \
+         WHERE m.community_id = $1 AND m.pubkey_hex = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&malformed)
+    .bind(b.public_key().to_hex())
+    .execute(&f.db.pool)
+    .await
+    .expect("malformed recipients");
+    // The hole's mention is stored after all of them.
+    f.write_message(&by(&author, &[&a], now() - 10), true).await;
+    activate(&f.db.pool).await.expect("activate");
+
+    let run = Run::new(&f).await;
+    let claim = run.started().await;
+    run.batches(&claim).await;
+    drain_worker(&f).await;
+    assert_eq!(f.all_user_rows().await, 2, "the malformed ones get no row");
+    sqlx::query("DELETE FROM user_mentions WHERE community_id = $1 AND pubkey_hex = $2")
+        .bind(f.community.as_uuid())
+        .bind(a.public_key().to_hex())
+        .execute(&f.db.pool)
+        .await
+        .expect("lose the row");
+    assert_eq!(
+        run.validate(&claim).await,
+        ValidationOutcome::Failed(Disposition::Failed)
+    );
+
+    write_index_rows(&f, &a).await;
+    fresh(
+        run.store
+            .retry(Backfill::id(&run.definition), &op())
+            .await
+            .expect("retry"),
+    );
+    let claim = run.claim().await;
+    assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+}
+
+/// A worker that commits the last row and finishes its item while validation
+/// runs cannot turn a healthy drain into a failure. The worker's transaction
+/// holds the queue table until it commits, so validation sees the row missing
+/// before the commit and would read the queue after it, if it read them in two
+/// statements.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_worker_committing_the_last_row_during_validation_does_not_fail_it() {
+    let f = inactive_fixture().await;
+    let (a, author) = (Keys::generate(), Keys::generate());
+    f.write_message(&by(&author, &[&a], now()), true).await;
+    activate(&f.db.pool).await.expect("activate");
+    let run = Run::new(&f).await;
+    let claim = run.started().await;
+    assert_eq!(run.batches(&claim).await, vec![1]);
+
+    let mut worker = f.db.pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE outbox IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *worker)
+        .await
+        .expect("hold the queue");
+    sqlx::query(
+        "INSERT INTO user_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                                    channel_id, event_kind) \
+         SELECT community_id, pubkey_hex, event_id, event_created_at, channel_id, event_kind \
+         FROM event_mentions WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&mut *worker)
+    .await
+    .expect("write the row, not yet committed");
+    sqlx::query(
+        "UPDATE outbox SET state = 'done', next_attempt_at = NULL, finished_at = now() \
+         WHERE community_id = $1 AND kind = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(OUTBOX_KIND)
+    .execute(&mut *worker)
+    .await
+    .expect("finish the item, not yet committed");
+    let worker_backend = backend(&mut worker).await;
+
+    let validation = tokio::spawn({
+        let run = Run {
+            store: run.store.clone(),
+            definition: UserMentionsIndex::new().expect("definition"),
+        };
+        let claim = claim.clone();
+        async move { run.validate(&claim).await }
+    });
+    wait_until_blocked_on(&f.db.pool, worker_backend).await;
+    worker.commit().await.expect("commit the worker");
+    let outcome = validation.await.expect("validation");
+    assert!(
+        matches!(
+            outcome,
+            ValidationOutcome::Completed | ValidationOutcome::Failed(Disposition::RetryScheduled)
+        ),
+        "{outcome:?}"
+    );
+    if outcome != ValidationOutcome::Completed {
+        let claim = run.claim().await;
+        assert_eq!(run.validate(&claim).await, ValidationOutcome::Completed);
+    }
+}
+
+/// Seed one event that mentions every key in `roster`, in bulk.
+async fn seed_roster(f: &Fixture, author: &Keys, roster: &[String]) {
+    let created: DateTime<Utc> =
+        DateTime::from_timestamp(Utc::now().timestamp() - 3600, 0).expect("a valid time");
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                             channel_id) \
+         VALUES ($1, sha256('roster'::bytea), $2, $3, 9, '[]'::jsonb, 'x', \
+                 sha256('s1'::bytea) || sha256('s2'::bytea), $4)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(author.public_key().to_bytes().as_slice())
+    .bind(created)
+    .bind(f.channel)
+    .execute(&f.db.pool)
+    .await
+    .expect("seed the event");
+    sqlx::query(
+        "INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                                     channel_id, event_kind) \
+         SELECT $1, k, sha256('roster'::bytea), $2, $3, 9 FROM unnest($4::text[]) k",
+    )
+    .bind(f.community.as_uuid())
+    .bind(created)
+    .bind(f.channel)
+    .bind(roster)
+    .execute(&f.db.pool)
+    .await
+    .expect("seed the roster");
+}
+
+/// Positions compare as bytes whatever the database collation: under a numeric
+/// collation, SQL and Rust would order the recipients of one event
+/// differently, and a page could run past the bound or repeat after a resume.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn paging_and_resume_do_not_depend_on_the_collation() {
+    let f = inactive_fixture().await;
+    sqlx::query("CREATE COLLATION numeric_order (provider = icu, locale = 'en-u-kn-true')")
+        .execute(&f.db.pool)
+        .await
+        .expect("a numeric collation (the test database needs ICU)");
+    sqlx::query(
+        "ALTER TABLE event_mentions ALTER COLUMN pubkey_hex TYPE VARCHAR(64) COLLATE numeric_order",
+    )
+    .execute(&f.db.pool)
+    .await
+    .expect("use it for the recipient");
+    let author = Keys::generate();
+    let roster: Vec<String> = (0..1100)
+        .map(|_| Keys::generate().public_key().to_hex())
+        .collect();
+    let (bytewise, numeric): (Vec<String>, Vec<String>) = {
+        let mut sorted = roster.clone();
+        sorted.sort();
+        let numeric: Vec<String> = sqlx::query_scalar(
+            "SELECT k FROM unnest($1::text[]) k ORDER BY k COLLATE numeric_order",
+        )
+        .bind(&roster)
+        .fetch_all(&f.db.pool)
+        .await
+        .expect("numeric order");
+        (sorted, numeric)
+    };
+    assert_ne!(bytewise, numeric, "the collation must differ from bytes");
+    seed_roster(&f, &author, &roster).await;
+    activate(&f.db.pool).await.expect("activate");
+
+    let run = Run::new(&f).await;
+    let claim = run.started().await;
+    assert_eq!(
+        run.batch(&claim).await,
+        BatchOutcome::Advanced { items: 500 }
+    );
+    run.store.release(&claim).await.expect("release");
+    let again = Run::new(&f).await;
+    let claim = again.claim().await;
+    assert_eq!(again.batches(&claim).await, vec![500, 100]);
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(jsonb_array_length(payload->'recipients')), 0) FROM outbox \
+         WHERE community_id = $1 AND kind = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(OUTBOX_KIND)
+    .fetch_one(&f.db.pool)
+    .await
+    .expect("queued recipients");
+    assert_eq!(queued, 1100, "every recipient once");
+    again.settle(&f, &claim).await;
+    assert_eq!(f.all_user_rows().await, 1100);
 }
 
 /// With no mention at all the bound is empty and validation holds.
