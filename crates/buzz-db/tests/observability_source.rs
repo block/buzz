@@ -922,6 +922,9 @@ const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
     "INSERT INTO user_mentions",
     "UPDATE user_mentions",
     "DELETE FROM user_mentions",
+    "INSERT INTO user_channels",
+    "UPDATE user_channels",
+    "DELETE FROM user_channels",
 ];
 
 const COMMUNITY_CHOKEPOINT_MARKER: &str = "begin_community_event_write_transaction(";

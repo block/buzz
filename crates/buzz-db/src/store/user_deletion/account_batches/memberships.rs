@@ -112,6 +112,8 @@ impl UserDeletionStore {
             if removed != 1 {
                 return Err(invalid("membership changed; rerun cleanup"));
             }
+            let member = hex::decode(&options.pubkey).map_err(|e| invalid(e.to_string()))?;
+            crate::user_channels::stage(&mut tx, channel, &[member]).await?;
             let saved_lists = rebuild(&mut tx, channel, signer).await?;
             if let Some((lease, id)) = stage {
                 validate_stage(tx.conn(), lease, id, options).await?;
