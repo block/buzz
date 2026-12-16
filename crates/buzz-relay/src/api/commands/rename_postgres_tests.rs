@@ -212,3 +212,88 @@ async fn an_outstanding_publication_runs_on_replay() {
     let stored = cp.get_operator_command(id).await.unwrap().unwrap();
     assert!(stored.effects_pending.is_none());
 }
+
+/// A rename proposed while its community was served is refused when the
+/// community is archived before the approval: execution requires the target
+/// to still be served, not just to exist at the host.
+/// Mutation: drop the serving predicate from `confirm_target_host` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_approval_after_the_community_is_archived_is_refused() {
+    let (state, _scratch) = scratch_state("rename_archived_community").await;
+    let owner = Keys::generate();
+    let host = format!("rename-archived-{}.test", Uuid::new_v4().simple());
+    let buzz_db::CreateCommunityWithOwnerResult::Created(created) = state
+        .db
+        .create_community_with_owner(
+            buzz_db::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &state.relay_keypair,
+        )
+        .await
+        .expect("create community")
+        .outcome
+    else {
+        panic!("community");
+    };
+    let tenant = buzz_core::TenantContext::resolved(created.id, &host);
+    let (a, b) = (Keys::generate(), Keys::generate());
+    grant_operator(&state, &a).await;
+    grant_operator(&state, &b).await;
+    set_signer_mode(&state, 2).await;
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    let scope = || buzz_db::Scope::Channel(tenant.community(), channel);
+    let old = state.db.get_channel(scope()).await.expect("channel").name;
+    let intent = json!({
+        "community_host": host,
+        "channel_id": channel,
+        "expected_name": old,
+        "new_name": "renamed",
+    });
+    let cp = state.db.control_plane();
+    let id = Uuid::new_v4();
+    let step = cp
+        .propose_operator_command(NewCommand {
+            id,
+            kind: "channel_rename",
+            intent: &intent,
+            target_community: Some(*created.id.as_uuid()),
+            proposed_by: &a.public_key().to_bytes(),
+        })
+        .await
+        .expect("propose");
+    assert!(matches!(step, Step::Pending(_)), "two signers wait");
+    state
+        .db
+        .archive_community_owned_by(
+            buzz_db::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &buzz_core::tenant::relay_url_authority(&state.config.relay_url),
+        )
+        .await
+        .expect("archive community")
+        .expect("owned community");
+
+    let Step::Execute(completion) = cp
+        .approve_operator_command(id, &b.public_key().to_bytes())
+        .await
+        .expect("approve")
+    else {
+        panic!("the approval completes the quorum");
+    };
+    let h = channel.to_string();
+    let rename = event(&b, &[&["h", &h], &["name", "renamed"]]);
+    let Err((status, body)) =
+        super::rename(&state, completion, &intent, Some(&rename), &b.public_key()).await
+    else {
+        panic!("an archived community is refused");
+    };
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["code"], "unknown_community_host", "{}", body.0);
+    assert_eq!(
+        state.db.get_channel(scope()).await.expect("channel").name,
+        old
+    );
+}
