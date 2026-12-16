@@ -259,6 +259,12 @@ fn route_path(row: &RouteRow, case: &str, actor: &Principal) -> String {
     path
 }
 
+fn invite_fixture_id(actor: &Principal) -> Uuid {
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&actor.keys.public_key().to_bytes()[..16]);
+    Uuid::from_bytes(bytes)
+}
+
 fn request_body(case: &str, actor: &Principal) -> Vec<u8> {
     match case {
         "events" => EventBuilder::new(Kind::Metadata, "{}")
@@ -283,8 +289,10 @@ fn request_body(case: &str, actor: &Principal) -> Vec<u8> {
         "gif_search" | "gif_share" | "profile_search" | "invite_mint" | "buzz_read_state" => {
             b"{".to_vec()
         }
-        "invite_revoke" => serde_json::to_vec(&serde_json::json!({ "id": Uuid::new_v4() }))
-            .expect("serialize missing invite selector"),
+        "invite_revoke" => {
+            serde_json::to_vec(&serde_json::json!({ "id": invite_fixture_id(actor) }))
+                .expect("serialize invite selector")
+        }
         "media_upload" => vec![
             0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0,
         ],
@@ -456,8 +464,18 @@ fn assert_ban_denial(
     }
 }
 
-fn assert_allowed_control(response_status: StatusCode, body: &str, route: &RouteRow, case: &str) {
+fn assert_allowed_control(
+    response_status: StatusCode,
+    body: &str,
+    route: &RouteRow,
+    case: &str,
+    actor: &Principal,
+) {
+    // Revocation requires a direct roster row even after admission via an owner.
+    let revoke_needs_direct_membership =
+        case == "invite_revoke" && actor.name == "clear-member-agent";
     let expected_status = match case {
+        "invite_revoke" if revoke_needs_direct_membership => StatusCode::FORBIDDEN,
         "events"
         | "moderation_command"
         | "query"
@@ -465,6 +483,7 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
         | "buzz_activity"
         | "buzz_mentions"
         | "invite_list"
+        | "invite_revoke"
         | "moderation_reports"
         | "moderation_owner_ban"
         | "moderation_audit"
@@ -473,16 +492,16 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
             StatusCode::BAD_REQUEST
         }
         // This isolated fixture runs without a GIF provider key.
-        "gif_search" | "gif_share" | "workflow_runs" | "workflow_approvals" | "invite_revoke"
-        | "media_get" | "media_head" | "git_info_refs" | "git_upload_pack" | "git_default_get"
+        "gif_search" | "gif_share" | "workflow_runs" | "workflow_approvals" | "media_get"
+        | "media_head" | "git_info_refs" | "git_upload_pack" | "git_default_get"
         | "git_default_post" => StatusCode::NOT_FOUND,
         "media_upload" => StatusCode::UNPROCESSABLE_ENTITY,
         _ => panic!("no positive-control contract for {case}"),
     };
     assert_eq!(
         response_status, expected_status,
-        "{} {} case {case}: positive control reached an unexpected result: {body}",
-        route.method, route.path
+        "{} {} case {case}: {} reached an unexpected result: {body}",
+        route.method, route.path, actor.name
     );
 
     if case == "media_head" {
@@ -533,6 +552,19 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
                     .is_some());
             }
         }
+        "invite_revoke" if revoke_needs_direct_membership => {
+            assert_eq!(
+                value["error"],
+                "only relay owners, admins or the invite's creator can revoke it"
+            );
+        }
+        "invite_revoke" => {
+            assert_eq!(value["id"], invite_fixture_id(actor).to_string());
+            assert!(
+                value["revoked_at"].as_i64().is_some(),
+                "invite revoke response: {body}"
+            );
+        }
         "invite_list" => {
             assert!(value["invites"].is_array(), "invite list response: {body}");
             assert!(value
@@ -549,7 +581,6 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
                 "invite_mint" => {
                     "invalid invite JSON: EOF while parsing an object at line 1 column 1"
                 }
-                "invite_revoke" => "invite_not_found",
                 "gif_search" | "gif_share" => "GIF search is not configured",
                 "workflow_runs" | "workflow_approvals" => "workflow not found",
                 "media_get" => "not found",
@@ -685,6 +716,22 @@ async fn community_http_ban_matrix() {
         &clear_owner,
         &clear_moderator_agent,
     ];
+    // Use an existing invite attributed to each principal. The clear direct
+    // member can revoke their invite; the clear owner-linked agent reaches the
+    // direct-membership check and receives its exact refusal.
+    for actor in banned.iter().chain(&controls) {
+        sqlx::query(
+            "INSERT INTO relay_invites (community_id, id, token_hash, created_by, legacy_admission) \
+             VALUES ($1, $2, $3, $4, FALSE)",
+        )
+        .bind(community)
+        .bind(invite_fixture_id(actor))
+        .bind(Sha256::digest(actor.keys.public_key().to_bytes()).to_vec())
+        .bind(actor.keys.public_key().to_hex())
+        .execute(&db)
+        .await
+        .expect("seed revocable invite");
+    }
     for route in parse_inventory()
         .into_iter()
         .filter(|route| route.exercise.starts_with("matrix:"))
@@ -717,7 +764,7 @@ async fn community_http_ban_matrix() {
                 let response = send_route_request(&client, &route, case, control, &host).await;
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
-                assert_allowed_control(status, &body, &route, case);
+                assert_allowed_control(status, &body, &route, case, control);
             }
         }
     }
