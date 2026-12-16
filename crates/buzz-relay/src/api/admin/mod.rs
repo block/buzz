@@ -1084,13 +1084,6 @@ async fn delete_operator(
     let principal = authorize_write(&state, &slot, &headers, &method, &uri, None)
         .await?
         .operator(&slot)?;
-    if let Err(refusal) =
-        crate::api::commands::require_single(&state, crate::api::commands::Action::RosterRemove)
-            .await
-    {
-        return Ok(refusal.into_response());
-    }
-
     // Canonicalize the path param once (validate + lowercase) so the 409 check
     // and the DB delete use the same form config-backed pubkeys are stored in;
     // see upsert_operator for the uppercase-bypass this closes.
@@ -1102,6 +1095,13 @@ async fn delete_operator(
         return Err(ApiError::conflict(
             "pubkey is backed by config (RELAY_OPERATOR_PUBKEYS or owner fallback) — immutable through the API",
         ));
+    }
+
+    if let Err(refusal) =
+        crate::api::commands::require_single(&state, crate::api::commands::Action::RosterRemove)
+            .await
+    {
+        return Ok(refusal.into_response());
     }
 
     let removed = state

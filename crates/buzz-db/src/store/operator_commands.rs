@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::error::{DbError, Result};
 
 /// Advisory-lock key serializing mode changes with mode-dependent writes.
-const SIGNER_MODE_LOCK: &str = "operator_signer_mode";
+pub(crate) const SIGNER_MODE_LOCK: &str = "operator_signer_mode";
 
 /// Why the store refused a command step. The relay maps each to a 409 code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -191,41 +191,8 @@ async fn read_mode(executor: impl sqlx::PgExecutor<'_>) -> Result<u8> {
     Ok(signers.map_or(1, |s| s as u8))
 }
 
-/// Distinct eligible ordinary operator keys after the change in `tx`: every
-/// config key and every stored `operator` row, each key once, minus service
-/// operators. The caller holds the roster lock.
-pub(crate) async fn eligible_operator_count(
-    tx: &mut Transaction<'_, Postgres>,
-    config_keys: &[Vec<u8>],
-) -> Result<i64> {
-    let count: i64 = sqlx::query_scalar(
-        r#"SELECT count(*) FROM (
-               SELECT pubkey FROM relay_operators WHERE role = 'operator'
-               UNION SELECT unnest($1::bytea[])
-           ) keys(pubkey)
-           WHERE NOT EXISTS (SELECT 1 FROM service_operators s WHERE s.pubkey = keys.pubkey)"#,
-    )
-    .bind(config_keys)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(count)
-}
-
-/// Enforce the quorum invariant on the roster `tx` is about to commit. The
-/// caller holds the roster lock and has applied its change.
-pub(crate) async fn check_quorum(
-    tx: &mut Transaction<'_, Postgres>,
-    config_keys: &[Vec<u8>],
-    signers: u8,
-) -> Result<()> {
-    if eligible_operator_count(tx, config_keys).await? < i64::from(signers) {
-        return Err(DbError::OperatorCommand(CommandRefusal::Quorum));
-    }
-    Ok(())
-}
-
 /// Whether anything other than `own` keeps the deployment from a quiet state.
-async fn is_quiet(tx: &mut Transaction<'_, Postgres>, own: Uuid) -> Result<bool> {
+pub(crate) async fn is_quiet(tx: &mut Transaction<'_, Postgres>, own: Uuid) -> Result<bool> {
     let busy: bool = sqlx::query_scalar(
         r#"SELECT
              EXISTS (SELECT 1 FROM operator_commands
@@ -266,120 +233,6 @@ pub struct CommandCompletion {
 impl CommandCompletion {
     /// Change the signer mode inside a completing `signer_mode` command.
     /// Runs only from a quiet state and, when raising, only with enough
-    /// eligible operator keys.
-    pub async fn set_signer_mode(&mut self, signers: u8, config_keys: &[Vec<u8>]) -> Result<()> {
-        if !(1..=2).contains(&signers) {
-            return Err(DbError::InvalidData(format!("signer mode {signers}")));
-        }
-        let tx = &mut self.tx;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(SIGNER_MODE_LOCK)
-            .execute(&mut **tx)
-            .await?;
-        if !is_quiet(tx, self.command.id).await? {
-            return Err(DbError::OperatorCommand(CommandRefusal::NotQuiet));
-        }
-        crate::store::relay_operators::acquire_roster_lock(tx).await?;
-        check_quorum(tx, config_keys, signers).await?;
-        sqlx::query(
-            "INSERT INTO operator_signer_mode (singleton, signers, command_id) VALUES (true, $1, $2) \
-             ON CONFLICT (singleton) DO UPDATE SET signers = EXCLUDED.signers, \
-             command_id = EXCLUDED.command_id, updated_at = now()",
-        )
-        .bind(i16::from(signers))
-        .bind(self.command.id)
-        .execute(&mut **tx)
-        .await?;
-        self.signers = signers;
-        Ok(())
-    }
-
-    /// Grant the service role inside a completing command. A key holding an
-    /// ordinary roster row or a config operator key cannot also be a service
-    /// operator; the grant must not break the quorum it no longer counts in.
-    pub async fn grant_service_operator(
-        &mut self,
-        pubkey: &[u8],
-        config_keys: &[Vec<u8>],
-    ) -> Result<bool> {
-        let tx = &mut self.tx;
-        crate::store::relay_operators::acquire_roster_lock(tx).await?;
-        let ordinary: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM relay_operators WHERE pubkey = $1)")
-                .bind(pubkey)
-                .fetch_one(&mut **tx)
-                .await?;
-        if ordinary || config_keys.iter().any(|k| k == pubkey) {
-            return Err(DbError::AccessDenied(
-                "a service operator cannot also be an ordinary operator".into(),
-            ));
-        }
-        let granted = sqlx::query(
-            "INSERT INTO service_operators (pubkey, command_id) VALUES ($1, $2) \
-             ON CONFLICT (pubkey) DO NOTHING",
-        )
-        .bind(pubkey)
-        .bind(self.command.id)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
-            == 1;
-        Ok(granted)
-    }
-
-    /// Revoke the service role inside a completing command.
-    pub async fn revoke_service_operator(&mut self, pubkey: &[u8]) -> Result<bool> {
-        let tx = &mut self.tx;
-        crate::store::relay_operators::acquire_roster_lock(tx).await?;
-        Ok(
-            sqlx::query("DELETE FROM service_operators WHERE pubkey = $1")
-                .bind(pubkey)
-                .execute(&mut **tx)
-                .await?
-                .rows_affected()
-                == 1,
-        )
-    }
-
-    /// Grant or change a roster role inside this command, with the
-    /// signer-mode quorum check counting `config_keys`.
-    pub async fn upsert_operator(
-        &mut self,
-        pubkey: &[u8],
-        role: &str,
-        config_operator_exists: bool,
-        config_keys: &[Vec<u8>],
-    ) -> Result<()> {
-        let actor = self.command.proposed_by.clone();
-        crate::store::relay_operators::upsert_in_transaction(
-            &mut self.tx,
-            pubkey,
-            role,
-            &actor,
-            config_operator_exists,
-            config_keys,
-        )
-        .await
-    }
-
-    /// Remove a roster row inside this command; `true` if one was removed.
-    pub async fn remove_operator(
-        &mut self,
-        pubkey: &[u8],
-        config_operator_exists: bool,
-        config_keys: &[Vec<u8>],
-    ) -> Result<bool> {
-        let actor = self.command.proposed_by.clone();
-        crate::store::relay_operators::remove_in_transaction(
-            &mut self.tx,
-            pubkey,
-            &actor,
-            config_operator_exists,
-            config_keys,
-        )
-        .await
-    }
-
     /// Record the receipt and commit the action with it.
     pub async fn finish(mut self, receipt: &Value) -> Result<OperatorCommand> {
         let row = sqlx::query(concat!(
