@@ -311,10 +311,8 @@ pub async fn promote(
         index.check_prefix(&active.index_name)?;
         let active_index = index.at(&active);
         let building_index = index.at(&recorded);
-        if !index.is_serverless() {
-            active_index.refresh().await?;
-            building_index.refresh().await?;
-        }
+        active_index.refresh().await?;
+        building_index.refresh().await?;
         let active_docs = active_index.count_documents().await?;
         let building_docs = building_index.count_documents().await?;
         if let Err(allowed) = check_parity(

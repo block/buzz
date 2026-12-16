@@ -124,10 +124,10 @@ Read once at startup.
 | `BUZZ_OPENSEARCH_URL` | `not set` | OpenSearch URL; unset turns OpenSearch off. |
 | `BUZZ_OPENSEARCH_USERNAME` | `not set` | OpenSearch basic-auth user. |
 | `BUZZ_OPENSEARCH_PASSWORD` | secret | OpenSearch basic-auth password. |
-| `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | `not set` | Sign OpenSearch requests with AWS SigV4 for this service (es or aoss). |
+| `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | `not set` | Sign OpenSearch requests with AWS SigV4 for this service: es (Amazon OpenSearch Service). Serverless (aoss) is not supported. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | `not set` | SigV4 region; defaults to AWS_REGION, then AWS_DEFAULT_REGION. |
-| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `not set` | Primary shards of each new index; unset takes the cluster's default. Not with aoss. |
-| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `not set` | Replicas of each new index; unset takes the cluster's default. Not with aoss. |
+| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `not set` | Primary shards of each new index; unset takes the cluster's default. |
+| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `not set` | Replicas of each new index; unset takes the cluster's default. |
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `not set` | Refresh interval of each new index (positive, default 30s). |
 | `AWS_REGION` | `not set` | AWS region, the fallback for SigV4 and S3. |
 | `AWS_DEFAULT_REGION` | `not set` | AWS region used when AWS_REGION is blank. |

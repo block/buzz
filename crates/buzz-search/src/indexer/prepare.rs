@@ -1,9 +1,7 @@
 //! Getting the writable generations ready for a pass: recording the first
-//! one or adopting the index from before generations, creating a recorded
-//! index, waiting out a new index's settle time, and backing off a
+//! one on a fresh deployment, creating a recorded index, and backing off a
 //! `building` generation that fails so indexing into `active` goes on.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use buzz_db::search_index::{self, IndexGeneration, IndexState};
@@ -13,7 +11,7 @@ use super::{
     BuildingBackoff, Indexer, IndexerError, LeaseGuard, PassOutcome, Target, UNAVAILABLE_GAUGE,
 };
 use crate::opensearch::{
-    supported_versions_text, supports_mapping_version, SearchIndex, WriteAlias, MAPPING_VERSION,
+    supported_versions_text, supports_mapping_version, WriteAlias, MAPPING_VERSION,
 };
 use crate::SearchError;
 
@@ -34,19 +32,16 @@ macro_rules! defer_building {
 }
 
 impl Indexer {
-    /// Every recorded writable generation (`active` and `building`), adopting
-    /// the index from before generations if none is recorded, for the
+    /// Every recorded writable generation (`active` and `building`), for the
     /// one-shot passes tests drive directly ([`Indexer::backfill`],
-    /// [`Indexer::drain`] and [`Indexer::retry_parked`]).
-    /// Never creates an index or waits.
+    /// [`Indexer::drain`] and [`Indexer::retry_parked`]). An error while no
+    /// generation is active. Never records or creates an index.
     pub(super) async fn tool_targets(&self) -> Result<Vec<Target>, IndexerError> {
-        let mut writable = self.generations.writable().await?;
+        let writable = self.generations.writable().await?;
         if !writable.iter().any(|g| g.state == IndexState::Active) {
-            let adopted = self.adopt().await?.ok_or_else(|| {
-                SearchError::Engine("no search index is recorded or found to adopt".into())
-            })?;
-            writable.push(adopted);
-            writable.sort_by_key(|g| g.generation);
+            return Err(
+                SearchError::Engine("no search index generation is recorded yet".into()).into(),
+            );
         }
         let mut targets = Vec::with_capacity(writable.len());
         for generation in writable {
@@ -71,33 +66,6 @@ impl Indexer {
         Ok(target)
     }
 
-    /// Record the index the alias from before generations points at as the
-    /// first generation, if there is one, and return the active generation.
-    /// Backfill progress without a generation belongs to it.
-    ///
-    /// The write alias is attached before the generation is recorded, so a
-    /// recorded index found without it was created again by something else,
-    /// such as a relay from before generations, under the reused name.
-    async fn adopt(&self) -> Result<Option<IndexGeneration>, IndexerError> {
-        let Some(name) = self.index.legacy_target().await? else {
-            return Ok(None);
-        };
-        let version = mapping_version_of(&name).ok_or_else(|| {
-            SearchError::Engine(format!("cannot read the mapping version of index {name}"))
-        })?;
-        let names = SearchIndex::adopted_names(&name);
-        let adopted = self.index.at_names(&names, version);
-        if adopted.write_alias().await? == WriteAlias::Detached {
-            adopted.attach_write_alias().await?;
-        }
-        let active = self
-            .generations
-            .register_first(names, version, true)
-            .await?;
-        info!(index = %active.index_name, generation = active.generation, "recorded the search index");
-        Ok(Some(active))
-    }
-
     /// `generation` with a client aimed at it, if this relay writes its
     /// mapping version.
     fn checked(&self, generation: IndexGeneration) -> Result<Target, IndexerError> {
@@ -120,21 +88,19 @@ impl Indexer {
     }
 
     /// Every writable generation (`active` and `building`) this pass writes,
-    /// made ready: recorded (adopting the index from before generations, or
-    /// recording the first one), created with its write alias, and at least
-    /// the settle time old unless `settled` already names it.
+    /// made ready: recorded (the first one on a fresh deployment) and created
+    /// with its write alias.
     ///
     /// Only the `active` generation is required for the pass: an `active`
     /// index this relay cannot write is an error that sets
     /// [`UNAVAILABLE_GAUGE`] and stops the pass; a ready `active` index clears
-    /// it. A `building` generation that is not yet created, still settling, or
-    /// broken is logged and omitted from the returned targets so live indexing
+    /// it. A `building` generation that is not yet created or broken is
+    /// logged and omitted from the returned targets so live indexing
     /// into `active` never pauses or stops. (`complete_for_generations`
     /// narrows `NULL` rows to any writable generation omitted here.)
     pub(super) async fn prepare(
         &self,
         lease: &LeaseGuard,
-        settled: &mut HashSet<i64>,
         building_backoff: &BuildingBackoff,
     ) -> Result<Result<Vec<Target>, PassOutcome>, IndexerError> {
         let generations = &self.generations;
@@ -144,29 +110,23 @@ impl Indexer {
             if !lease.is_live().await {
                 return Ok(Err(PassOutcome::LeaseLost));
             }
-            let active = match self.adopt().await? {
-                Some(generation) => generation,
-                None => {
-                    // First setup: no index to adopt. Any progress left
-                    // from an index that went away described that one.
-                    let reset = self.outbox.backfill_reset().await?;
-                    info!(
-                        communities = reset,
-                        "no search index recorded; creating the first and backfilling every community"
-                    );
-                    self.publish_backfill_progress().await;
-                    if !lease.is_live().await {
-                        return Ok(Err(PassOutcome::LeaseLost));
-                    }
-                    generations
-                        .register_first(
-                            self.index.generation_names(search_index::FIRST_GENERATION),
-                            MAPPING_VERSION as i32,
-                            false,
-                        )
-                        .await?
-                }
-            };
+            // First setup. Any progress left from an index that went away
+            // described that one.
+            let reset = self.outbox.backfill_reset().await?;
+            info!(
+                communities = reset,
+                "no search index recorded; creating the first and backfilling every community"
+            );
+            self.publish_backfill_progress().await;
+            if !lease.is_live().await {
+                return Ok(Err(PassOutcome::LeaseLost));
+            }
+            let active = generations
+                .register_first(
+                    self.index.generation_names(search_index::FIRST_GENERATION),
+                    MAPPING_VERSION as i32,
+                )
+                .await?;
             writable.push(active);
             writable.sort_by_key(|g| g.generation);
         }
@@ -174,7 +134,7 @@ impl Indexer {
         let mut targets = Vec::with_capacity(writable.len());
         for generation in writable {
             match self
-                .prepare_generation(lease, settled, building_backoff, generation)
+                .prepare_generation(lease, building_backoff, generation)
                 .await?
             {
                 Ok(Some(target)) => targets.push(target),
@@ -192,7 +152,6 @@ impl Indexer {
     async fn prepare_generation(
         &self,
         lease: &LeaseGuard,
-        settled: &mut HashSet<i64>,
         building_backoff: &BuildingBackoff,
         mut generation: IndexGeneration,
     ) -> Result<Result<Option<Target>, PassOutcome>, IndexerError> {
@@ -306,7 +265,7 @@ impl Indexer {
             }
             WriteAlias::Detached if generation.created_age.is_none() => {
                 // Recorded, not yet created, and something else holds the
-                // name: never adopt an index this relay did not create.
+                // name: never write an index this relay did not create.
                 return Err(unavailable(SearchError::Engine(format!(
                     "search index {} exists without its write alias before it was created",
                     generation.index_name
@@ -314,17 +273,16 @@ impl Indexer {
             }
             WriteAlias::Detached => {
                 return Err(unavailable(SearchError::Engine(format!(
-                    "search index {} was created again without its write alias, as by a relay \
-                     from before index generations; upgrade every relay, then run \
-                     `buzz-admin search-index replace --active {}`",
+                    "search index {} was created again without its write alias; rows stay \
+                     queued until an operator runs `buzz-admin search-index replace --active {}`",
                     generation.index_name, generation.generation
                 ))));
             }
         }
 
         if generation.created_age.is_none() {
-            // The index exists now: its settle time starts here. If the
-            // generation is no longer writable (e.g. `abort` retired it while
+            // The index exists now: record that. If the generation is no
+            // longer writable (e.g. `abort` retired it while
             // we were creating the index), delete the orphan index and skip it.
             let still_writable = self.generations.mark_created(generation.generation).await?;
             if !still_writable {
@@ -346,30 +304,6 @@ impl Indexer {
             generation.created_age = Some(Duration::ZERO);
         }
 
-        if !settled.contains(&generation.generation) {
-            let age = generation.created_age.unwrap_or_default();
-            if is_building {
-                // Never pause live writes to `active` while a newly created
-                // `building` generation settles: omit it until its age reaches
-                // the settle time.
-                if age < self.new_index_settle {
-                    debug!(
-                        index = %generation.index_name,
-                        generation = generation.generation,
-                        remaining_ms = self.new_index_settle.saturating_sub(age).as_millis() as u64,
-                        "building search index is still settling; deferring writes to it"
-                    );
-                    return Ok(Ok(None));
-                }
-                settled.insert(generation.generation);
-            } else {
-                // Another relay may have created the active index and lost the
-                // lease before its wait ended.
-                tokio::time::sleep(self.new_index_settle.saturating_sub(age)).await;
-                settled.insert(generation.generation);
-            }
-        }
-
         Ok(Ok(Some(Target { generation, index })))
     }
 }
@@ -380,25 +314,4 @@ fn unavailable(error: impl Into<IndexerError>) -> IndexerError {
     metrics::gauge!(UNAVAILABLE_GAUGE).set(1.0);
     error!(%error, "search index unavailable; rows stay queued");
     error
-}
-
-/// The mapping version an index name carries: `...messages-v{N}`, possibly
-/// followed by `-g{generation}-{suffix}`.
-fn mapping_version_of(index_name: &str) -> Option<i32> {
-    let (_, rest) = index_name.rsplit_once("messages-v")?;
-    let digits = rest.split('-').next()?;
-    digits.parse().ok().filter(|version| *version > 0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn index_names_carry_their_mapping_version() {
-        assert_eq!(mapping_version_of("buzz-messages-v3"), Some(3));
-        assert_eq!(mapping_version_of("test-x-messages-v12-g4"), Some(12));
-        assert_eq!(mapping_version_of("buzz-messages"), None);
-        assert_eq!(mapping_version_of("buzz-messages-v0"), None);
-    }
 }

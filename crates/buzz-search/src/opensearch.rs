@@ -6,13 +6,10 @@
 //! alias `{index}-write`, searched by name. Neither name ever means another
 //! index, so a cluster resolving names from a stale view after an index is
 //! replaced cannot send a write or a search to the wrong one, and every bulk
-//! item is checked against the index it landed in. The first generation may
-//! be the index from before generations, such as
-//! `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`, behind the alias
-//! `{prefix}messages`, adopted as it is. Every index the
-//! relay creates also carries `{prefix}messages`, which the relay never
-//! reads, so a relay from before generations refuses it instead of creating
-//! an index of its own.
+//! item is checked against the index it landed in. Every index the relay
+//! creates also carries the alias `{prefix}messages`, which the relay never
+//! reads, so a relay from a release before generations refuses it instead
+//! of creating an index of its own.
 //!
 //! Each generation keeps the mapping version it was built at, and
 //! [`mapping`] holds the document shape of every version this build
@@ -51,7 +48,7 @@ use std::time::Duration;
 use aws_config::Region;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use buzz_core::CommunityId;
-use buzz_db::search_index::{GenerationNames, IndexGeneration};
+use buzz_db::search_index::IndexGeneration;
 use buzz_db::search_outbox::SearchDocument;
 use opensearch::auth::Credentials;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
@@ -61,7 +58,6 @@ use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
 
 use errors::{checked, classify_opensearch_error_type, rejects, transport_error};
-use index::stable_alias;
 
 use crate::aws_credentials::{default_chain, CachedCredentials};
 use crate::{ScoreParts, ScoredHit, ScoredResult, SearchError, SearchQuery, SearchResult};
@@ -82,15 +78,6 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 6: content and attachment facets (`has`).
 pub const MAPPING_VERSION: u32 = 6;
 
-/// The mapping version of the index from before generations, which
-/// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
-/// before generations built at version 4 (an older one's index has a
-/// version no release supports any more either way). Unlike
-/// [`MAPPING_VERSION`] it never changes, so across a mapping change a relay
-/// keeps searching that index until the indexer records it as generation 1,
-/// and community deletion keeps purging it.
-pub const PRE_GENERATIONS_MAPPING_VERSION: u32 = 4;
-
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 
@@ -102,12 +89,11 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// second statement timeout and the desktop's 30 second request timeout, so
 /// the relay answers before its clients give up.
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bound on a bulk write, which is slower than a search: the first writes
-/// into a new Serverless index took 20 seconds. A write that times out is
-/// sent again while the first may still be applied late.
+/// Bound on a bulk write, which is slower than a search. A write that times
+/// out is sent again while the first may still be applied late.
 pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The status OpenSearch throttles with, notably Serverless while it scales.
+/// The status OpenSearch throttles with.
 const THROTTLED: u16 = 429;
 /// The status OpenSearch (or a proxy in front of it) returns when a bulk
 /// request exceeds its HTTP body size limit.
@@ -165,14 +151,14 @@ pub struct BulkOutcome {
 const MAX_RESULT_WINDOW: i64 = 10_000;
 
 /// One physical message index on an OpenSearch cluster, and the alias it is
-/// written through.
+/// written through. [`SearchIndex::new`] gives a client aimed at no index,
+/// which [`SearchIndex::at`] and [`SearchIndex::at_index`] aim.
 #[derive(Clone)]
 pub struct SearchIndex {
     client: OpenSearch,
     prefix: String,
     write_alias: String,
     index: String,
-    is_serverless: bool,
     /// Found on the cluster rather than recorded: see
     /// [`SearchIndex::at_index`].
     unrecorded: bool,
@@ -190,17 +176,18 @@ impl std::fmt::Debug for SearchIndex {
         f.debug_struct("SearchIndex")
             .field("write_alias", &self.write_alias)
             .field("index", &self.index)
-            .field("is_serverless", &self.is_serverless)
             .field("mapping_version", &self.mapping_version)
             .finish_non_exhaustive()
     }
 }
 
 impl SearchIndex {
-    /// A client for the index from before generations described by
-    /// `config`: `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`,
-    /// written through `{prefix}messages`. The indexer and the relay's searches move to the
-    /// recorded generation with [`SearchIndex::at`]. Makes no request.
+    /// A client for the cluster and index prefix described by `config`,
+    /// aimed at no index: every request about an index fails until
+    /// [`SearchIndex::at`] aims it at a recorded generation (or
+    /// [`SearchIndex::at_index`] at an index found on the cluster). The
+    /// indexer, the relay's searches and the operator tools aim it at each
+    /// generation they read from Postgres. Makes no request.
     pub fn new(config: &OpenSearchConfig) -> Result<Self, SearchError> {
         let url = Url::parse(&config.url)
             .map_err(|_| SearchError::Engine("invalid OpenSearch URL".into()))?;
@@ -209,10 +196,6 @@ impl SearchIndex {
         if let Some((user, password)) = &config.basic_auth {
             transport = transport.auth(Credentials::Basic(user.clone(), password.clone()));
         }
-        let is_serverless = config
-            .aws_sigv4
-            .as_ref()
-            .is_some_and(|sigv4| sigv4.service == "aoss");
         if let Some(sigv4) = &config.aws_sigv4 {
             if config.basic_auth.is_some() {
                 return Err(SearchError::Engine(
@@ -234,14 +217,10 @@ impl SearchIndex {
         Ok(Self {
             client: OpenSearch::new(transport),
             prefix: config.index_prefix.clone(),
-            write_alias: stable_alias(&config.index_prefix),
-            index: format!(
-                "{}messages-v{PRE_GENERATIONS_MAPPING_VERSION}",
-                config.index_prefix
-            ),
-            is_serverless,
+            write_alias: String::new(),
+            index: String::new(),
             unrecorded: false,
-            mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
+            mapping_version: None,
             index_settings: config.index_settings.clone(),
         })
     }
@@ -257,18 +236,6 @@ impl SearchIndex {
             index: generation.index_name.clone(),
             unrecorded: false,
             mapping_version: Some(generation.mapping_version),
-            ..self.clone()
-        }
-    }
-
-    /// This client, aimed at the index and write alias `names`, of mapping
-    /// `version`.
-    pub(crate) fn at_names(&self, names: &GenerationNames, version: i32) -> Self {
-        Self {
-            write_alias: names.write_alias.clone(),
-            index: names.index_name.clone(),
-            unrecorded: false,
-            mapping_version: Some(version),
             ..self.clone()
         }
     }
@@ -290,9 +257,22 @@ impl SearchIndex {
         })
     }
 
-    /// The physical index this client writes and searches.
+    /// The physical index this client writes and searches; empty for a
+    /// client from [`SearchIndex::new`] that is not aimed yet.
     pub fn index_name(&self) -> &str {
         &self.index
+    }
+
+    /// The physical index this client is aimed at, or an error for a
+    /// client from [`SearchIndex::new`] that is not aimed yet, so no request
+    /// meant for one index goes out without one.
+    fn aimed(&self) -> Result<&str, SearchError> {
+        if self.index.is_empty() {
+            return Err(SearchError::Engine(
+                "the OpenSearch client is not aimed at a search index generation".into(),
+            ));
+        }
+        Ok(&self.index)
     }
 
     /// This client, aimed at `index_name`, an index found on the cluster
@@ -309,12 +289,6 @@ impl SearchIndex {
             mapping_version: None,
             ..self.clone()
         }
-    }
-
-    /// Whether this client targets an Amazon OpenSearch Serverless (`aoss`)
-    /// collection, which does not expose `_refresh` or `_forcemerge`.
-    pub fn is_serverless(&self) -> bool {
-        self.is_serverless
     }
 
     /// Upsert `documents` and delete `removed` for one community through the
@@ -481,6 +455,7 @@ impl SearchIndex {
         if documents.is_empty() && removed.is_empty() {
             return Ok(RequestResult::Outcome(BulkOutcome::default()));
         }
+        self.aimed()?;
         let index = &self.write_alias;
         let mut operations: Vec<BulkOperation<Value>> =
             Vec::with_capacity(documents.len() + removed.len());
@@ -668,16 +643,14 @@ impl SearchIndex {
             // This version's index, not the alias: if the alias still points
             // at an older index, whose fields differ, the search fails
             // instead of quietly matching less.
-            .search(SearchParts::Index(&[&self.index]))
+            .search(SearchParts::Index(&[self.aimed()?]))
             .request_timeout(timeout)
             .body(request.body)
             .send()
             .await
             .map_err(transport_error)?;
         let body = checked(response).await?;
-        // A partly failed search is an error, not fewer hits. Serverless
-        // reports `_shards` as all zeros, so there only `timed_out` can
-        // catch it.
+        // A partly failed search is an error, not fewer hits.
         refuse_partial(&body, "search", OnTimeout::Timeout("search timed out"))?;
         let hits = body["hits"]["hits"]
             .as_array()
@@ -707,10 +680,6 @@ impl SearchIndex {
 
     /// Return up to `page_size` event IDs indexed for `community`, ordered
     /// ascending by hex `event_id` and paginated via `search_after`.
-    ///
-    /// Uses `_search` + `search_after` instead of `_delete_by_query` so the
-    /// same purge path works on both self-hosted OpenSearch and Amazon
-    /// OpenSearch Serverless (`aoss`).
     pub async fn list_community_event_ids(
         &self,
         community: CommunityId,
@@ -729,7 +698,7 @@ impl SearchIndex {
         }
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.index]))
+            .search(SearchParts::Index(&[self.aimed()?]))
             .body(body)
             .send()
             .await
@@ -751,8 +720,7 @@ impl SearchIndex {
 
     /// Count all indexed documents in this index. Used by the blue/green
     /// `promote` document-count parity guard. Uses `_search` with `size: 0`
-    /// and `track_total_hits: true` so it works identically on Managed
-    /// OpenSearch and OpenSearch Serverless.
+    /// and `track_total_hits: true`.
     pub async fn count_documents(&self) -> Result<u64, SearchError> {
         self.count_matching(
             json!({ "match_all": {} }),
@@ -791,7 +759,7 @@ impl SearchIndex {
     ) -> Result<u64, SearchError> {
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.index]))
+            .search(SearchParts::Index(&[self.aimed()?]))
             .body(json!({
                 "size": 0,
                 "track_total_hits": true,
@@ -815,9 +783,9 @@ impl SearchIndex {
     /// 404). A search that timed out or failed on any shard is an error, not
     /// an answer.
     ///
-    /// Documents are routed by their id (bulk writes set no routing), so
-    /// outside Serverless, which has no shards to pick, the search is routed
-    /// by the id too and reaches only the one shard that can hold it.
+    /// Documents are routed by their id (bulk writes set no routing), so the
+    /// search is routed by the id too and reaches only the one shard that
+    /// can hold it.
     pub(crate) async fn searchable(
         &self,
         community: CommunityId,
@@ -833,17 +801,18 @@ impl SearchIndex {
                 { "ids": { "values": [&id] } },
             ] } }
         });
-        let indexes = [self.index.as_str()];
+        let indexes = [self.aimed()?];
         let routing = [id.as_str()];
         let exchange = async {
-            let mut search = self
+            let response = self
                 .client
                 .search(SearchParts::Index(&indexes))
-                .request_timeout(timeout);
-            if !self.is_serverless {
-                search = search.routing(&routing);
-            }
-            let response = search.body(body).send().await.map_err(transport_error)?;
+                .request_timeout(timeout)
+                .routing(&routing)
+                .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
             if response.status_code().as_u16() == 404 {
                 return Ok(None);
             }
@@ -855,8 +824,6 @@ impl SearchIndex {
         else {
             return Ok(None);
         };
-        // Serverless reports `_shards` as all zeros, so there only
-        // `timed_out` can catch a partial answer.
         refuse_partial(
             &body,
             "visibility search",
@@ -935,9 +902,11 @@ fn split_items<'a>(
 }
 
 /// A client for the unauthenticated cluster at `url` that names its
-/// indexes with `prefix`.
+/// indexes with `prefix`, aimed at generation 1 at the newest mapping
+/// version: `{prefix}messages-v{MAPPING_VERSION}-g1`.
 #[cfg(test)]
 pub(crate) fn test_client(url: &str, prefix: &str) -> SearchIndex {
+    let index_name = format!("{prefix}messages-v{MAPPING_VERSION}-g1");
     SearchIndex::new(&OpenSearchConfig {
         url: url.into(),
         basic_auth: None,
@@ -946,6 +915,15 @@ pub(crate) fn test_client(url: &str, prefix: &str) -> SearchIndex {
         index_settings: Default::default(),
     })
     .expect("OpenSearch test client")
+    .at(&IndexGeneration {
+        generation: 1,
+        write_alias: format!("{index_name}-write"),
+        index_name,
+        mapping_version: MAPPING_VERSION as i32,
+        state: buzz_db::search_index::IndexState::Active,
+        created_age: None,
+        promoted_age: None,
+    })
 }
 
 #[cfg(test)]
@@ -985,7 +963,7 @@ mod tests {
                             axum::http::StatusCode::OK,
                             json!({ "errors": false, "items": [
                                 { "index": {
-                                    "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
+                                    "_index": format!("buzz-messages-v{MAPPING_VERSION}-g1"),
                                     "status": 201
                                 } }
                             ] })
@@ -1070,7 +1048,7 @@ mod tests {
                     .iter()
                     .map(|(op, _)| {
                         json!({ op.as_str(): {
-                            "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
+                            "_index": format!("buzz-messages-v{MAPPING_VERSION}-g1"),
                             "status": 200
                         } })
                     })
@@ -1143,9 +1121,8 @@ mod tests {
     }
 
     /// A bulk item counts as written only in the index the client targets:
-    /// a success acknowledged by another index, as Serverless does for a
-    /// while after an index is replaced, or one naming no index, leaves its
-    /// row queued, even when the response reports no errors. So does an
+    /// a success acknowledged by another index, or one naming no index,
+    /// leaves its row queued, even when the response reports no errors. So does an
     /// error from another index, rather than parking the row; an error
     /// naming no index is classified as usual.
     #[tokio::test]
@@ -1167,8 +1144,8 @@ mod tests {
         assert_eq!(outcome.rejected, [[7; 32]]);
         assert_eq!(outcome.conflicts, 0);
 
-        // The Serverless case: every item succeeded, so `errors` is false,
-        // yet one landed in another index.
+        // Every item succeeded, so `errors` is false, yet one landed in
+        // another index.
         let outcome = write_answered_with(json!({ "errors": false, "items": [
             { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
             { "index": { "_index": "buzz-messages-v3-g1", "status": 201 } },
@@ -1200,11 +1177,10 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = test_client(&url, DEFAULT_INDEX_PREFIX);
         // The name the canned response acknowledges.
-        let names = SearchIndex::adopted_names("buzz-messages-v3-g2");
         let index = client.at(&IndexGeneration {
             generation: 2,
-            index_name: names.index_name,
-            write_alias: names.write_alias,
+            index_name: "buzz-messages-v3-g2".into(),
+            write_alias: "buzz-messages-v3-g2-write".into(),
             mapping_version: MAPPING_VERSION as i32,
             state: buzz_db::search_index::IndexState::Active,
             created_age: None,
@@ -1280,10 +1256,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+        let index = test_client(&format!("http://{addr}"), DEFAULT_INDEX_PREFIX);
 
         // HTTP error path: sentinel is replaced with fixed "unknown".
         let err = index.preflight().await.expect_err("400");
@@ -1327,10 +1300,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+        let index = test_client(&format!("http://{addr}"), DEFAULT_INDEX_PREFIX);
 
         let mut first = large_document(1);
         first.content = "first".into();

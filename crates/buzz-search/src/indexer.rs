@@ -15,11 +15,11 @@
 //!
 //! The indexes it writes are the writable generations recorded in Postgres
 //! (`state IN ('active', 'building')`, see `buzz_db::search_index`), read at
-//! the start of every pass. With no active generation recorded, the lease
-//! holder adopts the index from before generations or records and creates the
-//! first one, and it creates any recorded writable generation that does not
-//! exist yet, as one an operator records with `buzz-admin search-index
-//! replace`. An `active` index that is gone, or was created again without its
+//! the start of every pass. With no active generation recorded, as on a fresh
+//! deployment, the lease holder records and creates the first one at the
+//! newest mapping version and backfills it, and it creates any recorded
+//! writable generation that does not exist yet, as one an operator records
+//! with `buzz-admin search-index replace`. An `active` index that is gone, or was created again without its
 //! write alias, is never recreated or replaced automatically: the indexer
 //! reports it (see [`UNAVAILABLE_GAUGE`]) and keeps the rows queued until an
 //! operator replaces it. An unready or broken `building` generation is logged
@@ -96,15 +96,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// cannot keep the leader writing a generation an operator has replaced.
 const PASS_DRAIN_BUDGET: Duration = Duration::from_secs(10);
 
-/// How long after its creation (on the Postgres clock) a new index is left
-/// alone before the first write, whichever relay holds the lease. On
-/// OpenSearch Serverless a write sent within two seconds of creating an
-/// index that replaces a deleted one can be acknowledged by the deleted
-/// index, and requests can fail for ten seconds. Writes are confirmed by
-/// index name, so the wait no longer guards against loss; it stays until
-/// that is verified on Serverless.
-const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
-
 /// Gauge the indexer lease holder sets to 1 while the active generation's
 /// index cannot be written (gone, created again without its write alias, or
 /// of another mapping version) and to 0 otherwise. Alert on it: rows stay
@@ -114,7 +105,7 @@ pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 /// Gauge the indexer lease holder sets each pass to the count of unparked
 /// `search_outbox` rows tagged for the `building` generation (`0` when no
 /// build is running). Surfaces backlog accumulating while a `building`
-/// generation is skipped (settling, backing off, or broken).
+/// generation is skipped (backing off or broken).
 pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
 
 /// Counter of documents the indexer wrote (`op="write"`) to or removed
@@ -392,7 +383,6 @@ pub struct Indexer {
     parked_retry_interval: Duration,
     backfill_bound: Option<i64>,
     workers: usize,
-    new_index_settle: Duration,
     pass_drain_budget: Duration,
     probe_deadline: Duration,
     probe_spacing: Duration,
@@ -416,7 +406,6 @@ impl Indexer {
             parked_retry_interval: PARKED_RETRY_INTERVAL,
             backfill_bound: None,
             workers: 1,
-            new_index_settle: NEW_INDEX_SETTLE,
             pass_drain_budget: PASS_DRAIN_BUDGET,
             probe_deadline: PROBE_DEADLINE,
             probe_spacing: PROBE_SPACING,
@@ -430,14 +419,6 @@ impl Indexer {
     /// lags a lost lease by at most one pass.
     pub fn leading(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.leading)
-    }
-
-    /// Leave a new index alone for `settle` after its creation, and wait as
-    /// long before replacing one found missing, instead of
-    /// [`NEW_INDEX_SETTLE`]. For tests on a cluster that needs no wait.
-    pub fn with_new_index_settle(mut self, settle: Duration) -> Self {
-        self.new_index_settle = settle;
-        self
     }
 
     /// Run every query but the lease attempt on `pool`: claims, backfill,
@@ -582,9 +563,8 @@ impl Indexer {
     ///
     /// A one-shot pass for tests; [`Indexer::run`] does the same work on
     /// the lease holder, so a fleet queues each stored event once. Fills the
-    /// recorded `building`
-    /// generation if one exists, otherwise the `active` generation (adopting
-    /// the index from before generations if none is recorded).
+    /// recorded `building` generation if one exists, otherwise the `active`
+    /// generation; an error while none is recorded.
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
         let targets = self.tool_targets().await?;
         let generation = targets
@@ -654,8 +634,8 @@ impl Indexer {
     /// Ends with an info log of the documents written and removed and the
     /// elapsed time, for measuring throughput.
     ///
-    /// Writes the recorded active generation, adopting the index from before
-    /// generations if none is recorded; it never creates an index.
+    /// Writes the recorded active generation, and an error while none is
+    /// recorded; it never records or creates an index.
     ///
     /// A one-shot pass for tests; [`Indexer::run`] drains under the indexer
     /// lease instead.
@@ -1296,19 +1276,17 @@ impl Indexer {
     /// or the drain ran out of budget, in which case the next pass should
     /// follow at once.
     ///
-    /// `settled` names the generations this lease holder has made sure are at
-    /// least the settle time old. `settings` fixes the workers and whether to
-    /// backfill for the whole pass.
+    /// `settings` fixes the workers and whether to backfill for the whole
+    /// pass.
     async fn pass(
         &self,
         lease: &LeaseGuard,
-        settled: &mut HashSet<i64>,
         building_backoff: &BuildingBackoff,
         last_parked_retry: &mut Option<Instant>,
         parked_recovering: &mut bool,
         settings: PassSettings,
     ) -> Result<PassOutcome, IndexerError> {
-        let targets = match self.prepare(lease, settled, building_backoff).await? {
+        let targets = match self.prepare(lease, building_backoff).await? {
             Ok(targets) => targets,
             Err(outcome) => return Ok(outcome),
         };
@@ -1322,9 +1300,9 @@ impl Indexer {
         // After a promote or replace, a probe of the old index measures an
         // index searches no longer read.
         lease.probe.keep_generation(active_generation);
-        // Backfill the settled `building` generation when present; otherwise
-        // `active`. If a `building` generation exists in Postgres but is still
-        // settling (omitted from `targets`), `search_backfill::step`'s
+        // Backfill the `building` generation when present; otherwise
+        // `active`. If a `building` generation exists in Postgres but is not
+        // ready (omitted from `targets`), `search_backfill::step`'s
         // transaction fence sees `building != active` and does nothing.
         let backfill_generation = targets
             .iter()
@@ -1410,7 +1388,6 @@ impl Indexer {
         tokio::time::sleep(POLL_INTERVAL.mul_f64(rand::random::<f64>())).await;
         let mut applied = self.unread_settings();
         let mut leader: Option<LeaseGuard> = None;
-        let mut settled: HashSet<i64> = HashSet::new();
         let building_backoff = BuildingBackoff::default();
         let mut last_parked_retry: Option<Instant> = None;
         let mut parked_recovering = false;
@@ -1421,7 +1398,6 @@ impl Indexer {
                 if !guard.is_live().await {
                     warn!("search indexer lease session lost; re-electing");
                     leader = None;
-                    settled.clear();
                     building_backoff.clear();
                     parked_recovering = false;
                     self.clear_lease_gauges();
@@ -1438,7 +1414,6 @@ impl Indexer {
                             visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
                         ));
                         self.leading.store(true, Ordering::Relaxed);
-                        settled.clear();
                         building_backoff.clear();
                         last_parked_retry = None;
                         parked_recovering = false;
@@ -1460,7 +1435,6 @@ impl Indexer {
                 let outcome = if settings.indexing {
                     self.pass(
                         guard,
-                        &mut settled,
                         &building_backoff,
                         &mut last_parked_retry,
                         &mut parked_recovering,
@@ -1486,7 +1460,6 @@ impl Indexer {
                     Ok(PassOutcome::LeaseLost) => {
                         warn!("search indexer lease session lost mid-pass; re-electing");
                         leader = None;
-                        settled.clear();
                         building_backoff.clear();
                         parked_recovering = false;
                         self.clear_lease_gauges();

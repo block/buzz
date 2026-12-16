@@ -16,7 +16,7 @@ mod search_suite;
 
 use std::time::Duration;
 
-use buzz_db::{search_outbox, Db, Scope};
+use buzz_db::{search_outbox, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, UNAVAILABLE_GAUGE};
 use buzz_search::opensearch::{IndexSettings, OpenSearchConfig, SearchIndex, MAPPING_VERSION};
@@ -26,132 +26,27 @@ use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
 use uuid::Uuid;
 
 use opensearch_support::{
-    active_index, find, generation_states, message, message_at, new_prefix, opensearch_client,
-    opensearch_url, raw_client, raw_exists, search, series_text, service, sync_db, sync_index,
+    active_index, generation_states, message, message_at, new_prefix, opensearch_url, raw_client,
+    raw_exists, recorded_raw_index, search, series_text, service, sync_db, sync_index,
     unsupported_version, wait_until_backfilled, wait_until_found, Bulk, Proxy,
 };
 
-/// A relay neither adopts, writes into nor searches the index behind the
-/// alias when it has a mapping version the relay does not support: `ensure`,
-/// which the indexer runs before every pass, refuses it and names the fix,
-/// and a search fails. Once that index is deleted, `ensure` creates the
-/// configured one and indexing resumes.
-#[tokio::test]
-#[ignore = "requires Postgres and OpenSearch"]
-async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
-    let db = sync_db().await;
-    let prefix = new_prefix();
-    let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
-    let response = raw_client()
-        .indices()
-        .create(IndicesCreateParts::Index(&unsupported_index))
-        .body(serde_json::json!({
-            // Fields a search reads, in another version's shape.
-            "mappings": { "properties": {
-                "content": { "type": "text" },
-                "community": { "type": "keyword" },
-                "event_id": { "type": "keyword" },
-                "kind": { "type": "integer" },
-                "created_at": { "type": "date", "format": "epoch_second" }
-            } },
-            "aliases": { format!("{prefix}messages"): {} }
-        }))
-        .send()
-        .await
-        .expect("create unsupported index");
-    assert!(response.status_code().is_success());
-    let index = opensearch_client(&prefix);
-
-    let refused = index
-        .ensure()
-        .await
-        .expect_err("an unsupported index is refused");
-    assert!(
-        refused.to_string().contains(&unsupported_index),
-        "{refused}"
-    );
-    let community = search_suite::mk_community(db.pool(), "versioned.example").await;
-    let service = service(&db, &index);
-    search(&service, community, "versioned")
-        .await
-        .expect_err("a search does not read an unsupported index");
-
-    raw_client()
-        .indices()
-        .delete(opensearch::indices::IndicesDeleteParts::Index(&[
-            &unsupported_index,
-        ]))
-        .send()
-        .await
-        .expect("delete unsupported index");
-    index.ensure().await.expect("create the configured index");
-    db.insert_event(
-        Scope::Home(community),
-        &message(&Keys::generate(), "versioned"),
-    )
-    .await
-    .expect("insert");
-    Indexer::new(db.clone(), index.clone())
-        .drain()
-        .await
-        .expect("drain");
-    index.refresh().await.expect("refresh");
-    assert_eq!(find(&service, community, "versioned").await.len(), 1);
-    index.delete().await.expect("delete index");
-}
-
-/// Wait until the recorded active generation satisfies `done`.
-async fn wait_for_generation(
-    db: &Db,
-    done: impl Fn(&buzz_db::search_index::IndexGeneration) -> bool,
-) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(generation) = buzz_db::search_index::active(db.pool())
-                .await
-                .expect("read generations")
-            {
-                if done(&generation) {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the expected generation is recorded");
-}
-
-/// An unsupported active index: the indexer adopts an index of a mapping
-/// version it does not support but never writes it, searches refuse it, it
-/// reports the index unavailable, a blue/green `start` refuses it, and a
-/// relay still starts on it, since its version is a newer release's. The
+/// An unsupported active index: a recorded generation of a mapping version
+/// this build does not support (a newer release's, after a rollback) is never
+/// written, searches refuse it, the indexer reports it unavailable, a
+/// blue/green `start` refuses it, and a relay still starts on it. The
 /// operator replaces it with a generation of this version, which the indexer
 /// creates and backfills, then retires the old one; only a replaced
 /// generation can be retired.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let db = sync_db().await;
     let prefix = new_prefix();
-    let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
-    let response = raw_client()
-        .indices()
-        .create(IndicesCreateParts::Index(&unsupported_index))
-        .body(serde_json::json!({
-            "mappings": { "properties": {
-                "content": { "type": "text" },
-                "community": { "type": "keyword" },
-                "event_id": { "type": "keyword" },
-                "kind": { "type": "integer" },
-                "created_at": { "type": "date", "format": "epoch_second" }
-            } },
-            "aliases": { format!("{prefix}messages"): {} }
-        }))
-        .send()
-        .await
-        .expect("create unsupported index");
-    assert!(response.status_code().is_success());
     let index = SearchIndex::new(&OpenSearchConfig {
         url: opensearch_url(),
         basic_auth: None,
@@ -165,6 +60,23 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         },
     })
     .expect("client");
+    let unsupported = i32::try_from(unsupported_version()).expect("version");
+    let unsupported_index = recorded_raw_index(
+        &db,
+        &index,
+        unsupported,
+        // Fields a search reads, in another version's shape.
+        serde_json::json!({ "properties": {
+            "content": { "type": "text" },
+            "community": { "type": "keyword" },
+            "event_id": { "type": "keyword" },
+            "kind": { "type": "integer" },
+            "created_at": { "type": "date", "format": "epoch_second" }
+        } }),
+    )
+    .await
+    .index_name()
+    .to_string();
     let community = search_suite::mk_community(db.pool(), "remapped.example").await;
     let keys = Keys::generate();
     for n in 0..3 {
@@ -175,18 +87,18 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         .await
         .expect("insert");
     }
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let indexer = tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
     let service = service(&db, &index).with_index_registry(db.search_index_store());
 
-    // Adopted, never written, refused by searches, and no blue/green build
+    // Reported, never written, refused by searches, and no blue/green build
     // can start from it.
-    let unsupported = i32::try_from(unsupported_version()).expect("version");
-    wait_for_generation(&db, |generation| generation.mapping_version == unsupported).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while series_text(&scrape, UNAVAILABLE_GAUGE).as_deref() != Some("1") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{UNAVAILABLE_GAUGE} reads 1"));
     assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
     let refused = search(&service, community, "remapword")
         .await
@@ -352,15 +264,11 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
     active.delete().await.expect("delete index");
 }
 
-/// The index from before generations, `{prefix}messages-v4`, is searched
-/// until the indexer records it, and then kept as generation 1 at version 4.
 /// A recorded index that is lost, whether gone or created again under its
-/// old name by a relay from before generations (with only the alias
-/// `{prefix}messages`), is never recreated or replaced by the indexer: it
-/// reports the index unavailable and keeps the rows queued. Once the
-/// operator replaces it, the new generation is created at the newest
-/// version and backfilled, the gauge clears, and the old relay's own check
-/// (the alias pointing only at its index) fails, so it stops writing.
+/// name without its write alias, is never recreated or replaced by the
+/// indexer: it reports the index unavailable and keeps the rows queued. Once
+/// the operator replaces it, the new generation is created at the newest
+/// version and backfilled, and the gauge clears.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
@@ -383,7 +291,7 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
     };
 
     let db = sync_db().await;
-    let (index, prefix) = sync_index().await;
+    let (index, prefix) = sync_index(&db).await;
     let community = search_suite::mk_community(db.pool(), "takeover.example").await;
     let keys = Keys::generate();
     for n in 0..3 {
@@ -394,39 +302,16 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
         .await
         .expect("insert");
     }
-    let start = || {
-        tokio::spawn(
-            Indexer::new(db.clone(), index.clone())
-                .with_new_index_settle(Duration::ZERO)
-                .run(),
-        )
-    };
+    let start = || tokio::spawn(Indexer::new(db.clone(), index.clone()).run());
     let service = service(&db, &index).with_index_registry(db.search_index_store());
-    // The name relays from before generations gave the index, whatever
-    // this build's newest mapping version.
-    let legacy = format!("{prefix}messages-v4");
-    assert_eq!(index.index_name(), legacy);
-    // Until the indexer records it, searches read it by that name.
-    assert!(search(&service, community, "takeword")
-        .await
-        .expect("a search before the index is recorded")
-        .hits
-        .is_empty());
+    let lost = index.index_name().to_string();
     let indexer = start();
     wait_until_found(&db, &index, &service, community, "takeword", 3).await;
     gauge_reads("0").await;
-    let adopted = buzz_db::search_index::active(db.pool())
-        .await
-        .expect("read generations")
-        .expect("the indexer recorded the index");
-    assert_eq!(
-        (adopted.index_name.as_str(), adopted.mapping_version),
-        (legacy.as_str(), 4)
-    );
 
     // Its write alias moved to another index: reported, and new writes stay
     // queued until it points back.
-    let write_alias = format!("{legacy}-write");
+    let write_alias = format!("{lost}-write");
     let decoy = format!("{prefix}decoy-{}", Uuid::new_v4().simple());
     let response = raw_client()
         .indices()
@@ -451,13 +336,13 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
             assert!(response.status_code().is_success());
         }
     };
-    move_alias(legacy.clone(), decoy.clone()).await;
+    move_alias(lost.clone(), decoy.clone()).await;
     db.insert_event(Scope::Home(community), &message(&keys, "takeword moved"))
         .await
         .expect("insert");
     gauge_reads("1").await;
     assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
-    move_alias(decoy.clone(), legacy.clone()).await;
+    move_alias(decoy.clone(), lost.clone()).await;
     wait_until_found(&db, &index, &service, community, "takeword", 4).await;
     gauge_reads("0").await;
     let response = raw_client()
@@ -474,19 +359,21 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
         .await
         .expect("insert");
     gauge_reads("1").await;
-    assert!(!raw_exists(&legacy).await);
+    assert!(!raw_exists(&lost).await);
     assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
     assert_eq!(generation_states(&db).await, vec![(1, "active".into())]);
     indexer.abort();
     let _ = indexer.await;
 
-    // What a relay from before generations does with a missing index: the
-    // indexer still never takes it back.
-    assert!(index.ensure().await.expect("create as an old relay would"));
-    assert_eq!(
-        index.legacy_target().await.expect("alias"),
-        Some(legacy.clone())
-    );
+    // Created again under its name, without its write alias: the indexer
+    // still never takes it back.
+    let response = raw_client()
+        .indices()
+        .create(IndicesCreateParts::Index(&lost))
+        .send()
+        .await
+        .expect("create the index again");
+    assert!(response.status_code().is_success());
     let indexer = start();
     tokio::time::sleep(Duration::from_secs(1)).await;
     gauge_reads("1").await;
@@ -501,25 +388,13 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
     assert!(active
         .index_name()
         .starts_with(&format!("{prefix}messages-v{MAPPING_VERSION}-g2-")));
-    // `{prefix}messages` now points at both indexes, which a relay from
-    // before generations refuses.
-    let refused = index
-        .legacy_target()
-        .await
-        .expect_err("the alias points at more than the old index");
-    assert!(
-        refused
-            .to_string()
-            .contains(&active.index_name().to_string()),
-        "{refused}"
-    );
     assert_eq!(
         generations::retire(&db, &index, 1, false)
             .await
             .expect("retire"),
         Retired::Now
     );
-    assert!(!raw_exists(&legacy).await);
+    assert!(!raw_exists(&lost).await);
     assert_eq!(
         generation_states(&db).await,
         vec![(1, "retired".into()), (2, "active".into())]
@@ -537,7 +412,7 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_busy_drain_yields_to_a_replaced_generation() {
     let db = sync_db().await;
-    let (index, prefix) = sync_index().await;
+    let (index, prefix) = sync_index(&db).await;
     let proxy = Proxy::start().await;
     let community = search_suite::mk_community(db.pool(), "busy.example").await;
     let keys = Keys::generate();
@@ -546,7 +421,6 @@ async fn a_busy_drain_yields_to_a_replaced_generation() {
         .expect("insert");
     let indexer = tokio::spawn(
         Indexer::new(db.clone(), proxy.index(&prefix))
-            .with_new_index_settle(Duration::ZERO)
             .with_batch_size(1)
             .with_pass_drain_budget(Duration::from_millis(100))
             .run(),

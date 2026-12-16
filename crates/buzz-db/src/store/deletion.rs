@@ -951,18 +951,10 @@ impl DeletionStore {
     }
 
     /// Every search index generation whose index may still exist; see
-    /// [`crate::search_index::live`]. Empty before a relay records one, or
-    /// before the migration that records them has run.
+    /// [`crate::search_index::live`]. Empty before a relay records one.
     pub async fn search_index_generations(
         &self,
     ) -> Result<Vec<crate::search_index::IndexGeneration>> {
-        let recorded: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.search_index_generations') IS NOT NULL")
-                .fetch_one(&self.pool)
-                .await?;
-        if !recorded {
-            return Ok(Vec::new());
-        }
         crate::search_index::live(&self.pool).await
     }
 
@@ -10938,7 +10930,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 write_alias: "test-messages-write".into(),
             },
             1,
-            true,
         )
         .await
         .expect("register first generation");

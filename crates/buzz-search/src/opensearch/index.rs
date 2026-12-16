@@ -70,9 +70,9 @@ impl SearchIndex {
 
     /// Every index on the cluster named like a message index under this
     /// prefix (`{prefix}messages-v*`), whether or not it is recorded: what
-    /// a relay from before generations, or anything else, may have created.
-    /// Lists every index and filters here: OpenSearch Serverless refuses a
-    /// wildcard in an index path with 403.
+    /// another relay or an operator may have created, or a generation a
+    /// restored database no longer records. Lists every index and keeps
+    /// those named so.
     pub async fn message_indexes(&self) -> Result<Vec<String>, SearchError> {
         let start = format!("{}messages-v", self.prefix);
         let response = self
@@ -100,30 +100,6 @@ impl SearchIndex {
         Ok(names)
     }
 
-    /// The index the alias `{prefix}messages` points at, from before
-    /// generations were recorded, if it exists; an error if it points at
-    /// several.
-    pub async fn legacy_target(&self) -> Result<Option<String>, SearchError> {
-        let mut targets = self.alias_targets(&stable_alias(&self.prefix)).await?;
-        match targets.len() {
-            0 => Ok(None),
-            1 => Ok(targets.pop()),
-            _ => Err(SearchError::Engine(format!(
-                "alias {} points at several indexes: {targets:?}",
-                stable_alias(&self.prefix)
-            ))),
-        }
-    }
-
-    /// The names of an index from before generations, adopted as `index_name`:
-    /// written through a new alias of its own.
-    pub fn adopted_names(index_name: &str) -> GenerationNames {
-        GenerationNames {
-            write_alias: format!("{index_name}-write"),
-            index_name: index_name.to_string(),
-        }
-    }
-
     /// Whether the write alias points at this index. An alias that points
     /// anywhere else is an error: nothing but this index ever carries it.
     pub async fn write_alias(&self) -> Result<WriteAlias, SearchError> {
@@ -141,6 +117,7 @@ impl SearchIndex {
     pub(crate) async fn write_alias_state(
         &self,
     ) -> Result<Result<WriteAlias, Vec<String>>, SearchError> {
+        self.aimed()?;
         let targets = self.alias_targets(&self.write_alias).await?;
         if targets.is_empty() {
             return Ok(Ok(if self.exists(&self.index).await? {
@@ -155,15 +132,16 @@ impl SearchIndex {
         Ok(Ok(WriteAlias::Attached))
     }
 
-    /// Point the write alias at this index, which exists without it, as when
-    /// adopting an index from before generations.
-    pub async fn attach_write_alias(&self) -> Result<(), SearchError> {
+    /// Point the write alias at this index, which exists without it: the
+    /// purge alias of an index found by [`SearchIndex::at_index`].
+    async fn attach_write_alias(&self) -> Result<(), SearchError> {
+        let index = self.aimed()?;
         let response = self
             .client
             .indices()
             .update_aliases()
             .body(json!({
-                "actions": [{ "add": { "index": self.index, "alias": self.write_alias } }]
+                "actions": [{ "add": { "index": index, "alias": self.write_alias } }]
             }))
             .send()
             .await
@@ -205,7 +183,7 @@ impl SearchIndex {
         let response = self
             .client
             .indices()
-            .create(IndicesCreateParts::Index(&self.index))
+            .create(IndicesCreateParts::Index(self.aimed()?))
             .body(create_body(
                 mapping,
                 &self.index_settings,
@@ -231,7 +209,7 @@ impl SearchIndex {
 
     /// Whether this physical index exists, wherever its write alias points.
     pub(crate) async fn index_exists(&self) -> Result<bool, SearchError> {
-        self.exists(&self.index).await
+        self.exists(self.aimed()?).await
     }
 
     /// Whether `name`, an index or alias, exists: true on 200, false on 404,
@@ -276,7 +254,7 @@ impl SearchIndex {
         let response = self
             .client
             .indices()
-            .delete(IndicesDeleteParts::Index(&[&self.index]))
+            .delete(IndicesDeleteParts::Index(&[self.aimed()?]))
             .send()
             .await
             .map_err(transport_error)?;
@@ -292,7 +270,7 @@ impl SearchIndex {
         let response = self
             .client
             .indices()
-            .refresh(IndicesRefreshParts::Index(&[&self.index]))
+            .refresh(IndicesRefreshParts::Index(&[self.aimed()?]))
             .send()
             .await
             .map_err(transport_error)?;
@@ -300,9 +278,9 @@ impl SearchIndex {
     }
 }
 
-/// The alias of the index from before generations, which every index the
-/// relay creates also carries; see the module docs.
-pub(super) fn stable_alias(prefix: &str) -> String {
+/// The alias `{prefix}messages`, which every index the relay creates also
+/// carries; see the module docs.
+fn stable_alias(prefix: &str) -> String {
     format!("{prefix}messages")
 }
 
