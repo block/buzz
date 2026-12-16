@@ -299,9 +299,14 @@ test("the command writes the summary and exits 1 on a failure", () => {
 });
 
 test("the command fails closed on a report it cannot read", () => {
-  const run = spawnSync(process.execPath, [script, path.join(dir, "missing.json"), "0"], { encoding: "utf8" });
+  // The summary goes to stdout here, never to the job summary of the run
+  // that executes these tests.
+  const env = { ...process.env };
+  delete env.GITHUB_STEP_SUMMARY;
+  const run = spawnSync(process.execPath, [script, path.join(dir, "missing.json"), "0"], { encoding: "utf8", env });
   assert.equal(run.status, 1);
-  assert.match(run.stdout, /pg-sprite printed no plan/);
+  assert.match(run.stdout, /✅|❌/u);
+  assert.match(run.stdout, /\*\*No plan\*\*  \npg-sprite printed no plan\./);
 });
 
 test("a table cell keeps a pipe in the SQL inside its cell", () => {
