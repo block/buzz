@@ -78,6 +78,7 @@ impl EntityDeletionStore {
         validate_operator(owner)?;
         let millis = duration_millis(lease_duration)?;
         let mut tx = self.pool.begin().await?;
+        let signers = crate::store::operator_commands::signer_mode_for_write(&mut tx).await?;
         // scope-lint: manual: entity_deletion_requests is not a tenant table; no tenant table read
         let request: Option<EntityRequest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
@@ -102,6 +103,9 @@ impl EntityDeletionStore {
             return Ok(None);
         }
         validate_workflow_inventory(&mut tx, &request).await?;
+        if signers > 1 && !request.is_user_preview() {
+            require_command_approval(&mut tx, &request).await?;
+        }
         let generation = sqlx::query_scalar(
             "UPDATE entity_deletion_requests
              SET lease_owner = $2,
@@ -249,6 +253,28 @@ pub(in crate::store) async fn validate_approved_inventory(
     if !approved {
         return Err(DbError::DeletionSafety(
             "saved inventory has no approval".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Two-signer mode executes only an inventory an operator command approved.
+async fn require_command_approval(
+    tx: &mut sqlx::PgConnection,
+    request: &EntityRequest,
+) -> Result<()> {
+    let digest = validated_inventory_digest(request)?;
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM entity_deletion_approvals
+         WHERE request_id = $1 AND inventory_digest = $2 AND command_id IS NOT NULL)",
+    )
+    .bind(request.id)
+    .bind(digest)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !linked {
+        return Err(DbError::DeletionSafety(
+            "two-signer mode needs an operator command approval of this inventory".into(),
         ));
     }
     Ok(())

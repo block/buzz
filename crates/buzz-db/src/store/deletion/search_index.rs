@@ -105,12 +105,14 @@ impl DeletionStore {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         let due_seconds = i64::try_from(due_after.as_secs()).unwrap_or(i64::MAX);
         let mut tx = self.pool.begin().await?;
+        let signers = crate::store::operator_commands::signer_mode_for_write(&mut tx).await?;
         let row = sqlx::query(
             r#"WITH candidate AS (
                 SELECT request.id FROM community_deletion_requests request
                 JOIN community_deletion_approvals approval ON approval.request_id = request.id
                  AND approval.community_id = request.community_id
                  AND approval.inventory_digest = request.inventory_digest
+                 AND ($7::smallint = 1 OR approval.command_id IS NOT NULL)
                 WHERE ($1::uuid IS NULL OR request.id = $1)
                   AND NOT (request.id = ANY($6))
                   AND request.stage = 'retention_pending'
@@ -137,6 +139,7 @@ impl DeletionStore {
         .bind(due_seconds)
         .bind(SEARCH_INDEX_RESWEEP_UNIT)
         .bind(exclude)
+        .bind(i16::from(signers))
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;

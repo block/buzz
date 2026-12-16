@@ -44,15 +44,43 @@ impl EntityDeletionStore {
     where
         F: FnOnce(&EntityRequest) -> Result<()> + Send,
     {
+        let mut tx = self.pool.begin().await?;
+        let request = approve_in_transaction(
+            &mut tx,
+            id,
+            approved_by,
+            expected_inventory_digest,
+            validate,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+}
+
+/// Record approval inside `tx`. With `command_id`, the approval is evidence
+/// of an executing operator command and must be newly recorded.
+pub(crate) async fn approve_in_transaction<F>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    approved_by: &str,
+    expected_inventory_digest: &str,
+    validate: F,
+    command_id: Option<Uuid>,
+) -> Result<EntityRequest>
+where
+    F: FnOnce(&EntityRequest) -> Result<()> + Send,
+{
+    {
         validate_operator(approved_by)?;
         // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
-        let mut tx = self.pool.begin().await?;
         let request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE id = $1 FOR UPDATE",
         )))
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("entity deletion request {id}")))?;
         validate(&request)?;
@@ -75,29 +103,28 @@ impl EntityDeletionStore {
             "SELECT EXISTS (SELECT 1 FROM entity_deletion_stage_history WHERE request_id = $1)",
         )
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if has_history {
             return Err(DbError::DeletionSafety(
                 "approval cannot change a started workflow".into(),
             ));
         }
-        if request.status == "approved" {
+        if request.status == "approved" && command_id.is_none() {
             let has_approval: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM entity_deletion_approvals
                  WHERE request_id = $1 AND inventory_digest = $2)",
             )
             .bind(id)
             .bind(&digest)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             if !has_approval {
                 return Err(DbError::DeletionSafety(
                     "approved request has no approval for its saved inventory".into(),
                 ));
             }
-            save_approval(&mut tx, id, approved_by, &digest).await?;
-            tx.commit().await?;
+            save_approval(tx, id, approved_by, &digest, command_id).await?;
             return Ok(request);
         }
         if request.status != "inventoried" {
@@ -111,10 +138,9 @@ impl EntityDeletionStore {
              RETURNING {REQUEST_COLUMNS}",
         )))
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-        save_approval(&mut tx, id, approved_by, &digest).await?;
-        tx.commit().await?;
+        save_approval(tx, id, approved_by, &digest, command_id).await?;
         Ok(request)
     }
 }
@@ -125,16 +151,24 @@ async fn save_approval(
     request_id: Uuid,
     approved_by: &str,
     inventory_digest: &str,
+    command_id: Option<Uuid>,
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO entity_deletion_approvals (request_id, inventory_digest, approved_by)
-         VALUES ($1, $2, $3)
+    let inserted = sqlx::query(
+        "INSERT INTO entity_deletion_approvals (request_id, inventory_digest, approved_by, command_id)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (request_id, inventory_digest, approved_by) DO NOTHING",
     )
     .bind(request_id)
     .bind(inventory_digest)
     .bind(approved_by)
+    .bind(command_id)
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if command_id.is_some() && inserted != 1 {
+        return Err(DbError::DeletionSafety(
+            "this approver already approved this inventory without a command".into(),
+        ));
+    }
     Ok(())
 }

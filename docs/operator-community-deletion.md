@@ -128,6 +128,30 @@ reports their objects with the `null` version id.
    evidence is kept. An operator may also `unblock` a remediated preparation
    failure.
 
+## Two-signer mode
+
+When the relay's operator signer mode is 2 (dual control), deletion approval
+needs two operators:
+
+- The drain still claims owner-origin intake and freezes its inventory, but
+  stops at `inventoried` and releases its lease. It records no
+  `owner_automatic` approval.
+- Approve with an operator command against the frozen digest from
+  `buzz-admin deletions inspect <request-id>`:
+  `buzz operator propose community-deletion-approve --request-id <id>
+  --inventory-digest <hex>`, then a second operator runs
+  `buzz operator approve <command-id>`. Executing the command re-checks that
+  the request is still `inventoried` with that digest and, for owner intake,
+  that the community is still archived, active and solely owned by the
+  requester. The approval row records the command in `command_id`; the
+  workers still do the deleting.
+- The drain claims (including owned-community children and the delayed
+  search-index re-sweep) only requests whose approval has a `command_id`. A
+  half-run deletion resumes against its recorded approval.
+- `buzz-admin deletions approve --approved-by` still records an approval, but
+  its free-text name is never signed evidence, so in mode 2 the drain will not
+  claim it. In mode 1 everything works as described above.
+
 ## Deadlines, termination, and the retry budget
 
 `activeDeadlineSeconds` is a Kubernetes-side limit, and the deletion store does
