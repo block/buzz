@@ -7,7 +7,7 @@
 //! searches that find it stale share one read. A search waits at most
 //! [`READ_TIMEOUT`] in all: for a read in flight, and then for its own read
 //! if that one failed. A failed read fails the search rather than guessing an
-//! index.
+//! index, and so does finding no generation recorded yet.
 //!
 //! A relay checks the active generation once at startup too
 //! ([`check_active_mapping_at_startup`]): a release that dropped its mapping
@@ -46,8 +46,7 @@ pub(crate) enum IndexTarget {
 /// The recorded active generation, cached.
 #[derive(Debug)]
 pub(crate) struct Recorded {
-    /// The configured client; with no generation recorded yet, its index
-    /// (the one from before generations) is searched.
+    /// The configured client, aimed at each active generation read.
     base: SearchIndex,
     store: SearchIndexStore,
     cached: Mutex<Option<(Instant, SearchIndex)>>,
@@ -107,7 +106,11 @@ impl Recorded {
             .await
             .map_err(|err| SearchError::Engine(format!("search index registry: {err}")))?;
         let index = match read {
-            None => self.base.clone(),
+            None => {
+                return Err(SearchError::Engine(
+                    "no search index generation is recorded yet".into(),
+                ))
+            }
             Some(generation) => {
                 self.base.check_prefix(&generation.index_name)?;
                 if !supports_mapping_version(generation.mapping_version) {

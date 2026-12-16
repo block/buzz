@@ -15,11 +15,11 @@
 //!
 //! The indexes it writes are the writable generations recorded in Postgres
 //! (`state IN ('active', 'building')`, see `buzz_db::search_index`), read at
-//! the start of every pass. With no active generation recorded, the lease
-//! holder adopts the index from before generations or records and creates the
-//! first one, and it creates any recorded writable generation that does not
-//! exist yet, as one an operator records with `buzz-admin search-index
-//! replace`. An `active` index that is gone, or was created again without its
+//! the start of every pass. With no active generation recorded, as on a fresh
+//! deployment, the lease holder records and creates the first one at the
+//! newest mapping version and backfills it, and it creates any recorded
+//! writable generation that does not exist yet, as one an operator records
+//! with `buzz-admin search-index replace`. An `active` index that is gone, or was created again without its
 //! write alias, is never recreated or replaced automatically: the indexer
 //! reports it (see [`UNAVAILABLE_GAUGE`]) and keeps the rows queued until an
 //! operator replaces it. An unready or broken `building` generation is logged
@@ -563,9 +563,8 @@ impl Indexer {
     ///
     /// A one-shot pass for tests; [`Indexer::run`] does the same work on
     /// the lease holder, so a fleet queues each stored event once. Fills the
-    /// recorded `building`
-    /// generation if one exists, otherwise the `active` generation (adopting
-    /// the index from before generations if none is recorded).
+    /// recorded `building` generation if one exists, otherwise the `active`
+    /// generation; an error while none is recorded.
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
         let targets = self.tool_targets().await?;
         let generation = targets
@@ -635,8 +634,8 @@ impl Indexer {
     /// Ends with an info log of the documents written and removed and the
     /// elapsed time, for measuring throughput.
     ///
-    /// Writes the recorded active generation, adopting the index from before
-    /// generations if none is recorded; it never creates an index.
+    /// Writes the recorded active generation, and an error while none is
+    /// recorded; it never records or creates an index.
     ///
     /// A one-shot pass for tests; [`Indexer::run`] drains under the indexer
     /// lease instead.

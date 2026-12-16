@@ -6,8 +6,8 @@
 -- community's row backfills it again from its newest event. `generation` is
 -- the search index generation the progress fills (see
 -- search_index_generations); progress of another generation counts as not
--- started. NULL, from relays older than generations, means generation 1. Keep
--- this table out of logical-replication publications, like `search_outbox`.
+-- started, and so does NULL. Keep this table out of logical-replication
+-- publications, like `search_outbox`.
 
 CREATE TABLE search_backfill (
     community_id      UUID NOT NULL,

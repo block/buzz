@@ -1968,25 +1968,22 @@ async fn require_search_index_if_maintained(services: &Services) -> Result<Optio
 }
 
 /// Every index that may hold the community's documents. The recorded
-/// generations not yet retired (or the configured index while none is
-/// recorded) come first: a generation is marked retired only once the
-/// cluster answered that its index is gone. Every other index named like a
-/// message index is added, such as one a relay from before generations
-/// created again. A cluster that cannot list its indexes fails the step, so
+/// generations not yet retired come first: a generation is marked retired
+/// only once the cluster answered that its index is gone. Every other index
+/// named like a message index is added, such as one whose generation was
+/// never recorded. A cluster that cannot list its indexes fails the step, so
 /// it retries rather than verifying absence over a partial list.
 async fn search_index_targets(
     services: &Services,
     search: &SearchIndex,
 ) -> Result<Vec<SearchIndex>> {
-    let generations = services.store.search_index_generations().await?;
-    let mut targets: Vec<SearchIndex> = if generations.is_empty() {
-        vec![search.clone()]
-    } else {
-        generations
-            .iter()
-            .map(|generation| search.at(generation))
-            .collect()
-    };
+    let mut targets: Vec<SearchIndex> = services
+        .store
+        .search_index_generations()
+        .await?
+        .iter()
+        .map(|generation| search.at(generation))
+        .collect();
     let found = search
         .message_indexes()
         .await
@@ -1999,9 +1996,7 @@ async fn search_index_targets(
     Ok(targets)
 }
 
-/// Check that the cluster answers for every index the purge will reach. The
-/// configured index is one of them once a generation is recorded only if it
-/// exists: its alias `{prefix}messages` then points at the recorded indexes.
+/// Check that the cluster answers for every index the purge will reach.
 async fn preflight_search_indexes(services: &Services, search: &SearchIndex) -> Result<()> {
     for index in search_index_targets(services, search).await? {
         index.preflight().await?;
@@ -4248,7 +4243,6 @@ mod postgres_tests {
             db.pool(),
             configured.generation_names(1),
             buzz_search::opensearch::MAPPING_VERSION as i32,
-            false,
         )
         .await
         .expect("record an index generation");
@@ -4450,7 +4444,6 @@ mod postgres_tests {
                 index_name: gen1_index,
             },
             4,
-            true,
         )
         .await
         .expect("register gen 1");

@@ -1057,7 +1057,6 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
                 write_alias: format!("{}-write", index.index_name()),
             },
             buzz_search::opensearch::MAPPING_VERSION as i32,
-            false,
         )
         .await
         .expect("record generation 1");
