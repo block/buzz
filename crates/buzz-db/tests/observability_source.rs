@@ -909,7 +909,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A raw `&mut Transaction` or `&mut PgConnection` parameter is not a route:
 /// nothing about its type says the transaction was admitted.
-const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
+const GUARDED_TABLE_WRITE_MARKERS: [&str; 15] = [
     "INSERT INTO events",
     "UPDATE events",
     "DELETE FROM events",
