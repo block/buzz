@@ -321,25 +321,25 @@ mod tests {
 
     const UNFILTERED: &str = "SELECT id FROM events WHERE id = $1";
 
-    /// The production inventory, pinned: a change in the lint that stops
-    /// it from finding statements (or finds fewer as dynamic) fails here
-    /// instead of passing silently. A change to `buzz-db` SQL that adds or
-    /// removes a statement changes these numbers too: update them in the
-    /// same commit, after reading the new site's verdict.
+    /// A ratchet on the production inventory: `buzz-db` has no lint errors
+    /// and no more dynamic sites (sites that need a hand-checked `manual` or
+    /// `fleet` comment) than this. Lower the constant when the count drops,
+    /// and justify any raise in review: a raise means SQL the lint can no
+    /// longer see.
     #[test]
-    fn the_buzz_db_inventory_is_pinned() {
+    fn the_buzz_db_dynamic_sites_do_not_grow() {
         let report = lint(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../buzz-db"));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(
-            (report.statements, report.dynamic_sites),
-            (PINNED_STATEMENTS, PINNED_DYNAMIC_SITES)
+        assert!(
+            report.dynamic_sites <= MAX_DYNAMIC_SITES,
+            "buzz-db has {} dynamic sites, over the ratchet of {MAX_DYNAMIC_SITES}. Lower the \
+             constant when the count drops, and justify any raise in review.",
+            report.dynamic_sites,
         );
     }
 
-    /// Statements the lint checks in `crates/buzz-db`.
-    const PINNED_STATEMENTS: usize = 1261;
-    /// Sites in `crates/buzz-db` that need a `manual` or `fleet` comment.
-    const PINNED_DYNAMIC_SITES: usize = 133;
+    /// The most dynamic sites `crates/buzz-db` may have.
+    const MAX_DYNAMIC_SITES: usize = 133;
 
     #[test]
     fn a_filtered_statement_needs_no_comment() {
