@@ -232,9 +232,9 @@ signature is what matters, not where it came from.
 
 ### Archive and deletion
 
-- The current list can't be deleted, and neither can a handoff list the
-  relay still serves. The relay rejects a kind:5 or kind:9005 that targets
-  either, so a reader that missed a handoff can always find it.
+- The current list can't be deleted, and neither can a handoff or upgrade
+  list the relay still serves. The relay rejects a kind:5 or kind:9005 that
+  targets one, so a reader that missed a change can always find it.
 - A decided request and its kind:9023 can't be deleted either. The relay
   rejects a kind:5 or kind:9005 that targets one, so the record of who asked
   and what the authority answered stays whole.
@@ -387,6 +387,11 @@ authority's. In both, the switch and the first signed list are the same
 event, so there's never a moment when the channel has an authority but no
 signed list.
 
+When the authority is the channel's creator, every list it signs MUST
+carry `membership_authority` naming its own key. A reader pinned to the
+creator counts only the creator's lists that name a key (step 0), so an
+untagged list would strand a new reader.
+
 ### Upgrade
 
 An owner of a channel without an authority can give it one. The owner
@@ -414,7 +419,12 @@ step, the relay:
 From then on the channel works like one created with that authority. Its
 first list from the authority has to be newer than the upgrade list. If the
 owner named another key, the owner's later lists are rejected like anyone
-else's.
+else's, and the relay keeps serving the upgrade list, as it does a handoff
+list, until it accepts a newer list from the owner that replaces it. A
+reader pinned to the creator finds the authority only through that list
+(step 0 of the [reader algorithm](#reader-algorithm)), and the list stays
+readable under the rule in [Who can read the list](#who-can-read-the-list),
+with the upgrade list in place of the current list.
 
 As with any authority's list, the relay doesn't enforce the channel's
 role limits on an upgrade list (a group's people-only rule, for example);
@@ -600,7 +610,7 @@ A list the relay never saw, or rejected, can still be `H`.
 | 22 | creator pin `X`, `H` from `K1` naming `none` | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` |
 | 23 | creator pin `X`, `H` from a live `K1` | newer list from `X` naming `K2` | set aside until `K1`'s chain ends; forever if `K1` never hands off |
 | 24 | creator pin `X`, nothing | two lists from `X`, seen together, naming `K1` and, newer, `K2` | the newer becomes `H`; pin moves to `K2`. Seen one at a time: `K1` first, example 23 applies; `K2` first, `K1` is older and ignored. Readers split only if `X` broke the MUST NOT: had `K1` handed off to `none`, a reader that fetches that list ends on `K2` (example 22) |
-| 25 | creator pin `X`, `H` is `X`'s upgrade naming `X` | newer list from `X` with no `membership_authority` | becomes `H`, grants (`X` is the authority) |
+| 25 | creator pin `X`, `H` is `X`'s upgrade naming `X` | newer list from `X` naming `X` | becomes `H`, grants (`X` is the authority) |
 | 26 | creator pin `X`, `H` from `X` as authority | newer list from `X` naming `K2` | becomes `H`, grants; pin moves to `K2` (a handoff) |
 | 27 | `A` = `K1`, `H` from `K1`; missed `K1`'s handoff to `K2`, `K2` has since published | asks for `K1`'s list, gets the handoff naming `K2`, then `K2`'s newer list | handoff becomes `H` and `A` = `K2` (step 4), then `K2`'s list becomes `H`, grants |
 
