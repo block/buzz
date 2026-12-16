@@ -254,15 +254,15 @@ pub async fn dispatch(cmd: OperatorCmd, credentials: &Credentials) -> Result<(),
             }
             // Printed before sending, so a lost response can be retried.
             eprintln!("command id: {id}");
-            print(
-                api.call(
+            let value = api
+                .call(
                     credentials,
                     &api.command(Some(id), Some("propose"))?,
                     Some(body),
                     id,
                 )
-                .await?,
-            )
+                .await?;
+            conclude_command(id, value)
         }
         OperatorSub::Approve { id } => {
             let url = api.command(Some(id), None)?;
@@ -271,15 +271,15 @@ pub async fn dispatch(cmd: OperatorCmd, credentials: &Credentials) -> Result<(),
             if command["kind"] == "channel_rename" {
                 body["event"] = rename_event(credentials, &command["intent"]).await?;
             }
-            print(
-                api.call(
+            let value = api
+                .call(
                     credentials,
                     &api.command(Some(id), Some("approve"))?,
                     Some(body),
                     id,
                 )
-                .await?,
-            )
+                .await?;
+            conclude_command(id, value)
         }
         OperatorSub::Cancel { id } => print(
             api.call(
@@ -571,6 +571,19 @@ async fn backfill(
     print(value)
 }
 
+/// Print a propose or approve answer. Executed is not successful: an
+/// executed `backfill_start` exits as its backfill answer would, nonzero
+/// with the diagnostic when the start failed.
+fn conclude_command(id: Uuid, value: Value) -> Result<(), CliError> {
+    let start = (value["status"] == "executed" && value["kind"] == "backfill_start")
+        .then(|| value["receipt"].clone());
+    print(value)?;
+    match start {
+        Some(receipt) => conclude_backfill(StatusCode::OK, &receipt, Some(id)),
+        None => Ok(()),
+    }
+}
+
 /// Accept a backfill answer, or report why it is not a clean one.
 fn conclude_backfill(
     status: StatusCode,
@@ -593,7 +606,12 @@ fn conclude_backfill(
             Some("reused") => Err(CliError::Conflict(format!(
                 "request_id {request_id} belongs to another actor, action or backfill; use a new --request-id"
             ))),
-            Some(outcome) => Err(CliError::Conflict(format!("outcome: {outcome}"))),
+            // The diagnostic is JSON-quoted, so relay text cannot drive the
+            // terminal.
+            Some(outcome) => Err(CliError::Conflict(match value["detail"].as_str() {
+                Some(detail) => format!("outcome: {outcome}: {}", Value::from(detail)),
+                None => format!("outcome: {outcome}"),
+            })),
             None => unreachable!("typed above"),
         };
     }
@@ -1414,6 +1432,30 @@ mod tests {
         for id in [".", "..", "../operators", "Example"] {
             assert!(origin.backfill(Some(id), None).is_err(), "{id}");
         }
+    }
+
+    #[test]
+    fn an_executed_backfill_start_command_fails_when_its_start_failed() {
+        let id = Uuid::new_v4();
+        let command = |outcome: &str| {
+            json!({
+                "id": id, "kind": "backfill_start", "status": "executed",
+                "receipt": { "requestId": id, "outcome": outcome, "detail": "capture\u{1b}[2J timed out" },
+            })
+        };
+        assert!(conclude_command(id, command("applied")).is_ok());
+        let Err(CliError::Conflict(message)) = conclude_command(id, command("failed")) else {
+            panic!("a failed start exits nonzero");
+        };
+        assert!(message.contains("outcome: failed"), "{message}");
+        assert!(
+            message.contains("timed out") && !message.contains('\u{1b}'),
+            "{message}"
+        );
+        let pending = json!({ "id": id, "kind": "backfill_start", "status": "pending" });
+        assert!(conclude_command(id, pending).is_ok());
+        let other = json!({ "id": id, "kind": "signer_mode", "status": "executed", "receipt": {} });
+        assert!(conclude_command(id, other).is_ok());
     }
 
     #[test]
