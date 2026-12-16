@@ -680,7 +680,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
   of the first page per coalesced read; later pages stay as they were until
-  the feed is reopened.
+  the feed is reopened. Until `since` names the mention rows that changed
+  (follow-up 10436-4), clients should not subscribe to the signal.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
 - At most 64 people tagged by one message, and 1,024 people per channel per
