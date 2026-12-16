@@ -465,8 +465,9 @@ outgoing authority finds it where it already looks. A tag naming the
 current authority changes nothing.
 
 When it accepts a handoff, as one atomic step, the relay applies the list,
-records the next authority (or none) and re-signs kind:39000, and from then
-on rejects every list from the outgoing key while it isn't the authority.
+records the next authority (or none) and re-signs kind:39000 (on a handoff
+to `none` it also signs its own kind:39002, as below), and from then on
+rejects every list from the outgoing key while it isn't the authority.
 It keeps serving the handoff list for as long as it keeps the channel,
 even after the next authority publishes, unless the outgoing key becomes
 the authority again and replaces it. That way a reader that missed a
@@ -481,7 +482,12 @@ place of the current list.
   new authority to decide.
 - **To `none`:** the channel becomes an ordinary channel, starting from the
   handoff list. The relay signs its kind:39002 again, each one newer than
-  the handoff list, and applies requests as it does elsewhere. Pending
+  the handoff list, and applies requests as it does elsewhere. Its first
+  one, with the handoff list's members and roles, is signed in the same
+  step as the handoff, so a client never has to treat the handoff list as
+  the membership. It's dated `max(now, handoff created_at + 1)`, so it can
+  be just past a handoff dated at the 10-minute limit, and clients accept
+  it. It carries no `membership_authority` and no `valid_until`. Pending
   requests are dropped as if withdrawn: the relay deletes them in the same
   step. Decided requests and their decisions stay, readable as before. An
   owner can upgrade the channel again later. A reader pinned to the creator
