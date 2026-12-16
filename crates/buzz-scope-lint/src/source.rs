@@ -95,6 +95,8 @@ pub struct Mention {
     pub item: String,
     /// The literal's text, or the path segment's identifier.
     pub text: String,
+    /// The mention is a name inside a `use` declaration, not a path in code.
+    pub import: bool,
 }
 
 impl Mention {
@@ -209,6 +211,7 @@ pub fn scan(lib: &Path) -> Scan {
         };
         let mut walker = Walker {
             file: file.clone(),
+            in_use: false,
             dirs: vec![dir],
             sites: Vec::new(),
             mentions: Vec::new(),
@@ -285,6 +288,8 @@ struct Range {
 
 struct Walker {
     file: PathBuf,
+    /// The walk is inside a `use` declaration.
+    in_use: bool,
     /// Directories that `mod x;` resolves against, innermost last.
     dirs: Vec<PathBuf>,
     sites: Vec<Site>,
@@ -406,6 +411,7 @@ impl Walker {
             line: span.start().line,
             item: self.items.last().cloned().unwrap_or_default(),
             text,
+            import: self.in_use,
         });
     }
 
@@ -1024,7 +1030,9 @@ impl<'ast> Visit<'ast> for Walker {
                 span.start().line,
             ));
         }
+        self.in_use = true;
         visit::visit_item_use(self, item);
+        self.in_use = false;
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
@@ -2070,12 +2078,36 @@ mod tests {
     }
 
     #[test]
+    fn a_mention_inside_a_use_declaration_is_marked_as_an_import() {
+        let tree = Tree::new(
+            "import",
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "use crate::store::moved::go;\n",
+                    "fn f() { go(); crate::store::moved::go(); }\n",
+                ),
+            )],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let lines: Vec<(usize, bool)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("moved"))
+            .map(|mention| (mention.line, mention.import))
+            .collect();
+        assert_eq!(lines, [(1, true), (2, false)]);
+    }
+
+    #[test]
     fn a_mention_names_whole_identifiers_only() {
         let mention = |text: &str| Mention {
             file: PathBuf::new(),
             line: 1,
             item: String::new(),
             text: text.to_owned(),
+            import: false,
         };
         assert!(mention("DELETE FROM moved WHERE").names("moved"));
         assert!(mention("\"moved\" =>").names("moved"));
