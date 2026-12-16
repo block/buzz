@@ -131,7 +131,7 @@ you need to lock it down.
 > buzz-relay
 > ```
 >
-> **In your working / CLI terminal** (for steps 4+ and the ACP harness):
+> **In your working / CLI terminal** (for steps 4+):
 > ```bash
 > export BUZZ_RELAY_URL=http://localhost:3030    # CLI target
 > # verify the relay on the overridden ports:
@@ -341,6 +341,7 @@ out of the box with `just setup` or `just relay`. Common overrides:
 | `BUZZ_DRAIN_JITTER_MS`          | `0` (off)                   | Per-connection upper bound, in ms, for the random delay before each live WebSocket gets its `1012 Service Restart` close on graceful shutdown. `0` closes every socket at once (the previous behavior). A positive value spreads closes uniformly over `[1, value]` ms to avoid a reconnect thundering herd on rolling deploys. Values above `20000` are capped to `20000` (`MAX_DRAIN_JITTER_MS`) to leave close-frame delivery headroom under the relay's 30s hard-drain timeout. Empty or whitespace-only is treated as unset (off); a non-integer fails startup loudly. |
 | `BUZZ_AUDIT_ENABLED`            | `true`                      | Tamper-evident event/media audit log. Set `false`/`0`/`off` to skip its DB pool and writes. Does not disable the separate moderation audit trail. |
 | `BUZZ_GROUPS_ENABLED`           | `true`                      | Group creation (`channel_type = group`, NOSTR.md Groups). Set `false` to refuse group creates and leave `buzz-groups` out of NIP-11; existing groups keep every group rule. |
+| `BUZZ_MENTIONABLE_GROUPS`       | `false`                     | Mentionable groups (NOSTR.md Groups). Set `true` to let owners and admins turn a group's `mentionable` on. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS`  | `any`                       | `owner` turns on owner-only agent mentions: only runs the owner or a timer started can direct agents. Any value other than `any` or `owner` fails startup. See [docs/operator-workflow-agent-mentions.md](docs/operator-workflow-agent-mentions.md). |
 | `BUZZ_AUTO_MIGRATE`             | `false`                     | Opt in with `true`/`1`/`yes`/`on` to run embedded SQLx migrations on relay startup |
 | `RELAY_OWNER_PUBKEY`              | unset                       | Bootstrapped as `owner` in `relay_members` at first start |
@@ -368,7 +369,4 @@ CLI-side, only two matter for testing:
 | `auth_error: BUZZ_AUTH_TAG verification failed … signature verification failed` | A stale `BUZZ_AUTH_TAG` inherited from a parent shell. The local dev relay rejects it. | `unset BUZZ_AUTH_TAG` (see the scrub block in step 1) |
 | `auth-required: verification failed` on a closed relay | NIP-OA attestation needed | Set `BUZZ_AUTH_TAG` to the owner-issued JSON, or relax `BUZZ_REQUIRE_RELAY_MEMBERSHIP` |
 | `channels list` empty after `channels create` | The CLI doesn't echo the channel UUID; use the filter shown in step 4 | Or `POST /query` with `{"kinds":[39002]}` |
-| ACP agent ignores all events | `BUZZ_ACP_RESPOND_TO=owner-only` (default) with no owner configured | Set `BUZZ_ACP_RESPOND_TO=anyone` for testing |
-| ACP logs `discovered 0 channel(s)` / `no channel subscriptions resolved` | Agent identity isn't a member of any channel | `buzz channels add-member --channel "$CHANNEL" --pubkey "$AGENT_PUBKEY" --role member` from another identity |
-| `GOOSE_MODE` warning, agent hangs | Not set | `export GOOSE_MODE=auto` |
 | Tests pass locally but CI fails | Forgot to run `just ci` | `just ci` runs the gate (fmt, clippy, unit tests, web build) |

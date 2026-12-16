@@ -5,6 +5,9 @@ pub mod admin_action_worker;
 #[cfg(test)]
 mod admin_adds_postgres_tests;
 pub mod admin_outbox_worker;
+mod agent_grant;
+#[cfg(test)]
+mod agent_grant_postgres_tests;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
 #[cfg(test)]
@@ -18,6 +21,8 @@ pub mod close;
 pub mod coalesced_refresh;
 /// Command executor — transactional processing for command kinds.
 pub mod command_executor;
+#[cfg(test)]
+mod community_grants_postgres_tests;
 /// Relay-operator community provisioning HTTP support.
 pub mod community_provisioning;
 /// NIP-45 COUNT handler.
@@ -49,6 +54,8 @@ pub(crate) mod group_state_postgres_tests;
 pub(crate) mod groups;
 #[cfg(test)]
 mod groups_postgres_tests;
+#[cfg(test)]
+mod home_id_h_tag_postgres_tests;
 /// NIP-IA identity archive request handler (kinds 9035–9036).
 pub mod identity_archive;
 /// imeta tag validation helpers.
@@ -59,6 +66,8 @@ pub mod ingest;
 pub mod media_access;
 #[cfg(test)]
 mod membership_notice_postgres_tests;
+#[cfg(test)]
+mod mentionable_groups_postgres_tests;
 /// Community moderation authorization seam (capability helper).
 pub mod moderation_authz;
 /// Community moderation command handler (kinds 9040–9044).
@@ -84,6 +93,10 @@ pub mod push_lease;
 mod put_user_postgres_tests;
 /// NIP-43 relay membership admin command handler (kinds 9030–9032).
 pub mod relay_admin;
+/// NIP-ER due-time delivery of reminders: the due-item worker and the shared delivery.
+pub mod reminder_delivery;
+#[cfg(test)]
+mod reminder_delivery_postgres_tests;
 #[cfg(test)]
 mod remove_user_postgres_tests;
 /// NIP-56 report (kind:1984) validation + moderation queue persistence.

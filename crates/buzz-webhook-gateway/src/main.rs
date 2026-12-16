@@ -124,7 +124,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use buzz_webhook_gateway::management::user::UserManagement;
         Some(Arc::new(
             UserManagement::new(c.management_origins, c.relay_scheme, signer)?
-                .with_auth_scheme(c.relay_auth_scheme),
+                .with_auth_scheme(c.relay_auth_scheme)
+                .with_shared_sources(c.shared_sources),
         ))
     };
     let state = AppState {
@@ -135,7 +136,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_body_bytes: c.max_body_bytes,
             concurrency: c.intake_concurrency,
             timeout: std::time::Duration::from_millis(c.intake_timeout_ms),
-            max_secrets: c.intake_max_secrets,
             timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
         },
         rate_limiter: Arc::new(RateLimiter::new(c.rate_limit_per_minute)),
@@ -143,6 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         draining: draining.clone(),
         public_scheme: c.public_scheme,
         public_host: c.public_host.map(Arc::from),
+        provider_hosts: Arc::new(c.provider_hosts),
     };
     let public = router(state.clone());
     let private = private_router(state, metrics_handle);

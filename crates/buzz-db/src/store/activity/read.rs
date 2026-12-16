@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{fill, model::*};
+use super::{attention::earns_attention_sql, fill, model::*};
 use crate::{
     observability,
     store::{channel::legacy_channel_type_sql, personal_read::ELIGIBLE_KINDS},
@@ -40,12 +40,33 @@ fn unread_mentions_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
-        AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns}
     LIMIT $18
 ) unread"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
+
+/// The read anchor of a conversation or thread row, from its frontier `f`
+/// (absent for a conversation never marked) and the account's start `$4`.
+/// Everything that arrived after the position `read_through_at` (before it is
+/// rounded down to seconds) is unread, as `unread` computes. Below the floor
+/// the stored anchor no longer bounds what is read, so it is left out. "Mark
+/// unread from here" is shown only while the position is still the one it
+/// set, with no anchor: a relay build that does not know the columns moves the
+/// position without touching them, so the position is what proves them
+/// current. One exception is accepted: such a build's rewind to another
+/// message with the same arrival stamp leaves the same position, and the row
+/// names the earlier one. Messages that share a stamp are read and unread
+/// together.
+const ANCHOR_COLUMNS: &str = "true AS anchored, \
+    GREATEST(f.through_timestamp, $4::timestamptz) AS read_through_at, \
+    CASE WHEN f.through_timestamp >= $4::timestamptz THEN f.through_message_id END \
+        AS read_through_id, \
+    CASE WHEN f.through_timestamp >= $4::timestamptz AND f.through_message_id IS NULL \
+        AND f.through_timestamp = f.unread_from_at \
+        THEN f.unread_from_message_id END AS unread_from_id";
 
 // scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f binds community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
@@ -67,7 +88,7 @@ fn conversations_sql() -> String {
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                             COALESCE($4::timestamptz, 'infinity')))) AS unread,
-                COALESCE(f.state, 'default') AS state
+                COALESCE(f.state, 'default') AS state, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
@@ -83,6 +104,7 @@ fn conversations_sql() -> String {
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        anchor = ANCHOR_COLUMNS,
     )
 }
 
@@ -102,7 +124,7 @@ fn threads_sql() -> String {
                 AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
                     GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                         COALESCE($4::timestamptz, 'infinity')))) AS unread,
-        f.state
+        f.state, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -117,6 +139,7 @@ fn threads_sql() -> String {
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        anchor = ANCHOR_COLUMNS,
     )
 }
 
@@ -137,7 +160,9 @@ fn mentions_sql() -> String {
         e.created_at AS preview_created_at, left(e.content, $9) AS preview_text,
         m.read_at IS NULL AND m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
             COALESCE($4::timestamptz, 'infinity')) AS unread,
-        COALESCE(f.state, 'default') AS state
+        COALESCE(f.state, 'default') AS state, false AS anchored,
+        NULL::timestamptz AS read_through_at, NULL::bytea AS read_through_id,
+        NULL::bytea AS unread_from_id
     FROM (
         SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
@@ -154,6 +179,7 @@ fn mentions_sql() -> String {
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
         AND e.id = m.event_id AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND {earns}
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE NOT $11 OR (m.read_at IS NULL
@@ -161,6 +187,7 @@ fn mentions_sql() -> String {
             COALESCE($4::timestamptz, 'infinity')))
     ORDER BY m.received_at DESC, m.event_id LIMIT $12"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
@@ -394,6 +421,22 @@ fn row(row: &PgRow) -> Result<Row> {
         "muted" => "muted",
         _ => "default",
     };
+    let anchor = if row.try_get("anchored")? {
+        Some(Anchor {
+            read_through: row
+                .try_get::<Option<DateTime<Utc>>, _>("read_through_at")?
+                .map(|at| -> Result<ReadThrough> {
+                    Ok(ReadThrough {
+                        id: hex("read_through_id")?,
+                        at: at.timestamp(),
+                    })
+                })
+                .transpose()?,
+            unread_from: hex("unread_from_id")?,
+        })
+    } else {
+        None
+    };
     Ok(Row {
         kind,
         id: row.try_get("id")?,
@@ -403,6 +446,7 @@ fn row(row: &PgRow) -> Result<Row> {
         preview,
         unread: row.try_get("unread")?,
         state,
+        anchor,
         sort_at: sort_at.timestamp_micros(),
     })
 }

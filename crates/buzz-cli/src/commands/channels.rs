@@ -57,6 +57,7 @@ impl ChannelSummary {
             ..Self::default()
         };
         let mut seen_type = false;
+        let mut seen_creator = false;
         let tags = event.get("tags").and_then(|t| t.as_array());
         for tag in tags.into_iter().flatten().filter_map(|t| t.as_array()) {
             let key = tag.first().and_then(|v| v.as_str()).unwrap_or("");
@@ -65,12 +66,15 @@ impl ChannelSummary {
                 "d" => summary.channel_id = val.unwrap_or_default().to_string(),
                 "name" => summary.name = val.map(str::to_string),
                 // The first `t` is the channel type, as in buzz-core's
-                // `channel_type_from_group_state_tags`; later `t` tags are labels.
+                // `channel_type_from_group_state_tags`; the `t` tags after it
+                // and before `P` are labels (NIP-CL identity tags). A `t` after
+                // `P`, such as a mentionable group's discovery tag, is not.
                 "t" if !seen_type => {
                     seen_type = true;
                     summary.channel_type = val.map(str::to_string);
                 }
-                "t" => summary.labels.extend(val.map(str::to_string)),
+                "t" if !seen_creator => summary.labels.extend(val.map(str::to_string)),
+                "P" => seen_creator = true,
                 // NIP-29 marks private channels; Buzz adds `public` for open ones.
                 // The presence of either tag is the source of truth; tag value is unused.
                 "private" => summary.visibility = Some("private".to_string()),
@@ -2491,6 +2495,22 @@ mod tests {
         let s = ChannelSummary::from_event(&ev);
         assert_eq!(s.channel_type.as_deref(), Some("forum"));
         assert_eq!(s.labels, vec!["workspace".to_string()]);
+    }
+
+    /// A mentionable group's discovery tag follows `P`, so it is no label.
+    #[test]
+    fn from_event_reads_no_label_after_the_creator() {
+        let ev = event(json!([
+            ["d", "11111111-1111-1111-1111-111111111111"],
+            ["name", "design"],
+            ["t", "group"],
+            ["t", "team"],
+            ["P", "ab".repeat(32)],
+            ["t", "mentionable"],
+        ]));
+        let s = ChannelSummary::from_event(&ev);
+        assert_eq!(s.channel_type.as_deref(), Some("group"));
+        assert_eq!(s.labels, vec!["team".to_string()]);
     }
 
     /// The channel identity tags the relay signs for a real Solo chat.

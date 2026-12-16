@@ -2,7 +2,7 @@
 use crate::config::RelayScheme;
 use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
-use crate::store::Store;
+use crate::store::{Provider, Store};
 use axum::{
     extract::{MatchedPath, Request, State},
     http::StatusCode,
@@ -13,6 +13,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -38,11 +39,21 @@ pub struct AppState {
     pub public_scheme: RelayScheme,
     /// Configured public intake hostname.
     pub public_host: Option<Arc<str>>,
+    /// Provider-specific public intake hostnames.
+    pub provider_hosts: Arc<HashMap<String, String>>,
 }
 
 impl AppState {
-    pub(crate) fn delivery_host<'a>(&'a self, community_host: &'a str) -> &'a str {
-        self.public_host.as_deref().unwrap_or(community_host)
+    pub(crate) fn delivery_host<'a>(
+        &'a self,
+        provider: Provider,
+        community_host: &'a str,
+    ) -> &'a str {
+        self.provider_hosts
+            .get(provider.as_str())
+            .map(String::as_str)
+            .or(self.public_host.as_deref())
+            .unwrap_or(community_host)
     }
 }
 
@@ -55,8 +66,6 @@ pub struct IntakeLimits {
     pub concurrency: usize,
     /// Deadline for the complete intake request.
     pub timeout: Duration,
-    /// Maximum number of secrets accepted for verification.
-    pub max_secrets: usize,
     /// Window for provider timestamps where the provider supplies one.
     pub timestamp_tolerance_seconds: i64,
 }
@@ -209,7 +218,6 @@ mod tests {
                 max_body_bytes: 1024,
                 concurrency: 32,
                 timeout: std::time::Duration::from_secs(10),
-                max_secrets: 8,
                 timestamp_tolerance_seconds: 30,
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),
@@ -217,6 +225,7 @@ mod tests {
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
             public_host: None,
+            provider_hosts: Default::default(),
         };
         let public = router(state.clone());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -262,7 +271,6 @@ mod tests {
                 max_body_bytes: 1024,
                 concurrency: 32,
                 timeout: std::time::Duration::from_secs(10),
-                max_secrets: 8,
                 timestamp_tolerance_seconds: 30,
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),
@@ -270,6 +278,7 @@ mod tests {
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
             public_host: None,
+            provider_hosts: Default::default(),
         }
     }
 
@@ -337,9 +346,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (_connection, _) = listener.accept().await.unwrap();
             let _ = accepted_tx.send(());
+            let (_second_connection, _) = listener.accept().await.unwrap();
+            let _ = recovered_tx.send(());
             std::future::pending::<()>().await;
         });
         let pool = PgPoolOptions::new()
@@ -362,7 +374,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_millis(50), public.oneshot(saturated))
+            tokio::time::timeout(Duration::from_millis(50), public.clone().oneshot(saturated))
                 .await
                 .unwrap()
                 .unwrap()
@@ -379,11 +391,24 @@ mod tests {
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        // Once the timed-out request is dropped, another request can reach the store.
+        let recovered = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
+            .body(Body::empty())
+            .unwrap();
+        let recovered = tokio::spawn(public.oneshot(recovered));
+        tokio::time::timeout(Duration::from_secs(1), recovered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered.await.unwrap().unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         server.abort();
     }
 
     #[tokio::test]
-    async fn streaming_body_limit_and_fixed_host_reject_before_store_lookup() {
+    async fn streaming_body_limit_rejects_before_store_lookup() {
         use futures_util::stream;
         use std::convert::Infallible;
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
@@ -403,14 +428,6 @@ mod tests {
         assert_eq!(
             public.clone().oneshot(req).await.unwrap().status(),
             StatusCode::PAYLOAD_TOO_LARGE
-        );
-        let req = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
-            .header("host", "wrong.example.org")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            public.oneshot(req).await.unwrap().status(),
-            StatusCode::NOT_FOUND
         );
     }
 }

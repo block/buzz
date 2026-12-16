@@ -42,6 +42,11 @@ hostname, such as `hooks.example.org`, and route webhook POSTs there to the
 gateway. Intake requires that Host, and the owner API advertises it in
 `delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
 setting is absent, intake and delivery URLs use the integration's community host.
+Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
+`{"internal":"internal-hooks.example.org"}` to override the hostname for a
+provider (`github`, `pagerduty`, or `internal`). That provider's integrations
+accept deliveries only on its override; other providers continue to use the
+shared hostname or community host. Route each configured hostname to the gateway.
 
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
@@ -116,6 +121,25 @@ Each registration binds the source agent’s `agent_pubkey` to the individual’
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
 
+An agent that no individual owns, such as one run for a whole team, can be
+registered by an operator-listed admin. Set `BUZZ_WEBHOOK_SHARED_SOURCES` to a JSON
+map from community relay hosts, as they appear in `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS`,
+to the shared agents and the admins allowed to register them, for example
+`{"community.example.org":{"agents":["<agent hex or npub>"],"admins":["<admin hex or npub>"]}}`.
+The agent must still sign its current profile with `["t","buzz:integration-source"]`,
+but the profile needs no `auth` tag. A shared agent gets one registration in
+total, because each agent binds to a single integration, so the gateway refuses
+to start if the setting lists an agent under more than one host. The admin who
+creates the registration is recorded as its owner, so only that admin can list,
+edit or delete it, and another listed admin's create gets a 409. If that admin is
+removed from the setting, any admin still listed for the agent can edit, rotate or
+delete the registration, and an edit makes them its recorded owner. The
+registration doesn't appear in their list until then, so they take its id from the
+webhook URL, `/v1/webhooks/<id>`. Deliveries continue until the registration is
+deleted. If the agent's profile also has an `auth` tag, its NIP-OA owner can take
+the registration over from an admin, but not the other way round. This allowlist
+is a stopgap until the gateway can check the agent's admins on the relay.
+
 For custody-backed relays behind an encrypted private transport, set
 `BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
 `relay.internal.example.org:80`. The gateway uses plaintext WebSockets to
@@ -127,9 +151,8 @@ The public intake route has a per-process fail-fast limit on requests doing
 store work (`BUZZ_WEBHOOK_INTAKE_CONCURRENCY`, default 32, maximum 1024), taken
 once the body is read so a slow upload holds no slot, and a whole-request deadline
 (`BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS`, default 10000, range 1000–120000).
-Saturation and deadline expiry return HTTP 503 so senders can retry. `BUZZ_WEBHOOK_INTAKE_MAX_SECRETS` limits eligible verification keys (default 8,
-maximum 128); overflow fails closed with 503 and an operator error log. Confirm
-the required key rotation overlap and sender retry budgets before deployment.
+Saturation and deadline expiry return HTTP 503 so senders can retry. Confirm
+sender retry budgets before deployment.
 
 ## Run it locally
 
@@ -522,8 +545,14 @@ under `payload`, for example `payload.result`. The gateway sets `event.type` to
 
 ## Limits
 
-- **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
-  channel memberships; reaching the limit prevents subscription sync.
+- **Channel-owned subscriptions** page through 1,000 memberships at a time.
+  When the first page is full, the gateway repeats the scan using the relay's
+  `until` and `before_id` cursors. It retries if the two channel sets differ.
+  Each live rule watch covers up to 250 channels. A shared custodian socket
+  reserves one of its 64 slots for membership changes and one for delivery
+  checks and recovery. That leaves 62 rule watches for **15,500 channels**.
+  Above this limit, the gateway retries the entire sync and keeps channel-owned
+  rules unavailable for that identity until its membership count drops.
 
 - **Local-key mode** uses one identity and sends NIP-98 proofs on relay HTTP
   requests. Communities enforcing NIP-FI require the remote signer with agent assertions.

@@ -97,11 +97,6 @@ async fn receive(
     Extension(permits): Extension<Arc<Semaphore>>,
     body: Bytes,
 ) -> Response {
-    if let Some(host) = state.public_host.as_deref() {
-        if request_host(&headers).as_deref() != Some(host) {
-            return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
-        }
-    }
     // Held for the store work below, not the body read that preceded it.
     let Ok(_permit) = permits.try_acquire() else {
         return reply(
@@ -122,7 +117,9 @@ async fn receive(
             )
         }
     };
-    if request_host(&headers).as_deref() != Some(state.delivery_host(&integration.community_host)) {
+    if request_host(&headers).as_deref()
+        != Some(state.delivery_host(integration.provider, &integration.community_host))
+    {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
     if integration.disabled_at.is_some() {
@@ -133,11 +130,7 @@ async fn receive(
         );
     }
     let adapter = adapter(integration.provider);
-    let sealed = match state
-        .store
-        .intake_verifying_secrets(integration_id, now, state.intake.max_secrets + 1)
-        .await
-    {
+    let sealed = match state.store.verifying_secrets(integration_id, now).await {
         Ok(sealed) => sealed,
         Err(_) => {
             return reply(
@@ -147,14 +140,6 @@ async fn receive(
             )
         }
     };
-    if sealed.len() > state.intake.max_secrets {
-        tracing::error!(%integration_id, "too many eligible verification secrets");
-        return reply(
-            IntakeOutcome::Unavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-        );
-    }
     if sealed.is_empty() {
         return reply(
             IntakeOutcome::PendingSecret,
@@ -281,6 +266,15 @@ mod tests {
     }
 
     async fn fixture(provider: Provider, per_minute: u32) -> Fixture {
+        fixture_with_hosts(provider, per_minute, None, Default::default()).await
+    }
+
+    async fn fixture_with_hosts(
+        provider: Provider,
+        per_minute: u32,
+        public_host: Option<Arc<str>>,
+        provider_hosts: std::collections::HashMap<String, String>,
+    ) -> Fixture {
         let store = Arc::new(MemoryStore::default());
         let secrets =
             Arc::new(SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap());
@@ -311,14 +305,14 @@ mod tests {
                 max_body_bytes: 1024,
                 concurrency: 32,
                 timeout: std::time::Duration::from_secs(10),
-                max_secrets: 8,
                 timestamp_tolerance_seconds: 300,
             },
             rate_limiter: Arc::new(RateLimiter::new(per_minute)),
             now: Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: crate::config::RelayScheme::Https,
-            public_host: None,
+            public_host,
+            provider_hosts: Arc::new(provider_hosts),
         };
         let public = crate::http::router(state);
         Fixture { public, store, id }
@@ -376,6 +370,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_host_is_required_only_for_its_provider() {
+        for (provider, accepted, rejected) in [
+            (
+                Provider::Internal,
+                "internal-hooks.example.org",
+                "hooks.example.org",
+            ),
+            (
+                Provider::Github,
+                "hooks.example.org",
+                "internal-hooks.example.org",
+            ),
+        ] {
+            let fx = fixture_with_hosts(
+                provider,
+                100,
+                Some(Arc::from("hooks.example.org")),
+                [("internal".into(), "internal-hooks.example.org".into())].into(),
+            )
+            .await;
+            // No secret is installed: CONFLICT proves the request passed the host check.
+            assert_eq!(
+                deliver(&fx, accepted, b"secret", "d1", b"{}").await.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                deliver(&fx, rejected, b"secret", "d1", b"{}").await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn verified_deliveries_are_queued_once_and_stored_byte_for_byte() {
         let fx = fixture(Provider::Github, 100).await;
         let body = br#"{"action":"opened","pull_request":{"number":7}}"#;
@@ -401,27 +428,6 @@ mod tests {
         assert_eq!(stored.delivery.body, body.to_vec());
         assert_eq!(stored.delivery.event_type, "pull_request.opened");
         assert_eq!(stored.next_attempt_at, Some(stored.delivery.received_at));
-    }
-
-    #[tokio::test]
-    async fn verification_secret_ceiling_fails_closed_and_allows_grace_keys() {
-        let fx = fixture(Provider::Github, 100).await;
-        let body = br#"{"action":"opened","pull_request":{"number":7}}"#;
-        for revision in 2..=9 {
-            set_secret(&fx, revision, format!("key-{revision}").as_bytes(), 3600).await;
-        }
-        assert_eq!(
-            deliver(&fx, HOST_NAME, b"key-2", "before-overflow", body)
-                .await
-                .0,
-            StatusCode::ACCEPTED
-        );
-        set_secret(&fx, 10, b"key-10", 3600).await;
-        assert_eq!(
-            deliver(&fx, HOST_NAME, b"key-10", "overflow", body).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert!(fx.store.delivery(fx.id, "overflow").is_none());
     }
 
     #[tokio::test]

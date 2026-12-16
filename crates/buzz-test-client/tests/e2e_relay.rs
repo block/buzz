@@ -582,6 +582,62 @@ async fn test_send_event_and_receive_via_subscription() {
     client_b.disconnect().await.expect("disconnect B");
 }
 
+/// A live subscription naming the relay's full explicit-channel cap still
+/// delivers events from a channel it names.
+#[tokio::test]
+#[ignore]
+async fn test_live_subscription_at_channel_cap_delivers_named_channel() {
+    let url = relay_url();
+    let kind: u16 = 9;
+
+    let keys_a = Keys::generate();
+    let keys_b = Keys::generate();
+    let named = create_test_channel(&keys_a).await;
+
+    // One real channel among 2047 fixed IDs that don't exist.
+    let mut channels: Vec<String> = (1..=2047).map(|n| Uuid::from_u128(n).to_string()).collect();
+    channels.push(named.clone());
+
+    let mut client_a = BuzzTestClient::connect(&url, &keys_a)
+        .await
+        .expect("client A connect");
+    let sid = sub_id("channel-cap");
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), channels)
+        .limit(0);
+    client_a
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("client A subscribe");
+    client_a
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("client A EOSE");
+
+    let mut client_b = BuzzTestClient::connect(&url, &keys_b)
+        .await
+        .expect("client B connect");
+    let content = format!("named channel at {}", Uuid::new_v4());
+    let ok = client_b
+        .send_text_message(&keys_b, &named, &content, kind)
+        .await
+        .expect("client B send to named channel");
+    assert!(ok.accepted, "relay rejected event: {}", ok.message);
+
+    match client_a
+        .recv_event(Duration::from_secs(5))
+        .await
+        .expect("client A recv")
+    {
+        RelayMessage::Event { event, .. } => assert_eq!(event.content, content),
+        other => panic!("Expected Event, got {other:?}"),
+    }
+
+    client_a.disconnect().await.expect("disconnect A");
+    client_b.disconnect().await.expect("disconnect B");
+}
+
 /// Live events keep a subscription id that needs JSON escaping.
 #[tokio::test]
 #[ignore]
@@ -5111,7 +5167,9 @@ async fn read_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> Vec<nost
     events
 }
 
-/// What one COUNT returns to `keys`, or zero when the relay refuses it.
+/// What one COUNT returns to `keys`, or zero when the relay refuses it as
+/// restricted. Any other CLOSED, a database error say, fails the test, so it
+/// cannot pass for a zero count.
 async fn count_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> u64 {
     let mut ws = BuzzTestClient::connect(url, keys).await.expect("connect");
     let sid = sub_id("writer-count");
@@ -5125,8 +5183,15 @@ async fn count_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> u64 {
                 count,
             } if subscription_id == sid => break count,
             RelayMessage::Closed {
-                subscription_id, ..
-            } if subscription_id == sid => break 0,
+                subscription_id,
+                message,
+            } if subscription_id == sid => {
+                assert!(
+                    message.starts_with("restricted:"),
+                    "COUNT closed for another reason: {message}"
+                );
+                break 0;
+            }
             _ => {}
         }
     };
@@ -5436,6 +5501,47 @@ async fn test_nip29_writer_role_wire_private_channel() {
         );
     }
 
+    // A writer may count its own entry in the member list, and nothing more,
+    // so an integration can check its membership before it posts. The list
+    // itself stays unreadable, and so does anyone else's entry.
+    let d = SingleLetterTag::lowercase(Alphabet::D);
+    let p = SingleLetterTag::lowercase(Alphabet::P);
+    let own_entry = |keys: &Keys| {
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .custom_tag(d, channel_id.as_str())
+            .custom_tag(p, keys.public_key().to_hex())
+    };
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry(&writer)).await,
+        1,
+        "a writer counts its own entry over COUNT"
+    );
+    let body = serde_json::json!([own_entry(&writer)]).to_string();
+    let response = invite_post(&writer, "/count", &body).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let counted: serde_json::Value = response.json().await.expect("count body");
+    assert_eq!(
+        counted["count"], 1,
+        "a writer counts its own entry over /count"
+    );
+    assert!(
+        read_filter_lenient(&url, &writer, own_entry(&writer))
+            .await
+            .is_empty(),
+        "a writer still cannot read its own entry"
+    );
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry(&member)).await,
+        0,
+        "a writer cannot count someone else's entry"
+    );
+    assert_eq!(
+        count_filter_lenient(&url, &other, own_entry(&other)).await,
+        0,
+        "a non-member counts no entry of its own"
+    );
+
     // Live fan-out: a writer receives nothing the channel says afterwards.
     // Demoting a member closes its open subscription.
     let demoted = Keys::generate();
@@ -5572,6 +5678,18 @@ async fn test_nip29_writer_role_wire_private_channel() {
     );
     let (accepted, _) = post_ws(&url, &channel_id, &writer, "after leaving").await;
     assert!(!accepted, "a writer that left must not post");
+    let own_entry = Filter::new()
+        .kind(Kind::Custom(39002))
+        .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id.as_str())
+        .custom_tag(
+            SingleLetterTag::lowercase(Alphabet::P),
+            writer.public_key().to_hex(),
+        );
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry).await,
+        0,
+        "a writer that left no longer counts its own entry"
+    );
 }
 
 /// In an open channel a writer reads what any non-member reads and keeps the
