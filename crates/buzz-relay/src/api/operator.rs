@@ -205,7 +205,7 @@ fn verify_registration_proof(
 /// A signer whose request passed deployment operator authentication and authorization.
 pub(crate) struct AuthorizedOperator {
     pubkey: nostr::PublicKey,
-    /// A service operator (kgoose), admitted only by
+    /// A service operator, admitted only by
     /// [`authorize_service_capable_request`]; never an explicit operator.
     service: bool,
 }
@@ -252,9 +252,9 @@ pub(crate) async fn authorize_operator_request(
 }
 
 /// [`authorize_operator_request`] that also admits a service operator
-/// (kgoose), for the routes its role covers: reads, create-only
-/// provisioning, archive and unarchive, deletion intake, owner- or
-/// admin-mediated invites and member writes, and expected-owner transfer.
+/// for the routes its role covers: reads, create-only provisioning, archive
+/// and unarchive, deletion intake, owner- or admin-mediated invites, and
+/// expected-owner transfer.
 pub(crate) async fn authorize_service_capable_request(
     state: &Arc<AppState>,
     slot: &AccessSlot,
