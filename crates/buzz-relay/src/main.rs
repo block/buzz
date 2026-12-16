@@ -1069,7 +1069,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // post-commit emission left missing, for channels created in the last
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
-    // race on one channel are fenced by its replacement locks.
+    // race on one channel are fenced by its replacement locks. A second pass
+    // over every channel, whatever its age, republishes a kind:39000 signed
+    // before NIP-MA's `community` tag existed.
     let discovery_lookback_hours =
         process_setting(&env, &settings::DISCOVERY_REPAIR_LOOKBACK_HOURS);
     info!(
@@ -1087,6 +1089,22 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 )
                 .await;
             log_discovery_repair_result(discovery_lookback_hours, result);
+            // Then the channels whose kind:39000 predates NIP-MA's `community`
+            // tag, whatever their age: no recent change re-signed them.
+            match buzz_relay::handlers::discovery_repair::reconcile_untagged_channel_metadata(
+                &repair_state,
+            )
+            .await
+            {
+                Ok(summary) => info!(
+                    count = summary.repaired,
+                    failed = summary.failed,
+                    "channel metadata community tag startup repair finished"
+                ),
+                Err(error) => {
+                    warn!(%error, "channel metadata community tag startup repair failed")
+                }
+            }
         });
     } else {
         log_discovery_repair_result(discovery_lookback_hours, Ok(Default::default()));

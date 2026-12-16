@@ -258,7 +258,7 @@ Read once at startup.
 | `BUZZ_POOL_METRICS_INTERVAL_SECS` | `10` | Database pool metrics interval. |
 | `BUZZ_USAGE_METRICS_INTERVAL_SECS` | `300` | Usage metrics interval. |
 | `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS` | `not set` | Usage metrics idle timeout; defaults from the interval. |
-| `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` | `72` | Missing channel discovery repair lookback at startup; 0 disables. |
+| `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` | `72` | Missing channel discovery repair lookback at startup; 0 disables. A second startup pass over every channel adds the `community` tag (NIP-MA) to older kind:39000 events; 0 disables it too. |
 | `BUZZ_STORAGE_METRICS` | `snapshot` | Storage metrics reader: on unless off. |
 | `RUST_LOG` | `not set` | Log filter. |
 | `BUZZ_OTEL_FILTER` | `not set` | Trace export filter. |

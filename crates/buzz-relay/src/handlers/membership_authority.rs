@@ -10,7 +10,11 @@
 
 use buzz_core::channel::ChannelType;
 use buzz_core::membership_authority::{is_lower_hex_key, MEMBERSHIP_AUTHORITY_TAG};
+use buzz_core::TenantContext;
 use nostr::{Event, PublicKey};
+
+use super::ingest::IngestError;
+use crate::state::AppState;
 
 /// Refusal for a kind:9007 that names an authority and also names members.
 pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership authority starts with \
@@ -105,6 +109,39 @@ pub(crate) fn create_authority(
         return Err(CREATE_WITH_MEMBERS);
     }
     Ok(Some(authority.to_bytes().to_vec()))
+}
+
+/// The refusal of a channel that would name a membership authority while the
+/// community still has kind:39000 metadata without its `community` tag. A
+/// replica of an older release can keep writing such rows until it drains, so
+/// the relay checks at the moment of creation rather than trusting a repair
+/// that reported clean earlier.
+pub(crate) const METADATA_NOT_REPAIRED: &str = buzz_db::group_discovery::METADATA_NOT_REPAIRED;
+
+/// Refuse to create a channel with a membership authority (the caller has
+/// parsed one) while any live channel of the community has a kind:39000
+/// without the `community` tag. One indexed existence read, made only for a
+/// create that names an authority, never for an ordinary request.
+pub(crate) async fn require_repaired_metadata(
+    tenant: &TenantContext,
+    state: &AppState,
+) -> Result<(), IngestError> {
+    let untagged = state
+        .db
+        .community_has_untagged_group_metadata(
+            buzz_db::Scope::Community(tenant.community()),
+            state.relay_keypair.public_key().as_bytes(),
+        )
+        .await
+        .map_err(|error| {
+            IngestError::Internal(format!("error: metadata check failed: {}", error.kind()))
+        })?;
+    if untagged {
+        return Err(IngestError::Rejected(format!(
+            "error: {METADATA_NOT_REPAIRED}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
