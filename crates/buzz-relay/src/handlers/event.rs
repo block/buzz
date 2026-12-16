@@ -288,6 +288,32 @@ async fn gate_addressed_recipients(
             .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
             .collect()
             .await;
+    // Likewise one read of each `#g` reader's groups (the cached member set
+    // their REQs already use), several readers at once, before any match is
+    // passed: a group mention can match many readers.
+    let group_readers: std::collections::HashSet<Vec<u8>> = readers
+        .iter()
+        .zip(&matches)
+        .filter(|(_, found)| !found.groups.is_empty())
+        .filter_map(|(reader, _)| reader.clone())
+        .collect();
+    let group_lookups = group_readers.into_iter().map(|pubkey| async move {
+        let groups = match state.member_groups_cached(community_id, &pubkey).await {
+            Ok(groups) => Some(groups),
+            Err(e) => {
+                warn!(error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
+                None
+            }
+        };
+        (pubkey, groups)
+    });
+    let member_groups: std::collections::HashMap<
+        Vec<u8>,
+        Option<std::collections::HashSet<uuid::Uuid>>,
+    > = futures_util::stream::iter(group_lookups)
+        .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
+        .collect()
+        .await;
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
     for (found, reader) in matches.into_iter().zip(&readers) {
@@ -316,34 +342,16 @@ async fn gate_addressed_recipients(
             passed.push(found);
             continue;
         }
-        match still_in_a_group(state, community_id, pubkey, &found.groups).await {
-            Some(true) => passed.push(found),
-            Some(false) => {}
-            None => unverified.push(found),
+        match member_groups.get(pubkey) {
+            Some(Some(mine)) if found.groups.iter().any(|group| mine.contains(group)) => {
+                passed.push(found)
+            }
+            Some(Some(_)) => {}
+            // A failed lookup fails closed.
+            _ => unverified.push(found),
         }
     }
     (passed, unverified)
-}
-
-/// Whether `pubkey` is still a member of one of `groups`; `None` when a
-/// lookup failed (fail closed).
-async fn still_in_a_group(
-    state: &AppState,
-    community_id: CommunityId,
-    pubkey: &[u8],
-    groups: &[uuid::Uuid],
-) -> Option<bool> {
-    for &group in groups {
-        match state.is_member_cached(community_id, group, pubkey).await {
-            Ok(true) => return Some(true),
-            Ok(false) => {}
-            Err(e) => {
-                warn!(%group, error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
-                return None;
-            }
-        }
-    }
-    Some(false)
 }
 
 /// The access gate behind [`check_fanout_access`] for channel and global
