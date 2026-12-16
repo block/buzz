@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 buzz-db = { workspace = true }
 buzz-deletion = { workspace = true }
-buzz-core = { workspace = true, features = ["http-client"] }
+buzz-core = { workspace = true }
 buzz-auth = { workspace = true }
 buzz-pubsub = { workspace = true }
 buzz-search = { workspace = true }
@@ -27,8 +27,6 @@ serde_json = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }
 hex = { workspace = true }
-base64 = { workspace = true }
-reqwest = { workspace = true }
 sha2 = { workspace = true }
 # Redis TLS (rediss://, e.g. ElastiCache) uses rustls, which needs a process
 # CryptoProvider installed at startup. The workspace redis TLS feature compiles
@@ -49,10 +47,10 @@ futures-util = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
-buzz-db = { workspace = true, features = ["test-support"] }
 axum = { workspace = true }
+tempfile = "3"
+buzz-db = { workspace = true, features = ["test-support"] }
 # Tests seed and inspect rows directly. Production code reaches the
 # database only through buzz-db.
 sqlx = { workspace = true }
-tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

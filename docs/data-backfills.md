@@ -624,10 +624,14 @@ body names, when they are valid, as `backfill_id` and `backfill_request_id`.
 On a refused line they are the caller's unverified claims; `pubkey_verified`
 says whether the signer was verified.
 
-`buzz-admin backfills --origin <admin origin>` signs these calls: `list`,
-`show <id>`, and `start|pause|resume|retry|validate <id> [--request-id
-<uuid>]`. It prints the request ID before sending; after a lost response, run the same command with
-that `--request-id` to recover the outcome.
+`buzz operator --api admin --origin <admin origin> backfill` signs these
+calls: `list`, `show <id>`, and `pause|resume|retry|validate <id>
+[--request-id <uuid>]`. It prints the request ID before sending; after a lost
+response, run the same command with that `--request-id` to recover the
+outcome. Start goes through an operator command:
+`buzz operator --api admin --origin <admin origin> propose backfill-start <id>`
+(reuse the printed `--id` to retry). The CLI signs with its own key
+(`--private-key` or `BUZZ_PRIVATE_KEY`).
 
 ### Writing a definition
 

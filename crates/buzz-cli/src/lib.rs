@@ -381,8 +381,8 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
-    /// Relay operator policy reads and data backfill controls. Signed with
-    /// this CLI's key.
+    /// Relay operator commands under dual control (propose, approve, cancel,
+    /// show, list) and data backfill controls. Signed with this CLI's key.
     Operator(commands::operator::OperatorCmd),
     /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
     #[command(subcommand)]
