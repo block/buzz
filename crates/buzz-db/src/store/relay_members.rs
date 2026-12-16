@@ -529,6 +529,40 @@ pub async fn update_relay_member_role(
     commit_membership_write(tx, updated, updated, relay_keypair).await
 }
 
+/// `actor`'s community role and grants, read on `tx` under the membership
+/// list lock: a grant change, demotion or removal either commits first and is
+/// seen here, or waits until `tx` commits. Like every roster writer's, the
+/// list lock must be the last lock `tx` takes, so call this after the
+/// transaction's other writes.
+pub(crate) async fn community_authority_at_commit(
+    tx: &mut crate::CommunityTx,
+    relay_pubkey: &[u8],
+    actor: &[u8],
+) -> Result<buzz_core::community::CommunityAuthority> {
+    let community = tx.community();
+    observability::observe_event_lock(
+        observability::LockType::Membership,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        lock_membership_list(tx.conn(), community, relay_pubkey),
+    )
+    .await?;
+    let row = sqlx::query(
+        "SELECT role, grants FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(hex::encode(actor))
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(match row {
+        Some(row) => {
+            let role: String = row.try_get("role")?;
+            let grants: Vec<String> = row.try_get("grants")?;
+            buzz_core::community::CommunityAuthority::new(Some(&role), &grants)
+        }
+        None => buzz_core::community::CommunityAuthority::default(),
+    })
+}
+
 /// The outcome of [`set_relay_member_grant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantResult {
@@ -1271,7 +1305,7 @@ pub(crate) async fn newest_membership_list_created_at(
 
 /// Take the community's membership list locks, in order: the community-wide
 /// lock, then the per-key lock. One statement, so one observed acquisition.
-pub(crate) async fn lock_membership_list(
+pub async fn lock_membership_list(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     signer_pubkey: &[u8],
