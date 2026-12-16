@@ -173,6 +173,11 @@ pub struct Scan {
     pub sites: Vec<Site>,
     /// Every literal and path segment in production code (see [`Mention`]).
     pub mentions: Vec<Mention>,
+    /// The last segment of every qualified path (two or more segments) that
+    /// is the callee of a call expression, as a [`Mention`]. Every one also
+    /// appears in `mentions`, so a path in `mentions` with no entry here is
+    /// used as a value, not called.
+    pub calls: Vec<Mention>,
     pub annotations: Vec<Annotation>,
     /// Problems with the source itself: unreadable files, malformed
     /// annotations.
@@ -215,6 +220,7 @@ pub fn scan(lib: &Path) -> Scan {
             dirs: vec![dir],
             sites: Vec::new(),
             mentions: Vec::new(),
+            calls: Vec::new(),
             items: Vec::new(),
             spans: Vec::new(),
             tests: Vec::new(),
@@ -234,6 +240,7 @@ pub fn scan(lib: &Path) -> Scan {
             .extend(annotations(&file, &text, &walker, &mut scan.errors));
         scan.sites.extend(walker.sites);
         scan.mentions.extend(walker.mentions);
+        scan.calls.extend(walker.calls);
         scan.errors.extend(walker.errors);
         queue.extend(walker.modules);
         executed.extend(walker.executed);
@@ -294,6 +301,7 @@ struct Walker {
     dirs: Vec<PathBuf>,
     sites: Vec<Site>,
     mentions: Vec<Mention>,
+    calls: Vec<Mention>,
     /// The names of the functions, consts and statics being visited,
     /// innermost last.
     items: Vec<String>,
@@ -979,6 +987,15 @@ impl<'ast> Visit<'ast> for Walker {
                 .map(|segment| segment.ident.to_string())
                 .collect();
             let last = segments.last().map(String::as_str);
+            if let (true, Some(name)) = (segments.len() > 1, path.path.segments.last()) {
+                self.calls.push(Mention {
+                    file: self.file.clone(),
+                    line: name.ident.span().start().line,
+                    item: self.items.last().cloned().unwrap_or_default(),
+                    text: name.ident.to_string(),
+                    import: false,
+                });
+            }
             // The text a `sqlx` query call sends is SQL whatever it looks
             // like.
             let executes = segments.first().is_some_and(|first| first == "sqlx")
@@ -2098,6 +2115,39 @@ mod tests {
                 at("lib.rs", 4, "f"),
                 at("lib.rs", 5, "g"),
                 at("other.rs", 1, "h"),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_record_only_qualified_callees_not_values() {
+        let tree = Tree::new(
+            "calls",
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "fn f() { crate::store::go(); }\n",
+                    "fn g() { let _ = crate::store::go; }\n",
+                    "fn h() { let go = crate::store::go; go(); local(); }\n",
+                ),
+            )],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let at = |mentions: &[Mention]| -> Vec<(usize, String)> {
+            mentions
+                .iter()
+                .filter(|mention| mention.names("go"))
+                .map(|mention| (mention.line, mention.item.clone()))
+                .collect()
+        };
+        assert_eq!(at(&scan.calls), [(1, "f".to_owned())]);
+        assert_eq!(
+            at(&scan.mentions),
+            [
+                (1, "f".to_owned()),
+                (2, "g".to_owned()),
+                (3, "h".to_owned())
             ]
         );
     }
