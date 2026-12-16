@@ -89,6 +89,9 @@ pub mod push_runtime;
 pub mod readiness;
 /// Axum router construction.
 pub mod router;
+/// The worker that re-queues a channel's messages for search when whether
+/// every reader reads it changes.
+pub mod search_channel_requeue;
 pub mod settings;
 /// Lets concurrent identical author lookups on `/query` share one read.
 mod shared_lookups;

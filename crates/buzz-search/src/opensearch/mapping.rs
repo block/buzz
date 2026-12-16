@@ -45,6 +45,7 @@ pub const TEST_MAPPING_VERSION: i32 = 1_000;
 /// the active generation has a version missing from this list.
 pub const SUPPORTED_MAPPING_VERSIONS: &[i32] = &[
     MAPPING_VERSION as i32,
+    6,
     5,
     4,
     #[cfg(feature = "test-support")]
@@ -84,6 +85,10 @@ pub(crate) enum Mapping {
     /// Version 6: version 5 plus the multi-valued `has` keyword field for
     /// content and attachment facets (`link`, `image`, `video`, `file`, `code`).
     V6,
+    /// Version 7: version 6 plus the boolean `open` field: whether the
+    /// message's channel is one every reader of the community reads (see
+    /// [`SearchDocument::open`]).
+    V7,
     /// A test-only shape: renamed fields, plain standard analysis and a
     /// plain match query, so tests can tell each index got its own shape.
     #[cfg(feature = "test-support")]
@@ -99,12 +104,13 @@ pub(crate) struct SearchRequest {
     pub age_at: Option<i64>,
 }
 
-const _: () = assert!(MAPPING_VERSION == 6, "add the new version to `Mapping`");
+const _: () = assert!(MAPPING_VERSION == 7, "add the new version to `Mapping`");
 
 impl Mapping {
     /// The mapping of `version`, if this build supports it.
     pub(crate) fn of(version: i32) -> Option<Self> {
         match version {
+            7 => Some(Self::V7),
             6 => Some(Self::V6),
             5 => Some(Self::V5),
             4 => Some(Self::V4),
@@ -116,7 +122,12 @@ impl Mapping {
 
     /// Whether this mapping indexes the `has` content/attachment facet field.
     pub(crate) fn supports_has(self) -> bool {
-        matches!(self, Self::V6)
+        matches!(self, Self::V6 | Self::V7)
+    }
+
+    /// Whether this mapping indexes the `open` channel field.
+    pub(crate) fn supports_open(self) -> bool {
+        matches!(self, Self::V7)
     }
 
     /// Analysis settings, mapping and aliases of a new index: what is the
@@ -129,7 +140,7 @@ impl Mapping {
             .map(|alias| ((*alias).to_string(), json!({})))
             .collect();
         let (settings, mappings) = match self {
-            Self::V4 | Self::V5 | Self::V6 => {
+            Self::V4 | Self::V5 | Self::V6 | Self::V7 => {
                 let mut mappings = json!({
                     "dynamic": "strict",
                     "properties": {
@@ -152,8 +163,11 @@ impl Mapping {
                 if self == Self::V4 {
                     mappings["_source"] = json!({ "excludes": ["content"] });
                 }
-                if self == Self::V6 {
+                if self.supports_has() {
                     mappings["properties"]["has"] = json!({ "type": "keyword" });
+                }
+                if self.supports_open() {
+                    mappings["properties"]["open"] = json!({ "type": "boolean" });
                 }
                 (json!({ "analysis": relevance::analysis() }), mappings)
             }
@@ -186,7 +200,7 @@ impl Mapping {
         document: &SearchDocument,
     ) -> Value {
         match self {
-            Self::V4 | Self::V5 | Self::V6 => {
+            Self::V4 | Self::V5 | Self::V6 | Self::V7 => {
                 let mut source = json!({
                     "community": community.as_uuid().to_string(),
                     "event_id": hex::encode(document.event_id),
@@ -203,6 +217,9 @@ impl Mapping {
                 });
                 if self.supports_has() {
                     source["has"] = json!(document.has);
+                }
+                if self.supports_open() {
+                    source["open"] = json!(document.open);
                 }
                 source
             }
@@ -235,7 +252,7 @@ impl Mapping {
     ) -> Option<SearchRequest> {
         let relevance = query.sort == SearchSort::Relevance;
         match self {
-            Self::V4 | Self::V5 | Self::V6 => {
+            Self::V4 | Self::V5 | Self::V6 | Self::V7 => {
                 let Some(text) = text else {
                     // Standalone filter-only query (e.g. `has:link` with no
                     // search words): pure filter context sorted newest-first.
@@ -293,7 +310,7 @@ impl Mapping {
     /// One hit of a search this mapping built.
     pub(crate) fn parse_hit(self, hit: &Value) -> Result<SearchHit, SearchError> {
         let fields = match self {
-            Self::V4 | Self::V5 | Self::V6 => &STANDARD_FIELDS,
+            Self::V4 | Self::V5 | Self::V6 | Self::V7 => &STANDARD_FIELDS,
             #[cfg(feature = "test-support")]
             Self::Test => &TEST_FIELDS,
         };
@@ -479,12 +496,54 @@ mod tests {
         }
         // Previous supported versions stay readable so blue/green rebuilds can
         // move off them cleanly.
+        assert!(supports_mapping_version(6));
         assert!(supports_mapping_version(5));
         assert!(supports_mapping_version(4));
         assert!(!supports_mapping_version(3));
         assert!(!supports_mapping_version(MAPPING_VERSION as i32 + 1));
+        assert!(Mapping::V7.supports_has());
         assert!(Mapping::V6.supports_has());
         assert!(!Mapping::V5.supports_has());
         assert!(!Mapping::V4.supports_has());
+    }
+
+    /// Only version 7 maps and writes `open`: the older mappings are
+    /// `dynamic: strict`, so a document carrying it would be refused.
+    #[test]
+    fn only_version_7_maps_and_writes_open() {
+        let community = CommunityId::from_uuid(uuid::Uuid::nil());
+        let document = SearchDocument {
+            event_id: [1; 32],
+            kind: 9,
+            pubkey: [2; 32],
+            channel_id: Some(uuid::Uuid::nil()),
+            created_at: chrono::DateTime::from_timestamp(0, 0).expect("epoch"),
+            content: "hello".into(),
+            channel_type: Some("stream".into()),
+            author_owner: None,
+            thread_root: None,
+            mentions: Vec::new(),
+            has: Vec::new(),
+            open: true,
+        };
+        for (mapping, open) in [
+            (Mapping::V7, Some(true)),
+            (Mapping::V6, None),
+            (Mapping::V5, None),
+            (Mapping::V4, None),
+        ] {
+            let source = mapping.document_source(community, &document);
+            assert_eq!(
+                source.get("open").and_then(Value::as_bool),
+                open,
+                "{mapping:?}"
+            );
+            let definition = mapping.index_definition(&[]);
+            assert_eq!(
+                definition["mappings"]["properties"].get("open").is_some(),
+                open.is_some(),
+                "{mapping:?}"
+            );
+        }
     }
 }

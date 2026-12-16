@@ -378,6 +378,34 @@ If you stream Postgres changes through logical replication, leave
 `search_outbox` and `search_backfill` out of the publication. Their rows are
 short-lived queue entries and progress markers.
 
+### Channel changes
+
+Each document records whether its message's channel is one every member of
+the community reads: a listed open channel (`open`). Only generations at
+the mapping version that added the field store it (see the comment on
+`MAPPING_VERSION`), so a deployment has it only once a generation at that
+version is built and promoted ([Changing the mapping](#changing-the-mapping)).
+Searches do not read it yet.
+
+When a channel's `open` value changes (it is made private or open, unlisted
+or listed, or deleted; archiving changes nothing), the relay queues one
+`search.channel_requeue` job in the `outbox` table, in the same transaction
+as the change. Every relay with `BUZZ_OPENSEARCH_URL` runs its worker, which
+queues the channel's messages in `search_outbox` a few thousand at a time,
+newest first, until it reaches the oldest. The indexer then rewrites each
+document with the channel's current state. A channel with many messages
+adds that many rows to the queue, which drains as usual. Jobs still
+running:
+
+```sh
+psql -c "SELECT count(*) FROM outbox WHERE kind = 'search.channel_requeue' AND state = 'pending'"
+```
+
+Until a channel's messages are rewritten, their documents keep the old
+value. Every hit is re-read from Postgres, with the reader's access, before
+it is returned, so a stale value never shows a message to someone who cannot
+read it.
+
 After a point-in-time restore, or a cut-over to a cluster built by logical
 replication (which copies no sequence values), the version sequence can be
 far below the versions the index holds. The index then refuses changes to the

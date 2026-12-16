@@ -76,7 +76,8 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 4: drop the `content.prefix` edge n-gram subfield.
 /// 5: keep the message text (`content`) in `_source`.
 /// 6: content and attachment facets (`has`).
-pub const MAPPING_VERSION: u32 = 6;
+/// 7: whether the message's channel is a listed open channel (`open`).
+pub const MAPPING_VERSION: u32 = 7;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
@@ -945,6 +946,7 @@ mod tests {
             thread_root: None,
             mentions: Vec::new(),
             has: Vec::new(),
+            open: false,
         }
     }
 

@@ -1424,6 +1424,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("User mentions index worker not started (BUZZ_USER_MENTIONS_INDEX is off)");
     }
 
+    // Search channel re-queue: a change to whether every reader reads a
+    // channel queues a job, in the same transaction, that queues the
+    // channel's messages for the search index a chunk at a time, so their
+    // documents' `open` field follows. Only a relay with a search index
+    // queues these jobs; every such pod runs the worker.
+    if state.config.opensearch.is_some() {
+        outbox_workers.push((
+            "search channel re-queue worker",
+            buzz_relay::search_channel_requeue::spawn(&state.db, outbox_shutdown.clone()),
+        ));
+    }
+
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
         &state,
