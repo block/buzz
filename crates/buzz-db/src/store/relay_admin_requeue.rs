@@ -310,7 +310,9 @@ impl Db {
                         continue;
                     }
                 }
-                Err(error) => warn!(error_kind = %error.kind(), "legacy admin outbox requeue pass failed"),
+                Err(error) => {
+                    warn!(error_kind = %error.kind(), "legacy admin outbox requeue pass failed")
+                }
             }
             let jitter = interval.mul_f64(rand::random::<f64>() / 10.0);
             tokio::select! {
