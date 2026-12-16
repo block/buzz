@@ -394,21 +394,30 @@ async fn an_outage_defers_the_item_and_keeps_its_attempts() {
     assert_eq!(f.item(id).await, None);
 }
 
-/// Every transient engine answer defers: items that failed, a request the
-/// engine refused whole.
+/// A transient engine answer defers its item and keeps its attempts.
+async fn a_transient_answer_defers(behavior: Behavior) {
+    let mut f = fixture().await;
+    f.engine.set(2, behavior);
+    let event = f.stored("transient").await;
+    let id = f.queue(Fixture::request(&event, None)).await;
+
+    f.tick().await;
+
+    assert_eq!(f.item(id).await, Some(("pending".to_owned(), 0)));
+}
+
+/// Items the engine reports as failed defer.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn transient_answers_defer() {
-    for behavior in [Behavior::FailItems, Behavior::RequestRefused] {
-        let mut f = fixture().await;
-        f.engine.set(2, behavior);
-        let event = f.stored("transient").await;
-        let id = f.queue(Fixture::request(&event, None)).await;
+async fn failed_items_defer() {
+    a_transient_answer_defers(Behavior::FailItems).await;
+}
 
-        f.tick().await;
-
-        assert_eq!(f.item(id).await, Some(("pending".to_owned(), 0)));
-    }
+/// A request the engine refuses whole defers.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_refused_request_defers() {
+    a_transient_answer_defers(Behavior::RequestRefused).await;
 }
 
 /// A document the engine refuses for good fails its item, and only that item.
