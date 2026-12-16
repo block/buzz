@@ -37,18 +37,41 @@ impl Db {
         expected_host: &str,
         desired: bool,
     ) -> Result<MembershipPolicyOutcome> {
-        let community = scope.home_key()?;
-        let community_id = *community.as_uuid();
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        sqlx::query("SET LOCAL lock_timeout = '5s'")
-            .execute(&mut *tx)
+        let outcome = self
+            .set_community_require_relay_membership_in_transaction(
+                &mut tx,
+                scope,
+                expected_host,
+                desired,
+            )
             .await?;
-        crate::deletion::lock_community_deletion_shared(&mut tx, community).await?;
+        if matches!(outcome, MembershipPolicyOutcome::Applied { .. }) {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::set_community_require_relay_membership`] on `tx`, which the
+    /// caller commits (with an operator command's receipt).
+    pub async fn set_community_require_relay_membership_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        scope: Scope,
+        expected_host: &str,
+        desired: bool,
+    ) -> Result<MembershipPolicyOutcome> {
+        let community = scope.home_key()?;
+        let community_id = *community.as_uuid();
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(&mut **tx)
+            .await?;
+        crate::deletion::lock_community_deletion_shared(tx, community).await?;
         if desired {
             // Closing withdraws Git authority that rested on open admission:
             // take the Git community fence alone, as member removal does,
@@ -56,7 +79,7 @@ impl Db {
             // Lands wait out the drain below.
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(crate::governance::community_fence_key(community))
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         let Some(row) = sqlx::query(
@@ -65,7 +88,7 @@ impl Db {
             require_relay_membership FROM communities WHERE id = $1 FOR NO KEY UPDATE",
         )
         .bind(community_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         else {
             return Ok(MembershipPolicyOutcome::Refused("community_not_found"));
@@ -98,7 +121,7 @@ impl Db {
                 WHERE community_id = $1 AND role = 'owner')",
             )
             .bind(community_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             if !has_owner {
                 return Ok(MembershipPolicyOutcome::Refused("owner_required"));
@@ -110,13 +133,13 @@ impl Db {
         sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
             .bind(POLICY_LEASE_NAMESPACE)
             .bind(&lease_host)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         if desired {
             tokio::time::sleep(POLICY_LEASE_DRAIN).await;
         }
         self.deletion_store()
-            .guard_transaction(&mut tx, community)
+            .guard_transaction(tx, community)
             .await?;
         policy.policy_generation = old_generation + 1;
         policy.require_relay_membership = desired;
@@ -127,9 +150,8 @@ impl Db {
         .bind(community_id)
         .bind(policy.policy_generation)
         .bind(desired)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(MembershipPolicyOutcome::Applied { previous, policy })
     }
 }

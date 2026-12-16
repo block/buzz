@@ -29,7 +29,7 @@ use std::time::Duration;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 pub use definition::{AnyBackfill, Backfill, BackfillTx, BoxFuture, StepResult};
 pub use example::{EventPosition, EventsWalk, EXAMPLE_BACKFILL_ID};
@@ -402,111 +402,80 @@ impl BackfillStore {
                 tx
             }
         };
-        let mut tx = BackfillTx { tx };
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
-        let row = sqlx::query(concat!(
-            "SELECT ",
-            columns!(),
-            ", (retry_at IS NULL OR retry_at <= clock_timestamp()) AS due \
-             FROM backfills WHERE id = $1"
-        ))
-        .bind(id.as_str())
-        .fetch_optional(&mut *tx.tx)
-        .await?;
-        let Some(row) = row else {
-            return self
-                .settle(tx.tx, request, action, id, None, Control::Missing)
-                .await;
-        };
-        let current = record(&row)?;
-        let due: bool = row.try_get("due")?;
-        if current.state != BackfillState::Pending || (request.is_none() && !due) {
-            let prior = Some(current.state);
-            let control = not_startable(current, request.is_some());
-            return self
-                .settle(tx.tx, request, action, id, prior, control)
-                .await;
-        }
-        sqlx::query("SAVEPOINT backfill_capture")
-            .execute(&mut *tx.tx)
-            .await?;
-        let captured = tokio::time::timeout(
-            limits.batch_timeout + CAPTURE_GRACE,
-            definition.capture_bound(&mut tx),
-        )
-        .await;
-        let bound = match captured {
-            Ok(Ok(bound)) => bound.as_ref().map(encode).transpose(),
-            Ok(Err(error)) => Err(error),
-            Err(_) => {
-                // Drop the transaction; SQLx rolls it back when the connection
-                // returns to the pool. Record the attempt in a new pooled
-                // transaction, fenced to the row and generation as read.
-                drop(tx);
-                let error = StepError::retryable("bound capture exceeded its time bound");
-                let mut fresh = self.begin(request).await?;
-                set_batch_timeouts(&mut fresh, limits).await?;
-                lock_row(&mut fresh, id).await?;
-                // A use of this request ID that committed meanwhile answers
-                // instead.
-                if let Some(request) = request {
-                    fresh = match self.admit(fresh, request, action, id).await? {
-                        Admission::Proceed(tx) => tx,
-                        Admission::Done(done) => return Ok(*done),
-                    };
+        let current =
+            match start_locked(BackfillTx { tx }, definition, limits, request.is_some()).await? {
+                Started::Settle(tx, prior, control) => {
+                    return self.settle(tx, request, action, id, prior, control).await
                 }
-                let failed = record_start_failure(
-                    &mut fresh,
-                    &current,
-                    &error,
-                    &limits.retry,
-                    request.is_some(),
-                )
-                .await?;
-                let prior = Some(current.state);
-                return self.settle(fresh, request, action, id, prior, failed).await;
-            }
-        };
-        let bound = match bound {
-            Ok(bound) => bound,
-            Err(error) => {
-                sqlx::query("ROLLBACK TO SAVEPOINT backfill_capture")
-                    .execute(&mut *tx.tx)
-                    .await?;
-                let failed = record_start_failure(
-                    &mut tx.tx,
-                    &current,
-                    &error,
-                    &limits.retry,
-                    request.is_some(),
-                )
-                .await?;
-                let prior = Some(current.state);
-                return self.settle(tx.tx, request, action, id, prior, failed).await;
-            }
-        };
-        let state = if bound.is_some() {
-            BackfillState::Running
-        } else {
-            BackfillState::Validating
-        };
-        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
-        let row = sqlx::query(concat!(
-            "UPDATE backfills SET state = $2, upper_bound = $3, attempts = 0, retry_at = NULL, \
-                 last_error = NULL, started_at = clock_timestamp(), generation = generation + 1, \
-                 updated_at = clock_timestamp() \
-             WHERE id = $1 AND state = 'pending' RETURNING ",
-            columns!()
-        ))
-        .bind(id.as_str())
-        .bind(state.as_str())
-        .bind(&bound)
-        .fetch_one(&mut *tx.tx)
+                Started::TimedOut(current) => current,
+            };
+        // The capture timed out and its transaction was dropped; SQLx rolls
+        // it back when the connection returns to the pool. Record the attempt
+        // in a new pooled transaction, fenced to the row and generation as
+        // read.
+        let error = StepError::retryable("bound capture exceeded its time bound");
+        let mut fresh = self.begin(request).await?;
+        set_batch_timeouts(&mut fresh, limits).await?;
+        lock_row(&mut fresh, id).await?;
+        // A use of this request ID that committed meanwhile answers instead.
+        if let Some(request) = request {
+            fresh = match self.admit(fresh, request, action, id).await? {
+                Admission::Proceed(tx) => tx,
+                Admission::Done(done) => return Ok(*done),
+            };
+        }
+        let failed = record_start_failure(
+            &mut fresh,
+            &current,
+            &error,
+            &limits.retry,
+            request.is_some(),
+        )
         .await?;
-        let started = Control::Applied(record(&row)?);
         let prior = Some(current.state);
-        self.settle(tx.tx, request, action, id, prior, started)
-            .await
+        self.settle(fresh, request, action, id, prior, failed).await
+    }
+
+    /// An operator `start` of `definition` on `tx`, which the caller commits
+    /// with other work (an operator command's receipt). Nothing commits here:
+    /// a request ID another action or actor used answers
+    /// [`Audited::RequestReused`] with its audit row staged on `tx`, and a
+    /// capture that times out is an error with the transaction gone. The
+    /// batch time limits set for the capture are reset before returning.
+    pub async fn start_in_transaction<B: Backfill>(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+        definition: &B,
+        limits: &ExecutionLimits,
+        request: &OperatorRequest,
+    ) -> Result<(Transaction<'static, Postgres>, Audited<Control>)> {
+        let id = definition.id();
+        let action = OperatorAction::Start;
+        operator::lock_request(&mut tx, request).await?;
+        set_batch_timeouts(&mut tx, limits).await?;
+        lock_row(&mut tx, id).await?;
+        let audited = match self.admit_open(&mut tx, request, action, id).await? {
+            Some(done) => done,
+            None => match start_locked(BackfillTx { tx }, definition, limits, true).await? {
+                Started::Settle(settled, prior, control) => {
+                    tx = settled;
+                    operator::append_outcome(&mut tx, request, action, id, prior, &control).await?;
+                    Audited::Fresh(control)
+                }
+                Started::TimedOut(_) => {
+                    return Err(DbError::InvalidData(
+                        "backfill bound capture exceeded its time bound".to_owned(),
+                    ))
+                }
+            },
+        };
+        sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+            .execute(&mut *tx)
+            .await?;
+        Ok((tx, audited))
     }
 
     /// `pause`: from `running` or `validating`, enter `paused`, advance the
@@ -1086,6 +1055,106 @@ async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Where a start stands after its bound capture.
+enum Started {
+    /// Settle `control` (prior state, outcome) on the transaction.
+    Settle(
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        Option<BackfillState>,
+        Control,
+    ),
+    /// The capture timed out; its transaction is gone. Carries the row as
+    /// read before the capture.
+    TimedOut(BackfillRecord),
+}
+
+/// The start of `definition` on `tx`, which holds the row lock and has
+/// admitted the request: read the row, then capture the bound and enter
+/// `running` or `validating`, or record a failed capture. `operator` is
+/// whether an operator asked; an automatic start honors the backoff.
+async fn start_locked<B: Backfill>(
+    mut tx: BackfillTx,
+    definition: &B,
+    limits: &ExecutionLimits,
+    operator: bool,
+) -> Result<Started> {
+    let id = definition.id();
+    // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        columns!(),
+        ", (retry_at IS NULL OR retry_at <= clock_timestamp()) AS due \
+         FROM backfills WHERE id = $1"
+    ))
+    .bind(id.as_str())
+    .fetch_optional(&mut *tx.tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Started::Settle(tx.tx, None, Control::Missing));
+    };
+    let current = record(&row)?;
+    let due: bool = row.try_get("due")?;
+    if current.state != BackfillState::Pending || (!operator && !due) {
+        let prior = Some(current.state);
+        return Ok(Started::Settle(
+            tx.tx,
+            prior,
+            not_startable(current, operator),
+        ));
+    }
+    sqlx::query("SAVEPOINT backfill_capture")
+        .execute(&mut *tx.tx)
+        .await?;
+    let captured = tokio::time::timeout(
+        limits.batch_timeout + CAPTURE_GRACE,
+        definition.capture_bound(&mut tx),
+    )
+    .await;
+    let bound = match captured {
+        Ok(Ok(bound)) => bound.as_ref().map(encode).transpose(),
+        Ok(Err(error)) => Err(error),
+        Err(_) => {
+            drop(tx);
+            return Ok(Started::TimedOut(current));
+        }
+    };
+    let prior = Some(current.state);
+    let bound = match bound {
+        Ok(bound) => bound,
+        Err(error) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT backfill_capture")
+                .execute(&mut *tx.tx)
+                .await?;
+            let failed =
+                record_start_failure(&mut tx.tx, &current, &error, &limits.retry, operator).await?;
+            return Ok(Started::Settle(tx.tx, prior, failed));
+        }
+    };
+    let state = if bound.is_some() {
+        BackfillState::Running
+    } else {
+        BackfillState::Validating
+    };
+    // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
+    let row = sqlx::query(concat!(
+        "UPDATE backfills SET state = $2, upper_bound = $3, attempts = 0, retry_at = NULL, \
+             last_error = NULL, started_at = clock_timestamp(), generation = generation + 1, \
+             updated_at = clock_timestamp() \
+         WHERE id = $1 AND state = 'pending' RETURNING ",
+        columns!()
+    ))
+    .bind(id.as_str())
+    .bind(state.as_str())
+    .bind(&bound)
+    .fetch_one(&mut *tx.tx)
+    .await?;
+    Ok(Started::Settle(
+        tx.tx,
+        prior,
+        Control::Applied(record(&row)?),
+    ))
 }
 
 /// The answer to a start of `current`, a row that is not a `pending` row

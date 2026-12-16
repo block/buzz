@@ -141,6 +141,16 @@ pub trait AnyBackfill: Send + Sync + 'static {
         request: &'a OperatorRequest,
     ) -> BoxFuture<'a, Result<Audited<Control>>>;
 
+    /// `start` on a caller-committed transaction. See
+    /// [`BackfillStore::start_in_transaction`].
+    fn start_in_transaction<'a>(
+        &'a self,
+        store: &'a BackfillStore,
+        tx: Transaction<'static, Postgres>,
+        limits: &'a ExecutionLimits,
+        request: &'a OperatorRequest,
+    ) -> BoxFuture<'a, Result<(Transaction<'static, Postgres>, Audited<Control>)>>;
+
     /// `validate`: diagnostic validation, audited for `request`. See
     /// [`BackfillStore::check`].
     fn check<'a>(
@@ -191,6 +201,16 @@ impl<B: Backfill> AnyBackfill for B {
         request: &'a OperatorRequest,
     ) -> BoxFuture<'a, Result<Audited<Control>>> {
         Box::pin(store.start(self, limits, request))
+    }
+
+    fn start_in_transaction<'a>(
+        &'a self,
+        store: &'a BackfillStore,
+        tx: Transaction<'static, Postgres>,
+        limits: &'a ExecutionLimits,
+        request: &'a OperatorRequest,
+    ) -> BoxFuture<'a, Result<(Transaction<'static, Postgres>, Audited<Control>)>> {
+        Box::pin(store.start_in_transaction(tx, self, limits, request))
     }
 
     fn check<'a>(

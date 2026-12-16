@@ -393,6 +393,31 @@ impl Db {
         request: &PolicyRequest,
         configured_trust: std::result::Result<(), &'static str>,
     ) -> Result<PolicyOutcome> {
+        let connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let mut tx = sqlx::Transaction::begin(connection, None).await?;
+        let outcome = self
+            .set_community_nip_fi_policy_in_transaction(&mut tx, scope, request, configured_trust)
+            .await?;
+        if matches!(outcome, PolicyOutcome::Accepted(_)) {
+            tx.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::set_community_nip_fi_policy`] on `tx`, which the caller
+    /// commits (with an operator command's receipt). A refusal writes
+    /// nothing the caller should keep.
+    pub async fn set_community_nip_fi_policy_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        scope: Scope,
+        request: &PolicyRequest,
+        configured_trust: std::result::Result<(), &'static str>,
+    ) -> Result<PolicyOutcome> {
         if *scope.home_key()?.as_uuid() != request.tuple.community_id {
             return Err(crate::DbError::InvalidData(
                 "policy request community does not match its scope".into(),
@@ -402,24 +427,18 @@ impl Db {
         let expected_generation = request.expected_policy_generation;
         let expected_state = request.expected_requires_nip_fi;
         let request = &request.tuple;
-        let connection = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
-        )
-        .await?;
-        let mut tx = sqlx::Transaction::begin(connection, None).await?;
         sqlx::query("SET LOCAL lock_timeout = '5s'")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Lock UUID first across all targets, so cross-community UUID reuse
         // cannot race the INSERT. Hash collisions merely serialize callers.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 510))")
             .bind(request.operation_id.to_string())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let existing: Option<PolicyRecord> = sqlx::query_as(RECEIPT)
             .bind(request.operation_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
         if let Some(record) = existing {
             return Ok(
@@ -438,7 +457,7 @@ impl Db {
             return Ok(PolicyOutcome::Refused(code));
         }
         let community = CommunityId::from_uuid(request.community_id);
-        crate::deletion::lock_community_deletion_shared(&mut tx, community).await?;
+        crate::deletion::lock_community_deletion_shared(tx, community).await?;
         // Same order and lock strength as ownership transfer; archive/delete
         // also take this row lock. Read ownership only after acquiring it.
         let row = sqlx::query(
@@ -447,7 +466,7 @@ impl Db {
             FROM communities WHERE id = $1 FOR NO KEY UPDATE",
         )
         .bind(request.community_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(row) = row else {
             return Ok(PolicyOutcome::Refused("community_not_found"));
@@ -470,7 +489,7 @@ impl Db {
         sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
             .bind(POLICY_LEASE_NAMESPACE)
             .bind(&lease_host)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Keep the row stable while ALL optional leases expire, including
         // leases under former host keys. No remap (single or double) can
@@ -483,7 +502,7 @@ impl Db {
             community_deletion_requests WHERE community_id = $1 AND stage <> 'aborted')",
         )
         .bind(request.community_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if !row.try_get::<bool, _>("active")? || deletion_pending {
             return Ok(PolicyOutcome::Refused("lifecycle_conflict"));
@@ -493,7 +512,7 @@ impl Db {
             WHERE community_id = $1 AND role = 'owner' ORDER BY pubkey FOR UPDATE",
         )
         .bind(request.community_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         if owners != [request.expected_owner_pubkey.clone()]
             || request.actor_pubkey != request.expected_owner_pubkey
@@ -507,7 +526,7 @@ impl Db {
             )
             .bind(request.community_id)
             .bind(&request.expected_issuer)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
             if issuer.is_none() {
                 return Ok(PolicyOutcome::Refused("issuer_conflict"));
@@ -515,7 +534,7 @@ impl Db {
         }
         // Admission is also required for this communities-row mutation.
         self.deletion_store()
-            .guard_transaction(&mut tx, community)
+            .guard_transaction(tx, community)
             .await?;
         let generation = old_generation + 1;
         sqlx::query(
@@ -525,7 +544,7 @@ impl Db {
         .bind(request.community_id)
         .bind(generation)
         .bind(desired)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "INSERT INTO community_auth_upgrades
@@ -544,13 +563,12 @@ impl Db {
         .bind(desired)
         .bind(expected_generation)
         .bind(expected_state)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         let record = sqlx::query_as(RECEIPT)
             .bind(request.operation_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(PolicyOutcome::Accepted(Box::new(record)))
     }
 }

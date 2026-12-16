@@ -9,6 +9,7 @@
 mod agent_tier;
 mod auth;
 mod backfills;
+mod commands;
 mod direct;
 mod error;
 mod migration;
@@ -26,7 +27,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, Uri},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, put},
     Json, Router,
 };
@@ -45,6 +46,7 @@ pub(crate) fn is_admin_host(state: &crate::state::AppState, headers: &HeaderMap)
 /// the advertised origin without reaching into the private `auth` module.
 pub(crate) use auth::admin_api_origin;
 pub(crate) use auth::{is_explicit_relay_operator, is_relay_operator};
+pub(crate) use backfills::start_for_command as start_backfill_for_command;
 
 /// Build the deployment-admin routes.
 ///
@@ -93,6 +95,12 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route(
             "/events/{id}/delete",
             axum::routing::post(direct::delete_event),
+        )
+        .route("/commands", get(commands::list))
+        .route("/commands/{id}", get(commands::get))
+        .route(
+            "/commands/{id}/{action}",
+            axum::routing::post(commands::act),
         )
         .layer(middleware::from_fn(security_headers))
         // Mutation routes carry a JSON body (max ~4 KB); read-only routes have no body.
@@ -993,10 +1001,16 @@ async fn upsert_operator(
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
     body_bytes: Bytes,
-) -> Result<Json<OperatorEntry>, ApiError> {
+) -> Result<Response, ApiError> {
     let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
         .await?
         .operator(&slot)?;
+    if let Err(refusal) =
+        crate::api::commands::require_single(&state, crate::api::commands::Action::RosterUpsert)
+            .await
+    {
+        return Ok(refusal.into_response());
+    }
 
     // Canonicalize the path param once: validate it decodes to 32 bytes, then
     // lowercase it. Config-backed pubkeys are lowercased at parse, so the 409
@@ -1050,7 +1064,8 @@ async fn upsert_operator(
         pubkey: canonical_hex,
         effective_role: body.role,
         sources: vec![admin_source_str(&AdminSource::Db).to_string()],
-    }))
+    })
+    .into_response())
 }
 
 /// DELETE /operators/{pubkey}
@@ -1065,10 +1080,16 @@ async fn delete_operator(
     uri: Uri,
     headers: HeaderMap,
     Path(pubkey_hex): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let principal = authorize_write(&state, &slot, &headers, &method, &uri, None)
         .await?
         .operator(&slot)?;
+    if let Err(refusal) =
+        crate::api::commands::require_single(&state, crate::api::commands::Action::RosterRemove)
+            .await
+    {
+        return Ok(refusal.into_response());
+    }
 
     // Canonicalize the path param once (validate + lowercase) so the 409 check
     // and the DB delete use the same form config-backed pubkeys are stored in;
@@ -1102,7 +1123,7 @@ async fn delete_operator(
         return Err(ApiError::not_found());
     }
 
-    Ok(Json(serde_json::json!({"deleted": canonical_hex})))
+    Ok(Json(serde_json::json!({"deleted": canonical_hex})).into_response())
 }
 
 // ── Member restriction routes ─────────────────────────────────────────────────
@@ -1378,13 +1399,13 @@ async fn untimeout_member(
 /// empty, an owner-fallback operator. This is the request-time snapshot the
 /// last-operator invariant is computed against: while it holds, the DB roster
 /// can be emptied freely because config still guarantees an operator.
-fn config_operator_exists(config: &crate::config::Config) -> bool {
+pub(crate) fn config_operator_exists(config: &crate::config::Config) -> bool {
     !config.relay_operator_pubkeys.is_empty() || config.relay_owner_pubkey.is_some()
 }
 
 /// Returns true if the hex pubkey is covered by a config-backed grant
 /// (RELAY_OPERATOR_PUBKEYS or owner-fallback B).
-fn is_config_backed_pubkey(config: &crate::config::Config, pubkey_hex: &str) -> bool {
+pub(crate) fn is_config_backed_pubkey(config: &crate::config::Config, pubkey_hex: &str) -> bool {
     if config
         .relay_operator_pubkeys
         .iter()

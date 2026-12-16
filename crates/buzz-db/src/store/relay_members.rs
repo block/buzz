@@ -1007,16 +1007,47 @@ pub async fn transfer_ownership(
     relay_keypair: &nostr::Keys,
     max_communities_per_owner: i64,
 ) -> Result<MembershipWrite<TransferResult>> {
-    let pubkey = new_owner_pubkey.to_ascii_lowercase();
-    let expected_owner = expected_owner_pubkey.to_ascii_lowercase();
     let connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
-    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    let tx = sqlx::Transaction::begin(connection, None).await?;
+    let (tx, write) = transfer_ownership_in_transaction(
+        tx,
+        pool,
+        community,
+        new_owner_pubkey,
+        expected_owner_pubkey,
+        relay_keypair,
+        max_communities_per_owner,
+    )
+    .await?;
+    if matches!(write.outcome, TransferResult::Transferred { .. }) {
+        tx.commit().await?;
+    }
+    Ok(write)
+}
+
+/// [`transfer_ownership`] on `tx`, handed back for the caller to commit
+/// (with an operator command's receipt). Only
+/// [`TransferResult::Transferred`] leaves writes worth committing.
+pub async fn transfer_ownership_in_transaction(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pool: &PgPool,
+    community: CommunityId,
+    new_owner_pubkey: &str,
+    expected_owner_pubkey: &str,
+    relay_keypair: &nostr::Keys,
+    max_communities_per_owner: i64,
+) -> Result<(
+    sqlx::Transaction<'static, sqlx::Postgres>,
+    MembershipWrite<TransferResult>,
+)> {
+    let pubkey = new_owner_pubkey.to_ascii_lowercase();
+    let expected_owner = expected_owner_pubkey.to_ascii_lowercase();
 
     if let Err(error) = crate::deletion::guard_community_write(&mut tx, community).await {
-        return match error {
+        let outcome = match error {
             DbError::AccessDenied(_) if deletion_pending(&mut tx, community).await? => {
-                Ok(MembershipWrite::unchanged(TransferResult::DeletionPending))
+                TransferResult::DeletionPending
             }
             DbError::AccessDenied(_) => {
                 let exists: bool =
@@ -1024,14 +1055,15 @@ pub async fn transfer_ownership(
                         .bind(community.as_uuid())
                         .fetch_one(&mut *tx)
                         .await?;
-                Ok(MembershipWrite::unchanged(if exists {
+                if exists {
                     TransferResult::LifecycleConflict
                 } else {
                     TransferResult::NoOwner
-                }))
+                }
             }
-            other => Err(other),
+            other => return Err(other),
         };
+        return Ok((tx, MembershipWrite::unchanged(outcome)));
     }
 
     // 1. Serialize on the transferee so concurrent transfers to the same
@@ -1054,37 +1086,38 @@ pub async fn transfer_ownership(
     {
         OwnerMutationAdmission::Allowed(existing_owners) => existing_owners,
         OwnerMutationAdmission::NotFound => {
-            tx.rollback().await?;
-            return Ok(MembershipWrite::unchanged(TransferResult::NoOwner));
+            return Ok((tx, MembershipWrite::unchanged(TransferResult::NoOwner)));
         }
         OwnerMutationAdmission::LifecycleConflict => {
-            tx.rollback().await?;
-            return Ok(MembershipWrite::unchanged(
-                TransferResult::LifecycleConflict,
+            return Ok((
+                tx,
+                MembershipWrite::unchanged(TransferResult::LifecycleConflict),
             ));
         }
         OwnerMutationAdmission::DeletionPending => {
-            tx.rollback().await?;
-            return Ok(MembershipWrite::unchanged(TransferResult::DeletionPending));
+            return Ok((
+                tx,
+                MembershipWrite::unchanged(TransferResult::DeletionPending),
+            ));
         }
     };
 
     if existing_owners.is_empty() {
-        tx.rollback().await?;
-        return Ok(MembershipWrite::unchanged(TransferResult::NoOwner));
+        return Ok((tx, MembershipWrite::unchanged(TransferResult::NoOwner)));
     }
 
     // Stale-owner guard: if the current owner doesn't match the expected
     // owner, a concurrent transfer or rotation has already changed hands.
     if !existing_owners.iter().any(|p| p == &expected_owner) {
-        tx.rollback().await?;
-        return Ok(MembershipWrite::unchanged(TransferResult::OwnerConflict));
+        return Ok((
+            tx,
+            MembershipWrite::unchanged(TransferResult::OwnerConflict),
+        ));
     }
 
     // Already the sole owner — no transfer needed.
     if existing_owners.len() == 1 && existing_owners[0] == pubkey {
-        tx.rollback().await?;
-        return Ok(MembershipWrite::unchanged(TransferResult::AlreadyOwner));
+        return Ok((tx, MembershipWrite::unchanged(TransferResult::AlreadyOwner)));
     }
 
     let previous_owner = if existing_owners.len() == 1 {
@@ -1100,8 +1133,7 @@ pub async fn transfer_ownership(
         .await?
         .admits(max_communities_per_owner)
     {
-        tx.rollback().await?;
-        return Ok(MembershipWrite::unchanged(TransferResult::LimitReached));
+        return Ok((tx, MembershipWrite::unchanged(TransferResult::LimitReached)));
     }
 
     // 5. Upsert the new owner.
@@ -1132,13 +1164,15 @@ pub async fn transfer_ownership(
         crate::WriteScope::Home(community),
     )
     .await?;
-    commit_membership_write(
-        tx,
-        TransferResult::Transferred { previous_owner },
-        true,
-        relay_keypair,
-    )
-    .await
+    let mut tx = tx;
+    let snapshot = write_nip43_membership_snapshot(&mut tx, relay_keypair).await?;
+    Ok((
+        tx.into_transaction().await?,
+        MembershipWrite {
+            outcome: TransferResult::Transferred { previous_owner },
+            snapshot: Some(snapshot),
+        },
+    ))
 }
 
 /// Migrates existing `pubkey_allowlist` entries into `relay_members` for
@@ -1942,6 +1976,33 @@ impl Db {
         transfer_ownership(
             &self.pool,
             community,
+            new_owner_pubkey,
+            expected_owner_pubkey,
+            relay_keypair,
+            self.max_communities_per_owner,
+        )
+        .await
+    }
+
+    /// [`Self::transfer_ownership`] on `tx`, handed back for the caller to
+    /// commit with an operator command's receipt.
+    ///
+    /// Scope: [`Scope::Home`].
+    pub async fn transfer_ownership_in_transaction(
+        &self,
+        tx: sqlx::Transaction<'static, sqlx::Postgres>,
+        scope: Scope,
+        new_owner_pubkey: &str,
+        expected_owner_pubkey: &str,
+        relay_keypair: &nostr::Keys,
+    ) -> Result<(
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        MembershipWrite<TransferResult>,
+    )> {
+        transfer_ownership_in_transaction(
+            tx,
+            &self.pool,
+            scope.home_key()?,
             new_owner_pubkey,
             expected_owner_pubkey,
             relay_keypair,

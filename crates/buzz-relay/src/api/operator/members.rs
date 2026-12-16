@@ -68,7 +68,7 @@ async fn authorize(
     query: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<super::AuthorizedOperator, Error> {
-    authorize_operator_request(state, slot, headers, method, PATH, query, body)
+    authorize_service_capable_request(state, slot, headers, method, PATH, query, body)
         .await
         .map_err(|(status, Json(mut body))| {
             if status == StatusCode::FORBIDDEN {

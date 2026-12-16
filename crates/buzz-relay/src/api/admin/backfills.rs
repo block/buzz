@@ -26,6 +26,7 @@ use super::auth::{authorize_read, authorize_write};
 use super::error::ApiError;
 use crate::access::AccessSlot;
 use crate::state::AppState;
+use buzz_db::operator_commands::CommandCompletion;
 
 /// `POST /backfills/{id}/{action}` body.
 #[derive(Deserialize)]
@@ -175,6 +176,21 @@ async fn respond(
     request_id: Uuid,
     outcome: Audited<impl Outcome>,
 ) -> Result<Response, ApiError> {
+    let (refusal, body) = answer(state, id, action, request_id, outcome).await?;
+    Ok(match refusal {
+        Some(error) => error.into_response_with(body),
+        None => (StatusCode::OK, Json(body)).into_response(),
+    })
+}
+
+/// The answer body for a control's `outcome`, with its refusal if it is one.
+async fn answer(
+    state: &AppState,
+    id: &BackfillId,
+    action: OperatorAction,
+    request_id: Uuid,
+    outcome: Audited<impl Outcome>,
+) -> Result<(Option<ApiError>, serde_json::Map<String, Value>), ApiError> {
     let (name, record, detail, replayed) = match &outcome {
         Audited::Fresh(outcome) => (outcome.name(), outcome.row(), outcome.detail(), false),
         Audited::Replayed(outcome) => (outcome.name(), outcome.row(), outcome.detail(), true),
@@ -210,15 +226,79 @@ async fn respond(
     body.insert("replayed".to_owned(), Value::from(replayed));
     body.insert("detail".to_owned(), Value::from(detail));
     body.insert("backfill".to_owned(), backfill.unwrap_or(Value::Null));
-    Ok(match refusal {
-        Some((status, code, message)) => ApiError {
-            status,
-            code,
-            message,
-        }
-        .into_response_with(body),
-        None => (StatusCode::OK, Json(body)).into_response(),
-    })
+    let refusal = refusal.map(|(status, code, message)| ApiError {
+        status,
+        code,
+        message,
+    });
+    Ok((refusal, body))
+}
+
+/// The `backfill_start` command: start the intent's backfill on the
+/// completion's transaction, audited under the command's ID for its
+/// proposer. The receipt is the body `POST /backfills/{id}/start` answers;
+/// a refusal leaves the command pending.
+pub(crate) async fn start_for_command(
+    state: &AppState,
+    completion: Box<CommandCompletion>,
+    intent: &Value,
+) -> Result<(Box<CommandCompletion>, Value), (StatusCode, Json<Value>)> {
+    let flat = |error: ApiError| {
+        (
+            error.status,
+            Json(serde_json::json!({ "error": error.code, "message": error.message })),
+        )
+    };
+    let id = intent["id"]
+        .as_str()
+        .and_then(|id| BackfillId::new(id.to_owned()).ok())
+        .ok_or_else(|| flat(invalid()))?;
+    let definition = state.backfills.definition(&id).ok_or_else(|| {
+        flat(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "backfill_not_in_build",
+            message: "this relay build has no definition for the backfill".to_owned(),
+        })
+    })?;
+    let CommandCompletion {
+        tx,
+        command,
+        signers,
+    } = *completion;
+    let actor: [u8; 32] = command
+        .proposed_by
+        .as_slice()
+        .try_into()
+        .map_err(|_| flat(ApiError::internal()))?;
+    let request = OperatorRequest {
+        request_id: command.id,
+        actor,
+    };
+    let store = state.db.backfill_store();
+    let (tx, outcome) = definition
+        .start_in_transaction(&store, tx, state.backfills.limits(), &request)
+        .await
+        .map_err(|error| flat(unavailable(error)))?;
+    let (refusal, body) = answer(
+        state,
+        &id,
+        OperatorAction::Start,
+        request.request_id,
+        outcome,
+    )
+    .await
+    .map_err(flat)?;
+    if let Some(error) = refusal {
+        return Err(flat(error));
+    }
+    Ok((
+        Box::new(CommandCompletion {
+            tx,
+            command,
+            signers,
+        }),
+        Value::Object(body),
+    ))
 }
 
 /// POST /backfills/{id}/{action}
@@ -251,6 +331,16 @@ pub(super) async fn control(
         .await?;
     let id = id.ok_or_else(invalid)?;
     let action = OperatorAction::parse(&action).ok_or_else(invalid)?;
+    if action == OperatorAction::Start {
+        if let Err(refusal) = crate::api::commands::require_single(
+            &state,
+            crate::api::commands::Action::BackfillStart,
+        )
+        .await
+        {
+            return Ok(refusal.into_response());
+        }
+    }
     let request_id = body
         .map(|body| body.request_id)
         .filter(|request_id| !request_id.is_nil())

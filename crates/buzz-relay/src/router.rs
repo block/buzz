@@ -495,6 +495,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/workflows/{workflow_id}/runs/{run_id}/approvals",
             get(api::workflows::run_approvals),
         )
+        .route("/operator/commands", get(api::commands::operator_list))
+        .route("/operator/commands/{id}", get(api::commands::operator_get))
+        .route(
+            "/operator/commands/{id}/{action}",
+            post(api::commands::operator_act),
+        )
         .route(
             "/operator/communities",
             get(api::operator::list_owned_communities).post(api::operator::provision_community),

@@ -1,0 +1,749 @@
+//! The operator command API, the direct-route dual-control gate and the
+//! kgoose service role through the production router. Each test owns a
+//! scratch database: the signer mode is deployment-wide.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+};
+use buzz_db::backfill::{
+    Backfill, BackfillId, BackfillTx, Batch, BatchProgress, BoxFuture, StepResult, Validation,
+};
+use buzz_db::Scope;
+use nostr::{EventBuilder, Keys, Tag};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::backfill::{Catalog, Registration};
+use crate::handlers::operator_rename_postgres_tests::{grant_operator, set_signer_mode};
+use crate::state::AppState;
+use crate::test_support::{database_url, with_database, ScratchDatabase};
+
+const ORIGIN: &str = "operator-ingress.example";
+const ADMIN: &str = "admin.example";
+const BACKFILL: &str = "test.commands.direct";
+const BACKFILL_COMMAND: [&str; 2] = ["test.commands.mode1", "test.commands.mode2"];
+
+struct Fresh;
+
+impl buzz_auth::Nip98ReplayGuard for Fresh {
+    fn try_mark_in_scope<'a>(
+        &'a self,
+        _scope: &'a str,
+        _event_id: &'a nostr::EventId,
+        _ttl_secs: u64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, buzz_auth::AuthError>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+/// Covers positions `1..=3` without touching any table.
+struct Three(BackfillId);
+
+impl Backfill for Three {
+    type Position = i64;
+    fn id(&self) -> &BackfillId {
+        &self.0
+    }
+    fn description(&self) -> &str {
+        "count to three"
+    }
+    fn batch_limit(&self) -> NonZeroU32 {
+        NonZeroU32::MIN
+    }
+    fn capture_bound<'a>(
+        &'a self,
+        _tx: &'a mut BackfillTx,
+    ) -> BoxFuture<'a, StepResult<Option<i64>>> {
+        Box::pin(async { Ok(Some(3)) })
+    }
+    fn run_batch<'a>(
+        &'a self,
+        _tx: &'a mut BackfillTx,
+        batch: Batch<'a, i64>,
+    ) -> BoxFuture<'a, StepResult<BatchProgress<i64>>> {
+        Box::pin(async move {
+            Ok(BatchProgress {
+                last: Some(batch.after.copied().unwrap_or(0) + 1),
+                items: 1,
+            })
+        })
+    }
+    fn validate<'a>(
+        &'a self,
+        _tx: &'a mut BackfillTx,
+        _bound: Option<&'a i64>,
+    ) -> BoxFuture<'a, StepResult<Validation>> {
+        Box::pin(async { Ok(Validation::Holds) })
+    }
+}
+
+/// A relay whose only config operator is `config_key`, with the admin host
+/// and operator origin both enabled.
+async fn relay(prefix: &str, config_key: &Keys) -> (Arc<AppState>, ScratchDatabase) {
+    let scratch = ScratchDatabase::migrated(prefix).await;
+    let url = with_database(&database_url(), scratch.name());
+    let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
+    config.database_url = url.clone();
+    config.read_database_url = None;
+    config.require_relay_membership = false;
+    config.redis_url = "redis://127.0.0.1:1".to_string();
+    config.relay_url = "wss://tenant.example".to_string();
+    config.relay_operator_pubkeys = vec![config_key.public_key().to_hex()];
+    config.relay_operator_api_origin = Some(format!("http://{ORIGIN}"));
+    config.admin = Some(crate::config::AdminConfig {
+        host: ADMIN.to_string(),
+        auth: crate::config::AdminAuth::Nip98,
+        web_dir: None,
+    });
+    let pool = sqlx::PgPool::connect(&url).await.expect("scratch pool");
+    let mut state = (*crate::state::tests::build_test_state(config, pool).await).clone();
+    state.nip98_replay = Arc::new(Fresh);
+    let ids: Vec<BackfillId> = std::iter::once(BACKFILL)
+        .chain(BACKFILL_COMMAND)
+        .map(|id| BackfillId::new(id.to_owned()).unwrap())
+        .collect();
+    for id in &ids {
+        state
+            .db
+            .backfill_store()
+            .register(id, "test")
+            .await
+            .expect("register");
+    }
+    let registrations = ids
+        .into_iter()
+        .map(|id| Registration {
+            definition: Arc::new(Three(id)),
+            automatic: false,
+        })
+        .collect();
+    state.backfills = Arc::new(Catalog::new(registrations, false).expect("catalog"));
+    (Arc::new(state), scratch)
+}
+
+fn credential(keys: &Keys, url: &str, method: &str, body: Option<&[u8]>) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let mut tags = vec![
+        Tag::parse(["u", url]).unwrap(),
+        Tag::parse(["method", method]).unwrap(),
+        Tag::parse(["nonce", &Uuid::new_v4().to_string()]).unwrap(),
+    ];
+    if let Some(body) = body {
+        tags.push(Tag::parse(["payload", &hex::encode(Sha256::digest(body))]).unwrap());
+    }
+    let event = EventBuilder::new(nostr::Kind::HttpAuth, "")
+        .tags(tags)
+        .sign_with_keys(keys)
+        .unwrap();
+    format!(
+        "Nostr {}",
+        base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&event).unwrap())
+    )
+}
+
+async fn send(
+    state: &Arc<AppState>,
+    host: &str,
+    url: String,
+    keys: &Keys,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    // NIP-98 binds a payload on every write, so writes always carry a body.
+    let body = body
+        .or_else(|| (method != "GET").then(|| json!({})))
+        .map(|b| b.to_string());
+    let auth = credential(keys, &url, method, body.as_deref().map(str::as_bytes));
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, host)
+        .header(header::AUTHORIZATION, auth)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, Body::from))
+        .unwrap();
+    let response = crate::router::build_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A signed request on the operator origin.
+async fn op(
+    state: &Arc<AppState>,
+    keys: &Keys,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let url = format!("http://{ORIGIN}{path}");
+    send(state, ORIGIN, url, keys, method, path, body).await
+}
+
+/// A signed request on the admin host, `path` relative to the API prefix.
+async fn admin(
+    state: &Arc<AppState>,
+    keys: &Keys,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let path = format!("/api/admin/v1{path}");
+    let url = format!("https://{ADMIN}{path}");
+    send(state, ADMIN, url, keys, method, &path, body).await
+}
+
+async fn propose(
+    state: &Arc<AppState>,
+    keys: &Keys,
+    id: Uuid,
+    kind: &str,
+    intent: Value,
+) -> (StatusCode, Value) {
+    let body = json!({ "kind": kind, "intent": intent });
+    op(
+        state,
+        keys,
+        "POST",
+        &format!("/operator/commands/{id}/propose"),
+        Some(body),
+    )
+    .await
+}
+
+async fn approve(state: &Arc<AppState>, keys: &Keys, id: Uuid) -> (StatusCode, Value) {
+    op(
+        state,
+        keys,
+        "POST",
+        &format!("/operator/commands/{id}/approve"),
+        None,
+    )
+    .await
+}
+
+/// Execute `kind` under the current mode: one call in mode 1, propose then
+/// approve by `b` in mode 2. Returns the executed command.
+async fn run(
+    state: &Arc<AppState>,
+    mode: i16,
+    a: &Keys,
+    b: &Keys,
+    kind: &str,
+    intent: Value,
+) -> Value {
+    let id = Uuid::new_v4();
+    let (status, command) = propose(state, a, id, kind, intent).await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {command}");
+    if mode == 1 {
+        assert_eq!(command["status"], "executed", "{kind}: {command}");
+        return command;
+    }
+    assert_eq!(command["status"], "pending", "{kind}: {command}");
+    assert_eq!(approve(state, a, id).await.1["error"], "same_signer");
+    let (status, command) = approve(state, b, id).await;
+    assert_eq!(status, StatusCode::OK, "{kind}: {command}");
+    assert_eq!(command["status"], "executed", "{kind}: {command}");
+    command
+}
+
+/// Three explicit operators: `a` from config, `b` and `c` on the roster.
+async fn operators(state: &AppState) -> (Keys, Keys) {
+    let (b, c) = (Keys::generate(), Keys::generate());
+    grant_operator(state, &b).await;
+    grant_operator(state, &c).await;
+    (b, c)
+}
+
+/// Provision `host` create-only for `owner`; returns the community id.
+async fn community(state: &Arc<AppState>, by: &Keys, owner: &Keys) -> (String, Uuid) {
+    let host = format!("c{}.example", Uuid::new_v4().simple());
+    let body = json!({
+        "host": host, "initial_owner_pubkey": owner.public_key().to_hex(), "create_only": true,
+    });
+    let (status, json) = op(state, by, "POST", "/operator/communities", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let id = state
+        .db
+        .lookup_community_by_host(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    (host, *id.as_uuid())
+}
+
+async fn owner_of(state: &AppState, community: Uuid) -> String {
+    sqlx::query_scalar(
+        "SELECT pubkey FROM relay_members WHERE community_id = $1 AND role = 'owner'",
+    )
+    .bind(community)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("owner")
+}
+
+async fn roster(state: &Arc<AppState>, keys: &Keys) -> String {
+    admin(state, keys, "GET", "/operators", None)
+        .await
+        .1
+        .to_string()
+}
+
+fn dual_control(response: &(StatusCode, Value)) {
+    assert_eq!(response.0, StatusCode::CONFLICT, "{}", response.1);
+    assert_eq!(
+        response.1["error"], "dual_control_required",
+        "{}",
+        response.1
+    );
+}
+
+/// Roster, backfill start, membership policy and ownership transfer: in mode
+/// 1 the direct route works and a proposal executes at once; in mode 2 the
+/// direct route answers `dual_control_required` and changes nothing, and a
+/// proposal waits for a second operator. Mutation: drop the gate → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn operators_actions_run_in_both_modes_and_direct_routes_gate_in_mode_two() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_modes", &a).await;
+    let (b, _c) = operators(&state).await;
+    let owner = Keys::generate();
+    for mode in [1, 2] {
+        set_signer_mode(&state, mode).await;
+        let target = Keys::generate().public_key().to_hex();
+        let roster_path = format!("/operators/{target}");
+        let put = admin(
+            &state,
+            &a,
+            "PUT",
+            &roster_path,
+            Some(json!({"role": "moderator"})),
+        )
+        .await;
+        let start = admin(
+            &state,
+            &a,
+            "POST",
+            &format!("/backfills/{BACKFILL}/start"),
+            Some(json!({ "requestId": Uuid::new_v4() })),
+        )
+        .await;
+        let (host, community_id) = community(&state, &a, &owner).await;
+        let policy = json!({
+            "community_id": community_id, "expected_host": host, "require_relay_membership": false,
+        });
+        let new_owner = Keys::generate();
+        let transfer = json!({
+            "community_id": community_id.to_string(),
+            "new_owner_pubkey": new_owner.public_key().to_hex(),
+            "expected_owner_pubkey": owner.public_key().to_hex(),
+        });
+        let path = "/operator/communities/membership-policy";
+        let membership = op(&state, &a, "POST", path, Some(policy.clone())).await;
+        let path = "/operator/communities/transfer";
+        let moved = op(&state, &a, "POST", path, Some(transfer.clone())).await;
+        let nip_fi = op(
+            &state,
+            &a,
+            "POST",
+            "/operator/communities/nip-fi-policy",
+            Some(json!({})),
+        )
+        .await;
+        let owner_now = owner_of(&state, community_id).await;
+        if mode == 1 {
+            assert_eq!(put.0, StatusCode::OK, "{}", put.1);
+            assert_eq!(start.0, StatusCode::OK, "{}", start.1);
+            assert_eq!(membership.0, StatusCode::OK, "{}", membership.1);
+            assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
+            assert_eq!(nip_fi.0, StatusCode::BAD_REQUEST, "{}", nip_fi.1);
+            assert_eq!(owner_now, new_owner.public_key().to_hex());
+            // Back to the original owner for the command below.
+            let back = json!({
+                "community_id": community_id.to_string(),
+                "new_owner_pubkey": owner.public_key().to_hex(),
+                "expected_owner_pubkey": new_owner.public_key().to_hex(),
+            });
+            let path = "/operator/communities/transfer";
+            assert_eq!(
+                op(&state, &a, "POST", path, Some(back)).await.0,
+                StatusCode::OK
+            );
+            let path = format!("/backfills/{BACKFILL}/pause");
+            let body = json!({ "requestId": Uuid::new_v4() });
+            assert_eq!(
+                admin(&state, &a, "POST", &path, Some(body)).await.0,
+                StatusCode::OK
+            );
+        } else {
+            for response in [&put, &start, &membership, &moved, &nip_fi] {
+                dual_control(response);
+            }
+            assert_eq!(owner_now, owner.public_key().to_hex());
+            let delete = admin(
+                &state,
+                &a,
+                "DELETE",
+                &format!("/operators/{}", b.public_key().to_hex()),
+                None,
+            )
+            .await;
+            dual_control(&delete);
+            // Single-policy routes keep working.
+            let path = format!("/backfills/{BACKFILL}/pause");
+            let body = json!({ "requestId": Uuid::new_v4() });
+            let pause = admin(&state, &a, "POST", &path, Some(body)).await;
+            assert_ne!(pause.1["error"], "dual_control_required", "{}", pause.1);
+        }
+        assert_eq!(roster(&state, &a).await.contains(&target), mode == 1);
+
+        // The same actions through commands.
+        let target = Keys::generate().public_key().to_hex();
+        let upsert = run(
+            &state,
+            mode,
+            &a,
+            &b,
+            "operator_upsert",
+            json!({"pubkey": target, "role": "moderator"}),
+        )
+        .await;
+        assert_eq!(upsert["receipt"]["effectiveRole"], "moderator");
+        assert!(roster(&state, &a).await.contains(&target));
+        let removed = run(
+            &state,
+            mode,
+            &a,
+            &b,
+            "operator_remove",
+            json!({"pubkey": target}),
+        )
+        .await;
+        assert_eq!(removed["receipt"]["deleted"], target.as_str());
+        assert!(!roster(&state, &a).await.contains(&target));
+        let backfill = BACKFILL_COMMAND[usize::try_from(mode - 1).unwrap()];
+        let started = run(
+            &state,
+            mode,
+            &a,
+            &b,
+            "backfill_start",
+            json!({ "id": backfill }),
+        )
+        .await;
+        assert!(started["receipt"].is_object(), "{started}");
+        let applied = run(&state, mode, &a, &b, "membership_policy", policy.clone()).await;
+        assert!(applied["receipt"].is_object(), "{applied}");
+        assert_eq!(applied["target_community"], json!(community_id));
+        let moved = run(&state, mode, &a, &b, "community_transfer", transfer).await;
+        assert_eq!(moved["target_community"], json!(community_id));
+        let owner_now = owner_of(&state, community_id).await;
+        assert_eq!(owner_now, new_owner.public_key().to_hex());
+        set_signer_mode(&state, 1).await;
+        let back = json!({
+            "community_id": community_id.to_string(),
+            "new_owner_pubkey": owner.public_key().to_hex(),
+            "expected_owner_pubkey": new_owner.public_key().to_hex(),
+        });
+        let path = "/operator/communities/transfer";
+        assert_eq!(
+            op(&state, &a, "POST", path, Some(back)).await.0,
+            StatusCode::OK
+        );
+    }
+}
+
+/// A retry with the same id replays the receipt and re-runs only the
+/// post-commit effects; concurrent approvals execute once.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn retries_replay_and_concurrent_approvals_execute_once() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_replay", &a).await;
+    let (b, c) = operators(&state).await;
+    let owner = Keys::generate();
+    let (host, community_id) = community(&state, &a, &owner).await;
+    let intent = json!({
+        "community_id": community_id, "expected_host": host, "require_relay_membership": false,
+    });
+
+    // Mode 1 lost response: the same id answers the same receipt.
+    let id = Uuid::new_v4();
+    let first = propose(&state, &a, id, "membership_policy", intent.clone()).await;
+    assert_eq!(first.1["status"], "executed", "{}", first.1);
+    let retry = propose(&state, &a, id, "membership_policy", intent.clone()).await;
+    assert_eq!(retry.0, StatusCode::OK, "{}", retry.1);
+    assert_eq!(retry.1["receipt"], first.1["receipt"]);
+    assert_eq!(retry.1["executed_at"], first.1["executed_at"]);
+    let reused = propose(
+        &state,
+        &a,
+        id,
+        "membership_policy",
+        json!({
+            "community_id": community_id, "expected_host": host, "require_relay_membership": true,
+        }),
+    )
+    .await;
+    assert_eq!(reused.0, StatusCode::CONFLICT);
+    assert_eq!(reused.1["error"], "command_id_reused");
+
+    // Mode 2 lost approval: the approver retries and gets the same receipt.
+    set_signer_mode(&state, 2).await;
+    let target = Keys::generate().public_key().to_hex();
+    let upsert = json!({"pubkey": target, "role": "moderator"});
+    let id = Uuid::new_v4();
+    assert_eq!(
+        propose(&state, &a, id, "operator_upsert", upsert.clone())
+            .await
+            .1["status"],
+        "pending"
+    );
+    let (_, listed) = op(&state, &c, "GET", "/operator/commands?status=pending", None).await;
+    assert!(listed.to_string().contains(&id.to_string()), "{listed}");
+    let first = approve(&state, &b, id).await;
+    assert_eq!(first.1["status"], "executed", "{}", first.1);
+    let retry = approve(&state, &b, id).await;
+    assert_eq!(retry.0, StatusCode::OK, "{}", retry.1);
+    assert_eq!(retry.1["receipt"], first.1["receipt"]);
+    let (status, got) = op(&state, &c, "GET", &format!("/operator/commands/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["receipt"], first.1["receipt"]);
+    let cancel = op(
+        &state,
+        &c,
+        "POST",
+        &format!("/operator/commands/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel.1["error"], "executed", "{}", cancel.1);
+
+    // Concurrent approval by two operators: one executes, both see it.
+    let target = Keys::generate().public_key().to_hex();
+    let id = Uuid::new_v4();
+    let intent = json!({"pubkey": target, "role": "moderator"});
+    assert_eq!(
+        propose(&state, &a, id, "operator_upsert", intent).await.1["status"],
+        "pending"
+    );
+    let (left, right) = tokio::join!(approve(&state, &b, id), approve(&state, &c, id));
+    for response in [&left, &right] {
+        assert_eq!(response.0, StatusCode::OK, "{}", response.1);
+        assert_eq!(response.1["status"], "executed");
+    }
+    assert_eq!(left.1["approved_by"], right.1["approved_by"]);
+    assert_eq!(left.1["receipt"], right.1["receipt"]);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM operator_commands WHERE id = $1 AND executed_at IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+
+    // Cancelled commands refuse approval.
+    let id = Uuid::new_v4();
+    let intent = json!({"pubkey": Keys::generate().public_key().to_hex(), "role": "moderator"});
+    propose(&state, &a, id, "operator_upsert", intent).await;
+    let cancel = op(
+        &state,
+        &c,
+        "POST",
+        &format!("/operator/commands/{id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel.0, StatusCode::OK, "{}", cancel.1);
+    assert_eq!(approve(&state, &b, id).await.1["error"], "cancelled");
+    let missing = op(
+        &state,
+        &a,
+        "GET",
+        &format!("/operator/commands/{}", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+}
+
+/// Raising the signer mode needs two explicit operators and no pending work.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn signer_mode_change_needs_quorum_and_quiet() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_signers", &a).await;
+    let refused = propose(
+        &state,
+        &a,
+        Uuid::new_v4(),
+        "signer_mode",
+        json!({"signers": 2}),
+    )
+    .await;
+    assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
+    assert_eq!(refused.1["error"], "quorum");
+
+    let (b, _c) = operators(&state).await;
+    set_signer_mode(&state, 2).await;
+    let pending = Uuid::new_v4();
+    let intent = json!({"pubkey": Keys::generate().public_key().to_hex(), "role": "moderator"});
+    propose(&state, &a, pending, "operator_upsert", intent).await;
+    let id = Uuid::new_v4();
+    assert_eq!(
+        propose(&state, &a, id, "signer_mode", json!({"signers": 1}))
+            .await
+            .1["status"],
+        "pending"
+    );
+    let noisy = approve(&state, &b, id).await;
+    assert_eq!(noisy.0, StatusCode::CONFLICT, "{}", noisy.1);
+    assert_eq!(noisy.1["error"], "not_quiet");
+    let path = format!("/operator/commands/{pending}/cancel");
+    assert_eq!(
+        op(&state, &b, "POST", &path, Some(json!({}))).await.0,
+        StatusCode::OK
+    );
+    let done = approve(&state, &b, id).await;
+    assert_eq!(done.1["status"], "executed", "{}", done.1);
+    assert_eq!(
+        state
+            .db
+            .control_plane()
+            .operator_signer_mode()
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// A service operator makes every call kgoose makes today, and nothing else.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn service_operator_makes_kgoose_calls_and_nothing_else() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_service", &a).await;
+    let service = Keys::generate();
+    let pubkey = service.public_key().to_hex();
+    let granted = propose(
+        &state,
+        &a,
+        Uuid::new_v4(),
+        "service_operator_grant",
+        json!({"pubkey": pubkey}),
+    )
+    .await;
+    assert_eq!(granted.1["receipt"]["granted"], true, "{}", granted.1);
+    // A service operator is not listed in the legacy roster.
+    let (_, roster) = admin(&state, &a, "GET", "/operators", None).await;
+    assert!(!roster.to_string().contains(&pubkey), "{roster}");
+
+    set_signer_mode(&state, 2).await;
+    let owner = Keys::generate();
+    let (host, community_id) = community(&state, &service, &owner).await;
+    let owner_hex = owner.public_key().to_hex();
+    let member = Keys::generate().public_key().to_hex();
+    let new_owner = Keys::generate().public_key().to_hex();
+    let ok: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", format!("/operator/communities?owner_pubkey={owner_hex}"), None),
+        ("GET", format!("/operator/communities/joined?member_pubkey={owner_hex}"), None),
+        ("GET", format!("/operator/communities/availability?host={host}"), None),
+        ("GET", format!("/operator/communities/membership-policy?community_id={community_id}&expected_host={host}"), None),
+        ("POST", "/operator/communities/invites".into(), Some(json!({"community_id": community_id.to_string(), "actor_pubkey": owner_hex}))),
+        ("POST", "/operator/communities/members".into(), Some(json!({"community_id": community_id.to_string(), "pubkey": member, "action": "add"}))),
+        ("GET", format!("/operator/communities/members?community_id={community_id}"), None),
+        ("POST", "/operator/communities/transfer".into(), Some(json!({"community_id": community_id.to_string(), "new_owner_pubkey": new_owner, "expected_owner_pubkey": owner_hex}))),
+        ("POST", "/operator/communities/transfer".into(), Some(json!({"community_id": community_id.to_string(), "new_owner_pubkey": owner_hex, "expected_owner_pubkey": new_owner}))),
+        ("POST", "/operator/communities/archive".into(), Some(json!({"host": host, "owner_pubkey": owner_hex}))),
+        ("POST", "/operator/communities/unarchive".into(), Some(json!({"host": host, "owner_pubkey": owner_hex}))),
+        ("POST", "/operator/communities/archive".into(), Some(json!({"host": host, "owner_pubkey": owner_hex}))),
+        ("POST", "/operator/communities/delete".into(), Some(json!({"host": host, "owner_pubkey": owner_hex, "request_id": Uuid::new_v4(), "acknowledgement_version": 1}))),
+    ];
+    for (method, path, body) in ok {
+        let (status, json) = op(&state, &service, method, &path, body).await;
+        // Archive commits and then answers 503 while connection propagation
+        // waits on Redis, which this relay does not have.
+        let propagating =
+            status == StatusCode::SERVICE_UNAVAILABLE && json["propagation"] == "pending";
+        assert!(
+            status.is_success() || propagating,
+            "{method} {path}: {status} {json}"
+        );
+    }
+
+    let other = format!("o{}.example", Uuid::new_v4().simple());
+    let forbidden: Vec<(&str, String, Option<Value>)> = vec![
+        (
+            "POST",
+            "/operator/communities".into(),
+            Some(json!({"host": other, "initial_owner_pubkey": owner_hex})),
+        ),
+        (
+            "POST",
+            "/operator/communities".into(),
+            Some(json!({"host": other})),
+        ),
+        (
+            "POST",
+            "/operator/communities/membership-policy".into(),
+            Some(
+                json!({"community_id": community_id, "expected_host": host, "require_relay_membership": true}),
+            ),
+        ),
+        (
+            "POST",
+            "/operator/communities/nip-fi-policy".into(),
+            Some(json!({})),
+        ),
+        ("GET", "/operator/commands".into(), None),
+        (
+            "POST",
+            format!("/operator/commands/{}/propose", Uuid::new_v4()),
+            Some(
+                json!({"kind": "operator_upsert", "intent": {"pubkey": member, "role": "operator"}}),
+            ),
+        ),
+    ];
+    for (method, path, body) in forbidden {
+        let (status, json) = op(&state, &service, method, &path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {json}");
+    }
+    let id = Uuid::new_v4();
+    propose(
+        &state,
+        &a,
+        id,
+        "operator_upsert",
+        json!({"pubkey": member, "role": "moderator"}),
+    )
+    .await;
+    assert_eq!(approve(&state, &service, id).await.0, StatusCode::FORBIDDEN);
+    let path = format!("/operators/{member}");
+    let put = admin(
+        &state,
+        &service,
+        "PUT",
+        &path,
+        Some(json!({"role": "operator"})),
+    )
+    .await;
+    assert_eq!(put.0, StatusCode::FORBIDDEN, "{}", put.1);
+}

@@ -93,7 +93,67 @@ pub async fn set_community_nip_fi_policy(
     let operator =
         authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body))
             .await?;
-    let request: Request = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    crate::api::commands::require_single(&state, crate::api::commands::Action::NipFiPolicy).await?;
+    let (intent, preflight) = prepare(&state, &body, operator.to_hex())?;
+    let outcome = state
+        .db
+        .set_community_nip_fi_policy(scope(&intent), &intent, preflight)
+        .await
+        .map_err(unavailable)?;
+    if matches!(outcome, PolicyOutcome::Accepted(_)) {
+        after_commit(
+            &state,
+            intent.tuple.community_id,
+            &intent.tuple.expected_host,
+        );
+    }
+    accepted(&state, outcome).map(Json)
+}
+
+/// After an accepted policy commits: drop the host's cached policy so the
+/// next fill reads it. Harmless to repeat.
+pub(crate) fn after_commit(state: &AppState, community_id: Uuid, host: &str) {
+    state.invalidate_community_host(&TenantContext::resolved(
+        CommunityId::from_uuid(community_id),
+        host,
+    ));
+}
+
+/// The `nip_fi_policy` command: the route's body as `intent`, applied on
+/// `tx` for the proposing `operator`, who keeps the operation's readback.
+pub(crate) async fn execute_command(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    intent: &Value,
+    operator: String,
+) -> Result<Value, Error> {
+    let body = serde_json::to_vec(intent).map_err(|_| invalid())?;
+    let (intent, preflight) = prepare(state, &body, operator)?;
+    let outcome = state
+        .db
+        .set_community_nip_fi_policy_in_transaction(tx, scope(&intent), &intent, preflight)
+        .await
+        .map_err(unavailable)?;
+    accepted(state, outcome)
+}
+
+/// The `nip_fi_policy` command's community and host, from its intent.
+pub(crate) fn command_target(intent: &Value) -> Option<(Uuid, String)> {
+    let request: Request = serde_json::from_value(intent.clone()).ok()?;
+    Some((request.community_id, request.expected_host))
+}
+
+fn scope(intent: &PolicyRequest) -> Scope {
+    Scope::Home(CommunityId::from_uuid(intent.tuple.community_id))
+}
+
+/// Validate a policy request body and its configured-trust preflight.
+fn prepare(
+    state: &AppState,
+    body: &[u8],
+    operator: String,
+) -> Result<(PolicyRequest, Result<(), &'static str>), Error> {
+    let request: Request = serde_json::from_slice(body).map_err(|_| invalid())?;
     let host = normalize_candidate_host(&request.expected_host).map_err(|_| invalid())?;
     if request.operation_id.is_nil()
         || request.community_id.is_nil()
@@ -116,38 +176,30 @@ pub async fn set_community_nip_fi_policy(
         expected_owner_pubkey: validate_pubkey_hex(&request.expected_owner_pubkey)
             .ok_or_else(invalid)?,
         expected_issuer: request.expected_issuer.unwrap_or_default(),
-        operator_pubkey: operator.to_hex(),
+        operator_pubkey: operator,
     };
     let preflight = if !state.config.nip_fi_changes {
         Err("upgrades_disabled")
     } else if request.requires_nip_fi {
-        upgrade_configured_trust(&state, &tuple.expected_host, &tuple.expected_issuer)
+        upgrade_configured_trust(state, &tuple.expected_host, &tuple.expected_issuer)
     } else {
         Ok(())
     };
-    let intent = PolicyRequest {
-        tuple,
-        requires_nip_fi: request.requires_nip_fi,
-        expected_policy_generation: request.expected_policy_generation,
-        expected_requires_nip_fi: request.expected_requires_nip_fi,
-    };
-    match state
-        .db
-        .set_community_nip_fi_policy(
-            Scope::Home(CommunityId::from_uuid(intent.tuple.community_id)),
-            &intent,
-            preflight,
-        )
-        .await
-        .map_err(unavailable)?
-    {
-        PolicyOutcome::Accepted(record) => {
-            state.invalidate_community_host(&TenantContext::resolved(
-                buzz_core::CommunityId::from_uuid(record.acceptance.community_id),
-                &record.acceptance.expected_host,
-            ));
-            Ok(response(&state, *record))
-        }
+    Ok((
+        PolicyRequest {
+            tuple,
+            requires_nip_fi: request.requires_nip_fi,
+            expected_policy_generation: request.expected_policy_generation,
+            expected_requires_nip_fi: request.expected_requires_nip_fi,
+        },
+        preflight,
+    ))
+}
+
+/// The answer for `outcome`: the receipt body, or its refusal.
+fn accepted(state: &AppState, outcome: PolicyOutcome) -> Result<Value, Error> {
+    match outcome {
+        PolicyOutcome::Accepted(record) => Ok(response(state, *record).0),
         PolicyOutcome::Refused(code) => Err(coded_api_error(
             match code {
                 "community_not_found" => StatusCode::NOT_FOUND,
@@ -170,9 +222,16 @@ pub async fn community_nip_fi_policy_status(
     RawQuery(raw): RawQuery,
     Query(query): Query<PolicyQuery>,
 ) -> Result<Json<Value>, Error> {
-    let operator =
-        authorize_operator_request(&state, &slot, &headers, "GET", PATH, raw.as_deref(), None)
-            .await?;
+    let operator = authorize_service_capable_request(
+        &state,
+        &slot,
+        &headers,
+        "GET",
+        PATH,
+        raw.as_deref(),
+        None,
+    )
+    .await?;
     match (query.operation_id, query.community_id, query.expected_host) {
         (Some(id), None, None) if !id.is_nil() => {
             let record = state
