@@ -1258,3 +1258,76 @@ async fn a_replay_after_purge_answers_the_redacted_receipt() {
     assert_eq!(replay["receipt"], json!({"redacted": true}), "{replay}");
     assert!(replay["effects_pending"].is_null(), "{replay}");
 }
+
+/// A rename proposed against an archived community's host is refused at
+/// proposal and records no command, even with two signers where an accepted
+/// proposal would wait: the proposal resolves only served hosts.
+/// Mutation: resolve with `lookup_community_by_host_for_management` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_rename_proposed_against_an_archived_community_is_refused() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_rename_archived", &a).await;
+    // Two signers, so a proposal that got past validation would persist as
+    // pending instead of executing and rolling back.
+    set_signer_mode(&state, 2).await;
+    let owner = Keys::generate();
+    let (host, community_id) = community(&state, &a, &owner).await;
+    let tenant = buzz_core::tenant::TenantContext::resolved(
+        buzz_core::CommunityId::from_uuid(community_id),
+        &host,
+    );
+    let channel =
+        crate::handlers::group_state_postgres_tests::create_channel(&state, &tenant, &owner, &[])
+            .await;
+    let old = state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), channel))
+        .await
+        .expect("channel")
+        .name;
+    state
+        .db
+        .archive_community_owned_by(
+            Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &buzz_core::tenant::relay_url_authority(&state.config.relay_url),
+        )
+        .await
+        .expect("archive community")
+        .expect("owned community");
+    let h = channel.to_string();
+    let event = EventBuilder::new(nostr::Kind::Custom(9002), "")
+        .tags([
+            Tag::parse(["h", h.as_str()]).unwrap(),
+            Tag::parse(["name", "renamed"]).unwrap(),
+        ])
+        .sign_with_keys(&a)
+        .unwrap();
+
+    let id = Uuid::new_v4();
+    let (status, refused) = op(
+        &state,
+        &a,
+        "POST",
+        &format!("/operator/commands/{id}/propose"),
+        Some(json!({
+            "kind": "channel_rename",
+            "intent": {
+                "community_host": host, "channel_id": channel,
+                "expected_name": old, "new_name": "renamed",
+            },
+            "event": event,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["code"], "unknown_community_host", "{refused}");
+    let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM operator_commands WHERE id = $1")
+        .bind(id)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("count commands");
+    assert_eq!(rows, 0, "no command is recorded");
+}
