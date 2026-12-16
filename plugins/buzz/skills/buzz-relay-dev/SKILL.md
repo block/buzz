@@ -68,9 +68,6 @@ never make a migration refuse a populated table.
 | Surface | Location | Notes |
 |---------|----------|-------|
 | CLI | `crates/buzz-cli` | Prefer new agent operations as CLI subcommands |
-| Dev MCP | `crates/buzz-dev-mcp` | Shell + file tools for agents |
-| ACP harness | `crates/buzz-acp` | Bridges Buzz events to agents |
-| Agent | `crates/buzz-agent` | Minimal ACP agent |
 | Event kinds | `crates/buzz-core/src/kind.rs` | Define new kinds here first |
 | Workflows | `crates/buzz-workflow` | YAML-as-code; evalexpr conditions |
 
@@ -84,7 +81,7 @@ bridge.
 | You changed | Run |
 |-------------|-----|
 | Formatting / docs / plugin manifests only (local iteration) | Validate JSON and run any manifest checks; still run `just ci` before opening a PR (row below) |
-| `buzz-cli` / MCP / agent crates | `cargo test -p <crate>` and relevant unit tests |
+| `buzz-cli` | `cargo test -p buzz-cli` |
 | `buzz-relay`, `buzz-db`, `buzz-auth` | `just test` (Postgres + Redis) |
 | Anything destined for a PR | `just ci` |
 
