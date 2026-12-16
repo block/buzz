@@ -176,12 +176,12 @@ async fn fetch(
 /// Read the signer mode while holding the mode lock shared for the rest of
 /// `tx`. Every write whose behaviour depends on the mode reads it this way,
 /// so a mode change cannot commit underneath it.
-pub(crate) async fn signer_mode_for_write(tx: &mut Transaction<'_, Postgres>) -> Result<u8> {
+pub(crate) async fn signer_mode_for_write(tx: &mut sqlx::PgConnection) -> Result<u8> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
         .bind(SIGNER_MODE_LOCK)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
-    read_mode(&mut **tx).await
+    read_mode(&mut *tx).await
 }
 
 async fn read_mode(executor: impl sqlx::PgExecutor<'_>) -> Result<u8> {
