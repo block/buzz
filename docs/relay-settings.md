@@ -93,6 +93,7 @@ Read once at startup.
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
+| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 

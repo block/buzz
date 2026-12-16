@@ -131,6 +131,64 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
     None
 }
 
+/// Refusal for `mentionable` on a relay run without
+/// `BUZZ_MENTIONABLE_GROUPS=true`.
+pub(crate) const MENTIONABLE_GROUPS_OFF: &str = "mentionable groups are turned off on this relay";
+
+/// A group's mention settings as a kind:9007 or kind:9002 asks for them:
+/// the parsed `handle` tag and the `mentionable` flag, each `None` when
+/// absent.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MentionSettings {
+    pub handle: Option<String>,
+    pub mentionable: Option<bool>,
+}
+
+/// Reads and checks the `handle` and `mentionable` tags of a kind:9007 or
+/// kind:9002 for a channel of `channel_type`: only a group takes them, a
+/// handle must parse ([`buzz_core::channel::parse_group_handle`]), and
+/// `mentionable` may be turned on only while `mentionable_groups` (the
+/// relay's switch) is on. Turning it off is always allowed. Who may set
+/// them (owners and admins) is decided with the other privileged tags.
+pub(crate) fn mention_settings(
+    channel_type: &str,
+    event: &Event,
+    mentionable_groups: bool,
+) -> Result<MentionSettings, String> {
+    let mut settings = MentionSettings::default();
+    for tag in event.tags.iter() {
+        match tag.kind().to_string().as_str() {
+            "handle" => {
+                let raw = tag.content().ok_or("handle tag must have a value")?;
+                settings.handle = Some(buzz_core::channel::parse_group_handle(raw)?);
+            }
+            "mentionable" => {
+                settings.mentionable = Some(match tag.content() {
+                    Some("true") => true,
+                    Some("false") => false,
+                    Some(v) => {
+                        return Err(format!(
+                            "invalid mentionable value: {v} (must be \"true\" or \"false\")"
+                        ))
+                    }
+                    None => return Err("mentionable tag must have a value".into()),
+                });
+            }
+            _ => {}
+        }
+    }
+    if settings == MentionSettings::default() {
+        return Ok(settings);
+    }
+    if !is_group(channel_type) {
+        return Err(buzz_db::channel::GROUP_SETTINGS_ONLY.into());
+    }
+    if settings.mentionable == Some(true) && !mentionable_groups {
+        return Err(MENTIONABLE_GROUPS_OFF.into());
+    }
+    Ok(settings)
+}
+
 /// Why one person named by a kind:9000 may not be put in a group: they are
 /// an agent (`agent_owner` is their recorded owner), or the event asks
 /// for the `bot` role, or for `writer`, which means nothing in a group.
@@ -189,6 +247,55 @@ mod tests {
             .tags(tags)
             .sign_with_keys(&Keys::generate())
             .expect("sign")
+    }
+
+    /// Only a group takes `handle` and `mentionable`; a handle must parse,
+    /// and `mentionable` turns on only while the switch is on (off always
+    /// works).
+    /// Mutation: drop the group check, the handle parse or the switch check
+    /// from `mention_settings` → RED.
+    #[test]
+    fn mention_settings_take_only_valid_group_values() {
+        let group = ChannelType::Group.as_str();
+        let stream = ChannelType::Stream.as_str();
+        let none = event(&[&["name", "x"]]);
+        assert_eq!(
+            mention_settings(stream, &none, false),
+            Ok(MentionSettings::default())
+        );
+        let on = event(&[&["mentionable", "true"], &["handle", "@Design"]]);
+        assert_eq!(
+            mention_settings(group, &on, true),
+            Ok(MentionSettings {
+                handle: Some("design".into()),
+                mentionable: Some(true),
+            })
+        );
+        assert_eq!(
+            mention_settings(group, &on, false),
+            Err(MENTIONABLE_GROUPS_OFF.to_string())
+        );
+        let off = event(&[&["mentionable", "false"]]);
+        assert_eq!(
+            mention_settings(group, &off, false).map(|s| s.mentionable),
+            Ok(Some(false))
+        );
+        let handle_only = event(&[&["handle", "ops"]]);
+        assert!(mention_settings(group, &handle_only, false).is_ok());
+        for stray in [&on, &off, &handle_only] {
+            assert_eq!(
+                mention_settings(stream, stray, true),
+                Err(buzz_db::channel::GROUP_SETTINGS_ONLY.to_string())
+            );
+        }
+        for bad in [
+            event(&[&["handle", "design team"]]),
+            event(&[&["handle"]]),
+            event(&[&["mentionable", "yes"]]),
+            event(&[&["mentionable"]]),
+        ] {
+            assert!(mention_settings(group, &bad, true).is_err());
+        }
     }
 
     /// A group create carries no content: it would be the group's first
