@@ -2565,7 +2565,7 @@ mod tests {
         );
         assert_dynamic(&repetition_first);
         // With the arms the other way round Rust picks `$x:tt`.
-        let tt_first = source_errors(
+        let tt_first = scan_source(
             "arm-tt-first",
             &[
                 "macro_rules! pred {",
@@ -2577,7 +2577,17 @@ mod tests {
                 "}",
             ],
         );
-        assert!(tt_first.is_empty(), "{tt_first:?}");
+        // Exactly one statement is emitted, the scoped one: a call that
+        // silently emitted nothing would also report no errors.
+        assert_eq!(
+            all_sites(&tt_first),
+            [(
+                6,
+                "SELECT id FROM events WHERE community_id = $1".to_owned()
+            )]
+        );
+        let errors = errors_of(tt_first);
+        assert!(errors.is_empty(), "{errors:?}");
         // A fragment forwarded as an opaque expression does not match a
         // literal in the next macro, so Rust takes the second arm.
         let forwarded = source_errors(
