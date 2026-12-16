@@ -592,6 +592,22 @@ impl Walker {
         mac.path.is_ident(name) && !self.shadowed(name)
     }
 
+    /// True when `mac` is the built-in `include_str!`: a bare call that
+    /// nothing may have replaced, or one written `std::` or `core::`, which
+    /// no crate item can shadow.
+    fn is_include_str(&self, mac: &Macro) -> bool {
+        let segments: Vec<String> = mac
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        self.is_builtin(mac, "include_str")
+            || (segments.len() == 2
+                && matches!(segments[0].as_str(), "std" | "core")
+                && segments[1] == "include_str")
+    }
+
     /// True when a bare `name!` of a built-in macro may not be the built-in.
     fn shadowed(&self, name: &str) -> bool {
         self.globals
@@ -652,7 +668,7 @@ impl Walker {
         self.functions.push(Function {
             fleet: starts_with_fleet_key(sig, block),
             scopes: vec![params],
-            rebound: rebound_names(sig, block),
+            rebound: rebound_names(&self.globals, sig, block),
         });
         self.items.push(sig.ident.to_string());
         visit(self);
@@ -1127,7 +1143,7 @@ impl<'ast> Visit<'ast> for Walker {
             let span = syn::spanned::Spanned::span(mac);
             return self.concat(span, mac.tokens.clone(), false);
         }
-        if self.is_builtin(mac, "include_str") {
+        if self.is_include_str(mac) {
             if let Ok(path) = syn::parse2::<LitStr>(mac.tokens.clone()) {
                 self.include(path.span(), &path.value());
             }
@@ -1384,16 +1400,35 @@ fn type_names(ty: &syn::Type, name: &str) -> bool {
 /// Every name `pat` binds.
 /// The names bound more than once by the parameters and the patterns of
 /// `block`, closures included.
-fn rebound_names(sig: &syn::Signature, block: &syn::Block) -> HashSet<String> {
-    #[derive(Default)]
-    struct Count(HashMap<String, usize>);
-    impl<'ast> Visit<'ast> for Count {
+fn rebound_names(globals: &Globals, sig: &syn::Signature, block: &syn::Block) -> HashSet<String> {
+    struct Count<'g> {
+        globals: &'g Globals,
+        names: HashMap<String, usize>,
+    }
+    impl<'ast> Visit<'ast> for Count<'_> {
         fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-            *self.0.entry(pat.ident.to_string()).or_default() += 1;
+            *self.names.entry(pat.ident.to_string()).or_default() += 1;
             visit::visit_pat_ident(self, pat);
         }
+
+        // The body of a macro of the crate may bind a name its caller
+        // passes in (`let $q = …;`), which the unexpanded tree does not
+        // show: every name in its arguments counts as bound once more.
+        // Macros of other crates are left alone.
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let mut idents = Vec::new();
+            let local = expand::macro_name(mac).is_some_and(|name| self.globals.is_macro(&name));
+            macro_idents(self.globals, mac.tokens.clone(), local, &mut idents);
+            for name in idents {
+                *self.names.entry(name).or_default() += 2;
+            }
+            visit::visit_macro(self, mac);
+        }
     }
-    let mut count = Count::default();
+    let mut count = Count {
+        globals,
+        names: HashMap::new(),
+    };
     for input in &sig.inputs {
         if let syn::FnArg::Typed(arg) = input {
             count.visit_pat(&arg.pat);
@@ -1401,11 +1436,37 @@ fn rebound_names(sig: &syn::Signature, block: &syn::Block) -> HashSet<String> {
     }
     count.visit_block(block);
     count
-        .0
+        .names
         .into_iter()
         .filter(|(_, times)| *times > 1)
         .map(|(name, _)| name)
         .collect()
+}
+
+/// The names written in `tokens` when they are the arguments of a macro of
+/// the crate (`all`), or inside a call of one nested in other tokens.
+fn macro_idents(globals: &Globals, tokens: TokenStream, all: bool, out: &mut Vec<String>) {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => macro_idents(globals, group.stream(), all, out),
+            TokenTree::Ident(ident) => {
+                if all {
+                    out.push(ident.to_string());
+                }
+                let called = matches!(
+                    (tokens.get(index + 1), tokens.get(index + 2)),
+                    (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(_))) if bang.as_char() == '!'
+                );
+                if called && globals.is_macro(&ident.to_string()) {
+                    if let Some(TokenTree::Group(group)) = tokens.get(index + 2) {
+                        macro_idents(globals, group.stream(), true, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn pattern_names(pat: &syn::Pat) -> Vec<String> {
@@ -2495,6 +2556,94 @@ mod tests {
     }
 
     #[test]
+    fn a_qualified_include_str_is_read_like_the_bare_one() {
+        fn errors(name: &str, path: &str, text: &str) -> Vec<String> {
+            let source =
+                format!("fn f() {{\n    let _ = sqlx::query({path}!(\"query.sql\"));\n}}\n");
+            let scan = Tree::new(name, &[("src/lib.rs", &source), ("src/query.sql", text)]).scan();
+            assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+            errors_of(scan)
+        }
+        let unscoped = "SELECT id FROM events WHERE id = $1";
+        let scoped = "SELECT id FROM events WHERE community_id = $1";
+        for (name, path) in [
+            ("include-bare", "include_str"),
+            ("include-std", "std::include_str"),
+            ("include-core", "core::include_str"),
+        ] {
+            assert_unfiltered(&errors(&format!("{name}-bad"), path, unscoped));
+            let good = errors(&format!("{name}-good"), path, scoped);
+            assert!(good.is_empty(), "{path}: {good:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_a_macro_of_the_crate_is_given_may_be_rebound_by_it() {
+        let send = "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));";
+        // The macro's body is `let $q = …;`: the call rebinds `q`, which
+        // the tree before expansion does not show.
+        let rebound = source_errors(
+            "macro-rebind",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"community_id = $1\";",
+                "    replace_pred!(q);",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&rebound);
+        // The same through a call nested in another macro's arguments.
+        let nested = source_errors(
+            "macro-rebind-nested",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"community_id = $1\";",
+                "    ext::wrap!(replace_pred!(q));",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&nested);
+        // A macro of another crate names `q` without binding it: the name
+        // is still read.
+        let foreign = source_errors(
+            "macro-rebind-foreign",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"community_id = $1\";",
+                "    tracing::info!(q = %q);",
+                send,
+                "}",
+            ],
+        );
+        assert!(foreign.is_empty(), "{foreign:?}");
+        let foreign_bad = source_errors(
+            "macro-rebind-foreign-bad",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"id = $1\";",
+                "    tracing::info!(q = %q);",
+                send,
+                "}",
+            ],
+        );
+        assert_unfiltered(&foreign_bad);
+    }
+
+    #[test]
     fn a_macro_call_is_dynamic_when_its_name_may_be_imported() {
         let unscoped =
             "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n";
@@ -3230,7 +3379,8 @@ mod tests {
                 send_filter("")
             )
         };
-        let cases: [(&str, &dyn Fn(&str) -> String); 4] = [
+        type Case<'a> = (&'a str, &'a dyn Fn(&str) -> String);
+        let cases: [Case; 4] = [
             ("bare-one-glob-module", &in_glob_module),
             ("bare-one-root", &at_root),
             ("bare-one-module", &in_module),
