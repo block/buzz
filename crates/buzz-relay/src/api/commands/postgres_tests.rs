@@ -1135,3 +1135,126 @@ async fn a_timed_out_backfill_start_command_executes_with_its_failure_counted() 
         assert!(row.last_error.unwrap().contains("time bound"));
     }
 }
+
+/// Run `host`'s community through the Postgres purge.
+async fn purge(state: &AppState, host: &str) {
+    state
+        .db
+        .deletion_store()
+        .purge_postgres_for_test(host)
+        .await
+        .expect("purge community");
+}
+
+/// The stored target, intent and receipt of command `id`.
+async fn stored(state: &AppState, id: Uuid) -> (Option<Uuid>, Value, Option<Value>) {
+    sqlx::query_as("SELECT target_community, intent, receipt FROM operator_commands WHERE id = $1")
+        .bind(id)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read command")
+}
+
+/// A rename proposed with a non-canonical host (uppercase, trailing dot)
+/// targets the community it renames in, so the community's purge severs it
+/// and no channel name survives in the command. A host serving nothing is
+/// refused at proposal. Mutation: propose with the raw host → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_non_canonical_rename_host_is_purged_with_its_community() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_rename_purge", &a).await;
+    let owner = Keys::generate();
+    let (host, community_id) = community(&state, &a, &owner).await;
+    let tenant = buzz_core::tenant::TenantContext::resolved(
+        buzz_core::CommunityId::from_uuid(community_id),
+        &host,
+    );
+    let channel =
+        crate::handlers::group_state_postgres_tests::create_channel(&state, &tenant, &owner, &[])
+            .await;
+    let old = state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), channel))
+        .await
+        .expect("channel")
+        .name;
+    let h = channel.to_string();
+    let rename = |raw_host: &str| {
+        let event = EventBuilder::new(nostr::Kind::Custom(9002), "")
+            .tags([
+                Tag::parse(["h", h.as_str()]).unwrap(),
+                Tag::parse(["name", "secret-new-name"]).unwrap(),
+            ])
+            .sign_with_keys(&a)
+            .unwrap();
+        json!({
+            "kind": "channel_rename",
+            "intent": {
+                "community_host": raw_host, "channel_id": channel,
+                "expected_name": old, "new_name": "secret-new-name",
+            },
+            "event": event,
+        })
+    };
+
+    let (status, refused) = op(
+        &state,
+        &a,
+        "POST",
+        &format!("/operator/commands/{}/propose", Uuid::new_v4()),
+        Some(rename("nobody.example")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["code"], "unknown_community_host");
+
+    let id = Uuid::new_v4();
+    let (status, executed) = op(
+        &state,
+        &a,
+        "POST",
+        &format!("/operator/commands/{id}/propose"),
+        Some(rename(&format!("{}.", host.to_uppercase()))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{executed}");
+    assert_eq!(executed["status"], "executed", "{executed}");
+    assert_eq!(stored(&state, id).await.0, Some(community_id));
+
+    purge(&state, &host).await;
+    let (target, intent, receipt) = stored(&state, id).await;
+    assert_eq!(target, None);
+    let redacted = json!({"redacted": true});
+    assert_eq!(intent, redacted);
+    assert_eq!(receipt, Some(redacted));
+}
+
+/// A purge clears an executed command's outstanding effect: a replay
+/// afterwards answers the redacted receipt instead of failing on the
+/// community that no longer exists. Mutation: keep `effects_pending` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_replay_after_purge_answers_the_redacted_receipt() {
+    let a = Keys::generate();
+    let (mut state, _scratch) = relay("cmd_purge_replay", &a).await;
+    Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config).relay_private_key =
+        Some(Keys::generate().secret_key().to_secret_hex());
+    let owner = Keys::generate();
+    let (host, community_id) = community(&state, &a, &owner).await;
+    let id = Uuid::new_v4();
+    let intent = json!({
+        "community_id": community_id, "expected_host": host,
+        "require_relay_membership": true,
+    });
+    let (status, closed) = propose(&state, &a, id, "membership_policy", intent).await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    owe_sweep(&state, id).await;
+
+    purge(&state, &host).await;
+    let (status, replay) = approve(&state, &a, id).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["status"], "executed", "{replay}");
+    assert_eq!(replay["receipt"], json!({"redacted": true}), "{replay}");
+    assert!(replay["effects_pending"].is_null(), "{replay}");
+}
