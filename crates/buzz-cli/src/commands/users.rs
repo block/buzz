@@ -1025,10 +1025,17 @@ fn expiry_unit_secs(unit: char) -> Option<u64> {
 /// A bare integer is a unix timestamp; an integer with an `s`, `m`, `h`, `d`,
 /// or `w` suffix is a duration from `now`.
 fn parse_expiry(value: &str, now: u64) -> Result<u64, CliError> {
+    parse_future_time("--expires", value, now)
+}
+
+/// Resolve `flag`'s value to an absolute unix time that is after `now`: a
+/// bare integer is a unix timestamp, and an integer with an `s`, `m`, `h`,
+/// `d`, or `w` suffix is a duration from `now`.
+pub(crate) fn parse_future_time(flag: &str, value: &str, now: u64) -> Result<u64, CliError> {
     let value = value.trim();
     let bad = || {
         CliError::Usage(format!(
-            "--expires must be a unix timestamp or a duration like 30m, 2h, 1d (got: {value})"
+            "{flag} must be a unix timestamp or a duration like 30m, 2h, 1d (got: {value})"
         ))
     };
     let split = value
@@ -1053,13 +1060,13 @@ fn parse_expiry(value: &str, now: u64) -> Result<u64, CliError> {
     };
     if expires_at <= now {
         return Err(CliError::Usage(format!(
-            "--expires must be in the future (got {expires_at}, now is {now}); a bare number is a unix timestamp, so add a unit such as 1h for a duration"
+            "{flag} must be in the future (got {expires_at}, now is {now}); a bare number is a unix timestamp, so add a unit such as 1h for a duration"
         )));
     }
     Ok(expires_at)
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
