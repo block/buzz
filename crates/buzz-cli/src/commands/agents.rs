@@ -106,7 +106,7 @@ pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), Cli
 
         AgentsCmd::DeleteRecord { agent_pubkey } => {
             validate_hex64(&agent_pubkey)?;
-            let output = cmd_delete_record(client, &agent_pubkey.to_ascii_lowercase()).await?;
+            let output = cmd_delete_record(client, &agent_pubkey).await?;
             println!("{output}");
             Ok(())
         }
@@ -115,8 +115,7 @@ pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), Cli
 
 /// The owner's kind:30177 record coordinate for `agent`: `30177:<owner>:<agent>`.
 fn agent_record_coordinate(owner: &PublicKey, agent_hex: &str) -> Coordinate {
-    Coordinate::new(Kind::Custom(KIND_MANAGED_AGENT as u16), *owner)
-        .identifier(agent_hex.to_ascii_lowercase())
+    Coordinate::new(Kind::Custom(KIND_MANAGED_AGENT as u16), *owner).identifier(agent_hex)
 }
 
 /// NIP-09 deletion of one addressable coordinate: kind 5, one `a` tag, empty
@@ -146,7 +145,7 @@ fn agent_record_filter(owner: &PublicKey, agent_hex: &str) -> serde_json::Value 
     json!({
         "kinds": [KIND_MANAGED_AGENT],
         "authors": [owner.to_hex()],
-        "#d": [agent_hex.to_ascii_lowercase()],
+        "#d": [agent_hex],
         "limit": 1,
         "consistency": "strong",
     })
@@ -171,6 +170,8 @@ async fn cmd_delete_record(
     client: &BuzzClient,
     agent_hex: &str,
 ) -> Result<serde_json::Value, CliError> {
+    // Records are keyed by the lowercase hex pubkey.
+    let agent_hex = &agent_hex.to_ascii_lowercase();
     let me = client.public_key();
     let Some(record) = query_agent_record(client, &me, agent_hex).await? else {
         return Err(CliError::NotFound(format!(
@@ -209,7 +210,7 @@ async fn cmd_delete_record(
             "a different record is live now, which a Buzz Desktop that still runs \
              this agent may be publishing; delete the agent there instead"
         } else {
-            "the relay did not apply the deletion; try again once your clock has passed \
+            "the relay has not applied the deletion; try again once your clock has passed \
              the deletion's created_at (an earlier rerun resends the same deletion)"
         };
         return Err(CliError::Other(format!(
@@ -1571,7 +1572,7 @@ mod tests {
         let (url, relay, _server) = delete_record_relay(move |_| reply.clone(), accepted()).await;
         let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
         assert!(
-            matches!(&result, Err(CliError::Other(m)) if m.contains("did not apply")),
+            matches!(&result, Err(CliError::Other(m)) if m.contains("has not applied")),
             "{result:?}"
         );
         assert_eq!(relay.events.lock().unwrap().len(), 1);
