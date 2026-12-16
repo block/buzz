@@ -351,16 +351,6 @@ pub(crate) struct FinalAdmissionCheck {
     pub(crate) owner_was_relay_member_at_admission: bool,
 }
 
-fn admission_db_error_class(error: &buzz_db::DbError) -> &'static str {
-    match error {
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut) => "pool_timeout",
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolClosed) => "pool_closed",
-        buzz_db::DbError::Sqlx(sqlx::Error::Io(_)) => "io_error",
-        error if error.is_statement_cancelled() => "statement_cancelled",
-        _ => "database_error",
-    }
-}
-
 /// Final ban and relay-membership verdict for an authenticating socket.
 ///
 /// Callers bind the socket to `pubkey` first (the registry a ban's or
@@ -418,7 +408,7 @@ pub(crate) async fn final_admission_check(
             (Some(_), true) => true,
             (Some(owner), false) => match state
                 .db
-                .is_relay_member_writer(community, &hex::encode(owner))
+                .is_relay_member_writer(buzz_db::Scope::Home(community), &hex::encode(owner))
                 .await
             {
                 Ok(is_member) => is_member,
@@ -426,7 +416,7 @@ pub(crate) async fn final_admission_check(
                     warn!(
                         community = %community,
                         pubkey = %pubkey.to_hex(),
-                        error_class = admission_db_error_class(&error),
+                        error_class = error.authorization_failure_class(),
                         "captured-owner membership writer check failed at admission; denying"
                     );
                     final_check.denial = Some(AdmissionDenial {
@@ -3810,7 +3800,7 @@ mod tests {
                 state
                     .db
                     .ban_community_member(
-                        community,
+                        buzz_db::Scope::Home(community),
                         key.public_key().as_bytes(),
                         bystander.public_key().as_bytes(),
                         None,

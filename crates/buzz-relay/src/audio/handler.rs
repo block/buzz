@@ -17462,7 +17462,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    buzz_db::Scope::Home(tenant.community()),
                     member.public_key().as_bytes(),
                     member.public_key().as_bytes(),
                     None,

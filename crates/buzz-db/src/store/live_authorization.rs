@@ -87,6 +87,8 @@ pub struct LiveAuthorizationState {
     pub session_owner_is_relay_member: bool,
     /// The principal's currently recorded agent owner, if any.
     pub agent_owner_pubkey: Option<[u8; 32]>,
+    /// Whether the community requires relay membership independently of the process default.
+    pub require_relay_membership: bool,
     /// Whether the principal is currently in the community relay roster.
     pub relay_member: bool,
     /// Whether its current owner is currently in the community relay roster.
@@ -133,6 +135,7 @@ async fn live_authorization_state_batch(
         SELECT requested.community_id,
                requested.pubkey,
                requested.session_owner_pubkey,
+               COALESCE(communities.require_relay_membership, true) AS require_relay_membership,
                EXISTS (
                    SELECT 1
                    FROM relay_members
@@ -163,6 +166,7 @@ async fn live_authorization_state_batch(
                           OR community_bans.ban_expires_at > now())
                ) AS banned
         FROM requested
+        LEFT JOIN communities ON communities.id = requested.community_id
         LEFT JOIN users
           ON users.community_id = requested.community_id
          AND users.pubkey = requested.pubkey
@@ -192,6 +196,7 @@ async fn live_authorization_state_batch(
                 session_owner_pubkey,
                 session_owner_is_relay_member: row.try_get("session_owner_is_relay_member")?,
                 agent_owner_pubkey,
+                require_relay_membership: row.try_get("require_relay_membership")?,
                 relay_member: row.try_get("relay_member")?,
                 owner_is_relay_member: row.try_get("owner_is_relay_member")?,
                 banned: row.try_get("banned")?,
@@ -383,10 +388,10 @@ mod postgres_tests {
             .unwrap()
             .expect("server cancels before client deadline")
             .expect_err("locked batch must fail");
-        let DbError::Sqlx(sqlx::Error::Database(error)) = error else {
-            panic!("expected PostgreSQL statement cancellation, got {error:?}");
-        };
-        assert_eq!(error.code().as_deref(), Some("57014"));
+        assert!(
+            error.is_statement_cancelled(),
+            "expected statement cancellation: {error:?}"
+        );
         let _available =
             tokio::time::timeout(std::time::Duration::from_millis(1500), db.pool.acquire())
                 .await
@@ -427,6 +432,11 @@ mod postgres_tests {
         let relay_keypair = Keys::generate();
         let community_a = make_community(&db).await;
         let community_b = make_community(&db).await;
+        sqlx::query("UPDATE communities SET require_relay_membership = true WHERE id = $1")
+            .bind(*community_a.as_uuid())
+            .execute(&db.pool)
+            .await
+            .expect("make community A members-only");
         let owner = pubkey();
         let current_owner = pubkey();
         let agent = pubkey();
@@ -444,25 +454,29 @@ mod postgres_tests {
             timed_out,
             actor,
         ] {
-            db.ensure_user_for_authorization(community_a, &key)
+            db.ensure_user_for_authorization(crate::Scope::Home(community_a), &key)
                 .await
                 .expect("create community A user");
         }
-        db.ensure_user_for_authorization(community_b, &direct)
+        db.ensure_user_for_authorization(crate::Scope::Home(community_b), &direct)
             .await
             .expect("create community B user");
-        db.ensure_user_for_authorization(community_b, &late_link_agent)
+        db.ensure_user_for_authorization(crate::Scope::Home(community_b), &late_link_agent)
             .await
             .expect("create community B agent");
-        db.ensure_user_for_authorization(community_b, &current_owner)
+        db.ensure_user_for_authorization(crate::Scope::Home(community_b), &current_owner)
             .await
             .expect("create community B owner");
-        db.set_agent_owner_for_authorization(community_a, &agent, &current_owner)
-            .await
-            .expect("record agent owner");
+        db.set_agent_owner_for_authorization(
+            crate::Scope::Home(community_a),
+            &agent,
+            &current_owner,
+        )
+        .await
+        .expect("record agent owner");
         let _membership = db
             .add_relay_member(
-                community_a,
+                crate::Scope::Home(community_a),
                 &hex::encode(owner),
                 "member",
                 None,
@@ -472,7 +486,7 @@ mod postgres_tests {
             .expect("add owner to community A");
         let _membership = db
             .add_relay_member(
-                community_a,
+                crate::Scope::Home(community_a),
                 &hex::encode(current_owner),
                 "member",
                 None,
@@ -482,7 +496,7 @@ mod postgres_tests {
             .expect("add current owner to community A");
         let _membership = db
             .add_relay_member(
-                community_b,
+                crate::Scope::Home(community_b),
                 &hex::encode(direct),
                 "member",
                 None,
@@ -492,7 +506,7 @@ mod postgres_tests {
             .expect("add principal to community B");
         let _membership = db
             .add_relay_member(
-                community_b,
+                crate::Scope::Home(community_b),
                 &hex::encode(current_owner),
                 "member",
                 None,
@@ -502,20 +516,34 @@ mod postgres_tests {
             .expect("add current owner to community B");
         // Capture the session as ownerless, then commit its first owner link.
         // This is the supported None -> Some ownership transition.
-        db.set_agent_owner_for_authorization(community_a, &late_link_agent, &current_owner)
-            .await
-            .expect("record late owner link in community A");
-        db.set_agent_owner_for_authorization(community_b, &late_link_agent, &current_owner)
-            .await
-            .expect("record same owner link in community B");
-        db.ban_community_member(community_a, &owner, &actor, None, None)
+        db.set_agent_owner_for_authorization(
+            crate::Scope::Home(community_a),
+            &late_link_agent,
+            &current_owner,
+        )
+        .await
+        .expect("record late owner link in community A");
+        db.set_agent_owner_for_authorization(
+            crate::Scope::Home(community_b),
+            &late_link_agent,
+            &current_owner,
+        )
+        .await
+        .expect("record same owner link in community B");
+        db.ban_community_member(crate::Scope::Home(community_a), &owner, &actor, None, None)
             .await
             .expect("ban agent owner in community A");
-        db.ban_community_member(community_a, &current_owner, &actor, None, None)
-            .await
-            .expect("ban current agent owner in community A");
+        db.ban_community_member(
+            crate::Scope::Home(community_a),
+            &current_owner,
+            &actor,
+            None,
+            None,
+        )
+        .await
+        .expect("ban current agent owner in community A");
         db.timeout_community_member(
-            community_a,
+            crate::Scope::Home(community_a),
             &timed_out,
             &actor,
             Utc::now() + Duration::minutes(5),
@@ -607,6 +635,8 @@ mod postgres_tests {
             "captured-owner membership is community scoped"
         );
 
+        assert!(state(community_a, direct).require_relay_membership);
+        assert!(!state(community_b, direct).require_relay_membership);
         assert!(!state(community_a, direct).relay_member);
         assert!(state(community_b, direct).relay_member);
         let timeout_state = state(community_a, timed_out);
