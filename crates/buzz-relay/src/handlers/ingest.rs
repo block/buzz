@@ -35,7 +35,7 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEAM_CATALOG, KIND_TEXT_NOTE,
     KIND_UNPIN_MESSAGE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -623,6 +623,9 @@ fn map_relay_admin_error(error: super::relay_admin::RelayAdminError) -> IngestEr
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ),
         RelayAdminError::Rejected(reason) => IngestError::Rejected(format!("invalid: {reason}")),
+        RelayAdminError::GrantWriteFailed => {
+            IngestError::Internal("error: failed to set grant".to_string())
+        }
         // Only the restriction lookup produces this arm.
         RelayAdminError::Internal(reason) => IngestError::ban(
             BanRefusal::Unavailable,
@@ -703,14 +706,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
             Ok(Scope::AdminChannels)
         }
         // NIP-43: relay membership admin commands (9030–9032) + Buzz
-        // workspace-profile command (9033).
-        k if k == RELAY_ADMIN_ADD_MEMBER
-            || k == RELAY_ADMIN_REMOVE_MEMBER
-            || k == RELAY_ADMIN_CHANGE_ROLE
-            || k == RELAY_ADMIN_SET_WORKSPACE_PROFILE =>
-        {
-            Ok(Scope::AdminUsers)
-        }
+        // community admin commands (9033, 9034).
+        k if is_relay_admin_kind(k) => Ok(Scope::AdminUsers),
         // NIP-IA: identity archive/unarchive requests (9035/9036).
         // Scope is intentionally UsersWrite, not AdminUsers: NIP-IA's self and
         // owner-of-agent paths are open to ordinary users (a user retiring their
@@ -947,6 +944,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | RELAY_ADMIN_REMOVE_MEMBER
             | RELAY_ADMIN_CHANGE_ROLE
             | RELAY_ADMIN_SET_WORKSPACE_PROFILE
+            | RELAY_ADMIN_SET_GRANT
             | KIND_NIP43_LEAVE_REQUEST
             // NIP-IA: identity archive/unarchive requests drive relay-global
             // archive state (8002/8003/13535) and are audited as global request
@@ -3022,6 +3020,9 @@ struct ChannelCreateRequest {
     labels: Vec<String>,
     unlisted: bool,
     admin_adds: bool,
+    /// The handle the kind:9007 named; a group without one gets its default.
+    handle: Option<String>,
+    mentionable: bool,
     members: Vec<Vec<u8>>,
 }
 
@@ -3931,6 +3932,12 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let mention = super::groups::mention_settings(
+            channel_type.as_str(),
+            &event,
+            state.config.mentionable_groups,
+        )
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         // Checked after the shape checks above, so each of those keeps its
         // own reason. Only creation is gated; existing groups keep every rule.
         if channel_type == buzz_db::channel::ChannelType::Group && !state.config.groups_enabled {
@@ -3959,6 +3966,8 @@ async fn ingest_event_in_mode(
                 labels,
                 unlisted,
                 admin_adds,
+                handle: mention.handle,
+                mentionable: mention.mentionable.unwrap_or(false),
                 members,
             });
         } else {
@@ -3991,9 +4000,10 @@ async fn ingest_event_in_mode(
             }
         }
         // With `admin_adds` on, only a non-member's join is refused: an
-        // active member's join changes nothing and succeeds. A group refuses
-        // every join: a member's would change nothing but still be stored in
-        // the open group, where anyone who names it reads it.
+        // active member's join changes nothing and succeeds. A group with
+        // `admin_adds` on refuses every join: a member's would change nothing
+        // but still be stored in the open group, where anyone who names it
+        // reads it. With it off, a group follows the channel rules.
         if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
             if ch.admin_adds
                 && (super::groups::is_group(&ch.channel_type)
@@ -4005,6 +4015,23 @@ async fn ingest_event_in_mode(
                 return Err(IngestError::Rejected(
                     "restricted: only owners and admins can add people to this channel".into(),
                 ));
+            }
+            // A group's members are people, so its join gets the same check
+            // as a kind:9000 (`put_error`).
+            if super::groups::is_group(&ch.channel_type) {
+                let refusal = super::groups::require_person_joining(
+                    state,
+                    tenant.community(),
+                    &event.pubkey.to_bytes(),
+                )
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "group join people check failed");
+                    IngestError::Internal("error: membership lookup failed".into())
+                })?;
+                if let Some(error) = refusal {
+                    return Err(IngestError::Rejected(format!("invalid: {error}")));
+                }
             }
         }
     }
@@ -4331,6 +4358,8 @@ async fn ingest_event_in_mode(
             labels: &create.labels,
             unlisted: create.unlisted,
             admin_adds: create.admin_adds,
+            handle: create.handle.as_deref(),
+            mentionable: create.mentionable,
             members: &create.members,
         };
         match state
@@ -4342,7 +4371,9 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_)
+                | buzz_db::DbError::GroupNameTaken(_)
+                | buzz_db::DbError::GroupHandleTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 // A setting the create may not have (for example
@@ -4452,7 +4483,8 @@ async fn ingest_event_in_mode(
                 }
                 Some(
                     taken @ (buzz_db::DbError::ChannelNameTaken(_)
-                    | buzz_db::DbError::GroupNameTaken(_)),
+                    | buzz_db::DbError::GroupNameTaken(_)
+                    | buzz_db::DbError::GroupHandleTaken(_)),
                 ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?

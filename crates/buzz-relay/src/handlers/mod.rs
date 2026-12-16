@@ -21,6 +21,8 @@ pub mod close;
 pub mod coalesced_refresh;
 /// Command executor — transactional processing for command kinds.
 pub mod command_executor;
+#[cfg(test)]
+mod community_grants_postgres_tests;
 /// Relay-operator community provisioning HTTP support.
 pub mod community_provisioning;
 /// NIP-45 COUNT handler.
@@ -64,6 +66,8 @@ pub mod ingest;
 pub mod media_access;
 #[cfg(test)]
 mod membership_notice_postgres_tests;
+#[cfg(test)]
+mod mentionable_groups_postgres_tests;
 /// Community moderation authorization seam (capability helper).
 pub mod moderation_authz;
 /// Community moderation command handler (kinds 9040–9044).

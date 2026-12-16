@@ -1912,3 +1912,54 @@ async fn a_writer_rejoining_an_open_channel_is_not_announced_again() {
         "the writer keeps its role"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_counts_its_own_entry_only_where_its_token_reaches() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-writer-self-count").await;
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel_a = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let channel_b = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    put_role(&state, &tenant, &owner, channel_a, &writer, "writer").await;
+
+    let own_entry: nostr::Filter = serde_json::from_value(serde_json::json!({
+        "kinds": [39002],
+        "#d": [channel_a.to_string()],
+        "#p": [writer.public_key().to_hex()],
+    }))
+    .expect("filter");
+    let count_scoped_to = |channels: Option<Vec<Uuid>>| {
+        let (conn, mut rx) = test_conn(&tenant, &writer);
+        if channels.is_some() {
+            let mut auth = conn.auth_state.lock().expect("auth state");
+            let crate::connection::AuthState::Authenticated(ctx) = &mut *auth else {
+                panic!("test connection is authenticated");
+            };
+            ctx.channel_ids = channels;
+        }
+        let (state, filter) = (state.clone(), own_entry.clone());
+        async move {
+            crate::handlers::count::handle_count("c".into(), vec![filter], conn, state).await;
+            let axum::extract::ws::Message::Text(text) = rx.try_recv().expect("COUNT reply") else {
+                panic!("expected a text frame");
+            };
+            let reply: serde_json::Value = serde_json::from_str(&text).expect("relay frame");
+            assert_eq!(reply[0], "COUNT", "{reply}");
+            reply[2]["count"].as_u64().expect("count")
+        }
+    };
+
+    assert_eq!(count_scoped_to(None).await, 1, "an unscoped token");
+    assert_eq!(
+        count_scoped_to(Some(vec![channel_a])).await,
+        1,
+        "a token scoped to the channel"
+    );
+    assert_eq!(
+        count_scoped_to(Some(vec![channel_b])).await,
+        0,
+        "a token scoped to another channel must not learn the membership"
+    );
+}

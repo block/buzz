@@ -592,6 +592,8 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
                 labels: &[],
                 unlisted: false,
                 admin_adds: false,
+                handle: Default::default(),
+                mentionable: false,
                 members: std::slice::from_ref(&other_bytes),
             },
             &create,
