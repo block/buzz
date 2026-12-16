@@ -75,13 +75,12 @@ async fn authorize(
     } else {
         authorize_operator_request(state, slot, headers, method, PATH, query, body).await
     };
-    authorized
-        .map_err(|(status, Json(mut body))| {
-            if status == StatusCode::FORBIDDEN {
-                body["code"] = "not_operator".into();
-            }
-            (status, Json(body))
-        })
+    authorized.map_err(|(status, Json(mut body))| {
+        if status == StatusCode::FORBIDDEN {
+            body["code"] = "not_operator".into();
+        }
+        (status, Json(body))
+    })
 }
 
 /// The served tenant for an active community, recorded on the access slot.

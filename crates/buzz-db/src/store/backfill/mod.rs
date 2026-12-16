@@ -471,7 +471,7 @@ impl BackfillStore {
             },
         };
         reset_timeouts(&mut tx).await?;
-        Ok(TransactionStart::Settled(tx, audited))
+        Ok(TransactionStart::Settled(tx, Box::new(audited)))
     }
 
     /// Record a [`TransactionStart::TimedOut`] start attempt on `tx`, a
@@ -1097,11 +1097,10 @@ async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
     Ok(())
 }
 
-/// Where a start stands after its bound capture.
 /// What [`BackfillStore::start_in_transaction`] left the caller.
 pub enum TransactionStart {
     /// Settled on the transaction, to commit with the caller's work.
-    Settled(Transaction<'static, Postgres>, Audited<Control>),
+    Settled(Transaction<'static, Postgres>, Box<Audited<Control>>),
     /// The capture timed out and its transaction is gone. Carries the row
     /// as read before the capture, for
     /// [`BackfillStore::record_start_timeout_in_transaction`].

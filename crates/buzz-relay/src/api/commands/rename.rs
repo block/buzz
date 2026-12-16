@@ -105,7 +105,7 @@ pub(super) async fn rename(
         "channel_id": intent.channel_id,
         "old_name": intent.expected_name,
         "new_name": intent.new_name,
-        "event_id": hex::encode(&write.stored.event.id.to_bytes()),
+        "event_id": hex::encode(write.stored.event.id.to_bytes()),
     }))
 }
 

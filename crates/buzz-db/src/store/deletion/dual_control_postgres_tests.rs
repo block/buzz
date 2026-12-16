@@ -1,8 +1,12 @@
 //! Deletion approval under the signer mode. Each test owns a scratch
 //! database because the mode is deployment-wide.
 
+use super::postgres_tests::{
+    archived_owned_community, empty_storage_manifest, inventoried_request, scratch_store,
+};
 use super::*;
 use crate::store::operator_commands::{NewCommand, Step};
+use crate::Db;
 use serde_json::json;
 
 const PROPOSER: [u8; 32] = [7; 32];
@@ -268,7 +272,11 @@ async fn mode_two_refuses_free_text_community_approval_before_writing() {
     assert_eq!(after.request.stage, DeletionStage::Inventoried);
     assert_eq!(approval_command(&db, request.id).await, None);
 
-    let digest = after.request.inventory_digest.clone().expect("frozen digest");
+    let digest = after
+        .request
+        .inventory_digest
+        .clone()
+        .expect("frozen digest");
     let command = Uuid::new_v4();
     assert!(approve_by_command(&db, command, false, request.id, &digest)
         .await
@@ -288,17 +296,27 @@ async fn mode_two_refuses_free_text_user_approval_before_writing() {
     raise_to_two(&db).await.expect("raise mode");
     let users = db.user_deletion_store();
     let request = users
-        .submit(&nostr::Keys::generate().public_key().to_hex(), "operator", None)
+        .submit(
+            &nostr::Keys::generate().public_key().to_hex(),
+            "operator",
+            None,
+        )
         .await
         .expect("submit");
     let digest = request.inventory_digest.clone().unwrap();
     refused_as_free_text(users.approve(request.id, "pod-operator", &digest).await);
-    let after = db.entity_deletion_store().inspect(request.id).await.unwrap();
+    let after = db
+        .entity_deletion_store()
+        .inspect(request.id)
+        .await
+        .unwrap();
     assert_eq!(after.request.status, "inventoried");
     assert!(after.approvals.is_empty());
-    assert!(approve_by_command(&db, Uuid::new_v4(), true, request.id, &digest)
-        .await
-        .expect("command approval"));
+    assert!(
+        approve_by_command(&db, Uuid::new_v4(), true, request.id, &digest)
+            .await
+            .expect("command approval")
+    );
     assert!(db
         .entity_deletion_store()
         .claim(request.id, "executor", DEFAULT_LEASE_DURATION)
@@ -316,7 +334,11 @@ async fn mode_raise_waits_for_an_inflight_free_text_approval() {
     let (db, _store, _scratch) = scratch_store("dc_race").await;
     let users = db.user_deletion_store();
     let request = users
-        .submit(&nostr::Keys::generate().public_key().to_hex(), "operator", None)
+        .submit(
+            &nostr::Keys::generate().public_key().to_hex(),
+            "operator",
+            None,
+        )
         .await
         .expect("submit");
     let digest = request.inventory_digest.clone().unwrap();
@@ -361,7 +383,10 @@ async fn mode_raise_waits_for_an_inflight_free_text_approval() {
     holder.commit().await.unwrap();
 
     approval.await.unwrap().expect("mode-1 approval commits");
-    assert!(raise.await.unwrap().is_err(), "raise must see the approved request");
+    assert!(
+        raise.await.unwrap().is_err(),
+        "raise must see the approved request"
+    );
     assert_eq!(signer_mode(&db).await, 1);
     let unclaimable_in_mode_two: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM operator_signer_mode WHERE signers >= 2) \

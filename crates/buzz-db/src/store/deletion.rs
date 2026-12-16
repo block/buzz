@@ -3787,6 +3787,9 @@ async fn approve_in_transaction(
     row_to_request(row)
 }
 
+/// `archived_at`, `deletion_state`, `deleted_at` of a community row.
+type CommunityLifecycleRow = (Option<DateTime<Utc>>, String, Option<DateTime<Utc>>);
+
 /// For owner intake, re-check that the community is still archived, active
 /// and solely owned by the requesting owner, taking the same locks in the
 /// same order as owner preparation.
@@ -3802,7 +3805,7 @@ async fn recheck_owner_intake(tx: &mut Transaction<'_, Postgres>, request_id: Uu
         return Ok(());
     }
     lock_community_deletion_shared(tx, CommunityId::from_uuid(community_id)).await?;
-    let community: Option<(Option<DateTime<Utc>>, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let community: Option<CommunityLifecycleRow> = sqlx::query_as(
         "SELECT archived_at, deletion_state, deleted_at FROM communities \
              WHERE id = $1 FOR UPDATE",
     )
@@ -5480,9 +5483,10 @@ pub(crate) mod owner_provenance_contract {
 }
 
 #[cfg(test)]
-pub(crate) mod postgres_tests {
-    mod dual_control_postgres_tests;
+mod dual_control_postgres_tests;
 
+#[cfg(test)]
+pub(crate) mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
     use crate::Scope;
@@ -6057,7 +6061,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
-    fn empty_storage_manifest(community: CommunityId) -> StorageManifest {
+    pub(super) fn empty_storage_manifest(community: CommunityId) -> StorageManifest {
         StorageManifest {
             version: 4,
             prefixes: vec![
@@ -6068,7 +6072,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
-    async fn inventoried_request(
+    pub(super) async fn inventoried_request(
         db: &Db,
         store: &DeletionStore,
     ) -> (DeletionRequest, FrozenInventory) {
@@ -6096,7 +6100,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         (request, inventory)
     }
 
-    async fn archived_owned_community(db: &Db) -> (String, String, CommunityId) {
+    pub(super) async fn archived_owned_community(db: &Db) -> (String, String, CommunityId) {
         let host = format!("owner-delete-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(created) = db
@@ -12642,7 +12646,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     /// A database of its own, so tables a test adds stay out of other tests'
     /// catalogs.
-    async fn scratch_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
+    pub(super) async fn scratch_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
         let scratch = ScratchDb::create(&crate::test_support::database_url(), prefix).await;
         let db = Db::new(&DbConfig {
             database_url: scratch.url().to_owned(),
@@ -13181,7 +13185,16 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let row = |id: Uuid| {
             let pool = db.pool.clone();
             async move {
-                sqlx::query_as::<_, (Option<Uuid>, serde_json::Value, Option<serde_json::Value>, String, bool)>(
+                sqlx::query_as::<
+                    _,
+                    (
+                        Option<Uuid>,
+                        serde_json::Value,
+                        Option<serde_json::Value>,
+                        String,
+                        bool,
+                    ),
+                >(
                     "SELECT target_community, intent, receipt, kind,
                             approved_by IS NOT NULL AND executed_at IS NOT NULL
                      FROM operator_commands WHERE id = $1",
