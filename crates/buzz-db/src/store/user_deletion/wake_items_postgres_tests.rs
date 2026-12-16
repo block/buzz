@@ -82,3 +82,33 @@ pub(super) async fn remaining(
 pub(super) fn item(kind: &str, author: &[u8], event_id: &[u8]) -> (String, String, String) {
     (kind.to_owned(), hex::encode(author), hex::encode(event_id))
 }
+
+/// Claim the wake item of `event_id` as a worker does: a claim id and a lease
+/// that ends in the future.
+pub(super) async fn claim(pool: &PgPool, community: Uuid, event_id: &[u8]) {
+    let claimed = sqlx::query(
+        "UPDATE outbox SET claim_id = gen_random_uuid(), \
+         next_attempt_at = now() + interval '5 minutes' \
+         WHERE community_id = $1 AND kind = $2 AND payload->>'event_id' = $3",
+    )
+    .bind(community)
+    .bind(WAKE)
+    .bind(hex::encode(event_id))
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(claimed, 1, "the item to claim exists once");
+}
+
+/// End every claim in `community`, as a worker's release does.
+pub(super) async fn release(pool: &PgPool, community: Uuid) {
+    sqlx::query(
+        "UPDATE outbox SET claim_id = NULL, next_attempt_at = now() \
+         WHERE community_id = $1 AND claim_id IS NOT NULL",
+    )
+    .bind(community)
+    .execute(pool)
+    .await
+    .unwrap();
+}

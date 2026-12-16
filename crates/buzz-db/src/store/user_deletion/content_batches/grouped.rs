@@ -34,10 +34,7 @@ fn active(table: &str) -> &'static str {
             "t.state='sending' OR COALESCE(t.lease_until>clock_timestamp(),false)"
         }
         // A claimed item holds its lease until `next_attempt_at`.
-        "outbox" => {
-            "t.state='pending' AND t.claim_id IS NOT NULL \
-             AND COALESCE(t.next_attempt_at>clock_timestamp(),false)"
-        }
+        "outbox" => live_outbox_claim!("t."),
         _ => "false",
     }
 }
