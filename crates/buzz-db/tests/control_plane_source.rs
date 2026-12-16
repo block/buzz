@@ -479,8 +479,16 @@ const HELPERS: &[Helper] = &[
 ];
 
 /// Problems with how code outside the owner reaches a helper: any import of
-/// it, a call from a function that is not a listed writer, and a listed
-/// writer without exactly one qualified call.
+/// it, a path to it used as a value (not called), a call from a function that
+/// is not a listed writer, and a listed writer without exactly one qualified
+/// call.
+///
+/// The scan records a path to the helper whether it is called or not, so
+/// `let _ = crate::store::owner::helper;` mentions it once and takes no lock.
+/// Calls are therefore counted from the scan's own list of callees, and any
+/// mention outside the owner with no matching call is a value use. A helper
+/// bound to a local and called through it has no qualified call, so the
+/// writer fails as no longer calling it.
 fn helper_problems(lib: &Path, helpers: &[Helper]) -> Vec<String> {
     let root = lib
         .parent()
@@ -489,17 +497,30 @@ fn helper_problems(lib: &Path, helpers: &[Helper]) -> Vec<String> {
     let scanned = scan(lib);
     let mut problems = scanned.errors.clone();
     for helper in helpers {
-        let mut calls: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for mention in &scanned.mentions {
-            if !mention.names(helper.name) {
-                continue;
-            }
-            let file = mention
+        let relative = |mention: &buzz_scope_lint::source::Mention| {
+            mention
                 .file
                 .strip_prefix(root)
                 .unwrap_or(&mention.file)
                 .to_string_lossy()
-                .replace('\\', "/");
+                .replace('\\', "/")
+        };
+        let mut calls: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for call in &scanned.calls {
+            if !call.names(helper.name) {
+                continue;
+            }
+            let file = relative(call);
+            if file != helper.owner {
+                *calls.entry((file, call.item.clone())).or_default() += 1;
+            }
+        }
+        let mut mentioned: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for mention in &scanned.mentions {
+            if !mention.names(helper.name) {
+                continue;
+            }
+            let file = relative(mention);
             if file == helper.owner {
                 continue;
             }
@@ -511,7 +532,20 @@ fn helper_problems(lib: &Path, helpers: &[Helper]) -> Vec<String> {
                 ));
                 continue;
             }
-            *calls.entry((file, mention.item.clone())).or_default() += 1;
+            *mentioned.entry((file, mention.item.clone())).or_default() += 1;
+        }
+        for ((file, item), named) in &mentioned {
+            let called = calls
+                .get(&(file.clone(), item.clone()))
+                .copied()
+                .unwrap_or(0);
+            if *named != called {
+                problems.push(format!(
+                    "`{}` is used as a value in {file} `{item}` ({} path(s) named, {called} \
+                     called): call it by its qualified path, so the guard can count the lock.",
+                    helper.name, named
+                ));
+            }
         }
         for ((file, item), count) in &calls {
             let listed = helper.writers.iter().any(|(f, i)| f == file && i == item);
@@ -934,6 +968,62 @@ fn two_qualified_calls_in_the_writer_fail() {
     let problems = helper_problems_of(&tree);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("2 time(s)"), "{problems:?}");
+}
+
+#[test]
+fn a_value_reference_in_place_of_the_call_fails() {
+    let tree = helper_tree(
+        "helper-value",
+        "pub fn write() { let _ = crate::store::owner::helper; }\n",
+    );
+    let problems = helper_problems_of(&tree);
+    assert!(
+        problems.iter().any(|p| p.contains("used as a value")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("no longer called")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_value_reference_beside_the_call_fails() {
+    let tree = helper_tree(
+        "helper-value-beside",
+        concat!(
+            "pub fn write() {\n",
+            "    crate::store::owner::helper();\n",
+            "    let _ = crate::store::owner::helper;\n",
+            "}\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("used as a value"), "{problems:?}");
+}
+
+#[test]
+fn a_helper_bound_to_a_local_and_called_twice_fails() {
+    let tree = helper_tree(
+        "helper-bound",
+        concat!(
+            "pub fn write() {\n",
+            "    let lock = crate::store::owner::helper;\n",
+            "    lock();\n",
+            "    lock();\n",
+            "}\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert!(
+        problems.iter().any(|p| p.contains("used as a value")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("no longer called")),
+        "{problems:?}"
+    );
 }
 
 #[test]
