@@ -78,7 +78,14 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
     let input = Delivery::new(delivery.provider.as_str(), &delivery.event_type, &payload);
     let outcome = match rules {
         Some(rules) => fanned(delivery, &input, rules),
-        None => directed(delivery, &input),
+        None => {
+            let Some(author) = delivery.source_agent else {
+                return Evaluation::Settled(FanoutOutcome::Failed(
+                    "caller-selected routing requires a registered source-agent".to_owned(),
+                ));
+            };
+            directed(delivery, &input, author)
+        }
     };
     match outcome {
         Ok(outcome) => Evaluation::Settled(outcome),
@@ -130,11 +137,12 @@ fn fanned(
 }
 
 /// The one message for the channel that `channel_expr` selects.
-fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcome, EvalError> {
+fn directed(
+    delivery: &ClaimedDelivery,
+    input: &Delivery,
+    author: nostr::PublicKey,
+) -> Result<FanoutOutcome, EvalError> {
     let failed = |error: &str| EvalError::Failed(error.to_owned());
-    let author = delivery
-        .source_agent
-        .ok_or_else(|| failed("caller-selected routing requires a registered source-agent"))?;
     let source = delivery
         .config
         .expressions
@@ -407,6 +415,30 @@ async fn evaluate_delivery(
     evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}")))
 }
 
+/// Run one real worker batch with in-memory channel rules for integration tests.
+#[cfg(feature = "test-support")]
+pub async fn run_test_batch(
+    store: Arc<crate::store::MemoryStore>,
+    rules: &[(uuid::Uuid, &str)],
+) -> Result<usize, StoreError> {
+    let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
+    let agent = nostr::Keys::generate().public_key();
+    for &(id, filter) in rules {
+        subscriptions
+            .add(id, agent, uuid::Uuid::new_v4(), filter)
+            .await;
+    }
+    Fanout {
+        store,
+        subscriptions: Arc::new(subscriptions),
+        concurrency: 10,
+        retry_max_age: Duration::hours(24),
+        now: Utc::now,
+    }
+    .run_once()
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,122 +499,6 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn settled_delivery_logs_outcomes_without_payloads() {
-        use std::sync::Mutex;
-        use tracing_subscriber::fmt::MakeWriter;
-
-        struct LogWriter(Arc<Mutex<Vec<u8>>>);
-        impl<'a> MakeWriter<'a> for LogWriter {
-            type Writer = <Mutex<Vec<u8>> as MakeWriter<'a>>::Writer;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.0.make_writer()
-            }
-        }
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(LogWriter(logs.clone()))
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let store = MemoryStore::default();
-        let mut subscriptions = TestSubscriptions::default();
-        let agent = nostr::Keys::generate().public_key();
-        let empty = integration(&store, None, None).await;
-        let queued = integration(&store, None, None).await;
-        let broken = integration(&store, Some("payload.missing"), None).await;
-        let invalid = integration(&store, None, None).await;
-        let directed = Uuid::new_v4();
-        store
-            .apply(
-                Operation {
-                    operation_id: Uuid::new_v4(),
-                    integration_id: directed,
-                    revision: 1,
-                    mutation: Mutation::CreateIntegration {
-                        registration: None,
-                        community_host: "acme.communities.example.org".to_owned(),
-                        provider: Provider::Github,
-                        config: IntegrationConfig {
-                            delivery_mode: DeliveryMode::CallerSelectsChannel,
-                            expressions: IntegrationExpressions {
-                                channel_expr: Some("payload.missing".to_owned()),
-                                ..Default::default()
-                            },
-                            ..IntegrationConfig::default()
-                        },
-                    },
-                },
-                t0(),
-            )
-            .await
-            .unwrap();
-        subscriptions
-            .add(empty, agent, Uuid::new_v4(), "false")
-            .await;
-        subscriptions
-            .add(invalid, agent, Uuid::new_v4(), "true")
-            .await;
-        subscriptions
-            .add(queued, agent, Uuid::new_v4(), "true")
-            .await;
-        subscriptions
-            .add(broken, agent, Uuid::new_v4(), "true")
-            .await;
-        for id in [empty, queued, broken, directed] {
-            deliver(&store, id, &id.to_string(), br#"{"secret":"do-not-log"}"#).await;
-        }
-        deliver(&store, invalid, &invalid.to_string(), b"not json").await;
-        for delivery in store.claim_due(t0(), CLAIM_LEASE, 10).await.unwrap() {
-            fan_out(
-                &store,
-                delivery,
-                Duration::hours(24),
-                one_second_later,
-                &subscriptions,
-            )
-            .await
-            .unwrap();
-        }
-        let bytes = logs.lock().unwrap();
-        let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(events.len(), 5);
-        for (id, class, count, level, error) in [
-            (empty, "no_matching_rule", 0, "WARN", None),
-            (queued, "queued", 1, "INFO", None),
-            (
-                broken,
-                "render_failed",
-                1,
-                "WARN",
-                Some("expression_failed"),
-            ),
-            (invalid, "failed", 0, "WARN", None),
-            (
-                directed,
-                "render_failed",
-                0,
-                "WARN",
-                Some("expression_failed"),
-            ),
-        ] {
-            let event = events
-                .iter()
-                .find(|event| event["fields"]["integration_id"] == id.to_string())
-                .unwrap();
-            assert_eq!(event["level"], level);
-            assert_eq!(event["fields"]["delivery_id"], id.to_string());
-            assert_eq!(event["fields"]["outcome"], class);
-            assert_eq!(event["fields"]["message_count"], count);
-            assert_eq!(event["fields"]["error_class"].as_str(), error);
-        }
-        assert!(!String::from_utf8_lossy(&bytes).contains("do-not-log"));
     }
 
     #[test]

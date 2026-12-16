@@ -541,7 +541,7 @@ async fn read_snapshot(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fixtures {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag};
