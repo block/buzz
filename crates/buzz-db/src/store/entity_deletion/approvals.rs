@@ -45,6 +45,16 @@ impl EntityDeletionStore {
         F: FnOnce(&EntityRequest) -> Result<()> + Send,
     {
         let mut tx = self.pool.begin().await?;
+        // Free-text approval is never signed evidence. Refuse it in two-signer
+        // mode before writing; the shared mode lock keeps the mode from rising
+        // until this transaction commits.
+        if crate::store::operator_commands::signer_mode_for_write(&mut tx).await? >= 2 {
+            return Err(DbError::DeletionSafety(format!(
+                "deletion {id}: the relay is in two-signer mode, so a free-text approval \
+                 is refused; approve with `buzz operator propose user-deletion-approve \
+                 --request-id {id} --inventory-digest <hex>`"
+            )));
+        }
         let request = approve_in_transaction(
             &mut tx,
             id,
