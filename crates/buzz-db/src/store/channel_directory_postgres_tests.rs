@@ -131,6 +131,18 @@ impl Fixture {
         }
     }
 
+    async fn group_id(&self, channel: Uuid) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT nip29_group_id FROM channel_directory \
+             WHERE community_id = $1 AND channel_id = $2",
+        )
+        .bind(self.community.as_uuid())
+        .bind(channel)
+        .fetch_one(self.pool())
+        .await
+        .expect("read group id")
+    }
+
     async fn directory_rows(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM channel_directory WHERE community_id = $1")
             .bind(self.community.as_uuid())
@@ -555,11 +567,11 @@ async fn the_ttl_reaper_archives_the_directory_row_with_the_channel() {
     .await
     .expect("expire the deadline");
 
-    let reaped =
-        f.db.reap_expired_ephemeral_channels(Scope::Fleet)
-            .await
-            .expect("reap");
-    assert!(reaped.iter().any(|r| r.channel_id == ephemeral));
+    // A fleet sweep from another test may have archived it first, so only
+    // the outcome is asserted.
+    f.db.reap_expired_ephemeral_channels(Scope::Fleet)
+        .await
+        .expect("reap");
     assert!(f.row(ephemeral).await.archived);
     assert!(!f.row(permanent).await.archived);
     f.assert_mirrors().await;
@@ -596,15 +608,12 @@ async fn the_ttl_reaper_writes_many_directory_rows_in_one_statement() {
     .await
     .expect("expire the deadlines");
 
-    let reaped =
-        f.db.reap_expired_ephemeral_channels(Scope::Fleet)
-            .await
-            .expect("reap");
+    // A fleet sweep from another test may do this reap, so only the outcome
+    // is asserted. One sweep sees all 25 expired rows or none.
+    f.db.reap_expired_ephemeral_channels(Scope::Fleet)
+        .await
+        .expect("reap");
     for id in &expired {
-        assert!(
-            reaped.iter().any(|r| r.channel_id == *id),
-            "{id} not reaped"
-        );
         assert!(f.row(*id).await.archived);
     }
     assert!(!f.row(permanent).await.archived);
@@ -978,4 +987,306 @@ async fn communities_keep_separate_rows_for_the_same_name() {
     assert_eq!(other.directory_rows().await, 1);
     f.assert_mirrors().await;
     other.assert_mirrors().await;
+}
+
+/// An ephemeral channel whose deadline has not passed.
+async fn ephemeral_channel(f: &Fixture, name: &str) -> Uuid {
+    f.db.create_channel(
+        Scope::Home(f.community),
+        name,
+        ChannelType::Stream,
+        ChannelVisibility::Open,
+        None,
+        &f.owner_bytes(),
+        Some(3600),
+    )
+    .await
+    .expect("ephemeral channel")
+    .id
+}
+
+async fn expire(f: &Fixture, channel: Uuid) {
+    sqlx::query(
+        "UPDATE channels SET ttl_deadline = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(channel)
+    .execute(f.pool())
+    .await
+    .expect("expire the deadline");
+}
+
+async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .expect("backend pid")
+}
+
+/// True when the session `blocker` is among the sessions the session
+/// `waiter` waits for.
+async fn is_blocked_by(pool: &PgPool, waiter: i32, blocker: i32) -> bool {
+    sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+        .bind(waiter)
+        .bind(blocker)
+        .fetch_one(pool)
+        .await
+        .expect("read blocking pids")
+}
+
+/// A threaded reply holds `FOR KEY SHARE` on the channel from its reference
+/// check until it commits. The reaper's archive and its directory sync must
+/// finish under that lock: the sync takes `FOR NO KEY UPDATE`, which is
+/// compatible with it. `FOR UPDATE` would wait for the reply.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_reaper_finishes_while_a_reply_holds_the_channel_key_share() {
+    let f = Fixture::new().await;
+    let channel = ephemeral_channel(&f, "scratch").await;
+
+    let mut reply = f.pool().begin().await.expect("reply transaction");
+    crate::store::reference_check::require_channel(&mut reply, f.community, channel)
+        .await
+        .expect("reply reference check");
+    // Expired only now, so a sweep cannot archive it before the reply holds
+    // its lock. The deadline write is compatible with `KEY SHARE`.
+    expire(&f, channel).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        f.db.reap_expired_ephemeral_channels(Scope::Fleet),
+    )
+    .await
+    .expect("the reaper must not wait for the reply")
+    .expect("reap");
+
+    // The reply's commit-time TTL refresh finds the channel archived.
+    crate::store::event_follow_up::refresh_channel_ttl(&mut reply, f.community, channel)
+        .await
+        .expect("reply ttl refresh");
+    reply.commit().await.expect("reply commit");
+    assert!(f.row(channel).await.archived);
+    f.assert_mirrors().await;
+}
+
+/// The reply's TTL refresh waits for an uncommitted archive of the channel
+/// while it still holds its `KEY SHARE`. The archiving transaction's sync must
+/// finish in that state, or the two wait for each other.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_sync_after_an_archive_does_not_deadlock_with_a_waiting_reply() {
+    let f = Fixture::new().await;
+    let channel = ephemeral_channel(&f, "scratch").await;
+
+    let mut reply = f.pool().begin().await.expect("reply transaction");
+    crate::store::reference_check::require_channel(&mut reply, f.community, channel)
+        .await
+        .expect("reply reference check");
+
+    let reply_pid = backend_pid(&mut reply).await;
+    let mut reaper = f.pool().begin().await.expect("reaper transaction");
+    let reaper_pid = backend_pid(&mut reaper).await;
+    sqlx::query("UPDATE channels SET archived_at = NOW() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(channel)
+        .execute(&mut *reaper)
+        .await
+        .expect("archive");
+
+    // The reply's refresh now waits for the archive.
+    let community = f.community;
+    let waiting = tokio::spawn(async move {
+        crate::store::event_follow_up::refresh_channel_ttl(&mut reply, community, channel)
+            .await
+            .expect("reply ttl refresh");
+        reply.commit().await.expect("reply commit");
+    });
+    // The barrier opens only when this reaper session is what blocks this
+    // reply session, not on any lock wait in the shared database.
+    let mut waited = false;
+    for _ in 0..200 {
+        if is_blocked_by(f.pool(), reply_pid, reaper_pid).await {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(waited, "the reply's refresh never waited for the archive");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        crate::store::channel_directory::sync_channels(&mut reaper, f.community, &[channel]),
+    )
+    .await
+    .expect("the sync must finish before the reply is released")
+    .expect("sync");
+    reaper.commit().await.expect("reaper commit");
+    waiting.await.expect("reply task");
+
+    assert!(f.row(channel).await.archived);
+    f.assert_mirrors().await;
+}
+
+/// A soft-deleted channel still reserves its DM hash and NIP-29 group id in
+/// the `channels` indexes, so its mirror keeps them. Only the listing keys
+/// clear. A repair that deleted the mirror would release the keys.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_soft_deleted_channel_keeps_its_identity_keys_and_clears_its_listing_keys() {
+    let f = Fixture::new().await;
+    let people = dm_users(&f, 2).await;
+    let scope = Scope::Home(f.community);
+
+    // The live path: a DM and a channel with a group id, deleted by this
+    // release.
+    let (dm, _) =
+        f.db.open_dm(
+            scope.clone(),
+            &[people[1].as_slice()],
+            people[0].as_slice(),
+            false,
+            ALLOW,
+        )
+        .await
+        .expect("open dm");
+    let hash = f
+        .row(dm.id)
+        .await
+        .participant_hash
+        .expect("a DM row holds its hash");
+    let named = f.open("reserved").await;
+    sqlx::query(
+        "UPDATE channels SET nip29_group_id = 'group-1' WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(named)
+    .execute(f.pool())
+    .await
+    .expect("set group id");
+    f.rename(named, "reserved-2")
+        .await
+        .expect("sync the group id");
+    for id in [dm.id, named] {
+        assert!(f
+            .db
+            .soft_delete_channel(Scope::Channel(f.community, id))
+            .await
+            .expect("delete"));
+    }
+    let kept = f.row(dm.id).await;
+    assert!(kept.deleted);
+    assert_eq!(kept.participant_hash.as_deref(), Some(hash.as_slice()));
+    let gone = f.row(named).await;
+    assert!(gone.deleted);
+    assert_eq!(gone.listed_name, None);
+    assert_eq!(f.group_id(named).await.as_deref(), Some("group-1"));
+    f.assert_mirrors().await;
+
+    // The repair path: an older relay deletes a second DM and a second named
+    // channel without the directory, so their rows are stale. The resync
+    // keeps the row, keeps the identity keys and clears the listing keys.
+    let third = dm_users(&f, 1).await;
+    let (old_dm, _) =
+        f.db.open_dm(
+            scope.clone(),
+            &[third[0].as_slice()],
+            people[0].as_slice(),
+            false,
+            ALLOW,
+        )
+        .await
+        .expect("open second dm");
+    let old_hash = f.row(old_dm.id).await.participant_hash.expect("hash");
+    let old_named = f.open("legacy").await;
+    sqlx::query(
+        "UPDATE channels SET nip29_group_id = 'group-2' WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(old_named)
+    .execute(f.pool())
+    .await
+    .expect("set group id");
+    f.rename(old_named, "legacy-2")
+        .await
+        .expect("sync the group id");
+    for id in [old_dm.id, old_named] {
+        sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(id)
+            .execute(f.pool())
+            .await
+            .expect("old relay delete");
+    }
+    assert_eq!(
+        f.row(old_named).await.listed_name.as_deref(),
+        Some("legacy-2"),
+        "the older relay left the listing key behind"
+    );
+    let before = f.directory_rows().await;
+    for id in [old_dm.id, old_named] {
+        let mut conn = f.pool().acquire().await.expect("connection");
+        crate::store::channel_directory::sync_channel(&mut conn, f.community, id)
+            .await
+            .expect("resync");
+    }
+    assert_eq!(
+        f.directory_rows().await,
+        before,
+        "the resync keeps the rows"
+    );
+    let repaired = f.row(old_dm.id).await;
+    assert!(repaired.deleted);
+    assert_eq!(
+        repaired.participant_hash.as_deref(),
+        Some(old_hash.as_slice())
+    );
+    let repaired = f.row(old_named).await;
+    assert!(repaired.deleted);
+    assert_eq!(repaired.listed_name, None);
+    assert_eq!(f.group_id(old_named).await.as_deref(), Some("group-2"));
+    f.assert_mirrors().await;
+}
+
+/// A resync only copies channels. It neither creates a row for a channel that
+/// does not exist nor removes the row of one that is gone: purging orphans is
+/// the backfill's job, and only for rows whose source channel is absent.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_resync_leaves_an_orphan_row_for_the_purge_and_creates_none() {
+    let f = Fixture::new().await;
+    let kept = f.open("kept").await;
+    let orphan = f.open("orphan").await;
+    // An older deletion executor removed the channel and skipped the table.
+    sqlx::query("DELETE FROM channels WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(orphan)
+        .execute(f.pool())
+        .await
+        .expect("old executor purge");
+    assert_eq!(f.directory_rows().await, 2);
+
+    let mut conn = f.pool().acquire().await.expect("connection");
+    for id in [orphan, Uuid::new_v4()] {
+        crate::store::channel_directory::sync_channel(&mut conn, f.community, id)
+            .await
+            .expect("resync");
+    }
+    assert_eq!(f.directory_rows().await, 2, "no row created or removed");
+    assert_eq!(f.row(orphan).await.name, "orphan");
+    assert_eq!(f.row(kept).await.name, "kept");
+
+    // The purge the backfill runs: only rows whose source is absent.
+    let purged = sqlx::query(
+        "DELETE FROM channel_directory d WHERE d.community_id = $1 AND NOT EXISTS ( \
+             SELECT 1 FROM channels c WHERE c.community_id = d.community_id \
+             AND c.id = d.channel_id)",
+    )
+    .bind(f.community.as_uuid())
+    .execute(f.pool())
+    .await
+    .expect("purge orphans")
+    .rows_affected();
+    assert_eq!(purged, 1);
+    f.assert_mirrors().await;
 }

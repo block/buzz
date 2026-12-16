@@ -21,16 +21,36 @@
 //! "required stop" is needed: nothing reads the table, and no unique index can
 //! refuse a write because of a stale row.
 //!
-//! The 800b backfill reconciles both directions: it resyncs every live
-//! channel with the statement below, and it deletes directory rows whose
-//! channel is gone or deleted, which removes the orphans an old executor left.
+//! Deletion executors go first (docs/database.md, "adding a tenant-owned
+//! community_id table", steps 2 and 3). Upgrade or drain every executor that
+//! can run, including a drain job pinned to its own image, so that it lists
+//! this table before any relay writes it. Keep executors that list the table
+//! available on rollback too. An old executor skips the table, so it can
+//! report a community's deletion complete while the directory still holds that
+//! community's names and DM hashes.
+//!
+//! The 800b backfill reconciles both directions:
+//!
+//! - It resyncs every channel row with the statement below, soft-deleted
+//!   channels included. A soft-deleted channel keeps its DM hash and NIP-29
+//!   group id in the directory, because the unique indexes on `channels` keep
+//!   reserving them, and its listing keys (`listed_name`, `group_name`) are
+//!   cleared. Do not delete the mirror of a soft-deleted channel: that would
+//!   release a reserved key at cutover.
+//! - It purges only rows whose source channel is absent, which removes the
+//!   orphans an old executor left.
+//!
 //! The cutover of reads and uniqueness to the directory (800b) requires that
 //! reconcile to finish with 0 missing, 0 stale and 0 orphan rows.
 //!
 //! Any repair must lock the source channel row before it copies it, so a
 //! stale snapshot cannot overwrite a concurrent rename. The statement below
-//! does that (`FOR UPDATE`); a writer already holds the lock, so the clause
-//! costs it nothing.
+//! does that with `FOR NO KEY UPDATE`: it serializes with every other change
+//! to the channel row, and it stays compatible with the `FOR KEY SHARE` lock a
+//! threaded reply takes on the channel. `FOR UPDATE` would wait for that reply
+//! while the reply's commit-time TTL refresh waits for this transaction's
+//! archive, which is a deadlock. A writer already holds the row lock, so the
+//! clause costs it nothing.
 //!
 //! This module is the only writer of the table. `tests/channel_directory_source.rs`
 //! fails when another statement writes it.
@@ -67,8 +87,9 @@ pub(crate) async fn sync_channels(
     }
     // The two CASE predicates spell `LISTED_CHANNEL_SQL` and the group-name
     // rule out, so the statement is static text the scope lint can check. A
-    // Postgres test pins them to the indexes' own predicates. `FOR UPDATE`
-    // locks the source rows in id order before they are copied.
+    // Postgres test pins them to the indexes' own predicates. `FOR NO KEY
+    // UPDATE` locks the source rows in id order before they are copied; it
+    // must not be `FOR UPDATE` (see the module docs).
     sqlx::query(
         "INSERT INTO channel_directory \
              (community_id, channel_id, name, channel_type, visibility, unlisted, \
@@ -84,7 +105,7 @@ pub(crate) async fn sync_channels(
                      THEN lower(name) END, \
                 participant_hash, nip29_group_id \
          FROM channels WHERE community_id = $1 AND id = ANY($2) \
-         ORDER BY id FOR UPDATE \
+         ORDER BY id FOR NO KEY UPDATE \
          ON CONFLICT (community_id, channel_id) DO UPDATE SET \
              name = EXCLUDED.name, \
              channel_type = EXCLUDED.channel_type, \

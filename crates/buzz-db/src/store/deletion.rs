@@ -11419,6 +11419,59 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(rows(bystander).await, 1);
     }
 
+    /// A channel mirrored by the new writer and soft-deleted before any
+    /// reconcile keeps its directory row, and the purge still removes it with
+    /// the community's others, so a deletion run by an upgraded executor
+    /// leaves no name or DM hash behind.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_soft_deleted_mirrored_channel_is_purged_with_its_community() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let owner = nostr::Keys::generate().public_key().to_bytes();
+        let mut channels = Vec::new();
+        for name in ["live", "doomed"] {
+            channels.push(
+                db.create_channel(
+                    Scope::Home(community),
+                    name,
+                    buzz_core::channel::ChannelType::Stream,
+                    buzz_core::channel::ChannelVisibility::Open,
+                    None,
+                    &owner,
+                    None,
+                )
+                .await
+                .expect("channel")
+                .id,
+            );
+        }
+        assert!(db
+            .soft_delete_channel(Scope::Channel(community, channels[1]))
+            .await
+            .expect("soft delete"));
+        let rows = |pool: sqlx::PgPool| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM channel_directory WHERE community_id = $1",
+            )
+            .bind(community.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("count directory rows")
+        };
+        assert_eq!(
+            rows(db.pool.clone()).await,
+            2,
+            "the deleted channel keeps its row"
+        );
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("channel_directory"), Some(&2));
+        assert_eq!(rows(db.pool.clone()).await, 0);
+    }
+
     /// Approve, claim, fence, drain and remove bindings, leaving the request
     /// ready for `purge_postgres`.
     async fn fence_and_drain(
