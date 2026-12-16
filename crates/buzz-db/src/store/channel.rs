@@ -9,6 +9,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
+use crate::store::channel_directory;
 use crate::{Db, Scope};
 use buzz_core::{nip_fi::CommunityPolicy, CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
@@ -193,6 +194,7 @@ pub async fn create_channel(
     .execute(tx.conn())
     .await
     .map_err(|e| name_or_handle_taken(e, Some(name), handle.as_deref()))?;
+    channel_directory::sync_channel(tx.conn(), community_id, id).await?;
 
     sqlx::query(
         r#"
@@ -472,6 +474,7 @@ async fn insert_channel_rows(
     if rows_affected == 0 {
         return Ok(false);
     }
+    channel_directory::sync_channel(tx.conn(), community_id, channel_id).await?;
     let refusals =
         crate::channel_members::channel_invite_refusals(tx, members, created_by, nip_fi_policy)
             .await?;
@@ -1832,6 +1835,7 @@ async fn update_channel_on(
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
     }
+    channel_directory::sync_channel(tx.conn(), community_id, channel_id).await?;
     Ok(())
 }
 
@@ -2009,6 +2013,7 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
         .bind(channel_id)
         .execute(tx.conn())
         .await?;
+    channel_directory::sync_channel(tx.conn(), community_id, channel_id).await?;
     Ok(())
 }
 
@@ -2318,6 +2323,7 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     .bind(channel_id)
     .execute(w.tx.conn())
     .await?;
+    channel_directory::sync_channel(w.tx.conn(), community_id, channel_id).await?;
     Ok(())
 }
 
@@ -2384,6 +2390,10 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            for reaped in &parsed {
+                channel_directory::sync_channel(tx.conn(), reaped.community_id, reaped.channel_id)
+                    .await?;
+            }
             tx.commit().await?;
             Ok(parsed)
         },

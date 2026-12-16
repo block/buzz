@@ -112,6 +112,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "artifact_heads",
     "artifact_revisions",
     "audit_log",
+    "channel_directory",
     "channel_heads",
     "channel_members",
     "channels",
@@ -256,6 +257,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "pubkey_allowlist",
     "relay_members",
     "users",
+    "channel_directory",
     "channels",
 ];
 
@@ -11350,6 +11352,71 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(deleted.get("git_grants"), Some(&1));
         assert_eq!(grants(community).await, 0);
         assert_eq!(grants(bystander).await, 1);
+    }
+
+    /// Once a community is fenced for deletion it takes no new channel, so
+    /// no directory row, and the purge removes the community's directory rows
+    /// with its channels and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_directory_rows_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let owner = nostr::Keys::generate().public_key().to_bytes();
+        let create = |owner_of: CommunityId, name: &'static str| {
+            let db = db.clone();
+            async move {
+                db.create_channel(
+                    Scope::Home(owner_of),
+                    name,
+                    buzz_core::channel::ChannelType::Stream,
+                    buzz_core::channel::ChannelVisibility::Open,
+                    None,
+                    &owner,
+                    None,
+                )
+                .await
+            }
+        };
+        let rows = |owner_of: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM channel_directory WHERE community_id = $1",
+                )
+                .bind(owner_of.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count directory rows")
+            }
+        };
+        for name in ["one", "two"] {
+            create(community, name).await.expect("channel");
+        }
+        create(bystander, "one").await.expect("bystander channel");
+        assert_eq!((rows(community).await, rows(bystander).await), (2, 1));
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(
+            create(community, "late").await.is_err(),
+            "a fenced community admits no channel"
+        );
+        assert_eq!(rows(community).await, 2, "a refused write changes nothing");
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("channel_directory"), Some(&2));
+        assert_eq!(deleted.get("channels"), Some(&2));
+        assert_eq!(rows(community).await, 0);
+        assert_eq!(rows(bystander).await, 1);
     }
 
     /// Approve, claim, fence, drain and remove bindings, leaving the request

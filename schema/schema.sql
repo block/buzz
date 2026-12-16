@@ -63,6 +63,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- tables
 \i tables/public/communities.sql
 \i tables/public/channels.sql
+\i tables/public/channel_directory.sql
 \i tables/public/channel_members.sql
 \i tables/public/users.sql
 \i tables/public/personal_read_accounts.sql

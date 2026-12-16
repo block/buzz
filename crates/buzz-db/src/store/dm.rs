@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::channel::ChannelRecord;
 use crate::error::{DbError, Result};
+use crate::store::channel_directory;
 use crate::{CommunityTx, Db, Scope};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
@@ -409,6 +410,7 @@ async fn find_or_create_dm(
         inserted => {
             inserted?;
             insert.commit().await?;
+            channel_directory::sync_channel(&mut *conn, community_id, id).await?;
         }
     }
 
@@ -823,6 +825,7 @@ pub async fn grow_dm(
         .bind(channel_id)
         .execute(tx.conn())
         .await?;
+        channel_directory::sync_channel(tx.conn(), community_id, channel_id).await?;
     }
 
     // Checked only once they are sure to join this DM, not one of its people
@@ -1017,6 +1020,7 @@ async fn claim_dm_identity(
         moved => {
             moved?;
             claim.commit().await?;
+            channel_directory::sync_channel(&mut *conn, community_id, channel_id).await?;
             Ok(true)
         }
     }
@@ -1080,6 +1084,7 @@ pub(crate) async fn release_dm_identity(
     .bind(channel_id)
     .execute(&mut *conn)
     .await?;
+    channel_directory::sync_channel(&mut *conn, community_id, channel_id).await?;
     Ok(())
 }
 
