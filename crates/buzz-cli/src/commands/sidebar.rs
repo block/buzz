@@ -49,7 +49,11 @@ async fn load(client: &BuzzClient) -> Result<Loaded, CliError> {
         sidebar_sync::fetch_head(client, LANE, |json, _| Record::from_json(json).ok()).await?;
     Ok(match head.doc {
         Some(record) => {
-            let legacy = legacy.ok();
+            let legacy = if record.legacy_import_closed {
+                legacy.ok()
+            } else {
+                Some(legacy?)
+            };
             Loaded {
                 head_created_at: head.created_at,
                 payload: workspaces::import_fallback(record, legacy.as_ref()),
@@ -555,6 +559,40 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_legacy_record_fails_an_open_import() {
+        let (client, relay) = setup().await;
+        seed(
+            &client,
+            &relay,
+            &workspaces_doc(&[("w", "W")], json!({ C1: "w" })),
+        );
+        test_support::seed_at(&client, &relay, LEGACY_LANE, "not json", now().as_secs());
+        let before = published_count(&relay);
+        let err = run(
+            SidebarSectionsCmd::Unassign {
+                channels: vec![C1.into()],
+            },
+            &client,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unreadable"), "{err}");
+        assert_eq!(published_count(&relay), before);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_legacy_record_is_ignored_once_import_closed() {
+        let (client, relay) = setup().await;
+        let mut doc: Value =
+            serde_json::from_str(&workspaces_doc(&[("w", "W")], json!({ C1: "w" }))).unwrap();
+        doc["legacyImportClosed"] = json!(true);
+        seed(&client, &relay, &doc.to_string());
+        test_support::seed_at(&client, &relay, LEGACY_LANE, "not json", now().as_secs());
+        let list = run(SidebarSectionsCmd::List, &client).await.unwrap();
+        assert_eq!(list["assignments"], json!({ C1: "w" }));
     }
 
     #[tokio::test]
