@@ -1154,6 +1154,22 @@ impl<'ast> Visit<'ast> for Walker {
                 }
             }
         }
+        // A call the lint does not expand (`self::run!()`, `a::b::run!()`)
+        // of a macro whose template names SQL: the template is read
+        // quietly, so the call is the only place left to report it. Only the
+        // last segment is compared, so any path to a macro of that name
+        // counts.
+        if !self.expandable(mac)
+            && self.fragment == 0
+            && mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| self.globals.is_sqlish(&last.ident.to_string()))
+        {
+            let span = syn::spanned::Spanned::span(mac);
+            self.site(span, SiteKind::Dynamic("a macro the lint cannot expand"));
+        }
         if self.is_builtin(mac, "concat") {
             let span = syn::spanned::Spanned::span(mac);
             return self.concat(span, mac.tokens.clone(), false);
@@ -2748,6 +2764,44 @@ mod tests {
             ],
         );
         assert_unfiltered(&other_bad);
+    }
+
+    #[test]
+    fn a_sql_macro_called_by_a_path_the_lint_does_not_expand_is_dynamic() {
+        let sql = "macro_rules! run {\n    () => { sqlx::query(\"SELECT id FROM events WHERE id = $1\") };\n}\npub(crate) use run;\n";
+        let cases = [
+            (
+                "path-self",
+                format!("{sql}fn f() {{\n    let _ = self::run!();\n}}\n"),
+            ),
+            (
+                "path-super",
+                format!("{sql}mod a {{\n    fn f() {{\n        let _ = super::run!();\n    }}\n}}\n"),
+            ),
+            (
+                "path-relative",
+                format!(
+                    "mod m {{\n{sql}}}\nfn f() {{\n    let _ = m::run!();\n}}\n"
+                ),
+            ),
+            (
+                "path-deep",
+                format!(
+                    "mod a {{\n    pub(crate) mod b {{\n{sql}    }}\n}}\nfn f() {{\n    let _ = a::b::run!();\n}}\n"
+                ),
+            ),
+        ];
+        for (name, source) in &cases {
+            let scan = Tree::new(name, &[("src/lib.rs", source)]).scan();
+            assert!(scan.errors.is_empty(), "{name}: {:?}", scan.errors);
+            assert_dynamic(&errors_of(scan));
+        }
+        // A macro that names no SQL, called by a path, stays silent.
+        let quiet = "macro_rules! num {\n    () => { 1 };\n}\npub(crate) use num;\nfn f() {\n    let _ = self::num!();\n    let _ = a::b::num!();\n}\n";
+        let scan = Tree::new("path-not-sql", &[("src/lib.rs", quiet)]).scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let errors = errors_of(scan);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
