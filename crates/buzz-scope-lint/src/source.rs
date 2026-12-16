@@ -73,7 +73,7 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ExprCall, ExprMethodCall, Item, ItemMod, LitStr, Macro, Meta, Token};
 
-use crate::expand::{self, ConstDef, Globals, MacroDef, Texts};
+use crate::expand::{self, ConstDef, Globals, MacroDef, Texts, BLOCK_GLOB};
 
 /// Something the lint must check or see annotated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +245,6 @@ fn walk(lib: &Path, globals: Rc<Globals>) -> (Scan, Globals) {
             errors: Vec::new(),
             fragment: 0,
             functions: Vec::new(),
-            function_count: 0,
             blocks: 0,
             executed: BTreeSet::new(),
             consts: Vec::new(),
@@ -340,9 +339,8 @@ struct Walker {
     fragment: usize,
     /// The functions being visited, innermost last.
     functions: Vec<Function>,
-    /// How many functions the walk has entered in this file.
-    function_count: usize,
-    /// How many blocks the walk is inside.
+    /// How many blocks the walk is inside (a `{ }` of a function body or of
+    /// any expression): an item or `use` there is not an item of the module.
     blocks: usize,
     /// Names passed as the text of a `sqlx` query call.
     executed: BTreeSet<String>,
@@ -374,9 +372,6 @@ struct Walker {
 
 /// What the lint knows about the function it is in.
 pub(crate) struct Function {
-    /// Tells the functions of a file apart (the order the walk meets them),
-    /// the same in both walks.
-    pub(crate) id: usize,
     /// Its first statement is `scope.fleet_key()?;`.
     fleet: bool,
     /// The bindings in scope: the parameters, then those of each block
@@ -642,9 +637,7 @@ impl Walker {
                 }
             }
         }
-        self.function_count += 1;
         self.functions.push(Function {
-            id: self.function_count,
             fleet: starts_with_fleet_key(sig, block),
             scopes: vec![params],
             rebound: rebound_names(sig, block),
@@ -698,11 +691,7 @@ impl Walker {
                 .push(ConstDef {
                     file: self.file.clone(),
                     module: self.module.clone(),
-                    owner: match self.functions.last() {
-                        Some(function) => Some(function.id),
-                        None if self.blocks > 0 => Some(usize::MAX),
-                        None => None,
-                    },
+                    local: self.blocks > 0,
                     expr: expr.clone(),
                 });
         }
@@ -861,7 +850,7 @@ fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Sp
 }
 
 /// The names a `use` tree brings into scope (`use a::{b, c as d, e::{self}}`
-/// is `b`, `d`, `e`). A glob brings in no name the lint can list.
+/// is `b`, `d`, `e`), and `*` for a glob.
 fn use_names(tree: &syn::UseTree, parent: Option<&syn::Ident>, names: &mut Vec<String>) {
     match tree {
         syn::UseTree::Path(path) => use_names(&path.tree, Some(&path.ident), names),
@@ -870,7 +859,7 @@ fn use_names(tree: &syn::UseTree, parent: Option<&syn::Ident>, names: &mut Vec<S
         }
         syn::UseTree::Name(name) => names.push(name.ident.to_string()),
         syn::UseTree::Rename(rename) => names.push(rename.rename.to_string()),
-        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Glob(_) => names.push("*".to_owned()),
         syn::UseTree::Group(group) => {
             for item in &group.items {
                 use_names(item, parent, names);
@@ -1192,6 +1181,12 @@ impl<'ast> Visit<'ast> for Walker {
         let mut names = Vec::new();
         use_names(&item.tree, None, &mut names);
         for name in names {
+            // A glob inside a block shadows the module's items there.
+            let name = if name == "*" && self.blocks > 0 {
+                BLOCK_GLOB.to_owned()
+            } else {
+                name
+            };
             self.collected
                 .imports
                 .insert((self.file.clone(), self.module.clone(), name));
@@ -2751,108 +2746,175 @@ mod tests {
         )
     }
 
-    const SEND_FILTER: &str = "fn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n";
+    /// A function `f` that sends `{FILTER}`; `before` is put ahead of the call.
+    fn send_filter(before: &str) -> String {
+        format!(
+            "fn f() {{\n    {before}\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{FILTER}}\")));\n}}\n"
+        )
+    }
 
     #[test]
-    fn a_bare_name_is_not_the_same_named_const_of_a_nested_module() {
+    fn a_bare_name_the_module_imports_is_dynamic() {
+        let send = send_filter("");
         // `use other::FILTER` brings in an unscoped predicate; the decoy in
-        // the nested module is not what `{FILTER}` means.
+        // the nested module is the only const of that name in the file, but
+        // not what `{FILTER}` means.
         let decoy = bare_name_errors(
             "bare-decoy-import",
             &format!(
-                "mod other;\nmod decoy {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\nuse other::FILTER;\n{SEND_FILTER}"
+                "mod other;\nmod decoy {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\nuse other::FILTER;\n{send}"
             ),
             "id = $1",
         );
         assert_dynamic(&decoy);
-        // A name the module imports is never resolved, even when the file
-        // also has a const of that name in a function body.
-        let local = bare_name_errors(
-            "bare-local-import",
+        // A function-local `use` counts for the whole module.
+        let local_use = bare_name_errors(
+            "bare-fn-use",
             &format!(
-                "mod other;\nuse other::FILTER;\nfn g() {{\n    const FILTER: &str = \"community_id = $1\";\n}}\n{SEND_FILTER}"
+                "mod other;\nconst FILTER: &str = \"community_id = $1\";\nfn g() {{\n    use other::FILTER;\n}}\n{send}"
             ),
             "id = $1",
         );
-        assert_dynamic(&local);
-        // A const in a sibling function's body is not visible here: `f`
-        // uses the crate root's, through the glob.
-        let sibling = bare_name_errors(
-            "bare-sibling-local",
-            &format!(
-                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    fn g() {{\n        const FILTER: &str = \"community_id = $1\";\n    }}\n    {SEND_FILTER}}}\n"
-            ),
-            "id = $1",
-        );
-        assert_dynamic(&sibling);
-        // A const of a nested module, reached by a bare name from its
-        // parent without an import, is not resolved.
+        assert_dynamic(&local_use);
+        // A const of a nested module that the parent imports.
         let nested = bare_name_errors(
             "bare-nested",
             &format!(
-                "mod other;\nmod inner {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\n{SEND_FILTER}"
+                "mod other;\nmod inner {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\nuse inner::FILTER;\n{send}"
             ),
             "id = $1",
         );
         assert_dynamic(&nested);
-        // The same holds the other way: a const of the enclosing module is
-        // not what a bare name in a nested module means.
+    }
+
+    #[test]
+    fn a_bare_name_in_a_module_with_a_glob_import_is_dynamic() {
+        let send = send_filter("");
+        // The root const is the only one in its own module, but `use
+        // super::*` is in the module of the call.
         let outer = bare_name_errors(
-            "bare-outer",
+            "bare-glob-outer",
             &format!(
-                "mod other;\nconst FILTER: &str = \"community_id = $1\";\nmod inner {{\n    {SEND_FILTER}\n}}\n"
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    {send}}}\n"
             ),
             "id = $1",
         );
         assert_dynamic(&outer);
+        // A sibling function's local const is not what `f` means.
+        let sibling = bare_name_errors(
+            "bare-glob-sibling",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    fn g() {{\n        const FILTER: &str = \"community_id = $1\";\n    }}\n    {send}}}\n"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&sibling);
+        // An expired inner block's const is not in scope at the call.
+        let expired = bare_name_errors(
+            "bare-glob-expired",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    {}}}\n",
+                send_filter("{ const FILTER: &str = \"community_id = $1\"; }")
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&expired);
+        // A glob inside a function body shadows the module's items there,
+        // even a module-level const of the same module.
+        let local_glob = bare_name_errors(
+            "bare-fn-glob",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"community_id = $1\";\nfn g() {{\n    use other::*;\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&local_glob);
+        // The glob is at module level, but the one const of the name in the
+        // file is a function's local: the glob's item is what `f` means.
+        let glob_local = bare_name_errors(
+            "bare-glob-local",
+            &format!(
+                "mod other;\nuse other::*;\nfn g() {{\n    const FILTER: &str = \"community_id = $1\";\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&glob_local);
+        // The one const is an item of another module than the call's.
+        let glob_nested = bare_name_errors(
+            "bare-glob-nested",
+            &format!(
+                "mod other;\nuse other::*;\nmod decoy {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&glob_nested);
     }
 
     #[test]
-    fn a_bare_name_still_means_the_const_of_its_own_module() {
-        // At the crate root, and inside an inline module that has its own
-        // const (the same name elsewhere is not what it means).
-        for (name, filtered, lib) in [
-            (
-                "bare-root-good",
-                true,
-                format!("mod other;\nconst FILTER: &str = \"community_id = $1\";\n{SEND_FILTER}"),
+    fn two_consts_of_a_name_in_the_file_stay_dynamic() {
+        // An alias in a function body: the local `P` is what `FILTER` means,
+        // not the module's.
+        let alias = bare_name_errors(
+            "bare-alias",
+            &format!(
+                "mod other;\nconst P: &str = \"community_id = $1\";\n{}",
+                send_filter("const P: &str = \"id = $1\";\n    const FILTER: &str = P;")
             ),
-            (
-                "bare-root-bad",
-                false,
-                format!("mod other;\nconst FILTER: &str = \"id = $1\";\n{SEND_FILTER}"),
+            "id = $1",
+        );
+        assert_dynamic(&alias);
+        // An expired inner block beside a module const, without any glob.
+        let expired = bare_name_errors(
+            "bare-expired",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\n{}",
+                send_filter("{ const FILTER: &str = \"community_id = $1\"; }")
             ),
-            (
-                "bare-inline-good",
-                true,
-                format!(
-                    "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    const FILTER: &str = \"community_id = $1\";\n    {SEND_FILTER}}}\n"
-                ),
-            ),
-            (
-                "bare-fn-local-good",
-                true,
-                "mod other;\nfn f() {\n    const FILTER: &str = \"community_id = $1\";\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n".to_owned(),
-            ),
-            (
-                "bare-fn-local-bad",
-                false,
-                "mod other;\nfn f() {\n    const FILTER: &str = \"id = $1\";\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n".to_owned(),
-            ),
-            (
-                "bare-inline-bad",
-                false,
-                format!(
-                    "mod other;\nconst FILTER: &str = \"community_id = $1\";\nmod inner {{\n    const FILTER: &str = \"id = $1\";\n    {SEND_FILTER}}}\n"
-                ),
-            ),
-        ] {
-            let errors = bare_name_errors(name, &lib, "id = $1");
-            if filtered {
-                assert!(errors.is_empty(), "{name}: {errors:?}");
-            } else {
-                assert_unfiltered(&errors);
-            }
+            "id = $1",
+        );
+        assert_dynamic(&expired);
+    }
+
+    #[test]
+    fn a_bare_name_with_one_const_and_no_import_still_resolves() {
+        // At the crate root, in an inline module, and in a function body:
+        // the one const of the name is what the name means.
+        let at_root = |filter: &str| {
+            format!(
+                "mod other;\nconst FILTER: &str = \"{filter}\";\n{}",
+                send_filter("")
+            )
+        };
+        let in_module = |filter: &str| {
+            format!(
+                "mod other;\nmod inner {{\n    const FILTER: &str = \"{filter}\";\n    {}}}\n",
+                send_filter("")
+            )
+        };
+        let in_function = |filter: &str| {
+            format!(
+                "mod other;\n{}",
+                send_filter(&format!("const FILTER: &str = \"{filter}\";"))
+            )
+        };
+        // A module-level glob does not shadow the module's own item.
+        let in_glob_module = |filter: &str| {
+            format!(
+                "mod other;\nmod inner {{\n    use super::*;\n    const FILTER: &str = \"{filter}\";\n    {}}}\n",
+                send_filter("")
+            )
+        };
+        let cases: [(&str, &dyn Fn(&str) -> String); 4] = [
+            ("bare-one-glob-module", &in_glob_module),
+            ("bare-one-root", &at_root),
+            ("bare-one-module", &in_module),
+            ("bare-one-function", &in_function),
+        ];
+        for (name, lib) in cases {
+            let good = bare_name_errors(&format!("{name}-good"), &lib("community_id = $1"), "x");
+            assert!(good.is_empty(), "{name}: {good:?}");
+            let bad = bare_name_errors(&format!("{name}-bad"), &lib("id = $1"), "x");
+            assert_unfiltered(&bad);
         }
     }
 
