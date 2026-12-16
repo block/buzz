@@ -6,12 +6,15 @@
 //! (`super::deliver_wake`, the delivery the legacy table's worker also runs),
 //! and returns the item's [`Outcome`]:
 //!
-//! - a suppressed or permanently failed wake: [`Outcome::Fail`];
-//! - a gateway that asked for a retry, or an unreachable one:
-//!   [`Outcome::Retry`] with the delay the gateway gave;
+//! - a suppressed or permanently failed wake, or an item whose payload is not
+//!   canonical (32-byte lowercase hex ids): [`Outcome::Fail`], nothing sent;
+//! - a gateway that asked for a retry: [`Outcome::Retry`] with exactly the
+//!   delay the gateway gave, at most an hour; an unreachable or rate-limiting
+//!   one: [`Outcome::Retry`] with a doubling backoff;
 //! - an accepted wake, or a replay of one the gateway finished: [`Outcome::Done`];
-//! - an attempt that reached no conclusion: [`Outcome::Retry`] with the
-//!   policy's backoff.
+//! - an attempt that reached no conclusion, including a database error taking
+//!   the community serving lease: [`Outcome::Retry`] with the policy's backoff,
+//!   nothing sent. Only a fenced or missing community is a [`Outcome::Fail`].
 //!
 //! Delivery is at least once. The gateway request id is the item id on every
 //! attempt, so the gateway's replay fence stops a second send.
@@ -228,5 +231,49 @@ mod tests {
             Duration::from_secs(3600)
         );
         assert_eq!(super::super::retry_delay(1, -5), Duration::ZERO);
+    }
+
+    /// Mutation: scale an explicit gateway delay by the attempt's backoff
+    /// multiplier (`retry_delay(attempt, seconds)`) -> RED.
+    #[test]
+    fn an_explicit_gateway_delay_is_honored_exactly_and_capped() {
+        let delay = super::super::gateway_retry_delay;
+        // 7 seconds on the third attempt is 7 seconds, not 28.
+        for attempt in [1, 3, 8] {
+            assert_eq!(delay(attempt, Some(7)), Duration::from_secs(7));
+        }
+        assert_eq!(delay(3, Some(3600)), Duration::from_secs(3600));
+        assert_eq!(delay(1, Some(3601)), Duration::from_secs(3600));
+        assert_eq!(delay(3, Some(i64::MAX)), Duration::from_secs(3600));
+        // Backoff is only the fallback for a gateway that named no delay.
+        for none in [None, Some(0), Some(-4)] {
+            assert_eq!(delay(3, none), Duration::from_secs(8));
+        }
+    }
+
+    /// Mutation: treat every acquisition error as a fence -> RED.
+    #[test]
+    fn only_a_denied_serving_lease_suppresses_the_wake() {
+        let id = uuid::Uuid::new_v4();
+        let denied = anyhow::Error::new(buzz_db::DbError::AccessDenied("fenced".into()));
+        assert!(matches!(
+            super::super::serving_lease_failure(&id, &denied),
+            Disposition::Fail("suppressed")
+        ));
+        let timeout = anyhow::Error::new(buzz_db::DbError::from(sqlx::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline"),
+        )));
+        let Disposition::Unfinished { label, error } =
+            super::super::serving_lease_failure(&id, &timeout)
+        else {
+            panic!("a timeout is retried, not suppressed");
+        };
+        assert_eq!(label, "worker_error");
+        assert!(error.contains("deadline"), "{error}");
+        let other = anyhow::anyhow!("connection reset");
+        assert!(matches!(
+            super::super::serving_lease_failure(&id, &other),
+            Disposition::Unfinished { .. }
+        ));
     }
 }

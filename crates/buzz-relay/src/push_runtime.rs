@@ -647,6 +647,32 @@ fn retry_delay(attempt: i32, base_secs: i64) -> Duration {
     Duration::from_secs(u64::try_from(secs).unwrap_or(0)).min(MAX_RETRY_DELAY)
 }
 
+/// The wait before retrying a gateway that answered 503. A positive delay the
+/// gateway gave is honored exactly, at most [`MAX_RETRY_DELAY`]; backoff
+/// applies only when the gateway named none.
+fn gateway_retry_delay(attempt: i32, gateway_seconds: Option<i64>) -> Duration {
+    match gateway_seconds.filter(|seconds| *seconds > 0) {
+        Some(seconds) => Duration::from_secs(seconds.unsigned_abs()).min(MAX_RETRY_DELAY),
+        None => retry_delay(attempt, 2),
+    }
+}
+
+/// What a failed serving-write acquisition means for a wake. Only a denial
+/// (the community is fenced for deletion, or gone) is final; a timeout or any
+/// other database error says nothing about the community, so nothing is sent
+/// and the wake is tried again.
+fn serving_lease_failure(wake: &uuid::Uuid, error: &anyhow::Error) -> Disposition {
+    if buzz_deletion::ServingWriteGuard::acquisition_is_fenced(error) {
+        warn!(%wake, %error, "push delivery suppressed by community deletion fence");
+        return Disposition::Fail("suppressed");
+    }
+    warn!(%wake, %error, "push delivery could not take the community serving lease");
+    Disposition::Unfinished {
+        label: "worker_error",
+        error: format!("community serving lease: {error}"),
+    }
+}
+
 /// Deliver one wake of the legacy `push_wake_outbox` table.
 async fn deliver_one(
     state: &AppState,
@@ -753,10 +779,7 @@ async fn deliver_wake(
     .await
     {
         Ok(guard) => guard,
-        Err(error) => {
-            warn!(wake=%wake.id, %error, "push delivery suppressed by community deletion fence");
-            return Disposition::Fail("suppressed");
-        }
+        Err(error) => return serving_lease_failure(&wake.id, &error),
     };
     let Some(url) = state.config.push_gateway_delivery_url.as_ref() else {
         return Disposition::Unfinished {
@@ -837,13 +860,11 @@ async fn deliver_wake(
             let seconds = match r.json::<DeliveryResponse>().await {
                 Ok(DeliveryResponse::Retry {
                     retry_after_seconds,
-                }) => retry_after_seconds
-                    .filter(|seconds| *seconds > 0)
-                    .unwrap_or(2),
-                _ => 2,
+                }) => retry_after_seconds,
+                _ => None,
             };
             Disposition::Retry {
-                delay: retry_delay(wake.attempt, seconds),
+                delay: gateway_retry_delay(wake.attempt, seconds),
                 reason: "gateway unavailable",
             }
         }

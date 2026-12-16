@@ -49,7 +49,9 @@ pub struct WakePayload {
 }
 
 impl WakePayload {
-    /// A payload for the raw byte values the matcher holds.
+    /// A payload for the raw byte values the matcher holds. `author`,
+    /// `endpoint_hash` and `event_id` must each be 32 bytes; they are stored
+    /// as canonical lowercase hex, the form payload-keyed removal selects by.
     pub fn new(
         author: &[u8],
         installation_id: &str,
@@ -58,16 +60,16 @@ impl WakePayload {
         event_id: &[u8],
         class: &str,
         expires_at: i64,
-    ) -> Self {
-        Self {
-            author: hex::encode(author),
+    ) -> Result<Self> {
+        Ok(Self {
+            author: encode("author", author)?,
             installation_id: installation_id.to_owned(),
             lease_generation,
-            endpoint_hash: hex::encode(endpoint_hash),
-            event_id: hex::encode(event_id),
+            endpoint_hash: encode("endpoint_hash", endpoint_hash)?,
+            event_id: encode("event_id", event_id)?,
             class: class.to_owned(),
             expires_at,
-        }
+        })
     }
 
     /// The payload of a claimed `push.wake` item. Fails with
@@ -82,7 +84,9 @@ impl WakePayload {
         }
         let payload: Self = serde_json::from_value(item.payload.clone())
             .map_err(|e| DbError::InvalidData(format!("push wake payload: {e}")))?;
-        // Every value the send-time read binds must decode.
+        // Every value must be canonical hex: a differently cased id would
+        // still match the lease and event bytes, but escape payload-keyed
+        // removal.
         payload.author_bytes()?;
         payload.endpoint_hash_bytes()?;
         payload.event_id_bytes()?;
@@ -115,7 +119,28 @@ impl WakePayload {
     }
 }
 
+/// Bytes of a 32-byte value as canonical lowercase hex.
+fn encode(name: &str, bytes: &[u8]) -> Result<String> {
+    if bytes.len() != 32 {
+        return Err(DbError::InvalidData(format!(
+            "push wake {name} must be 32 bytes, not {}",
+            bytes.len()
+        )));
+    }
+    Ok(hex::encode(bytes))
+}
+
+/// The 32 bytes of canonical hex: exactly 64 lowercase hex digits.
 fn decode(name: &str, value: &str) -> Result<Vec<u8>> {
+    let canonical = value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !canonical {
+        return Err(DbError::InvalidData(format!(
+            "push wake {name} must be 64 lowercase hex digits"
+        )));
+    }
     hex::decode(value).map_err(|e| DbError::InvalidData(format!("push wake {name}: {e}")))
 }
 
@@ -217,6 +242,7 @@ mod tests {
             "default",
             99,
         )
+        .expect("payload")
     }
 
     fn item(kind: &str, payload: serde_json::Value) -> ClaimedItem {
@@ -294,6 +320,46 @@ mod tests {
             assert!(
                 matches!(WakePayload::from_item(&bad), Err(DbError::InvalidData(_))),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_canonical_lowercase_32_byte_hex_is_accepted() {
+        let good = payload().to_value().expect("encode");
+        for (field, bad) in [
+            ("author", "A1".repeat(32)),
+            ("event_id", "C3".repeat(32)),
+            ("endpoint_hash", "B2".repeat(32)),
+            ("event_id", "c3".repeat(31)),
+            ("author", "a1".repeat(33)),
+            ("event_id", format!("0x{}", "c3".repeat(31))),
+        ] {
+            let mut value = good.clone();
+            value[field] = bad.clone().into();
+            assert!(
+                matches!(
+                    WakePayload::from_item(&item(WAKE_OUTBOX_KIND, value)),
+                    Err(DbError::InvalidData(_))
+                ),
+                "{field}: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_payload_is_built_only_from_32_byte_values() {
+        let build = |author: &[u8], endpoint: &[u8], event: &[u8]| {
+            WakePayload::new(author, "install", 1, endpoint, event, "default", 1)
+        };
+        assert!(build(&[1; 32], &[2; 32], &[3; 32]).is_ok());
+        for (a, e, v) in [(31, 32, 32), (32, 33, 32), (32, 32, 0)] {
+            assert!(
+                matches!(
+                    build(&vec![1; a], &vec![2; e], &vec![3; v]),
+                    Err(DbError::InvalidData(_))
+                ),
+                "{a} {e} {v}"
             );
         }
     }

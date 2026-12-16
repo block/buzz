@@ -39,6 +39,7 @@ fn wake_payload(expires_at: i64) -> WakePayload {
     WakePayload::new(
         &AUTHOR, "install", 1, &ENDPOINT, &EVENT, "default", expires_at,
     )
+    .expect("payload")
 }
 
 /// Queue `payload` the way the matcher will: kind, dedup key and attempts
@@ -253,6 +254,7 @@ async fn one_endpoint_is_woken_once_per_event_until_the_record_is_pruned() {
         &EVENT,
         "default",
         i64::MAX / 2,
-    );
+    )
+    .expect("payload");
     assert!(enqueue(&pool, community, None, &other_endpoint).await);
 }

@@ -51,7 +51,8 @@ async fn seed(state: &AppState, n: u8, payload_edit: impl FnOnce(&mut serde_json
     .unwrap();
     let community = buzz_core::CommunityId::from_uuid(community);
     let author = nostr::Keys::generate().public_key().to_bytes();
-    let (endpoint, event) = ([n + 100; 32], [n + 50; 32]);
+    // Event bytes 0xa1.. hex-encode with a letter, so uppercasing the id changes it.
+    let (endpoint, event) = ([n + 100; 32], [n + 160; 32]);
     assert_eq!(
         buzz_db::push::replace_active_lease(
             pool,
@@ -94,7 +95,8 @@ async fn seed(state: &AppState, n: u8, payload_edit: impl FnOnce(&mut serde_json
         &event,
         "default",
         i64::MAX / 2,
-    );
+    )
+    .unwrap();
     let key = wake.dedup_key();
     let mut payload = wake.to_value().unwrap();
     payload_edit(&mut payload);
@@ -140,10 +142,13 @@ async fn item_state(state: &AppState, id: Uuid) -> (String, i32, Option<String>,
 }
 
 /// Accepted wakes are done and keep their record, a gateway 503 retries after
-/// the delay it gave, and suppressed, rejected and malformed wakes fail.
+/// exactly the delay it gave (on any attempt), suppressed, rejected, malformed
+/// and non-canonical wakes fail, and an infrastructure error taking the
+/// community serving lease retries without a send until it recovers.
 /// Mutations: map a 503 to `Outcome::Done`, drop the send-time revalidation
-/// (the suppressed wake reaches the gateway), or ignore `retry_after_seconds`
-/// → RED.
+/// (the suppressed wake reaches the gateway), ignore `retry_after_seconds`,
+/// scale it by the attempt, accept uppercase ids, or fail a wake whose
+/// serving lease errored for any reason -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
@@ -173,6 +178,17 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
     let rejected = seed(&state, 4, |_| {}).await;
     let malformed = seed(&state, 5, |payload| {
         payload.as_object_mut().unwrap().remove("event_id");
+    })
+    .await;
+    // Ids that decode to the right bytes but are not canonical lowercase hex.
+    let upper_author = seed(&state, 6, |payload| {
+        let author = payload["author"].as_str().unwrap().to_uppercase();
+        payload["author"] = author.into();
+    })
+    .await;
+    let upper_event = seed(&state, 7, |payload| {
+        let event = payload["event_id"].as_str().unwrap().to_uppercase();
+        payload["event_id"] = event.into();
     })
     .await;
     // The lease rotates after the wake was queued.
@@ -207,16 +223,16 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
 
     let mut worker = super::wake_handler::worker(&state).expect("worker");
     let report = worker.tick(&CancellationToken::new()).await.unwrap();
-    server.abort();
-    state.begin_shutdown();
 
-    assert_eq!(report.claimed, 5);
-    assert_eq!((report.done, report.retried, report.failed), (1, 1, 3));
+    assert_eq!(report.claimed, 7);
+    assert_eq!((report.done, report.retried, report.failed), (1, 1, 5));
     let seen = replies.lock().unwrap().1.clone();
     assert!(seen.contains(&accepted) && seen.contains(&busy) && seen.contains(&rejected));
     assert!(
-        !seen.contains(&suppressed) && !seen.contains(&malformed),
-        "a suppressed or malformed wake never reaches the gateway"
+        ![suppressed, malformed, upper_author, upper_event]
+            .iter()
+            .any(|id| seen.contains(id)),
+        "a suppressed, malformed or non-canonical wake never reaches the gateway"
     );
 
     let (done, attempts, error, next) = item_state(&state, accepted).await;
@@ -242,6 +258,11 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
     let (failed, _, error, _) = item_state(&state, malformed).await;
     assert_eq!(failed, "failed");
     assert!(error.unwrap().contains("push wake payload"));
+    for id in [upper_author, upper_event] {
+        let (failed, attempts, error, _) = item_state(&state, id).await;
+        assert_eq!((failed.as_str(), attempts), ("failed", 1));
+        assert!(error.unwrap().contains("lowercase hex"));
+    }
     let disabled: bool = sqlx::query_scalar(
         "SELECT NOT endpoint_enabled FROM push_leases \
          WHERE community_id = (SELECT community_id FROM outbox WHERE id = $1)",
@@ -263,4 +284,95 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
             .await
             .unwrap();
     assert_eq!(kept, 1);
+
+    // The gateway's delay is exact on a later attempt too: attempt 3 with a
+    // 7 second answer waits 7 seconds, not the 28 the backoff would give.
+    sqlx::query("UPDATE outbox SET attempts = 2, next_attempt_at = now() WHERE id = $1")
+        .bind(busy)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    assert_eq!((report.claimed, report.retried), (1, 1));
+    let (pending, attempts, _, next) = item_state(&state, busy).await;
+    assert_eq!((pending.as_str(), attempts), ("pending", 3));
+    let next = next.expect("a retry has a next attempt");
+    assert!(
+        (5.0..=7.5).contains(&next),
+        "attempt 3 waits the gateway's 7 seconds, not the backoff: {next}"
+    );
+
+    // An error taking the community serving lease says nothing about the
+    // community: the wake retries and nothing is sent.
+    let flaky = seed(&state, 8, |_| {}).await;
+    replies
+        .lock()
+        .unwrap()
+        .0
+        .insert(flaky, (200, serde_json::json!({"status": "accepted"})));
+    sqlx::query("ALTER TABLE community_serving_write_leases RENAME TO serving_leases_away")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    assert_eq!((report.claimed, report.retried, report.failed), (1, 1, 0));
+    let (pending, attempts, error, _) = item_state(&state, flaky).await;
+    assert_eq!((pending.as_str(), attempts), ("pending", 1));
+    assert!(error.unwrap().contains("community serving lease"));
+    assert!(
+        !replies.lock().unwrap().1.contains(&flaky),
+        "nothing is sent while the lease cannot be taken"
+    );
+    // The database recovers; the next attempt delivers.
+    sqlx::query("ALTER TABLE serving_leases_away RENAME TO community_serving_write_leases")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE id = $1")
+        .bind(flaky)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    assert_eq!((report.claimed, report.done), (1, 1));
+    let (done, attempts, _, _) = item_state(&state, flaky).await;
+    assert_eq!((done.as_str(), attempts), ("done", 2));
+    assert_eq!(
+        replies
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .filter(|id| **id == flaky)
+            .count(),
+        1
+    );
+
+    // A fenced community is refused, and that denial is final.
+    let community: Uuid = sqlx::query_scalar("SELECT community_id FROM outbox WHERE id = $1")
+        .bind(accepted)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE communities SET deletion_state = 'fenced' WHERE id = $1")
+        .bind(community)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let Err(denied) = buzz_deletion::acquire_serving_write(
+        &state.db,
+        buzz_core::CommunityId::from_uuid(community),
+        "push_delivery",
+    )
+    .await
+    else {
+        panic!("a fenced community admits no serving write");
+    };
+    assert!(matches!(
+        serving_lease_failure(&accepted, &denied),
+        Disposition::Fail("suppressed")
+    ));
+
+    server.abort();
+    state.begin_shutdown();
 }
