@@ -1041,7 +1041,7 @@ async fn upsert_operator(
         crate::api::commands::require_single(&state, crate::api::commands::Action::RosterUpsert)
             .await
     {
-        return Ok(refusal.into_response());
+        return Ok(error::nested(refusal));
     }
 
     state
@@ -1107,7 +1107,7 @@ async fn delete_operator(
         crate::api::commands::require_single(&state, crate::api::commands::Action::RosterRemove)
             .await
     {
-        return Ok(refusal.into_response());
+        return Ok(error::nested(refusal));
     }
 
     let removed = state

@@ -27,12 +27,7 @@ struct Intent {
     new_name: String,
 }
 
-fn refuse(status: StatusCode, error: &str, message: impl Into<String>) -> Refusal {
-    (
-        status,
-        Json(json!({ "error": error, "message": message.into() })),
-    )
-}
+use super::refuse;
 
 /// Rename the intent's channel by storing `event`, the completing signer's
 /// signed kind:9002 that sets exactly the new name, inside `completion.tx`.

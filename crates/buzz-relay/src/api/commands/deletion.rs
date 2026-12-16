@@ -23,12 +23,7 @@ struct Intent {
     inventory_digest: String,
 }
 
-fn refuse(status: StatusCode, error: &str, message: impl Into<String>) -> Refusal {
-    (
-        status,
-        Json(json!({ "error": error, "message": message.into() })),
-    )
-}
+use super::refuse;
 
 fn parse(intent: &Value) -> Result<Intent, Refusal> {
     let intent: Intent = serde_json::from_value(intent.clone())

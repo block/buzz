@@ -1,7 +1,7 @@
 //! The operator command API on the admin host: `/api/admin/v1/commands`.
 //! Each route authenticates with the admin NIP-98 check, requires an explicit
 //! operator, and hands the signer to the shared handlers in
-//! [`crate::api::commands`].
+//! [`crate::api::commands`]; their refusals answer in the admin envelope.
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use axum::{
 };
 
 use super::auth::{authorize_read, authorize_write, AdminPrincipal};
-use super::error::ApiError;
+use super::error::{nested, ApiError};
 use crate::access::AccessSlot;
 use crate::api::commands;
 use crate::state::AppState;
@@ -38,7 +38,7 @@ pub(super) async fn list(
     Ok(
         commands::list(&state, &signer(&principal)?, query.as_deref())
             .await
-            .into_response(),
+            .map_or_else(nested, IntoResponse::into_response),
     )
 }
 
@@ -57,7 +57,7 @@ pub(super) async fn get(
         .await?;
     Ok(commands::get(&state, &signer(&principal)?, &id)
         .await
-        .into_response())
+        .map_or_else(nested, IntoResponse::into_response))
 }
 
 /// POST /commands/{id}/{propose|approve|cancel}
@@ -77,6 +77,6 @@ pub(super) async fn act(
     Ok(
         commands::act(&state, &signer(&principal)?, &id, &action, &body)
             .await
-            .into_response(),
+            .map_or_else(nested, IntoResponse::into_response),
     )
 }
