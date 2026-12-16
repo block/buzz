@@ -314,7 +314,7 @@ async fn backfill_does_not_queue_a_reminder_that_already_has_an_item() {
     let missing = store(&db, community, None, "missing", Some(now + 600)).await;
     // `finished` has an item that ended without delivering; it holds its key.
     sqlx::query(
-        "UPDATE outbox SET state = 'failed', finished_at = now() \
+        "UPDATE outbox SET state = 'failed', finished_at = now(), next_attempt_at = NULL \
          WHERE community_id = $1 AND dedup_key = $2",
     )
     .bind(community.as_uuid())
@@ -353,8 +353,30 @@ async fn backfill_does_not_queue_a_reminder_that_already_has_an_item() {
             .await
             .expect("read state");
     assert_eq!(finished_state, "failed");
+}
 
-    // The backfill completed, but the failed item can never be claimed again:
+/// An undelivered reminder whose only item ended, `failed` or `done`, can never
+/// be claimed again, so readiness must not count it as covered. A finished row
+/// has `finished_at` and no `next_attempt_at` (schema `outbox.sql`).
+async fn readiness_with_a_finished_item(state: &str) {
+    let (pool, _scratch, db) = scratch(&format!("reminder_backfill_ready_{state}")).await;
+    let community = community(&pool).await;
+    let now = Utc::now().timestamp();
+    let finished = store(&db, community, None, "finished", Some(now + 600)).await;
+    sqlx::query(
+        "UPDATE outbox SET state = $3, finished_at = now(), next_attempt_at = NULL \
+         WHERE community_id = $1 AND dedup_key = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(finished.id.to_hex())
+    .bind(state)
+    .execute(&pool)
+    .await
+    .expect("finish the item");
+
+    backfill(&db.backfill_store()).await;
+
+    // The backfill completed, but the finished item can never be claimed again:
     // readiness sees a reminder only a finished item covers.
     let readiness = db
         .reminder_due_backfill_readiness(Scope::Fleet)
@@ -365,13 +387,13 @@ async fn backfill_does_not_queue_a_reminder_that_already_has_an_item() {
     assert_eq!(readiness.pending_with_only_finished_items, 1);
     assert!(!readiness.is_ready());
 
-    // Pruning removes the failed row, and the reminder now has no item at all.
+    // Pruning removes the finished row, and the reminder now has no item at all.
     sqlx::query("DELETE FROM outbox WHERE community_id = $1 AND dedup_key = $2")
         .bind(community.as_uuid())
         .bind(finished.id.to_hex())
         .execute(&pool)
         .await
-        .expect("prune the failed item");
+        .expect("prune the finished item");
     let readiness = db
         .reminder_due_backfill_readiness(Scope::Fleet)
         .await
@@ -404,6 +426,18 @@ async fn backfill_does_not_queue_a_reminder_that_already_has_an_item() {
         .await
         .expect("readiness");
     assert!(readiness.is_ready(), "{readiness:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn readiness_is_false_for_a_reminder_only_a_failed_item_covers() {
+    readiness_with_a_finished_item("failed").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn readiness_is_false_for_a_reminder_only_a_done_item_covers() {
+    readiness_with_a_finished_item("done").await;
 }
 
 /// A delivered reminder (a delivery time or a claim in flight), a deleted
