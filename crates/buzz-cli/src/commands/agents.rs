@@ -1511,7 +1511,8 @@ mod tests {
         let reply = record_reply(&keys, &agent, future);
         let (url, relay, _server) = delete_record_relay(
             move |n| if n == 1 { reply.clone() } else { "[]".into() },
-            accepted(),
+            // A nonempty relay message, so the output must carry it through.
+            json!({"event_id": hex64('e'), "accepted": true, "message": "duplicate:"}),
         )
         .await;
 
@@ -1557,7 +1558,7 @@ mod tests {
                 "ok": true,
                 "event_id": deletion.id.to_hex(),
                 "accepted": true,
-                "message": "",
+                "message": "duplicate:",
                 "action": "delete-record",
                 "coordinate": coordinate,
             })
