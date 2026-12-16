@@ -26,6 +26,8 @@ pub(super) async fn seed(
     author: &[u8],
     event_id: &[u8],
 ) {
+    let author: &[u8; 32] = author.try_into().expect("a 32-byte author");
+    let event_id: &[u8; 32] = event_id.try_into().expect("a 32-byte event id");
     let payload = wake_payload(
         author,
         "phone",

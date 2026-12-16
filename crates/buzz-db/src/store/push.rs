@@ -575,21 +575,24 @@ async fn replace_lease(
 /// The generic outbox kind of a wake (`outbox.kind`).
 pub const WAKE_OUTBOX_KIND: &str = "push.wake";
 
-/// The dedup key of the wake of `event_id` for one endpoint: the generic
-/// outbox's counterpart of `push_wake_outbox`'s unique key.
-pub fn wake_dedup_key(endpoint_hash: &[u8], event_id: &[u8]) -> String {
+/// The dedup key of the wake of `event_id` for one endpoint:
+/// `hex(endpoint_hash):hex(event_id)`, the generic outbox's counterpart of
+/// `push_wake_outbox`'s unique key. Hashes and ids are 32 bytes, so the key is
+/// canonical lowercase hex.
+pub fn wake_dedup_key(endpoint_hash: &[u8; 32], event_id: &[u8; 32]) -> String {
     format!("{}:{}", hex::encode(endpoint_hash), hex::encode(event_id))
 }
 
-/// The payload of a wake item in the generic outbox. Byte values are
-/// lowercase hex. User deletion selects wake items by `author` and `event_id`
-/// (it reads no other field), so keep both names and encodings.
+/// The payload of a wake item in the generic outbox. `author`, `endpoint_hash`
+/// and `event_id` are 32 bytes, written as lowercase hex. User deletion selects
+/// wake items by `author` and `event_id` (it reads no other field) and matches
+/// lowercase only, so keep both names and encodings.
 pub fn wake_payload(
-    author: &[u8],
+    author: &[u8; 32],
     installation_id: &str,
     lease_generation: i64,
-    endpoint_hash: &[u8],
-    event_id: &[u8],
+    endpoint_hash: &[u8; 32],
+    event_id: &[u8; 32],
     class: &str,
     expires_at: i64,
 ) -> Value {
@@ -1757,6 +1760,51 @@ impl Db {
             max_active_leases,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod wake_item_tests {
+    use super::*;
+
+    /// The wake item contract: exact field set, canonical lowercase 32-byte
+    /// hex, and a dedup key of `hex(endpoint_hash):hex(event_id)`.
+    #[test]
+    fn wake_item_is_canonical_lowercase_hex() {
+        let (author, endpoint, event) = ([0xAB_u8; 32], [0xCD_u8; 32], [0xEF_u8; 32]);
+        let payload = wake_payload(&author, "phone", 3, &endpoint, &event, "default", 99);
+        let object = payload.as_object().expect("payload is an object");
+        let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "author",
+                "class",
+                "endpoint_hash",
+                "event_id",
+                "expires_at",
+                "installation_id",
+                "lease_generation"
+            ]
+        );
+        for (field, bytes) in [
+            ("author", author),
+            ("endpoint_hash", endpoint),
+            ("event_id", event),
+        ] {
+            let text = payload[field].as_str().expect("hex string");
+            assert_eq!(text.len(), 64);
+            assert!(text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert_eq!(text, hex::encode(bytes));
+        }
+        assert_eq!(payload["lease_generation"], 3);
+        assert_eq!(payload["expires_at"], 99);
+        assert_eq!(
+            wake_dedup_key(&endpoint, &event),
+            format!("{}:{}", "cd".repeat(32), "ef".repeat(32))
+        );
+        assert_eq!(WAKE_OUTBOX_KIND, "push.wake");
     }
 }
 
