@@ -3,6 +3,7 @@ on:
   push:
     branches: [main, release]
   pull_request:
+  merge_group:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -26,7 +27,31 @@ jobs:
       rust: ${{ steps.selection.outputs.rust }}
       git-gate: ${{ steps.selection.outputs.git-gate }}
       web: ${{ steps.selection.outputs.web }}
+      runner-8core: ${{ steps.runners.outputs.runner-8core }}
+      runner-16core: ${{ steps.runners.outputs.runner-16core }}
     steps:
+      # The larger runner pool serves only block/buzz: PRs people open from
+      # its own branches, the merge queue and main pushes. Bot PRs, fork PRs
+      # and runs in forks keep standard runners.
+      - name: Select runners
+        id: runners
+        env:
+          LARGE: >-
+            ${{ github.repository == 'block/buzz' && (
+                github.event_name == 'merge_group' ||
+                (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                (github.event_name == 'pull_request' &&
+                 github.event.pull_request.head.repo.full_name == 'block/buzz' &&
+                 github.event.pull_request.user.type == 'User')) }}
+        run: |
+          for size in 8core 16core; do
+            if [ "$LARGE" = true ]; then
+              spec="{\"group\":\"buzz-relay-runners\",\"labels\":\"buzz-relay-ubuntu-x64-$size\"}"
+            else
+              spec='"ubuntu-26.04"'
+            fi
+            echo "runner-$size=$spec" >> "$GITHUB_OUTPUT"
+          done
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 2
@@ -37,8 +62,11 @@ jobs:
       # still leaves the rest of the job inside the 10-minute cap.
       - name: Fetch Hermit tools
         run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/just --version'
+      # The merge queue runs every suite; ci-runtime-selection.mjs selects
+      # them all without filter outputs.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
+        if: github.event_name != 'merge_group'
         with:
           # PR files come from GitHub's PR diff. A tokenless comparison uses the
           # checked-out merge commit and can include newer, unrelated base changes.
@@ -190,16 +218,21 @@ jobs:
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
+      runner_8core: ${{ needs.changes.outputs.runner-8core }}
+      runner_16core: ${{ needs.changes.outputs.runner-16core }}
       lane: required
 
+  # Not a required check, so the merge queue skips its release-link builds.
   rust-cross-compile-domain:
     name: Rust Cross-Compile
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name != 'merge_group' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')
     uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
+      runner_8core: ${{ needs.changes.outputs.runner-8core }}
+      runner_16core: ${{ needs.changes.outputs.runner-16core }}
       lane: cross-compile
 
   relay-artifacts-domain:
@@ -209,6 +242,8 @@ jobs:
     uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      runner_8core: ${{ needs.changes.outputs.runner-8core }}
+      runner_16core: ${{ needs.changes.outputs.runner-16core }}
       lane: artifacts
 
   postgres-domain:
@@ -218,6 +253,8 @@ jobs:
     uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      runner_8core: ${{ needs.changes.outputs.runner-8core }}
+      runner_16core: ${{ needs.changes.outputs.runner-16core }}
       lane: postgres
 
   relay-domain:
@@ -227,6 +264,8 @@ jobs:
     uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      runner_8core: ${{ needs.changes.outputs.runner-8core }}
+      runner_16core: ${{ needs.changes.outputs.runner-16core }}
       lane: required
 
   clients:

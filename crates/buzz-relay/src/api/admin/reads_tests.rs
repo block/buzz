@@ -907,6 +907,8 @@ fn every_route() -> Vec<(&'static str, String, Check)> {
         ("DELETE", format!("/operators/{PK}"), Operator),
         ("GET", "/migration-write-limit".into(), Operator),
         ("PUT", "/migration-write-limit".into(), Operator),
+        ("GET", format!("/agents/{PK}/rate-tier"), Operator),
+        ("PUT", format!("/agents/{PK}/rate-tier"), Operator),
         ("GET", "/backfills".into(), Operator),
         ("GET", "/backfills/example.backfill".into(), Operator),
         ("POST", "/backfills/example.backfill/pause".into(), Operator),

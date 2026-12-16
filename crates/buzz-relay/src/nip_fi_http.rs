@@ -420,7 +420,7 @@ impl<X> NipFiAdmission<X> {
 
     /// Consume the admission, returning the side-data plus the verified
     /// assertion and admission timestamps (moved without cloning) so callers
-    /// can build `DeferredNipFi` lazily only for `kind:30360`.
+    /// can build `DeferredNipFi` lazily for deferred-action acceptance.
     pub(crate) fn into_deferred_parts(self) -> (X, Option<DeferredNipFiInputs>) {
         let inputs = self.assertion.map(|assertion| DeferredNipFiInputs {
             assertion,

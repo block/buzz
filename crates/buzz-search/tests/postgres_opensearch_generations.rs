@@ -20,6 +20,7 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, UNAVAILABLE_GAUGE};
 use buzz_search::opensearch::{IndexSettings, OpenSearchConfig, SearchIndex, MAPPING_VERSION};
+use buzz_search::target::check_active_mapping_at_startup;
 use buzz_search::SearchService;
 use nostr::Keys;
 use opensearch::indices::{IndicesCreateParts, IndicesGetSettingsParts};
@@ -134,7 +135,8 @@ async fn wait_for_generation(
 
 /// An unsupported active index: the indexer adopts an index of a mapping
 /// version it does not support but never writes it, searches refuse it, it
-/// reports the index unavailable, and a blue/green `start` refuses it. The
+/// reports the index unavailable, a blue/green `start` refuses it, and a
+/// relay still starts on it, since its version is a newer release's. The
 /// operator replaces it with a generation of this version, which the indexer
 /// creates and backfills, then retires the old one; only a replaced
 /// generation can be retired.
@@ -212,6 +214,11 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         matches!(&refused, GenerationError::Refused(message) if message.contains("mapping version")),
         "{refused}"
     );
+    // A relay still starts on it: a version newer than the relay supports
+    // must not block a rollback or cost the relay its capacity.
+    check_active_mapping_at_startup(&db.search_index_store())
+        .await
+        .expect("a relay starts on an active index of a newer version");
 
     // The active generation cannot be retired.
     let refused = generations::retire(&db, &index, 1)

@@ -119,6 +119,39 @@ fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
         && receipt["account_deleted"] == true
 }
 
+/// Print a stage's saved operator warning: the tables automated cleanup does
+/// not fully cover. It never blocks deletion.
+pub(super) fn print_warning(warning: &Value) {
+    let tables: Vec<&str> = warning["tables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|gap| gap["table"].as_str())
+        .collect();
+    eprintln!(
+        "Warning: {} {}",
+        warning["message"].as_str().unwrap_or_default(),
+        tables.join(", ")
+    );
+}
+
+/// Account deletion, and only account deletion, carries the coverage warning,
+/// and it outlives the stage's temporary waiting data.
+#[cfg(test)]
+pub(super) fn assert_saved_warning(history: &[buzz_db::entity_deletion::EntityStage]) {
+    for stage in history {
+        let expected = (stage.stage == "delete_account")
+            .then(buzz_db::user_deletion::table_registry::coverage_gaps);
+        assert_eq!(
+            stage.metadata_json.get("warning"),
+            expected.as_ref(),
+            "{}",
+            stage.stage
+        );
+    }
+    assert!(history.iter().any(|stage| stage.stage == "delete_account"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

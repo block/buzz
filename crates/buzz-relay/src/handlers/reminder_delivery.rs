@@ -311,11 +311,16 @@ impl Handler for ReminderHandler {
 /// The worker for `reminder.due` items. `SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS`
 /// (default 10) is its poll interval and `SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT`
 /// (default 100) its batch, the settings of the scan loop it replaces.
-pub async fn run_worker(state: Arc<AppState>, shutdown: CancellationToken) {
+pub async fn run_worker(
+    state: Arc<AppState>,
+    shutdown: CancellationToken,
+    batch: i64,
+    interval_secs: u64,
+) {
     let queue = state.db.outbox_store();
     let policy = Policy {
-        batch: env_or("SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT", 100),
-        poll_interval: Duration::from_secs(env_or("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS", 10)),
+        batch,
+        poll_interval: Duration::from_secs(interval_secs),
         backoff_base: Duration::from_secs(5),
         backoff_max: Duration::from_secs(300),
         ..Policy::new(REMINDER_DUE_KIND)
@@ -323,11 +328,4 @@ pub async fn run_worker(state: Arc<AppState>, shutdown: CancellationToken) {
     Worker::new(queue, ReminderHandler::new(state), policy)
         .run(shutdown)
         .await;
-}
-
-fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
 }

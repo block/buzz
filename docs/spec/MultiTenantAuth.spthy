@@ -10,7 +10,7 @@ builtins: signing, hashing
 // This model covers the symbolic security surface for the multi-tenant relay:
 // NIP-98 minting, stamped bearer-token use, per-community signing keys, and
 // independent per-community audit chains. It intentionally follows the house
-// style of crates/buzz-core/src/pairing/NIP-AB.spthy: explicit adversary/leak
+// style of docs/formal/nip-ab/NIP-AB.spthy: explicit adversary/leak
 // rules, action facts for theorem statements, and reachability / anti-vacuity
 // lemmas near the bottom.
 //
