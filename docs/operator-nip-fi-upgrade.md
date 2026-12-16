@@ -5,8 +5,9 @@ stored requirement through the deployment operator API, as an operator command.
 The command needs the configured `RELAY_OPERATOR_API_ORIGIN` (`--origin`) and a
 configured or Staff-granted operator signing key (`--private-key` or
 `BUZZ_PRIVATE_KEY`). It sends one signed request and never retries
-automatically. Read current policy and historical receipts with the signed
-`GET /operator/communities/nip-fi-policy` route.
+automatically. Read current policy and historical receipts with
+`buzz operator nip-fi-policy status`, a signed
+`GET /operator/communities/nip-fi-policy`.
 
 Before rolling, close `BUZZ_NIP_FI_UPGRADES_ENABLED` on every old relay and
 keep `BUZZ_NIP_FI_CHANGES=false` on new relays. Pause callers and upgrade them
@@ -21,8 +22,10 @@ actor mediated by the operator must be that owner. See the
 
 Read current preconditions first:
 
-```text
-GET /operator/communities/nip-fi-policy?community_id=c9acf9a6-37d5-4af1-8df9-92a165637b01&expected_host=team.communities.example.org
+```sh
+buzz operator --origin https://operator.example.org nip-fi-policy status \
+  --community-id c9acf9a6-37d5-4af1-8df9-92a165637b01 \
+  --host team.communities.example.org
 ```
 
 Save a new request file with a fresh operation UUID and the exact
@@ -48,7 +51,7 @@ buzz operator --origin https://operator.example.org \
 ```
 
 Then read the receipt with
-`GET /operator/communities/nip-fi-policy?operation_id=c2ffcc20-9505-48fd-b6c7-446aa833bcd1`.
+`buzz operator --origin https://operator.example.org nip-fi-policy status --operation-id c2ffcc20-9505-48fd-b6c7-446aa833bcd1`.
 
 To disable, save a **new** file/UUID with `requires_nip_fi:false`, omit
 `expected_issuer`, and copy freshly read preconditions. Run `propose nip-fi-policy disable --request`
@@ -63,7 +66,11 @@ read its status or retry that exact file with the same printed `--id`. A committ
 The command's `receipt` carries the policy `state`: `applied` (stored
 disable), `pending` (enable accepted; connection closure remains unverified),
 `superseded` (a later generation won) or `unavailable` (receipt target or
-required trust unavailable).
+required trust unavailable). `nip-fi-policy status --operation-id` checks the
+receipt names that operation and the signing key, then exits 0 for `applied`,
+10 for `pending`, 11 for `superseded` and 12 for `unavailable`; other failures
+use the CLI's usual codes (1 usage or not found, 2 network or relay, 3 auth).
+A `--community-id`/`--host` read exits 0.
 
 Inspect `mode` and `effective_required` separately from the stored flag.
 `enforce` keeps FI required after disable; `off` suspends FI after enable.
@@ -81,6 +88,6 @@ finite deadline. Re-enable repeats the optional-lease drain and existing
 periodic revalidation.
 
 The old `nip-fi-upgrade` command and endpoint are removed. Requests to that
-route now return 404. Recover historical receipts with the signed
-`GET /operator/communities/nip-fi-policy?operation_id=<uuid>`; their original null CAS preconditions remain visible. Never
+route now return 404. Recover historical receipts with
+`buzz operator nip-fi-policy status --operation-id <uuid>`; their original null CAS preconditions remain visible. Never
 reuse a historical operation UUID for a new intent.
