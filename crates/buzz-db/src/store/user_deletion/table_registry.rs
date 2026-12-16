@@ -238,6 +238,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Content clears thread activity previews that point at deleted messages."),
     t("thread_metadata", Handled, &[PurgeContent],
         "Content deletes metadata of deleted messages and repairs reply counts."),
+    t("user_channels", Handled, &[PurgeAccount],
+        "Account deletes the user's own rows of the per-user channel index, in the user's \
+         own transactions; the user's membership rows are deleted with their channels."),
     t("user_deletion_fences", Keep, &[],
         "Deletion evidence: blocks the user while deletion runs."),
     t("user_mentions", Handled, &[PurgeAccount],

@@ -111,6 +111,8 @@ pub mod tenant;
 mod test_support;
 /// Relay-side tunnel session directory and routing.
 pub mod tunnel;
+/// The worker that fills the per-user channel index from the outbox.
+pub mod user_channels_index;
 /// The worker that fills the per-user mentions index from the outbox.
 pub mod user_mentions_index;
 /// Webhook secret generation and constant-time comparison.

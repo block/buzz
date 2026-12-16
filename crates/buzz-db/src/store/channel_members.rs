@@ -277,6 +277,7 @@ impl ChannelMembershipLocks<'_> {
         .bind(invited_by)
         .execute(self.tx.conn())
         .await?;
+        crate::user_channels::stage(self.tx, channel_id, &[pubkey]).await?;
         Ok(())
     }
 }
@@ -1207,6 +1208,7 @@ async fn put_members_on(
             let member = row_to_member_record(row)?;
             written.insert(member.pubkey.clone(), member);
         }
+        crate::user_channels::stage(tx, channel_id, &write_keys).await?;
     }
 
     Ok(targets
@@ -1421,6 +1423,7 @@ async fn remove_member_on(
         return Err(DbError::MemberNotFound(channel_id));
     }
     crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
+    crate::user_channels::stage(tx, channel_id, &[pubkey]).await?;
 
     Ok(())
 }
@@ -2940,6 +2943,7 @@ impl Db {
                 "membership or role changed; refresh before trying again",
             ));
         }
+        crate::user_channels::stage(&mut tx, channel_id, &[target.as_slice()]).await?;
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
 
         let members = select_active_members(tx.conn(), community, channel_id).await?;

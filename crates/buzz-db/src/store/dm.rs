@@ -300,6 +300,9 @@ pub async fn create_dm(
         policy,
     )
     .await?;
+    if found.1 {
+        crate::user_channels::stage(&mut tx, found.0.id, participants).await?;
+    }
     tx.commit().await?;
     Ok(found)
 }
@@ -848,6 +851,7 @@ pub async fn grow_dm(
         .execute(tx.conn())
         .await?;
     }
+    crate::user_channels::stage(&mut tx, channel_id, &added).await?;
 
     tx.commit().await?;
     Ok(DmGrowth::Grown {
@@ -913,7 +917,9 @@ pub async fn fork_dm(
         policy,
     )
     .await?;
-    if !created {
+    if created {
+        crate::user_channels::stage(&mut tx, channel.id, &refs).await?;
+    } else {
         // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(
             "UPDATE channel_members SET hidden_at = NULL \

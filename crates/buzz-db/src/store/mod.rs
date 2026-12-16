@@ -51,6 +51,10 @@ pub(crate) mod reference_check;
 pub mod user_deletion;
 /// Operator-global user restrictions and identity-lock primitives.
 pub mod user_deletion_fences;
+/// The per-user channel index, written by an outbox worker.
+pub mod user_channels;
+#[cfg(test)]
+mod user_channels_postgres_tests;
 /// The per-user mentions index, written by an outbox worker.
 pub mod user_mentions;
 #[cfg(test)]
