@@ -33,7 +33,7 @@ pub const FEED_MAX_LIMIT: i64 = 100;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, QueryBuilder};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use buzz_core::kind::{
@@ -47,35 +47,70 @@ use buzz_core::{CommunityId, StoredEvent};
 use crate::event::row_to_stored_event;
 use crate::{error::Result, Db, RouteDecision, RoutePredicate, Scope};
 
-/// Column list shared by every feed subquery that aliases the `events` table as `e`.
-const EVENT_COLS: &str =
-    "e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, e.channel_id";
+/// Kinds the mentions feed returns. Bound as `kind = ANY($3)`.
+const MENTION_KINDS: [u32; 12] = [
+    KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_V2,
+    KIND_TEXT_NOTE,
+    KIND_FORUM_POST,
+    KIND_FORUM_COMMENT,
+    KIND_GIT_PULL_REQUEST,
+    KIND_GIT_PR_UPDATE,
+    KIND_GIT_ISSUE,
+    KIND_GIT_STATUS_OPEN,
+    KIND_GIT_STATUS_MERGED,
+    KIND_GIT_STATUS_CLOSED,
+    KIND_GIT_STATUS_DRAFT,
+];
 
-/// Column list for queries that select directly from `events` (no table alias).
-const EVENT_COLS_UNALIASED: &str =
-    "id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id";
+/// Kinds that need the person's action. Bound as `kind = ANY($3)`.
+const NEEDS_ACTION_KINDS: [u32; 2] = [KIND_WORKFLOW_APPROVAL_REQUESTED, KIND_STREAM_REMINDER];
 
-// scope-lint: manual: pushes a channel_id test only; reads no table
-/// Append channel visibility filtering for feed queries.
-///
-/// Feed reads may include channel-less community-global events, plus events in
-/// channels the caller can access. An empty accessible-channel list therefore
-/// means "global only", never "all channels".
-fn push_visible_channel_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col: &str, ids: &[Uuid]) {
-    if ids.is_empty() {
-        qb.push(" AND ").push(crate::channel_less_sql(col));
-        return;
-    }
+/// Kinds the activity feed returns. Bound as `kind = ANY($2)`.
+const ACTIVITY_KINDS: [u32; 6] = [
+    KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_V2,
+    KIND_FORUM_POST,
+    KIND_JOB_REQUEST,
+    KIND_JOB_PROGRESS,
+    KIND_JOB_RESULT,
+];
 
-    qb.push(" AND (")
-        .push(crate::channel_less_sql(col))
-        .push(format!(" OR {col} IN ("));
-    let mut sep = qb.separated(", ");
-    for id in ids {
-        sep.push_bind(*id);
-    }
-    qb.push("))");
+fn kinds_param(kinds: &[u32]) -> Vec<i32> {
+    kinds.iter().map(|kind| *kind as i32).collect()
 }
+
+/// Events that tag the person, from `event_mentions`: [`MENTION_KINDS`] for the
+/// mentions feed, [`NEEDS_ACTION_KINDS`] for the needs-action feed.
+///
+/// A feed read may include channel-less community-global events, plus events
+/// in channels the caller can access. An empty accessible-channel list
+/// therefore means "global only", never "all channels": `channel_id =
+/// ANY('{}')` matches nothing. The channel-less predicate spells out
+/// [`crate::channel_less_sql`]; a unit test pins it. Static text, so the scope
+/// lint reads it in full.
+const TAGGED_EVENTS_SQL: &str = "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, \
+         e.sig, e.received_at, e.channel_id \
+     FROM events e \
+     INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
+         AND e.created_at = m.event_created_at \
+     WHERE e.community_id = $1 AND m.community_id = $1 AND m.pubkey_hex = $2 \
+         AND e.deleted_at IS NULL AND e.kind = ANY($3) \
+         AND ((e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
+              OR e.channel_id = ANY($4)) \
+         AND ($5::timestamptz IS NULL OR m.event_created_at >= $5) \
+     ORDER BY m.event_created_at DESC LIMIT $6";
+
+/// Recent events of [`ACTIVITY_KINDS`] across the accessible channels, with the
+/// same channel visibility as [`TAGGED_EVENTS_SQL`].
+const ACTIVITY_SQL: &str = "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, \
+         channel_id \
+     FROM events \
+     WHERE community_id = $1 AND deleted_at IS NULL AND kind = ANY($2) \
+         AND ((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
+              OR channel_id = ANY($3)) \
+         AND ($4::timestamptz IS NULL OR created_at >= $4) \
+     ORDER BY created_at DESC LIMIT $5";
 
 /// Convert fetched rows into `Vec<StoredEvent>`, skipping any that fail conversion.
 fn collect_stored_events(rows: Vec<PgRow>) -> Result<Vec<StoredEvent>> {
@@ -88,41 +123,24 @@ fn collect_stored_events(rows: Vec<PgRow>) -> Result<Vec<StoredEvent>> {
     Ok(out)
 }
 
-fn build_mentions_query(
+async fn tagged_events(
+    conn: &mut sqlx::PgConnection,
     community: CommunityId,
     pubkey_bytes: &[u8],
+    kinds: &[u32],
     accessible_channel_ids: &[Uuid],
     since: Option<DateTime<Utc>>,
     limit: i64,
-) -> QueryBuilder<sqlx::Postgres> {
-    let limit = limit.min(FEED_MAX_LIMIT);
-    let pubkey_hex = hex::encode(pubkey_bytes);
-
-    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
-        "SELECT {EVENT_COLS} FROM events e \
-         INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
-         AND e.created_at = m.event_created_at \
-         WHERE e.community_id = "
-    ));
-    qb.push_bind(*community.as_uuid());
-    qb.push(" AND m.community_id = ")
-        .push_bind(*community.as_uuid());
-    qb.push(" AND m.pubkey_hex = ").push_bind(pubkey_hex);
-    qb.push(" AND e.deleted_at IS NULL");
-    qb.push(format!(
-        " AND e.kind IN ({KIND_STREAM_MESSAGE}, {KIND_STREAM_MESSAGE_V2}, \
-         {KIND_TEXT_NOTE}, {KIND_FORUM_POST}, {KIND_FORUM_COMMENT}, {KIND_GIT_PULL_REQUEST}, \
-         {KIND_GIT_PR_UPDATE}, {KIND_GIT_ISSUE}, {KIND_GIT_STATUS_OPEN}, \
-         {KIND_GIT_STATUS_MERGED}, {KIND_GIT_STATUS_CLOSED}, {KIND_GIT_STATUS_DRAFT})"
-    ));
-    push_visible_channel_filter(&mut qb, "e.channel_id", accessible_channel_ids);
-    if let Some(s) = since {
-        qb.push(" AND m.event_created_at >= ").push_bind(s);
-    }
-    qb.push(" ORDER BY m.event_created_at DESC LIMIT ")
-        .push_bind(limit);
-    qb
+) -> Result<Vec<PgRow>> {
+    Ok(sqlx::query(TAGGED_EVENTS_SQL)
+        .bind(community.as_uuid())
+        .bind(hex::encode(pubkey_bytes))
+        .bind(kinds_param(kinds))
+        .bind(accessible_channel_ids)
+        .bind(since)
+        .bind(limit.min(FEED_MAX_LIMIT))
+        .fetch_all(&mut *conn)
+        .await?)
 }
 
 /// Find events that @mention the given pubkey (have `["p", pubkey_hex]` in tags).
@@ -168,49 +186,17 @@ pub(crate) async fn query_mentions_on(
     since: Option<DateTime<Utc>>,
     limit: i64,
 ) -> Result<Vec<StoredEvent>> {
-    let mut qb = build_mentions_query(
+    let rows = tagged_events(
+        conn,
         community,
         pubkey_bytes,
+        &MENTION_KINDS,
         accessible_channel_ids,
         since,
         limit,
-    );
-    let rows = qb.build().fetch_all(&mut *conn).await?;
+    )
+    .await?;
     collect_stored_events(rows)
-}
-
-fn build_needs_action_query(
-    community: CommunityId,
-    pubkey_bytes: &[u8],
-    accessible_channel_ids: &[Uuid],
-    since: Option<DateTime<Utc>>,
-    limit: i64,
-) -> QueryBuilder<sqlx::Postgres> {
-    let limit = limit.min(FEED_MAX_LIMIT);
-    let pubkey_hex = hex::encode(pubkey_bytes);
-
-    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
-        "SELECT {EVENT_COLS} FROM events e \
-         INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
-         AND e.created_at = m.event_created_at \
-         WHERE e.community_id = "
-    ));
-    qb.push_bind(*community.as_uuid());
-    qb.push(" AND m.community_id = ")
-        .push_bind(*community.as_uuid());
-    qb.push(" AND m.pubkey_hex = ").push_bind(pubkey_hex);
-    qb.push(" AND e.deleted_at IS NULL");
-    qb.push(format!(
-        " AND e.kind IN ({KIND_WORKFLOW_APPROVAL_REQUESTED}, {KIND_STREAM_REMINDER})"
-    ));
-    push_visible_channel_filter(&mut qb, "e.channel_id", accessible_channel_ids);
-    if let Some(s) = since {
-        qb.push(" AND m.event_created_at >= ").push_bind(s);
-    }
-    qb.push(" ORDER BY m.event_created_at DESC LIMIT ")
-        .push_bind(limit);
-    qb
 }
 
 /// Find events that require action from the given pubkey:
@@ -256,40 +242,17 @@ pub(crate) async fn query_needs_action_on(
     since: Option<DateTime<Utc>>,
     limit: i64,
 ) -> Result<Vec<StoredEvent>> {
-    let mut qb = build_needs_action_query(
+    let rows = tagged_events(
+        conn,
         community,
         pubkey_bytes,
+        &NEEDS_ACTION_KINDS,
         accessible_channel_ids,
         since,
         limit,
-    );
-    let rows = qb.build().fetch_all(&mut *conn).await?;
+    )
+    .await?;
     collect_stored_events(rows)
-}
-
-fn build_activity_query(
-    community: CommunityId,
-    accessible_channel_ids: &[Uuid],
-    since: Option<DateTime<Utc>>,
-    limit: i64,
-) -> QueryBuilder<sqlx::Postgres> {
-    let limit = limit.min(FEED_MAX_LIMIT);
-    // scope-lint: manual: events filtered by WHERE community_id = bound param
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
-        "SELECT {EVENT_COLS_UNALIASED} FROM events WHERE community_id = "
-    ));
-    qb.push_bind(*community.as_uuid());
-    qb.push(" AND deleted_at IS NULL");
-    qb.push(format!(
-        " AND kind IN ({KIND_STREAM_MESSAGE}, {KIND_STREAM_MESSAGE_V2}, {KIND_FORUM_POST}, \
-         {KIND_JOB_REQUEST}, {KIND_JOB_PROGRESS}, {KIND_JOB_RESULT})"
-    ));
-    push_visible_channel_filter(&mut qb, "channel_id", accessible_channel_ids);
-    if let Some(s) = since {
-        qb.push(" AND created_at >= ").push_bind(s);
-    }
-    qb.push(" ORDER BY created_at DESC LIMIT ").push_bind(limit);
-    qb
 }
 
 /// Find recent activity across accessible channels (for watched topics / agent activity).
@@ -321,8 +284,14 @@ pub(crate) async fn query_activity_on(
     since: Option<DateTime<Utc>>,
     limit: i64,
 ) -> Result<Vec<StoredEvent>> {
-    let mut qb = build_activity_query(community, accessible_channel_ids, since, limit);
-    let rows = qb.build().fetch_all(&mut *conn).await?;
+    let rows = sqlx::query(ACTIVITY_SQL)
+        .bind(community.as_uuid())
+        .bind(kinds_param(&ACTIVITY_KINDS))
+        .bind(accessible_channel_ids)
+        .bind(since)
+        .bind(limit.min(FEED_MAX_LIMIT))
+        .fetch_all(&mut *conn)
+        .await?;
     collect_stored_events(rows)
 }
 
@@ -685,11 +654,24 @@ mod postgres_tests {
         channel_id: Option<Uuid>,
         tags: Vec<Tag>,
     ) -> nostr::Event {
+        store_feed_event_at(pool, community, kind, content, channel_id, tags, None).await
+    }
+
+    async fn store_feed_event_at(
+        pool: &PgPool,
+        community: CommunityId,
+        kind: u32,
+        content: &str,
+        channel_id: Option<Uuid>,
+        tags: Vec<Tag>,
+        created_at: Option<u64>,
+    ) -> nostr::Event {
         let keys = Keys::generate();
-        let event = EventBuilder::new(Kind::Custom(kind as u16), content)
-            .tags(tags)
-            .sign_with_keys(&keys)
-            .expect("sign event");
+        let mut builder = EventBuilder::new(Kind::Custom(kind as u16), content).tags(tags);
+        if let Some(created_at) = created_at {
+            builder = builder.custom_created_at(nostr::Timestamp::from_secs(created_at));
+        }
+        let event = builder.sign_with_keys(&keys).expect("sign event");
         crate::event::insert_event(pool, community, &event, channel_id)
             .await
             .expect("insert feed event");
@@ -869,6 +851,127 @@ mod postgres_tests {
                 .all(|row| row.event.id != b_global.id && row.event.id != b_channel.id),
             "community B activity must not appear in community A feed"
         );
+    }
+
+    /// Every arm of the feed statements: the `since` floor, the accessible
+    /// channel list (empty means global only), the kind list per feed, and the
+    /// row cap. Events are placed on both sides of the floor in an accessible
+    /// channel, an inaccessible one and no channel.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn feed_statements_apply_every_optional_filter() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let open = insert_test_channel(&pool, community).await;
+        let other = insert_test_channel(&pool, community).await;
+        let person = "04".repeat(32);
+        let person_bytes = hex::decode(&person).expect("hex pubkey");
+        let tag = || vec![Tag::parse(["p", person.as_str()]).unwrap()];
+        let now = chrono::Utc::now().timestamp() as u64;
+        // Channel events may not be older than the app's created_at floor.
+        let (old, new) = (now - 600, now - 60);
+        let floor = DateTime::from_timestamp((now - 300) as i64, 0).expect("floor");
+
+        let mut ids = std::collections::HashMap::new();
+        for (name, kind, channel, at) in [
+            ("old_global", KIND_STREAM_MESSAGE, None, old),
+            ("new_global", KIND_STREAM_MESSAGE, None, new),
+            ("old_open", KIND_STREAM_MESSAGE, Some(open), old),
+            ("new_open", KIND_STREAM_MESSAGE, Some(open), new),
+            ("new_other", KIND_STREAM_MESSAGE, Some(other), new),
+            ("new_reminder", KIND_STREAM_REMINDER, Some(open), new),
+            (
+                "old_approval",
+                KIND_WORKFLOW_APPROVAL_REQUESTED,
+                Some(open),
+                old,
+            ),
+            ("new_job", KIND_JOB_REQUEST, Some(open), new),
+        ] {
+            let event =
+                store_feed_event_at(&pool, community, kind, name, channel, tag(), Some(at)).await;
+            ids.insert(name, event.id);
+        }
+        let names = |rows: &[StoredEvent]| {
+            let mut names: Vec<&str> = rows
+                .iter()
+                .map(|row| {
+                    *ids.iter()
+                        .find(|(_, id)| **id == row.event.id)
+                        .map(|(name, _)| name)
+                        .expect("known event")
+                })
+                .collect();
+            names.sort_unstable();
+            names
+        };
+
+        // No floor, channel list: global rows and the accessible channel only.
+        let rows = query_mentions(&pool, community, &person_bytes, &[open], None, 50)
+            .await
+            .expect("mentions");
+        assert_eq!(
+            names(&rows),
+            ["new_global", "new_open", "old_global", "old_open"],
+            "mentions: the other channel and the reminder, approval and job kinds stay out"
+        );
+        // A floor drops the older rows.
+        let rows = query_mentions(&pool, community, &person_bytes, &[open], Some(floor), 50)
+            .await
+            .expect("mentions since");
+        assert_eq!(names(&rows), ["new_global", "new_open"]);
+        // An empty list means global only, not every channel.
+        let rows = query_mentions(&pool, community, &person_bytes, &[], None, 50)
+            .await
+            .expect("mentions, no channels");
+        assert_eq!(names(&rows), ["new_global", "old_global"]);
+        // The caller's limit caps the page, newest first.
+        let rows = query_mentions(&pool, community, &person_bytes, &[open], None, 1)
+            .await
+            .expect("mentions limit");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event.created_at.as_secs(), new);
+
+        let rows = query_needs_action(&pool, community, &person_bytes, &[open], None, 50)
+            .await
+            .expect("needs action");
+        assert_eq!(names(&rows), ["new_reminder", "old_approval"]);
+        let rows = query_needs_action(&pool, community, &person_bytes, &[open], Some(floor), 50)
+            .await
+            .expect("needs action since");
+        assert_eq!(names(&rows), ["new_reminder"]);
+        let rows = query_needs_action(&pool, community, &person_bytes, &[], None, 50)
+            .await
+            .expect("needs action, no channels");
+        assert!(rows.is_empty(), "every tagged row is in a channel");
+
+        let rows = query_activity(&pool, community, &[open], None, 50)
+            .await
+            .expect("activity");
+        assert_eq!(
+            names(&rows),
+            [
+                "new_global",
+                "new_job",
+                "new_open",
+                "old_global",
+                "old_open"
+            ]
+        );
+        let rows = query_activity(&pool, community, &[open], Some(floor), 50)
+            .await
+            .expect("activity since");
+        assert_eq!(names(&rows), ["new_global", "new_job", "new_open"]);
+        let rows = query_activity(&pool, community, &[], Some(floor), 50)
+            .await
+            .expect("activity, no channels");
+        assert_eq!(names(&rows), ["new_global"]);
+    }
+
+    #[test]
+    fn feed_statements_spell_the_channel_less_predicate() {
+        assert!(TAGGED_EVENTS_SQL.contains(&crate::channel_less_sql("e.channel_id")));
+        assert!(ACTIVITY_SQL.contains(&crate::channel_less_sql("channel_id")));
     }
 
     // -- Hex encoding of pubkey -----------------------------------------------
@@ -1107,54 +1210,28 @@ mod postgres_tests {
     }
 
     #[test]
-    fn empty_channel_list_means_global_only() {
-        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
-        let mut qb = build_activity_query(community, &[], None, 10);
-        let query = qb.build();
-        let sql_str = sqlx::Execute::sql(query);
-        let sql = sql_str.as_str();
-
+    fn activity_statement_scopes_the_tenant_and_keeps_global_events() {
+        let sql = ACTIVITY_SQL;
         assert!(
-            sql.contains("WHERE community_id = "),
+            sql.contains("WHERE community_id = $1"),
             "activity feed must bind the tenant community: {sql}"
         );
         assert!(
-            sql.contains("AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)"),
-            "empty accessible-channel list must mean global-only, not all tenant channels: {sql}"
+            sql.contains(&format!(
+                "({} OR channel_id = ANY($3))",
+                crate::channel_less_sql("channel_id")
+            )),
+            "an empty accessible-channel list must mean global-only, never every tenant channel: {sql}"
         );
         assert!(
             !sql.contains("channel_id IN"),
-            "empty accessible-channel list must not emit an IN filter: {sql}"
+            "the accessible-channel filter is one array bind, not an IN list: {sql}"
         );
     }
 
     #[test]
-    fn non_empty_channel_list_includes_global_and_accessible_channels() {
-        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
-        let channel_id = Uuid::new_v4();
-        let mut qb = build_activity_query(community, &[channel_id], None, 10);
-        let query = qb.build();
-        let sql_str = sqlx::Execute::sql(query);
-        let sql = sql_str.as_str();
-
-        assert!(
-            sql.contains(
-                "AND ((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) OR channel_id IN ("
-            ),
-            "feed should include community-global events plus accessible channels: {sql}"
-        );
-    }
-
-    #[test]
-    fn mentions_query_is_tenant_scoped_and_joins_mentions_by_composite_key() {
-        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
-        let pubkey = vec![0x42; 32];
-        let channel_id = Uuid::new_v4();
-        let mut qb = build_mentions_query(community, &pubkey, &[channel_id], None, 10);
-        let query = qb.build();
-        let sql_str = sqlx::Execute::sql(query);
-        let sql = sql_str.as_str();
-
+    fn tagged_events_statement_is_tenant_scoped_and_joins_mentions_by_composite_key() {
+        let sql = TAGGED_EVENTS_SQL;
         assert!(
             sql.contains("INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id"),
             "mentions must join event_mentions on the composite tenant/event key: {sql}"
@@ -1164,47 +1241,23 @@ mod postgres_tests {
             "mentions must carry the mention's created_at so each probe prunes to one events partition: {sql}"
         );
         assert!(
-            sql.contains("WHERE e.community_id = "),
-            "mentions feed must scope events to the tenant community: {sql}"
+            sql.contains("WHERE e.community_id = $1"),
+            "feed must scope events to the tenant community: {sql}"
         );
         assert!(
-            sql.contains("AND m.community_id = "),
-            "mentions feed must also bind event_mentions.community_id: {sql}"
-        );
-        assert!(
-            sql.contains(&KIND_GIT_PULL_REQUEST.to_string())
-                && sql.contains(&KIND_GIT_ISSUE.to_string())
-                && sql.contains(&KIND_TEXT_NOTE.to_string()),
-            "mentions feed must include Buzz Git roots and comments: {sql}"
+            sql.contains("AND m.community_id = $1"),
+            "feed must also bind event_mentions.community_id: {sql}"
         );
     }
 
     #[test]
-    fn needs_action_query_is_tenant_scoped_and_joins_mentions_by_composite_key() {
-        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
-        let pubkey = vec![0x42; 32];
-        let channel_id = Uuid::new_v4();
-        let mut qb = build_needs_action_query(community, &pubkey, &[channel_id], None, 10);
-        let query = qb.build();
-        let sql_str = sqlx::Execute::sql(query);
-        let sql = sql_str.as_str();
-
-        assert!(
-            sql.contains("INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id"),
-            "needs_action must join event_mentions on the composite tenant/event key: {sql}"
-        );
-        assert!(
-            sql.contains("AND e.id = m.event_id AND e.created_at = m.event_created_at"),
-            "needs_action must carry the mention's created_at so each probe prunes to one events partition: {sql}"
-        );
-        assert!(
-            sql.contains("WHERE e.community_id = "),
-            "needs_action feed must scope events to the tenant community: {sql}"
-        );
-        assert!(
-            sql.contains("AND m.community_id = "),
-            "needs_action feed must also bind event_mentions.community_id: {sql}"
-        );
+    fn feed_kind_lists_cover_git_roots_and_comments() {
+        for kind in [KIND_GIT_PULL_REQUEST, KIND_GIT_ISSUE, KIND_TEXT_NOTE] {
+            assert!(
+                MENTION_KINDS.contains(&kind),
+                "mentions feed must include kind {kind}"
+            );
+        }
     }
 
     #[test]

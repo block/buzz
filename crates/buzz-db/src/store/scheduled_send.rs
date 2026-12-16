@@ -1042,30 +1042,36 @@ pub enum CancelTarget<'a> {
     },
 }
 
-macro_rules! bulk_cancel_sql {
-    ($predicate:expr, $reason_param:literal, $now_param:literal) => {
-        // scope-lint: manual: locked CTE filters scheduled_sends by community_id = $1 and UPDATE joins on locked.community_id
-        concat!(
-            "WITH locked AS ( \
-                 SELECT community_id, author, schedule_id FROM scheduled_sends \
-                 WHERE community_id = $1 AND state = 'pending'",
-            $predicate,
-            " ORDER BY author, schedule_id FOR UPDATE \
-             ) \
-             UPDATE scheduled_sends s \
-             SET state = 'cancelled', reason = ",
-            $reason_param,
-            ", channel_id = NULL, claimed_until = NULL, ended_at = ",
-            $now_param,
-            ", instruction_stored = false \
-             FROM locked \
-             WHERE s.community_id = locked.community_id \
-               AND s.author = locked.author \
-               AND s.schedule_id = locked.schedule_id \
-             RETURNING s.instruction_id, s.instruction_created_at"
-        )
-    };
-}
+// The bulk cancels lock the matching pending rows in `(author, schedule_id)`
+// primary-key order, then cancel them. They differ only in the row test.
+// `$1` community, `$3` reason, `$4` end time.
+const CANCEL_BY_PUBKEY_SQL: &str = "WITH locked AS ( \
+         SELECT community_id, author, schedule_id FROM scheduled_sends \
+         WHERE community_id = $1 AND state = 'pending' AND (author = $2 OR owner = $2) \
+         ORDER BY author, schedule_id FOR UPDATE \
+     ) \
+     UPDATE scheduled_sends s \
+     SET state = 'cancelled', reason = $3, channel_id = NULL, claimed_until = NULL, \
+         ended_at = $4, instruction_stored = false \
+     FROM locked \
+     WHERE s.community_id = locked.community_id \
+       AND s.author = locked.author \
+       AND s.schedule_id = locked.schedule_id \
+     RETURNING s.instruction_id, s.instruction_created_at";
+
+const CANCEL_BY_CHANNEL_SQL: &str = "WITH locked AS ( \
+         SELECT community_id, author, schedule_id FROM scheduled_sends \
+         WHERE community_id = $1 AND state = 'pending' AND channel_id = $2 \
+         ORDER BY author, schedule_id FOR UPDATE \
+     ) \
+     UPDATE scheduled_sends s \
+     SET state = 'cancelled', reason = $3, channel_id = NULL, claimed_until = NULL, \
+         ended_at = $4, instruction_stored = false \
+     FROM locked \
+     WHERE s.community_id = locked.community_id \
+       AND s.author = locked.author \
+       AND s.schedule_id = locked.schedule_id \
+     RETURNING s.instruction_id, s.instruction_created_at";
 
 /// Cancel the pending schedules `target` selects, in the caller's transaction,
 /// and erase their instructions. Returns how many were cancelled. Their
@@ -1086,22 +1092,16 @@ pub async fn cancel_schedules_in_transaction(
     let community = *tx.community().as_uuid();
     let cancelled = match target {
         CancelTarget::Pubkey(pubkey) => {
-            // scope-lint: manual: bulk_cancel_sql! binds community_id = $1 from CommunityTx
-            sqlx::query(bulk_cancel_sql!(
-                " AND (author = $2 OR owner = $2)",
-                "$3",
-                "$4"
-            ))
-            .bind(community)
-            .bind(pubkey)
-            .bind(reason)
-            .bind(now)
-            .fetch_all(tx.conn())
-            .await?
+            sqlx::query(CANCEL_BY_PUBKEY_SQL)
+                .bind(community)
+                .bind(pubkey)
+                .bind(reason)
+                .bind(now)
+                .fetch_all(tx.conn())
+                .await?
         }
         CancelTarget::Channel(channel_id) => {
-            // scope-lint: manual: bulk_cancel_sql! binds community_id = $1 from CommunityTx
-            sqlx::query(bulk_cancel_sql!(" AND channel_id = $2", "$3", "$4"))
+            sqlx::query(CANCEL_BY_CHANNEL_SQL)
                 .bind(community)
                 .bind(channel_id)
                 .bind(reason)

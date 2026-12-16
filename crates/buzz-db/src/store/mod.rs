@@ -207,3 +207,6 @@ pub mod git_grants;
 
 /// Authorized Git decision receipt pages.
 pub mod git_receipts;
+
+#[cfg(test)]
+mod static_sql_postgres_tests;

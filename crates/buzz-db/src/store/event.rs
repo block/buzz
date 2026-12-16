@@ -1893,7 +1893,6 @@ pub async fn get_last_message_at_bulk(
     community_id: CommunityId,
     channel_ids: &[uuid::Uuid],
 ) -> Result<std::collections::HashMap<uuid::Uuid, DateTime<Utc>>> {
-    // scope-lint: manual: events WHERE community_id = bind
     if channel_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1903,19 +1902,15 @@ pub async fn get_last_message_at_bulk(
     )
     .await?;
 
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+    let rows = sqlx::query(
         "SELECT channel_id, MAX(created_at) as last_at FROM events \
-         WHERE community_id = ",
-    );
-    qb.push_bind(community_id.as_uuid());
-    qb.push(" AND deleted_at IS NULL AND channel_id IN (");
-    let mut sep = qb.separated(", ");
-    for id in channel_ids {
-        sep.push_bind(*id);
-    }
-    qb.push(") GROUP BY channel_id");
-
-    let rows = qb.build().fetch_all(&mut *connection).await?;
+         WHERE community_id = $1 AND deleted_at IS NULL AND channel_id = ANY($2) \
+         GROUP BY channel_id",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_ids)
+    .fetch_all(&mut *connection)
+    .await?;
 
     let mut map = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
@@ -2101,7 +2096,7 @@ pub(crate) async fn get_event_by_id_including_deleted_with_operation(
 /// Batch-fetch non-deleted events by their raw 32-byte IDs.
 ///
 /// Returns events in arbitrary order — callers reorder as needed.
-/// Uses a single `WHERE id IN (...)` query regardless of input size.
+/// Uses a single `WHERE id = ANY($2)` query regardless of input size.
 pub async fn get_events_by_ids(
     pool: &PgPool,
     community_id: CommunityId,
@@ -2135,25 +2130,19 @@ pub(crate) async fn get_events_by_ids_on(
     community_id: CommunityId,
     ids: &[&[u8]],
 ) -> Result<Vec<StoredEvent>> {
-    // scope-lint: manual: events WHERE community_id = bind
     if ids.is_empty() {
         return Ok(vec![]);
     }
     debug_assert!(ids.len() <= 500, "batch fetch should be bounded by caller");
 
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+    let rows = sqlx::query(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-         FROM events WHERE community_id = ",
-    );
-    qb.push_bind(community_id.as_uuid());
-    qb.push(" AND deleted_at IS NULL AND id IN (");
-    let mut sep = qb.separated(", ");
-    for id in ids {
-        sep.push_bind(id.to_vec());
-    }
-    qb.push(")");
-
-    let rows = qb.build().fetch_all(&mut *conn).await?;
+         FROM events WHERE community_id = $1 AND deleted_at IS NULL AND id = ANY($2)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {

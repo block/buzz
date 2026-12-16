@@ -152,6 +152,17 @@ const LIVE_ACTIVE_GRANT: &str = "role_grant.kind = $2 AND role_grant.deleted_at 
      AND EXISTS (SELECT 1 FROM jsonb_array_elements(role_grant.tags) tag \
                  WHERE tag->>0 = 'state' AND tag->>1 = 'active')";
 
+/// The statement of [`admin_held_elsewhere`]. It spells out
+/// [`LIVE_ACTIVE_GRANT`] (`static_sql_pins`), so the scope lint reads it whole.
+const ADMIN_HELD_ELSEWHERE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM events role_grant \
+         JOIN channels grp ON grp.community_id = role_grant.community_id \
+           AND grp.id::text = split_part(role_grant.d_tag, ':', 3) AND grp.deleted_at IS NULL \
+         WHERE role_grant.community_id = $1 AND role_grant.pubkey = $4 \
+           AND role_grant.d_tag LIKE encode($3, 'hex') || ':admin:%' \
+           AND role_grant.d_tag <> $5 AND role_grant.kind = $2 AND role_grant.deleted_at IS NULL \
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(role_grant.tags) tag \
+                         WHERE tag->>0 = 'state' AND tag->>1 = 'active'))";
+
 /// The agents whose current active `admin` grant authorizes `actor` through
 /// a live group roster. The grant's signer must not be an agent, and the grant
 /// must pass the ban, membership, allowlist and NIP-FI checks. The grant,
@@ -417,22 +428,14 @@ async fn admin_held_elsewhere(
     grant: &RoleGrant<'_>,
 ) -> Result<bool> {
     let community = tx.community();
-    // scope-lint: manual: role_grant.community_id = $1 and grp.community_id matches it
-    let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM events role_grant \
-         JOIN channels grp ON grp.community_id = role_grant.community_id \
-           AND grp.id::text = split_part(role_grant.d_tag, ':', 3) AND grp.deleted_at IS NULL \
-         WHERE role_grant.community_id = $1 AND role_grant.pubkey = $4 \
-           AND role_grant.d_tag LIKE encode($3, 'hex') || ':admin:%' \
-           AND role_grant.d_tag <> $5 AND {LIVE_ACTIVE_GRANT})"
-    )))
-    .bind(community.as_uuid())
-    .bind(KIND_AGENT_ROLE_GRANT as i32)
-    .bind(grant.agent_pubkey)
-    .bind(owner)
-    .bind(grant.address())
-    .fetch_one(tx.conn())
-    .await?;
+    let held: bool = sqlx::query_scalar(ADMIN_HELD_ELSEWHERE_SQL)
+        .bind(community.as_uuid())
+        .bind(KIND_AGENT_ROLE_GRANT as i32)
+        .bind(grant.agent_pubkey)
+        .bind(owner)
+        .bind(grant.address())
+        .fetch_one(tx.conn())
+        .await?;
     Ok(held)
 }
 
@@ -506,5 +509,16 @@ impl crate::Db {
         let resend = resent(&mut tx, event).await?;
         tx.commit().await?;
         Ok(resend)
+    }
+}
+
+#[cfg(test)]
+mod static_sql_pins {
+    use super::*;
+
+    #[test]
+    fn live_active_grant_is_spelled_as_its_owner_gives_it() {
+        let flat = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat(ADMIN_HELD_ELSEWHERE_SQL).contains(&flat(LIVE_ACTIVE_GRANT)));
     }
 }

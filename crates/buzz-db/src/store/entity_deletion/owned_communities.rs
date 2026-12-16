@@ -1,5 +1,4 @@
 //! Journal the submission and subsequent observation of a delegated deletion.
-use super::requests::REQUEST_COLUMNS;
 use super::stages::{invalid, require_running_stage};
 use super::*;
 
@@ -66,13 +65,13 @@ impl EntityDeletionStore {
     /// On explicit rerun restore the final checkpoint, preserving all earlier work.
     pub async fn resume_delegated_review(&self, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        // scope-lint: manual: entity_deletion_* are not tenant tables; {} is a column list
-        let request: Option<EntityRequest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {REQUEST_COLUMNS} FROM entity_deletion_requests
+        let request: Option<EntityRequest> = sqlx::query_as(
+            "SELECT id, entity_type, target, status, requested_by, reason, created_at, \
+         updated_at, inventory_manifest, inventory_digest FROM entity_deletion_requests
              WHERE id = $1 AND entity_type = 'user' AND status IN ('running','completed')
                AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
-             FOR UPDATE"
-        )))
+             FOR UPDATE",
+        )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
