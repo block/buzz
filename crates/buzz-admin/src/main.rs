@@ -968,7 +968,12 @@ async fn reconcile_channels(
         if target_channel.is_none() {
             // kind:39000 — channel metadata
             {
-                let tags = buzz_db::channel::group_metadata_tags(channel, &members)
+                // This backfill cannot read the relay's mentionable-groups
+                // switch, so it never advertises a group as mentionable; the
+                // relay adds the flag back on the group's next edit or
+                // re-emission.
+                let channel = channel.clone().publishing_mentionable(false);
+                let tags = buzz_db::channel::group_metadata_tags(&channel, &members)
                     .into_iter()
                     .map(Tag::parse)
                     .collect::<Result<Vec<_>, _>>()?;
