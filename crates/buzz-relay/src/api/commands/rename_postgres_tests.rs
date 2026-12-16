@@ -26,6 +26,15 @@ async fn run(
     intent: &Value,
     event: &Event,
 ) -> Result<Value, (axum::http::StatusCode, axum::Json<Value>)> {
+    let host = intent["community_host"].as_str().expect("host");
+    let target = *state
+        .db
+        .lookup_community_by_host(buzz_db::Scope::Fleet, host)
+        .await
+        .expect("lookup")
+        .expect("community")
+        .id
+        .as_uuid();
     let cp = state.db.control_plane();
     let id = Uuid::new_v4();
     let step = cp
@@ -33,7 +42,7 @@ async fn run(
             id,
             kind: "channel_rename",
             intent,
-            target_community: None,
+            target_community: Some(target),
             proposed_by: &a.public_key().to_bytes(),
         })
         .await
@@ -152,7 +161,7 @@ async fn an_outstanding_publication_runs_on_replay() {
         id,
         kind: "channel_rename",
         intent: &intent,
-        target_community: None,
+        target_community: Some(*tenant.community().as_uuid()),
         proposed_by: &a.public_key().to_bytes(),
     })
     .await
