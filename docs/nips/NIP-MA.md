@@ -265,9 +265,8 @@ name and description, but no messages.
 - While a channel is archived, the relay stores no new requests and accepts
   no withdrawals. It still accepts the authority's decisions, so the
   authority can approve or decline requests that would otherwise stay
-  pending, and any
-  list from the authority, so it can always remove someone, or name a new
-  owner who can unarchive the channel.
+  pending, and any list from the authority, so it can always remove someone,
+  or name a new owner who can unarchive the channel.
 - When a channel is deleted, its pending requests go with it, and the relay
   stops serving its list.
 
