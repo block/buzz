@@ -112,7 +112,13 @@ impl DeletionStore {
                 JOIN community_deletion_approvals approval ON approval.request_id = request.id
                  AND approval.community_id = request.community_id
                  AND approval.inventory_digest = request.inventory_digest
-                 AND ($7::smallint = 1 OR approval.command_id IS NOT NULL)
+                 AND ($7::smallint = 1 OR EXISTS (SELECT 1 FROM operator_commands command
+                         WHERE command.id = approval.command_id
+                           AND command.kind = 'community_deletion_approve'
+                           AND command.executed_at IS NOT NULL
+                           AND (command.intent->>'request_id')::uuid = request.id
+                           AND command.intent->>'inventory_digest'
+                               = encode(approval.inventory_digest, 'hex')))
                 WHERE ($1::uuid IS NULL OR request.id = $1)
                   AND NOT (request.id = ANY($6))
                   AND request.stage = 'retention_pending'

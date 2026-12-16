@@ -139,7 +139,9 @@ pub(crate) const DUAL_CONTROL_REQUIRED: &str =
     "this relay requires two operators for this action: propose it as an operator command";
 
 /// Refuse a direct `Operators` action in mode 2 with 409
-/// `dual_control_required`. Mode 1, and every `Single` action, pass.
+/// `dual_control_required`. Mode 1, and every `Single` action, pass. This is
+/// the early answer; each direct store write repeats the check under the mode
+/// lock, so a mode raise committing after this read still refuses.
 pub(crate) async fn require_single(state: &AppState, action: Action) -> Result<(), Error> {
     if action.policy() == ActionPolicy::Single {
         return Ok(());
@@ -158,13 +160,20 @@ pub(crate) async fn require_single(state: &AppState, action: Action) -> Result<(
             )
         })?;
     if signers > 1 {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            "dual_control_required",
-            DUAL_CONTROL_REQUIRED,
-        ));
+        return Err(dual_control_required());
     }
     Ok(())
+}
+
+/// The 409 `dual_control_required` refusal: from [`require_single`], and for
+/// [`DbError::DualControlRequired`], the same check repeated under the mode
+/// lock inside a direct write's transaction.
+pub(crate) fn dual_control_required() -> Error {
+    refuse(
+        StatusCode::CONFLICT,
+        "dual_control_required",
+        DUAL_CONTROL_REQUIRED,
+    )
 }
 
 /// The command kinds, by wire name.
@@ -280,7 +289,6 @@ fn db_error(error: DbError) -> Error {
                 CommandRefusal::Cancelled => "cancelled",
                 CommandRefusal::Executed => "executed",
                 CommandRefusal::SameSigner => "same_signer",
-                CommandRefusal::ApprovalRequired => "approval_required",
                 CommandRefusal::NotQuiet => "not_quiet",
                 CommandRefusal::Quorum => "quorum",
             };
@@ -293,6 +301,7 @@ fn db_error(error: DbError) -> Error {
             "operation would remove the last relay operator — add a replacement operator first",
         ),
         DbError::AccessDenied(message) => refuse(StatusCode::CONFLICT, "conflict", message),
+        DbError::DualControlRequired => dual_control_required(),
         error => {
             tracing::error!(%error, "operator command store error");
             internal()
@@ -317,12 +326,24 @@ async fn check_eligible(state: &AppState, pubkey: &[u8]) -> Result<(), Error> {
     if explicit && !service {
         Ok(())
     } else {
-        Err(refuse(
-            StatusCode::FORBIDDEN,
-            "not_operator",
-            "operator commands need an explicit relay operator",
-        ))
+        Err(not_operator())
     }
+}
+
+fn not_operator() -> Error {
+    refuse(
+        StatusCode::FORBIDDEN,
+        "not_operator",
+        "operator commands need an explicit relay operator",
+    )
+}
+
+fn proposer_ineligible() -> Error {
+    refuse(
+        StatusCode::CONFLICT,
+        "proposer_ineligible",
+        "the proposer is no longer an explicit relay operator; cancel this command",
+    )
 }
 
 /// `RELAY_OPERATOR_PUBKEYS` as bytes, counted by the quorum check.
@@ -521,16 +542,11 @@ async fn approve(
     let kind = Kind::parse(&command.kind).ok_or_else(internal)?;
     if command.status() == buzz_db::operator_commands::CommandStatus::Pending {
         // Every signer's eligibility is current at execution: a proposal
-        // whose author has left can only be cancelled.
+        // whose author has left can only be cancelled. The early answer;
+        // `execute` re-checks under the roster lock.
         check_eligible(state, &command.proposed_by)
             .await
-            .map_err(|_| {
-                refuse(
-                    StatusCode::CONFLICT,
-                    "proposer_ineligible",
-                    "the proposer is no longer an explicit relay operator; cancel this command",
-                )
-            })?;
+            .map_err(|_| proposer_ineligible())?;
     }
     let step = cp
         .approve_operator_command(id, &approver)
@@ -703,6 +719,7 @@ async fn execute(
 ) -> Result<(OperatorCommand, Option<buzz_core::StoredEvent>), Error> {
     debug_assert_eq!(kind.action().policy(), ActionPolicy::Operators);
     let mut completion = completion;
+    check_signers_still_eligible(state, &mut completion).await?;
     let intent = completion.command.intent.clone();
     let mut snapshot = None;
     let mut effects = None;
@@ -774,7 +791,8 @@ async fn execute(
             deletion::approve_user(state, &mut completion, &intent, signer).await?
         }
         Kind::ChannelRename => {
-            let receipt = rename::rename(state, &mut completion, &intent, event, signer).await?;
+            let (done, receipt) = rename::rename(state, completion, &intent, event, signer).await?;
+            completion = done;
             effects = Some(json!({ "effect": EFFECT_PUBLISH_DISCOVERY }));
             receipt
         }
@@ -784,6 +802,35 @@ async fn execute(
         .await
         .map_err(db_error)?;
     Ok((command, snapshot))
+}
+
+/// Re-check, inside the completion and under the roster lock, that every
+/// signer is still an eligible operator: the request-level checks read the
+/// roster before the command row was locked, and a removal or service grant
+/// may have committed since.
+async fn check_signers_still_eligible(
+    state: &AppState,
+    completion: &mut CommandCompletion,
+) -> Result<(), Error> {
+    let keys = config_keys(state);
+    let proposer = completion.command.proposed_by.clone();
+    if !completion
+        .signer_eligible(&proposer, &keys)
+        .await
+        .map_err(db_error)?
+    {
+        return Err(proposer_ineligible());
+    }
+    if let Some(approver) = completion.command.approved_by.clone() {
+        if !completion
+            .signer_eligible(&approver, &keys)
+            .await
+            .map_err(db_error)?
+        {
+            return Err(not_operator());
+        }
+    }
+    Ok(())
 }
 
 /// `effects_pending` names: drop the community's cached policy.

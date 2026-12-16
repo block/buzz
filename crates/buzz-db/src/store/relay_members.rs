@@ -1033,9 +1033,36 @@ pub async fn transfer_ownership(
     relay_keypair: &nostr::Keys,
     max_communities_per_owner: i64,
 ) -> Result<MembershipWrite<TransferResult>> {
+    transfer_ownership_direct(
+        pool,
+        community,
+        new_owner_pubkey,
+        expected_owner_pubkey,
+        relay_keypair,
+        max_communities_per_owner,
+        false,
+    )
+    .await
+}
+
+/// [`transfer_ownership`] in its own transaction; with `single_signer`,
+/// refused with [`DbError::DualControlRequired`] in signer mode 2, checked
+/// under the mode lock in that transaction.
+async fn transfer_ownership_direct(
+    pool: &PgPool,
+    community: CommunityId,
+    new_owner_pubkey: &str,
+    expected_owner_pubkey: &str,
+    relay_keypair: &nostr::Keys,
+    max_communities_per_owner: i64,
+    single_signer: bool,
+) -> Result<MembershipWrite<TransferResult>> {
     let connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
-    let tx = sqlx::Transaction::begin(connection, None).await?;
+    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    if single_signer {
+        crate::store::operator_commands::require_single_signer(&mut tx).await?;
+    }
     let (tx, write) = transfer_ownership_in_transaction(
         tx,
         pool,
@@ -2007,6 +2034,33 @@ impl Db {
             expected_owner_pubkey,
             relay_keypair,
             self.max_communities_per_owner,
+        )
+        .await
+    }
+
+    /// [`Self::transfer_ownership`] for an ordinary operator's direct
+    /// request, an `Operators` action: refused with
+    /// [`DbError::DualControlRequired`] in signer mode 2, checked under the
+    /// mode lock inside the transfer's transaction.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "transfer_ownership_single_signer", system = "postgresql")]
+    pub async fn transfer_ownership_single_signer(
+        &self,
+        scope: Scope,
+        new_owner_pubkey: &str,
+        expected_owner_pubkey: &str,
+        relay_keypair: &nostr::Keys,
+    ) -> Result<MembershipWrite<TransferResult>> {
+        let community = scope.home_key()?;
+        transfer_ownership_direct(
+            &self.pool,
+            community,
+            new_owner_pubkey,
+            expected_owner_pubkey,
+            relay_keypair,
+            self.max_communities_per_owner,
+            true,
         )
         .await
     }

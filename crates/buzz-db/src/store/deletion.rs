@@ -1844,14 +1844,21 @@ impl DeletionStore {
     ) -> Result<Option<ClaimedDeletion>> {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         let mut tx = self.pool.begin().await?;
-        // Two-signer mode claims only approvals an operator command recorded.
+        // Two-signer mode claims only approvals that an executed operator
+        // command of the matching kind recorded for this request and digest.
         let signers = crate::store::operator_commands::signer_mode_for_write(&mut tx).await?;
         let candidate = sqlx::query(
             r#"SELECT request.* FROM community_deletion_requests request
             JOIN community_deletion_approvals approval ON approval.request_id = request.id
              AND approval.community_id = request.community_id
              AND approval.inventory_digest = request.inventory_digest
-             AND ($2::smallint = 1 OR approval.command_id IS NOT NULL)
+             AND ($2::smallint = 1 OR EXISTS (SELECT 1 FROM operator_commands command
+                     WHERE command.id = approval.command_id
+                       AND command.kind = 'community_deletion_approve'
+                       AND command.executed_at IS NOT NULL
+                       AND (command.intent->>'request_id')::uuid = request.id
+                       AND command.intent->>'inventory_digest'
+                           = encode(approval.inventory_digest, 'hex')))
             WHERE ($1::uuid IS NULL OR request.id = $1)
               AND request.stage IN ('approved', 'fenced', 'drained', 'bindings_removed',
                                     'postgres_purged', 'cache_purged', 'logically_verified')
@@ -3716,10 +3723,6 @@ enum ManifestChunkWrite {
     VerifiedCleanup,
 }
 
-/// Serialize chunk writes with manifest freeze on the request row. Both chunk
-/// insertion and pre-freeze replacement use this check; terminal cleanup is
-/// admitted only after the logical-verification stage is persisted in the same
-/// transaction.
 /// An executing operator command approving one exact frozen inventory.
 struct CommandApproval<'a> {
     command_id: Uuid,
@@ -3867,6 +3870,10 @@ impl crate::store::operator_commands::CommandCompletion {
     }
 }
 
+/// Serialize chunk writes with manifest freeze on the request row. Both chunk
+/// insertion and pre-freeze replacement use this check; terminal cleanup is
+/// admitted only after the logical-verification stage is persisted in the same
+/// transaction.
 async fn guard_manifest_chunk_write(
     tx: &mut Transaction<'_, Postgres>,
     token: &LeaseToken,

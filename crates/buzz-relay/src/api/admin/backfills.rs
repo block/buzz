@@ -49,6 +49,9 @@ fn not_found() -> ApiError {
 }
 
 fn unavailable(error: buzz_db::DbError) -> ApiError {
+    if matches!(error, buzz_db::DbError::DualControlRequired) {
+        return ApiError::dual_control_required();
+    }
     tracing::warn!(error = %error.kind(), "backfill administration unavailable");
     ApiError {
         status: StatusCode::SERVICE_UNAVAILABLE,

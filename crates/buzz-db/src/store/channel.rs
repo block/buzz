@@ -2574,29 +2574,35 @@ impl Db {
 
     /// Apply an approved `channel_rename` operator command: store the
     /// completing signer's name-only kind:9002 `event` and rename the channel
-    /// to `new_name`, inside `completion.tx` so the rename commits with the
-    /// command's receipt. The channel must be listed (archived ones included,
-    /// which stay archived) and still named `expected_name`; the new name
-    /// must be free. The caller checked that `event` is that signer's
-    /// signed, name-only kind:9002 for this channel.
+    /// to `new_name`, inside the completion's transaction so the rename
+    /// commits with the command's receipt. The channel must be listed
+    /// (archived ones included, which stay archived) and still named
+    /// `expected_name`; the new name must be free. The caller checked that
+    /// `event` is that signer's signed, name-only kind:9002 for this channel.
+    /// Hands the completion back to finish; on an error it is dropped, which
+    /// rolls everything back.
     ///
     /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "apply_channel_rename_command", system = "postgresql")]
     pub async fn apply_channel_rename_command(
         &self,
-        completion: &mut crate::store::operator_commands::CommandCompletion,
+        completion: Box<crate::store::operator_commands::CommandCompletion>,
         scope: Scope,
         event: &nostr::Event,
         expected_name: &str,
         new_name: &str,
-    ) -> Result<ChannelMetadataWrite> {
+    ) -> Result<(
+        Box<crate::store::operator_commands::CommandCompletion>,
+        ChannelMetadataWrite,
+    )> {
         let (community_id, channel_id) = scope.channel_key()?;
-        // `CommunityTx` owns its transaction, so lend it the completion's and
-        // park a placeholder there meanwhile. On an error the completion's
-        // transaction is dropped (rolled back) and the placeholder stays: the
-        // caller then drops the completion, which never finishes.
-        let placeholder = self.pool.begin().await?;
-        let tx = std::mem::replace(&mut completion.tx, placeholder);
+        let crate::store::operator_commands::CommandCompletion {
+            tx,
+            command,
+            signers,
+        } = *completion;
+        // `CommunityTx` owns its transaction: lend it the completion's own
+        // connection and take it back, rather than opening a second one.
         let mut tx = crate::CommunityTx::admit(
             tx,
             &crate::deletion::DeletionStore::new(self.pool.clone()),
@@ -2620,8 +2626,14 @@ impl Db {
             ));
         }
         let tx = tx.into_transaction().await?;
-        std::mem::replace(&mut completion.tx, tx).rollback().await?;
-        Ok(write)
+        Ok((
+            Box::new(crate::store::operator_commands::CommandCompletion {
+                tx,
+                command,
+                signers,
+            }),
+            write,
+        ))
     }
 
     /// Creates a channel with a relay-chosen UUID, an initial label set and

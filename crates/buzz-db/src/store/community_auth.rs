@@ -405,6 +405,7 @@ impl Db {
         )
         .await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
+        crate::store::operator_commands::require_single_signer(&mut tx).await?;
         let outcome = self
             .set_community_nip_fi_policy_in_transaction(&mut tx, scope, request, configured_trust)
             .await?;

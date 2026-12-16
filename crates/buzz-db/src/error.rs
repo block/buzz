@@ -217,6 +217,12 @@ pub enum DbError {
     /// An operator command step was refused; see the refusal for why.
     #[error("operator command refused: {0}")]
     OperatorCommand(crate::store::operator_commands::CommandRefusal),
+
+    /// A direct write of an action the signer mode reserves for an approved
+    /// operator command. Checked under the mode lock inside the write's
+    /// transaction, so a mode raise cannot commit between check and write.
+    #[error("this action needs an approved operator command in the current signer mode")]
+    DualControlRequired,
 }
 
 impl DbError {
@@ -508,6 +514,7 @@ impl DatastoreSpanError for DbError {
             E::ChannelImportRestricted { .. } => "channel_import_restricted",
             E::ChannelImportConflict(_) => "channel_import_conflict",
             E::OperatorCommand(_) => "operator_command",
+            E::DualControlRequired => "dual_control_required",
         }
     }
 

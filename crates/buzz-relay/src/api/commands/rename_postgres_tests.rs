@@ -39,15 +39,15 @@ async fn run(
         .await
         .expect("propose");
     assert!(matches!(step, Step::Pending(_)), "two signers wait");
-    let Step::Execute(mut completion) = cp
+    let Step::Execute(completion) = cp
         .approve_operator_command(id, &b.public_key().to_bytes())
         .await
         .expect("approve")
     else {
         panic!("the approval completes the quorum");
     };
-    let receipt =
-        super::rename(state, &mut completion, intent, Some(event), &b.public_key()).await?;
+    let (completion, receipt) =
+        super::rename(state, completion, intent, Some(event), &b.public_key()).await?;
     completion.finish(&receipt).await.expect("finish");
     assert!(super::after_commit(state, &receipt).await, "published");
     Ok(receipt)
@@ -157,7 +157,7 @@ async fn an_outstanding_publication_runs_on_replay() {
     })
     .await
     .expect("propose");
-    let Step::Execute(mut completion) = cp
+    let Step::Execute(completion) = cp
         .approve_operator_command(id, &b.public_key().to_bytes())
         .await
         .expect("approve")
@@ -165,15 +165,10 @@ async fn an_outstanding_publication_runs_on_replay() {
         panic!("the approval completes the quorum");
     };
     let rename = event(&b, &[&["h", &h], &["name", "republished"]]);
-    let receipt = super::rename(
-        &state,
-        &mut completion,
-        &intent,
-        Some(&rename),
-        &b.public_key(),
-    )
-    .await
-    .expect("rename");
+    let (completion, receipt) =
+        super::rename(&state, completion, &intent, Some(&rename), &b.public_key())
+            .await
+            .expect("rename");
     // Commit with the publication owed, and never run it: a failed
     // publication leaves exactly this state.
     completion

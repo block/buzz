@@ -41,6 +41,9 @@ fn invalid() -> Error {
 }
 
 fn unavailable(error: buzz_db::DbError) -> Error {
+    if matches!(error, buzz_db::DbError::DualControlRequired) {
+        return crate::api::commands::dual_control_required();
+    }
     tracing::warn!(%error, "community auth policy unavailable");
     coded_api_error(
         StatusCode::SERVICE_UNAVAILABLE,

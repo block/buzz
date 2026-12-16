@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+use super::refuse;
+
 type Refusal = (StatusCode, Json<Value>);
 
 const KIND_EDIT_METADATA: u16 = 9002;
@@ -27,18 +29,17 @@ struct Intent {
     new_name: String,
 }
 
-use super::refuse;
-
 /// Rename the intent's channel by storing `event`, the completing signer's
-/// signed kind:9002 that sets exactly the new name, inside `completion.tx`.
-/// The receipt names the community host, channel, both names and the event.
+/// signed kind:9002 that sets exactly the new name, inside the completion's
+/// transaction, which it hands back with the receipt. The receipt names the
+/// community host, channel, both names and the event.
 pub(super) async fn rename(
     state: &AppState,
-    completion: &mut CommandCompletion,
+    completion: Box<CommandCompletion>,
     intent: &Value,
     event: Option<&Event>,
     signer: &PublicKey,
-) -> Result<Value, Refusal> {
+) -> Result<(Box<CommandCompletion>, Value), Refusal> {
     let intent: Intent = serde_json::from_value(intent.clone()).map_err(|e| {
         refuse(
             StatusCode::BAD_REQUEST,
@@ -71,7 +72,7 @@ pub(super) async fn rename(
                 "community lookup failed",
             ),
         })?;
-    let write = state
+    let (completion, write) = state
         .db
         .apply_channel_rename_command(
             completion,
@@ -100,13 +101,14 @@ pub(super) async fn rename(
                 )
             }
         })?;
-    Ok(json!({
+    let receipt = json!({
         "community_host": tenant.host(),
         "channel_id": intent.channel_id,
         "old_name": intent.expected_name,
         "new_name": intent.new_name,
         "event_id": hex::encode(write.stored.event.id.to_bytes()),
-    }))
+    });
+    Ok((completion, receipt))
 }
 
 /// `event` must be `signer`'s validly signed kind:9002 for the intent's
