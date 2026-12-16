@@ -1263,7 +1263,7 @@ async fn revalidate_live_authorization_sessions(
                         }
                     }
                     Ok(Err(error)) => {
-                        let class = live_authorization_db_error_class(&error);
+                        let class = error.authorization_failure_class();
                         metrics::counter!(
                             "buzz_live_authorization_batches_total",
                             "outcome" => class,
@@ -1441,7 +1441,7 @@ fn live_authorization_allowed(
     {
         return false;
     }
-    if !require_relay_membership || access.relay_member {
+    if !(require_relay_membership || access.require_relay_membership) || access.relay_member {
         return true;
     }
     session.membership_via_owner
@@ -1467,16 +1467,6 @@ fn disconnect_live_authorization_session(
             session.connection_id,
             class,
         ),
-    }
-}
-
-fn live_authorization_db_error_class(error: &buzz_db::DbError) -> &'static str {
-    match error {
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut) => "pool_timeout",
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolClosed) => "pool_closed",
-        buzz_db::DbError::Sqlx(sqlx::Error::Io(_)) => "io_error",
-        error if error.is_statement_cancelled() => "statement_cancelled",
-        _ => "database_error",
     }
 }
 
@@ -8034,6 +8024,7 @@ mod live_authorization_tests {
             session_owner_is_relay_member: target.session_owner_pubkey == owner
                 && owner_is_relay_member,
             agent_owner_pubkey: owner,
+            require_relay_membership: false,
             relay_member,
             owner_is_relay_member,
             banned,
@@ -8165,7 +8156,7 @@ mod live_authorization_tests {
     }
 
     fn database_failure_lookup() -> LiveAuthorizationBatchLookup {
-        Arc::new(|_| Box::pin(async { Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolClosed)) }))
+        Arc::new(|_| Box::pin(async { Err(buzz_db::DbError::from(sqlx::Error::PoolClosed)) }))
     }
 
     #[test]
@@ -8218,6 +8209,13 @@ mod live_authorization_tests {
             membership_via_owner: true,
             ..direct.clone()
         };
+
+        let mut nonmember = access_state(target, Some(old_owner), false, false, false);
+        assert!(live_authorization_allowed(&direct, &nonmember, false, true));
+        nonmember.require_relay_membership = true;
+        assert!(!live_authorization_allowed(
+            &direct, &nonmember, false, true
+        ));
 
         let direct_member = access_state(target, Some(old_owner), true, false, false);
         assert!(live_authorization_allowed(
@@ -9291,10 +9289,10 @@ mod live_authorization_tests {
             state.config = Arc::new(config);
             let tenant = state
                 .db
-                .ensure_configured_community(&format!(
-                    "token-owner-revalidation-{}.example",
-                    Uuid::new_v4()
-                ))
+                .ensure_configured_community(
+                    buzz_db::Scope::Fleet,
+                    &format!("token-owner-revalidation-{}.example", Uuid::new_v4()),
+                )
                 .await
                 .expect("create community")
                 .id;
@@ -9305,19 +9303,23 @@ mod live_authorization_tests {
             for key in [owner_bytes, agent_bytes] {
                 state
                     .db
-                    .ensure_user_for_authorization(tenant, &key)
+                    .ensure_user_for_authorization(buzz_db::Scope::Home(tenant), &key)
                     .await
                     .expect("create user");
             }
             state
                 .db
-                .set_agent_owner_for_authorization(tenant, &agent_bytes, &owner_bytes)
+                .set_agent_owner_for_authorization(
+                    buzz_db::Scope::Home(tenant),
+                    &agent_bytes,
+                    &owner_bytes,
+                )
                 .await
                 .expect("record verified owner");
             let write = state
                 .db
                 .add_relay_member(
-                    tenant,
+                    buzz_db::Scope::Home(tenant),
                     &owner.public_key().to_hex(),
                     "member",
                     None,
@@ -9374,7 +9376,11 @@ mod live_authorization_tests {
 
             let removed = state
                 .db
-                .remove_relay_member(tenant, &owner.public_key().to_hex(), &state.relay_keypair)
+                .remove_relay_member(
+                    buzz_db::Scope::Home(tenant),
+                    &owner.public_key().to_hex(),
+                    &state.relay_keypair,
+                )
                 .await
                 .expect("remove owner without Redis delivery");
             assert_eq!(
@@ -9395,7 +9401,7 @@ mod live_authorization_tests {
             let relay_keypair = nostr::Keys::generate();
             let host = format!("live-authorization-{}.example", Uuid::new_v4().simple());
             let tenant = db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(buzz_db::Scope::Fleet, &host)
                 .await
                 .expect("create test community")
                 .id;
@@ -9419,7 +9425,7 @@ mod live_authorization_tests {
                 stable_agent,
                 actor,
             ] {
-                db.ensure_user_for_authorization(tenant, &key)
+                db.ensure_user_for_authorization(buzz_db::Scope::Home(tenant), &key)
                     .await
                     .expect("create disposable authorization user");
             }
@@ -9434,18 +9440,32 @@ mod live_authorization_tests {
                 stable_agent,
             ] {
                 assert!(
-                    db.add_relay_member(tenant, &hex::encode(key), "member", None, &relay_keypair)
-                        .await
-                        .expect("add disposable roster member")
-                        .outcome
+                    db.add_relay_member(
+                        buzz_db::Scope::Home(tenant),
+                        &hex::encode(key),
+                        "member",
+                        None,
+                        &relay_keypair
+                    )
+                    .await
+                    .expect("add disposable roster member")
+                    .outcome
                 );
             }
-            db.set_agent_owner_for_authorization(tenant, &removed_agent, &removed_owner)
-                .await
-                .expect("record removed agent owner before admission");
-            db.set_agent_owner_for_authorization(tenant, &banned_agent, &banned_owner)
-                .await
-                .expect("record banned agent owner before admission");
+            db.set_agent_owner_for_authorization(
+                buzz_db::Scope::Home(tenant),
+                &removed_agent,
+                &removed_owner,
+            )
+            .await
+            .expect("record removed agent owner before admission");
+            db.set_agent_owner_for_authorization(
+                buzz_db::Scope::Home(tenant),
+                &banned_agent,
+                &banned_owner,
+            )
+            .await
+            .expect("record banned agent owner before admission");
 
             let registry = CommunityConnectionRegistry::new();
             let manager = ConnectionManager::new();
@@ -9554,26 +9574,44 @@ mod live_authorization_tests {
                 false,
             );
 
-            db.set_agent_owner_for_authorization(tenant, &late_link_agent, &current_owner)
-                .await
-                .expect("commit first stored owner link after admission");
+            db.set_agent_owner_for_authorization(
+                buzz_db::Scope::Home(tenant),
+                &late_link_agent,
+                &current_owner,
+            )
+            .await
+            .expect("commit first stored owner link after admission");
             assert_eq!(
-                db.remove_relay_member(tenant, &hex::encode(direct_member), &relay_keypair)
-                    .await
-                    .expect("commit direct member removal")
-                    .outcome,
+                db.remove_relay_member(
+                    buzz_db::Scope::Home(tenant),
+                    &hex::encode(direct_member),
+                    &relay_keypair
+                )
+                .await
+                .expect("commit direct member removal")
+                .outcome,
                 buzz_db::relay_members::RemoveResult::Removed
             );
             assert_eq!(
-                db.remove_relay_member(tenant, &hex::encode(removed_owner), &relay_keypair)
-                    .await
-                    .expect("commit captured owner removal")
-                    .outcome,
+                db.remove_relay_member(
+                    buzz_db::Scope::Home(tenant),
+                    &hex::encode(removed_owner),
+                    &relay_keypair
+                )
+                .await
+                .expect("commit captured owner removal")
+                .outcome,
                 buzz_db::relay_members::RemoveResult::Removed
             );
-            db.ban_community_member(tenant, &banned_owner, &actor, None, None)
-                .await
-                .expect("commit captured owner ban");
+            db.ban_community_member(
+                buzz_db::Scope::Home(tenant),
+                &banned_owner,
+                &actor,
+                None,
+                None,
+            )
+            .await
+            .expect("commit captured owner ban");
             // Deliberately send no registry disconnect or Redis command. The
             // sockets remain live until the production scan reads the writer.
             assert!(!root.cancel.is_cancelled());
