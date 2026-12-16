@@ -201,7 +201,16 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
 /// names the source community and the `SET` clause that clears it. The clause
 /// is a literal so the event-floor source scan
 /// (`tests/observability_source.rs`) can read the column it assigns.
-const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
+const PROVENANCE_TABLES: [(&str, &str, &str); 3] = [
+    // Operator commands are deployment-global audit; the intent and receipt
+    // can carry community data (such as channel names), so they are redacted
+    // while id, kind, signers and timestamps stay.
+    (
+        "operator_commands",
+        "target_community",
+        "SET target_community = NULL, intent = jsonb_build_object('redacted', true), \
+         receipt = CASE WHEN receipt IS NULL THEN NULL ELSE jsonb_build_object('redacted', true) END",
+    ),
     (
         "product_feedback",
         "community_id",
@@ -1514,7 +1523,9 @@ impl DeletionStore {
     /// Approve the exact frozen inventory and move inventoried → approved.
     ///
     /// `approved_by` is free text from a pod command; it is never treated as
-    /// signed evidence, so in two-signer mode this approval cannot be claimed.
+    /// signed evidence, so in two-signer mode this approval is refused before
+    /// anything is written. The shared mode lock keeps the mode from rising
+    /// to 2 until this transaction commits.
     pub async fn approve(
         &self,
         request_id: Uuid,
@@ -1522,6 +1533,13 @@ impl DeletionStore {
         note: Option<&str>,
     ) -> Result<DeletionRequest> {
         let mut tx = self.pool.begin().await?;
+        if crate::store::operator_commands::signer_mode_for_write(&mut tx).await? >= 2 {
+            return Err(DbError::DeletionSafety(format!(
+                "deletion {request_id}: the relay is in two-signer mode, so a free-text \
+                 approval is refused; approve with `buzz operator propose \
+                 community-deletion-approve --request-id {request_id} --inventory-digest <hex>`"
+            )));
+        }
         let request = approve_in_transaction(&mut tx, request_id, approved_by, note, None).await?;
         tx.commit().await?;
         Ok(request)
@@ -4959,7 +4977,10 @@ mod tests {
     #[test]
     fn provenance_clear_clauses_name_their_column() {
         for (table, column, clear) in PROVENANCE_TABLES {
-            assert_eq!(clear, format!("SET {column} = NULL"), "{table}");
+            assert!(
+                clear.starts_with(&format!("SET {column} = NULL")),
+                "{table}"
+            );
         }
     }
 
@@ -13093,6 +13114,111 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .verify_postgres_logically_deleted(&token)
             .await
             .expect("verify after straggler removed");
+    }
+
+    /// Purge severs and redacts the community's operator commands: the row
+    /// keeps who approved what kind when, but no longer names the community
+    /// or carries its data. Another community's command is untouched.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_postgres_severs_and_redacts_operator_commands() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        let bystander = *db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("create bystander community")
+            .id
+            .as_uuid();
+        let seed = |target: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO operator_commands
+                     (id, kind, intent, target_community, proposed_by, approved_by,
+                      approved_at, executed_at, receipt)
+                     VALUES ($1, 'channel_rename', $2, $3, $4, $5, now(), now(), $6)",
+                )
+                .bind(id)
+                .bind(serde_json::json!({"channel": "old-name", "new_name": "new-name"}))
+                .bind(target)
+                .bind([7u8; 32].as_slice())
+                .bind([8u8; 32].as_slice())
+                .bind(serde_json::json!({"old_name": "old-name", "new_name": "new-name"}))
+                .execute(&pool)
+                .await
+                .expect("seed operator command");
+                id
+            }
+        };
+        let target_command = seed(community).await;
+        let other_command = seed(bystander).await;
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        store.purge_postgres(&token).await.expect("purge postgres");
+
+        let row = |id: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<Uuid>, serde_json::Value, Option<serde_json::Value>, String, bool)>(
+                    "SELECT target_community, intent, receipt, kind,
+                            approved_by IS NOT NULL AND executed_at IS NOT NULL
+                     FROM operator_commands WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read operator command")
+            }
+        };
+        let redacted = serde_json::json!({"redacted": true});
+        let (target, intent, receipt, kind, audit) = row(target_command).await;
+        assert_eq!(target, None);
+        assert_eq!(intent, redacted);
+        assert_eq!(receipt, Some(redacted));
+        assert_eq!(kind, "channel_rename");
+        assert!(audit, "signers and timestamps survive");
+        let (target, intent, receipt, _, _) = row(other_command).await;
+        assert_eq!(target, Some(bystander));
+        assert_eq!(intent["channel"], "old-name");
+        assert_eq!(receipt.unwrap()["old_name"], "old-name");
+
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify");
     }
 
     /// A database bootstrapped from `schema/schema.sql` (the pgschema

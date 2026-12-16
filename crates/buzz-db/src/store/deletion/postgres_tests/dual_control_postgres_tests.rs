@@ -203,27 +203,174 @@ async fn mode_two_command_approval_rechecks_owner_archive_state_and_digest() {
     assert_eq!(approval_command(&db, request_id).await, None);
 }
 
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn mode_two_refuses_free_text_community_approval_and_mode_one_accepts_it() {
-    let (db, store, _scratch) = scratch_store("dc_m2_free").await;
-    let (request, _) = inventoried_request(&db, &store).await;
-    store
-        .approve(request.id, "pod-operator", None)
-        .await
-        .unwrap();
-    set_mode(&db, 2).await;
-    assert!(store
-        .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+/// Raise the mode to 2 through the real command path: two operators, then
+/// a `signer_mode` command executed with `set_signer_mode`.
+async fn raise_to_two(db: &Db) -> Result<()> {
+    for key in [PROPOSER, APPROVER] {
+        sqlx::query(
+            "INSERT INTO relay_operators (pubkey, role, added_by) VALUES ($1, 'operator', $1) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(key.as_slice())
+        .execute(&db.pool)
+        .await?;
+    }
+    let cp = db.control_plane();
+    let id = Uuid::new_v4();
+    let intent = json!({ "signers": 2 });
+    let mut step = cp
+        .propose_operator_command(NewCommand {
+            id,
+            kind: "signer_mode",
+            intent: &intent,
+            target_community: None,
+            proposed_by: &PROPOSER,
+        })
+        .await?;
+    if let Step::Pending(_) = step {
+        step = cp.approve_operator_command(id, &APPROVER).await?;
+    }
+    if let Step::Execute(mut completion) = step {
+        completion.set_signer_mode(2, &[]).await?;
+        completion.finish(&json!({ "signers": 2 })).await?;
+    }
+    Ok(())
+}
+
+async fn signer_mode(db: &Db) -> i16 {
+    sqlx::query_scalar("SELECT signers FROM operator_signer_mode")
+        .fetch_optional(&db.pool)
         .await
         .unwrap()
-        .is_none());
-    set_mode(&db, 1).await;
+        .unwrap_or(1)
+}
+
+fn refused_as_free_text(result: Result<impl Sized>) {
+    match result {
+        Err(DbError::DeletionSafety(message)) => assert!(
+            message.contains("two-signer mode") && message.contains("buzz operator propose"),
+            "{message}"
+        ),
+        Err(other) => panic!("expected a two-signer refusal, got {other}"),
+        Ok(_) => panic!("free-text approval must be refused in mode 2"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn mode_two_refuses_free_text_community_approval_before_writing() {
+    let (db, store, _scratch) = scratch_store("dc_m2_free").await;
+    raise_to_two(&db).await.expect("raise mode");
+    assert_eq!(signer_mode(&db).await, 2);
+    let (request, _) = inventoried_request(&db, &store).await;
+    refused_as_free_text(store.approve(request.id, "pod-operator", None).await);
+    let after = store.inspect(request.id).await.unwrap();
+    assert_eq!(after.request.stage, DeletionStage::Inventoried);
+    assert_eq!(approval_command(&db, request.id).await, None);
+
+    let digest = after.request.inventory_digest.clone().expect("frozen digest");
+    let command = Uuid::new_v4();
+    assert!(approve_by_command(&db, command, false, request.id, &digest)
+        .await
+        .expect("command approval"));
+    assert_eq!(approval_command(&db, request.id).await, Some(Some(command)));
     assert!(store
         .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
         .await
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn mode_two_refuses_free_text_user_approval_before_writing() {
+    let (db, _store, _scratch) = scratch_store("dc_m2_free_user").await;
+    raise_to_two(&db).await.expect("raise mode");
+    let users = db.user_deletion_store();
+    let request = users
+        .submit(&nostr::Keys::generate().public_key().to_hex(), "operator", None)
+        .await
+        .expect("submit");
+    let digest = request.inventory_digest.clone().unwrap();
+    refused_as_free_text(users.approve(request.id, "pod-operator", &digest).await);
+    let after = db.entity_deletion_store().inspect(request.id).await.unwrap();
+    assert_eq!(after.request.status, "inventoried");
+    assert!(after.approvals.is_empty());
+    assert!(approve_by_command(&db, Uuid::new_v4(), true, request.id, &digest)
+        .await
+        .expect("command approval"));
+    assert!(db
+        .entity_deletion_store()
+        .claim(request.id, "executor", DEFAULT_LEASE_DURATION)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A mode-1 free-text approval holds the shared mode lock until it commits,
+/// so a concurrent raise to mode 2 waits for it and then sees the approved
+/// request: the raise is refused and no free-text approval exists in mode 2.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn mode_raise_waits_for_an_inflight_free_text_approval() {
+    let (db, _store, _scratch) = scratch_store("dc_race").await;
+    let users = db.user_deletion_store();
+    let request = users
+        .submit(&nostr::Keys::generate().public_key().to_hex(), "operator", None)
+        .await
+        .expect("submit");
+    let digest = request.inventory_digest.clone().unwrap();
+
+    // Hold the request row so the approval stops after taking the mode lock.
+    let mut holder = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM entity_deletion_requests WHERE id = $1 FOR UPDATE")
+        .bind(request.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let waiters = |n: i64| {
+        let pool = db.pool.clone();
+        async move {
+            for _ in 0..200 {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("expected {n} lock waiters");
+        }
+    };
+    let approval = {
+        let users = users.clone();
+        let digest = digest.clone();
+        tokio::spawn(async move { users.approve(request.id, "pod-operator", &digest).await })
+    };
+    waiters(1).await;
+    let raise = {
+        let db = db.clone();
+        tokio::spawn(async move { raise_to_two(&db).await })
+    };
+    waiters(2).await;
+    holder.commit().await.unwrap();
+
+    approval.await.unwrap().expect("mode-1 approval commits");
+    assert!(raise.await.unwrap().is_err(), "raise must see the approved request");
+    assert_eq!(signer_mode(&db).await, 1);
+    let unclaimable_in_mode_two: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operator_signer_mode WHERE signers >= 2) \
+         AND EXISTS (SELECT 1 FROM entity_deletion_approvals WHERE command_id IS NULL)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!unclaimable_in_mode_two);
 }
 
 #[tokio::test]
@@ -242,17 +389,7 @@ async fn mode_two_user_claim_needs_a_command_approval() {
             .await
             .expect("submit user deletion")
     };
-    let free = submit().await;
-    let digest = free.inventory_digest.clone().unwrap();
-    users
-        .approve(free.id, "pod-operator", &digest)
-        .await
-        .unwrap();
-    set_mode(&db, 2).await;
-    assert!(entities
-        .claim(free.id, "executor", DEFAULT_LEASE_DURATION)
-        .await
-        .is_err());
+    raise_to_two(&db).await.expect("raise mode");
 
     let signed = submit().await;
     let digest = signed.inventory_digest.clone().unwrap();

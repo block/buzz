@@ -148,9 +148,13 @@ needs two operators:
 - The drain claims (including owned-community children and the delayed
   search-index re-sweep) only requests whose approval has a `command_id`. A
   half-run deletion resumes against its recorded approval.
-- `buzz-admin deletions approve --approved-by` still records an approval, but
-  its free-text name is never signed evidence, so in mode 2 the drain will not
-  claim it. In mode 1 everything works as described above.
+- Check the mode before approving. In mode 1, `buzz-admin deletions approve
+  --approved-by` records the approval as described above. In mode 2 it is
+  refused before it writes anything, because its free-text name is never
+  signed evidence; the request stays `inventoried` and must be approved with
+  the operator command above. A free-text approval holds the mode lock while
+  it commits, so the mode cannot rise to 2 underneath one, and the raise is
+  refused while an approved request is unfinished.
 
 ## Deadlines, termination, and the retry budget
 

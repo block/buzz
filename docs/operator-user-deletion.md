@@ -172,13 +172,15 @@ ud inspect "$PREVIEW" | jq '{id, target, status, inventory_digest, stage_history
 ud inspect "$DELETE_ID" | jq '{id, target, requested_by, status, inventory_digest}'
 ```
 
-If you approve, record your decision against the **original** ID and the digest you reviewed, then notify the requester.
+If you approve, first check the relay's operator signer mode, then record your decision against the **original** ID and the digest you reviewed, and notify the requester. The two modes take different approval commands:
 
-```bash
-ud approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
-```
+- **Mode 1 (one signer):** record a free-text approval.
 
-**Two-signer mode.** When the relay's operator signer mode is 2, the worker claims a deletion only if its approval was recorded by an operator command, so `ud approve --approved-by` (free text, never signed evidence) is not enough. The requester proposes `buzz operator propose user-deletion-approve --request-id "$DELETE_ID" --inventory-digest "$DIGEST"` and the approver runs `buzz operator approve <command-id>`. The command requires the request to still be `inventoried` with that digest, and records the approver's pubkey as `approved_by` with the command's `command_id`. In mode 1 either approval works.
+  ```bash
+  ud approve "$DELETE_ID" --approved-by "$APPROVED_BY" --inventory-digest "$DIGEST"
+  ```
+
+- **Mode 2 (two signers):** `ud approve` is refused before it writes anything, because its free-text `--approved-by` is never signed evidence; the request stays `inventoried`. The requester proposes `buzz operator propose user-deletion-approve --request-id "$DELETE_ID" --inventory-digest "$DIGEST"` and the approver runs `buzz operator approve <command-id>`. The command requires the request to still be `inventoried` with that digest, and records the approver's pubkey as `approved_by` with the command's `command_id`.
 
 **Requesting operator — resume after approval.** In your original shell, inspect the recorded approver and digest. Confirm the named person is the person who reviewed the request. Before the first deletion run, check for a matching approval recorded under a different operator identity. During a relay rollout or rollback, run the deletion only with the serving relay's signing key. Use a relay pod, or set the configured shell's signer to that key. Older relays do not take the community-wide roster lock, so a removal signed with a different key can race their roster writes.
 
