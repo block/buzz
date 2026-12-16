@@ -1196,6 +1196,19 @@ pub async fn validate_admin_event(
                     {
                         return Ok(());
                     }
+                    // A channel created with a membership authority has no
+                    // owner until the authority's first list, so until then
+                    // its creator may delete it (NIP-MA).
+                    if state
+                        .db
+                        .creator_may_delete_authority_channel(
+                            Scope::Channel(tenant.community(), channel_id),
+                            &actor_bytes,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     Err(anyhow::anyhow!("only owner can delete group"))
                 }
             }

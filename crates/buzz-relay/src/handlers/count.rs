@@ -130,6 +130,25 @@ pub async fn handle_count(
         }
     };
 
+    // The metadata this reader may read without the channel (NIP-MA), looked
+    // up once when any filter counts kind:39000.
+    let group_metadata_channels = match super::req::resolve_group_metadata_channels(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+    )
+    .await
+    {
+        Ok(channels) => super::req::within_token_scope(channels, token_channel_ids.as_deref()),
+        Err(e) => {
+            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Group metadata lookup failed");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
+    };
+
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
     // Off-mode: proceed unconditionally.
@@ -234,10 +253,16 @@ pub async fn handle_count(
                 &named_only,
             );
             let scope: HashSet<_> = filter_scope.iter().collect();
+            // A channel whose kind:39000 this reader may read without reading
+            // the channel (NIP-MA) is authorized for that kind only.
+            let reads_metadata = super::req::filter_reads_group_metadata(filter);
             let authorized_requested: Vec<_> = requested_channels
                 .iter()
                 .copied()
-                .filter(|channel_id| scope.contains(channel_id))
+                .filter(|channel_id| {
+                    scope.contains(channel_id)
+                        || (reads_metadata && group_metadata_channels.contains(channel_id))
+                })
                 .collect();
             if authorized_requested.is_empty() {
                 continue;
@@ -259,6 +284,12 @@ pub async fn handle_count(
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            super::req::grant_group_metadata(
+                &mut query,
+                filter,
+                &group_metadata_channels,
+                &filter_scope,
+            );
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -333,17 +364,22 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
-            query.channel_ids = Some(
-                super::system_channels::filter_channel_scope(
-                    filter,
-                    &accessible_channels,
-                    &named_only,
-                )
-                .into_owned(),
-            );
+            let filter_scope = super::system_channels::filter_channel_scope(
+                filter,
+                &accessible_channels,
+                &named_only,
+            )
+            .into_owned();
+            query.channel_ids = Some(filter_scope.clone());
             super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            super::req::grant_group_metadata(
+                &mut query,
+                filter,
+                &group_metadata_channels,
+                &filter_scope,
+            );
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

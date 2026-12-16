@@ -967,3 +967,139 @@ async fn a_sealed_channels_member_list_cannot_be_deleted() {
         }
     }
 }
+
+/// Plant the authority's kind:39002 for `channel` as the relay would store
+/// it (the event row alone: lists are accepted by a later change), live or
+/// taken down.
+pub(super) async fn plant_authority_list(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    authority: &Keys,
+    taken_down: bool,
+) {
+    let list = EventBuilder::new(Kind::Custom(39002), "")
+        .tags([Tag::parse(["d", &channel.to_string()]).expect("d tag")])
+        .sign_with_keys(authority)
+        .expect("sign list");
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, \
+         sig, channel_id, d_tag, deleted_at) \
+         VALUES ($1, $2, $3, now(), 39002, '[]'::jsonb, '', $4, $5, $6, \
+                 CASE WHEN $7 THEN now() END)",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(list.id.as_bytes().as_slice())
+    .bind(authority.public_key().to_bytes().as_slice())
+    .bind(list.sig.serialize().as_slice())
+    .bind(channel)
+    .bind(channel.to_string())
+    .bind(taken_down)
+    .execute(state.db.pool())
+    .await
+    .expect("plant the list");
+    // What accepting a list records on the channel row, taken down or not.
+    sqlx::query(
+        "UPDATE channels SET membership_authority_list_id = $3 \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .bind(list.id.as_bytes().as_slice())
+    .execute(state.db.pool())
+    .await
+    .expect("record the list");
+}
+
+async fn is_deleted(state: &AppState, tenant: &TenantContext, channel: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT deleted_at IS NOT NULL FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("channel row")
+}
+
+/// A channel created with an authority has no owner until the authority's
+/// first list, so until then its creator may delete it with a kind:9008, in a
+/// private channel and an open one, though it is not a member. Nobody else
+/// may, the authority included. Once the authority has signed a list for it,
+/// live or taken down, only an owner can, so the creator is refused. An
+/// ordinary channel is unchanged: a stranger is refused.
+/// Mutation: drop the `creator_may_delete_authority_channel` arm from the
+/// kind:9008 validator, or its `NOT EXISTS` list test, or its
+/// `created_by` test → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_creator_may_delete_an_authority_channel_until_the_first_list() {
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-creator-delete").await;
+    let stranger = Keys::generate();
+    let delete = |keys: &Keys, channel: Uuid| {
+        let (on, tenant) = (on.clone(), tenant.clone());
+        let keys = keys.clone();
+        async move { try_publish(&on, &tenant, &keys, 9008, &[&["h", &channel.to_string()]]).await }
+    };
+    let make = |visibility: &'static str, creator: &Keys, authority: &Keys| {
+        let (on, tenant) = (on.clone(), tenant.clone());
+        let (creator, authority) = (creator.clone(), authority.clone());
+        async move {
+            let (channel, created) = try_create(
+                &on,
+                &tenant,
+                &creator,
+                &[
+                    &["visibility", visibility],
+                    &["membership_authority", &authority.public_key().to_hex()],
+                ],
+            )
+            .await;
+            created.expect("create an authority channel");
+            channel
+        }
+    };
+
+    // Before any list: the creator may, nobody else.
+    for visibility in ["private", "open"] {
+        let (creator, authority) = (Keys::generate(), Keys::generate());
+        let channel = make(visibility, &creator, &authority).await;
+        for (who, name) in [(&stranger, "a stranger"), (&authority, "the authority")] {
+            let refused = delete(who, channel).await;
+            assert!(refused.is_err(), "{visibility}: {name}: {refused:?}");
+            assert!(!is_deleted(&on, &tenant, channel).await, "{name}");
+        }
+        delete(&creator, channel)
+            .await
+            .unwrap_or_else(|error| panic!("{visibility}: the creator deletes: {error}"));
+        assert!(is_deleted(&on, &tenant, channel).await, "{visibility}");
+    }
+
+    // After the authority's first list, live or taken down: only an owner.
+    for taken_down in [false, true] {
+        let (creator, authority) = (Keys::generate(), Keys::generate());
+        let channel = make("private", &creator, &authority).await;
+        plant_authority_list(&on, &tenant, channel, &authority, taken_down).await;
+        let refused = delete(&creator, channel).await;
+        assert!(
+            refused.is_err(),
+            "taken down {taken_down}: the creator after a list: {refused:?}"
+        );
+        assert!(!is_deleted(&on, &tenant, channel).await);
+    }
+
+    // Another channel's list does not count, and an ordinary channel's
+    // creator rule is its owner rule.
+    let (creator, authority) = (Keys::generate(), Keys::generate());
+    let other = make("private", &Keys::generate(), &authority).await;
+    plant_authority_list(&on, &tenant, other, &authority, false).await;
+    let channel = make("private", &creator, &authority).await;
+    delete(&creator, channel)
+        .await
+        .expect("a list for another channel is not this channel's first list");
+    let (ordinary, created) = try_create(&on, &tenant, &creator, &[]).await;
+    created.expect("ordinary channel");
+    assert!(delete(&stranger, ordinary).await.is_err());
+    assert!(!is_deleted(&on, &tenant, ordinary).await);
+}
