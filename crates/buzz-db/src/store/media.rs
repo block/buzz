@@ -30,10 +30,11 @@ pub(crate) fn edit_target(alias: &str) -> String {
     MEDIA_EDIT_TARGET_SQL.replacen("(tags,", &format!("({alias}.tags,"), 1)
 }
 
-pub(super) fn latest_message_edit_sql() -> String {
-    // scope-lint: manual: events WHERE e.community_id=$1; only edit_target() is formatted
-    format!("SELECT e.* FROM events e WHERE e.community_id=$1 AND e.channel_id=$2 AND e.kind=40003 AND e.deleted_at IS NULL AND {}=$3 ORDER BY e.created_at DESC,e.id DESC LIMIT 1", edit_target("e"))
-}
+/// The newest live edit of the message `$3` in channel `$2`. Its target
+/// condition spells out `edit_target("e")` (`edit_target_is_spelled_as_its_owner_gives_it`
+/// pins it): it must match `idx_events_media_edit_target` exactly, and a literal
+/// keeps the statement static text the scope lint reads.
+pub(super) const LATEST_MESSAGE_EDIT_SQL: &str = r#"SELECT e.* FROM events e WHERE e.community_id=$1 AND e.channel_id=$2 AND e.kind=40003 AND e.deleted_at IS NULL AND decode(lower(jsonb_path_query_first(e.tags, 'strict $[*] ? (@[0] == "e" && @[1] like_regex "^[0-9A-Fa-f]{64}$")[1]', '{}'::jsonb, true) #>> '{}'), 'hex')=$3 ORDER BY e.created_at DESC,e.id DESC LIMIT 1"#;
 
 /// Result of a complete live-reference lookup, for bounded denial metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,9 +121,7 @@ impl Db {
         let original = super::event::row_to_stored_event(original)?
             .ok_or_else(|| DbError::InvalidData("unreadable original message row".into()))?
             .event;
-        let sql = latest_message_edit_sql();
-        // scope-lint: manual: latest_message_edit_sql reads events WHERE e.community_id=$1
-        let edit = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let edit = sqlx::query(LATEST_MESSAGE_EDIT_SQL)
             .bind(community.as_uuid())
             .bind(channel)
             .bind(target)
@@ -566,4 +565,14 @@ pub(super) fn media_reference_needles(
         }
     }
     needles
+}
+
+#[cfg(test)]
+mod static_sql_pins {
+    use super::*;
+
+    #[test]
+    fn edit_target_is_spelled_as_its_owner_gives_it() {
+        assert!(LATEST_MESSAGE_EDIT_SQL.contains(&format!("AND {}=$3", edit_target("e"))));
+    }
 }

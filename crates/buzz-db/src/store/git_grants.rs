@@ -123,14 +123,45 @@ async fn lifetime_cap(tx: &mut CommunityTx) -> Result<Option<u64>> {
 // A row counts while it is unrevoked and unexpired and, under a lifetime cap,
 // bounded within it: the cap is read at use, so tightening it, or installing
 // a floor over an unbounded grant, ends a grant at once. $1 community, $2 cap.
-macro_rules! live {
-    () => {
-        "revoked_at IS NULL \
-         AND (expires_at IS NULL OR expires_at > clock_timestamp()) \
-         AND ($2::bigint IS NULL OR (expires_at IS NOT NULL \
-              AND expires_at - created_at <= make_interval(secs => $2::bigint)))"
-    };
-}
+// The two statements below spell it out as static text; this is the owner the
+// unit test compares them with.
+#[cfg(test)]
+const LIVE_GRANT: &str = "revoked_at IS NULL \
+     AND (expires_at IS NULL OR expires_at > clock_timestamp()) \
+     AND ($2::bigint IS NULL OR (expires_at IS NOT NULL \
+          AND expires_at - created_at <= make_interval(secs => $2::bigint)))";
+
+/// The statement of [`live_on`]. It spells out the live predicate (a unit test
+/// pins it), so the scope lint reads it whole.
+const LIVE_GRANTS_SQL: &str = "SELECT level, expires_at FROM git_grants \
+     WHERE community_id = $1 AND agent_pubkey = $3 AND owner_pubkey = $4 \
+     AND (repo_owner IS NULL OR (repo_owner = $5 AND repo_id = $6)) AND \
+     revoked_at IS NULL \
+     AND (expires_at IS NULL OR expires_at > clock_timestamp()) \
+     AND ($2::bigint IS NULL OR (expires_at IS NOT NULL \
+          AND expires_at - created_at <= make_interval(secs => $2::bigint)))";
+
+/// The statement of [`list`]. It spells out the live predicate (a unit test pins it).
+const LIST_GRANTS_SQL: &str =
+    "SELECT grant_event_id, owner_pubkey, encode(agent_pubkey, 'hex') AS agent,
+            repo_owner IS NULL AS everywhere, level, expires_at, created_at
+     FROM git_grants g WHERE community_id = $1 AND \
+     revoked_at IS NULL \
+     AND (expires_at IS NULL OR expires_at > clock_timestamp()) \
+     AND ($2::bigint IS NULL OR (expires_at IS NOT NULL \
+          AND expires_at - created_at <= make_interval(secs => $2::bigint))) \
+     AND ((repo_owner = $3 AND repo_id = $4) OR (
+         repo_owner IS NULL
+         AND EXISTS (SELECT 1 FROM channel_members m JOIN channels c
+             ON c.community_id=m.community_id AND c.id=m.channel_id AND c.deleted_at IS NULL
+             WHERE m.community_id=$1 AND m.channel_id=$5 AND m.pubkey=g.owner_pubkey
+               AND m.removed_at IS NULL AND m.role IN ('owner','admin','member','guest','bot'))
+         AND NOT EXISTS (SELECT 1 FROM community_bans b WHERE b.community_id=$1
+             AND b.pubkey=g.owner_pubkey AND b.banned
+             AND (b.ban_expires_at IS NULL OR b.ban_expires_at > clock_timestamp()))
+         AND ($6 OR EXISTS (SELECT 1 FROM relay_members r WHERE r.community_id=$1
+             AND r.pubkey=encode(g.owner_pubkey,'hex')))))
+     ORDER BY created_at DESC, grant_event_id LIMIT $7";
 
 fn cap_param(cap: Option<u64>) -> Result<Option<i64>> {
     cap.map(|c| i64::try_from(c).map_err(|_| invalid("invalid grant lifetime cap")))
@@ -158,21 +189,15 @@ pub(crate) async fn live_on(
     owner: &[u8],
     cap: Option<i64>,
 ) -> Result<Vec<Grant>> {
-    // scope-lint: manual: binds community_id = $1; live!() adds only row tests
-    let rows = sqlx::query(concat!(
-        "SELECT level, expires_at FROM git_grants \
-         WHERE community_id = $1 AND agent_pubkey = $3 AND owner_pubkey = $4 \
-         AND (repo_owner IS NULL OR (repo_owner = $5 AND repo_id = $6)) AND ",
-        live!()
-    ))
-    .bind(community.as_uuid())
-    .bind(cap)
-    .bind(agent)
-    .bind(owner)
-    .bind(&repo.owner)
-    .bind(&repo.name)
-    .fetch_all(conn)
-    .await?;
+    let rows = sqlx::query(LIVE_GRANTS_SQL)
+        .bind(community.as_uuid())
+        .bind(cap)
+        .bind(agent)
+        .bind(owner)
+        .bind(&repo.owner)
+        .bind(&repo.name)
+        .fetch_all(conn)
+        .await?;
     rows.into_iter()
         .map(|row| {
             Ok(Grant {
@@ -458,34 +483,16 @@ pub async fn list(
     let channel = crate::governance::repo_channel(tx, repo).await?;
     let cap = cap_param(lifetime_cap(tx).await?)?;
     let community = tx.community();
-    // scope-lint: manual: binds community_id = $1; live!() adds only row tests
-    let rows = sqlx::query(concat!(
-        "SELECT grant_event_id, owner_pubkey, encode(agent_pubkey, 'hex') AS agent,
-                repo_owner IS NULL AS everywhere, level, expires_at, created_at
-         FROM git_grants g WHERE community_id = $1 AND ",
-        live!(),
-        " AND ((repo_owner = $3 AND repo_id = $4) OR (
-             repo_owner IS NULL
-             AND EXISTS (SELECT 1 FROM channel_members m JOIN channels c
-                 ON c.community_id=m.community_id AND c.id=m.channel_id AND c.deleted_at IS NULL
-                 WHERE m.community_id=$1 AND m.channel_id=$5 AND m.pubkey=g.owner_pubkey
-                   AND m.removed_at IS NULL AND m.role IN ('owner','admin','member','guest','bot'))
-             AND NOT EXISTS (SELECT 1 FROM community_bans b WHERE b.community_id=$1
-                 AND b.pubkey=g.owner_pubkey AND b.banned
-                 AND (b.ban_expires_at IS NULL OR b.ban_expires_at > clock_timestamp()))
-             AND ($6 OR EXISTS (SELECT 1 FROM relay_members r WHERE r.community_id=$1
-                 AND r.pubkey=encode(g.owner_pubkey,'hex')))))
-         ORDER BY created_at DESC, grant_event_id LIMIT $7"
-    ))
-    .bind(community.as_uuid())
-    .bind(cap)
-    .bind(&repo.owner)
-    .bind(&repo.name)
-    .bind(channel)
-    .bind(open)
-    .bind(LIST_LIMIT as i64 + 1)
-    .fetch_all(tx.conn())
-    .await?;
+    let rows = sqlx::query(LIST_GRANTS_SQL)
+        .bind(community.as_uuid())
+        .bind(cap)
+        .bind(&repo.owner)
+        .bind(&repo.name)
+        .bind(channel)
+        .bind(open)
+        .bind(LIST_LIMIT as i64 + 1)
+        .fetch_all(tx.conn())
+        .await?;
     let mut grants = Vec::with_capacity(rows.len());
     for row in rows {
         let owner: Vec<u8> = row.try_get("owner_pubkey")?;
@@ -528,5 +535,13 @@ mod tests {
         assert_eq!(deadline(&grants, &GrantAction::Manage), None);
         assert_eq!(deadline(&[], &GrantAction::Read), None);
         assert_eq!(highest(&[]), None);
+    }
+
+    #[test]
+    fn the_live_predicate_is_spelled_as_its_owner_gives_it() {
+        let flat = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        for sql in [LIVE_GRANTS_SQL, LIST_GRANTS_SQL] {
+            assert!(flat(sql).contains(&flat(LIVE_GRANT)), "{sql}");
+        }
     }
 }
