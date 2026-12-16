@@ -19,10 +19,12 @@
 //!   placeholder with a format spec, such as `{:?}`, is dynamic);
 //! - a bare name that is a `let` of the function (not `mut`, bound once in
 //!   the function: a name bound twice, in any pattern, is never read), or the
-//!   one `const` or `static` of that name in the same file. `crate::a::NAME`
-//!   names the one item of that name in module `a`. `Self::X`, `T::X`,
-//!   `<T as Tr>::X`, `super::` paths, imported names, associated consts and
-//!   any name with two items are dynamic;
+//!   one `const` or `static` of that name in the same module (the file, and
+//!   the inline `mod` the expression is in). `crate::a::NAME` names the one
+//!   item of that name in module `a`. `Self::X`, `T::X`, `<T as Tr>::X`,
+//!   `super::` paths, names the module imports with `use`, items of a nested
+//!   or enclosing module reached by a bare name, associated consts and any
+//!   name with two items are dynamic;
 //! - a call of a crate-local `macro_rules!` macro, when no earlier arm can
 //!   match (an arm with a repetition or a fragment the lint cannot check is
 //!   "unknown", and an unknown arm before the chosen one makes the call
@@ -72,6 +74,9 @@ pub struct Globals {
     /// Names the lint does not follow: `static mut` items and `use … as`
     /// renames.
     pub(crate) opaque: HashSet<String>,
+    /// Names a module brings in with `use`, as `(file, module, name)`: a bare
+    /// name there may be that import, not an item of the same name.
+    pub(crate) imports: HashSet<(PathBuf, Vec<String>, String)>,
     /// Macros whose body names SQL text (see [`Globals::finish`]).
     sqlish: HashSet<String>,
 }
@@ -140,6 +145,7 @@ impl Globals {
             self.macros.entry(name).or_default().extend(defs);
         }
         self.opaque.extend(other.opaque);
+        self.imports.extend(other.imports);
     }
 
     /// Works out which macros name SQL: a literal in the body that looks
@@ -287,9 +293,12 @@ fn merge(texts: &mut Vec<(Span, String)>, more: Vec<(Span, String)>) -> Option<(
 /// Evaluates expressions to the texts they can be.
 pub struct Texts<'a> {
     pub globals: &'a Globals,
-    /// The file the expression is in: bare names resolve to its items, and
-    /// `include_str!` to its directory.
+    /// The file the expression is in: `include_str!` resolves to its
+    /// directory.
     pub file: &'a Path,
+    /// The module the expression is in, from the crate root: bare names
+    /// resolve to the items of this module of `file` only.
+    pub module: &'a [String],
     /// The function the expression is in, for its `let` bindings; `None`
     /// for an item such as a `const`, and inside a macro expansion (a
     /// macro's own names are hygienic: they are not the caller's).
@@ -365,7 +374,7 @@ impl Texts<'_> {
     }
 
     /// A path: a bare name (a binding of the function, else the one item of
-    /// that name in this file) or a `crate::module::NAME` path. `Self::X`,
+    /// that name in this module, when the module does not import the name) or a `crate::module::NAME` path. `Self::X`,
     /// `T::X`, `<T as Tr>::X`, `super::X` and imported names are not
     /// followed: they may name an item other than one that looks the same.
     fn path(&self, path: &syn::ExprPath, at: Span, depth: usize) -> Option<Vec<(Span, String)>> {
@@ -404,8 +413,11 @@ impl Texts<'_> {
         }
     }
 
-    /// The text of the one `const` or `static` named `name`, in this file
-    /// (`module` is `None`) or in `module`.
+    /// The text of the one `const` or `static` named `name`, in this module
+    /// of this file (`module` is `None`) or in `module`. A bare name that the
+    /// module imports, or that only a nested or enclosing module defines, is
+    /// not resolved: Rust may mean another item than the one that looks the
+    /// same.
     fn constant(
         &self,
         name: &str,
@@ -416,6 +428,15 @@ impl Texts<'_> {
         if self.globals.opaque.contains(name) {
             return None;
         }
+        if module.is_none()
+            && self.globals.imports.contains(&(
+                self.file.to_path_buf(),
+                self.module.to_vec(),
+                name.to_owned(),
+            ))
+        {
+            return None;
+        }
         let mut found = self
             .globals
             .consts
@@ -423,12 +444,13 @@ impl Texts<'_> {
             .iter()
             .filter(|def| match module {
                 Some(module) => def.module == module,
-                None => def.file == self.file,
+                None => def.file == self.file && def.module == self.module,
             });
         let def = found.next().filter(|_| found.next().is_none())?;
         let item = Texts {
             globals: self.globals,
             file: &def.file,
+            module: &def.module,
             function: None,
             caller: None,
         };
@@ -489,6 +511,7 @@ impl Texts<'_> {
                 let inner = Texts {
                     globals: self.globals,
                     file: self.file,
+                    module: self.module,
                     function: None,
                     caller: self.function.or(self.caller),
                 };

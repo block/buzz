@@ -562,6 +562,7 @@ impl Walker {
         Texts {
             globals: &self.globals,
             file: &self.file,
+            module: &self.module,
             function: self.functions.last(),
             caller: None,
         }
@@ -574,6 +575,7 @@ impl Walker {
         Texts {
             globals: &self.globals,
             file: &self.file,
+            module: &self.module,
             function: None,
             caller: None,
         }
@@ -837,6 +839,25 @@ fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Sp
         syn::UseTree::Group(group) => {
             for item in &group.items {
                 sqlx_imports(item, root, sqlx, found);
+            }
+        }
+    }
+}
+
+/// The names a `use` tree brings into scope (`use a::{b, c as d, e::{self}}`
+/// is `b`, `d`, `e`). A glob brings in no name the lint can list.
+fn use_names(tree: &syn::UseTree, parent: Option<&syn::Ident>, names: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(path) => use_names(&path.tree, Some(&path.ident), names),
+        syn::UseTree::Name(name) if name.ident == "self" => {
+            names.extend(parent.map(ToString::to_string));
+        }
+        syn::UseTree::Name(name) => names.push(name.ident.to_string()),
+        syn::UseTree::Rename(rename) => names.push(rename.rename.to_string()),
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                use_names(item, parent, names);
             }
         }
     }
@@ -1149,6 +1170,13 @@ impl<'ast> Visit<'ast> for Walker {
                 self.file.display(),
                 span.start().line,
             ));
+        }
+        let mut names = Vec::new();
+        use_names(&item.tree, None, &mut names);
+        for name in names {
+            self.collected
+                .imports
+                .insert((self.file.clone(), self.module.clone(), name));
         }
         visit::visit_item_use(self, item);
     }
@@ -2690,6 +2718,104 @@ mod tests {
             .scan(),
         );
         assert_dynamic(&imported);
+    }
+
+    /// A crate whose `src/lib.rs` is `lib` and `src/other.rs` is
+    /// `pub const FILTER: &str = "<other>";`, scanned and checked.
+    fn bare_name_errors(name: &str, lib: &str, other: &str) -> Vec<String> {
+        let other = format!("pub const FILTER: &str = \"{other}\";\n");
+        errors_of(
+            Tree::new(
+                name,
+                &[("src/lib.rs", lib), ("src/other.rs", other.as_str())],
+            )
+            .scan(),
+        )
+    }
+
+    const SEND_FILTER: &str = "fn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n";
+
+    #[test]
+    fn a_bare_name_is_not_the_same_named_const_of_a_nested_module() {
+        // `use other::FILTER` brings in an unscoped predicate; the decoy in
+        // the nested module is not what `{FILTER}` means.
+        let decoy = bare_name_errors(
+            "bare-decoy-import",
+            &format!(
+                "mod other;\nmod decoy {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\nuse other::FILTER;\n{SEND_FILTER}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&decoy);
+        // A name the module imports is never resolved, even when the file
+        // also has a const of that name in a function body.
+        let local = bare_name_errors(
+            "bare-local-import",
+            &format!(
+                "mod other;\nuse other::FILTER;\nfn g() {{\n    const FILTER: &str = \"community_id = $1\";\n}}\n{SEND_FILTER}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&local);
+        // A const of a nested module, reached by a bare name from its
+        // parent without an import, is not resolved.
+        let nested = bare_name_errors(
+            "bare-nested",
+            &format!(
+                "mod other;\nmod inner {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\n{SEND_FILTER}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&nested);
+        // The same holds the other way: a const of the enclosing module is
+        // not what a bare name in a nested module means.
+        let outer = bare_name_errors(
+            "bare-outer",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"community_id = $1\";\nmod inner {{\n    {SEND_FILTER}\n}}\n"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&outer);
+    }
+
+    #[test]
+    fn a_bare_name_still_means_the_const_of_its_own_module() {
+        // At the crate root, and inside an inline module that has its own
+        // const (the same name elsewhere is not what it means).
+        for (name, filtered, lib) in [
+            (
+                "bare-root-good",
+                true,
+                format!("mod other;\nconst FILTER: &str = \"community_id = $1\";\n{SEND_FILTER}"),
+            ),
+            (
+                "bare-root-bad",
+                false,
+                format!("mod other;\nconst FILTER: &str = \"id = $1\";\n{SEND_FILTER}"),
+            ),
+            (
+                "bare-inline-good",
+                true,
+                format!(
+                    "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    const FILTER: &str = \"community_id = $1\";\n    {SEND_FILTER}}}\n"
+                ),
+            ),
+            (
+                "bare-inline-bad",
+                false,
+                format!(
+                    "mod other;\nconst FILTER: &str = \"community_id = $1\";\nmod inner {{\n    const FILTER: &str = \"id = $1\";\n    {SEND_FILTER}}}\n"
+                ),
+            ),
+        ] {
+            let errors = bare_name_errors(name, &lib, "id = $1");
+            if filtered {
+                assert!(errors.is_empty(), "{name}: {errors:?}");
+            } else {
+                assert_unfiltered(&errors);
+            }
+        }
     }
 
     #[test]
