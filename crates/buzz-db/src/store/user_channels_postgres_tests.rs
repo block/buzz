@@ -340,3 +340,115 @@ async fn an_unreadable_item_is_invalid_data() {
         Err(crate::DbError::InvalidData(_))
     ));
 }
+
+/// A DM that grows queues an item for exactly the people it added, not for
+/// the members it already had. The item is applied twice, as a retry would,
+/// and the index ends with every member once.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_dm_that_grows_queues_exactly_the_added_user() {
+    let f = fixture().await;
+    let (_, owner) = pubkey();
+    let (_, ann) = pubkey();
+    let (_, bob) = pubkey();
+    let allow: crate::dm::AgentAddPolicy<'_> = &|_: &str, _: &[u8]| Ok(());
+    let (dm, created) = crate::dm::create_dm(
+        &f.db.pool,
+        f.community,
+        &[owner.as_slice(), ann.as_slice()],
+        &owner,
+        false,
+        allow,
+    )
+    .await
+    .expect("dm");
+    assert!(created);
+    f.drain(dm.id).await;
+
+    let growth = crate::dm::grow_dm(
+        &f.db.pool,
+        f.community,
+        dm.id,
+        &owner,
+        &[bob.as_slice()],
+        allow,
+        crate::dm::DmGrowMode::Include,
+    )
+    .await
+    .expect("grow");
+    assert!(
+        matches!(&growth, crate::dm::DmGrowth::Grown { added } if added == &[bob.to_vec()]),
+        "{growth:?}"
+    );
+    assert_eq!(f.queued(dm.id).await, vec![sorted(&[&bob])]);
+
+    for item in f.claim(dm.id).await {
+        for _ in 0..2 {
+            assert_eq!(
+                f.indexer().apply(&item).await.expect("apply"),
+                Applied::Done
+            );
+        }
+        f.db.outbox_store()
+            .finish(&item, Finish::Done { keep: false })
+            .await
+            .expect("finish");
+    }
+    let mut want = vec![
+        row(&owner, "member"),
+        row(&ann, "member"),
+        row(&bob, "member"),
+    ];
+    want.sort();
+    assert_eq!(f.rows(dm.id).await, want);
+}
+
+/// Forking a DM into a new one queues one item naming everyone in the new DM,
+/// and queues nothing for the source DM.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_forked_dm_queues_an_item_for_its_members() {
+    let f = fixture().await;
+    let (_, owner) = pubkey();
+    let (_, ann) = pubkey();
+    let (_, bob) = pubkey();
+    let allow: crate::dm::AgentAddPolicy<'_> = &|_: &str, _: &[u8]| Ok(());
+    let (source, _) = crate::dm::create_dm(
+        &f.db.pool,
+        f.community,
+        &[owner.as_slice(), ann.as_slice()],
+        &owner,
+        false,
+        allow,
+    )
+    .await
+    .expect("source dm");
+    f.drain(source.id).await;
+
+    let (fork, created, _) = crate::dm::fork_dm(
+        &f.db.pool,
+        f.community,
+        source.id,
+        &owner,
+        &[bob.as_slice()],
+        false,
+        allow,
+    )
+    .await
+    .expect("fork");
+    assert!(created);
+    assert_ne!(fork.id, source.id);
+    assert_eq!(f.queued(fork.id).await, vec![sorted(&[&owner, &ann, &bob])]);
+    assert!(
+        f.claim(source.id).await.is_empty(),
+        "the source is untouched"
+    );
+    f.drain(fork.id).await;
+    let mut want = vec![
+        row(&owner, "member"),
+        row(&ann, "member"),
+        row(&bob, "member"),
+    ];
+    want.sort();
+    assert_eq!(f.rows(fork.id).await, want);
+}
