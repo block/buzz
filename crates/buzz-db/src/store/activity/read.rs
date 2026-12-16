@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{fill, model::*};
+use super::{attention::earns_attention_sql, fill, model::*};
 use crate::{
     observability,
     store::{channel::legacy_channel_type_sql, personal_read::ELIGIBLE_KINDS},
@@ -40,10 +40,11 @@ fn unread_mentions_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
-        AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns}
     LIMIT $18
 ) unread"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
@@ -154,6 +155,7 @@ fn mentions_sql() -> String {
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
         AND e.id = m.event_id AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND {earns}
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE NOT $11 OR (m.read_at IS NULL
@@ -161,6 +163,7 @@ fn mentions_sql() -> String {
             COALESCE($4::timestamptz, 'infinity')))
     ORDER BY m.received_at DESC, m.event_id LIMIT $12"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 

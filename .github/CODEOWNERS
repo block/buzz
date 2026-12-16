@@ -10,3 +10,8 @@
 # Relay and relay database crates.
 /crates/buzz-relay/ @TheSentinel454 @wpfleger96 @bradseiler @salman1993 @ravarora2 @tlongwell-block
 /crates/buzz-db/ @TheSentinel454 @wpfleger96 @bradseiler @salman1993 @ravarora2 @tlongwell-block
+
+# Search mapping versions. Removing one from SUPPORTED_MAPPING_VERSIONS stops
+# relays from starting on a deployment whose active index still uses it; see
+# "Changing the mapping" in docs/opensearch-search-deployment.md.
+/crates/buzz-search/src/opensearch/mapping.rs @TheSentinel454 @wpfleger96 @bradseiler @salman1993 @ravarora2 @tlongwell-block

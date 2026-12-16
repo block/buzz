@@ -14,6 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+metrics = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -21,7 +22,7 @@ chrono = { workspace = true }
 ulid = "1"
 uuid = { workspace = true }
 axum = { workspace = true }
-s3 = { version = "0.37", package = "rust-s3", default-features = false, features = ["tokio-rustls-tls", "fail-on-err", "tags"] }
+s3 = { version = "0.38", package = "rust-s3", default-features = false, features = ["tokio-rustls-tls", "fail-on-err", "tags"] }
 infer = "0.19"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 blurhash = "0.2"
@@ -38,5 +39,6 @@ futures-core = "0.3"
 quick-xml = { version = "0.38", features = ["serialize"] }
 
 [dev-dependencies]
+metrics-util = { workspace = true }
 png = "0.18"
 tokio = { workspace = true, features = ["test-util"] }

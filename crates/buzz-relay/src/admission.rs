@@ -2,6 +2,7 @@ use buzz_auth::{LimitType, RateLimiter};
 use buzz_core::TenantContext;
 use nostr::PublicKey;
 
+pub(crate) mod agent_tier;
 pub(crate) mod migration;
 
 // Desktop startup establishes several independent live subscriptions at once.
