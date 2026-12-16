@@ -62,6 +62,9 @@ pub(super) const CHILDREN: &[Table] = &[
         selector:"t.event_id=ANY($3::bytea[]) OR t.reaction_event_id=ANY($3::bytea[])" },
     Table { name:"push_match_queue", key:"jsonb_build_object('event_id',t.event_id)", identity:"event_id=($2->>'event_id')::bytea", selector:"t.event_id=ANY($3::bytea[])" },
     Table { name:"push_wake_outbox", key:"jsonb_build_object('id',t.id)", identity:"id=($2->>'id')::uuid", selector:"t.event_id=ANY($3::bytea[])" },
+    Table { name:"outbox", key:"jsonb_build_object('channel_id',t.channel_id,'id',t.id)",
+        identity:"channel_id=($2->>'channel_id')::uuid AND id=($2->>'id')::uuid",
+        selector:"t.kind='push.wake' AND t.payload->>'event_id'=ANY(SELECT encode(k,'hex') FROM unnest($3::bytea[]) k)" },
     Table { name:"operator_listener_outbox", key:"jsonb_build_object('id',t.id)", identity:"id=($2->>'id')::uuid", selector:"t.event_id=ANY($3::bytea[])" },
 ];
 

@@ -14,6 +14,11 @@ pub(super) async fn plan(
         CASE WHEN lease_until>transaction_timestamp() THEN 'delivery worker is active' END AS warning
         FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2::bytea[])",
         targets, &reason, "would_delete").await?;
+    rows(conn, output, "outbox", "SELECT jsonb_build_object('channel_id',channel_id,'id',id) AS row_key,
+        CASE WHEN claim_id IS NOT NULL AND next_attempt_at>transaction_timestamp() THEN 'delivery worker is active' END AS warning
+        FROM outbox WHERE community_id=$1 AND kind='push.wake'
+          AND payload->>'author'=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)",
+        targets, &reason, "would_delete").await?;
     rows(conn, output, "push_leases", "SELECT jsonb_build_object('author',encode(author,'hex'),'installation_id',installation_id) AS row_key,
         NULL::text AS warning FROM push_leases WHERE community_id=$1 AND author=ANY($2::bytea[])",
         targets, &reason, "would_delete").await?;

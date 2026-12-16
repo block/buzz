@@ -19,6 +19,7 @@ impl Operation {
     pub(super) fn pagination(&self) -> (&'static str, &'static str) {
         match self.table {
             "api_tokens" | "relay_invites" | "product_feedback" | "push_wake_outbox" | "operator_listener_outbox" => ("id", "id>($3->>'id')::uuid"),
+            "outbox" => ("channel_id,id", "(channel_id,id)>(($3->>'channel_id')::uuid,($3->>'id')::uuid)"),
             "events" => ("created_at,id", "(created_at,id)>(($3->>'created_at')::timestamptz,decode($3->>'id','hex'))"),
             "event_mentions" => ("pubkey_hex,event_id", "(pubkey_hex,event_id)>($3->>'pubkey_hex',decode($3->>'event_id','hex'))"),
             "push_match_queue" => ("event_id", "event_id>decode($3->>'event_id','hex')"),
@@ -114,6 +115,17 @@ macro_rules! personal_event_copy {
     };
 }
 
+// Wake items of the generic outbox name their event in the payload.
+macro_rules! personal_event_wakes {
+    () => {
+        concat!(
+            "kind='push.wake' AND payload->>'event_id' IN (SELECT encode(id,'hex') FROM events WHERE community_id=$1 AND ",
+            personal_events!(),
+            ")"
+        )
+    };
+}
+
 // Children before parents. Memberships include removed rows; credentials include
 // expired/revoked rows. Nullable provenance updates never remove another owner.
 // scope-lint: manual: fragments; OPERATIONS always run with scope_sql() = community_id=$1
@@ -155,6 +167,9 @@ pub(super) const OPERATIONS: &[Operation] = &[
     delete("push_match_queue", personal_event_copy!(),
         "jsonb_build_object('event_id',encode(event_id,'hex'))", "event_id=decode($3->>'event_id','hex')"),
     delete("push_wake_outbox", personal_event_copy!(), ID_KEY, ID_MATCH),
+    delete("outbox", personal_event_wakes!(),
+        "jsonb_build_object('channel_id',channel_id,'id',id)",
+        "channel_id=($3->>'channel_id')::uuid AND id=($3->>'id')::uuid"),
     delete("operator_listener_outbox", personal_event_copy!(), ID_KEY, ID_MATCH),
     delete("events", personal_events!(),
         "jsonb_build_object('created_at',created_at,'id',encode(id,'hex'))",

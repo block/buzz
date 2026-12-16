@@ -572,6 +572,38 @@ async fn replace_lease(
     }
 }
 
+/// The generic outbox kind of a wake (`outbox.kind`).
+pub const WAKE_OUTBOX_KIND: &str = "push.wake";
+
+/// The dedup key of the wake of `event_id` for one endpoint: the generic
+/// outbox's counterpart of `push_wake_outbox`'s unique key.
+pub fn wake_dedup_key(endpoint_hash: &[u8], event_id: &[u8]) -> String {
+    format!("{}:{}", hex::encode(endpoint_hash), hex::encode(event_id))
+}
+
+/// The payload of a wake item in the generic outbox. Byte values are
+/// lowercase hex. User deletion selects wake items by `author` and `event_id`
+/// (it reads no other field), so keep both names and encodings.
+pub fn wake_payload(
+    author: &[u8],
+    installation_id: &str,
+    lease_generation: i64,
+    endpoint_hash: &[u8],
+    event_id: &[u8],
+    class: &str,
+    expires_at: i64,
+) -> Value {
+    serde_json::json!({
+        "author": hex::encode(author),
+        "installation_id": installation_id,
+        "lease_generation": lease_generation,
+        "endpoint_hash": hex::encode(endpoint_hash),
+        "event_id": hex::encode(event_id),
+        "class": class,
+        "expires_at": expires_at,
+    })
+}
+
 /// One matcher-produced wake request inside a set-wise enqueue.
 #[derive(Debug, Clone)]
 pub struct WakeRequest {
