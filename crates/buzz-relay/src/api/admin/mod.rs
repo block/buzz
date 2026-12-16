@@ -1005,13 +1005,6 @@ async fn upsert_operator(
     let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body_bytes))
         .await?
         .operator(&slot)?;
-    if let Err(refusal) =
-        crate::api::commands::require_single(&state, crate::api::commands::Action::RosterUpsert)
-            .await
-    {
-        return Ok(refusal.into_response());
-    }
-
     // Canonicalize the path param once: validate it decodes to 32 bytes, then
     // lowercase it. Config-backed pubkeys are lowercased at parse, so the 409
     // check, the DB write, and the response body must all use the canonical
@@ -1036,6 +1029,13 @@ async fn upsert_operator(
             "invalid_role",
             "role must be operator|moderator",
         ));
+    }
+
+    if let Err(refusal) =
+        crate::api::commands::require_single(&state, crate::api::commands::Action::RosterUpsert)
+            .await
+    {
+        return Ok(refusal.into_response());
     }
 
     state
