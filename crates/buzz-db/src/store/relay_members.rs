@@ -1095,7 +1095,7 @@ pub async fn transfer_ownership(
 
     // 4. Enforce the transferee's community ownership limit inside the same
     //    transaction that holds the advisory lock. This is the authoritative
-    //    check — kgoose's preflight count is advisory only.
+    //    check — the service operator's preflight count is advisory only.
     if !owner_quota_in_transaction(&mut tx, &pubkey)
         .await?
         .admits(max_communities_per_owner)

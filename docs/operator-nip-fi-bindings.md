@@ -138,7 +138,7 @@ no binding.
 ## Lookup route
 
 `GET /operator/communities/nip-fi-binding?host=<host>` is operator-signed and
-returns `{"host": ..., "active": ..., "issuers": [...]}`. kgoose relies on this
+returns `{"host": ..., "active": ..., "issuers": [...]}`. The service operator relies on this
 contract:
 
 - `host` is the host stored on the community row.
