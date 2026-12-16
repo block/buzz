@@ -1304,6 +1304,9 @@ impl<'ast> Visit<'ast> for Walker {
 
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
         self.collected.opaque.insert(rename.rename.to_string());
+        self.collected
+            .renames
+            .insert((rename.ident.to_string(), rename.rename.to_string()));
         self.opaque.insert(rename.rename.to_string());
         self.mention(rename.ident.span(), rename.ident.to_string());
         visit::visit_use_rename(self, rename);
@@ -3151,6 +3154,33 @@ mod tests {
         let good = control("qualified-plain-good", "community_id = $1");
         assert!(good.is_empty(), "{good:?}");
         assert_unfiltered(&control("qualified-plain-bad", "id = $1"));
+    }
+
+    #[test]
+    fn a_renamed_macro_that_builds_sql_is_dynamic_under_its_new_name() {
+        let scan = scan_source(
+            "renamed-sqlish",
+            &[
+                "macro_rules! run { () => { sqlx::query(\"SELECT id FROM events WHERE id = $1\") }; }",
+                "macro_rules! three { () => { 3 }; }",
+                "pub(crate) use run as execute;",
+                "pub(crate) use execute as go;",
+                "pub(crate) use three as num;",
+                "fn f() {",
+                "    let _ = execute!();",
+                "    let _ = go!();",
+                "    let _ = num!();",
+                "}",
+            ],
+        );
+        // `num!` builds a number, so only the two renames of `run` need review.
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (7, "dynamic: a macro the lint cannot expand".to_owned()),
+                (8, "dynamic: a macro the lint cannot expand".to_owned()),
+            ]
+        );
     }
 
     #[test]
