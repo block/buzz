@@ -1230,13 +1230,17 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // How many communities a scrape reports with a backfill left, if any.
-    let remaining = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_backfill_remaining_communities ")
-                .map(str::to_owned)
-        })
+    // A gauge's value in a scrape, if it reports one.
+    let gauge = |name: &str| {
+        let prefix = format!("{name} ");
+        scrape
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
     };
+    // How many communities a scrape reports with a backfill left, if any.
+    let remaining = || gauge("buzz_search_backfill_remaining_communities");
+    let cursor = || gauge("buzz_search_backfill_cursor_timestamp");
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
@@ -1295,13 +1299,13 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     // throttling holds the backfill at its first batch.
     proxy.set(Bulk::Throttle).await;
     let late = search_suite::mk_community(db.pool(), "third.example").await;
+    let mut late_events = Vec::new();
     for n in 0..3 {
-        db.insert_event(
-            Scope::Home(late),
-            &message_at(&keys, &format!("gaugeword {n}"), -n),
-        )
-        .await
-        .expect("insert");
+        let event = message_at(&keys, &format!("gaugeword {n}"), -n);
+        db.insert_event(Scope::Home(late), &event)
+            .await
+            .expect("insert");
+        late_events.push(event);
     }
     // Unqueue its writes and forget any backfill a pass already ran, which
     // may have completed while the community was still empty.
@@ -1320,8 +1324,20 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     })
     .await
     .expect("the new community's backfill counts");
+    // The first batch queued the two newest messages, so the cursor is the
+    // older of them.
+    assert_eq!(
+        cursor(),
+        Some(late_events[1].created_at.as_secs().to_string()),
+        "the cursor names the oldest message queued so far"
+    );
     proxy.set(Bulk::Pass).await;
     settled().await;
+    assert_eq!(
+        cursor().as_deref(),
+        Some("0"),
+        "a completed backfill has no cursor"
+    );
     assert!(
         !scrape.render().contains("community="),
         "no series per community"

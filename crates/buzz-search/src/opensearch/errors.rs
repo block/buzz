@@ -76,9 +76,54 @@ fn extract_error_type(body: &Value) -> Option<&'static str> {
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
 
-/// Extract an optional safe OpenSearch error type from a non-2xx response
-/// without letting a stalled or oversized error body block the caller.
-async fn read_error_type(response: Response) -> Option<&'static str> {
+/// The longest action a refusal may name, and the most actions it may list:
+/// OpenSearch action names such as `indices:data/write/bulk[s]` are far
+/// shorter, and a refusal lists one or two.
+const MAX_DENIED_ACTION_LEN: usize = 96;
+const MAX_DENIED_ACTIONS: usize = 4;
+
+/// The action an OpenSearch refusal names, such as
+/// `indices:admin/aliases/get` from fine-grained access control or
+/// `es:ESHttpGet` from an IAM policy, so a log names the permission to
+/// grant. Only a whole action name made of the characters action names use
+/// passes; the rest of the reason, such as the user it names, never does.
+fn extract_denied_action(body: &Value) -> Option<String> {
+    let error = &body["error"];
+    let action = match error["type"].as_str().map(classify_opensearch_error_type) {
+        Some("security_exception" | "authorization_exception") => error["reason"]
+            .as_str()
+            .and_then(|reason| reason.strip_prefix("no permissions for ["))
+            .and_then(|rest| rest.split_once("] and ").map(|(actions, _)| actions)),
+        Some(_) => None,
+        // An IAM policy refusal has no `error` object: only `Message`.
+        None => body["Message"]
+            .as_str()
+            .and_then(|message| message.split_once("not authorized to perform: "))
+            .and_then(|(_, rest)| rest.split_whitespace().next()),
+    }?;
+    let valid = |action: &str| {
+        !action.is_empty()
+            && action.len() <= MAX_DENIED_ACTION_LEN
+            && action
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_:/*[]-.".contains(&b))
+    };
+    let actions: Vec<&str> = action.split(", ").collect();
+    (actions.len() <= MAX_DENIED_ACTIONS && actions.iter().all(|a| valid(a)))
+        .then(|| actions.join(","))
+}
+
+/// The safe parts of a non-2xx response body: its OpenSearch error type and
+/// the action a refusal names. A stalled or oversized error body gives
+/// neither, without blocking the caller.
+async fn read_error_detail(response: Response) -> (Option<&'static str>, Option<String>) {
+    let Some(body) = read_error_body(response).await else {
+        return (None, None);
+    };
+    (extract_error_type(&body), extract_denied_action(&body))
+}
+
+async fn read_error_body(response: Response) -> Option<Value> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_ERROR_BODY_BYTES)
@@ -101,20 +146,24 @@ async fn read_error_type(response: Response) -> Option<&'static str> {
     if bytes.len() as u64 > MAX_ERROR_BODY_BYTES {
         return None;
     }
-    let body: Value = serde_json::from_slice(&bytes).ok()?;
-    extract_error_type(&body)
+    serde_json::from_slice(&bytes).ok()
 }
 
-/// The response body, or an error naming the status and safe OpenSearch error type.
-pub(super) async fn checked(response: Response) -> Result<Value, SearchError> {
+/// The response body, or an error naming the operation `op` (a fixed name
+/// such as `alias_get`), the status, the safe OpenSearch error type and the
+/// action a refusal names.
+pub(super) async fn checked(op: &'static str, response: Response) -> Result<Value, SearchError> {
     let status = response.status_code();
     if !status.is_success() {
         let code = status.as_u16();
-        let error_type = read_error_type(response).await;
-        let description = match error_type {
-            Some(kind) => format!("HTTP {code}: {kind}"),
-            None => format!("HTTP {code}"),
-        };
+        let (error_type, denied) = read_error_detail(response).await;
+        let mut description = format!("{op}: HTTP {code}");
+        if let Some(kind) = error_type {
+            description.push_str(&format!(": {kind}"));
+        }
+        if let Some(action) = denied {
+            description.push_str(&format!(": denied {action}"));
+        }
         return Err(if rejects(u64::from(code)) {
             SearchError::Rejected(description)
         } else {
@@ -271,6 +320,73 @@ mod tests {
         assert_eq!(extract_error_type(&json!({})), None);
     }
 
+    #[test]
+    fn extract_denied_action_passes_only_whole_action_names() {
+        let fgac =
+            |kind: &str, reason: &str| json!({ "error": { "type": kind, "reason": reason } });
+        let user = "and User [name=arn:aws:iam::123456789012:role/relay, backend_roles=[]]";
+        let cases = [
+            (
+                fgac("security_exception", &format!("no permissions for [indices:admin/aliases/get] {user}")),
+                Some("indices:admin/aliases/get"),
+            ),
+            (
+                fgac(
+                    "security_exception",
+                    &format!("no permissions for [indices:data/write/bulk[s], indices:data/write/index] {user}"),
+                ),
+                Some("indices:data/write/bulk[s],indices:data/write/index"),
+            ),
+            (
+                json!({ "Message": "User: arn:aws:sts::123456789012:assumed-role/relay/x is not authorized to perform: es:ESHttpGet because no identity-based policy allows it" }),
+                Some("es:ESHttpGet"),
+            ),
+            // Text that is not an action name never passes.
+            (fgac("security_exception", &format!("no permissions for [secret query text] {user}")), None),
+            (fgac("security_exception", "no permissions for [indices:admin/aliases/get]"), None),
+            // Only a refusal's reason is read.
+            (fgac("illegal_argument_exception", &format!("no permissions for [a:b] {user}")), None),
+            (json!({}), None),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(extract_denied_action(&body).as_deref(), expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_call_names_the_operation_and_denied_action() {
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(json!({
+                    "error": {
+                        "type": "security_exception",
+                        "reason": "no permissions for [indices:admin/aliases/get] and User [name=arn:aws:iam::123456789012:role/relay]"
+                    },
+                    "status": 403
+                })),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+            .expect("config")
+            .expect("configured");
+        let index = SearchIndex::new(&config).expect("index");
+
+        let err = index.preflight().await.expect_err("403");
+        server.abort();
+        assert_eq!(
+            crate::indexer::IndexerError::from(err).to_string(),
+            "search index: opensearch: alias_get: HTTP 403: security_exception: denied indices:admin/aliases/get"
+        );
+    }
+
     #[tokio::test]
     async fn closed_loopback_port_classifies_as_connect_failed() {
         // Bind an ephemeral loopback port and immediately drop the listener so
@@ -318,7 +434,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = index.preflight().await.expect_err("503");
         server.abort();
-        assert_eq!(err.kind(), "opensearch: HTTP 503");
+        assert_eq!(err.kind(), "opensearch: alias_get: HTTP 503");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "stalled error body should not block until request timeout (took {:?})",
