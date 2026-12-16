@@ -29,7 +29,8 @@ const BANNED_MESSAGE: &str = "blocked: you are banned from this community";
 
 const COMMUNITY_BAN_MATRIX_CASES: &[&str] = &[
     "events",
-    "buzz_sidebar",
+    "buzz_activity",
+    "buzz_mentions",
     "buzz_read_state",
     "moderation_command",
     "query",
@@ -40,6 +41,8 @@ const COMMUNITY_BAN_MATRIX_CASES: &[&str] = &[
     "workflow_runs",
     "workflow_approvals",
     "invite_mint",
+    "invite_list",
+    "invite_revoke",
     "moderation_reports",
     "moderation_owner_ban",
     "moderation_audit",
@@ -280,6 +283,8 @@ fn request_body(case: &str, actor: &Principal) -> Vec<u8> {
         "gif_search" | "gif_share" | "profile_search" | "invite_mint" | "buzz_read_state" => {
             b"{".to_vec()
         }
+        "invite_revoke" => serde_json::to_vec(&serde_json::json!({ "id": Uuid::new_v4() }))
+            .expect("serialize missing invite selector"),
         "media_upload" => vec![
             0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0,
         ],
@@ -457,7 +462,9 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
         | "moderation_command"
         | "query"
         | "count"
-        | "buzz_sidebar"
+        | "buzz_activity"
+        | "buzz_mentions"
+        | "invite_list"
         | "moderation_reports"
         | "moderation_owner_ban"
         | "moderation_audit"
@@ -466,8 +473,8 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
             StatusCode::BAD_REQUEST
         }
         // This isolated fixture runs without a GIF provider key.
-        "gif_search" | "gif_share" | "workflow_runs" | "workflow_approvals" | "media_get"
-        | "media_head" | "git_info_refs" | "git_upload_pack" | "git_default_get"
+        "gif_search" | "gif_share" | "workflow_runs" | "workflow_approvals" | "invite_revoke"
+        | "media_get" | "media_head" | "git_info_refs" | "git_upload_pack" | "git_default_get"
         | "git_default_post" => StatusCode::NOT_FOUND,
         "media_upload" => StatusCode::UNPROCESSABLE_ENTITY,
         _ => panic!("no positive-control contract for {case}"),
@@ -513,9 +520,24 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
         | "moderation_audit"
         | "moderation_restricted" => assert!(value.is_array(), "case {case}: {body}"),
         "count" => assert!(value["count"].as_u64().is_some(), "count response: {body}"),
-        "buzz_sidebar" => {
-            assert!(value["channels"].is_array(), "sidebar response: {body}");
-            assert!(value.get("next_cursor").is_some());
+        "buzz_activity" | "buzz_mentions" => {
+            assert!(value["rows"].is_array(), "case {case}: {body}");
+            assert!(
+                value["next"].is_null(),
+                "new tenant must have no next page: {body}"
+            );
+            if case == "buzz_activity" {
+                assert!(value
+                    .get("reset")
+                    .and_then(serde_json::Value::as_bool)
+                    .is_some());
+            }
+        }
+        "invite_list" => {
+            assert!(value["invites"].is_array(), "invite list response: {body}");
+            assert!(value
+                .get("next_before")
+                .is_some_and(serde_json::Value::is_null));
         }
         "buzz_read_state" => {
             assert_eq!(value["error"]["code"], "invalid_request");
@@ -527,6 +549,7 @@ fn assert_allowed_control(response_status: StatusCode, body: &str, route: &Route
                 "invite_mint" => {
                     "invalid invite JSON: EOF while parsing an object at line 1 column 1"
                 }
+                "invite_revoke" => "invite_not_found",
                 "gif_search" | "gif_share" => "GIF search is not configured",
                 "workflow_runs" | "workflow_approvals" => "workflow not found",
                 "media_get" => "not found",

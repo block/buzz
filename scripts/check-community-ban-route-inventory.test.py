@@ -72,6 +72,16 @@ class RouteScannerFixtures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
             self.scan(router, admin)
 
+    def test_settings_fallback_exception_is_pinned_to_the_call_site(self):
+        source = "fn setting() {\n    let fallback = self.snapshot.fallback(setting);\n}"
+        self.scan(build_router(), extra_sources={"settings/registry.rs": source})
+        with self.assertRaisesRegex(ValueError, r"production \.fallback registration"):
+            self.scan(build_router(), extra_sources={"other.rs": source})
+        with self.assertRaisesRegex(ValueError, r"production \.fallback registration"):
+            self.scan(build_router(), extra_sources={
+                "settings/registry.rs": source.replace("self.snapshot", "router"),
+            })
+
     def test_unclassified_method_chains_are_rejected(self):
         for expression in (
             "get(read).on(MethodFilter::PATCH, write)",

@@ -370,6 +370,13 @@ ALLOWED_UNROUTED_REGISTRATIONS = {
 }
 
 
+# The settings snapshot's fallback is a value lookup, not an Axum registration.
+NON_ROUTER_FALLBACKS = {
+    ("settings/provider.rs", "self.settings.snapshot().fallback(setting)"),
+    ("settings/registry.rs", "let fallback = self.snapshot.fallback(setting);"),
+}
+
+
 def collect_registered_routes() -> Counter:
     constants = route_constants()
     builders = []
@@ -410,6 +417,13 @@ def collect_registered_routes() -> Counter:
             builder = enclosing_builder(match.start())
             line = source.count("\n", 0, match.start()) + 1
             location = f"{path.relative_to(ROOT)}:{line}"
+            if call == "fallback" and builder is None:
+                line_start = source.rfind("\n", 0, match.start()) + 1
+                line_end = source.find("\n", match.end())
+                line_end = len(source) if line_end < 0 else line_end
+                statement = source[line_start:line_end].strip()
+                if (path.relative_to(RELAY_SRC).as_posix(), statement) in NON_ROUTER_FALLBACKS:
+                    continue
             if call.endswith("_service") or call in {"fallback", "merge"}:
                 opening = mask.find("(", match.start(), match.end())
                 argument = " ".join(
