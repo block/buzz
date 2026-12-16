@@ -105,6 +105,30 @@ pub struct Preview {
     pub text: String,
 }
 
+/// Where the person's read position in a scope is: what a client places the
+/// "New messages" line and the opening scroll by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Anchor {
+    /// The read position. `None` only before the account starts.
+    pub read_through: Option<ReadThrough>,
+    /// The message "mark unread from here" named, while the position still
+    /// sits just before it, lowercase hex: the first unread message.
+    pub unread_from: Option<String>,
+}
+
+/// A scope's effective read position: everything in it that arrived after
+/// `at` is unread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadThrough {
+    /// The message whose arrival is the position, lowercase hex. `None` when
+    /// the position is the account's start, "mark unread from here" moved it
+    /// back, or the scope was never marked. It may name a deleted message.
+    pub id: Option<String>,
+    /// The later of the scope's position and the account's start: relay
+    /// arrival, Unix seconds.
+    pub at: i64,
+}
+
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Row {
@@ -127,6 +151,10 @@ pub struct Row {
     pub unread: bool,
     /// `default` or `muted`.
     pub state: &'static str,
+    /// Where the person left off in the row's scope. Conversation and thread
+    /// rows only; a mention row omits both of its fields.
+    #[serde(flatten)]
+    pub anchor: Option<Anchor>,
     /// Arrival in microseconds: the exact sort key, for cursors.
     #[serde(skip)]
     pub sort_at: i64,
