@@ -67,7 +67,7 @@ struct Rendered {
 
 /// Evaluate one delivery against the channels' `rules`, or resolve the
 /// destination its integration selects when there are none.
-fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
+fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>, now: DateTime<Utc>) -> Evaluation {
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&delivery.body) else {
         return Evaluation::Settled(FanoutOutcome::Failed(
             "stored payload is not JSON".to_owned(),
@@ -75,7 +75,7 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
     };
     let input = Delivery::new(delivery.provider.as_str(), &delivery.event_type, &payload);
     let outcome = match rules {
-        Some(rules) => fanned(delivery, &input, rules),
+        Some(rules) => fanned(delivery, &input, rules, now),
         None => directed(delivery, &input),
     };
     match outcome {
@@ -92,10 +92,14 @@ fn fanned(
     delivery: &ClaimedDelivery,
     input: &Delivery,
     rules: &RuleSet,
+    now: DateTime<Utc>,
 ) -> Result<FanoutOutcome, EvalError> {
     let mut rendered = None;
     let mut messages = Vec::new();
     for rule in rules.rules() {
+        if rule.expires_at.is_some_and(|expiry| now >= expiry) {
+            continue;
+        }
         let result = match rule.filter.matches(input, &BUDGET) {
             Ok(false) => continue,
             Ok(true) => rendered
@@ -306,7 +310,7 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
-    let outcome = match evaluate_delivery(delivery, subscriptions).await {
+    let outcome = match evaluate_delivery(delivery, subscriptions, now).await {
         Evaluation::Settled(outcome) => outcome,
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
@@ -351,6 +355,7 @@ async fn fan_out(
 async fn evaluate_delivery(
     delivery: ClaimedDelivery,
     subscriptions: &dyn SubscriptionSource,
+    now: fn() -> DateTime<Utc>,
 ) -> Evaluation {
     let snapshot = match delivery.config.delivery_mode {
         DeliveryMode::CallerSelectsChannel => None,
@@ -373,7 +378,7 @@ async fn evaluate_delivery(
         .as_ref()
         .map(|snapshot| Arc::clone(&snapshot.rules));
     let evaluation =
-        tokio::task::spawn_blocking(move || evaluate(&delivery, rules.as_deref())).await;
+        tokio::task::spawn_blocking(move || evaluate(&delivery, rules.as_deref(), now())).await;
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
         return Evaluation::Retry("channel subscriptions changed during fan-out".into());
     }
@@ -483,6 +488,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_subscription_expires_at_fan_out_without_affecting_permanent_rules() {
+        let store = MemoryStore::default();
+        let id = integration(&store, None, None).await;
+        deliver(&store, id, "d-1", b"{}").await;
+        let delivery = store
+            .claim_due(t0(), CLAIM_LEASE, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let agent = nostr::Keys::generate().public_key();
+        let mut subscriptions = TestSubscriptions::default();
+        let permanent = Uuid::new_v4();
+        subscriptions.add(id, agent, permanent, "true").await;
+        let temporary = Uuid::new_v4();
+        let mut head = crate::channel_subscriptions::fixtures::test_head(temporary, agent, "true");
+        head.content = serde_json::json!({
+            "version": 1, "filter": "true", "expires_at": one_second_later()
+        })
+        .to_string();
+        subscriptions.add_head(id, agent, temporary, head).await;
+
+        for (clock, count) in [(t0 as fn() -> DateTime<Utc>, 2), (one_second_later, 1)] {
+            let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
+                evaluate_delivery(delivery.clone(), &subscriptions, clock).await
+            else {
+                panic!("expected fan-out");
+            };
+            assert_eq!(messages.len(), count);
+            assert!(messages
+                .iter()
+                .any(|message| message.channel_id == permanent));
+        }
+    }
+
+    #[tokio::test]
     async fn matching_channels_share_rendered_allocations_and_keep_their_destinations() {
         let store = MemoryStore::default();
         let id = integration(&store, Some("payload.title"), Some("payload")).await;
@@ -504,7 +544,7 @@ mod tests {
         }
 
         let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
-            evaluate_delivery(delivery, &subscriptions).await
+            evaluate_delivery(delivery, &subscriptions, t0).await
         else {
             panic!("expected a fanned delivery");
         };

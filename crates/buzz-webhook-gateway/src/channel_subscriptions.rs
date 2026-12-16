@@ -579,13 +579,25 @@ pub(crate) mod fixtures {
             channel: Uuid,
             filter: &str,
         ) -> Uuid {
+            self.add_head(
+                integration,
+                agent,
+                channel,
+                test_head(channel, agent, filter),
+            )
+            .await
+        }
+
+        pub(crate) async fn add_head(
+            &mut self,
+            integration: Uuid,
+            agent: PublicKey,
+            channel: Uuid,
+            head: Box<Event>,
+        ) -> Uuid {
             let rules = self.0.entry(integration).or_default();
             assert!(rules
-                .apply(
-                    test_head(channel, agent, filter),
-                    &BTreeSet::from([channel]),
-                    agent
-                )
+                .apply(head, &BTreeSet::from([channel]), agent)
                 .await
                 .unwrap());
             subscription_artifact::id(channel, agent)
