@@ -57,7 +57,7 @@ needs that permission and its database configuration.
 ## Usage delivery
 
 Set `BUZZ_STORAGE_USAGE_URL` to push each new snapshot's per-community totals
-to an operator endpoint. kgoose's `POST {prefix}/v1/buzz/storage-usage/record`
+to an operator endpoint. The storage-usage collector's `POST {prefix}/v1/buzz/storage-usage/record`
 receives them and bills sponsored communities in Orb. Unset, nothing is sent.
 Every five minutes, one relay pod (elected by a PostgreSQL session advisory
 lock) compares the stored snapshot's `completed_at` with the last one it
@@ -81,8 +81,8 @@ at most 50:
   every batch of a snapshot. Each batch is an independent request.
 - Each request carries a NIP-98 `Authorization` header signed by the relay
   key, binding the URL and body, as operator-listener mention notifications
-  do. kgoose authenticates the relay by its `buzz` mesh service identity
-  instead, so the relay needs mesh egress to kgoose-builderbot.
+  do. The collector authenticates the relay by its `buzz` mesh service identity
+  instead, so the relay needs network egress to the collector.
 - `storage_bytes` and `storage_objects` are the logical per-community values
   described above: a blob bound to several communities counts in full for
   each.
@@ -96,7 +96,7 @@ at most 50:
   that snapshot; the next worker run is delivered normally.
 - Which snapshot was handled is kept in memory, so a restart or leader change
   re-sends the latest snapshot. Receivers MUST treat a repeated community and
-  `measured_at` as already recorded; kgoose bills only a community's first
+  `measured_at` as already recorded; the collector bills only a community's first
   report for each UTC day.
 - A snapshot replaced before it was delivered is never sent. Alert on
   `time() - buzz_storage_usage_delivered_snapshot_timestamp_seconds` alongside

@@ -174,7 +174,7 @@ fn validate_domain_labels(domain: &str) -> Result<(), String> {
 /// Normalize and validate a host supplied to read-only operator endpoints.
 ///
 /// Unlike create, availability checks may accept non-canonical but normalizable
-/// authority values (uppercase host, trailing dot, default port) so kgoose can
+/// authority values (uppercase host, trailing dot, default port) so the service operator can
 /// ask the relay for the canonical spelling before creating. Schemes, paths,
 /// userinfo, whitespace/control characters, and oversized values are still
 /// rejected.

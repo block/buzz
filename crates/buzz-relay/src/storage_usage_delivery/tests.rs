@@ -179,7 +179,7 @@ const MEASURED_AT: &str = "2023-11-14T22:13:20Z";
 fn delivery_url_accepts_plain_http_endpoints_only() {
     for valid in [
         "https://usage.example/storage",
-        "http://kgoose:8080/storage",
+        "http://usage-collector:8080/storage",
         " https://usage.example/storage ",
     ] {
         assert!(parse_delivery_url(valid).is_ok(), "{valid}");
