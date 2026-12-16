@@ -1224,19 +1224,20 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     // inference, then one `t` per label, then the creator. The same tags lead
     // 39001 and 39002 (see `buzz_core::channel::group_state_identity_tags`).
     tags.push(tag(&["t", &channel.channel_type]));
-    for label in &channel.labels {
+    // A label stored as `mentionable` before that value was the discovery
+    // tag is not published: `["t","mentionable"]` means the bare flag is
+    // there too, so a read bound to it (a scoped token's) never sees a group
+    // that stopped being mentionable.
+    for label in channel
+        .labels
+        .iter()
+        .filter(|label| *label != buzz_core::channel::MENTIONABLE_GROUP_TAG)
+    {
         tags.push(tag(&["t", label]));
     }
     // A mentionable group is also findable by `#t:["mentionable"]`, so a
-    // client lists every one in one read. A label never holds the value
-    // after this release; one stored earlier is not repeated.
-    if mentionable
-        && channel.channel_type == ChannelType::Group.as_str()
-        && !channel
-            .labels
-            .iter()
-            .any(|l| l == buzz_core::channel::MENTIONABLE_GROUP_TAG)
-    {
+    // client lists every one in one read.
+    if mentionable && channel.channel_type == ChannelType::Group.as_str() {
         tags.push(tag(&["t", buzz_core::channel::MENTIONABLE_GROUP_TAG]));
     }
     tags.push(tag(&["P", &hex::encode(&channel.created_by)]));
@@ -3083,6 +3084,20 @@ mod group_metadata_tag_tests {
         let tags = group_metadata_tags(&archived, &[]);
         assert!(!tags.contains(&mentionable));
         assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
+        // A legacy `mentionable` label is not published, so the discovery
+        // tag appears only with the flag; once mentionable, it appears once.
+        let mut legacy = group.clone();
+        legacy.labels = vec!["mentionable".into(), "design".into()];
+        legacy.mentionable = false;
+        let tags = group_metadata_tags(&legacy, &[]);
+        assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
+        assert!(tags.contains(&vec!["t".to_string(), "design".to_string()]));
+        legacy.mentionable = true;
+        let count = group_metadata_tags(&legacy, &[])
+            .iter()
+            .filter(|t| t[..] == ["t", "mentionable"])
+            .count();
+        assert_eq!(count, 1);
         assert!(tags.contains(&handle));
         // A writer that may not advertise it masks the record.
         let tags = group_metadata_tags(&group.clone().publishing_mentionable(false), &[]);

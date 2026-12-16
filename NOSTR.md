@@ -511,18 +511,16 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   a client that echoes every `t` after the first as labels does not fail. A
   client shows `t` values after the first as labels except `mentionable`,
   and checks that the first `t` is `group` and that the bare flag is
-  present before it lists a group as mentionable, since a channel labelled
-  `mentionable` before this release keeps that label until its next label
-  edit drops it. `[["t", "mentionable"]]` alone clears the labels, like
+  present before it lists a group as mentionable. A label stored as
+  `mentionable` before this release is not published and is dropped on the
+  next label edit. `[["t", "mentionable"]]` alone clears the labels, like
   `["t", ""]`.
 - A connection whose token is limited to some channels may still read the
   stored kind:39000 of every mentionable group, as it may look up a profile
   to `p` someone: a filter whose only kind is 39000 and that has
   `#t:["mentionable"]`, alone or with the group's `#d`, reads them, so only
   snapshots that still advertise the group are returned. `#t` must hold
-  only that value. (A group labelled `mentionable` before this release
-  carries that `t` until its next label edit, so for it this binding holds
-  only once the label is gone.) It reads nothing else of a group outside
+  only that value. It reads nothing else of a group outside
   its channels, not its members (kind:39002), no group that is not
   mentionable, and no later kind:39000 of such a group live.
 - A group created before handles existed has no handle until an owner or

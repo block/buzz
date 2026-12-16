@@ -512,7 +512,14 @@ async fn a_scoped_token_finds_mentionable_groups_by_metadata_only() {
     // it is still stored as mentionable, but its current kind:39000 was
     // written without the flag (by a relay with group mentions off), as when
     // an owner turns `mentionable` off and edits `about` between the check
-    // and the read. The scoped read returns nothing of it.
+    // and the read. The scoped read returns nothing of it, even for a group
+    // that kept a legacy `mentionable` label.
+    sqlx::query("UPDATE channels SET labels = '{mentionable}' WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(team)
+        .execute(base.db.pool())
+        .await
+        .expect("legacy label");
     edit_channel(
         &off,
         &tenant,
