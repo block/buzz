@@ -20,7 +20,9 @@
 //! has an item gets no second one. The scan publishes nothing and claims
 //! nothing: a crash in it only means the next pass queues again. It stays
 //! until every relay writes items and the pending reminders without one are
-//! backfilled.
+//! backfilled by [`crate::reminder_due_backfill`], which queues the same items
+//! under the same dedup key and says when none is left
+//! ([`Db::reminder_due_backfill_readiness`]).
 //!
 //! # The delivery claim
 //!
@@ -245,6 +247,17 @@ pub(crate) async fn enqueue_due_in_transaction(
     Ok(())
 }
 
+/// The payload of a reminder's due item: the event id (hex, also the item's
+/// dedup key) and the event's `created_at`, which the worker reads the event
+/// back by. The writer and the backfill ([`crate::reminder_due_backfill`])
+/// both build it here, so they cannot drift.
+pub(crate) fn due_payload(event_id_hex: &str, created_at: DateTime<Utc>) -> serde_json::Value {
+    serde_json::json!({
+        "id": event_id_hex,
+        "created_at": created_at.timestamp(),
+    })
+}
+
 /// Queue the due item of a reminder, `run_after_secs` from now, under the event
 /// id as its dedup key. Returns `false` when an item already holds the key.
 async fn queue_due_item(
@@ -255,10 +268,7 @@ async fn queue_due_item(
     run_after_secs: u64,
 ) -> Result<bool> {
     let dedup_key = hex::encode(event_id);
-    let payload = serde_json::json!({
-        "id": dedup_key,
-        "created_at": created_at.timestamp(),
-    });
+    let payload = due_payload(&dedup_key, created_at);
     outbox::enqueue_in_transaction(
         tx,
         &NewOutboxItem {
