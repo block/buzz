@@ -9,12 +9,23 @@ use uuid::Uuid;
 
 use crate::{relay_members, Db, DbError, ReadAt, Result};
 
-// Admission and policy must select the same serving row. A deletion request
-// alone does not stop serving; begin_quiescing changes deletion_state.
-pub(super) const SERVING_HOST_QUERY: &str = "SELECT id, host, requires_nip_fi, policy_generation,
+// Admission, policy and operator commands must select the same serving row.
+// A deletion request alone does not stop serving; begin_quiescing changes
+// deletion_state. A macro so `concat!` can splice it into each query.
+macro_rules! serving_community {
+    () => {
+        "archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'"
+    };
+}
+pub(super) use serving_community;
+
+pub(super) const SERVING_HOST_QUERY: &str = concat!(
+    "SELECT id, host, requires_nip_fi, policy_generation,
     require_relay_membership
     FROM communities WHERE lower(host) = lower($1)
-    AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'";
+    AND ",
+    serving_community!()
+);
 
 /// Community host-map row returned by [`Db::lookup_community_by_host`].
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -701,7 +701,7 @@ async fn validate_intent(
             let host = buzz_core::tenant::normalize_host(host);
             let record = state
                 .db
-                .lookup_community_by_host_for_management(buzz_db::Scope::Fleet, &host)
+                .lookup_community_by_host(buzz_db::Scope::Fleet, &host)
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| {

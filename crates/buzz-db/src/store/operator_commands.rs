@@ -257,9 +257,10 @@ impl CommandCompletion {
         let Some(target) = self.command.target_community else {
             return Ok(None);
         };
-        let found: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM communities WHERE id = $1 AND lower(host) = lower($2)",
-        )
+        let found: Option<Uuid> = sqlx::query_scalar(concat!(
+            "SELECT id FROM communities WHERE id = $1 AND lower(host) = lower($2) AND ",
+            super::community::serving_community!()
+        ))
         .bind(target)
         .bind(normalized_host)
         .fetch_optional(&mut *self.tx)
