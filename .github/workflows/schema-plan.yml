@@ -50,7 +50,7 @@ jobs:
           path: base
           sparse-checkout: schema
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - uses: $/.github/actions/setup
       - name: Fetch pg-sprite and Node
         run: scripts/ci-hermit-retry.sh sh -c './bin/pg-sprite --version && ./bin/node --version'
       - name: Test the plan review
