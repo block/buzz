@@ -305,19 +305,21 @@ function steps(exec) {
   return exec.map((sql, i) => `${i + 1}. ${cellCode(sql)}`).join("<br>");
 }
 
-// banner is the one-line result, as a GitHub alert so it stands out.
+// banner is the one-line result. It is a plain line, not a GitHub alert,
+// because an alert does not render inside a collapsed block or every page
+// that shows the summary.
 function banner({ errors, warnings, rows }) {
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   if (errors.length > 0) {
-    return ["> [!CAUTION]", `> **Fails.** Fix ${errors.length === 1 ? "the finding" : `the ${errors.length} findings`} below before this PR merges.`];
+    return [`❌ **Fails.** Fix ${errors.length === 1 ? "the finding" : `the ${errors.length} findings`} below before this PR merges.`];
   }
   if (warnings.length > 0) {
-    return ["> [!WARNING]", `> **Passes with ${count(warnings.length, "warning", "warnings")}.** ${warnings.length === 1 ? "It needs" : "Each needs"} a reviewed step before it ships.`];
+    return [`⚠️ **Passes with ${count(warnings.length, "warning", "warnings")}.** ${warnings.length === 1 ? "It needs" : "Each needs"} a reviewed step before it ships.`];
   }
   if (rows.length === 0) {
-    return ["> [!NOTE]", "> **No database change.** pg-sprite plans nothing for this PR."];
+    return ["✅ **No database change.** pg-sprite plans nothing for this PR."];
   }
-  return ["> [!TIP]", `> **Every statement runs online.** ${count(rows.length, "statement", "statements")}, all allowed by docs/database.md.`];
+  return [`✅ **Every statement runs online.** ${count(rows.length, "statement", "statements")}, all allowed by docs/database.md.`];
 }
 
 // cellCode is inline code that survives a table cell: a pipe would end the

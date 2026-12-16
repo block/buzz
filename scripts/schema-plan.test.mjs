@@ -98,7 +98,7 @@ test("a PR that changes nothing passes with an empty plan", () => {
   assert.deepEqual(got, { errors: [], warnings: [], rows: [], serverVersion: null });
   const summary = renderSummary(got, { pgSpriteVersion: "v0.5.11", baseRef: "main" });
   assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.11 · planned from `schema\/` on `main` · plan only, nothing ran\n/);
-  assert.match(summary, /> \[!NOTE\]\n> \*\*No database change\.\*\*/);
+  assert.match(summary, /\n✅ \*\*No database change\.\*\*/);
   assert.doesNotMatch(summary, /### Plan/);
 });
 
@@ -116,7 +116,7 @@ test("an online change passes and is shown as written", () => {
     },
   ]);
   const summary = renderSummary(got);
-  assert.match(summary, /> \[!TIP\]\n> \*\*Every statement runs online\.\*\* 1 statement, all allowed by docs\/database\.md\./);
+  assert.match(summary, /\n✅ \*\*Every statement runs online\.\*\* 1 statement, all allowed by docs\/database\.md\./);
   assert.match(
     summary,
     /\| `tables\/public\/channels\.sql` \| `ALTER TABLE public\.channels ADD COLUMN slow_mode_seconds int DEFAULT 0 NOT NULL` \| \*\*Online as written\*\*<br>PostgreSQL stores the default once: no row is rewritten\. \|/,
@@ -142,7 +142,7 @@ test("a type change that rewrites the table fails under Rule 6", () => {
   ]]);
   assert.equal(got.rows[0].verdict, "Rewrites the table");
   const summary = renderSummary(got);
-  assert.match(summary, /> \[!CAUTION\]\n> \*\*Fails\.\*\* Fix the finding below before this PR merges\./);
+  assert.match(summary, /\n❌ \*\*Fails\.\*\* Fix the finding below before this PR merges\./);
   assert.match(summary, /### Fails the check\n\n\*\*Rule 6: rewrites the table\*\* · `schema\/tables\/public\/channels\.sql`  \n`ALTER COLUMN/);
 });
 
@@ -155,7 +155,7 @@ test("a drop passes with a Rule 5 warning", () => {
     "`DROP COLUMN canvas` deletes data from `public.channels`. Ship it only after no running release reads it (Rule 5).",
   ]]);
   assert.equal(got.rows[0].verdict, "Drops data");
-  assert.match(renderSummary(got), /> \[!WARNING\]\n> \*\*Passes with 1 warning\.\*\* It needs a reviewed step before it ships\./);
+  assert.match(renderSummary(got), /\n⚠️ \*\*Passes with 1 warning\.\*\* It needs a reviewed step before it ships\./);
 });
 
 test("a change pg-sprite cannot run online yet passes with a warning", () => {
