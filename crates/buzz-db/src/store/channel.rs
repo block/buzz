@@ -1386,6 +1386,9 @@ pub struct LockedGroupStateSnapshot {
     pub members: Vec<MemberRecord>,
     /// `created_at` of the coordinate's live event, if it has one.
     pub latest_created_at: Option<u64>,
+    /// Whether the live event carries a `community` tag (NIP-MA). False when
+    /// there is no live event.
+    pub latest_has_community_tag: bool,
     kind: i32,
     relay_pubkey: Vec<u8>,
     tx: crate::CommunityTx,
@@ -1478,8 +1481,11 @@ pub async fn lock_group_state_snapshot(
     } else {
         Vec::new()
     };
-    let latest_created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+    let latest: Option<(DateTime<Utc>, bool)> = sqlx::query_as(
+        "SELECT created_at, EXISTS (SELECT 1 FROM jsonb_array_elements(tags) AS tag(value) \
+                                   WHERE tag.value ->> 0 = 'community' \
+                                     AND tag.value ->> 1 = $1::text) FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
          AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
     )
     .bind(community_id.as_uuid())
@@ -1491,7 +1497,8 @@ pub async fn lock_group_state_snapshot(
     Ok(LockedGroupStateSnapshot {
         channel,
         members,
-        latest_created_at: latest_created_at.map(|created_at| created_at.timestamp() as u64),
+        latest_created_at: latest.map(|(created_at, _)| created_at.timestamp() as u64),
+        latest_has_community_tag: latest.is_some_and(|(_, tagged)| tagged),
         kind,
         relay_pubkey: relay_pubkey.to_vec(),
         tx,

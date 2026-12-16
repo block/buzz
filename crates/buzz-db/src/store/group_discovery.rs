@@ -4,7 +4,9 @@
 //! (admins) and kind:39002 (members) after the channel's own write commits,
 //! so a failure in between leaves a healthy channel that clients cannot
 //! confirm. These reads find such channels so the relay can publish them
-//! again.
+//! again. A separate read finds the channels whose kind:39000 was signed
+//! before the relay added NIP-MA's `community` tag, the event an owner copies
+//! the community from.
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
@@ -107,6 +109,53 @@ const LIST_CHANNELS_MISSING_DISCOVERY_SQL: &str = concat!(
      LIMIT $7"
 );
 
+/// A channel whose live relay-signed kind:39000 lacks the `community` tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelWithUntaggedMetadata {
+    /// Community that owns the channel.
+    pub community_id: CommunityId,
+    /// Canonical host for the owning community.
+    pub host: String,
+    /// The channel.
+    pub channel_id: Uuid,
+}
+
+// One seek per active community on `idx_events_addressable` (community, kind,
+// pubkey, channel): the live kind:39000 rows the relay signed, in channel
+// order, each tested for the tag: a `community` tag is the tag whose key (position 0)
+// is `community` and whose value (position 1) is the owning community, not any
+// array that merely contains the string, such as a `name` tag of a channel
+// called `community`. Once every row carries it the read only
+// walks the live rows and returns nothing. The cursor `($2, $3)` is the
+// previous page's last `(community_id, channel_id)`; a community after it
+// starts from the nil channel.
+// scope-lint: fleet: relay maintenance scan over channels of every active community
+const LIST_CHANNELS_WITH_UNTAGGED_METADATA_SQL: &str =
+    "SELECT community.id AS community_id, community.host, stale.channel_id
+     FROM communities community
+     JOIN LATERAL (
+         SELECT e.channel_id FROM events e
+         JOIN channels ch
+           ON ch.community_id = e.community_id AND ch.id = e.channel_id AND ch.deleted_at IS NULL
+         WHERE e.community_id = community.id
+           AND e.kind = 39000
+           AND e.pubkey = $1
+           AND e.deleted_at IS NULL
+           AND e.channel_id > CASE WHEN community.id = $2 THEN $3
+                                   ELSE '00000000-0000-0000-0000-000000000000'::uuid END
+           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag(value)
+                           WHERE tag.value ->> 0 = 'community'
+                             AND tag.value ->> 1 = community.id::text)
+         ORDER BY e.channel_id
+         LIMIT $4
+     ) stale ON true
+     WHERE community.id >= $2
+       AND community.archived_at IS NULL
+       AND community.deleted_at IS NULL
+       AND community.deletion_state = 'active'
+     ORDER BY community.id, stale.channel_id
+     LIMIT $4";
+
 /// Whether the live channel `channel_id` lacks a live relay-signed event of
 /// any of [`GROUP_DISCOVERY_KINDS`]. A deleted or unknown channel lacks
 /// nothing.
@@ -169,7 +218,112 @@ pub async fn list_channels_missing_discovery(
         .collect()
 }
 
+/// One page, in `(community_id, channel_id)` order, of live channels in
+/// active communities whose live relay-signed kind:39000 lacks the
+/// `community` tag. `after` is the previous page's last
+/// `(community_id, channel_id)`. A page shorter than `limit` is the last one.
+/// An internal cross-community maintenance read: callers must keep each
+/// channel's community when publishing for it.
+pub async fn list_channels_with_untagged_metadata(
+    pool: &PgPool,
+    relay_pubkey: &[u8],
+    after: Option<(CommunityId, Uuid)>,
+    limit: i64,
+) -> Result<Vec<ChannelWithUntaggedMetadata>> {
+    let mut connection =
+        observability::acquire_writer(pool, observability::WriterOperation::Maintenance).await?;
+    let (after_community, after_channel) =
+        after.map_or((Uuid::nil(), Uuid::nil()), |(c, ch)| (*c.as_uuid(), ch));
+    let rows = sqlx::query(LIST_CHANNELS_WITH_UNTAGGED_METADATA_SQL)
+        .bind(relay_pubkey)
+        .bind(after_community)
+        .bind(after_channel)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ChannelWithUntaggedMetadata {
+                community_id: CommunityId::from_uuid(row.try_get("community_id")?),
+                host: row.try_get("host")?,
+                channel_id: row.try_get("channel_id")?,
+            })
+        })
+        .collect()
+}
+
+/// Whether a live channel of community `$1` has a live relay-signed (`$2`)
+/// kind:39000 without the `community` tag, as [`LIST_CHANNELS_WITH_UNTAGGED_METADATA_SQL`]
+/// decides it: the tag at position 0 is `community` and the value at position 1
+/// the community. One pass over the community's live kind:39000 rows, found by
+/// the community/kind/pubkey index: it stops at the first untagged row, but in
+/// the healthy case, with none, it reads every one. It runs only when a create
+/// or an upgrade names a membership authority, never on an ordinary request.
+const COMMUNITY_HAS_UNTAGGED_METADATA_SQL: &str = "SELECT EXISTS (
+         SELECT 1 FROM events e
+         JOIN channels ch
+           ON ch.community_id = e.community_id AND ch.id = e.channel_id AND ch.deleted_at IS NULL
+         WHERE e.community_id = $1
+           AND e.kind = 39000
+           AND e.pubkey = $2
+           AND e.deleted_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag(value)
+                           WHERE tag.value ->> 0 = 'community'
+                             AND tag.value ->> 1 = $1::text))";
+
+/// [`Db::community_has_untagged_group_metadata`] on a caller's connection, for
+/// a write that decides it under its own locks.
+pub(crate) async fn community_has_untagged_group_metadata_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    relay_pubkey: &[u8],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(COMMUNITY_HAS_UNTAGGED_METADATA_SQL)
+        .bind(community.as_uuid())
+        .bind(relay_pubkey)
+        .fetch_one(connection)
+        .await?)
+}
+
+/// Why a channel can't name a membership authority yet: the community still
+/// has a kind:39000 without its `community` tag. The text after the `error: `
+/// prefix a caller adds.
+pub const METADATA_NOT_REPAIRED: &str = "membership authority channels are unavailable while the community's channel metadata is being repaired; try again after the relay's startup repair reports repaired=0";
+
 impl Db {
+    /// Whether any live channel of the community still has a kind:39000
+    /// without the `community` tag: the metadata a startup repair
+    /// ([`Db::list_channels_with_untagged_metadata`]) has not reached yet, or
+    /// that a replica of an older release wrote after it did.
+    ///
+    /// Scope: [`Scope::Community`].
+    #[datastore_span(name = "community_has_untagged_group_metadata", system = "postgresql")]
+    pub async fn community_has_untagged_group_metadata(
+        &self,
+        scope: Scope,
+        relay_pubkey: &[u8],
+    ) -> Result<bool> {
+        let community = scope.community_key()?;
+        let mut connection = self.pool.acquire().await?;
+        community_has_untagged_group_metadata_on(&mut connection, community, relay_pubkey).await
+    }
+
+    /// One page of channels whose kind:39000 lacks the `community` tag. See
+    /// [`list_channels_with_untagged_metadata`].
+    ///
+    /// Scope: [`Scope::Fleet`]; the page spans every community.
+    #[datastore_span(name = "list_channels_with_untagged_metadata", system = "postgresql")]
+    pub async fn list_channels_with_untagged_metadata(
+        &self,
+        scope: Scope,
+        relay_pubkey: &[u8],
+        after: Option<(CommunityId, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<ChannelWithUntaggedMetadata>> {
+        scope.fleet_key()?;
+        list_channels_with_untagged_metadata(&self.pool, relay_pubkey, after, limit).await
+    }
+
     /// Whether a live channel lacks any of its relay-signed discovery events.
     /// See [`channel_missing_discovery`].
     ///
