@@ -1368,4 +1368,234 @@ async fn claim_reads_home_documents_as_channel_less() {
         .find(|doc| doc.event_id == *message.id.as_bytes())
         .expect("home document");
     assert_eq!(doc.channel_id, None);
+    assert!(!doc.open);
+}
+
+async fn create_channel(
+    pool: &PgPool,
+    community: CommunityId,
+    author: &Keys,
+    channel_type: &str,
+    visibility: &str,
+    unlisted: bool,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO channels (id, community_id, name, channel_type, visibility, unlisted, \
+                               created_by) \
+         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7)",
+    )
+    .bind(id)
+    .bind(community.as_uuid())
+    .bind(format!("c-{}", id.simple()))
+    .bind(channel_type)
+    .bind(visibility)
+    .bind(unlisted)
+    .bind(author.public_key().to_bytes().as_slice())
+    .execute(pool)
+    .await
+    .expect("create channel");
+    id
+}
+
+/// A document's `open` is true exactly for the channels
+/// `get_listed_open_channel_ids` returns: listed open channels of a legacy
+/// type, not deleted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_document_is_open_exactly_in_a_listed_open_legacy_channel() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    let community = create_community(pool).await;
+    let author = Keys::generate();
+    let cases = [
+        ("stream", "open", false, false, true),
+        ("forum", "open", false, false, true),
+        ("stream", "private", false, false, false),
+        ("stream", "open", true, false, false),
+        ("stream", "open", false, true, false),
+        ("group", "open", false, false, false),
+    ];
+    let mut expected = std::collections::HashMap::new();
+    for (channel_type, visibility, unlisted, deleted, open) in cases {
+        let channel =
+            create_channel(pool, community, &author, channel_type, visibility, unlisted).await;
+        let message = signed(&author, 9, &channel.to_string(), vec![]);
+        db.insert_event(Scope::Channel(community, channel), &message)
+            .await
+            .expect("insert message");
+        if deleted {
+            sqlx::query(
+                "UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .execute(pool)
+            .await
+            .expect("delete channel");
+        }
+        expected.insert(channel, open);
+    }
+
+    let listed_open = crate::channel_members::get_listed_open_channel_ids(pool, community)
+        .await
+        .expect("listed open channels");
+    let mut documents = Vec::new();
+    while let Some(batch) = search_outbox::claim_batch(pool, 10, &[])
+        .await
+        .expect("claim")
+    {
+        documents.extend(batch.documents.iter().cloned());
+        batch.complete().await.expect("complete");
+    }
+    assert_eq!(documents.len(), cases.len());
+    for doc in &documents {
+        let channel = doc.channel_id.expect("channel document");
+        assert_eq!(doc.open, expected[&channel], "{:?}", doc.channel_type);
+        assert_eq!(
+            doc.open,
+            listed_open.contains(&channel),
+            "{:?}",
+            doc.channel_type
+        );
+    }
+}
+
+/// Claim and run every due channel re-queue job of `channel` with the
+/// production runner reading `chunk` events per run, and return how many
+/// runs there were.
+async fn run_requeue_jobs(db: &Db, community: CommunityId, channel: Uuid, chunk: i64) -> usize {
+    let store = db.outbox_store();
+    let requeuer = db.search_channel_requeuer().with_chunk(chunk);
+    let mut runs = 0;
+    for _ in 0..100 {
+        let claim = store
+            .claim_due(
+                &Scope::Channel(community, channel),
+                &[search_outbox::CHANNEL_REQUEUE_KIND],
+                10,
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .expect("claim jobs");
+        if claim.items.is_empty() {
+            return runs;
+        }
+        for item in &claim.items {
+            requeuer.apply(item).await.expect("run job");
+            store
+                .finish(item, crate::outbox::Finish::Done { keep: false })
+                .await
+                .expect("finish job");
+            runs += 1;
+        }
+    }
+    panic!("the re-queue chain did not end");
+}
+
+async fn take_queued(pool: &PgPool, community: CommunityId) -> Vec<Vec<u8>> {
+    let mut ids: Vec<Vec<u8>> =
+        sqlx::query_scalar("DELETE FROM search_outbox WHERE community_id = $1 RETURNING event_id")
+            .bind(community.as_uuid())
+            .fetch_all(pool)
+            .await
+            .expect("take queued rows");
+    ids.sort();
+    ids
+}
+
+/// Each change to whether every reader reads a channel queues one job in
+/// the channel write, and the job chain queues each live message once, a
+/// chunk per run. Changes that leave it as it was queue nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn changing_whether_a_channel_is_open_requeues_its_messages() {
+    use crate::channel::{self, ChannelUpdate};
+
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    let community = create_community(pool).await;
+    let owner = Keys::generate();
+    let channel = create_channel(pool, community, &owner, "stream", "open", false).await;
+    let scope = Scope::Channel(community, channel);
+    let mut messages = Vec::new();
+    for i in 0..5 {
+        let message = signed(&owner, 9, &format!("message {i}"), vec![]);
+        db.insert_event(scope.clone(), &message)
+            .await
+            .expect("insert message");
+        messages.push(message.id.as_bytes().to_vec());
+    }
+    // Not searchable: a reaction, and a message deleted since.
+    let reaction = signed(&owner, 7, "+", vec![]);
+    db.insert_event(scope.clone(), &reaction)
+        .await
+        .expect("insert reaction");
+    let deleted = signed(&owner, 9, "deleted message", vec![]);
+    db.insert_event(scope.clone(), &deleted)
+        .await
+        .expect("insert deleted message");
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(deleted.id.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("delete message");
+    messages.sort();
+    take_queued(pool, community).await;
+
+    let sender = owner.public_key().to_bytes();
+    let update = |update: ChannelUpdate| {
+        channel::update_channel(pool, community, channel, update, sender.as_slice())
+    };
+    let visibility = |value: &str| ChannelUpdate {
+        visibility: Some(value.into()),
+        ..ChannelUpdate::default()
+    };
+    let unlisted = |value: bool| ChannelUpdate {
+        unlisted: Some(value),
+        ..ChannelUpdate::default()
+    };
+
+    // Each change runs a chain of four over the seven events: three full
+    // chunks of two, then the last event.
+    update(visibility("private")).await.expect("make private");
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 4);
+    assert_eq!(take_queued(pool, community).await, messages);
+
+    update(visibility("open")).await.expect("open again");
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 4);
+    assert_eq!(take_queued(pool, community).await, messages);
+
+    update(unlisted(true)).await.expect("unlist");
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 4);
+    assert_eq!(take_queued(pool, community).await, messages);
+
+    // Already unlisted, and private while unlisted: neither is a change.
+    update(unlisted(true)).await.expect("unlist again");
+    update(visibility("private"))
+        .await
+        .expect("make private while unlisted");
+    update(visibility("open"))
+        .await
+        .expect("open while unlisted");
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 0);
+
+    update(unlisted(false)).await.expect("list");
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 4);
+    assert_eq!(take_queued(pool, community).await, messages);
+
+    // Archiving changes nothing; deleting closes the channel.
+    channel::archive_channel(pool, community, channel)
+        .await
+        .expect("archive");
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 0);
+    assert!(channel::soft_delete_channel(pool, community, channel)
+        .await
+        .expect("delete channel"));
+    assert_eq!(run_requeue_jobs(&db, community, channel, 2).await, 4);
+    let queued = take_queued(pool, community).await;
+    assert_eq!(queued, messages);
 }
