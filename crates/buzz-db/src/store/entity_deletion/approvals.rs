@@ -46,6 +46,7 @@ impl EntityDeletionStore {
     {
         validate_operator(approved_by)?;
         let mut tx = self.pool.begin().await?;
+        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE id = $1 FOR UPDATE",
@@ -102,6 +103,7 @@ impl EntityDeletionStore {
         if request.status != "inventoried" {
             return Err(DbError::DeletionSafety("request is not inventoried".into()));
         }
+        // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
         let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE entity_deletion_requests
              SET status = 'approved', updated_at = now()

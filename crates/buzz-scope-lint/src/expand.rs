@@ -8,23 +8,37 @@
 //! literal.
 //!
 //! What it joins, and what makes it give up (`None`, so the site stays
-//! dynamic and needs a `manual` comment):
+//! dynamic and needs a `manual` comment). The rule is to fail closed: when
+//! the lint is unsure which text a name, arm or branch means, the site is
+//! dynamic. It does not resolve Rust names in full.
 //!
 //! - string and integer literals, and `include_str!` files;
 //! - `concat!` of parts it can join;
 //! - `format!` with a literal template whose `{}`, `{0}`, `{name}` and
 //!   `{NAME}` placeholders are plain Display and name a part it can join (a
 //!   placeholder with a format spec, such as `{:?}`, is dynamic);
-//! - a `const` or `static` by name, when every item with that name joins to
-//!   the same text; a `let` that is not `mut` of text it can join;
-//! - a call of a crate-local `macro_rules!` macro whose arguments match one
-//!   arm (fragments `expr`, `ty`, `path`, `literal`, `ident`, `tt`; no
-//!   repetitions) and whose expansion joins;
-//! - `if`, `match` and blocks whose every value joins (each branch is a
+//! - a bare name that is a `let` of the function (not `mut`, bound once in
+//!   the function: a name bound twice, in any pattern, is never read), or the
+//!   one `const` or `static` of that name in the same file. `crate::a::NAME`
+//!   names the one item of that name in module `a`. `Self::X`, `T::X`,
+//!   `<T as Tr>::X`, `super::` paths, imported names, associated consts and
+//!   any name with two items are dynamic;
+//! - a call of a crate-local `macro_rules!` macro, when no earlier arm can
+//!   match (an arm with a repetition or a fragment the lint cannot check is
+//!   "unknown", and an unknown arm before the chosen one makes the call
+//!   dynamic) and whose expansion joins. A macro's own names are hygienic,
+//!   so a name an expansion shares with a local of the caller is dynamic;
+//! - `if` (not `if let`), `match` (arms that bind no name) and blocks that
+//!   are a single expression, when every value joins (each branch is a
 //!   variant, so a statement with a branch per text is checked per text).
 //!
-//! Anything else (a function call, a field, a parameter, a repetition in a
-//! macro, more than [`MAX_VARIANTS`] texts) is not static.
+//! The arguments of `concat!`, `format!` and macro calls must hold only
+//! literals, names and calls of these macros: a call, closure or block there
+//! could run a statement, and joined text is read without visiting its
+//! tokens. Anything else (a function call, a field, a parameter, a
+//! repetition in a macro) is not static. At most [`MAX_VARIANTS`] distinct
+//! texts, and [`MAX_BYTES`] in all, come out of one expression; more is
+//! dynamic.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -40,8 +54,14 @@ use crate::source::{is_sql, Function};
 /// The most texts one expression may expand to (a product of branches).
 const MAX_VARIANTS: usize = 32;
 
+/// The most bytes all the texts of one expression may add up to.
+const MAX_BYTES: usize = 1 << 20;
+
 /// How deep names and macros may refer to each other.
 const MAX_DEPTH: usize = 16;
+
+/// The most tokens one macro expansion may produce.
+const MAX_TOKENS: usize = 20_000;
 
 /// What a first walk of the crate learns, so a second one can expand names
 /// and macros that are declared after (or in another module than) their use.
@@ -59,6 +79,8 @@ pub struct Globals {
 #[derive(Clone)]
 pub struct ConstDef {
     pub file: PathBuf,
+    /// The modules the item sits in, from the crate root.
+    pub module: Vec<String>,
     pub expr: Expr,
 }
 
@@ -175,14 +197,107 @@ fn body_names_sql(body: TokenStream, sqlish: &HashSet<String>) -> bool {
     })
 }
 
+/// The name of a macro the lint may expand: `concat!`, `format!` and
+/// `include_str!` (bare or under `std`/`core`), or a crate-local macro (bare
+/// or under `crate`). Any other path may name a macro of another crate.
+pub fn macro_name(mac: &syn::Macro) -> Option<String> {
+    let segments: Vec<String> = mac
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let name = segments.last()?.clone();
+    let rooted = match segments.len() {
+        1 => true,
+        2 => matches!(segments[0].as_str(), "crate" | "std" | "core"),
+        _ => segments[0] == "crate",
+    };
+    rooted.then_some(name)
+}
+
+/// True when the macro arguments hold nothing the lint skips over when it
+/// joins them: no call, block, closure or other code, only literals, names
+/// and calls of macros it joins itself. Joined text is read without
+/// visiting its tokens, so code in them (a nested `sqlx` call) would be
+/// hidden.
+fn pure_tokens(globals: &Globals, tokens: TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    tokens.iter().enumerate().all(|(index, token)| match token {
+        TokenTree::Group(group) if group.delimiter() == Delimiter::None => {
+            pure_tokens(globals, group.stream())
+        }
+        // An empty block holds no code.
+        TokenTree::Group(group)
+            if group.delimiter() == Delimiter::Brace && group.stream().is_empty() =>
+        {
+            true
+        }
+        TokenTree::Group(group) => {
+            let joined = index >= 2
+                && matches!(&tokens[index - 1], TokenTree::Punct(bang) if bang.as_char() == '!')
+                && matches!(&tokens[index - 2], TokenTree::Ident(name)
+                    if matches!(name.to_string().as_str(), "concat" | "format" | "include_str")
+                        || globals.is_macro(&name.to_string()));
+            joined && pure_tokens(globals, group.stream())
+        }
+        _ => true,
+    })
+}
+
+/// True when `pat` binds a name (or names a constant, which looks the same).
+fn binds_a_name(pat: &syn::Pat) -> bool {
+    struct Binds(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Binds {
+        fn visit_pat_ident(&mut self, _: &'ast syn::PatIdent) {
+            self.0 = true;
+        }
+    }
+    let mut binds = Binds(false);
+    syn::visit::Visit::visit_pat(&mut binds, pat);
+    binds.0
+}
+
+/// True when `expr` holds a `let` condition, which binds names.
+fn has_let(expr: &Expr) -> bool {
+    struct Lets(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Lets {
+        fn visit_expr_let(&mut self, _: &'ast syn::ExprLet) {
+            self.0 = true;
+        }
+    }
+    let mut lets = Lets(false);
+    syn::visit::Visit::visit_expr(&mut lets, expr);
+    lets.0
+}
+
+/// Adds `more` to `texts`, dropping repeats, within the caps.
+fn merge(texts: &mut Vec<(Span, String)>, more: Vec<(Span, String)>) -> Option<()> {
+    for (span, text) in more {
+        if !texts.iter().any(|(_, seen)| *seen == text) {
+            texts.push((span, text));
+            if texts.len() > MAX_VARIANTS {
+                return None;
+            }
+        }
+    }
+    (texts.iter().map(|(_, text)| text.len()).sum::<usize>() <= MAX_BYTES).then_some(())
+}
+
 /// Evaluates expressions to the texts they can be.
 pub struct Texts<'a> {
     pub globals: &'a Globals,
-    /// The file the expression is in, for `include_str!`.
+    /// The file the expression is in: bare names resolve to its items, and
+    /// `include_str!` to its directory.
     pub file: &'a Path,
     /// The function the expression is in, for its `let` bindings; `None`
-    /// for an item such as a `const`.
+    /// for an item such as a `const`, and inside a macro expansion (a
+    /// macro's own names are hygienic: they are not the caller's).
     pub function: Option<&'a Function>,
+    /// Inside a macro expansion, the function that called the macro: a bare
+    /// name that is one of its bindings may be a local the call passed in,
+    /// which the expansion cannot see as a const of the same name.
+    pub caller: Option<&'a Function>,
 }
 
 impl Texts<'_> {
@@ -202,17 +317,7 @@ impl Texts<'_> {
             Expr::Paren(inner) => self.expr(&inner.expr, depth),
             Expr::Group(inner) => self.expr(&inner.expr, depth),
             Expr::Macro(mac) => self.mac(&mac.mac, depth),
-            Expr::Path(path) => {
-                let name = path.path.segments.last()?.ident.to_string();
-                if path.path.get_ident().is_some() {
-                    if let Some(binding) =
-                        self.function.and_then(|function| function.binding(&name))
-                    {
-                        return binding.texts.clone();
-                    }
-                }
-                self.constant(&name, span, depth)
-            }
+            Expr::Path(path) => self.path(path, span, depth),
             Expr::MethodCall(call)
                 if call.args.is_empty()
                     && matches!(
@@ -223,15 +328,23 @@ impl Texts<'_> {
                 self.expr(&call.receiver, depth)
             }
             Expr::If(choice) => {
+                // `if let` binds names the branches may use.
+                if has_let(&choice.cond) {
+                    return None;
+                }
                 let mut texts = self.block(&choice.then_branch, depth)?;
                 let (_, other) = choice.else_branch.as_ref()?;
-                texts.extend(self.expr(other, depth)?);
+                merge(&mut texts, self.expr(other, depth)?)?;
                 Some(texts)
             }
             Expr::Match(choice) => {
                 let mut texts = Vec::new();
                 for arm in &choice.arms {
-                    texts.extend(self.expr(&arm.body, depth)?);
+                    // A pattern that binds a name shadows what it names.
+                    if binds_a_name(&arm.pat) {
+                        return None;
+                    }
+                    merge(&mut texts, self.expr(&arm.body, depth)?)?;
                 }
                 Some(texts)
             }
@@ -242,59 +355,120 @@ impl Texts<'_> {
         }
     }
 
+    /// A block that is one expression. Anything before it may bind a name
+    /// the expression then means, or run code.
     fn block(&self, block: &syn::Block, depth: usize) -> Option<Vec<(Span, String)>> {
-        match block.stmts.last()? {
-            syn::Stmt::Expr(expr, None) => self.expr(expr, depth),
+        match block.stmts.as_slice() {
+            [syn::Stmt::Expr(expr, None)] => self.expr(expr, depth),
             _ => None,
         }
     }
 
-    /// The text of the `const` or `static` named `name`: every item with
-    /// that name must join to the same texts.
-    fn constant(&self, name: &str, at: Span, depth: usize) -> Option<Vec<(Span, String)>> {
+    /// A path: a bare name (a binding of the function, else the one item of
+    /// that name in this file) or a `crate::module::NAME` path. `Self::X`,
+    /// `T::X`, `<T as Tr>::X`, `super::X` and imported names are not
+    /// followed: they may name an item other than one that looks the same.
+    fn path(&self, path: &syn::ExprPath, at: Span, depth: usize) -> Option<Vec<(Span, String)>> {
+        if path.qself.is_some() {
+            return None;
+        }
+        let segments: Vec<String> = path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let name = segments.last()?;
+        match segments.as_slice() {
+            [_] => {
+                if let Some(function) = self.function {
+                    if let Some(binding) = function.binding(name) {
+                        if function.rebound(name) {
+                            return None;
+                        }
+                        return binding.texts.clone();
+                    }
+                }
+                if self
+                    .caller
+                    .is_some_and(|caller| caller.binding(name).is_some())
+                {
+                    return None;
+                }
+                self.constant(name, None, at, depth)
+            }
+            [root, module @ .., _] if root == "crate" && !module.is_empty() => {
+                self.constant(name, Some(module), at, depth)
+            }
+            _ => None,
+        }
+    }
+
+    /// The text of the one `const` or `static` named `name`, in this file
+    /// (`module` is `None`) or in `module`.
+    fn constant(
+        &self,
+        name: &str,
+        module: Option<&[String]>,
+        at: Span,
+        depth: usize,
+    ) -> Option<Vec<(Span, String)>> {
         if self.globals.opaque.contains(name) {
             return None;
         }
-        let defs = self.globals.consts.get(name)?;
-        let mut found: Option<Vec<String>> = None;
-        for def in defs {
-            let item = Texts {
-                globals: self.globals,
-                file: &def.file,
-                function: None,
-            };
-            let texts: Vec<String> = item
-                .expr(&def.expr, depth + 1)?
-                .into_iter()
-                .map(|(_, text)| text)
-                .collect();
-            match &found {
-                Some(other) if *other != texts => return None,
-                _ => found = Some(texts),
-            }
-        }
-        Some(found?.into_iter().map(|text| (at, text)).collect())
+        let mut found = self
+            .globals
+            .consts
+            .get(name)?
+            .iter()
+            .filter(|def| match module {
+                Some(module) => def.module == module,
+                None => def.file == self.file,
+            });
+        let def = found.next().filter(|_| found.next().is_none())?;
+        let item = Texts {
+            globals: self.globals,
+            file: &def.file,
+            function: None,
+            caller: None,
+        };
+        let mut texts = Vec::new();
+        merge(&mut texts, item.expr(&def.expr, depth + 1)?)?;
+        Some(texts.into_iter().map(|(_, text)| (at, text)).collect())
     }
 
     fn mac(&self, mac: &syn::Macro, depth: usize) -> Option<Vec<(Span, String)>> {
         let span = syn::spanned::Spanned::span(mac);
-        let name = mac.path.segments.last()?.ident.to_string();
+        let name = macro_name(mac)?;
         match name.as_str() {
+            "concat" | "format" | "include_str"
+                if mac.path.segments.len() > 1 && mac.path.segments[0].ident == "crate" =>
+            {
+                None
+            }
             "concat" => {
+                if !pure_tokens(self.globals, mac.tokens.clone()) {
+                    return None;
+                }
                 let parts = Punctuated::<Expr, Token![,]>::parse_terminated
                     .parse2(mac.tokens.clone())
                     .ok()?;
+                if parts.is_empty() {
+                    return None;
+                }
                 let mut variants = vec![String::new()];
                 for part in &parts {
                     let texts = self.expr(part, depth + 1)?;
                     variants = product(variants, texts.into_iter().map(|(_, text)| text))?;
                 }
-                if parts.is_empty() {
-                    return None;
-                }
                 Some(variants.into_iter().map(|text| (span, text)).collect())
             }
-            "format" => self.format(mac, span, depth),
+            "format" => {
+                if !pure_tokens(self.globals, mac.tokens.clone()) {
+                    return None;
+                }
+                self.format(mac, span, depth)
+            }
             "include_str" => {
                 let path = syn::parse2::<syn::LitStr>(mac.tokens.clone()).ok()?;
                 let dir = self.file.parent().unwrap_or(Path::new(""));
@@ -302,9 +476,23 @@ impl Texts<'_> {
                 Some(vec![(path.span(), text)])
             }
             _ if self.globals.is_macro(&name) => {
+                if !pure_tokens(self.globals, mac.tokens.clone()) {
+                    return None;
+                }
                 let expansion = self.expand(&name, mac.tokens.clone())?;
+                if !pure_tokens(self.globals, expansion.clone()) {
+                    return None;
+                }
                 let expr = syn::parse2::<Expr>(expansion).ok()?;
-                let texts = self.expr(&expr, depth + 1)?;
+                // The macro's own names are hygienic: the caller's `let`
+                // bindings are not what they mean.
+                let inner = Texts {
+                    globals: self.globals,
+                    file: self.file,
+                    function: None,
+                    caller: self.function.or(self.caller),
+                };
+                let texts = inner.expr(&expr, depth + 1)?;
                 Some(texts.into_iter().map(|(_, text)| (span, text)).collect())
             }
             _ => None,
@@ -318,7 +506,7 @@ impl Texts<'_> {
             .parse2(mac.tokens.clone())
             .ok()?;
         let mut args = args.iter();
-        let template = match args.next()? {
+        let template = match ungrouped(args.next()?) {
             Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(template),
                 ..
@@ -392,8 +580,10 @@ impl Texts<'_> {
         Some(variants.into_iter().map(|text| (span, text)).collect())
     }
 
-    /// The tokens a call of local macro `name` expands to, or `None` when
-    /// no arm matches (or the macro is defined more than once).
+    /// The tokens a call of local macro `name` expands to. `None` when the
+    /// macro is defined more than once, or when Rust might pick a different
+    /// arm than the one found: every arm before it must be a proven
+    /// mismatch.
     fn expand(&self, name: &str, input: TokenStream) -> Option<TokenStream> {
         let defs = self.globals.macros.get(name)?;
         let first = defs.first()?;
@@ -404,25 +594,50 @@ impl Texts<'_> {
         for (matcher, body) in &first.arms {
             let matcher: Vec<TokenTree> = matcher.clone().into_iter().collect();
             let mut binds = HashMap::new();
-            if matches(&matcher, &input, &mut binds) {
-                return transcribe(body.clone(), &binds);
+            match matches(&matcher, &input, &mut binds) {
+                Matched::Yes => return transcribe(body.clone(), &binds),
+                Matched::No => {}
+                Matched::Unknown => return None,
             }
         }
         None
     }
 }
 
-/// `left` joined with each of `right`, every pair, up to [`MAX_VARIANTS`].
+fn ungrouped(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Group(group) => ungrouped(&group.expr),
+        Expr::Paren(paren) => ungrouped(&paren.expr),
+        other => other,
+    }
+}
+
+/// `left` joined with each of `right`, every pair, within the caps, without
+/// repeats.
 fn product(left: Vec<String>, right: impl IntoIterator<Item = String>) -> Option<Vec<String>> {
-    let right: Vec<String> = right.into_iter().collect();
+    let mut right: Vec<String> = right.into_iter().collect();
+    right.dedup();
     if left.len().checked_mul(right.len())? > MAX_VARIANTS {
         return None;
     }
-    Some(
-        left.iter()
-            .flat_map(|head| right.iter().map(move |tail| format!("{head}{tail}")))
-            .collect(),
-    )
+    let left_bytes: usize = left.iter().map(String::len).sum();
+    let right_bytes: usize = right.iter().map(String::len).sum();
+    let total = left_bytes
+        .checked_mul(right.len())?
+        .checked_add(right_bytes.checked_mul(left.len())?)?;
+    if total > MAX_BYTES {
+        return None;
+    }
+    let mut joined: Vec<String> = Vec::new();
+    for head in &left {
+        for tail in &right {
+            let text = format!("{head}{tail}");
+            if !joined.contains(&text) {
+                joined.push(text);
+            }
+        }
+    }
+    Some(joined)
 }
 
 /// The text a literal contributes to `concat!` or a `{}` placeholder.
@@ -438,17 +653,29 @@ fn literal_text(literal: &syn::Lit) -> Option<String> {
 
 /// What a macro fragment captured.
 struct Capture {
-    expr: bool,
+    /// The fragment kind (`expr`, `tt`, …).
+    kind: String,
     tokens: Vec<TokenTree>,
 }
 
-/// Matches `input` against a macro arm's `pattern`, all of it. Repetitions
-/// (`$( … )*`) are not supported.
+/// How an input fits a macro arm.
+enum Matched {
+    Yes,
+    /// Rust rejects the arm for this input.
+    No,
+    /// The lint cannot tell what Rust does (a repetition, a fragment kind it
+    /// does not read, an opaque capture).
+    Unknown,
+}
+
+/// Matches `input` against a macro arm's `pattern`, all of it. A repetition
+/// (`$( … )*`) or a fragment kind the lint does not read is `Unknown`, and
+/// so is anything it cannot tell from Rust's own matching.
 fn matches(
     pattern: &[TokenTree],
     input: &[TokenTree],
     binds: &mut HashMap<String, Capture>,
-) -> bool {
+) -> Matched {
     let mut at = 0;
     let mut taken = 0;
     while at < pattern.len() {
@@ -464,50 +691,23 @@ fn matches(
                     pattern.get(at + 3),
                 )
                 else {
-                    return false;
+                    // `$( … )` repetitions and anything else.
+                    return Matched::Unknown;
                 };
                 if colon.as_char() != ':' {
-                    return false;
+                    return Matched::Unknown;
                 }
                 let kind = kind.to_string();
                 let rest = &input[taken.min(input.len())..];
-                let count = match kind.as_str() {
-                    "tt" | "block" | "lifetime" => usize::from(!rest.is_empty()),
-                    "ident" => usize::from(matches!(rest.first(), Some(TokenTree::Ident(_)))),
-                    "literal" => match rest {
-                        [TokenTree::Punct(minus), TokenTree::Literal(_), ..]
-                            if minus.as_char() == '-' =>
-                        {
-                            2
-                        }
-                        [TokenTree::Literal(_), ..] => 1,
-                        _ => 0,
-                    },
-                    "expr" | "ty" | "path" | "pat" | "stmt" => {
-                        // Up to the literal token that follows the fragment.
-                        match pattern.get(at + 4) {
-                            None => rest.len(),
-                            Some(TokenTree::Punct(next)) if next.as_char() == '$' => return false,
-                            Some(next) => {
-                                let next = next.to_string();
-                                rest.iter()
-                                    .position(|tree| {
-                                        matches!(tree, TokenTree::Punct(_) | TokenTree::Ident(_))
-                                            && tree.to_string() == next
-                                    })
-                                    .unwrap_or(rest.len())
-                            }
-                        }
-                    }
-                    _ => return false,
+                let count = match fragment(&kind, rest, pattern.get(at + 4)) {
+                    Fragment::Takes(count) => count,
+                    Fragment::Fails => return Matched::No,
+                    Fragment::Unknown => return Matched::Unknown,
                 };
-                if count == 0 {
-                    return false;
-                }
                 binds.insert(
                     name.to_string(),
                     Capture {
-                        expr: kind == "expr",
+                        kind,
                         tokens: rest[..count].to_vec(),
                     },
                 );
@@ -516,38 +716,153 @@ fn matches(
             }
             TokenTree::Group(group) => {
                 let Some(TokenTree::Group(other)) = input.get(taken) else {
-                    return false;
+                    return Matched::No;
                 };
+                if other.delimiter() == Delimiter::None {
+                    return Matched::Unknown;
+                }
                 if other.delimiter() != group.delimiter() {
-                    return false;
+                    return Matched::No;
                 }
                 let inner: Vec<TokenTree> = group.stream().into_iter().collect();
                 let given: Vec<TokenTree> = other.stream().into_iter().collect();
-                if !matches(&inner, &given, binds) {
-                    return false;
+                match matches(&inner, &given, binds) {
+                    Matched::Yes => {}
+                    other => return other,
                 }
                 taken += 1;
                 at += 1;
             }
             token => {
                 match input.get(taken) {
-                    Some(other) if other.to_string() == token.to_string() => {}
-                    _ => return false,
+                    // An opaque capture is not matched by tokens.
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::None => {
+                        return Matched::Unknown
+                    }
+                    Some(other) if other.to_string() == token.to_string() => {
+                        // `=>` is one token to Rust, `= >` is two.
+                        if let (TokenTree::Punct(a), TokenTree::Punct(b)) = (token, other) {
+                            if a.spacing() != b.spacing() {
+                                return Matched::Unknown;
+                            }
+                        }
+                    }
+                    _ => return Matched::No,
                 }
                 taken += 1;
                 at += 1;
             }
         }
     }
-    taken == input.len()
+    if taken == input.len() {
+        Matched::Yes
+    } else {
+        Matched::No
+    }
 }
 
-/// The arm's body with each `$name` replaced by what it captured.
+enum Fragment {
+    /// The fragment takes this many token trees.
+    Takes(usize),
+    /// Rust cannot match the fragment here.
+    Fails,
+    Unknown,
+}
+
+/// How many token trees fragment `kind` takes from the front of `rest`.
+/// `next` is the pattern token after it: an `expr`, `ty` or `path` runs up
+/// to it (Rust only allows `,`, `;` or `=>` there) and must parse as one.
+fn fragment(kind: &str, rest: &[TokenTree], next: Option<&TokenTree>) -> Fragment {
+    let Some(first) = rest.first() else {
+        return Fragment::Fails;
+    };
+    // A capture an earlier macro forwarded: only a fragment of its own kind
+    // or `tt` takes it whole.
+    if let TokenTree::Group(group) = first {
+        if group.delimiter() == Delimiter::None {
+            return match kind {
+                "tt" => Fragment::Takes(1),
+                "expr" if syn::parse2::<Expr>(group.stream()).is_ok() => Fragment::Takes(1),
+                "ty" if syn::parse2::<syn::Type>(group.stream()).is_ok() => Fragment::Takes(1),
+                "path" if syn::parse2::<syn::Path>(group.stream()).is_ok() => Fragment::Takes(1),
+                _ => Fragment::Unknown,
+            };
+        }
+    }
+    match kind {
+        "tt" => match first {
+            // `=>` and `::` are one token to Rust.
+            TokenTree::Punct(punct) if punct.spacing() == proc_macro2::Spacing::Joint => {
+                Fragment::Unknown
+            }
+            _ => Fragment::Takes(1),
+        },
+        "ident" => match first {
+            TokenTree::Ident(ident) if ident != "_" => Fragment::Takes(1),
+            _ => Fragment::Fails,
+        },
+        "literal" => match rest {
+            [TokenTree::Punct(minus), TokenTree::Literal(_), ..] if minus.as_char() == '-' => {
+                Fragment::Takes(2)
+            }
+            [TokenTree::Literal(_), ..] => Fragment::Takes(1),
+            [TokenTree::Ident(word), ..] if word == "true" || word == "false" => Fragment::Takes(1),
+            _ => Fragment::Fails,
+        },
+        "block" => match first {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Fragment::Takes(1),
+            _ => Fragment::Fails,
+        },
+        "expr" | "ty" | "path" => {
+            let count = match next {
+                None => rest.len(),
+                Some(TokenTree::Punct(punct)) if punct.as_char() == '$' => {
+                    return Fragment::Unknown
+                }
+                Some(next) => {
+                    let next = next.to_string();
+                    rest.iter()
+                        .position(|tree| {
+                            matches!(tree, TokenTree::Punct(_) | TokenTree::Ident(_))
+                                && tree.to_string() == next
+                        })
+                        .unwrap_or(rest.len())
+                }
+            };
+            let tokens: TokenStream = rest[..count].iter().cloned().collect();
+            let parsed = match kind {
+                "expr" => syn::parse2::<Expr>(tokens).is_ok(),
+                "ty" => syn::parse2::<syn::Type>(tokens).is_ok(),
+                _ => syn::parse2::<syn::Path>(tokens).is_ok(),
+            };
+            if parsed && count > 0 {
+                Fragment::Takes(count)
+            } else {
+                Fragment::Unknown
+            }
+        }
+        _ => Fragment::Unknown,
+    }
+}
+
+/// The arm's body with each `$name` replaced by what it captured. Every
+/// kind but `tt` and `ident` is opaque to a macro it is forwarded to, so
+/// it goes in as one group.
 fn transcribe(body: TokenStream, binds: &HashMap<String, Capture>) -> Option<TokenStream> {
+    let mut budget = MAX_TOKENS;
+    transcribe_in(body, binds, &mut budget)
+}
+
+fn transcribe_in(
+    body: TokenStream,
+    binds: &HashMap<String, Capture>,
+    budget: &mut usize,
+) -> Option<TokenStream> {
     let tokens: Vec<TokenTree> = body.into_iter().collect();
     let mut out = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
+        *budget = budget.checked_sub(1)?;
         match &tokens[at] {
             TokenTree::Punct(dollar) if dollar.as_char() == '$' => match tokens.get(at + 1) {
                 // `$crate::path` is `crate::path` inside the crate.
@@ -557,14 +872,14 @@ fn transcribe(body: TokenStream, binds: &HashMap<String, Capture>) -> Option<Tok
                 }
                 Some(TokenTree::Ident(name)) => {
                     let capture = binds.get(&name.to_string())?;
-                    if capture.expr && capture.tokens.len() > 1 {
-                        // Keeps `a + b` one operand, as the compiler does.
+                    *budget = budget.checked_sub(capture.tokens.len())?;
+                    if matches!(capture.kind.as_str(), "tt" | "ident") {
+                        out.extend(capture.tokens.iter().cloned());
+                    } else {
                         out.push(TokenTree::Group(Group::new(
                             Delimiter::None,
                             capture.tokens.iter().cloned().collect(),
                         )));
-                    } else {
-                        out.extend(capture.tokens.iter().cloned());
                     }
                     at += 2;
                 }
@@ -572,7 +887,10 @@ fn transcribe(body: TokenStream, binds: &HashMap<String, Capture>) -> Option<Tok
                 _ => return None,
             },
             TokenTree::Group(group) => {
-                let mut inner = Group::new(group.delimiter(), transcribe(group.stream(), binds)?);
+                let mut inner = Group::new(
+                    group.delimiter(),
+                    transcribe_in(group.stream(), binds, budget)?,
+                );
                 inner.set_span(group.span());
                 out.push(TokenTree::Group(inner));
                 at += 1;

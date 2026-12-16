@@ -603,8 +603,11 @@ statement the lint cannot pass needs a comment with a reason:
   resolves to static text: a literal, an `include_str!` file, a `concat!` or
   `format!` of static parts (literals, consts, calls of the crate's own
   `macro_rules!` macros), a const, or a `let` of one. The lint then checks the
-  joined statement and a `manual` comment on it is stale. A function call, a
-  field or a parameter in the text makes the site dynamic.
+  joined statement and a `manual` comment on it is stale. It fails closed: a
+  function call, a field or a parameter in the text, a name bound more than
+  once, a const reached by `Self::`, a type or an import, a macro arm it
+  cannot prove is the one Rust picks, a branch that binds a name, or more
+  than 32 texts makes the site dynamic.
 
 ### 9. Membership reads name their roles
 
