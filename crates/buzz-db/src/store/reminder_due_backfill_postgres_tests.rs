@@ -134,8 +134,12 @@ async fn backfill(store: &BackfillStore) {
     let definition = ReminderDueItems::new().expect("definition");
     let claim = started(store, &definition).await;
     let outcomes = run_batches(store, &definition, &claim).await;
+    // An empty source set starts in `validating`: there is no batch to run.
     assert!(
-        matches!(outcomes.last(), Some(BatchOutcome::ReachedBound { .. })),
+        matches!(
+            outcomes.last(),
+            Some(BatchOutcome::ReachedBound { .. } | BatchOutcome::NeedsValidation)
+        ),
         "{outcomes:?}"
     );
     complete(store, &definition, &claim).await;
@@ -727,8 +731,9 @@ async fn readiness_needs_a_completed_backfill_and_no_unqueued_reminder() {
     assert!(readiness.is_ready());
 
     // An old relay stores another after completion: not ready again.
-    store(&db, community, None, "after", Some(now + 60)).await;
-    drop_items(&pool, community).await;
+    let late = self::community(&pool).await;
+    store(&db, late, None, "after", Some(now + 60)).await;
+    drop_items(&pool, late).await;
     let readiness = db
         .reminder_due_backfill_readiness(Scope::Fleet)
         .await
