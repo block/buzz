@@ -149,7 +149,7 @@ pub trait AnyBackfill: Send + Sync + 'static {
         tx: Transaction<'static, Postgres>,
         limits: &'a ExecutionLimits,
         request: &'a OperatorRequest,
-    ) -> BoxFuture<'a, Result<(Transaction<'static, Postgres>, Audited<Control>)>>;
+    ) -> BoxFuture<'a, Result<super::TransactionStart>>;
 
     /// `validate`: diagnostic validation, audited for `request`. See
     /// [`BackfillStore::check`].
@@ -209,7 +209,7 @@ impl<B: Backfill> AnyBackfill for B {
         tx: Transaction<'static, Postgres>,
         limits: &'a ExecutionLimits,
         request: &'a OperatorRequest,
-    ) -> BoxFuture<'a, Result<(Transaction<'static, Postgres>, Audited<Control>)>> {
+    ) -> BoxFuture<'a, Result<super::TransactionStart>> {
         Box::pin(store.start_in_transaction(tx, self, limits, request))
     }
 

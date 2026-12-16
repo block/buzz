@@ -439,16 +439,19 @@ impl BackfillStore {
     /// An operator `start` of `definition` on `tx`, which the caller commits
     /// with other work (an operator command's receipt). Nothing commits here:
     /// a request ID another action or actor used answers
-    /// [`Audited::RequestReused`] with its audit row staged on `tx`, and a
-    /// capture that times out is an error with the transaction gone. The
-    /// batch time limits set for the capture are reset before returning.
+    /// [`Audited::RequestReused`] with its audit row staged on `tx`. A
+    /// capture that times out takes `tx` with it and answers
+    /// [`TransactionStart::TimedOut`]: the caller records the attempt with
+    /// [`Self::record_start_timeout_in_transaction`] on a fresh transaction,
+    /// as a direct start does. The batch time limits set for the capture are
+    /// reset before returning.
     pub async fn start_in_transaction<B: Backfill>(
         &self,
         mut tx: Transaction<'static, Postgres>,
         definition: &B,
         limits: &ExecutionLimits,
         request: &OperatorRequest,
-    ) -> Result<(Transaction<'static, Postgres>, Audited<Control>)> {
+    ) -> Result<TransactionStart> {
         let id = definition.id();
         let action = OperatorAction::Start;
         operator::lock_request(&mut tx, request).await?;
@@ -462,19 +465,44 @@ impl BackfillStore {
                     operator::append_outcome(&mut tx, request, action, id, prior, &control).await?;
                     Audited::Fresh(control)
                 }
-                Started::TimedOut(_) => {
-                    return Err(DbError::InvalidData(
-                        "backfill bound capture exceeded its time bound".to_owned(),
-                    ))
+                Started::TimedOut(current) => {
+                    return Ok(TransactionStart::TimedOut(Box::new(current)))
                 }
             },
         };
-        sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
-            .execute(&mut *tx)
-            .await?;
+        reset_timeouts(&mut tx).await?;
+        Ok(TransactionStart::Settled(tx, audited))
+    }
+
+    /// Record a [`TransactionStart::TimedOut`] start attempt on `tx`, a
+    /// fresh transaction the caller commits with its own work: the same
+    /// bounded retry and failure accounting as a direct start's timeout,
+    /// fenced to `current`'s row and generation. A use of the request ID
+    /// that committed meanwhile answers instead.
+    pub async fn record_start_timeout_in_transaction(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+        current: &BackfillRecord,
+        limits: &ExecutionLimits,
+        request: &OperatorRequest,
+    ) -> Result<(Transaction<'static, Postgres>, Audited<Control>)> {
+        let id = &current.id;
+        let action = OperatorAction::Start;
+        operator::lock_request(&mut tx, request).await?;
+        set_batch_timeouts(&mut tx, limits).await?;
+        lock_row(&mut tx, id).await?;
+        let audited = match self.admit_open(&mut tx, request, action, id).await? {
+            Some(done) => done,
+            None => {
+                let error = StepError::retryable("bound capture exceeded its time bound");
+                let failed =
+                    record_start_failure(&mut tx, current, &error, &limits.retry, true).await?;
+                let prior = Some(current.state);
+                operator::append_outcome(&mut tx, request, action, id, prior, &failed).await?;
+                Audited::Fresh(failed)
+            }
+        };
+        reset_timeouts(&mut tx).await?;
         Ok((tx, audited))
     }
 
@@ -1049,6 +1077,18 @@ async fn set_statement_timeout(conn: &mut PgConnection, timeout: Duration) -> Re
 /// Take the row lock for `id` (a no-op when the row is missing). Every
 /// worker write takes it before its guarded statement, so that statement
 /// reads `clock_timestamp()` after any lock wait.
+/// Return `tx`'s statement and lock timeouts to the defaults after a
+/// bounded capture, for the caller's work that commits with it.
+async fn reset_timeouts(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
+    sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
     sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE")
         .bind(id.as_str())
@@ -1058,6 +1098,16 @@ async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
 }
 
 /// Where a start stands after its bound capture.
+/// What [`BackfillStore::start_in_transaction`] left the caller.
+pub enum TransactionStart {
+    /// Settled on the transaction, to commit with the caller's work.
+    Settled(Transaction<'static, Postgres>, Audited<Control>),
+    /// The capture timed out and its transaction is gone. Carries the row
+    /// as read before the capture, for
+    /// [`BackfillStore::record_start_timeout_in_transaction`].
+    TimedOut(Box<BackfillRecord>),
+}
+
 enum Started {
     /// Settle `control` (prior state, outcome) on the transaction.
     Settle(
