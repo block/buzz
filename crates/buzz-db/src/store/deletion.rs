@@ -78,10 +78,11 @@ pub const CONTROL_PLANE_TABLES: &[&str] = &[
 /// `$1`. Rows go child before parent: outbox rows before their actions, and
 /// both before `moderation_reports`.
 ///
-/// `relay_admin_outbox` is retired: nothing reads or writes it, and a later
-/// release drops it. Every use of this list goes through
-/// [`live_relay_admin_tables_on`], which leaves out a table that no longer
-/// exists, so deletion works on either side of the drop.
+/// `relay_admin_outbox` is retired: only the requeue that moves its pending
+/// rows to the generic outbox touches it, and a later release drops it. Every
+/// use of this list goes through [`live_relay_admin_tables_on`], which leaves
+/// out a table in [`OPTIONAL_RELAY_ADMIN_TABLES`] that no longer exists, so
+/// deletion works on either side of the drop.
 pub const RELAY_ADMIN_TABLES: &[(&str, &str)] = &[
     (
         "relay_admin_outbox",
@@ -89,6 +90,10 @@ pub const RELAY_ADMIN_TABLES: &[(&str, &str)] = &[
     ),
     ("relay_admin_actions", "report_community_id = $1"),
 ];
+
+/// The [`RELAY_ADMIN_TABLES`] a release may have dropped. Deletion skips one
+/// that is gone and fails on any other missing table.
+const OPTIONAL_RELAY_ADMIN_TABLES: &[&str] = &["relay_admin_outbox"];
 
 /// Most rows one PostgreSQL purge transaction deletes or updates.
 ///
@@ -1432,27 +1437,50 @@ impl DeletionStore {
                 .await?
                 .known
         };
-        let relay_admin_tables = {
-            let mut conn = self.pool.acquire().await?;
-            live_relay_admin_tables_on(&mut conn).await?
-        };
         let mut row_counts = BTreeMap::new();
         for table in &live_tables {
             let sql = format!("SELECT count(*)::BIGINT FROM {table} WHERE community_id = $1");
             row_counts.insert(table.clone(), self.count_tenant_rows(sql, community).await?);
         }
-        for (table, predicate) in relay_admin_tables {
-            let sql = format!("SELECT count(*)::BIGINT FROM {table} WHERE {predicate}");
-            row_counts.insert(
-                (*table).to_owned(),
-                self.count_tenant_rows(sql, community).await?,
-            );
+        for (table, _) in RELAY_ADMIN_TABLES {
+            if let Some(count) = self.count_relay_admin_rows(table, community).await? {
+                row_counts.insert((*table).to_owned(), count);
+            }
         }
         Ok(SchemaManifest {
             scoped_tables: live_tables.into_iter().collect(),
             row_counts,
             fenced_tables: Vec::new(),
         })
+    }
+
+    /// The count of one [`RELAY_ADMIN_TABLES`] table's rows for `community`,
+    /// or `None` when the table is optional and gone.
+    ///
+    /// The table's presence and its count are read in one transaction under
+    /// the shared schema/destruction lock, so a migration cannot drop the
+    /// table between the two.
+    async fn count_relay_admin_rows(
+        &self,
+        table: &str,
+        community: CommunityId,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        lift_statement_timeout(&mut tx).await?;
+        lock_schema_destruction_shared(&mut tx).await?;
+        let live = live_relay_admin_tables_on(&mut tx).await?;
+        let Some((table, predicate)) = live.into_iter().find(|(name, _)| *name == table) else {
+            return Ok(None);
+        };
+        // scope-lint: manual: the relay-admin predicate binds $1 to the community
+        let count = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*)::BIGINT FROM {table} WHERE {predicate}"
+        )))
+        .bind(community.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        Ok(Some(count))
     }
 
     /// One inventory count, in its own read-only transaction.
@@ -4122,6 +4150,10 @@ async fn live_pending_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static 
 
 /// The [`RELAY_ADMIN_TABLES`] that exist, in list order. Call under the shared
 /// schema/destruction lock so the answer holds until the transaction ends.
+///
+/// Only a table in [`OPTIONAL_RELAY_ADMIN_TABLES`] may be missing; any other
+/// missing table fails closed, so a deletion cannot report success over a
+/// table it never looked at.
 async fn live_relay_admin_tables_on(
     conn: &mut PgConnection,
 ) -> Result<Vec<(&'static str, &'static str)>> {
@@ -4139,11 +4171,17 @@ async fn live_relay_admin_tables_on(
     .bind(&names)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(RELAY_ADMIN_TABLES
-        .iter()
-        .copied()
-        .filter(|(table, _)| live.iter().any(|name| name == table))
-        .collect())
+    let mut tables = Vec::with_capacity(RELAY_ADMIN_TABLES.len());
+    for (table, predicate) in RELAY_ADMIN_TABLES {
+        if live.iter().any(|name| name == table) {
+            tables.push((*table, *predicate));
+        } else if !OPTIONAL_RELAY_ADMIN_TABLES.contains(table) {
+            return Err(DbError::DeletionSafety(format!(
+                "required staff-action table {table} is missing"
+            )));
+        }
+    }
+    Ok(tables)
 }
 
 async fn live_scoped_tables_on(conn: &mut PgConnection) -> Result<BTreeSet<String>> {
@@ -12766,6 +12804,132 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .verify_postgres_logically_deleted(&token)
             .await
             .expect("verify without the table");
+    }
+
+    /// Only the retired outbox may be missing. With `relay_admin_actions`
+    /// gone too, inventory and logical verification fail instead of
+    /// reporting success over staff actions they never looked at.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn relay_admin_actions_stays_required_when_the_outbox_is_dropped() {
+        let (db, store, _scratch) = scratch_store("deletion_actions_required").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        seed_relay_admin_rows(&db, *request.community_id.as_uuid()).await;
+        sqlx::query("DROP TABLE relay_admin_outbox")
+            .execute(&db.pool)
+            .await
+            .expect("drop the retired outbox");
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        store.purge_postgres(&token).await.expect("purge");
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+
+        sqlx::query("ALTER TABLE relay_admin_actions RENAME TO relay_admin_actions_moved")
+            .execute(&db.pool)
+            .await
+            .expect("rename the staff-action table");
+
+        let verify = store.verify_postgres_logically_deleted(&token).await;
+        assert!(
+            matches!(&verify, Err(DbError::DeletionSafety(message)) if message.contains("relay_admin_actions")),
+            "verification must fail closed: {verify:?}"
+        );
+        let inventory = store.inventory_schema(request.community_id).await;
+        assert!(
+            matches!(&inventory, Err(DbError::DeletionSafety(message)) if message.contains("relay_admin_actions")),
+            "inventory must fail closed: {inventory:?}"
+        );
+    }
+
+    /// A migration that drops the outbox while an inventory is waiting for
+    /// the schema lock cannot make the count fail: presence and count are
+    /// read under one shared lock.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn inventory_survives_a_drop_that_lands_before_its_count() {
+        let (db, store, scratch) = scratch_store("deletion_inventory_drop").await;
+        let (request, _inventory) = inventoried_request(&db, &store).await;
+        seed_relay_admin_rows(&db, *request.community_id.as_uuid()).await;
+
+        let mut migration = db.pool.begin().await.expect("begin the migration");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
+            .execute(&mut *migration)
+            .await
+            .expect("take the schema lock");
+        sqlx::query("DROP TABLE relay_admin_outbox")
+            .execute(&mut *migration)
+            .await
+            .expect("drop the retired outbox");
+
+        let name = format!("inventory-drop-{}", Uuid::new_v4().simple());
+        let pool = crate::test_support::named_pool_on(scratch.url(), &name).await;
+        let inventory_store = Db::from_pool(pool).deletion_store();
+        let community = request.community_id;
+        let inventory =
+            tokio::spawn(async move { inventory_store.inventory_schema(community).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
+        migration.commit().await.expect("commit the drop");
+
+        let manifest = tokio::time::timeout(Duration::from_secs(15), inventory)
+            .await
+            .expect("inventory finishes")
+            .expect("join inventory")
+            .expect("inventory after the drop");
+        assert!(!manifest.row_counts.contains_key("relay_admin_outbox"));
+        assert_eq!(manifest.row_counts.get("relay_admin_actions"), Some(&2));
+    }
+
+    /// A drop between the purge's table check and the outbox batch fails that
+    /// attempt; the retry checks again, skips the table and finishes.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_retries_after_a_drop_lands_between_check_and_batch() {
+        let (db, store, scratch) = scratch_store("deletion_purge_drop").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        seed_relay_admin_rows(&db, *request.community_id.as_uuid()).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+
+        let mut migration = db.pool.begin().await.expect("begin the migration");
+        sqlx::query("LOCK TABLE relay_admin_outbox IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *migration)
+            .await
+            .expect("lock the retired outbox");
+
+        let name = format!("purge-drop-{}", Uuid::new_v4().simple());
+        let pool = crate::test_support::named_pool_on(scratch.url(), &name).await;
+        let purge_store = Db::from_pool(pool).deletion_store();
+        let purge_token = token.clone();
+        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
+        crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
+        sqlx::query("DROP TABLE relay_admin_outbox")
+            .execute(&mut *migration)
+            .await
+            .expect("drop the retired outbox");
+        migration.commit().await.expect("commit the drop");
+
+        let first = tokio::time::timeout(Duration::from_secs(15), purge)
+            .await
+            .expect("the purge attempt ends")
+            .expect("join purge");
+        assert!(first.is_err(), "the batch on the dropped table fails");
+
+        let deleted = store
+            .purge_postgres(&token)
+            .await
+            .expect("the retry skips the dropped table");
+        assert!(!deleted.contains_key("relay_admin_outbox"));
+        assert_eq!(deleted.get("relay_admin_actions"), Some(&2));
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify after the retry");
     }
 
     /// A database bootstrapped from `schema/schema.sql` (the pgschema

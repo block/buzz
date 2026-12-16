@@ -111,6 +111,8 @@ pub mod reaction;
 pub mod read_state;
 /// HTTP report-resolution enforcement state machine persistence.
 pub mod relay_admin_actions;
+/// Move of pending retired `relay_admin_outbox` rows into the generic outbox.
+pub mod relay_admin_requeue;
 /// Use-limited relay invite persistence (v2 opaque tokens).
 pub mod relay_invite;
 /// Relay-level membership persistence (NIP-43).
