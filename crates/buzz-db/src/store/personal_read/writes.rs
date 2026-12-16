@@ -254,6 +254,32 @@ async fn valid_target(
     Ok(true)
 }
 
+/// Whether the intent unfollows a thread in a DM. An unfollow is stored as a
+/// mute, and a DM always gets through: NIP-RS says an unfollow does not
+/// suppress DMs. Checked after access, so it tells no one without access that
+/// a channel is a DM.
+async fn unfollows_a_dm(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    intent: &ReadIntent,
+) -> Result<bool> {
+    let ReadIntent::SetFollow {
+        target,
+        follow: Follow::Unfollowed,
+    } = intent
+    else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT channel_type::text = 'dm' FROM channels WHERE community_id=$1 AND id=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(target.channel_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or(false))
+}
+
 /// What an applied intent does to the context's row.
 enum Change<'a> {
     /// Advance through a message and clear a manual unread.
@@ -268,6 +294,13 @@ enum Change<'a> {
 /// Write the person's row for a context, stamped with their counter. A read
 /// position only advances: the anchor follows the greatest arrival, and an
 /// equal arrival keeps the existing anchor.
+///
+/// A follow fills a missing engagement time with the epoch and keeps a real
+/// one. A relay older than follows computes a thread's unread from
+/// `engaged_at` alone, and a NULL there makes that unread NULL, which fails its
+/// whole read; the epoch makes it false. This relay ignores `engaged_at` for a
+/// followed thread, and the epoch is past every horizon, so nothing else reads
+/// it differently from NULL.
 async fn write(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -283,8 +316,9 @@ async fn write(
     sqlx::query(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
-            marked_unread, state, seq)
-         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9)
+            marked_unread, state, seq, engaged_at)
+         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9,
+            CASE WHEN $8 = 'followed' THEN 'epoch'::timestamptz END)
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
          SET through_message_id=CASE
                 WHEN EXCLUDED.through_timestamp > COALESCE(f.through_timestamp,'-infinity')
@@ -292,6 +326,7 @@ async fn write(
             through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
+            engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
             seq=EXCLUDED.seq",
     )
     .bind(account.community.as_uuid())
@@ -491,6 +526,9 @@ async fn apply_one(
     };
     if !valid_target(tx.conn(), account, context).await? {
         return Ok(IntentOutcome::Blocked);
+    }
+    if unfollows_a_dm(tx.conn(), account.community, intent).await? {
+        return Ok(IntentOutcome::Invalid);
     }
     let change = match &operands.op {
         Op::At(at) => return at_message(tx, account, context, at).await,

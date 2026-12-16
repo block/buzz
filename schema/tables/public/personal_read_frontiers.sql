@@ -15,7 +15,8 @@ CREATE TABLE personal_read_frontiers (
     -- personal_read_accounts.seq at the actor's last write to this row.
     seq BIGINT NOT NULL DEFAULT 0,
     -- When the actor last posted here, was replied to or was tagged. A thread
-    -- in the default state goes quiet 30 days after it.
+    -- in the default state goes quiet 30 days after it. The epoch: followed
+    -- with no engagement (set_follow), so an older relay's unread is not NULL.
     engaged_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor, channel_id, root_id)
 );

@@ -60,7 +60,8 @@ pub enum Follow {
     /// Listed and unread on any reply that earns attention, with no 30-day
     /// engagement window.
     Followed,
-    /// Never unread; mentions are still counted. Stored as `muted`.
+    /// Never unread; mentions are still counted. Stored as `muted`. `invalid`
+    /// on a DM thread, since an unfollow never silences a DM.
     Unfollowed,
     /// Back to the default: listed and unread while the person is part of it.
     Auto,
@@ -134,7 +135,8 @@ pub enum ReadIntent {
         /// The new state.
         state: ReadState,
     },
-    /// Follow, unfollow or reset a thread. A channel target is `invalid`.
+    /// Follow, unfollow or reset a thread. A channel target is `invalid`, and
+    /// so is an unfollow of a DM thread.
     /// Advertised as the `thread_follow` feature.
     SetFollow {
         /// Canonical thread; `root_id` is required.

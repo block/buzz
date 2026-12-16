@@ -980,6 +980,48 @@ async fn accessory_set_follow_round_trip() {
     assert!(row.get("follow").is_none(), "{page}");
 }
 
+/// In a DM an unfollow is `invalid` over the wire: it would be stored as a
+/// mute, and an unfollow never silences a DM. A follow is still applied.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_set_follow_refuses_a_dm_unfollow() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    let db = &f.state.db;
+    let dm = db
+        .create_channel(
+            Scope::Home(f.community),
+            "a dm",
+            buzz_db::channel::ChannelType::Dm,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &f.actor.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let asked = EventBuilder::new(Kind::Custom(9), "a question")
+        .tag(Tag::parse(["h", &dm.to_string()]).unwrap())
+        .sign_with_keys(&f.actor)
+        .unwrap();
+    db.insert_event(Scope::Channel(f.community, dm), &asked)
+        .await
+        .unwrap();
+    let target = json!({"channel_id": dm, "root_id": asked.id.to_hex()});
+    let result = f
+        .write(json!([
+            {"type":"set_follow","target":target,"follow":"unfollowed"},
+            {"type":"set_follow","target":target,"follow":"followed"},
+        ]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"invalid"},{"status":"applied"}]),
+        "{result}"
+    );
+}
+
 /// Pages continue from `next`, a `since` read returns what changed after its
 /// marker, and the mention feed pages and narrows to unread, all through the
 /// signed HTTP routes.

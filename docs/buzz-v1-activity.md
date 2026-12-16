@@ -280,13 +280,26 @@ client that reads it.
   own synced preferences moves them here once: one `set_state` per muted
   conversation (100 per request), then stops writing them there.
 - **Follow through this API**, where the relay lists `buzz-v1-thread-follow`
-  in NIP-11 `supported_extensions`. The same move, once: one `set_follow` per
-  followed or unfollowed thread, then stop writing them to the client's own
-  synced follows. Following a thread you have never read makes its earlier
-  replies unread ([Thread follows](#thread-follows)), so send a `mark_through`
-  with each moved follow, to the newest message of the thread the person has
-  seen, or moving every follow at once lights up every thread. A request holds
-  at most 100 intents, so pair them 50 threads to a request.
+  in NIP-11 `supported_extensions`. The same move, once, alongside the
+  carryover ([Moving over from NIP-RS](#moving-over-from-nip-rs)), in this
+  order:
+  1. One `set_follow` per followed or unfollowed thread, 100 to a request,
+     then stop writing follows to the client's own synced follows. These may
+     go before, between or after the `carry_unread` requests: a `set_follow`
+     leaves the carryover open. For a thread in a DM, send `auto` in place
+     of an unfollow: `unfollowed` is `invalid` there, because an unfollow
+     never silences a DM.
+  2. Wait until every `carry_unread` request has a known outcome for every
+     intent in it. The carryover's hold (its step 4) already holds every mark
+     until then.
+  3. Then one `mark_through` for each followed thread that was not carried,
+     to the newest message of that thread the client has. Following a thread
+     makes its earlier replies unread ([Thread follows](#thread-follows)),
+     and NIP-RS showed this one read, so the mark puts back what the person
+     saw; without it, moving every follow at once lights up every thread.
+     Never send one for a carried thread: it would clear the carried flag.
+     The first of these marks closes the carryover, which is why they wait
+     for step 2.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -345,7 +358,8 @@ The two keep independent read positions.
 - **`set_state`** sets `default` or `muted`. On a followed thread either one
   ends the follow.
 - **`set_follow`** (extension `buzz-v1-thread-follow`) sets a thread to `followed`,
-  `unfollowed` or `auto`. It is `invalid` on a channel target. See
+  `unfollowed` or `auto`. It is `invalid` on a channel target, and an
+  `unfollowed` is `invalid` on a thread in a DM. See
   [Thread follows](#thread-follows).
 
 ### Thread follows
@@ -356,7 +370,7 @@ its `state` column, so it needs no new table and no migration:
 | `follow` | Stored `state` | The thread |
 |---|---|---|
 | `followed` | `followed` | is listed, and unread when its newest reply is someone else's and after your read position, with no 30-day engagement window and whether or not you ever posted in it |
-| `unfollowed` | `muted` | is listed and never unread; a mention in it is still unread and counted |
+| `unfollowed` | `muted` | is listed and never unread; a mention in it is still unread and counted. `invalid` on a thread in a DM: NIP-RS says an unfollow does not suppress DMs |
 | `auto` | `default` | goes back to the engagement rule |
 
 Only `set_follow` writes `followed`, and rows report it as state `default`
@@ -365,9 +379,19 @@ state it does not know. The relay names this addition `buzz-v1-thread-follow`
 in NIP-11 `supported_extensions`, listed only where `/buzz/v1` is served; a
 client sends `set_follow` only when it is listed.
 
+A follow also gives the row an engagement time of the Unix epoch when it has
+none, and keeps a real one. A relay older than follows reads a thread's unread
+from its engagement time alone; with none, once someone else replies, that
+unread is NULL and the person's whole list fails to read. With the epoch it is
+false, so on an older relay, after a rollback or during a rolling deploy, a
+followed thread the person never took part in is listed and never unread, and
+one they took part in reads by the engagement rule. The epoch is past every
+horizon, so this relay reads it as it reads no engagement.
+
 A follow does not move your read position. Following a thread you have never
 read makes its earlier replies unread, back to the start of your account;
-send `mark_through` in the same batch if that is not what you want.
+send a `mark_through` after it if that is not what you want. While the NIP-RS
+carryover is open, that mark waits for it, as in the follow move above.
 
 Two choices here are defaults that wait on product answers (Open
 questions, below): that unfollowing is muting, not leaving the list; and that
@@ -595,9 +619,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
   one. For a person on more than 512 threads, an older thread whose row is
   stale (its write was lost, the row exists) stays stale until its next
   write, or a read that names it. A thread on the list only because it is
-  followed, muted or flagged unread has no engagement time and is checked
-  last. This is
-  the same loss as the lost-write limits above.
+  followed, muted or flagged unread has no recent engagement time (a follow's
+  is the epoch) and is checked last. This is the same loss as the lost-write
+  limits above.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
