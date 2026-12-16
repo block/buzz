@@ -8930,16 +8930,17 @@ mod postgres_tests {
         )
         .await;
 
-        // Inject a durable insert failure only in this per-test database. This
-        // exercises error propagation and retry state independently of the floor.
-        sqlx::raw_sql(
+        // Inject a durable insert failure for this test's community only, so
+        // tests that share the database are not affected. This exercises error
+        // propagation and retry state independently of the floor.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION reject_c3_system_message() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN IF NEW.kind = 40099 THEN \
+             BEGIN IF NEW.kind = 40099 AND NEW.community_id = '{community_id}' THEN \
              RAISE EXCEPTION 'injected system-message insert failure' USING ERRCODE = '23514'; \
              END IF; RETURN NEW; END $$; \
              CREATE TRIGGER reject_c3_system_message BEFORE INSERT ON events \
-             FOR EACH ROW EXECUTE FUNCTION reject_c3_system_message();",
-        )
+             FOR EACH ROW EXECUTE FUNCTION reject_c3_system_message();"
+        )))
         .execute(&pool)
         .await
         .expect("install isolated insert failure");
