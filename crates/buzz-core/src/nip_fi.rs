@@ -1,4 +1,10 @@
-//! Shared NIP-FI mode and deterministic community rollout policy.
+//! Shared NIP-FI protocol constants, mode and deterministic community rollout policy.
+
+/// Reserved namespace for community allowlist issuers.
+pub const VIRTUAL_ISSUER_PREFIX: &str = "urn:buzz:nip-fi:allowlist:";
+
+/// Maximum clock difference for an allowlist command, including its replay receipt.
+pub const MAX_COMMAND_AGE_SECONDS: u64 = 120;
 
 /// Variant names are stable contract values; do not rename without a
 /// `VERIFIER_CONTRACT_VERSION` bump. The default is `Off`, so a `Db` built

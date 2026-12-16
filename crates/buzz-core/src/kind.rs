@@ -84,6 +84,8 @@ pub const KIND_NOSTR_IDENTITY_BINDING: u32 = 24243;
 pub const KIND_OPERATOR_LISTENER_REGISTRATION: u32 = 24245;
 /// NIP-98: HTTP auth event (used in nip98.rs, not stored).
 pub const KIND_HTTP_AUTH: u32 = 27235;
+/// Ephemeral NIP-FI virtual issuer evidence.
+pub const KIND_NIP_FI_ASSERTION: u32 = 27236;
 
 // NEW: Buzz command kinds (Pure Nostr plan)
 /// Agent metadata + owner reference (replaceable, agent-authored).
@@ -850,6 +852,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_PAIRING,
     KIND_AGENT_OBSERVER_FRAME,
     KIND_HTTP_AUTH,
+    KIND_NIP_FI_ASSERTION,
     KIND_STREAM_MESSAGE,
     KIND_STREAM_MESSAGE_V2,
     KIND_STREAM_MESSAGE_EDIT,

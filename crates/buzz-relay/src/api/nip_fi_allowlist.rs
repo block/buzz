@@ -18,12 +18,12 @@ use serde_json::{json, Value};
 
 use crate::access::{AccessSlot, AuthMethod, AuthReason, AuthResult};
 use crate::state::AppState;
+use buzz_core::nip_fi::MAX_COMMAND_AGE_SECONDS;
 
 use super::{api_error, bridge};
 
 /// Bootstrap surface, authenticated independently of an ordinary FI session.
 pub(crate) const PATH: &str = "/api/nip-fi/allowlist";
-const MAX_COMMAND_AGE_SECONDS: u64 = 120;
 
 type Error = (StatusCode, Json<Value>);
 

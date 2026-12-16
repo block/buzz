@@ -1820,9 +1820,8 @@ impl Db {
     /// with the generation captured at acceptance. Returns how many were
     /// cancelled and whether none remain.
     ///
-    /// Grants change only when a reconcile commits, and acceptance checks the
-    /// grant inside its own transaction, so a caller that has drained once at
-    /// a policy version need not sweep again until the version changes.
+    /// The release worker sweeps a bounded number of batches each pass. Grants
+    /// can change independently of the policy version.
     #[datastore_span(name = "cancel_ungranted_schedules", system = "postgresql")]
     pub async fn cancel_ungranted_schedules(&self, now: i64, limit: i64) -> Result<(u64, bool)> {
         let mut conn =

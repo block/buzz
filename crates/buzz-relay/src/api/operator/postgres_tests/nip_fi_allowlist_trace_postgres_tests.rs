@@ -1,18 +1,9 @@
 mod postgres_tests {
     use super::super::*;
-    use buzz_conformance::nip_fi::{
-        check_fi_trace, Expect, FiAction, FiRole, FiStep, FiTracer, FiVerdict,
-    };
+    use buzz_conformance::nip_fi::{check_fi_trace, Expect, FiAction, FiRole, FiStep, FiVerdict};
     use buzz_core::kind::{KIND_NIP_FI_ALLOWLIST_ADD, KIND_NIP_FI_ALLOWLIST_REMOVE};
 
-    #[derive(Default)]
-    struct VecFiTracer(Mutex<Vec<FiStep>>);
-
-    impl FiTracer for VecFiTracer {
-        fn record(&self, step: FiStep) {
-            self.0.lock().expect("trace").push(step);
-        }
-    }
+    use crate::conformance::nip_fi::VecFiTracer;
 
     struct Fixture {
         state: Arc<AppState>,

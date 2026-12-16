@@ -22,68 +22,24 @@ use reqwest::{Method, StatusCode};
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::net::TcpStream;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, protocol::frame::coding::CloseCode, Error, Message},
-    MaybeTlsStream, WebSocketStream,
 };
 
-use super::{RelayProcess, VALID_RELAY_PRIVATE_KEY};
+use super::{
+    nip_fi_harness::*,
+    postgres_tests::{reserve_closed_port, wait_for_readiness_with_timeout},
+    RelayProcess, VALID_RELAY_PRIVATE_KEY,
+};
 
 const ALPHA: &str = "jwt-alpha.example.org";
 const BETA: &str = "jwt-beta.example.org";
 const MIXED: &str = "jwt-mixed.example.org";
-const OPERATOR: &str = "operator.example.org";
-const OPERATOR_PATH: &str = "/operator/communities/nip-fi-allowlist";
-const COMMUNITY_PATH: &str = "/api/nip-fi/allowlist";
-const ADD_KIND: u16 = 9037;
-const REMOVE_KIND: u16 = 9038;
 const CMD_AUD: &str = "https://jwt-cmd.example.org";
 const ISSUER: &str = "https://idp.example.org";
 const CMD_PRINCIPAL: &str = "disconnect-admin@idp.example.org";
 const KID: &str = "local-es256-1";
-const TIMEOUT: Duration = Duration::from_secs(5);
-const EVIDENCE_HEADER: &str = "nostr-federated-identity";
-const DENIED_NOTICE: &str = "restricted: authorization denied";
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-fn reserve_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral local_addr")
-        .port()
-}
-
-fn wait_for_ready(process: &mut RelayProcess, health_port: u16) -> String {
-    use std::io::{Read, Write};
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut last = String::from("no response");
-    while std::time::Instant::now() < deadline {
-        if let Some(status) = process.try_wait() {
-            return format!("process exited early: {status}");
-        }
-        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", health_port)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.write_all(
-                b"GET /_readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            );
-            let mut buf = Vec::new();
-            let _ = stream.read_to_end(&mut buf);
-            let text = String::from_utf8_lossy(&buf).into_owned();
-            if text.starts_with("HTTP/1.1 200") {
-                return text;
-            }
-            if !text.is_empty() {
-                last = text;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    last
-}
 
 struct LocalJwksIssuer {
     encoding_key: EncodingKey,
@@ -289,10 +245,10 @@ impl LiveRelay {
     fn start(issuer_env: &str, communities_env: &str) -> Self {
         let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
         let redis_url = std::env::var("REDIS_URL").expect("test Redis URL");
-        let health_port = reserve_port();
+        let health_port = reserve_closed_port();
         let health = health_port.to_string();
-        let metrics = reserve_port().to_string();
-        let addr = format!("127.0.0.1:{}", reserve_port());
+        let metrics = reserve_closed_port().to_string();
+        let addr = format!("127.0.0.1:{}", reserve_closed_port());
         let operator = Keys::generate();
         let operator_key = operator.public_key().to_hex();
         let operator_origin = format!("http://{OPERATOR}");
@@ -315,7 +271,8 @@ impl LiveRelay {
             ("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "600"),
         ];
         let mut process = RelayProcess::spawn(&env);
-        let readiness = wait_for_ready(&mut process, health_port);
+        let readiness =
+            wait_for_readiness_with_timeout(&mut process, health_port, Duration::from_secs(20));
         if !readiness.starts_with("HTTP/1.1 200") {
             let output = match process.try_wait() {
                 Some(status) => process.collect(status),
@@ -382,7 +339,7 @@ impl LiveRelay {
         .await
     }
 
-    async fn set_allowlist_enabled(&self, community: &SeededCommunity, enabled: bool) {
+    async fn set_allowlist_enabled(&self, community: &Community, enabled: bool) {
         let (status, body) = self
             .http_post(
                 OPERATOR,
@@ -405,7 +362,7 @@ impl LiveRelay {
         );
     }
 
-    async fn edit_allowlist_key(&self, community: &SeededCommunity, kind: u16, target: &Keys) {
+    async fn edit_allowlist_key(&self, community: &Community, kind: u16, target: &Keys) {
         let event = EventBuilder::new(Kind::Custom(kind), "")
             .tags([
                 Tag::public_key(target.public_key()),
@@ -475,7 +432,7 @@ impl LiveRelay {
             Err(Error::Http(resp)) => return Err(resp.status()),
             Err(err) => panic!("WS connect failed: {err}"),
         };
-        let challenge = next_ws_frame(&mut socket, |f| f[0] == "AUTH").await;
+        let challenge = ws_frame(&mut socket, |f| f[0] == "AUTH").await;
         let auth = EventBuilder::auth(
             challenge[1].as_str().expect("NIP-42 challenge"),
             format!("ws://{host}").parse().unwrap(),
@@ -483,8 +440,8 @@ impl LiveRelay {
         .sign_with_keys(keys)
         .expect("sign NIP-42");
         let id = auth.id.to_hex();
-        send_ws(&mut socket, json!(["AUTH", auth])).await;
-        let outcome = next_ws_frame(&mut socket, |f| {
+        send(&mut socket, json!(["AUTH", auth])).await;
+        let outcome = ws_frame(&mut socket, |f| {
             (f[0] == "OK" && f[1] == id) || (f[0] == "NOTICE" && f[1] == DENIED_NOTICE)
         })
         .await;
@@ -492,35 +449,9 @@ impl LiveRelay {
     }
 }
 
-async fn send_ws(socket: &mut Socket, frame: Value) {
-    tokio::time::timeout(TIMEOUT, socket.send(Message::text(frame.to_string())))
-        .await
-        .expect("WS send deadline")
-        .expect("WS send");
-}
-
-async fn next_ws_frame(socket: &mut Socket, matches: impl Fn(&Value) -> bool) -> Value {
-    tokio::time::timeout(TIMEOUT, async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let frame: Value = serde_json::from_str(&text).expect("WS JSON frame");
-                    if matches(&frame) {
-                        return frame;
-                    }
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                other => panic!("expected matching WS frame, got {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("WS frame deadline")
-}
-
 async fn assert_ws_eose(socket: &mut Socket, sub_id: &str) {
-    send_ws(socket, json!(["REQ", sub_id, {"kinds": [0], "limit": 1}])).await;
-    let eose = next_ws_frame(socket, |f| f[0] == "EOSE" && f[1] == sub_id).await;
+    send(socket, json!(["REQ", sub_id, {"kinds": [0], "limit": 1}])).await;
+    let eose = ws_frame(socket, |f| f[0] == "EOSE" && f[1] == sub_id).await;
     assert_eq!(eose[0], "EOSE");
 }
 
@@ -539,39 +470,6 @@ async fn assert_ws_closed_policy(socket: &mut Socket, label: &str) {
         matches!(frame, Some(Ok(Message::Close(Some(ref cf)))) if cf.code == CloseCode::Policy),
         "{label}: expected Close(Policy), got {frame:?}"
     );
-}
-
-struct SeededCommunity {
-    host: &'static str,
-    id: buzz_core::CommunityId,
-    owner: Keys,
-}
-
-async fn seed_community(host: &'static str) -> SeededCommunity {
-    let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
-    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
-    let owner = Keys::generate();
-    let relay_keys = Keys::parse(VALID_RELAY_PRIVATE_KEY).unwrap();
-    let result = db
-        .create_community_with_owner_and_nip_fi_policy(
-            buzz_db::Scope::Fleet,
-            host,
-            &owner.public_key().to_hex(),
-            &[],
-            false,
-            false,
-            &relay_keys,
-        )
-        .await
-        .expect("seed test community");
-    let buzz_db::CreateCommunityWithOwnerResult::Created(community) = result.outcome else {
-        panic!("fixture could not provision {host}");
-    };
-    SeededCommunity {
-        host,
-        id: community.id,
-        owner,
-    }
 }
 
 async fn assert_ws_fenced_after_virtual_removal(socket: &mut Socket, sub_id: &str, label: &str) {
@@ -613,8 +511,8 @@ async fn assert_ws_fenced_after_virtual_removal(socket: &mut Socket, sub_id: &st
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing_and_disconnect() {
-    let _ = seed_community(ALPHA).await;
-    let _ = seed_community(BETA).await;
+    let _ = seed(ALPHA, false).await;
+    let _ = seed(BETA, false).await;
 
     let issuer = LocalJwksIssuer::start().await;
     let communities_env = json!([{
@@ -772,7 +670,7 @@ async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing
 #[ignore = "requires PostgreSQL"]
 async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person_and_agent_sockets_survive(
 ) {
-    let mixed = seed_community(MIXED).await;
+    let mixed = seed(MIXED, false).await;
     let mixed_aud = format!("https://{MIXED}");
 
     let issuer = LocalJwksIssuer::start().await;
@@ -792,7 +690,7 @@ async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person
 
     // 1. Operator enables virtual allowlist on MIXED and community owner grants `principal`.
     relay.set_allowlist_enabled(&mixed, true).await;
-    relay.edit_allowlist_key(&mixed, ADD_KIND, &principal).await;
+    relay.edit_allowlist_key(&mixed, ADD, &principal).await;
 
     // 2. Open external JWT Person and Agent sockets (both reach EOSE).
     let person_bearer = format!(
@@ -858,9 +756,7 @@ async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person
     assert_ws_eose(&mut virtual_agent_ws, "virtual-agent-initial").await;
 
     // 4. Community owner removes `principal` from the virtual allowlist.
-    relay
-        .edit_allowlist_key(&mixed, REMOVE_KIND, &principal)
-        .await;
+    relay.edit_allowlist_key(&mixed, REMOVE, &principal).await;
 
     // 5. Both virtual sessions are fenced and subsequent virtual HTTP requests deny 403.
     assert_ws_fenced_after_virtual_removal(

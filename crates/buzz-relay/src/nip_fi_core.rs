@@ -327,7 +327,7 @@ pub(crate) fn presents_virtual_evidence(headers: &HeaderMap) -> bool {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|field| field.trim_start().split(' ').next() == Some("Nostr"))
+        .any(|field| field.trim_start().split(' ').next() == Some(buzz_auth::VIRTUAL_ISSUER_SCHEME))
 }
 
 impl<'a> From<&'a NipFiCommunities> for Communities<'a> {
@@ -607,7 +607,7 @@ pub(crate) fn extract_evidence(headers: &HeaderMap) -> Result<AttachedEvidence<'
     }
     match scheme {
         "Bearer" => Ok(AttachedEvidence::Jws(credential)),
-        "Nostr" => Ok(AttachedEvidence::Event(credential)),
+        buzz_auth::VIRTUAL_ISSUER_SCHEME => Ok(AttachedEvidence::Event(credential)),
         _ => Err(DenialClass::EvidenceRejected),
     }
 }

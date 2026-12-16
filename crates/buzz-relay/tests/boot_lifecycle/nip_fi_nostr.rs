@@ -8,17 +8,20 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::net::TcpStream;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, protocol::frame::coding::CloseCode, Error, Message},
-    MaybeTlsStream, WebSocketStream,
 };
 
 use super::{
+    nip_fi_harness::*,
     postgres_tests::{reserve_closed_port, wait_for_readiness},
     RelayProcess, VALID_RELAY_PRIVATE_KEY,
 };
+
+#[path = "nip_fi_nostr_fixtures.rs"]
+mod fixtures;
+use fixtures::*;
 
 #[path = "nip_fi_nostr_live_audio.rs"]
 mod live_audio_postgres_tests;
@@ -31,14 +34,7 @@ const A: &str = "alpha.example.org";
 const B: &str = "beta.example.org";
 const CLOSED: &str = "closed.example.org";
 const DISABLED: &str = "disabled.example.org";
-const OPERATOR: &str = "operator.example.org";
-const TIMEOUT: Duration = Duration::from_secs(5);
-const EVIDENCE_HEADER: &str = "nostr-federated-identity";
 const ASSERTION_KIND: u16 = 27236;
-const OPERATOR_PATH: &str = "/operator/communities/nip-fi-allowlist";
-const COMMUNITY_PATH: &str = "/api/nip-fi/allowlist";
-const ADD: u16 = 9037;
-const REMOVE: u16 = 9038;
 const VIRTUAL_ONLY: &[(&str, &str)] = &[
     ("BUZZ_NIP_FI_MODE", "enforce"),
     ("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database"),
@@ -46,16 +42,12 @@ const VIRTUAL_ONLY: &[(&str, &str)] = &[
     ("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "600"),
 ];
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     Evidence,
     Admission,
     Membership,
 }
-
-const DENIED_NOTICE: &str = "restricted: authorization denied";
 
 struct Relay {
     _process: RelayProcess,
@@ -394,32 +386,6 @@ fn tag<const N: usize>(parts: [&str; N]) -> Tag {
     Tag::parse(parts).unwrap()
 }
 
-async fn send(socket: &mut Socket, frame: Value) {
-    tokio::time::timeout(TIMEOUT, socket.send(Message::text(frame.to_string())))
-        .await
-        .expect("WebSocket send deadline")
-        .expect("WebSocket send");
-}
-
-async fn ws_frame(socket: &mut Socket, matches: impl Fn(&Value) -> bool) -> Value {
-    tokio::time::timeout(TIMEOUT, async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let frame: Value = serde_json::from_str(&text).unwrap();
-                    if matches(&frame) {
-                        return frame;
-                    }
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                other => panic!("expected a matching frame on the socket, got {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("deadline waiting for matching WebSocket frame")
-}
-
 // Use the documented wire format directly. A production encoder and decoder could
 // otherwise agree with each other while breaking clients that follow the NIP.
 fn assertion(keys: &Keys, host: &str, issued: u64, expires: u64, auth: Option<Tag>) -> Event {
@@ -480,39 +446,6 @@ fn edit_event_at(
 fn self_evidence(keys: &Keys, host: &str) -> [String; 1] {
     let now = Timestamp::now().as_secs();
     [carrier(&assertion(keys, host, now, now + 120, None))]
-}
-
-struct Community {
-    host: &'static str,
-    id: buzz_core::CommunityId,
-    owner: Keys,
-}
-
-async fn seed(host: &'static str, members_only: bool) -> Community {
-    let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
-    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
-    let owner = Keys::generate();
-    let relay_keys = Keys::parse(VALID_RELAY_PRIVATE_KEY).unwrap();
-    let result = db
-        .create_community_with_owner_and_nip_fi_policy(
-            buzz_db::Scope::Fleet,
-            host,
-            &owner.public_key().to_hex(),
-            &[],
-            false,
-            members_only,
-            &relay_keys,
-        )
-        .await
-        .unwrap();
-    let buzz_db::CreateCommunityWithOwnerResult::Created(community) = result.outcome else {
-        panic!("fixture could not provision {host}");
-    };
-    Community {
-        host,
-        id: community.id,
-        owner,
-    }
 }
 
 #[tokio::test]

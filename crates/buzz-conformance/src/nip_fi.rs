@@ -611,7 +611,6 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                         "CommunityBound: admitted where the allowlist is off".into(),
                     ));
                 }
-                let keys = lists.get(community).cloned().unwrap_or_default();
                 if *evidence != FiEvidence::Valid {
                     return Err(illegal(
                         i,
@@ -639,7 +638,10 @@ pub fn check_fi_trace(trace: &[FiStep], required: &[Expect]) -> Result<(), Trans
                     }
                     _ => {}
                 }
-                if !keys.contains(principal) {
+                if !lists
+                    .get(community)
+                    .is_some_and(|keys| keys.contains(principal))
+                {
                     let inv = if owner.is_some() {
                         "DelegationTrusted: owner"
                     } else {

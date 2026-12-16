@@ -129,7 +129,7 @@ pub const MANAGEMENT_ONLY: &[i32] = &[9037, 9038];
 
 /// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
 pub const NOT_STORED: &[i32] = &[
-    20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 28936,
+    20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24810, 27235, 27236, 28936,
 ];
 
 /// Unregistered kinds that old data can still hold. Content deletes them.

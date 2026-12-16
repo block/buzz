@@ -131,16 +131,17 @@ async fn enforce_live_grant(
     conn: &ConnectionState,
     state: &AppState,
 ) -> Result<(), &'static str> {
-    let reason = match crate::nip_fi_virtual_trust::live_grant_current(state, conn.conn_id).await {
-        Ok(true) => return Ok(()),
-        Ok(false) => "restricted: authorization denied",
-        Err(error) => {
-            tracing::warn!(%error, "nip-fi virtual grant read failed");
-            "restricted: authorization unavailable"
-        }
-    };
+    let (reason, revoked) =
+        match crate::nip_fi_virtual_trust::live_grant_current(state, conn.conn_id).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => ("restricted: authorization denied", true),
+            Err(error) => {
+                tracing::warn!(%error, "nip-fi virtual grant read failed");
+                ("restricted: authorization unavailable", false)
+            }
+        };
     conn.send(request_rejection_message(rejection_target_for(msg), reason));
-    if reason.ends_with("denied") {
+    if revoked {
         conn.community_control
             .manager_disconnect_nip_fi(&conn.terminal_ctrl_tx);
     }

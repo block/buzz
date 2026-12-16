@@ -207,13 +207,6 @@ async fn operator_switch_and_community_entries_require_separate_authority() {
         .await;
 }
 
-pub(super) async fn assert_read_served(socket: &mut Socket) {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    send(socket, json!(["REQ", &id, {"kinds": [0], "limit": 1}])).await;
-    let frame = ws_frame(socket, |frame| frame[1] == id && frame[0] != "EVENT").await;
-    assert_eq!(frame, json!(["EOSE", id]));
-}
-
 async fn assert_old_session_fenced(socket: &mut Socket) {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let request = Message::text(json!(["REQ", &id, {"kinds": [0], "limit": 1}]).to_string());
@@ -326,22 +319,6 @@ async fn disable_and_remove_fence_live_sessions_without_revoking_other_communiti
     assert_read_served(&mut regranted).await;
     assert_read_served(&mut agent_regranted).await;
     assert_read_served(&mut neighbor).await;
-}
-
-pub(super) fn agent_evidence(agent: &Keys, owner: &Keys) -> [String; 1] {
-    let now = Timestamp::now().as_secs();
-    agent_evidence_until(agent, owner, now, now + 120)
-}
-
-fn agent_evidence_until(agent: &Keys, owner: &Keys, issued: u64, deadline: u64) -> [String; 1] {
-    let scope = format!("kind={ASSERTION_KIND}&created_at<{deadline}");
-    [carrier(&assertion(
-        agent,
-        A,
-        issued,
-        issued + 120,
-        Some(delegation(owner, agent, &scope)),
-    ))]
 }
 
 async fn publish(relay: &Relay, author: &Keys, evidence: &[String], event: &Event) {

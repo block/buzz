@@ -11,8 +11,6 @@
 
 use std::time::Instant;
 
-use super::live_use_postgres_tests::{generation, Clock, WithheldLogin, POLL_INTERVAL};
-use super::management_postgres_tests::agent_evidence;
 use super::*;
 
 const AUDIO_DENIAL: &str = r#"{"message":"restricted: authorization denied","type":"restricted"}"#;

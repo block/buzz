@@ -1,12 +1,15 @@
 //! Community-managed NIP-FI grants and the operator-controlled switch.
 
+use buzz_core::nip_fi::{MAX_COMMAND_AGE_SECONDS, VIRTUAL_ISSUER_PREFIX};
 use buzz_datastore_tracing::datastore_span;
 use sqlx::{PgConnection, Row};
 
 use crate::observability::{acquire_writer, WriterOperation};
 use crate::{begin_community_write_transaction, Db, DbError, Result, Scope};
 
-const ISSUER_PREFIX: &str = "urn:buzz:nip-fi:allowlist:https://";
+fn issuer_for_host(host: &str) -> String {
+    format!("{VIRTUAL_ISSUER_PREFIX}https://{host}")
+}
 
 /// A grant retired by a committed list change.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +80,10 @@ async fn grant_generation(
     issuer: &str,
     pubkey: &[u8; 32],
 ) -> Result<Option<i64>> {
-    let Some(host) = issuer.strip_prefix(ISSUER_PREFIX) else {
+    let Some(host) = issuer
+        .strip_prefix(VIRTUAL_ISSUER_PREFIX)
+        .and_then(|aud| aud.strip_prefix("https://"))
+    else {
         return Ok(None);
     };
     // scope-lint: fleet: resolve the issuer's unique active host to g.community_id in this statement.
@@ -165,11 +171,7 @@ impl Db {
         .await?;
         rows.into_iter()
             .map(|(host, pubkey, generation)| {
-                Ok((
-                    format!("{ISSUER_PREFIX}{host}"),
-                    key_bytes(pubkey)?,
-                    generation,
-                ))
+                Ok((issuer_for_host(&host), key_bytes(pubkey)?, generation))
             })
             .collect()
     }
@@ -239,7 +241,7 @@ impl Db {
             .bind(community_id)
             .fetch_all(tx.conn())
             .await?;
-            let issuer = format!("{ISSUER_PREFIX}{expected_host}");
+            let issuer = issuer_for_host(expected_host);
             for (key, generation) in rows {
                 retired.push(RetiredGrant {
                     issuer: issuer.clone(),
@@ -364,7 +366,7 @@ impl Db {
         let Ok(event_time) = i64::try_from(event_time_secs) else {
             return Ok((role, NipFiAllowlistMutation::Expired));
         };
-        if now.abs_diff(event_time) > 120 {
+        if now.abs_diff(event_time) > MAX_COMMAND_AGE_SECONDS {
             return Ok((role, NipFiAllowlistMutation::Expired));
         }
         sqlx::query(
@@ -380,7 +382,7 @@ impl Db {
         )
         .bind(community_id)
         .bind(event_id.as_slice())
-        .bind(event_time + 120)
+        .bind(event_time + MAX_COMMAND_AGE_SECONDS as i64)
         .execute(tx.conn())
         .await?;
         if receipt.rows_affected() == 0 {
@@ -409,7 +411,7 @@ impl Db {
             .fetch_optional(tx.conn())
             .await?;
             generation.map(|generation| RetiredGrant {
-                issuer: format!("{ISSUER_PREFIX}{host}"),
+                issuer: issuer_for_host(&host),
                 pubkey: *target,
                 generation,
             })
@@ -460,7 +462,7 @@ mod postgres_tests {
         let admin = Keys::generate().public_key();
         let relay_keys = Keys::generate();
         let host = format!("fi-{}.example.org", Uuid::new_v4());
-        let issuer = format!("{ISSUER_PREFIX}{host}");
+        let issuer = issuer_for_host(&host);
         let result = db
             .create_community_with_owner(Scope::Fleet, &host, &owner.to_hex(), &relay_keys)
             .await
