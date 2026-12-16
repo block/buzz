@@ -394,19 +394,29 @@ async fn before(
     Ok(row_changed || mentions_changed)
 }
 
-/// Read one mention of the person on its own. Whether anything changed.
+/// Read one mention of the person on its own. Whether anything changed: the
+/// mention was unread by the activity feed's test, so it arrived after both
+/// the read position of its channel or thread and the account's start. One
+/// the position already covers is stamped read all the same, a change no
+/// read can see.
 async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message) -> Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE event_mentions SET read_at=now()
-         WHERE community_id=$1 AND pubkey_hex=$2 AND event_id=$3 AND read_at IS NULL",
+    let was_unread: Option<bool> = sqlx::query_scalar(
+        "UPDATE event_mentions m SET read_at=now()
+         WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.event_id=$3 AND m.read_at IS NULL
+         RETURNING m.received_at > GREATEST(
+             COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f
+                 WHERE f.community_id=$1 AND f.actor=$4 AND f.channel_id=m.channel_id
+                   AND f.root_id=COALESCE(m.root_id, ''::bytea)), '-infinity'),
+             COALESCE((SELECT a.started_at FROM personal_read_accounts a
+                 WHERE a.community_id=$1 AND a.actor=$4), 'infinity'))",
     )
     .bind(account.community.as_uuid())
     .bind(hex::encode(account.actor))
     .bind(msg.id.as_slice())
-    .execute(tx.conn())
-    .await?
-    .rows_affected()
-        > 0)
+    .bind(account.actor)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(was_unread == Some(true))
 }
 
 /// Whether the person's list shows this thread: they muted, flagged or

@@ -2928,6 +2928,9 @@ async fn activity_leaves_out_a_writers_channels() {
 #[ignore = "requires Postgres"]
 async fn activity_an_intent_reports_whether_it_changed_anything() {
     let f = fixture().await;
+    // A mention that arrives before the account starts is never unread.
+    let early = f.event(&f.other, 9, "early", 5, vec![f.tag_me()]);
+    f.store(&early, f.channel, None).await;
     f.list().await;
     let ping = f.event(&f.other, 9, "ping", 10, vec![f.tag_me()]);
     f.store(&ping, f.channel, None).await;
@@ -2956,14 +2959,17 @@ async fn activity_an_intent_reports_whether_it_changed_anything() {
 
     // Each intent in turn, and whether it changed anything. The carryover
     // while it is open flags the row, and a retry flags it again for nothing;
-    // the first mark closes it, so a late carry changes nothing. An older
+    // the first mark or read closes it, so a late carry changes nothing. An older
     // position after a newer one moves nothing, but clears a manual unread.
-    // Unread from a message moves the position back and unreads its mention;
-    // with the row already there, the mention alone is a change.
+    // A mention the position or the account's start already covers reads as
+    // nothing new. Unread from a message moves the position back and unreads
+    // its mention, which then reads as a change; with the row already there,
+    // the mention alone is a change.
     let carry = ReadIntent::CarryUnread { target: target() };
     let steps = [
         ("carry", carry.clone(), true),
         ("carry again", carry.clone(), false),
+        ("mention from before the start", read(&early), false),
         ("first mark", through(&later), true),
         ("mark again", through(&later), false),
         ("older mark", through(&ping), false),
@@ -2974,12 +2980,13 @@ async fn activity_an_intent_reports_whether_it_changed_anything() {
         ("mute", set_state(ReadState::Muted), true),
         ("mute again", set_state(ReadState::Muted), false),
         ("unmute", set_state(ReadState::Default), true),
-        ("mention read", read(&ping), true),
+        ("mention read by position", read(&ping), false),
         ("mention read again", read(&ping), false),
         ("message with no mention", read(&later), false),
         ("unread from mention", unread_from(&ping), true),
         ("unread from it again", unread_from(&ping), false),
         ("mention read", read(&ping), true),
+        ("mention read twice", read(&ping), false),
         ("unread mention alone", unread_from(&ping), true),
     ];
     for (what, intent, changed) in steps {

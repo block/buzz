@@ -1178,6 +1178,17 @@ impl Accessory {
     /// Send a signed event through `POST /events`, as `key`, and wait for
     /// the background activity writer.
     async fn publish(&self, event: &nostr::Event, key: &Keys) {
+        let (status, result) = self.submit(event, key).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["accepted"], true, "{result}");
+        // The writer is process-wide, shared with other tests: this waits for
+        // everything submitted so far, this event included.
+        assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
+    }
+
+    /// Send a signed event through `POST /events`, as `key`: the status and
+    /// the answer.
+    async fn submit(&self, event: &nostr::Event, key: &Keys) -> (StatusCode, Value) {
         let body = serde_json::to_vec(event).unwrap();
         let auth = proof(key, &self.host, "/events", "POST", Some(&body));
         // /events has a different response contract from the accessory helper.
@@ -1195,12 +1206,7 @@ impl Accessory {
             .unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        let result: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["accepted"], true, "{result}");
-        // The writer is process-wide, shared with other tests: this waits for
-        // everything submitted so far, this event included.
-        assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
+        (status, serde_json::from_slice(&bytes).unwrap())
     }
 
     async fn get(&self, path: &str) -> Value {
@@ -1352,6 +1358,22 @@ impl Live {
         Self { conn, rx }
     }
 
+    /// As [`Self::open`], on another community the relay serves.
+    async fn open_elsewhere(f: &Accessory, reader: &Keys) -> Self {
+        let host = format!("bff-elsewhere-{}.local", uuid::Uuid::new_v4());
+        let community = f
+            .state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let (conn, rx) =
+            crate::handlers::group_state_postgres_tests::live_test_conn(&f.state, &tenant, reader);
+        Self { conn, rx }
+    }
+
     /// The next frame, as soon as it arrives. The bound only fails a test
     /// whose frame never comes; it is not a wait that a passing test spends.
     async fn next(&mut self) -> Value {
@@ -1452,10 +1474,12 @@ fn assert_restricted(refused: Result<(), String>, why: &str) {
 }
 
 /// A write that changes read state sends one read-state signal to each of the
-/// writer's connections that asked for it, and to no one else; a write that
+/// writer's connections that asked for it, and to no one else, not even their
+/// own connection to another community; a write that
 /// commits nothing sends none (and one that commits no change sends none:
 /// [`accessory_a_write_that_changes_nothing_signals_no_one`]). Only the person
-/// may subscribe to their signal, and a client cannot publish one. Mutations:
+/// may subscribe to their signal, and a client cannot publish one over the
+/// WebSocket or `POST /events`. Mutations:
 /// send the signal whatever was submitted → RED (the invalid write signals);
 /// take the kind out of `P_GATED_KINDS` → RED (the other person subscribes to
 /// it), or out of `RESULT_GATED_KINDS`
@@ -1478,6 +1502,11 @@ async fn accessory_write_signals_the_writers_own_connections() {
         .subscribe(&f, &f.other)
         .await
         .expect("their own signal");
+    let mut elsewhere = Live::open_elsewhere(&f, &f.actor).await;
+    elsewhere
+        .subscribe(&f, &f.actor)
+        .await
+        .expect("my own signal elsewhere");
 
     let target = json!({ "channel_id": f.channel });
     let message = f.post("hello", 1, false).await;
@@ -1514,15 +1543,19 @@ async fn accessory_write_signals_the_writers_own_connections() {
     }
     assert!(quiet.delivered().is_empty(), "no REQ, no signal");
     assert!(other.delivered().is_empty(), "not theirs");
+    assert!(elsewhere.delivered().is_empty(), "another community");
 
     let forged = EventBuilder::new(Kind::Custom(24260), "")
         .tag(Tag::public_key(f.other.public_key()))
         .sign_with_keys(&f.actor)
         .unwrap();
-    crate::handlers::event::handle_event(forged, phone.conn.clone(), f.state.clone()).await;
+    crate::handlers::event::handle_event(forged.clone(), phone.conn.clone(), f.state.clone()).await;
     let ack = phone.next().await;
     assert_eq!((&ack[0], &ack[2]), (&json!("OK"), &json!(false)), "{ack}");
     assert!(ack[3].as_str().unwrap().contains("relay-only"), "{ack}");
+    let (status, result) = f.submit(&forged, &f.actor).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert!(result.to_string().contains("relay-only"), "{result}");
     assert!(
         f.signals(&mut other).await.is_empty(),
         "a forged signal reaches no one"
@@ -1530,13 +1563,16 @@ async fn accessory_write_signals_the_writers_own_connections() {
 }
 
 /// A request signals only when something changed: a repeated `mark_through`,
-/// a `mark_read` of a mention already read, and a `carry_unread` after the
+/// a `mark_read` of a mention already read, on its own or by the read
+/// position, and a `carry_unread` after the
 /// carryover closed are `applied` on the wire and signal no one, alone or
 /// together in a batch; a real change signals once, after a request that
 /// changed nothing too. Every count is exact: the test waits for the sends
 /// to finish, not for quiet.
 /// Mutations: signal when any intent is `applied` (the old gate) → RED on the
-/// repeats; report every write as changed in buzz-db → RED likewise.
+/// repeats; report every write as changed in buzz-db → RED likewise; count a
+/// mention the position covers as unread → RED on the mention read by
+/// position.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn accessory_a_write_that_changes_nothing_signals_no_one() {
@@ -1564,7 +1600,11 @@ async fn accessory_a_write_that_changes_nothing_signals_no_one() {
     };
     assert_eq!(signals_after(json!([through])).await, 1, "first mark");
     assert_eq!(signals_after(json!([through])).await, 0, "repeated mark");
-    assert_eq!(signals_after(json!([read])).await, 1, "first mention read");
+    assert_eq!(
+        signals_after(json!([read])).await,
+        0,
+        "mention read by position"
+    );
     assert_eq!(
         signals_after(json!([read])).await,
         0,
@@ -1580,4 +1620,16 @@ async fn accessory_a_write_that_changes_nothing_signals_no_one() {
     assert_eq!(signals_after(json!([through, flag, carry])).await, 1);
     assert_eq!(signals_after(json!([read])).await, 0);
     assert_eq!(signals_after(json!([through])).await, 1, "clears the flag");
+    let fresh = f.post("for you again", 3, true).await;
+    let read_fresh = json!({"type":"mark_read","target":target,"message_id":fresh});
+    assert_eq!(
+        signals_after(json!([read_fresh])).await,
+        1,
+        "an unread mention"
+    );
+    assert_eq!(
+        signals_after(json!([read_fresh])).await,
+        0,
+        "that mention read again"
+    );
 }

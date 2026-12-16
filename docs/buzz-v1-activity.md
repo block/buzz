@@ -291,11 +291,11 @@ changed read state when it moved a read position, set a state or the unread
 flag, read a mention that was unread, or made mentions unread again. An intent
 that is `applied` on the wire but left everything as it was changed nothing:
 a repeated `mark_through` or an older one that clears no unread flag, a
-`mark_read` of a mention already read,
-or a `carry_unread` after the carryover closed. A request in which no intent
-changed anything sends no signal: all of them no-ops, `invalid` or `blocked`,
-or `unknown` after a timeout, which the device's own retry or next `since`
-read settles. A retry of a write that had committed before its `unknown`
+`mark_read` of a mention already read, on its own or by the read position or
+the account's start, or a `carry_unread` after the carryover closed. A
+request in which no intent changed anything sends no signal: all of them
+no-ops, `invalid` or `blocked`, or `unknown` after a timeout, which the
+device's own retry or next `since` read settles. A retry of a write that had committed before its `unknown`
 finds nothing left to change, so it signals no one, and the person's other
 devices catch up at their next foreground read. The wire status of an intent does not change, and a client
 cannot tell which intents changed something. A missed signal
@@ -753,8 +753,8 @@ Each was left out because no view draws it yet; add it when one does.
 - **Older clients.** How long must a mute set through this API also be written
   to the place older clients read it from?
 - **Which writes signal.** A request signals when it changed read state
-  (built), including mutes, follows and the carryover, since they share one
-  write path. Should only read and unread changes signal?
+  (built), including mutes and the carryover, since they share one write
+  path. Should only read and unread changes signal?
 - **Others' messages.** Should a new message from someone else that changes
   your totals also signal (built: no, your channel subscriptions already carry
   it)?
