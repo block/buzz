@@ -6,10 +6,7 @@
 //!
 //! Artifact and notice deliveries are items of the generic outbox
 //! ([`crate::outbox`]) of kind [`ADMIN_DELIVERY_KIND`], queued by
-//! [`finalize_success`]. The legacy `relay_admin_outbox` table is drain-only:
-//! nothing here writes it any more, and the claim, mark and fail functions
-//! below stay until the release that drops the table, so a relay that
-//! queued work before an upgrade can still deliver it.
+//! [`finalize_success`].
 //!
 //! This module is the only persistence allowed to write to `relay_admin_actions`;
 //! report claim, step advancement, and finalization all go through the
@@ -108,34 +105,6 @@ pub struct AdminActionRecord {
     pub created_at: DateTime<Utc>,
     /// Row last-updated time.
     pub updated_at: DateTime<Utc>,
-}
-
-/// A row in the legacy `relay_admin_outbox` table, which is drained but no
-/// longer written.
-#[derive(Debug, Clone)]
-pub struct OutboxRecord {
-    /// Outbox row UUID.
-    pub id: Uuid,
-    /// Owning action.
-    pub action_id: Uuid,
-    /// Delivery task type: `"tombstone"` | `"system_message"` | `"reporter_notice"`.
-    pub task_type: String,
-    /// Task payload.
-    pub payload: serde_json::Value,
-    /// Delivery state.
-    pub state: String,
-    /// Deduplication key.
-    pub dedup_key: Option<String>,
-    /// Error from the last delivery attempt.
-    pub error_message: Option<String>,
-    /// Number of delivery attempts made so far.
-    pub attempt_count: i32,
-    /// Opaque claim token written at claim time. Required by `mark_outbox_delivered`
-    /// and `fail_outbox_row` to fence against stale workers.
-    pub claim_token: Uuid,
-    /// Row creation time. Used as `idempotency_ts` for system-message signing so
-    /// that retries produce the same Nostr event ID.
-    pub created_at: DateTime<Utc>,
 }
 
 /// Result of attempting to claim a report for HTTP enforcement.
@@ -1468,178 +1437,6 @@ pub async fn get_action_by_request(
     row.map(row_to_action).transpose()
 }
 
-/// Mark a legacy `relay_admin_outbox` record as delivered, fenced by the claim token.
-///
-/// The update only succeeds if the caller still holds the claim token written
-/// at claim time. Returns `true` if the row was updated, `false` if ownership
-/// was already lost (lease expired and another worker reclaimed it).
-pub async fn mark_outbox_delivered(
-    pool: &PgPool,
-    outbox_id: Uuid,
-    claim_token: Uuid,
-) -> Result<bool> {
-    let result = sqlx::query(
-        r#"
-        UPDATE relay_admin_outbox
-        SET state = 'delivered', updated_at = now()
-        WHERE id = $1
-          AND outbox_claim_token = $2
-          AND state = 'pending'
-        "#,
-    )
-    .bind(outbox_id)
-    .bind(claim_token)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
-
-/// Record a delivery failure for a legacy `relay_admin_outbox` row, fenced by the claim token.
-///
-/// Uses a single atomic `UPDATE … SET attempt_count = attempt_count + 1` — no
-/// read-then-write, so concurrent updates cannot lose an increment. If the
-/// incremented count reaches `OUTBOX_MAX_ATTEMPTS`, the row transitions to
-/// terminal `failed`; otherwise it stays `pending` with exponential backoff.
-///
-/// Returns `true` if the row was updated (ownership still held), `false` if
-/// the claim token no longer matches (ownership lost — stale worker must stop).
-pub async fn fail_outbox_row(
-    pool: &PgPool,
-    outbox_id: Uuid,
-    claim_token: Uuid,
-    error: &str,
-) -> Result<bool> {
-    // One statement: increment attempt_count and derive backoff/terminal state.
-    // The CASE expression mirrors the Rust logic that was previously read-then-write.
-    let result = sqlx::query(
-        r#"
-        UPDATE relay_admin_outbox
-        SET
-            attempt_count  = attempt_count + 1,
-            error_message  = $3,
-            state          = CASE WHEN attempt_count + 1 >= $4 THEN 'failed' ELSE 'pending' END,
-            retry_after    = CASE WHEN attempt_count + 1 >= $4 THEN NULL
-                                  ELSE now() + (LEAST(POWER(2, attempt_count), 300) * INTERVAL '1 second')
-                             END,
-            held_by        = NULL,
-            lease_expires_at = NULL,
-            outbox_claim_token = NULL,
-            updated_at     = now()
-        WHERE id = $1
-          AND outbox_claim_token = $2
-          AND state = 'pending'
-        "#,
-    )
-    .bind(outbox_id)
-    .bind(claim_token)
-    .bind(error)
-    .bind(OUTBOX_MAX_ATTEMPTS)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
-
-/// Give back a legacy `relay_admin_outbox` row claimed but not started,
-/// fenced by the claim token. The row is due again at once and its attempt
-/// count is untouched: only a failed delivery spends an attempt.
-///
-/// Returns `true` if the row was released, `false` if the claim token no
-/// longer matches (the lease ended and another worker holds the row).
-pub async fn release_outbox_row(pool: &PgPool, outbox_id: Uuid, claim_token: Uuid) -> Result<bool> {
-    let result = sqlx::query(
-        r#"
-        UPDATE relay_admin_outbox
-        SET held_by = NULL, lease_expires_at = NULL, outbox_claim_token = NULL,
-            updated_at = now()
-        WHERE id = $1
-          AND outbox_claim_token = $2
-          AND state = 'pending'
-        "#,
-    )
-    .bind(outbox_id)
-    .bind(claim_token)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
-
-/// Claim a batch of pending legacy `relay_admin_outbox` rows using DB-level leases.
-///
-/// Atomically sets `held_by`, `lease_expires_at`, and a fresh `outbox_claim_token`
-/// on up to `batch_size` rows whose lease is expired or unset AND whose
-/// `retry_after` is past (or null), returning them for processing. The claim token
-/// is the fencing token required by `mark_outbox_delivered` and `fail_outbox_row`.
-pub async fn claim_pending_outbox_batch(
-    pool: &PgPool,
-    worker_id: &str,
-    lease_until: DateTime<Utc>,
-    batch_size: i64,
-) -> Result<Vec<OutboxRecord>> {
-    // Generate one fresh claim token per row via a VALUES list, same approach as
-    // claim_stranded_action_batch.  Step 1: find candidates (SKIP LOCKED).
-    let candidate_ids: Vec<Uuid> = sqlx::query_scalar(
-        r#"
-        SELECT id FROM relay_admin_outbox
-        WHERE state = 'pending'
-          AND (lease_expires_at IS NULL OR lease_expires_at < now())
-          AND (retry_after IS NULL OR retry_after <= now())
-        -- NULLS FIRST is carried by this ORDER BY, not by the supporting index
-        -- (idx_relay_admin_outbox_pending is plain ascending so the desired-state
-        -- schema can match it via pgschema). Never-retried rows (retry_after IS
-        -- NULL) are claimed before rescheduled ones; Postgres applies this
-        -- ordering to the small pending candidate set regardless of index shape.
-        ORDER BY retry_after NULLS FIRST, created_at ASC
-        LIMIT $1
-        FOR UPDATE SKIP LOCKED
-        "#,
-    )
-    .bind(batch_size)
-    .fetch_all(pool)
-    .await?;
-
-    if candidate_ids.is_empty() {
-        return Ok(vec![]);
-    }
-
-    // Step 2: assign a unique token to each row via individual UPDATE statements.
-    // Dynamic SQL (format!-built VALUES list) is rejected by the SqlSafeStr trait,
-    // so we iterate. The FOR UPDATE SKIP LOCKED in step 1 ends with that SELECT
-    // statement — the locks are not retained here. The UPDATE's own WHERE clause
-    // (state = 'pending' AND lease_expires_at < now()) re-verifies ownership;
-    // a concurrent pod that wins the race for the same row gets zero rows updated
-    // and we skip it below.
-    let mut records = Vec::with_capacity(candidate_ids.len());
-    for id in candidate_ids {
-        let token = Uuid::new_v4();
-        let row = sqlx::query(
-            r#"
-            UPDATE relay_admin_outbox
-            SET held_by = $2, lease_expires_at = $3,
-                outbox_claim_token = $4, updated_at = now()
-            WHERE id = $1
-              AND state = 'pending'
-              AND (lease_expires_at IS NULL OR lease_expires_at < now())
-            RETURNING id, action_id, task_type, payload, state,
-                      dedup_key, error_message, attempt_count, created_at,
-                      outbox_claim_token
-            "#,
-        )
-        .bind(id)
-        .bind(worker_id)
-        .bind(lease_until)
-        .bind(token)
-        .fetch_optional(pool)
-        .await?;
-
-        if let Some(row) = row {
-            records.push(row_to_outbox_claimed(row)?);
-        }
-        // If the row was not found (race: another pod reclaimed between step 1 and 2),
-        // skip it — no claim issued for that row.
-    }
-    Ok(records)
-}
-
 /// Claim a batch of stranded `relay_admin_actions` for the action recovery worker.
 ///
 /// Claims `state IN ('pending', 'enforcing')` rows whose action lease has expired
@@ -1975,22 +1772,6 @@ fn row_to_action(row: sqlx::postgres::PgRow) -> Result<AdminActionRecord> {
         enforcement_target_event_id: row.try_get("enforcement_target_event_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
-    })
-}
-
-/// Decode a row returned by `claim_pending_outbox_batch` — includes the claim token.
-fn row_to_outbox_claimed(row: sqlx::postgres::PgRow) -> Result<OutboxRecord> {
-    Ok(OutboxRecord {
-        id: row.try_get("id")?,
-        action_id: row.try_get("action_id")?,
-        task_type: row.try_get("task_type")?,
-        payload: row.try_get("payload")?,
-        state: row.try_get("state")?,
-        dedup_key: row.try_get("dedup_key")?,
-        error_message: row.try_get("error_message")?,
-        attempt_count: row.try_get("attempt_count").unwrap_or(0),
-        claim_token: row.try_get("outbox_claim_token")?,
-        created_at: row.try_get("created_at").unwrap_or_else(|_| Utc::now()),
     })
 }
 
@@ -2416,68 +2197,6 @@ impl crate::Db {
     ) -> Result<Option<AdminActionRecord>> {
         scope.fleet_key()?;
         get_action(&self.pool, action_id).await
-    }
-
-    /// Mark a legacy outbox record as delivered, fenced by the claim token.
-    /// Returns `true` if updated, `false` if ownership was already lost.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "mark_admin_outbox_delivered", system = "postgresql")]
-    pub async fn mark_admin_outbox_delivered(
-        &self,
-        scope: Scope,
-        outbox_id: uuid::Uuid,
-        claim_token: uuid::Uuid,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
-        mark_outbox_delivered(&self.pool, outbox_id, claim_token).await
-    }
-
-    /// Mark a legacy outbox record as failed, fenced by the claim token.
-    /// Returns `true` if updated, `false` if ownership was already lost.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "fail_admin_outbox_row", system = "postgresql")]
-    pub async fn fail_admin_outbox_row(
-        &self,
-        scope: Scope,
-        outbox_id: uuid::Uuid,
-        claim_token: uuid::Uuid,
-        error: &str,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
-        fail_outbox_row(&self.pool, outbox_id, claim_token, error).await
-    }
-
-    /// Give back a legacy outbox row claimed but not started, fenced by the
-    /// claim token, without spending an attempt. Returns `true` if released,
-    /// `false` if ownership was already lost.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "release_admin_outbox_row", system = "postgresql")]
-    pub async fn release_admin_outbox_row(
-        &self,
-        scope: Scope,
-        outbox_id: uuid::Uuid,
-        claim_token: uuid::Uuid,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
-        release_outbox_row(&self.pool, outbox_id, claim_token).await
-    }
-
-    /// Claim a batch of pending legacy outbox rows for the given worker pod.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "claim_pending_admin_outbox_batch", system = "postgresql")]
-    pub async fn claim_pending_admin_outbox_batch(
-        &self,
-        scope: Scope,
-        worker_id: &str,
-        lease_until: chrono::DateTime<chrono::Utc>,
-        batch_size: i64,
-    ) -> Result<Vec<OutboxRecord>> {
-        scope.fleet_key()?;
-        claim_pending_outbox_batch(&self.pool, worker_id, lease_until, batch_size).await
     }
 
     /// Deployment-authority kick: remove a member without requiring tenant owner/admin actor.
@@ -4882,15 +4601,6 @@ mod postgres_tests {
             .expect("count pending");
             assert_eq!(pending, 3, "{verb}");
             assert_eq!(max_attempts, OUTBOX_MAX_ATTEMPTS, "{verb}");
-
-            // The legacy table gets no new rows.
-            let legacy: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM relay_admin_outbox WHERE action_id = $1")
-                    .bind(action_id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count legacy outbox");
-            assert_eq!(legacy, 0, "{verb}: nothing is written to the old table");
         }
     }
 
