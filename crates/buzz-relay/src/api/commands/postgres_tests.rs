@@ -1,5 +1,5 @@
 //! The operator command API, the direct-route dual-control gate and the
-//! kgoose service role through the production router. Each test owns a
+//! service operator role through the production router. Each test owns a
 //! scratch database: the signer mode is deployment-wide.
 
 use std::num::NonZeroU32;
@@ -827,10 +827,11 @@ async fn signer_mode_change_needs_quorum_and_quiet() {
     );
 }
 
-/// A service operator makes every call kgoose makes today, and nothing else.
+/// A service operator makes every call its role covers, and nothing else:
+/// member writes, roster changes and policy changes are refused.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn service_operator_makes_kgoose_calls_and_nothing_else() {
+async fn service_operator_makes_only_its_role_calls() {
     let a = Keys::generate();
     let (state, _scratch) = relay("cmd_service", &a).await;
     let service = Keys::generate();
@@ -860,7 +861,6 @@ async fn service_operator_makes_kgoose_calls_and_nothing_else() {
         ("GET", format!("/operator/communities/availability?host={host}"), None),
         ("GET", format!("/operator/communities/membership-policy?community_id={community_id}&expected_host={host}"), None),
         ("POST", "/operator/communities/invites".into(), Some(json!({"community_id": community_id.to_string(), "actor_pubkey": owner_hex}))),
-        ("POST", "/operator/communities/members".into(), Some(json!({"community_id": community_id.to_string(), "pubkey": member, "action": "add"}))),
         ("GET", format!("/operator/communities/members?community_id={community_id}"), None),
         ("POST", "/operator/communities/transfer".into(), Some(json!({"community_id": community_id.to_string(), "new_owner_pubkey": new_owner, "expected_owner_pubkey": owner_hex}))),
         ("POST", "/operator/communities/transfer".into(), Some(json!({"community_id": community_id.to_string(), "new_owner_pubkey": owner_hex, "expected_owner_pubkey": new_owner}))),
@@ -904,6 +904,11 @@ async fn service_operator_makes_kgoose_calls_and_nothing_else() {
             "POST",
             "/operator/communities/nip-fi-policy".into(),
             Some(json!({})),
+        ),
+        (
+            "POST",
+            "/operator/communities/members".into(),
+            Some(json!({"community_id": community_id.to_string(), "pubkey": member, "action": "add"})),
         ),
         ("GET", "/operator/commands".into(), None),
         (

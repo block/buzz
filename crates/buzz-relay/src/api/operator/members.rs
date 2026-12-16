@@ -60,6 +60,8 @@ fn revoke_incomplete(error: MemberWriteError) -> Error {
     }
 }
 
+/// Authorize a members call: the read admits a service operator, the
+/// write takes an explicit operator.
 async fn authorize(
     state: &Arc<AppState>,
     slot: &AccessSlot,
@@ -68,8 +70,12 @@ async fn authorize(
     query: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<super::AuthorizedOperator, Error> {
-    authorize_service_capable_request(state, slot, headers, method, PATH, query, body)
-        .await
+    let authorized = if method == "GET" {
+        authorize_service_capable_request(state, slot, headers, method, PATH, query, body).await
+    } else {
+        authorize_operator_request(state, slot, headers, method, PATH, query, body).await
+    };
+    authorized
         .map_err(|(status, Json(mut body))| {
             if status == StatusCode::FORBIDDEN {
                 body["code"] = "not_operator".into();

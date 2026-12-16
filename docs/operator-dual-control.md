@@ -47,7 +47,7 @@ To activate: pause affected automation, reach the quiet state, confirm every rel
 
 ## Service operators
 
-A service operator (such as kgoose) is a machine identity with one fixed role: reads, create-only provisioning, archive and unarchive, deletion intake, invites and member writes, plus ownership transfer guarded by `expected_owner_pubkey`, which it may run directly in mode 2. It has no roster authority, can't propose or approve commands and earns no quorum credit. A key can't be both a service operator and an ordinary operator. Service operators don't appear in the `/operators` roster.
+A service operator is a machine identity with one fixed role: reads, create-only provisioning, archive and unarchive, deletion intake and invites, plus ownership transfer guarded by `expected_owner_pubkey`, which it may run directly in mode 2. It has no roster authority, can't propose or approve commands and earns no quorum credit. A key can't be both a service operator and an ordinary operator. Service operators don't appear in the `/operators` roster.
 
 ## Deletions in mode 2
 
