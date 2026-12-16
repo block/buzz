@@ -78,7 +78,10 @@ owner [upgrades](#upgrade) it. At creation, the kind:9007 carries one tag:
   through a signed list (see [Changing authorities](#changing-authorities)).
 
 The relay repeats the tag on the channel's kind:39000, along with the
-community the channel belongs to:
+community the channel belongs to, in [NIP-GG](NIP-GG.md)'s `community` tag
+format. A relay that supports this NIP puts that tag on every channel's
+kind:39000, with or without an authority, so an owner can copy it into an
+[upgrade](#upgrade) list:
 
 ```jsonc
 {
@@ -229,6 +232,13 @@ while it was a `writer`. A `writer` can't read the channel at all, the
 list included; it learns its own membership from the relay's membership
 notices. A reader outside the relay can get it from anywhere: the
 signature is what matters, not where it came from.
+
+In a private channel with an authority, the authority can also read its
+kind:39000, even when it isn't a member, because it needs the channel's
+`t`, `P` and `community` to sign a list. So can the channel's creator until
+the authority's first list, so it can check that the channel got its
+authority (see [Support](#support)). The kind:39000 carries the channel's
+name and description, but no messages.
 
 ### Archive and deletion
 
@@ -433,7 +443,12 @@ promises](#what-the-authority-promises).
 
 Upgrading changes what people see. Joining an open channel becomes a
 request, and `join_role` stops applying, because roles come only from the
-list.
+list. The kind:9000, 9001, 9021 and 9022 events the relay applied before
+the upgrade stay in the channel as they were. They aren't requests, and
+the relay refuses a decision that names one. As a best effort, a client
+treats as pending only a request newer than the most recent upgrade list
+that no decision names; the authority sees the relay's pending set
+directly.
 
 The upgrade is signed by an owner the relay vouches for. A reader outside
 the relay can check that signature, but it can't check that the signer was
