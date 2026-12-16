@@ -393,6 +393,12 @@ impl Db {
         request: &PolicyRequest,
         configured_trust: std::result::Result<(), &'static str>,
     ) -> Result<PolicyOutcome> {
+        // Refuse a wrong scope before taking a connection.
+        if *scope.home_key()?.as_uuid() != request.tuple.community_id {
+            return Err(crate::DbError::InvalidData(
+                "policy scope does not match the request community".into(),
+            ));
+        }
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,

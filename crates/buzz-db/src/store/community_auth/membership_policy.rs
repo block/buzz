@@ -37,6 +37,8 @@ impl Db {
         expected_host: &str,
         desired: bool,
     ) -> Result<MembershipPolicyOutcome> {
+        // Refuse a wrong scope before taking a connection.
+        scope.home_key()?;
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
