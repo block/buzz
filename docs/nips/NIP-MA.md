@@ -217,7 +217,11 @@ as a request like any other (see [Requests](#requests)). A community ban is
 its own action, taken by whoever is allowed to ban.
 
 Until the authority publishes its first list, a channel created with one
-has no members. An upgraded channel starts from the list that upgraded it.
+has no members. The relay adds none from the kind:9007: the creator doesn't
+become an owner, and a kind:9007 that carries both `membership_authority`
+and initial `p` members MUST be rejected, so nothing is silently dropped or
+turned into requests. An upgraded channel starts from the list that
+upgraded it.
 
 The authority doesn't need to be a channel member. It still has to be
 allowed on the relay (NIP-42 and the community's admission rules). It may
@@ -299,9 +303,13 @@ In particular, a private channel still takes no kind:9021, so the way into
 a private authority channel is a kind:9000 from a member, or the authority
 adding someone on its own. A request that passes is stored, and the relay
 answers `OK` true with a message that starts with `pending:`. A client MUST
-read that as "stored", not "applied". A relay MAY cap how many pending
-requests one key has in a channel, counting all four request kinds
-together, and reject more with `rate-limited:`.
+read that as "stored", not "applied". Only the requester can withdraw a
+pending request and only the authority can settle one, so a relay SHOULD
+cap pending requests both per key in a channel and per channel, counting
+every request kind together, and reject more with `rate-limited:`. A
+request identical to one the same key already has pending (same kind, same
+targets and, for a kind:9000, same roles) isn't stored again; it gets the
+same `pending:` answer.
 
 A role in a kind:9000 is what the requester asked for. The role the person
 gets is whatever the authority's list says. So approving a kind:9000 that
@@ -530,6 +538,20 @@ A reader that grants something outside the relay follows these rules:
    to an older one. This only protects a reader after first contact.
    Freshness covers the rest.
 
+A client that trusts the relay to say which channels have an authority
+still picks the list the same way. It takes `A` from the kind:39000 only
+while it holds no authority for the channel: the first time it sees the
+channel, when an ordinary channel's kind:39000 starts naming one after an
+upgrade, or after a handoff to `none` it holds. While it holds an
+authority, it follows changes through the lists themselves (steps 0–4),
+and a kind:39000 naming a different key doesn't move `A`. A kind:39000
+with no `membership_authority`, after a handoff to `none` the client holds,
+means the channel is ordinary again. While the channel has an authority,
+the client MUST ignore relay-signed kind:39002 for it.
+The relay can be serving several kind:39002 for one channel at once (the
+current list, a handoff or upgrade list, its own list after a handoff to
+`none`), so taking the newest one by `d` shows the wrong members.
+
 A signature proves the authority wrote a list. It doesn't prove the list is
 current, and it doesn't change who controls access on the relay.
 
@@ -705,6 +727,11 @@ close. These are known and accepted.
   stays with that key; to move on, create a new channel. A stolen key can
   hand the channel to the thief, which is no worse than before, since a
   stolen key can already sign any list.
+- **A handoff to the wrong key strands the channel.** A handoff needs
+  nothing from the next key, and the outgoing key is cut off at once, so
+  handing to a mistyped or unreachable key leaves the channel with an
+  authority nobody holds, and no owner can recover it. An authority SHOULD
+  confirm it can reach the next key before handing off.
 - **Kind:39000 is discovery only,** before and after any change. An update
   to it never moves a reader's pin.
 
