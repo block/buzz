@@ -752,7 +752,7 @@ Each was left out because no view draws it yet; add it when one does.
 
 - **Older clients.** How long must a mute set through this API also be written
   to the place older clients read it from?
-- **Which writes signal.** Every request that applies an intent signals
+- **Which writes signal.** A request signals when it changed read state
   (built), including mutes, follows and the carryover, since they share one
   write path. Should only read and unread changes signal?
 - **Others' messages.** Should a new message from someone else that changes
