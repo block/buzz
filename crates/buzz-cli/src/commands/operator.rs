@@ -60,6 +60,42 @@ enum OperatorSub {
     /// `propose backfill-start`.
     #[command(subcommand)]
     Backfill(BackfillSub),
+    /// Read NIP-FI policy state (operator API only). Change it with
+    /// `propose nip-fi-policy`.
+    #[command(subcommand)]
+    NipFiPolicy(NipFiPolicySub),
+    /// Read a community's membership policy (operator API only). Change it
+    /// with `propose membership-policy`.
+    #[command(subcommand)]
+    MembershipPolicy(MembershipPolicySub),
+}
+
+#[derive(Debug, Subcommand)]
+enum NipFiPolicySub {
+    /// Print one policy operation's receipt (exit 0 applied, 10 pending,
+    /// 11 superseded, 12 unavailable), or a community's current policy.
+    Status {
+        /// The policy operation to read.
+        #[arg(long, conflicts_with_all = ["community_id", "host"], required_unless_present = "community_id")]
+        operation_id: Option<Uuid>,
+        /// The community whose current policy to read; needs --host.
+        #[arg(long, requires = "host")]
+        community_id: Option<Uuid>,
+        /// The community's canonical host, without a port.
+        #[arg(long, requires = "community_id")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MembershipPolicySub {
+    /// Print a community's stored and effective membership requirement.
+    Status {
+        #[arg(long)]
+        community_id: Uuid,
+        #[arg(long)]
+        host: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -267,7 +303,110 @@ pub async fn dispatch(cmd: OperatorCmd, credentials: &Credentials) -> Result<(),
             ensure(api.api == Api::Admin, "backfill controls need --api admin")?;
             backfill(&api, credentials, sub).await
         }
+        OperatorSub::NipFiPolicy(NipFiPolicySub::Status {
+            operation_id,
+            community_id,
+            host,
+        }) => {
+            ensure(api.api == Api::Operator, "policy reads need --api operator")?;
+            let target = match (operation_id, community_id, host) {
+                (Some(id), None, None) => PolicyTarget::Operation(id),
+                (None, Some(id), Some(host)) => PolicyTarget::Community(id, host),
+                _ => {
+                    return Err(CliError::Usage(
+                        "status needs --operation-id, or --community-id and --host".into(),
+                    ))
+                }
+            };
+            let url = api.nip_fi_status(&target)?;
+            let value = api.call(credentials, &url, None, Uuid::nil()).await?;
+            let code = nip_fi_status_code(&value, &target, &credentials.public_key().to_hex())?;
+            print(value)?;
+            exit_with(code)
+        }
+        OperatorSub::MembershipPolicy(MembershipPolicySub::Status { community_id, host }) => {
+            ensure(api.api == Api::Operator, "policy reads need --api operator")?;
+            let url = api.membership_status(community_id, &host)?;
+            let value = api.call(credentials, &url, None, Uuid::nil()).await?;
+            ensure_membership_status(&value, community_id, &host)?;
+            print(value)
+        }
     }
+}
+
+/// What a NIP-FI status read addresses.
+enum PolicyTarget {
+    Operation(Uuid),
+    Community(Uuid, String),
+}
+
+/// The exit code for a NIP-FI status answer, after checking it answers the
+/// request: an operation receipt maps its state to 0 (applied), 10 (pending),
+/// 11 (superseded) or 12 (unavailable); a current-policy read is 0.
+fn nip_fi_status_code(
+    value: &Value,
+    target: &PolicyTarget,
+    operator: &str,
+) -> Result<i32, CliError> {
+    let invalid = |what: &str| CliError::Protocol(format!("unconfirmed: invalid {what}"));
+    match target {
+        PolicyTarget::Operation(id) => {
+            let receipt = &value["receipt"];
+            if receipt["operation_id"].as_str() != Some(id.to_string().as_str())
+                || receipt["operator_pubkey"].as_str() != Some(operator)
+                || !receipt["policy_generation"].as_i64().is_some_and(|g| g > 0)
+                || !receipt["requires_nip_fi"].is_boolean()
+            {
+                return Err(invalid("policy receipt"));
+            }
+            match (
+                receipt["state"].as_str(),
+                receipt["requires_nip_fi"].as_bool(),
+            ) {
+                (Some("applied"), Some(false)) => Ok(0),
+                (Some("pending"), Some(true)) => Ok(10),
+                (Some("superseded"), _) => Ok(11),
+                (Some("unavailable"), _) => Ok(12),
+                _ => Err(invalid("policy state")),
+            }
+        }
+        PolicyTarget::Community(id, host) => {
+            if value["community_id"].as_str() != Some(id.to_string().as_str())
+                || value["expected_host"].as_str() != Some(host.as_str())
+                || !value["expected_policy_generation"]
+                    .as_i64()
+                    .is_some_and(|g| g >= 0)
+                || !value["expected_requires_nip_fi"].is_boolean()
+            {
+                return Err(invalid("current policy"));
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn ensure_membership_status(value: &Value, id: Uuid, host: &str) -> Result<(), CliError> {
+    if value["community_id"].as_str() == Some(id.to_string().as_str())
+        && value["expected_host"].as_str() == Some(host)
+        && value["require_relay_membership"].is_boolean()
+        && value["effective_require_relay_membership"].is_boolean()
+    {
+        Ok(())
+    } else {
+        Err(CliError::Protocol(
+            "unconfirmed: invalid membership policy response".into(),
+        ))
+    }
+}
+
+/// End the process with a policy state code; 0 returns normally.
+fn exit_with(code: i32) -> Result<(), CliError> {
+    if code != 0 {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// The command kind and intent JSON for a propose subcommand.
@@ -526,6 +665,38 @@ impl Origin {
                 .chain(id)
                 .chain(action),
         )
+    }
+
+    /// `/operator/communities/nip-fi-policy` with the status query.
+    fn nip_fi_status(&self, target: &PolicyTarget) -> Result<Url, CliError> {
+        let mut url = self.join(["operator", "communities", "nip-fi-policy"])?;
+        match target {
+            PolicyTarget::Operation(id) => {
+                ensure(!id.is_nil(), "--operation-id must not be nil")?;
+                url.query_pairs_mut()
+                    .append_pair("operation_id", &id.to_string());
+            }
+            PolicyTarget::Community(id, host) => {
+                ensure(!id.is_nil(), "--community-id must not be nil")?;
+                canonical_host(host)?;
+                ensure(!host.contains(':'), "--host must not have a port")?;
+                url.query_pairs_mut()
+                    .append_pair("community_id", &id.to_string())
+                    .append_pair("expected_host", host);
+            }
+        }
+        Ok(url)
+    }
+
+    /// `/operator/communities/membership-policy` with the status query.
+    fn membership_status(&self, id: Uuid, host: &str) -> Result<Url, CliError> {
+        ensure(!id.is_nil(), "--community-id must not be nil")?;
+        canonical_host(host)?;
+        let mut url = self.join(["operator", "communities", "membership-policy"])?;
+        url.query_pairs_mut()
+            .append_pair("community_id", &id.to_string())
+            .append_pair("expected_host", host);
+        Ok(url)
     }
 
     fn join<'a>(&self, segments: impl IntoIterator<Item = &'a str>) -> Result<Url, CliError> {
@@ -1085,6 +1256,141 @@ mod tests {
                 "accepted {origin}"
             );
         }
+    }
+
+    #[test]
+    fn policy_status_reads_build_their_operator_queries() {
+        let origin = Origin::new("https://ops.example", Api::Operator).unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(
+            origin
+                .nip_fi_status(&PolicyTarget::Operation(id))
+                .unwrap()
+                .as_str(),
+            format!("https://ops.example/operator/communities/nip-fi-policy?operation_id={id}")
+        );
+        assert_eq!(
+            origin
+                .nip_fi_status(&PolicyTarget::Community(id, "team.example.org".into()))
+                .unwrap()
+                .as_str(),
+            format!("https://ops.example/operator/communities/nip-fi-policy?community_id={id}&expected_host=team.example.org")
+        );
+        assert_eq!(
+            origin.membership_status(id, "team.example.org").unwrap().as_str(),
+            format!("https://ops.example/operator/communities/membership-policy?community_id={id}&expected_host=team.example.org")
+        );
+        for host in ["TEAM.example.org", "team.example.org:8443", "a/b"] {
+            assert!(
+                origin
+                    .nip_fi_status(&PolicyTarget::Community(id, host.into()))
+                    .is_err(),
+                "{host}"
+            );
+        }
+        assert!(origin
+            .nip_fi_status(&PolicyTarget::Operation(Uuid::nil()))
+            .is_err());
+        assert!(origin
+            .membership_status(Uuid::nil(), "team.example.org")
+            .is_err());
+        assert!(origin.membership_status(id, "Team.example.org").is_err());
+    }
+
+    #[test]
+    fn policy_status_flags_need_one_target() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            cmd: OperatorCmd,
+        }
+        let id = Uuid::new_v4().to_string();
+        let base = [
+            "buzz",
+            "--origin",
+            "https://ops.example",
+            "nip-fi-policy",
+            "status",
+        ];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra)).is_ok();
+        assert!(parse(&["--operation-id", &id]));
+        assert!(parse(&[
+            "--community-id",
+            &id,
+            "--host",
+            "team.example.org"
+        ]));
+        assert!(!parse(&[]));
+        assert!(!parse(&["--community-id", &id]));
+        assert!(!parse(&[
+            "--operation-id",
+            &id,
+            "--community-id",
+            &id,
+            "--host",
+            "h.org"
+        ]));
+    }
+
+    #[test]
+    fn nip_fi_receipt_states_map_to_exit_codes() {
+        let id = Uuid::new_v4();
+        let me = "a".repeat(64);
+        let receipt = |state: &str, requires: bool| {
+            json!({ "receipt": {
+                "operation_id": id, "operator_pubkey": me, "policy_generation": 1,
+                "requires_nip_fi": requires, "state": state,
+            }})
+        };
+        let target = PolicyTarget::Operation(id);
+        for (state, requires, code) in [
+            ("applied", false, 0),
+            ("pending", true, 10),
+            ("superseded", true, 11),
+            ("unavailable", false, 12),
+        ] {
+            assert_eq!(
+                nip_fi_status_code(&receipt(state, requires), &target, &me).unwrap(),
+                code
+            );
+        }
+        for bad in [
+            receipt("applied", true),
+            receipt("pending", false),
+            receipt("odd", true),
+        ] {
+            assert!(nip_fi_status_code(&bad, &target, &me).is_err());
+        }
+        assert!(nip_fi_status_code(&receipt("applied", false), &target, &"b".repeat(64)).is_err());
+        assert!(nip_fi_status_code(
+            &receipt("applied", false),
+            &PolicyTarget::Operation(Uuid::new_v4()),
+            &me
+        )
+        .is_err());
+
+        let community = PolicyTarget::Community(id, "team.example.org".into());
+        let current = json!({
+            "community_id": id, "expected_host": "team.example.org",
+            "expected_policy_generation": 0, "expected_requires_nip_fi": false,
+        });
+        assert_eq!(nip_fi_status_code(&current, &community, &me).unwrap(), 0);
+        let mut other = current.clone();
+        other["expected_host"] = "other.example.org".into();
+        assert!(nip_fi_status_code(&other, &community, &me).is_err());
+    }
+
+    #[test]
+    fn membership_status_must_answer_the_request() {
+        let id = Uuid::new_v4();
+        let value = json!({
+            "community_id": id, "expected_host": "team.example.org",
+            "require_relay_membership": true, "effective_require_relay_membership": true,
+        });
+        assert!(ensure_membership_status(&value, id, "team.example.org").is_ok());
+        assert!(ensure_membership_status(&value, Uuid::new_v4(), "team.example.org").is_err());
+        assert!(ensure_membership_status(&json!({}), id, "team.example.org").is_err());
     }
 
     #[test]

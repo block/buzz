@@ -374,6 +374,11 @@ commands) complete the set.
 
 `backfill list|show <id>|pause|resume|retry|validate <id> [--request-id <uuid>]`
 calls `/api/admin/v1/backfills` directly (see `docs/data-backfills.md`).
+On the operator API, `nip-fi-policy status --operation-id <uuid>` (or
+`--community-id <uuid> --host <host>`) and `membership-policy status
+--community-id <uuid> --host <host>` are signed reads of
+`/operator/communities/{nip-fi,membership}-policy`. An operation read exits 0
+for `applied`, 10 `pending`, 11 `superseded`, 12 `unavailable`.
 
 ```sh
 buzz operator --origin https://operator.example.org \

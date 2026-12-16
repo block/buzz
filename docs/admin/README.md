@@ -75,9 +75,10 @@ Both use the same operator origin and NIP-98 signature as the `joined` route.
 closes a community to non-members (`false` reopens it) and drops this pod's
 live non-member sessions; other pods drop theirs on their next sweep.
 `GET /operator/communities/membership-policy?community_id=<uuid>&expected_host=<host>`
-returns the stored and effective setting. `buzz operator --origin <operator origin> propose membership-policy close|open
+returns the stored and effective setting; `buzz operator --origin <operator origin>
+membership-policy status --community-id <uuid> --host <host>` reads it. `buzz operator --origin <operator origin> propose membership-policy close|open
 --community-id <uuid> --host <host>` sends the POST as an operator command;
-read the setting with the signed GET. Open communities do not add users to
+read the setting with `membership-policy status`. Open communities do not add users to
 `relay_members`, so closing one drops everyone not on the roster: add members
 first.
 
