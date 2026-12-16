@@ -301,6 +301,13 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
         (5.0..=7.5).contains(&next),
         "attempt 3 waits the gateway's 7 seconds, not the backoff: {next}"
     );
+    // Park the busy item so it cannot come due again (7 seconds) while the
+    // later cases tick this same worker, however long they take.
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(busy)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
 
     // An error taking the community serving lease says nothing about the
     // community: the wake retries and nothing is sent.
