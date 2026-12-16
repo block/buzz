@@ -2698,14 +2698,80 @@ mod tests {
         }
         let unscoped = "SELECT id FROM events WHERE id = $1";
         let scoped = "SELECT id FROM events WHERE community_id = $1";
+        // The template sends a statement, so a call the lint cannot expand
+        // is a dynamic site; the file is checked where it is included too.
         for (name, path) in [
             ("template-bare", "include_str"),
             ("template-std", "std::include_str"),
         ] {
-            assert_unfiltered(&errors(&format!("{name}-bad"), path, unscoped));
+            let bad = errors(&format!("{name}-bad"), path, unscoped);
+            assert!(
+                bad.iter().any(|error| error.contains("not filtered on")),
+                "{path}: {bad:?}"
+            );
+            assert!(
+                bad.iter().any(|error| error.contains("cannot see")),
+                "{path}: {bad:?}"
+            );
             let good = errors(&format!("{name}-good"), path, scoped);
-            assert!(good.is_empty(), "{path}: {good:?}");
+            assert_dynamic(&good);
         }
+    }
+
+    #[test]
+    fn a_macro_template_that_sends_a_statement_is_sql_whatever_its_text_looks_like() {
+        let split = "macro_rules! run {\n    () => { sqlx::query(concat!(\"SEL\", \"ECT id FROM events WHERE id = $1\")) };\n}\npub(crate) use run;\n";
+        let imported = "use sqlx::query;\nmacro_rules! run {\n    () => { query(\"x\") };\n}\npub(crate) use run;\n";
+        let macro_form =
+            "macro_rules! run {\n    () => { sqlx::query!(\"x\") };\n}\npub(crate) use run;\n";
+        let as_form = "macro_rules! run {\n    () => { sqlx::query_as::<_, (i64,)>(\"x\") };\n}\npub(crate) use run;\n";
+        let scalar = "macro_rules! run {\n    () => { sqlx::query_scalar::<_, i64>(\"x\") };\n}\npub(crate) use run;\n";
+        let imported_as = "use sqlx::query_as;\nmacro_rules! run {\n    () => { query_as::<_, (i64,)>(\"x\") };\n}\npub(crate) use run;\n";
+        let imported_scalar = "use sqlx::query_scalar;\nmacro_rules! run {\n    () => { query_scalar(\"x\") };\n}\npub(crate) use run;\n";
+        let cases = [
+            ("tmpl-as-bare", as_form, "    let _ = run!();"),
+            ("tmpl-as-self", as_form, "    let _ = self::run!();"),
+            ("tmpl-scalar-bare", scalar, "    let _ = run!();"),
+            ("tmpl-scalar-self", scalar, "    let _ = self::run!();"),
+            ("tmpl-imported-as-bare", imported_as, "    let _ = run!();"),
+            (
+                "tmpl-imported-as-self",
+                imported_as,
+                "    let _ = self::run!();",
+            ),
+            (
+                "tmpl-imported-scalar-bare",
+                imported_scalar,
+                "    let _ = run!();",
+            ),
+            (
+                "tmpl-imported-scalar-self",
+                imported_scalar,
+                "    let _ = self::run!();",
+            ),
+            ("tmpl-split-bare", split, "    let _ = run!();"),
+            ("tmpl-split-self", split, "    let _ = self::run!();"),
+            ("tmpl-imported-bare", imported, "    let _ = run!();"),
+            ("tmpl-imported-self", imported, "    let _ = self::run!();"),
+            ("tmpl-macro-bare", macro_form, "    let _ = run!();"),
+            ("tmpl-macro-self", macro_form, "    let _ = self::run!();"),
+        ];
+        for (name, template, call) in cases {
+            let source = format!("{template}fn f() {{\n{call}\n}}\n");
+            let scan = Tree::new(name, &[("src/lib.rs", &source)]).scan();
+            assert!(scan.errors.is_empty(), "{name}: {:?}", scan.errors);
+            let errors = errors_of(scan);
+            assert!(
+                errors.iter().any(|error| error.contains("cannot see")),
+                "{name}: {errors:?}"
+            );
+        }
+        // A template with no statement in it, called the same ways, is silent.
+        let plain = "macro_rules! num {\n    () => { concat!(\"a\", \"b\") };\n}\npub(crate) use num;\nfn f() {\n    let _ = num!();\n    let _ = self::num!();\n}\n";
+        let scan = Tree::new("tmpl-plain", &[("src/lib.rs", plain)]).scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let errors = errors_of(scan);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

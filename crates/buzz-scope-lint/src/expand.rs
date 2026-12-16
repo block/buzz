@@ -246,11 +246,56 @@ fn body_names_sql(body: TokenStream, sqlish: &HashSet<String>) -> bool {
                 .is_ok_and(|text| is_sql(&text.value()))
         }
         TokenTree::Ident(ident) => {
-            matches!(tokens.get(index + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
-                && sqlish.contains(&ident.to_string())
+            let name = ident.to_string();
+            let next = tokens.get(index + 1);
+            let bang = matches!(next, Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+            let path = matches!(next, Some(TokenTree::Punct(colon)) if colon.as_char() == ':');
+            let called = matches!(next, Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis);
+            // A call that sends a statement: any `sqlx::` path, a `query`
+            // function imported from it, or one of its `query!` macros.
+            (name == "sqlx" && path)
+                || (SQLX_QUERIES.contains(&name.as_str()) && (bang || path || called))
+                // A joined text that looks like SQL, however it is split.
+                || (bang
+                    && matches!(name.as_str(), "concat" | "format")
+                    && matches!(tokens.get(index + 2), Some(TokenTree::Group(group)) if joins_sql(group.stream())))
+                || (bang && sqlish.contains(&name))
         }
         _ => false,
     })
+}
+
+/// The `sqlx` functions and macros that send a statement.
+const SQLX_QUERIES: [&str; 12] = [
+    "query",
+    "query_as",
+    "query_scalar",
+    "query_with",
+    "query_as_with",
+    "query_scalar_with",
+    "query_unchecked",
+    "query_as_unchecked",
+    "query_scalar_unchecked",
+    "query_file",
+    "query_file_as",
+    "query_file_scalar",
+];
+
+/// True when the string literals written directly in `tokens`, joined, look
+/// like SQL (`"SEL", "ECT id FROM t"`).
+fn joins_sql(tokens: TokenStream) -> bool {
+    let joined: String = tokens
+        .into_iter()
+        .filter_map(|token| match token {
+            TokenTree::Literal(literal) => {
+                syn::parse2::<syn::LitStr>(TokenStream::from(TokenTree::Literal(literal)))
+                    .ok()
+                    .map(|text| text.value())
+            }
+            _ => None,
+        })
+        .collect();
+    is_sql(&joined)
 }
 
 /// The name of a macro the lint may expand: `concat!`, `format!` and
