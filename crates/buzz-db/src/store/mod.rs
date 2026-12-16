@@ -71,8 +71,20 @@ mod home_channel_writers_postgres_tests;
 #[cfg(test)]
 mod moderation_home_backfill_postgres_tests;
 
+#[cfg(test)]
+mod reaction_channel_backfill_postgres_tests;
+
+#[cfg(test)]
+mod workflow_home_backfill_postgres_tests;
+
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
+
+/// Backfill: the target event's channel on old reaction rows.
+pub mod reaction_channel_backfill;
+
+/// Backfill: the home channel id on old workflow rows.
+pub mod workflow_home_backfill;
 
 /// Home feed queries.
 pub mod feed;

@@ -937,7 +937,14 @@ fn has_any_tenant_local_chokepoint(source: &str) -> bool {
         || source.contains(COMMUNITY_CHOKEPOINT_LEGACY_MARKER)
 }
 
-const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 2] = ["&mut CommunityTx", "&mut crate::CommunityTx"];
+/// `&mut BackfillTx` is a route too: a backfill batch runs on the framework's
+/// own transaction, and its definition takes the shared community deletion lock
+/// through `BackfillTx::admit_community` before it writes that community's rows.
+const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 3] = [
+    "&mut CommunityTx",
+    "&mut crate::CommunityTx",
+    "&mut BackfillTx",
+];
 
 const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
     "pub async fn replace_member_event(",

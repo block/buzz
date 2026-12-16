@@ -391,7 +391,7 @@ pub async fn create_workflow(
     .bind(community_id.as_uuid())
     .bind(name)
     .bind(owner_pubkey)
-    .bind(channel_id)
+    .bind(channel_id.unwrap_or(HOME_CHANNEL_ID))
     .bind(definition_json)
     .bind(definition_hash)
     .execute(tx.conn())
@@ -439,7 +439,7 @@ pub async fn upsert_workflow(
             definition_hash = EXCLUDED.definition_hash,
             updated_at = NOW()
         WHERE workflows.owner_pubkey = EXCLUDED.owner_pubkey
-          AND workflows.channel_id IS NOT DISTINCT FROM EXCLUDED.channel_id
+          AND COALESCE(workflows.channel_id, $8) = EXCLUDED.channel_id
         RETURNING id
         "#,
     )
@@ -447,9 +447,10 @@ pub async fn upsert_workflow(
     .bind(id)
     .bind(name)
     .bind(owner_pubkey)
-    .bind(channel_id)
+    .bind(channel_id.unwrap_or(HOME_CHANNEL_ID))
     .bind(definition_json)
     .bind(definition_hash)
+    .bind(HOME_CHANNEL_ID)
     .fetch_optional(tx.conn())
     .await?;
     tx.commit().await?;
@@ -3252,6 +3253,8 @@ mod postgres_tests {
             }
         }
 
+        // The workflow row itself stores the home id, and reads back as having
+        // no channel whether it stores the home id or an old NULL.
         let workflow_id = create_workflow(
             &pool,
             community,
@@ -3263,18 +3266,86 @@ mod postgres_tests {
         )
         .await
         .expect("create home workflow");
-        sqlx::query("UPDATE workflows SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+        let stored_channel = || async {
+            sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT channel_id FROM workflows WHERE community_id = $1 AND id = $2",
+            )
             .bind(community.as_uuid())
             .bind(workflow_id)
-            .bind(HOME_CHANNEL_ID)
-            .execute(&pool)
+            .fetch_one(&pool)
             .await
-            .expect("store home channel");
-        let record = get_workflow(&pool, community, workflow_id)
+            .expect("read stored workflow channel")
+        };
+        assert_eq!(stored_channel().await, Some(HOME_CHANNEL_ID));
+        for stored in [Some(HOME_CHANNEL_ID), None] {
+            sqlx::query("UPDATE workflows SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(workflow_id)
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .expect("store the channel");
+            let record = get_workflow(&pool, community, workflow_id)
+                .await
+                .expect("read workflow");
+            assert_eq!(record.channel_id, None);
+            assert_eq!(record.scope(), Scope::Home(community));
+        }
+    }
+
+    /// Saving again at the same id keeps one workflow, whether the stored row
+    /// holds the home id or an old NULL; another channel is still refused.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn upsert_treats_a_null_and_the_home_id_as_the_same_channel() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let owner = vec![0xb3; 32];
+        ensure_user(&pool, community, &owner)
             .await
-            .expect("read workflow");
-        assert_eq!(record.channel_id, None);
-        assert_eq!(record.scope(), Scope::Home(community));
+            .expect("ensure owner");
+        let channel = make_channel(&pool, community, &owner).await;
+        let id = Uuid::new_v4();
+        let save = |channel: Option<Uuid>| {
+            let (pool, owner) = (pool.clone(), owner.clone());
+            async move {
+                upsert_workflow(
+                    &pool,
+                    community,
+                    id,
+                    channel,
+                    &owner,
+                    "home-upsert",
+                    r#"{"trigger":{"on":"schedule"},"steps":[]}"#,
+                    &[0u8; 32],
+                )
+                .await
+            }
+        };
+        save(None).await.expect("create");
+        for stored in [Some(HOME_CHANNEL_ID), None] {
+            sqlx::query("UPDATE workflows SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(id)
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .expect("store the channel");
+            save(None).await.expect("save again");
+            assert!(
+                matches!(save(Some(channel)).await, Err(DbError::AccessDenied(_))),
+                "another channel is refused"
+            );
+        }
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM workflows WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        assert_eq!(rows, 1);
     }
 
     // -- SEC-006: disable-on-membership-loss primitive -------------------------
