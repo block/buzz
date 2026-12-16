@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use buzz_core::kind::KIND_EVENT_REMINDER;
 use buzz_core::CommunityId;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -353,6 +353,57 @@ async fn backfill_does_not_queue_a_reminder_that_already_has_an_item() {
             .await
             .expect("read state");
     assert_eq!(finished_state, "failed");
+
+    // The backfill completed, but the failed item can never be claimed again:
+    // readiness sees a reminder only a finished item covers.
+    let readiness = db
+        .reminder_due_backfill_readiness(Scope::Fleet)
+        .await
+        .expect("readiness");
+    assert!(readiness.completed);
+    assert_eq!(readiness.pending_without_item, 0);
+    assert_eq!(readiness.pending_with_only_finished_items, 1);
+    assert!(!readiness.is_ready());
+
+    // Pruning removes the failed row, and the reminder now has no item at all.
+    sqlx::query("DELETE FROM outbox WHERE community_id = $1 AND dedup_key = $2")
+        .bind(community.as_uuid())
+        .bind(finished.id.to_hex())
+        .execute(&pool)
+        .await
+        .expect("prune the failed item");
+    let readiness = db
+        .reminder_due_backfill_readiness(Scope::Fleet)
+        .await
+        .expect("readiness");
+    assert_eq!(readiness.pending_without_item, 1);
+    assert_eq!(readiness.pending_with_only_finished_items, 0);
+    assert!(!readiness.is_ready());
+
+    // A requeued item a worker can claim makes the deployment ready.
+    let mut conn = pool.acquire().await.expect("connection");
+    let created =
+        DateTime::from_timestamp(finished.created_at.as_secs() as i64, 0).expect("created_at");
+    let queued = super::outbox::enqueue_many_in_backfill(
+        &mut conn,
+        REMINDER_DUE_KIND,
+        REMINDER_MAX_ATTEMPTS,
+        &[super::outbox::BackfillItem {
+            community,
+            channel_id: None,
+            dedup_key: finished.id.to_hex(),
+            payload: super::reminder::due_payload(&finished.id.to_hex(), created),
+            run_after_secs: 0,
+        }],
+    )
+    .await
+    .expect("requeue");
+    assert_eq!(queued, 1);
+    let readiness = db
+        .reminder_due_backfill_readiness(Scope::Fleet)
+        .await
+        .expect("readiness");
+    assert!(readiness.is_ready(), "{readiness:?}");
 }
 
 /// A delivered reminder (a delivery time or a claim in flight), a deleted
@@ -520,6 +571,88 @@ async fn backfill_resumes_from_its_checkpoint_in_bounded_batches() {
     );
     assert!(matches!(again, Control::Unchanged(_)), "{again:?}");
     assert_eq!(item_count(&pool, first).await, 700);
+}
+
+/// Insert `count` pending reminders that share one community, due time and
+/// `created_at`, so only the event id tells them apart, straight into `events`.
+async fn seed_tied_reminders(
+    pool: &PgPool,
+    community: CommunityId,
+    count: i32,
+    not_before: i64,
+    created_at: i64,
+) {
+    sqlx::query(
+        "INSERT INTO events \
+         (community_id, id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before) \
+         SELECT $1, sha256(('tie' || n::text)::bytea), sha256('p'::bytea), \
+                to_timestamp($2::bigint), $3, '[]'::jsonb, 'x', decode(repeat('00', 64), 'hex'), \
+                'tie-' || n::text, $4::bigint \
+         FROM generate_series(1, $5) n",
+    )
+    .bind(community.as_uuid())
+    .bind(created_at)
+    .bind(KIND_EVENT_REMINDER as i32)
+    .bind(not_before)
+    .bind(count)
+    .execute(pool)
+    .await
+    .expect("seed tied reminders");
+}
+
+/// More reminders than one batch that all share a community, due time and
+/// `created_at`: the event id is the only tiebreaker. The batch stops after
+/// the first page and a new claim resumes it, and every reminder is queued
+/// exactly once.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn backfill_pages_through_reminders_that_share_every_key_but_the_id() {
+    let (pool, _scratch, db) = scratch("reminder_backfill_ties").await;
+    let store_ = db.backfill_store();
+    let community = community(&pool).await;
+    let now = Utc::now().timestamp();
+    seed_tied_reminders(&pool, community, 1300, now + 600, now - 5).await;
+    let definition = ReminderDueItems::new().expect("definition");
+    let claim = started(&store_, &definition).await;
+
+    let outcome = store_
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .expect("first batch");
+    assert_eq!(outcome, BatchOutcome::Advanced { items: 500 });
+    assert_eq!(item_count(&pool, community).await, 500);
+    store_.release(&claim).await.expect("release");
+
+    let claim = claim_row(&store_, &definition).await;
+    let outcomes = run_batches(&store_, &definition, &claim).await;
+    assert_eq!(
+        outcomes,
+        vec![
+            BatchOutcome::Advanced { items: 500 },
+            BatchOutcome::ReachedBound { items: 300 }
+        ]
+    );
+    complete(&store_, &definition, &claim).await;
+
+    // Every reminder has exactly one item: no key is skipped or repeated.
+    let (rows, distinct, reminders): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT dedup_key), \
+                (SELECT count(*) FROM events WHERE community_id = $1 AND kind = $2) \
+         FROM outbox WHERE community_id = $1 AND kind = $3",
+    )
+    .bind(community.as_uuid())
+    .bind(KIND_EVENT_REMINDER as i32)
+    .bind(REMINDER_DUE_KIND)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!((rows, distinct, reminders), (1300, 1300, 1300));
+    assert_eq!(row(&store_, &definition).await.items, 1300);
+    let readiness = db
+        .reminder_due_backfill_readiness(Scope::Fleet)
+        .await
+        .expect("readiness");
+    assert!(readiness.is_ready(), "{readiness:?}");
 }
 
 /// A community being deleted whose reminders all have items changes nothing,
@@ -692,6 +825,46 @@ async fn validation_fails_for_a_reminder_the_walk_missed() {
     );
     assert_eq!(row(&store_, &definition).await.state, BackfillState::Failed);
     assert_eq!(item_count(&pool, low).await, 0);
+}
+
+/// A reminder stored without an item above the bound is neither visited nor
+/// validated: the backfill completes, and only readiness sees it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn completion_can_be_green_while_readiness_is_false_for_a_row_above_the_bound() {
+    let (pool, _scratch, db) = scratch("reminder_backfill_above").await;
+    let store_ = db.backfill_store();
+    let low = community_with_id(&pool, Uuid::from_u128(1)).await;
+    let high = community_with_id(
+        &pool,
+        Uuid::from_u128(0x8000_0000_0000_0000_0000_0000_0000_0000),
+    )
+    .await;
+    let now = Utc::now().timestamp();
+    store(&db, low, None, "low", Some(now + 60)).await;
+    drop_items(&pool, low).await;
+
+    let definition = ReminderDueItems::new().expect("definition");
+    let claim = started(&store_, &definition).await;
+    // An old relay stores one after the bound was captured, above it.
+    store(&db, high, None, "late", Some(now + 60)).await;
+    drop_items(&pool, high).await;
+    let outcomes = run_batches(&store_, &definition, &claim).await;
+    assert!(matches!(
+        outcomes.last(),
+        Some(BatchOutcome::ReachedBound { .. })
+    ));
+    complete(&store_, &definition, &claim).await;
+    assert_eq!(item_count(&pool, low).await, 1);
+    assert_eq!(item_count(&pool, high).await, 0);
+
+    let readiness = db
+        .reminder_due_backfill_readiness(Scope::Fleet)
+        .await
+        .expect("readiness");
+    assert!(readiness.completed);
+    assert_eq!(readiness.pending_without_item, 1);
+    assert!(!readiness.is_ready());
 }
 
 /// With no reminders there is nothing to cover, and the backfill completes.
