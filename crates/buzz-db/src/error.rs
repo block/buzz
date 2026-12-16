@@ -213,6 +213,10 @@ pub enum DbError {
     /// duplicate source message ID, or invalid terminal transition).
     #[error("channel import conflict: {0}")]
     ChannelImportConflict(String),
+
+    /// An operator command step was refused; see the refusal for why.
+    #[error("operator command refused: {0}")]
+    OperatorCommand(crate::store::operator_commands::CommandRefusal),
 }
 
 impl DbError {
@@ -503,6 +507,7 @@ impl DatastoreSpanError for DbError {
             E::ChannelImportDisconnected => "channel_import_disconnected",
             E::ChannelImportRestricted { .. } => "channel_import_restricted",
             E::ChannelImportConflict(_) => "channel_import_conflict",
+            E::OperatorCommand(_) => "operator_command",
         }
     }
 
