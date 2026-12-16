@@ -28,6 +28,8 @@ use buzz_db::backfill::{
     EventsWalk, ExecutionLimits, ValidationOutcome,
 };
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
+use buzz_db::reaction_channel_backfill::ReactionChannel;
+use buzz_db::workflow_home_backfill::WorkflowHomeChannel;
 use buzz_db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -75,6 +77,14 @@ pub fn registrations(example: bool) -> Result<Vec<Registration>> {
         ),
         automatic: false,
     }];
+    registrations.push(Registration {
+        definition: Arc::new(ReactionChannel::new().context("reaction channel backfill")?),
+        automatic: false,
+    });
+    registrations.push(Registration {
+        definition: Arc::new(WorkflowHomeChannel::new().context("workflow home channel backfill")?),
+        automatic: false,
+    });
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),

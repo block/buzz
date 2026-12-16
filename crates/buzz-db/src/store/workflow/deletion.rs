@@ -7,7 +7,7 @@ use nostr::Event;
 use uuid::Uuid;
 
 use crate::CommunityTx;
-use crate::{Db, DbError, Result, Scope};
+use crate::{Db, DbError, Result, Scope, HOME_CHANNEL_ID};
 
 /// Committed changes made by a workflow-coordinate deletion.
 #[derive(Debug, Default)]
@@ -175,7 +175,8 @@ async fn delete_workflow_in_transaction(
 
 /// Delete a locked workflow and the rows that hang off it, children first, so
 /// no foreign-key action is needed: scheduled fires, approvals (of the workflow
-/// or any of its runs), then runs. Returns the workflow's `channel_id`.
+/// or any of its runs), then runs. Returns the workflow's channel, or `None` when
+/// it has none.
 async fn delete_workflow_with_children(tx: &mut CommunityTx, id: Uuid) -> Result<Option<Uuid>> {
     let community = *tx.community().as_uuid();
     // Fires go before the run lock. A new fire claim key-share locks the
@@ -218,13 +219,15 @@ async fn delete_workflow_with_children(tx: &mut CommunityTx, id: Uuid) -> Result
         .bind(id)
         .execute(tx.conn())
         .await?;
-    Ok(sqlx::query_scalar(
+    let channel: Option<Uuid> = sqlx::query_scalar(
         "DELETE FROM workflows WHERE community_id = $1 AND id = $2 RETURNING channel_id",
     )
     .bind(community)
     .bind(id)
     .fetch_one(tx.conn())
-    .await?)
+    .await?;
+    // A workflow with no channel stores the home id (or NULL on an old row).
+    Ok(channel.filter(|channel| *channel != HOME_CHANNEL_ID))
 }
 
 #[cfg(test)]
