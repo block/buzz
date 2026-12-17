@@ -839,8 +839,19 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, handle, mentionable, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, handle, mentionable, auto_join, channel_type)"
                 ));
+            }
+
+            // A `channel_type` tag makes a group DM a private stream. It has
+            // its own rules (`validate_dm_conversion`): no other check below
+            // applies to it.
+            if event
+                .tags
+                .iter()
+                .any(|t| t.kind().to_string() == CHANNEL_TYPE_TAG)
+            {
+                return validate_dm_conversion(tenant, state, event, &channel, channel_id).await;
             }
 
             // Validate archived, unlisted and admin_adds values before
@@ -1658,11 +1669,95 @@ const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 /// channel role.
 const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
 
+/// The kind:9002 tag that makes a group DM a private stream:
+/// `["channel_type", "stream"]`. See [`validate_dm_conversion`].
+const CHANNEL_TYPE_TAG: &str = "channel_type";
+
+/// The metadata tags a DM conversion may carry besides [`CHANNEL_TYPE_TAG`].
+const DM_CONVERSION_TAGS: &[&str] = &["name", "about"];
+
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
     PRIVILEGED_METADATA_TAGS.contains(&kind)
         || MEMBER_METADATA_TAGS.contains(&kind)
         || RELAY_ROLE_METADATA_TAGS.contains(&kind)
+        || kind == CHANNEL_TYPE_TAG
+}
+
+/// Authorize a kind:9002 that makes a group DM a private stream, in place.
+///
+/// A DM has no owners or admins, so this is the one 9002 a DM member sends.
+/// It is fenced to exactly that: one `["channel_type", "stream"]` tag, on a
+/// channel that is a DM, sent by an active member, with a valid `name` and
+/// no metadata tag but `name` and `about`. Under the channel's locks the store
+/// checks again that it is still a DM and that the sender is a member, and also
+/// that the sender is a person, not an agent, that the DM has at least
+/// [`buzz_db::dm::MIN_CONVERTIBLE_DM_MEMBERS`] members, and that it is not the
+/// relay's moderation DM (`convert_dm_in_transaction`). A channel never
+/// becomes a DM again.
+async fn validate_dm_conversion(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel: &buzz_db::channel::ChannelRecord,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    let mut types = event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == CHANNEL_TYPE_TAG)
+        .map(|t| t.content());
+    match (types.next(), types.next()) {
+        (Some(Some("stream")), None) => {}
+        (_, Some(_)) => anyhow::bail!("a kind:9002 takes at most one channel_type tag"),
+        _ => anyhow::bail!("channel_type can only change to \"stream\""),
+    }
+    if channel.channel_type != buzz_db::channel::ChannelType::Dm.as_str() {
+        // A resend of a conversion that committed is confirmed as a
+        // duplicate when it is stored, not refused.
+        if state
+            .db
+            .get_event_by_id_for_event_write(
+                Scope::Community(tenant.community()),
+                event.id.as_bytes(),
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        anyhow::bail!("only a DM can become a channel");
+    }
+    if let Some(other) = event
+        .tags
+        .iter()
+        .map(|t| t.kind().to_string())
+        .find(|kind| {
+            is_metadata_tag(kind)
+                && kind != CHANNEL_TYPE_TAG
+                && !DM_CONVERSION_TAGS.contains(&kind.as_str())
+        })
+    {
+        anyhow::bail!("a DM conversion cannot also change {other}");
+    }
+    let mut name = None;
+    for t in event.tags.iter() {
+        if t.kind().to_string() == "name" {
+            name = Some(t.content().unwrap_or_default());
+        }
+    }
+    let name = name.ok_or_else(|| anyhow::anyhow!("a DM conversion must name the channel"))?;
+    if let Some(error) = buzz_core::channel::channel_name_error(name) {
+        anyhow::bail!(error);
+    }
+    let actor = event.pubkey.to_bytes();
+    if !state
+        .is_member_cached(tenant.community(), channel_id, &actor)
+        .await?
+    {
+        anyhow::bail!("not a member");
+    }
+    Ok(())
 }
 
 /// True when a relay operator sends `event` and it only renames `channel`, a
@@ -2625,6 +2720,16 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid mentionable value: {val}")),
                 });
             }
+            // Checked during authorization (`validate_dm_conversion`); fail
+            // closed on any other value.
+            CHANNEL_TYPE_TAG => {
+                if val != "stream" {
+                    return Err(anyhow::anyhow!("invalid channel_type value: {val}"));
+                }
+                edit.convert_dm = Some(buzz_db::channel::DmConversionRequest {
+                    relay_pubkey: state.relay_keypair.public_key().to_bytes().to_vec(),
+                });
+            }
             _ => {}
         }
     }
@@ -2735,6 +2840,20 @@ pub(crate) async fn persist_edit_metadata(
             if let Err(e) = evict_non_member_channel_subscriptions(tenant, state, channel_id).await
             {
                 warn!(channel = %channel_id, error = %e, "non-member subscription eviction failed");
+            }
+        }
+    }
+    if let Some(converted) = &write.converted {
+        // The channel left the DMs: its type, its members' roles and who has
+        // it hidden changed, so every cached view of them is stale.
+        state.invalidate_all_accessible_channels(tenant);
+        state.invalidate_channel_visibility(tenant, channel_id);
+        for member in &converted.members {
+            state.invalidate_membership(tenant, channel_id, member);
+        }
+        for viewer in &converted.unhidden {
+            if let Err(e) = publish_dm_visibility_snapshot(tenant, state, viewer).await {
+                warn!(channel = %channel_id, error = %e, "DM conversion: visibility snapshot failed");
             }
         }
     }

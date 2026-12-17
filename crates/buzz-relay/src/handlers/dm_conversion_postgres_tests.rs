@@ -1,0 +1,341 @@
+//! Postgres-backed tests for making a group DM a private channel in place:
+//! a kind:9002 with `["channel_type", "stream"]` that a person in the DM
+//! signs (NOSTR.md, "DM conversion").
+
+use std::sync::Arc;
+
+use buzz_core::TenantContext;
+use buzz_db::Scope;
+use nostr::{Event, EventBuilder, Keys, Kind, Tag};
+use uuid::Uuid;
+
+use super::group_state_postgres_tests::{
+    community, create_channel, group_state_tags, http_auth, state,
+};
+use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
+use crate::state::AppState;
+
+fn hex(keys: &Keys) -> String {
+    keys.public_key().to_hex()
+}
+
+fn sign(actor: &Keys, kind: u16, tags: &[Vec<String>]) -> Event {
+    let tags: Vec<Tag> = tags
+        .iter()
+        .map(|tag| Tag::parse(tag.clone()).expect("tag"))
+        // A unique tag so identical commands are distinct events.
+        .chain([Tag::parse(["client", &Uuid::new_v4().to_string()]).expect("tag")])
+        .collect();
+    EventBuilder::new(Kind::Custom(kind), "")
+        .tags(tags)
+        .sign_with_keys(actor)
+        .expect("sign")
+}
+
+/// Open a DM of `actor` and `others` (kind:41010) and return its id.
+async fn open_dm(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    actor: &Keys,
+    others: &[&Keys],
+) -> Uuid {
+    let tags: Vec<Vec<String>> = others.iter().map(|k| vec!["p".into(), hex(k)]).collect();
+    let result = ingest_event(state, tenant, sign(actor, 41010, &tags), http_auth(actor))
+        .await
+        .expect("open DM");
+    let json: serde_json::Value = serde_json::from_str(
+        result
+            .message
+            .strip_prefix("response:")
+            .unwrap_or_else(|| panic!("no response in {:?}", result.message)),
+    )
+    .expect("response json");
+    json["channel_id"]
+        .as_str()
+        .expect("channel_id")
+        .parse()
+        .expect("uuid")
+}
+
+/// The tags of a conversion of `channel` to a channel named `name`.
+fn conversion_tags(channel: Uuid, name: &str) -> Vec<Vec<String>> {
+    vec![
+        vec!["h".into(), channel.to_string()],
+        vec!["name".into(), name.into()],
+        vec!["about".into(), String::new()],
+        vec!["channel_type".into(), "stream".into()],
+    ]
+}
+
+async fn send(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    actor: &Keys,
+    event: Event,
+) -> Result<IngestResult, IngestError> {
+    ingest_event(state, tenant, event, http_auth(actor)).await
+}
+
+fn refused(result: Result<IngestResult, IngestError>, needle: &str) {
+    match result {
+        Err(IngestError::Rejected(message)) => {
+            assert!(message.contains(needle), "{message:?} lacks {needle:?}")
+        }
+        Ok(result) if !result.accepted => {
+            assert!(
+                result.message.contains(needle),
+                "{:?} lacks {needle:?}",
+                result.message
+            )
+        }
+        Ok(result) => panic!(
+            "expected a refusal containing {needle:?}, got acceptance {:?}",
+            result.message
+        ),
+        Err(other) => panic!("expected a refusal containing {needle:?}, got {other:?}"),
+    }
+}
+
+async fn channel_type(state: &AppState, tenant: &TenantContext, channel: Uuid) -> String {
+    state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), channel))
+        .await
+        .expect("channel")
+        .channel_type
+}
+
+async fn role_of(state: &AppState, tenant: &TenantContext, channel: Uuid, keys: &Keys) -> String {
+    state
+        .db
+        .get_members(Scope::Channel(tenant.community(), channel))
+        .await
+        .expect("members")
+        .into_iter()
+        .find(|m| m.pubkey == keys.public_key().to_bytes())
+        .map(|m| m.role)
+        .expect("a member")
+}
+
+/// Make `agent` an agent owned by `owner`.
+async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owner: &Keys) {
+    let agent_bytes = agent.public_key().to_bytes();
+    let owner_bytes = owner.public_key().to_bytes();
+    for pk in [&agent_bytes, &owner_bytes] {
+        state
+            .db
+            .ensure_user(Scope::Home(tenant.community()), pk)
+            .await
+            .expect("user");
+    }
+    state
+        .db
+        .set_agent_owner(Scope::Home(tenant.community()), &agent_bytes, &owner_bytes)
+        .await
+        .expect("owner");
+}
+
+/// A person in a group DM makes it a private channel in place: same id,
+/// members and privacy; the converter owns it and the other people are
+/// admins; a member who had hidden it sees it again; its relay-signed
+/// metadata says `stream` and no longer `hidden`; and the same people now get
+/// a new DM. A resend is a duplicate, not a refusal.
+/// Mutations: skip the type change, the role update, the unhide or the
+/// identity release in `convert_dm_in_transaction` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_person_converts_a_group_dm_in_place() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+
+    // B hides the DM.
+    let hide = sign(&b, 41012, &[vec!["h".into(), dm.to_string()]]);
+    send(&state, &tenant, &b, hide).await.expect("hide");
+    assert_eq!(
+        state
+            .db
+            .list_hidden_dms(Scope::User(tenant.community(), b.public_key()))
+            .await
+            .expect("hidden"),
+        vec![dm],
+        "B hid the DM"
+    );
+
+    let conversion = sign(&a, 9002, &conversion_tags(dm, "Launch planning"));
+    let result = send(&state, &tenant, &a, conversion.clone())
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+
+    let channel = state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), dm))
+        .await
+        .expect("channel");
+    assert_eq!(channel.channel_type, "stream");
+    assert_eq!(channel.visibility, "private");
+    assert_eq!(channel.name, "Launch planning");
+    assert_eq!(role_of(&state, &tenant, dm, &a).await, "owner");
+    assert_eq!(role_of(&state, &tenant, dm, &b).await, "admin");
+    assert_eq!(role_of(&state, &tenant, dm, &c).await, "admin");
+    assert!(
+        state
+            .db
+            .list_hidden_dms(Scope::User(tenant.community(), b.public_key()))
+            .await
+            .expect("hidden")
+            .is_empty(),
+        "B sees the channel again"
+    );
+
+    let metadata = group_state_tags(&state, &tenant, dm, 39000).await;
+    assert!(
+        metadata
+            .iter()
+            .any(|t| t[0] == "t" && t.get(1).map(String::as_str) == Some("stream")),
+        "{metadata:?}"
+    );
+    assert!(!metadata.iter().any(|t| t[0] == "hidden"), "{metadata:?}");
+    let admins = group_state_tags(&state, &tenant, dm, 39001).await;
+    for keys in [&a, &b, &c] {
+        assert!(
+            admins
+                .iter()
+                .any(|t| t[0] == "p" && t.get(1) == Some(&hex(keys))),
+            "{admins:?} lists {}",
+            hex(keys)
+        );
+    }
+
+    // The same people now get a new, empty DM.
+    let again = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    assert_ne!(again, dm, "the channel is no longer these people's DM");
+    assert_eq!(channel_type(&state, &tenant, again).await, "dm");
+
+    let resend = send(&state, &tenant, &a, conversion).await.expect("resend");
+    assert!(resend.accepted, "{:?}", resend.message);
+    assert!(
+        resend.message.starts_with("duplicate"),
+        "{:?}",
+        resend.message
+    );
+}
+
+/// Every fence on the conversion refuses the event, stores nothing and leaves
+/// the DM a DM: a 1:1 DM, a sender outside the DM, an agent in it, a value
+/// other than `stream`, another metadata tag beside it, no name, a channel
+/// that is not a DM, and the relay's moderation DM.
+/// Mutation: drop any one check in `validate_dm_conversion` or
+/// `convert_dm_in_transaction` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn conversion_fences_refuse() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-fence").await;
+    let (a, b, c, outsider) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let agent = Keys::generate();
+    make_agent(&state, &tenant, &agent, &a).await;
+
+    let one_to_one = open_dm(&state, &tenant, &a, &[&b]).await;
+    refused(
+        send(
+            &state,
+            &tenant,
+            &a,
+            sign(&a, 9002, &conversion_tags(one_to_one, "Pair")),
+        )
+        .await,
+        "at least 3 members",
+    );
+    assert_eq!(channel_type(&state, &tenant, one_to_one).await, "dm");
+
+    let group = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
+    refused(
+        send(
+            &state,
+            &tenant,
+            &outsider,
+            sign(&outsider, 9002, &conversion_tags(group, "X")),
+        )
+        .await,
+        "not a member",
+    );
+    refused(
+        send(
+            &state,
+            &tenant,
+            &agent,
+            sign(&agent, 9002, &conversion_tags(group, "X")),
+        )
+        .await,
+        "only a person",
+    );
+    let mut forum = conversion_tags(group, "X");
+    forum[3][1] = "forum".into();
+    refused(
+        send(&state, &tenant, &a, sign(&a, 9002, &forum)).await,
+        "can only change to \"stream\"",
+    );
+    let mut opened = conversion_tags(group, "X");
+    opened.push(vec!["visibility".into(), "open".into()]);
+    refused(
+        send(&state, &tenant, &a, sign(&a, 9002, &opened)).await,
+        "cannot also change visibility",
+    );
+    let mut unnamed = conversion_tags(group, "X");
+    unnamed.remove(1);
+    refused(
+        send(&state, &tenant, &a, sign(&a, 9002, &unnamed)).await,
+        "must name the channel",
+    );
+    assert_eq!(channel_type(&state, &tenant, group).await, "dm");
+
+    let stream = create_channel(&state, &tenant, &a, &[]).await;
+    refused(
+        send(
+            &state,
+            &tenant,
+            &a,
+            sign(&a, 9002, &conversion_tags(stream, "X")),
+        )
+        .await,
+        "only a DM can become a channel",
+    );
+
+    // The relay's moderation DM: the relay, a person and two more people.
+    let relay = state.relay_keypair.public_key().to_bytes();
+    let (pa, pb, pc) = (
+        a.public_key().to_bytes(),
+        b.public_key().to_bytes(),
+        c.public_key().to_bytes(),
+    );
+    let (moderation, _) = state
+        .db
+        .create_dm(
+            Scope::Home(tenant.community()),
+            &[relay.as_slice(), &pa, &pb, &pc],
+            &relay,
+            false,
+            &|_: &str, _: &[u8]| Ok(()),
+        )
+        .await
+        .expect("moderation DM");
+    refused(
+        send(
+            &state,
+            &tenant,
+            &a,
+            sign(&a, 9002, &conversion_tags(moderation.id, "X")),
+        )
+        .await,
+        "cannot be changed",
+    );
+    assert_eq!(channel_type(&state, &tenant, moderation.id).await, "dm");
+}

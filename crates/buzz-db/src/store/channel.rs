@@ -1640,6 +1640,24 @@ pub(crate) async fn lock_channel_for_settings_write<'tx>(
     lock_channel_row(tx, channel_id, updates.changes_admission(), ttl).await
 }
 
+/// Takes the locks a DM conversion carrying `updates` needs, in the same order
+/// as [`lock_channel_for_settings_write`]. A conversion changes the channel's
+/// type and its members' roles, which decide admission, so it always takes the
+/// membership lock: a membership write (kind:41011 included) or a huddle join
+/// either commits first or sees the channel converted.
+async fn lock_channel_for_dm_conversion<'tx>(
+    tx: &'tx mut crate::CommunityTx,
+    channel_id: Uuid,
+    updates: &ChannelUpdate,
+) -> Result<ChannelSettingsWriter<'tx>> {
+    let ttl = if updates.ttl_seconds.is_some() {
+        TtlLock::Exclusive
+    } else {
+        TtlLock::Shared
+    };
+    lock_channel_row(tx, channel_id, true, ttl).await
+}
+
 /// Takes the locks that deleting `channel_id` needs, in the same order as
 /// [`lock_channel_for_settings_write`]. A delete ends admission, so it takes
 /// the membership lock: a membership write or a huddle join either commits
@@ -2032,6 +2050,39 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
+    /// Set when the event makes a group DM a private stream
+    /// (`["channel_type", "stream"]`). Such an edit may change only the name,
+    /// which it must set, and the description.
+    pub convert_dm: Option<DmConversionRequest>,
+}
+
+/// A kind:9002 conversion of a group DM to a private stream. See
+/// [`crate::dm::convert_dm_in_transaction`].
+pub struct DmConversionRequest {
+    /// The relay's own pubkey: its moderation DM never becomes a channel.
+    pub relay_pubkey: Vec<u8>,
+}
+
+impl ChannelMetadataEdit {
+    /// Whether a DM conversion changes only what one may change: the name,
+    /// which it must set, and the description.
+    fn conversion_is_name_only(&self) -> bool {
+        let c = &self.columns;
+        c.name.is_some()
+            && c.visibility.is_none()
+            && c.ttl_seconds.is_none()
+            && c.labels.is_none()
+            && c.join_role.is_none()
+            && c.unlisted.is_none()
+            && c.auto_join.is_none()
+            && c.admin_adds.is_none()
+            && c.mentionable.is_none()
+            && c.handle.is_none()
+            && self.topic.is_none()
+            && self.purpose.is_none()
+            && self.archived.is_none()
+            && !self.operator_rename
+    }
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -2043,6 +2094,8 @@ pub struct ChannelMetadataWrite {
     pub inserted: bool,
     /// The channel's visibility before this event (`"open"` or `"private"`).
     pub previous_visibility: String,
+    /// Set when the event made a group DM a private stream.
+    pub converted: Option<crate::dm::DmConversion>,
 }
 
 /// The refusal of a private-to-open change on a channel that holds, or once
@@ -2091,8 +2144,14 @@ pub(crate) async fn apply_channel_metadata_event(
     tx.set_push_enqueue(push_enqueue);
 
     // The row lock also orders two copies of the same event: the second
-    // waits, then sees the first stored.
-    let mut locked = lock_channel_for_settings_write(&mut tx, channel_id, &edit.columns).await?;
+    // waits, then sees the first stored. A DM conversion changes roles and
+    // the channel's type, which decide admission, so it also takes the
+    // membership lock.
+    let mut locked = if edit.convert_dm.is_some() {
+        lock_channel_for_dm_conversion(&mut tx, channel_id, &edit.columns).await?
+    } else {
+        lock_channel_for_settings_write(&mut tx, channel_id, &edit.columns).await?
+    };
     let previous_visibility = locked.previous_visibility().to_owned();
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
@@ -2109,6 +2168,7 @@ pub(crate) async fn apply_channel_metadata_event(
             stored,
             inserted,
             previous_visibility,
+            converted: None,
         });
     }
     // Decide the archive state and an operator's right to rename here,
@@ -2183,6 +2243,12 @@ pub(crate) async fn apply_channel_metadata_event(
     ) {
         return Err(DbError::AccessDenied(refusal.into()));
     }
+    if edit.convert_dm.is_some() && !edit.conversion_is_name_only() {
+        return Err(DbError::AccessDenied(
+            "a DM conversion sets the channel's name and may set its description, nothing else"
+                .to_string(),
+        ));
+    }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
     let ChannelMetadataEdit {
@@ -2192,8 +2258,27 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
+        convert_dm,
     } = edit;
     let actor = event.pubkey.to_bytes();
+    // Convert first: the checks it makes under the locks (still a DM, the
+    // actor a person in it) decide whether this event may rename it at all.
+    let converted = match convert_dm {
+        Some(request) => {
+            let community_id = locked.tx().community();
+            Some(
+                crate::dm::convert_dm_in_transaction(
+                    locked.tx().conn(),
+                    community_id,
+                    channel_id,
+                    &actor,
+                    &request.relay_pubkey,
+                )
+                .await?,
+            )
+        }
+        None => None,
+    };
     if !columns.is_empty() {
         update_channel_on(&mut locked, columns, &actor).await?;
     }
@@ -2220,6 +2305,7 @@ pub(crate) async fn apply_channel_metadata_event(
         stored,
         inserted,
         previous_visibility,
+        converted,
     })
 }
 

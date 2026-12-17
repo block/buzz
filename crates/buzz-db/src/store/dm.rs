@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::channel::ChannelRecord;
 use crate::error::{DbError, Result};
 use crate::{CommunityTx, Db, Scope};
+use buzz_core::channel::MemberRole;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -1081,6 +1082,102 @@ pub(crate) async fn release_dm_identity(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The role every member of a group DM except the person converting it, and
+/// except agents, gets when it becomes a private channel
+/// ([`convert_dm_in_transaction`]). The person converting it becomes its owner.
+/// Admins keep the say they had in the DM: adding people and changing the
+/// channel's settings.
+pub const DM_CONVERSION_PEOPLE_ROLE: MemberRole = MemberRole::Admin;
+
+/// The fewest active members, agents included, a DM needs to become a
+/// channel. A 1:1 DM never does.
+pub const MIN_CONVERTIBLE_DM_MEMBERS: usize = 3;
+
+/// The refusal of a conversion by someone who is not a person in the DM.
+const ONLY_PEOPLE_CONVERT: &str = "only a person in this DM can make it a channel";
+
+/// What [`convert_dm_in_transaction`] changed, for the caller's live effects.
+#[derive(Debug, Clone, Default)]
+pub struct DmConversion {
+    /// The channel's active members, whose roles may have changed.
+    pub members: Vec<Vec<u8>>,
+    /// The members who had hidden the DM and now see the channel again.
+    pub unhidden: Vec<Vec<u8>>,
+}
+
+/// Make the group DM `channel_id` a private stream, in place: same id, members
+/// and history. The caller holds the channel's membership lock and row lock
+/// (a settings write that changes admission) and has refused an archived
+/// channel; this checks the rest again under those locks:
+///
+/// - the channel is still a DM, and not the relay's moderation DM (one that
+///   holds `relay_pubkey`);
+/// - `actor` is an active member and a person, not an agent;
+/// - it has at least [`MIN_CONVERTIBLE_DM_MEMBERS`] active members.
+///
+/// Then `actor` becomes owner, every other person [`DM_CONVERSION_PEOPLE_ROLE`]
+/// (agents keep their role), no member has it hidden, and it gives up its DM
+/// identity, so opening a DM with the same people starts a new one. Its
+/// visibility stays private. A channel never becomes a DM again.
+pub(crate) async fn convert_dm_in_transaction(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    actor: &[u8],
+    relay_pubkey: &[u8],
+) -> Result<DmConversion> {
+    let members = locked_dm_members(&mut *conn, community_id, channel_id, actor).await?;
+    if members.iter().any(|m| m.as_slice() == relay_pubkey) {
+        return Err(DbError::AccessDenied(
+            "this DM cannot be changed".to_string(),
+        ));
+    }
+    let member_refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
+    let agents = agents_among(&mut *conn, community_id, &member_refs).await?;
+    if agents.contains(actor) {
+        return Err(DbError::AccessDenied(ONLY_PEOPLE_CONVERT.to_string()));
+    }
+    if members.len() < MIN_CONVERTIBLE_DM_MEMBERS {
+        return Err(DbError::AccessDenied(format!(
+            "a DM needs at least {MIN_CONVERTIBLE_DM_MEMBERS} members to become a channel"
+        )));
+    }
+    sqlx::query(
+        "UPDATE channels SET channel_type = 'stream', participant_hash = NULL, \
+             updated_at = NOW() \
+         WHERE community_id = $1 AND id = $2 AND channel_type = 'dm'",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .execute(&mut *conn)
+    .await?;
+    let agents: Vec<Vec<u8>> = agents.into_iter().collect();
+    sqlx::query(
+        "UPDATE channel_members SET role = CASE WHEN pubkey = $3 THEN 'owner'::member_role \
+             ELSE $4::member_role END \
+         WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
+           AND NOT (pubkey = ANY($5))",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(actor)
+    .bind(DM_CONVERSION_PEOPLE_ROLE.as_str())
+    .bind(&agents)
+    .execute(&mut *conn)
+    .await?;
+    let unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
+        "UPDATE channel_members SET hidden_at = NULL \
+         WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
+           AND hidden_at IS NOT NULL \
+         RETURNING pubkey",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(DmConversion { members, unhidden })
 }
 
 /// [`DmGrowth::Existing`] for `actor`, who must be an active member of that
