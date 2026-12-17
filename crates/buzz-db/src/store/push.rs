@@ -17,7 +17,7 @@ use buzz_datastore_tracing::datastore_span;
 
 mod delivery;
 mod read_state;
-pub use delivery::due_wake_communities;
+pub use delivery::{due_wake_communities, PreviewCandidate};
 pub use read_state::{PushReadState, ReadStateProbe, ReplyPlace};
 
 async fn acquire_operation_connection(

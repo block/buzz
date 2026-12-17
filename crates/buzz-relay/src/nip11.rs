@@ -644,6 +644,11 @@ pub(crate) async fn nip11_document(
         info.supported_extensions
             .get_or_insert_default()
             .extend(push_extensions(state.config.push_lease_v2_advertised));
+        if state.config.push_lease_v2_advertised && info.buzz_v1.is_some() {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push(crate::api::buzz_v1::PUSH_ELIGIBLE_EXTENSION.to_owned());
+        }
         info.push = Some(push);
     }
     Ok(info)
@@ -861,6 +866,7 @@ mod tests {
             let mut config = (*state.config).clone();
             config.push_enabled = true;
             config.push_lease_v2_advertised = advertised;
+            config.buzz_v1_enabled = true;
             state.config = std::sync::Arc::new(config);
             let document = serde_json::to_value(
                 super::nip11_document(&state, "relay.example")
@@ -868,6 +874,14 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+            assert_eq!(
+                document["supported_extensions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "buzz-v1-push-eligible"),
+                advertised
+            );
             let push: Vec<&str> = document["supported_extensions"]
                 .as_array()
                 .unwrap()

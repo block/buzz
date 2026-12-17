@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod suppression;
+pub(crate) use suppression::preview_allowed;
 use suppression::{final_wake_check, match_batch, send_suppression_applies, JobMatch};
 
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
@@ -554,22 +555,23 @@ async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
 ) -> buzz_db::Result<bool> {
-    let admission = buzz_db::operator_listener::DeliveryAdmission {
-        require_membership: state.config.require_relay_membership,
-        allow_owner_membership: state.config.allow_nip_oa_auth,
-        require_allowlist: state.config.pubkey_allowlist_enabled,
-    };
-    if !state
-        .db
-        .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)
-        .await?
-    {
+    if !push_reader_admitted(state, author_scope(wake.community, &wake.author)?).await? {
         return Ok(false);
     }
     let Some(channel) = wake.channel_id else {
         return Ok(true);
     };
     channel_wake_authorized(state, wake, channel).await
+}
+
+/// Use the same connection gate for delivery and preview selection.
+pub(crate) async fn push_reader_admitted(state: &AppState, scope: Scope) -> buzz_db::Result<bool> {
+    let admission = buzz_db::operator_listener::DeliveryAdmission {
+        require_membership: state.config.require_relay_membership,
+        allow_owner_membership: state.config.allow_nip_oa_auth,
+        require_allowlist: state.config.pubkey_allowlist_enabled,
+    };
+    state.db.push_author_admitted(scope, admission).await
 }
 
 /// Membership permits a channel wake. A nonmember needs a direct

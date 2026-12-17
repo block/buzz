@@ -630,6 +630,31 @@ message (`["audience","agents"]`) for every lease except those of the people it
 tags. An agents-only thread title (NIP-TT) stays quiet even for the people it
 tags, as NIP-TT says it never notifies.
 
+#### Push preview eligibility
+
+A relay serving this API with a push descriptor and `buzz-push-lease-v2`
+lists `buzz-v1-push-eligible` in NIP-11 `supported_extensions`. Check for both
+extensions before opting in. After an opaque wake, fetch messages normally
+and send candidate IDs to the same relay. Sign `POST /buzz/v1/push/eligible`
+as [above](#discovery-and-identity), with no query string. For example:
+
+```json
+{"installation_id":"phone","event_ids":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+```
+
+Use the lease's `d` tag as `installation_id`. The body may contain up to
+8192 bytes and must supply 1 to 64 distinct lowercase hex event IDs. A 200
+response contains an ordered subset, for example `{"eligible_event_ids":[]}`.
+The relay checks the signer, community, current opted-in lease generation,
+unexpired wake, message visibility and current suppression rules. It accepts
+delivered wakes and live sending claims because a device can receive a wake
+before the gateway acknowledges it. The result cannot identify which wake
+arrived. This read never changes activity or read state.
+
+Present only returned candidates that the phone has not already shown. An
+empty result, a failed lookup or a missing extension after opt-in gives no
+permission to preview a message. Keep excluded candidates unmarked.
+
 #### Older phones and deploy order
 
 Both settings apply only to a NIP-PL v2 lease that carries `skip_aware: true`,

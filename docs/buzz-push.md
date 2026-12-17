@@ -66,3 +66,10 @@ losing community membership or their allowlist entry when the relay requires
 one. Private channels, unlisted channels, DMs and system channels still require
 membership. Anyone in the community can already read a listed channel with
 `REQ`, so the exception wakes no one for content they cannot read.
+
+## Preview selection
+
+A v2 phone opting into suppression uses the authenticated
+[push preview lookup](buzz-v1-activity.md#push-preview-eligibility) to narrow
+the messages it fetched after a wake. The wake stays opaque. Neither the
+gateway nor the push provider receives candidate IDs.

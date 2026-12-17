@@ -55,3 +55,102 @@ pub async fn due_wake_communities(
         .await?;
     Ok(ids.into_iter().map(CommunityId::from_uuid).collect())
 }
+
+/// One message with a live wake for the requesting installation. A listed
+/// channel still requires an explicit mention when the reader is not a member.
+pub struct PreviewCandidate {
+    /// Non-deleted message, for the relay's tag checks only.
+    pub event: buzz_core::StoredEvent,
+    /// The reader needs the listed-channel mention exception.
+    pub needs_mention: bool,
+    /// Quiet by the same frontier rules as final delivery, before tag overrides.
+    pub quiet: bool,
+}
+
+impl Db {
+    /// Find current delivery candidates in request order for one installation.
+    ///
+    /// Scope: [`Scope::User`]. Cross-scope read of the user's current lease,
+    /// outbox, channel membership and message metadata in one writer snapshot.
+    #[datastore_span(name = "push_preview_candidates", system = "postgresql")]
+    pub async fn push_preview_candidates(
+        &self,
+        scope: Scope,
+        installation: &str,
+        ids: &[Vec<u8>],
+        mutes: bool,
+    ) -> Result<Vec<PreviewCandidate>> {
+        let (community, actor) = scope.user_key()?;
+        if ids.len() > 64 {
+            return Err(crate::DbError::InvalidData(
+                "too many push candidates".into(),
+            ));
+        }
+        let (columns, joins) = if mutes {
+            (read_state::MUTE_COLUMNS, read_state::MUTE_JOINS)
+        } else {
+            ("", "")
+        };
+        // The endpoint/event unique index bounds each candidate. A wake can
+        // reach the device before the gateway acknowledges it to the worker.
+        // scope-lint: manual: all joins use the lease's community bound by $1
+        let sql = format!(
+            r#"
+            SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig,
+                   e.received_at, e.channel_id, cm.pubkey IS NULL AS needs_mention
+                   {columns}
+              FROM push_leases l
+              CROSS JOIN unnest($5::bytea[]) WITH ORDINALITY AS wanted(id, position)
+              JOIN push_wake_outbox o ON o.community_id = l.community_id
+               AND o.endpoint_hash = l.endpoint_hash AND o.event_id = wanted.id
+               AND o.author = l.author AND o.installation_id = l.installation_id
+               AND o.lease_generation = l.generation
+              JOIN events e ON e.community_id = o.community_id AND e.id = o.event_id
+               AND e.deleted_at IS NULL
+              LEFT JOIN channels ch ON ch.community_id = e.community_id
+               AND ch.id = e.channel_id AND ch.deleted_at IS NULL
+              LEFT JOIN channel_members cm ON cm.community_id = ch.community_id
+               AND cm.channel_id = ch.id AND cm.pubkey = o.author
+               AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+              {joins}
+             WHERE l.community_id = $1 AND l.author = $2 AND l.installation_id = $3
+               AND l.active AND l.endpoint_enabled AND l.skip_aware_generation = l.generation
+               AND l.expires_at > EXTRACT(EPOCH FROM now())::bigint
+               AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint
+               AND (o.state = 'delivered' OR (o.state = 'sending' AND o.lease_until >= now()))
+               AND (cm.pubkey IS NOT NULL OR e.channel_id IS NULL OR e.channel_id = $6
+                    OR EXISTS (SELECT 1 FROM channels WHERE community_id = $1
+                         AND id = e.channel_id AND {listed}))
+             ORDER BY wanted.position LIMIT 64"#,
+            listed = crate::store::channel::LISTED_CHANNEL_SQL
+        );
+        let mut connection = acquire_operation_connection(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(community.as_uuid())
+            .bind(actor.to_bytes().as_slice())
+            .bind(installation)
+            .bind(crate::store::activity::HORIZON_SECONDS as f64)
+            .bind(ids)
+            .bind(crate::channel_to_db(None))
+            .fetch_all(&mut *connection)
+            .await?;
+        drop(connection);
+        let mut candidates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let needs_mention = row.try_get("needs_mention")?;
+            let quiet = mutes && read_state::quiet_at_send(&row)?;
+            if let Some(event) = crate::event::row_to_stored_event(row)? {
+                candidates.push(PreviewCandidate {
+                    event,
+                    needs_mention,
+                    quiet,
+                });
+            }
+        }
+        Ok(candidates)
+    }
+}

@@ -1791,3 +1791,145 @@ async fn accessory_legacy_mention_read_and_retry() {
     }
     assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
+    use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
+    let mut room = Accessory::new().await;
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+    config.push_enabled = true;
+    config.push_lease_v2_advertised = true;
+    config.push_v1_mutes_enabled = true;
+    let author = room.actor.public_key().to_bytes();
+    let pool = room.state.db.pool();
+    let mention = room.post("mention", 1, true).await;
+    let plain = room.post("newer", 2, false).await;
+    let unseen = room.post("never woke", 3, true).await;
+    let version = |generation| LeaseVersion {
+        source_event_id: &[1; 32],
+        source_created_at: 1,
+        generation,
+        expires_at: i64::MAX / 2,
+    };
+    let lease = ActiveLease {
+        endpoint_hash: &[42; 32],
+        endpoint_grant: "grant",
+        max_class: "default",
+        subscriptions: &json!([{"filter":{"kinds":[9],"#h":[room.channel]},"class":"default"}]),
+        skip_aware: true,
+    };
+    let outcome =
+        push::replace_active_lease(pool, room.community, &author, "phone", version(1), lease)
+            .await
+            .unwrap();
+    assert_eq!(outcome, ReplaceLeaseOutcome::Accepted);
+    for id in [&mention, &plain] {
+        let wake = push::NewWake {
+            lease_generation: 1,
+            event_id: &hex::decode(id).unwrap(),
+            class: "default",
+            expires_at: i64::MAX / 2,
+        };
+        push::enqueue_wake(pool, room.community, &author, "phone", wake)
+            .await
+            .unwrap();
+    }
+    let path = "/buzz/v1/push/eligible";
+    assert_eq!(
+        request(room.state.clone(), &room.host, path, "POST", None, b"{}")
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let body = |installation: &str| {
+        serde_json::to_vec(
+            &json!({"installation_id":installation,"event_ids":[unseen,plain,mention]}),
+        )
+        .unwrap()
+    };
+    let lookup = |key: &Keys, bytes: Vec<u8>| {
+        let auth = proof(key, &room.host, path, "POST", Some(&bytes));
+        let host = &room.host;
+        let state = room.state.clone();
+        async move {
+            let (status, result) = request(state, host, path, "POST", Some(&auth), &bytes).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            result
+        }
+    };
+    let empty = json!({"eligible_event_ids":[]});
+    // Queued work alone does not authorize a preview.
+    assert_eq!(lookup(&room.actor, body("phone")).await, empty);
+    let deadline = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let claims = push::claim_due_wakes(pool, room.community, 2, deadline)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 2);
+    // The device can wake before the worker sees the gateway response.
+    assert_eq!(
+        lookup(&room.actor, body("phone")).await,
+        json!({"eligible_event_ids":[plain,mention]})
+    );
+    for claim in claims {
+        assert!(
+            push::complete_wake(pool, room.community, claim.id, claim.claim_id)
+                .await
+                .unwrap()
+        );
+    }
+    let ids = [hex::decode(&plain).unwrap()];
+    let scope = Scope::User(room.community, room.actor.public_key());
+    assert_eq!(
+        room.state
+            .db
+            .push_preview_candidates(scope, "phone", &ids, false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        lookup(&room.actor, body("phone")).await,
+        json!({"eligible_event_ids":[plain,mention]})
+    );
+    assert_eq!(lookup(&room.other, body("phone")).await, empty);
+    assert_eq!(lookup(&room.actor, body("other")).await, empty);
+    let wrong = proof(&room.actor, &room.host, path, "POST", Some(&body("other")));
+    assert_eq!(
+        request(
+            room.state.clone(),
+            &room.host,
+            path,
+            "POST",
+            Some(&wrong),
+            &body("phone")
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    room.write(json!([{"type":"set_state","target":{"channel_id":room.channel},"state":"muted"}]))
+        .await;
+    assert_eq!(
+        lookup(&room.actor, body("phone")).await,
+        json!({"eligible_event_ids":[mention]})
+    );
+    assert_eq!(
+        push::revoke_lease(
+            pool,
+            room.community,
+            &author,
+            "phone",
+            LeaseVersion {
+                source_event_id: &[2; 32],
+                source_created_at: 2,
+                ..version(2)
+            }
+        )
+        .await
+        .unwrap(),
+        ReplaceLeaseOutcome::Accepted
+    );
+    assert_eq!(lookup(&room.actor, body("phone")).await, empty);
+}

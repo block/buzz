@@ -334,3 +334,25 @@ pub(super) fn send_suppression_applies(
         state.config.push_v1_mutes_enabled || state.config.push_skip_agents_only_enabled;
     wake.skip_aware && either_skip_on
 }
+
+/// Outbox provenance binds the original positive filter match. Recheck
+/// access and current suppression before the phone presents the message.
+pub(crate) fn preview_allowed(
+    candidate: &buzz_db::push::PreviewCandidate,
+    reader: &str,
+    skip_agents_only: bool,
+) -> bool {
+    let event = &candidate.event.event;
+    if !reader_authorized_for_event(event, reader)
+        || (candidate.event.channel_id.is_some()
+            && candidate.needs_mention
+            && !mentions_reader(event, reader))
+    {
+        return false;
+    }
+    match MessageFacts::of(event).tag_verdict(skip_agents_only, reader) {
+        Some(Verdict::Wake) => true,
+        Some(_) => false,
+        None => !candidate.quiet,
+    }
+}
