@@ -62,6 +62,12 @@ impl MatchContext {
         event: &buzz_core::StoredEvent,
         wakes: Vec<buzz_db::push::WakeRequest>,
     ) -> JobMatch {
+        if self.suppresses_nothing() {
+            return JobMatch {
+                wakes,
+                deferred: false,
+            };
+        }
         let mut kept = JobMatch::default();
         for wake in wakes {
             match self.verdict(event, &wake.author, &hex::encode(&wake.author)) {
@@ -73,6 +79,18 @@ impl MatchContext {
             }
         }
         kept
+    }
+
+    /// Whether no verdict can hold a wake back, so every filter match wakes
+    /// without a per-match look at the message's tags: the agents-only rule
+    /// is off and the read state holds no mutes, as when mutes are off. The
+    /// read state is loaded here, so nothing defers either.
+    fn suppresses_nothing(&self) -> bool {
+        !self.skip_agents_only
+            && self
+                .read_state
+                .as_ref()
+                .is_some_and(|read_state| read_state.muted.is_empty())
     }
 
     /// The read state to load before the verdicts, while none is loaded:

@@ -130,6 +130,47 @@ fn mentions_in_any_case_wake_through_mutes() {
     );
 }
 
+/// With the agents-only rule off and no mutes in the loaded read state (as
+/// when both settings are off), suppression passes every match through
+/// without looking at the message; the bypass stops there. Mutations: take
+/// the bypass with the agents-only rule on → RED (the agents-only message
+/// wakes); with mutes loaded → RED (the muted message wakes); with no read
+/// state loaded → RED (the plain match wakes instead of deferring).
+/// Dropping the bypass changes no verdict; it only skips the tag scan.
+#[test]
+fn suppression_is_bypassed_only_when_nothing_can_be_held_back() {
+    let reader = nostr::Keys::generate();
+    let channel = uuid::Uuid::new_v4();
+    let author = reader.public_key().to_bytes().to_vec();
+    let muted = buzz_db::push::PushReadState {
+        muted: [(channel, author.clone(), Vec::new())].into(),
+        ..Default::default()
+    };
+    let agents: &[&str] = &["audience", "agents"];
+    let context = |read_state, skip| member_context(&author, channel, read_state, skip);
+    assert_eq!(
+        [
+            outcome(&context(Some(Default::default()), false), channel, &[]),
+            outcome(
+                &context(Some(Default::default()), false),
+                channel,
+                &[agents]
+            ),
+            outcome(&context(Some(Default::default()), true), channel, &[agents]),
+            outcome(&context(Some(muted), false), channel, &[]),
+            outcome(&context(None, false), channel, &[]),
+        ],
+        [
+            (true, false),
+            (true, false),
+            (false, false),
+            (false, false),
+            (false, true),
+        ],
+        "both off plain, both off agents-only, agents-only rule on, muted, read state failed"
+    );
+}
+
 /// When the read state fails to load, a mention still wakes, an agents-only
 /// message the rule settles stays quiet and a message outside any channel
 /// wakes; only an untagged channel match defers. Mutations: check the read
