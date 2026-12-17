@@ -1,15 +1,30 @@
 //! Opt-in atomic full-state query extension. Ordinary query arrays cannot
 //! accidentally satisfy this envelope, even on relays that ignore extensions.
 
-use axum::{http::StatusCode, Json};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use buzz_core::TenantContext;
 use buzz_db::Scope;
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::{json, value::RawValue, Value};
 
 use crate::{api::api_error, state::AppState};
 
 /// Stable error for a stored event the relay cannot read back.
 const UNREADABLE: &str = "read_state_snapshot_unreadable";
+
+#[derive(Serialize)]
+struct ReadStateSnapshotEnvelope<'a> {
+    read_state_snapshot: u8,
+    complete: bool,
+    community_id: uuid::Uuid,
+    pubkey: &'a str,
+    snapshot_id: String,
+    events: Vec<Box<RawValue>>,
+}
 
 pub(super) fn requested(filters: &[Value]) -> bool {
     filters
@@ -22,11 +37,12 @@ pub(super) async fn query(
     tenant: &TenantContext,
     author: &nostr::PublicKey,
     filters: &[Value],
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Response, (StatusCode, Json<Value>)> {
     // Exact raw shape: never silently drop constraints or unknown versions.
+    let author_hex = author.to_hex();
     let expected = json!({
         "kinds": [buzz_core::kind::KIND_READ_STATE],
-        "authors": [author.to_hex()],
+        "authors": [&author_hex],
         "read_state_snapshot": 1,
     });
     if filters != [expected] {
@@ -58,14 +74,15 @@ pub(super) async fn query(
                 )
             }
         })?;
-    Ok(Json(json!({
-        "read_state_snapshot": 1,
-        "complete": true,
-        "community_id": tenant.community().as_uuid(),
-        "pubkey": author.to_hex(),
-        "snapshot_id": snapshot.snapshot_id,
-        "events": snapshot.events,
-    })))
+    Ok(Json(ReadStateSnapshotEnvelope {
+        read_state_snapshot: 1,
+        complete: true,
+        community_id: *tenant.community().as_uuid(),
+        pubkey: &author_hex,
+        snapshot_id: snapshot.snapshot_id,
+        events: snapshot.events,
+    })
+    .into_response())
 }
 
 #[cfg(test)]
@@ -311,9 +328,38 @@ mod postgres_tests {
             StatusCode::BAD_REQUEST
         );
         let ordinary = json!([{"kinds":[30078], "authors":[key.public_key().to_hex()]}]);
-        let (status, body) = request(state, &host, Some(&key), ordinary).await;
+        let (status, ordinary_body) = request(state.clone(), &host, Some(&key), ordinary).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.is_array());
+        assert!(ordinary_body.is_array());
+
+        // Real production router compresses JSON snapshots when Accept-Encoding: gzip
+        // is advertised, and returns uncompressed JSON when omitted.
+        let gzip_req = Request::builder()
+            .method("POST")
+            .uri("/query")
+            .header("host", &host)
+            .header("x-pubkey", key.public_key().to_hex())
+            .header(axum::http::header::ACCEPT_ENCODING, "gzip")
+            .body(Body::from(serde_json::to_vec(&filter(&key)).unwrap()))
+            .unwrap();
+        let gzip_resp = crate::router::build_router(state)
+            .oneshot(gzip_req)
+            .await
+            .unwrap();
+        assert_eq!(gzip_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gzip_resp
+                .headers()
+                .get(axum::http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let compressed = to_bytes(gzip_resp.into_body(), 1024 * 1024).await.unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_ref());
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
+        let decoded_body: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(decoded_body, body);
     }
 
     #[tokio::test]

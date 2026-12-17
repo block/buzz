@@ -1891,12 +1891,13 @@ pub async fn query_events(
     let result = query_events_authed(&state, &tenant, &headers, &body, &mut caller).await;
     // Ordinary reads return events. Incremental and summary reads wrap rows.
     let returned = match &result {
-        Ok(Json(Value::Array(events))) => Some(events.len()),
-        Ok(Json(value)) => value
+        Ok(QueryPayload::Json(Json(Value::Array(events)))) => Some(events.len()),
+        Ok(QueryPayload::Json(Json(value))) => value
             .get("changes")
             .or_else(|| value.get("summaries"))
             .and_then(Value::as_array)
             .map(Vec::len),
+        Ok(QueryPayload::Raw { result_count, .. }) => *result_count,
         Err(_) => None,
     };
     if let Some(n) = returned {
@@ -1906,6 +1907,23 @@ pub async fn query_events(
         });
     }
     Ok(result.into_response())
+}
+
+enum QueryPayload {
+    Json(Json<Value>),
+    Raw {
+        response: Response,
+        result_count: Option<usize>,
+    },
+}
+
+impl IntoResponse for QueryPayload {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Json(json) => json.into_response(),
+            Self::Raw { response, .. } => response,
+        }
+    }
 }
 
 /// Filter execution for [`query_events`], run once NIP-98 auth succeeds.
@@ -1919,7 +1937,7 @@ async fn query_events_authed(
     headers: &HeaderMap,
     body: &[u8],
     caller: &mut ProvenCaller,
-) -> Result<Json<Value>, Response> {
+) -> Result<QueryPayload, Response> {
     caller
         .rate_limit_and_replay(state, tenant)
         .await
@@ -1952,7 +1970,7 @@ async fn query_member_events(
     tenant: &TenantContext,
     body: &[u8],
     caller: &ProvenCaller,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<QueryPayload, (StatusCode, Json<Value>)> {
     let pubkey = caller.pubkey;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     // Two-pass parse: preserve raw JSON for custom extension fields (before_id,
@@ -1961,19 +1979,27 @@ async fn query_member_events(
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
-        return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
+        return git_effective::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(QueryPayload::Json);
     }
     if git_grants::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
-        return git_grants::query(state, tenant, &pubkey, &raw_filters).await;
+        return git_grants::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(QueryPayload::Json);
     }
     if git_receipts::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
-        return git_receipts::query(state, tenant, &pubkey, &raw_filters).await;
+        return git_receipts::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(QueryPayload::Json);
     }
     if governance::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
-        return governance::query(state, tenant, &pubkey, &raw_filters).await;
+        return governance::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(QueryPayload::Json);
     }
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
@@ -1984,13 +2010,14 @@ async fn query_member_events(
             caller.event_id_bytes,
             &raw_filters,
         )
-        .await;
+        .await
+        .map(QueryPayload::Json);
     }
     let routed = || caller.read_artifact(&raw_filters);
     if let Some(result) =
         super::artifact::query(state, tenant, &pubkey, &raw_filters, false, routed).await
     {
-        return result;
+        return result.map(QueryPayload::Json);
     }
     let thread_windows = thread_window::parse(&raw_filters)?;
     let filters: Vec<nostr::Filter> = raw_filters
@@ -2042,13 +2069,20 @@ async fn query_member_events(
                 "thread window deadline exceeded",
             )
         })?
-        .map(|events| Json(Value::Array(events)));
+        .map(|events| QueryPayload::Json(Json(Value::Array(events))));
     }
     if effective_edit::requested(&raw_filters) {
-        return effective_edit::query(state, tenant, &pubkey, &raw_filters).await;
+        return effective_edit::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(QueryPayload::Json);
     }
     if read_state_snapshot::requested(&raw_filters) {
-        return read_state_snapshot::query(state, tenant, &pubkey, &raw_filters).await;
+        return read_state_snapshot::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(|response| QueryPayload::Raw {
+                response,
+                result_count: None,
+            });
     }
 
     // Get channels this user can access — same enforcement as WS REQ handler.
@@ -2143,13 +2177,14 @@ async fn query_member_events(
             .search_slots
             .run(tenant.community(), pubkey.to_bytes(), search)
             .await
-            .unwrap_or_else(|superseded| Err(superseded.into()));
+            .unwrap_or_else(|superseded| Err(superseded.into()))
+            .map(QueryPayload::Json);
     }
 
     if let Some(presence_result) =
         synthesize_presence(&state.pubsub, &state.relay_keypair, tenant, &filters).await
     {
-        return presence_result.map(|events| Json(Value::Array(events)));
+        return presence_result.map(|events| QueryPayload::Json(Json(Value::Array(events))));
     }
 
     let mut events: Vec<Value> = Vec::new();
@@ -2596,7 +2631,7 @@ async fn query_member_events(
         }
     }
 
-    Ok(Json(Value::Array(events)))
+    Ok(QueryPayload::Json(Json(Value::Array(events))))
 }
 
 pub(crate) async fn repair_requested_channel_access(
@@ -12758,7 +12793,10 @@ pub(crate) mod postgres_tests {
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await
-                        .map(|Json(events)| events)
+                        .map(|payload| match payload {
+                            QueryPayload::Json(Json(events)) => events,
+                            QueryPayload::Raw { .. } => unreachable!("expected JSON array payload"),
+                        })
                         .map_err(|(status, _)| status)
                 })
             })
