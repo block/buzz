@@ -90,19 +90,34 @@ impl Room {
     }
 
     /// A kind-9 message in `channel`, replying to `root` when given, and
-    /// tagging the reader with `p` when `tag_me`. Each has its own content, so
-    /// two built in the same second never share an id.
+    /// tagging the reader with `p` when `tag_me`.
     fn message(&self, channel: Uuid, root: Option<EventId>, tag_me: bool) -> nostr::Event {
-        let content = Uuid::new_v4().to_string();
-        let mut event = EventBuilder::new(Kind::Custom(9), content)
-            .tag(Tag::parse(["h", &channel.to_string()]).unwrap());
-        if let Some(root) = root {
-            event = event.tag(Tag::parse(["e", &root.to_hex(), "", "reply"]).unwrap());
-        }
-        if tag_me {
-            event = event.tag(Tag::parse(["p", &self.reader.public_key().to_hex()]).unwrap());
-        }
-        event.sign_with_keys(&self.sender).unwrap()
+        let reply = root.map(|root| Tag::parse(["e", &root.to_hex(), "", "reply"]).unwrap());
+        self.message_with(channel, reply.into_iter().chain(self.mention(tag_me)))
+    }
+
+    /// An agents-only (`["audience","agents"]`) top-level message in
+    /// `channel`, tagging the reader when `tag_me`.
+    fn agents_only(&self, channel: Uuid, tag_me: bool) -> nostr::Event {
+        let audience = Tag::parse(["audience", "agents"]).unwrap();
+        self.message_with(
+            channel,
+            std::iter::once(audience).chain(self.mention(tag_me)),
+        )
+    }
+
+    fn mention(&self, tag_me: bool) -> Option<Tag> {
+        tag_me.then(|| Tag::public_key(self.reader.public_key()))
+    }
+
+    /// A kind-9 message in `channel` with `tags`. Each has its own content, so
+    /// two built in the same second never share an id.
+    fn message_with(&self, channel: Uuid, tags: impl IntoIterator<Item = Tag>) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(9), Uuid::new_v4().to_string())
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tags(tags)
+            .sign_with_keys(&self.sender)
+            .unwrap()
     }
 
     /// Store a top-level message in `channel` and return its id.
@@ -200,11 +215,42 @@ impl Room {
         wake_authorized(&state, wake).await.expect("revalidate")
     }
 
+    /// Check which of `cases` (label, stored message, wakes with the setting
+    /// on) wake the reader through the matcher, with `setting` on and then
+    /// off; with it off every message wakes.
+    async fn assert_wakes(&self, cases: &[(&str, nostr::Event, bool)], setting: Setting) {
+        let events: Vec<&nostr::Event> = cases.iter().map(|(_, event, _)| event).collect();
+        let batch = self.batch(&events).await;
+        for enabled in [true, false] {
+            let (mutes, agents_only) = match setting {
+                Setting::Mutes => (enabled, false),
+                Setting::AgentsOnly => (false, enabled),
+            };
+            let woken: Vec<(&str, bool)> = cases
+                .iter()
+                .map(|(label, _, _)| *label)
+                .zip(self.wakes(&batch, mutes, agents_only).await)
+                .collect();
+            let expected: Vec<(&str, bool)> = cases
+                .iter()
+                .map(|(label, _, wakes)| (*label, *wakes || !enabled))
+                .collect();
+            assert_eq!(woken, expected, "{setting:?} enabled={enabled}");
+        }
+    }
+
     /// Which jobs in `batch` wake the reader, through the matcher's own
-    /// context load, with the flag set to `enabled`.
-    async fn wakes(&self, batch: &buzz_db::push::ClaimedMatchBatch, enabled: bool) -> Vec<bool> {
+    /// context load, with the mutes and agents-only settings as given.
+    async fn wakes(
+        &self,
+        batch: &buzz_db::push::ClaimedMatchBatch,
+        mutes: bool,
+        agents_only: bool,
+    ) -> Vec<bool> {
         let mut state = (*self.state).clone();
-        Arc::make_mut(&mut state.config).push_v1_mutes_enabled = enabled;
+        let config = Arc::make_mut(&mut state.config);
+        config.push_v1_mutes_enabled = mutes;
+        config.push_skip_agents_only_enabled = agents_only;
         let context = load_match_context(&state, batch)
             .await
             .expect("match context");
@@ -216,6 +262,15 @@ impl Room {
     }
 }
 
+/// The push setting a test turns on and off.
+#[derive(Debug, Clone, Copy)]
+enum Setting {
+    /// `push_v1_mutes_enabled`.
+    Mutes,
+    /// `push_skip_agents_only_enabled`.
+    AgentsOnly,
+}
+
 fn target(channel: Uuid, root: Option<EventId>) -> ReadTarget {
     ReadTarget {
         channel_id: channel,
@@ -225,15 +280,17 @@ fn target(channel: Uuid, root: Option<EventId>) -> ReadTarget {
 
 /// A lease author's `/buzz/v1` mutes and follows on real rows, through the
 /// matcher's own context load. With `push_v1_mutes_enabled`, a message wakes
-/// no one where the reader muted every scope it sits in: a muted channel's
-/// top-level message, a reply in a muted or unfollowed thread. A message that
-/// tags the reader still wakes them. A followed thread, a thread left in the
-/// default state inside a muted channel, and an unmuted channel still wake.
-/// With the flag off, every one of them wakes, as before.
+/// no one where every scope it sits in is quiet for the reader: a muted
+/// channel's top-level message, a reply in a muted or unfollowed thread, and a
+/// reply in a muted channel's thread the reader does not follow. A message
+/// that tags the reader still wakes them. A followed thread, also inside a
+/// muted channel, and an unmuted channel still wake. With the flag off, every
+/// one of them wakes, as before.
 /// Mutations: skip the mention exemption → RED (the tagged rows stop waking);
 /// read only the channel row → RED (the unfollowed and muted thread replies
-/// wake); let a channel mute silence its threads → RED (the default thread in
-/// the muted channel stops waking); ignore the flag → RED (flag-off rows go
+/// wake); drop the follow override → RED (the followed thread in the muted
+/// channel stops waking); keep channel mutes out of threads → RED (the default
+/// thread in the muted channel wakes); ignore the flag → RED (flag-off rows go
 /// quiet).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
@@ -244,6 +301,7 @@ async fn v1_mutes_and_unfollows_stop_wakes_except_mentions() {
     let muted_thread = room.root(open).await;
     let followed = room.root(open).await;
     let default_in_muted = room.root(muted).await;
+    let followed_in_muted = room.root(muted).await;
     // (label, message, wakes with the flag on)
     let cases = [
         ("muted channel", room.message(muted, None, false), false),
@@ -276,6 +334,16 @@ async fn v1_mutes_and_unfollows_stop_wakes_except_mentions() {
         (
             "default thread in muted channel",
             room.message(muted, Some(default_in_muted), false),
+            false,
+        ),
+        (
+            "default thread in muted channel, tags me",
+            room.message(muted, Some(default_in_muted), true),
+            true,
+        ),
+        (
+            "followed thread in muted channel",
+            room.message(muted, Some(followed_in_muted), false),
             true,
         ),
     ];
@@ -286,21 +354,10 @@ async fn v1_mutes_and_unfollows_stop_wakes_except_mentions() {
     room.follow(open, unfollowed, Follow::Unfollowed).await;
     room.mute(open, Some(muted_thread)).await;
     room.follow(open, followed, Follow::Followed).await;
+    room.follow(muted, followed_in_muted, Follow::Followed)
+        .await;
 
-    let events: Vec<&nostr::Event> = cases.iter().map(|(_, event, _)| event).collect();
-    let batch = room.batch(&events).await;
-    for enabled in [true, false] {
-        let woken: Vec<(&str, bool)> = cases
-            .iter()
-            .map(|(label, _, _)| *label)
-            .zip(room.wakes(&batch, enabled).await)
-            .collect();
-        let expected: Vec<(&str, bool)> = cases
-            .iter()
-            .map(|(label, _, wakes)| (*label, *wakes || !enabled))
-            .collect();
-        assert_eq!(woken, expected, "push_v1_mutes_enabled={enabled}");
-    }
+    room.assert_wakes(&cases, Setting::Mutes).await;
 }
 
 /// A wake queued before the reader muted its scope is held back at send time:
@@ -316,6 +373,7 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
     let (muted, open) = (room.muted, room.open);
     let thread = room.root(open).await;
     let in_muted = room.root(muted).await;
+    let followed_in_muted = room.root(muted).await;
     // (label, message, its channel, sends with the flag on)
     let cases = [
         (
@@ -341,6 +399,12 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
             "thread in muted channel",
             room.message(muted, Some(in_muted), false),
             muted,
+            false,
+        ),
+        (
+            "followed thread in muted channel",
+            room.message(muted, Some(followed_in_muted), false),
+            muted,
             true,
         ),
     ];
@@ -353,6 +417,8 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
         .collect();
     room.mute(open, Some(thread)).await;
     room.mute(muted, None).await;
+    room.follow(muted, followed_in_muted, Follow::Followed)
+        .await;
 
     for enabled in [true, false] {
         let mut sent = Vec::new();
@@ -365,4 +431,26 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
             .collect();
         assert_eq!(sent, expected, "push_v1_mutes_enabled={enabled}");
     }
+}
+
+/// With `push_skip_agents_only_enabled`, through the matcher's own context
+/// load, an agents-only message wakes the reader only when it tags them; with
+/// the setting off it wakes as before, and other messages are untouched.
+/// Mutation: ignore the setting in the context load → RED (flag-off
+/// agents-only stays quiet, or flag-on wakes).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn agents_only_messages_wake_only_whom_they_tag_when_enabled() {
+    let room = Room::new().await;
+    let open = room.open;
+    // (label, message, wakes with the setting on)
+    let cases = [
+        ("plain", room.message(open, None, false), true),
+        ("agents-only", room.agents_only(open, false), false),
+        ("agents-only, tags me", room.agents_only(open, true), true),
+    ];
+    for (_, event, _) in &cases {
+        room.ingest(event.clone()).await;
+    }
+    room.assert_wakes(&cases, Setting::AgentsOnly).await;
 }

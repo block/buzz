@@ -130,24 +130,42 @@ async fn matcher_loop(state: &AppState) {
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, the
 /// batch's named-only channels (system channels and any type added later), its
-/// listed channels, where a mention reaches a non-member, and the lease
-/// authors' `/buzz/v1` mutes, empty unless `push_v1_mutes_enabled`.
+/// listed channels, where a mention reaches a non-member, the lease
+/// authors' `/buzz/v1` mutes and follows, empty unless
+/// `push_v1_mutes_enabled`, and whether agents-only messages are skipped
+/// (`push_skip_agents_only_enabled`).
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
     read_state: buzz_db::push::PushReadState,
+    skip_agents_only: bool,
 }
 
 impl MatchContext {
-    /// Whether the lease author muted every scope the message sits in through
-    /// `/buzz/v1` and the message does not tag them: a mention gets through a
-    /// mute, as it does in the activity list.
-    fn muted_for(&self, event: &buzz_core::StoredEvent, author: &[u8], author_hex: &str) -> bool {
-        self.read_state
-            .quiet_for(event.channel_id, event.event.id.as_bytes(), author)
-            && !mentions_reader(&event.event, author_hex)
+    /// Why the message stays quiet for this lease author, if it does: it is
+    /// agents-only and that rule is on, or every scope it sits in is quiet for
+    /// them through `/buzz/v1`. A message that tags them always gets through,
+    /// as a mention gets through a mute in the activity list.
+    fn quiet_reason(
+        &self,
+        event: &buzz_core::StoredEvent,
+        author: &[u8],
+        author_hex: &str,
+    ) -> Option<&'static str> {
+        let reason =
+            if self.skip_agents_only && !buzz_core::attention::earns_attention(&event.event) {
+                "agents_only"
+            } else if self
+                .read_state
+                .quiet_for(event.channel_id, event.event.id.as_bytes(), author)
+            {
+                "v1_muted"
+            } else {
+                return None;
+            };
+        (!mentions_reader(&event.event, author_hex)).then_some(reason)
     }
 }
 
@@ -197,6 +215,7 @@ async fn load_match_context(
         named_only,
         listed,
         read_state,
+        skip_agents_only: state.config.push_skip_agents_only_enabled,
     })
 }
 
@@ -382,8 +401,8 @@ fn match_job(
                 continue;
             }
         }
-        if context.muted_for(&job.event, &lease.author, &author_hex) {
-            metrics::counter!("buzz_push_v1_muted_total").increment(1);
+        if let Some(reason) = context.quiet_reason(&job.event, &lease.author, &author_hex) {
+            metrics::counter!("buzz_push_quiet_total", "reason" => reason).increment(1);
             continue;
         }
         let Some(subscriptions) = readable_subscriptions(lease) else {
@@ -1100,6 +1119,7 @@ mod tests {
             ]),
             listed: Default::default(),
             read_state: Default::default(),
+            skip_agents_only: false,
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1194,6 +1214,7 @@ mod tests {
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
             read_state: Default::default(),
+            skip_agents_only: false,
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1244,6 +1265,7 @@ mod tests {
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
                 read_state: Default::default(),
+                skip_agents_only: false,
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1301,6 +1323,7 @@ mod tests {
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
             read_state: Default::default(),
+            skip_agents_only: false,
         };
         let event = EventBuilder::new(Kind::Custom(9), "hi")
             .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
@@ -1316,6 +1339,70 @@ mod tests {
             .map(|wake| wake.author)
             .collect();
         assert_eq!(woken, vec![author(&readers[0])]);
+    }
+
+    /// With `skip_agents_only`, an agents-only message wakes only a lease
+    /// author it tags; every other message, and every message with the rule
+    /// off, wakes as before. Mutations: drop the rule → RED (plain
+    /// agents-only wakes); drop its mention exemption → RED (tagged
+    /// agents-only stays quiet); apply it to every message → RED (plain
+    /// message stays quiet).
+    #[test]
+    fn agents_only_messages_wake_only_whom_they_tag() {
+        let reader = nostr::Keys::generate();
+        let channel = uuid::Uuid::new_v4();
+        let author = reader.public_key().to_bytes().to_vec();
+        let me = reader.public_key().to_hex();
+        let context = |skip_agents_only: bool| MatchContext {
+            leases: vec![buzz_db::push::MatchLease {
+                author: author.clone(),
+                installation_id: "phone".into(),
+                generation: 1,
+                subscriptions: serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
+                expires_at: Utc::now().timestamp() + 3600,
+            }],
+            memberships: [(channel, author.clone())].into_iter().collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+            read_state: Default::default(),
+            skip_agents_only,
+        };
+        let sender = nostr::Keys::generate();
+        let wakes = |skip: bool, tags: &[&[&str]]| {
+            let event = EventBuilder::new(Kind::Custom(9), "hi")
+                .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+                .tags(
+                    tags.iter()
+                        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+                )
+                .sign_with_keys(&sender)
+                .unwrap();
+            let job = buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(event, Some(channel)),
+                attempt: 1,
+            };
+            !match_job(&job, &context(skip)).unwrap().is_empty()
+        };
+        let agents: &[&str] = &["audience", "agents"];
+        let mention: &[&str] = &["p", &me];
+        // (label, tags, wakes with the rule on)
+        let cases: [(&str, &[&[&str]], bool); 4] = [
+            ("plain", &[], true),
+            ("for everyone", &[&["audience", "details"]], true),
+            ("agents-only", &[agents], false),
+            ("agents-only, tags me", &[agents, mention], true),
+        ];
+        for skip in [true, false] {
+            let woken: Vec<(&str, bool)> = cases
+                .iter()
+                .map(|(label, tags, _)| (*label, wakes(skip, tags)))
+                .collect();
+            let expected: Vec<(&str, bool)> = cases
+                .iter()
+                .map(|(label, _, on)| (*label, *on || !skip))
+                .collect();
+            assert_eq!(woken, expected, "skip_agents_only={skip}");
+        }
     }
 
     #[test]
@@ -1340,6 +1427,7 @@ mod tests {
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
             read_state: Default::default(),
+            skip_agents_only: false,
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")

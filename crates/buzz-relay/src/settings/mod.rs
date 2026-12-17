@@ -1020,6 +1020,12 @@ pub static PUSH_V1_MUTES_ENABLED: Startup<bool> = startup(
     Parse::Lenient(false, exactly_true),
     "Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true).",
 );
+pub static PUSH_SKIP_AGENTS_ONLY_ENABLED: Startup<bool> = startup(
+    "BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED",
+    PUSH,
+    Parse::Lenient(false, exactly_true),
+    "Skip pushes for agents-only messages unless they tag the reader (exactly true).",
+);
 pub static PUSH_EXECUTOR_KEY_ID: Startup<Text> = startup(
     "BUZZ_PUSH_EXECUTOR_KEY_ID",
     PUSH,
@@ -1859,6 +1865,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &SERVE_GIT_WEB_GUI,
     &PUSH_ENABLED,
     &PUSH_V1_MUTES_ENABLED,
+    &PUSH_SKIP_AGENTS_ONLY_ENABLED,
     &PUSH_EXECUTOR_KEY_ID,
     &PUSH_GATEWAY_DELIVERY_URL,
     &PUSH_GATEWAY_TIMEOUT_MS,

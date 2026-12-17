@@ -459,10 +459,15 @@ pub struct Config {
     /// Whether NIP-PL push discovery, lease acceptance, enqueueing, matching, and delivery
     /// are enabled for this deployment. Defaults to false.
     pub push_enabled: bool,
-    /// Whether the push matcher skips a message in a conversation or thread the
-    /// lease author muted (or unfollowed) through `/buzz/v1`, unless it tags
-    /// them. Dark by default; it reads state only clients on `/buzz/v1` write.
+    /// Whether push skips a message in a conversation or thread the lease
+    /// author muted (or unfollowed) through `/buzz/v1`, including a muted
+    /// conversation's threads they do not follow, unless it tags them. Dark by
+    /// default; it reads state only clients on `/buzz/v1` write.
     pub push_v1_mutes_enabled: bool,
+    /// Whether the push matcher skips a message with the signed
+    /// `["audience","agents"]` tag, unless it tags the lease author. Off by
+    /// default.
+    pub push_skip_agents_only_enabled: bool,
     /// Descriptor key identifier accepted in kind:30350 `exec` tags.
     pub push_executor_key_id: String,
     /// Exact HTTP(S) gateway endpoint used to sign and submit APNs delivery capabilities.
@@ -1193,6 +1198,9 @@ impl Config {
             git_hook_hmac_secret,
             push_enabled,
             push_v1_mutes_enabled: env.get(&settings::PUSH_V1_MUTES_ENABLED).map_err(get)?,
+            push_skip_agents_only_enabled: env
+                .get(&settings::PUSH_SKIP_AGENTS_ONLY_ENABLED)
+                .map_err(get)?,
             push_executor_key_id,
             push_gateway_delivery_url,
             push_gateway_timeout,

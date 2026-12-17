@@ -1,7 +1,7 @@
 //! What push reads of `/buzz/v1` read state: where each matched message sits
 //! (its thread, its channel timeline, or both) and which of those scopes each
-//! lease author muted. A thread unfollowed with `set_follow` is stored as
-//! `muted` too (see `docs/buzz-v1-activity.md`, Thread follows).
+//! lease author muted or followed. A thread unfollowed with `set_follow` is
+//! stored as `muted` too (see `docs/buzz-v1-activity.md`, Thread follows).
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,23 +29,29 @@ pub struct PushReadState {
     /// Muted `(channel, actor, root_id)` scopes; an empty `root_id` is the
     /// channel timeline.
     pub muted: HashSet<(Uuid, Vec<u8>, Vec<u8>)>,
+    /// Followed `(channel, actor, root_id)` threads.
+    pub followed: HashSet<(Uuid, Vec<u8>, Vec<u8>)>,
 }
 
 impl PushReadState {
-    /// Whether every scope `event_id` sits in is muted for `actor`. A message
-    /// outside any channel has no read state, so it is never quiet.
+    /// Whether every scope `event_id` sits in is quiet for `actor`. A channel
+    /// timeline is quiet when muted. A thread is quiet when muted (or
+    /// unfollowed), or when its channel is muted and `actor` does not follow
+    /// it. A message outside any channel has no read state, so it is never
+    /// quiet.
     pub fn quiet_for(&self, channel: Option<Uuid>, event_id: &[u8], actor: &[u8]) -> bool {
         let Some(channel) = channel else {
             return false;
         };
-        let muted = |root: &[u8]| {
-            self.muted
-                .contains(&(channel, actor.to_vec(), root.to_vec()))
+        let key = |root: &[u8]| (channel, actor.to_vec(), root.to_vec());
+        let channel_muted = self.muted.contains(&key(&[]));
+        let Some(place) = self.replies.get(event_id) else {
+            return channel_muted;
         };
-        match self.replies.get(event_id) {
-            None => muted(&[]),
-            Some(place) => muted(&place.root_id) && (!place.broadcast || muted(&[])),
-        }
+        let thread = key(&place.root_id);
+        let thread_quiet =
+            self.muted.contains(&thread) || (channel_muted && !self.followed.contains(&thread));
+        thread_quiet && (!place.broadcast || channel_muted)
     }
 }
 
@@ -99,21 +105,22 @@ fn batch_scopes(channels: &[Uuid], replies: &HashMap<Vec<u8>, ReplyPlace>) -> Ve
     scopes
 }
 
-/// The `muted` rows `actors` hold on exactly the given `(channel, root_id)`
-/// scopes.
-async fn muted_scopes(
+/// The `muted` and `followed` rows `actors` hold on exactly the given
+/// `(channel, root_id)` scopes, as `((channel, actor, root_id), followed)`.
+async fn scope_states(
     connection: &mut sqlx::PgConnection,
     community: CommunityId,
     actors: &[Vec<u8>],
     scopes: &[(Uuid, Vec<u8>)],
-) -> Result<HashSet<(Uuid, Vec<u8>, Vec<u8>)>> {
+) -> Result<Vec<((Uuid, Vec<u8>, Vec<u8>), bool)>> {
     let (channels, roots): (Vec<Uuid>, Vec<Vec<u8>>) = scopes.iter().cloned().unzip();
     sqlx::query(
-        "SELECT f.channel_id, f.actor, f.root_id \
+        "SELECT f.channel_id, f.actor, f.root_id, f.state = 'followed' AS followed \
          FROM personal_read_frontiers f \
          JOIN UNNEST($3::uuid[], $4::bytea[]) AS s(channel_id, root_id) \
            ON f.channel_id = s.channel_id AND f.root_id = s.root_id \
-         WHERE f.community_id = $1 AND f.actor = ANY($2) AND f.state = 'muted'",
+         WHERE f.community_id = $1 AND f.actor = ANY($2) \
+           AND f.state IN ('muted', 'followed')",
     )
     .bind(community.as_uuid())
     .bind(actors)
@@ -124,9 +131,12 @@ async fn muted_scopes(
     .into_iter()
     .map(|row| {
         Ok((
-            row.try_get("channel_id")?,
-            row.try_get("actor")?,
-            row.try_get("root_id")?,
+            (
+                row.try_get("channel_id")?,
+                row.try_get("actor")?,
+                row.try_get("root_id")?,
+            ),
+            row.try_get("followed")?,
         ))
     })
     .collect()
@@ -134,10 +144,10 @@ async fn muted_scopes(
 
 impl Db {
     /// Load the batch's `/buzz/v1` read state for push filtering: two
-    /// statements on one connection. Only `muted` rows are read, and only on
+    /// statements on one connection. Only `muted` and `followed` rows are read, and only on
     /// the scopes the batch's messages sit in (each channel's timeline and
     /// each reply's thread) for the given actors, so the result is bounded by
-    /// what those people muted there. Callers pass only the lease authors a
+    /// what those people muted or followed there. Callers pass only the lease authors a
     /// mute can matter for: a non-member reaches a wake only by a mention,
     /// which a mute never holds back.
     ///
@@ -161,8 +171,16 @@ impl Db {
         .await?;
         let replies = reply_places(&mut connection, &scope, event_ids).await?;
         let scopes = batch_scopes(channels, &replies);
-        let muted = muted_scopes(&mut connection, community, actors, &scopes).await?;
-        Ok(PushReadState { replies, muted })
+        let (followed, muted) = scope_states(&mut connection, community, actors, &scopes)
+            .await?
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, followed)| *followed);
+        let keys = |rows: Vec<(_, bool)>| rows.into_iter().map(|(key, _)| key).collect();
+        Ok(PushReadState {
+            replies,
+            muted: keys(muted),
+            followed: keys(followed),
+        })
     }
 }
 
@@ -176,7 +194,13 @@ mod tests {
     const REPLY: &[u8] = &[3; 32];
     const BROADCAST: &[u8] = &[4; 32];
 
-    fn state(channel: Uuid, muted_roots: &[&[u8]]) -> PushReadState {
+    fn state(channel: Uuid, muted_roots: &[&[u8]], followed_roots: &[&[u8]]) -> PushReadState {
+        let keys = |roots: &[&[u8]]| {
+            roots
+                .iter()
+                .map(|root| (channel, ACTOR.to_vec(), root.to_vec()))
+                .collect()
+        };
         PushReadState {
             replies: HashMap::from([
                 (
@@ -196,37 +220,38 @@ mod tests {
                     },
                 ),
             ]),
-            muted: muted_roots
-                .iter()
-                .map(|root| (channel, ACTOR.to_vec(), root.to_vec()))
-                .collect(),
+            muted: keys(muted_roots),
+            followed: keys(followed_roots),
         }
     }
 
-    /// Each message is quiet only when every scope it sits in is muted.
-    /// Mutations: treat a channel mute as muting its threads → RED (reply
-    /// under a muted channel); let either scope quiet a broadcast reply → RED.
+    /// Each message is quiet only when every scope it sits in is quiet, and
+    /// a channel mute quiets the threads in it that the actor does not follow.
+    /// Mutations: drop the follow override → RED (followed thread under a
+    /// muted channel); keep channel mutes out of threads → RED (reply under a
+    /// muted channel); let either scope quiet a broadcast reply → RED.
     #[test]
-    fn a_message_is_quiet_only_where_all_its_scopes_are_muted() {
+    fn a_message_is_quiet_only_where_all_its_scopes_are_quiet() {
         let channel = Uuid::new_v4();
-        let quiet = |muted: &[&[u8]], event: &[u8]| {
-            state(channel, muted).quiet_for(Some(channel), event, ACTOR)
-        };
-        let cases: [(&[&[u8]], [bool; 3]); 4] = [
-            (&[], [false, false, false]),
-            (&[&[]], [true, false, false]),
-            (&[ROOT], [false, true, false]),
-            (&[&[], ROOT], [true, true, true]),
+        let none: &[&[u8]] = &[];
+        let timeline: &[u8] = &[];
+        // (muted, followed, [top-level, reply, broadcast reply])
+        type Roots<'a> = &'a [&'a [u8]];
+        let cases: [(Roots, Roots, [bool; 3]); 6] = [
+            (none, none, [false, false, false]),
+            (&[timeline], none, [true, true, true]),
+            (&[ROOT], none, [false, true, false]),
+            (&[timeline, ROOT], none, [true, true, true]),
+            (&[timeline], &[ROOT], [true, false, false]),
+            (none, &[ROOT], [false, false, false]),
         ];
-        for (muted, expected) in cases {
+        for (muted, followed, expected) in cases {
+            let state = state(channel, muted, followed);
+            let quiet = |event: &[u8]| state.quiet_for(Some(channel), event, ACTOR);
             assert_eq!(
-                [
-                    quiet(muted, TOP),
-                    quiet(muted, REPLY),
-                    quiet(muted, BROADCAST)
-                ],
+                [quiet(TOP), quiet(REPLY), quiet(BROADCAST)],
                 expected,
-                "muted {muted:?}: top-level, reply, broadcast reply"
+                "muted {muted:?}, followed {followed:?}: top-level, reply, broadcast reply"
             );
         }
     }
@@ -234,7 +259,7 @@ mod tests {
     #[test]
     fn mutes_are_per_actor_and_channel_and_need_a_channel() {
         let channel = Uuid::new_v4();
-        let state = state(channel, &[&[]]);
+        let state = state(channel, &[&[]], &[]);
         assert!(state.quiet_for(Some(channel), TOP, ACTOR));
         assert!(
             !state.quiet_for(Some(channel), TOP, &[8; 32]),
@@ -252,7 +277,7 @@ mod tests {
     #[test]
     fn batch_scopes_are_each_timeline_and_each_reply_thread() {
         let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let replies = state(first, &[]).replies;
+        let replies = state(first, &[], &[]).replies;
         assert_eq!(
             batch_scopes(&[second, first], &replies),
             [

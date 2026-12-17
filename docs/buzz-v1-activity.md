@@ -157,7 +157,8 @@ the conversation preview, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
 events to its rows uses the same rule (below). A thread's unread and push do
 not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+agents only, and push still wakes for one unless the relay skips them (see
+[Push](#push)).
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -460,24 +461,32 @@ clock skew, and messages with the identical stamp are read together.
 
 ### Push
 
-A phone's push lease (NIP-PL) says what may wake it. With
-`BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay also skips a message where the
-lease's author has muted every scope the message sits in through this API,
-unless the message tags them with `p`. It checks when it queues a wake and
-again just before it sends one, so a mute set in between still holds it back:
+A phone's push lease (NIP-PL) says what may wake it. Two relay settings, both
+off by default, hold back more. A message that tags the lease's author with
+`p` always gets through both.
+
+With `BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay skips a message where every
+scope it sits in is quiet for the lease's author through this API. It checks
+when it queues a wake and again just before it sends one, so a mute set in
+between still holds it back:
 
 | The message | Skipped when |
 |---|---|
 | top-level, in a conversation | the conversation is `muted` |
-| a reply | its thread is `muted` or unfollowed |
-| a reply broadcast to the channel | both the thread and the conversation are |
+| a reply | its thread is `muted` or unfollowed, or the conversation is `muted` and they do not follow the thread |
+| a reply broadcast to the channel | the conversation is `muted` and they do not follow the thread |
 
-A mute of a conversation does not reach its threads: a reply in one of them
-still wakes whoever the lease matches, unless that thread is itself muted or
-unfollowed. A followed thread wakes nothing a lease would not already wake. Messages outside a channel, and
-agents-only messages, are unchanged. The flag is off by default. It reads only
-the state this API holds, so turn it on once phones keep their mutes and
-follows here; until then a phone's own lease filters keep doing what they do.
+A mute of a conversation reaches the threads in it, unlike in the list: only a
+thread the person follows still wakes them there. Following adds nothing a
+lease would not already wake. Messages outside a channel are unchanged. The
+setting reads only the state this API holds, so turn it on once phones keep
+their mutes and follows here; until then a phone's own lease filters keep
+doing what they do.
+
+With `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED=true` the relay skips an agents-only
+message (`["audience","agents"]`) for every lease except those of the people it
+tags. This differs from the list, where such a message stays quiet even for
+someone it tags.
 
 ## Moving over from NIP-RS
 
