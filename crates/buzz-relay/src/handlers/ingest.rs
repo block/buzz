@@ -4119,8 +4119,46 @@ async fn ingest_event_in_mode(
     }
     // A message's, edit's or forum post's `g` tags mention groups (NOSTR.md,
     // Mentionable groups). Other kinds keep `g` for other uses.
-    if channel_id.is_some() {
-        super::groups::check_group_mentions(state, tenant.community(), &event).await?;
+    if let Some(ch) = channel_id {
+        if let Err(refusal) =
+            super::groups::check_group_mentions(state, tenant.community(), &event).await
+        {
+            // A delivered message is never reported as failed: a group can
+            // stop taking mentions after the message committed. So a refused
+            // live retry or scheduled release of a message already stored
+            // (the exact event, undeleted, in this community) is not refused.
+            // A schedule's admission stays strict: nothing is stored for it.
+            let stored = matches!(refusal, IngestError::Rejected(_))
+                && !matches!(mode, IngestMode::ScheduledCheck)
+                && state
+                    .db
+                    .live_event_exists_for_event_write(tenant.community(), &event)
+                    .await
+                    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+            if !stored {
+                return Err(refusal);
+            }
+            // A live retry answers as a duplicate. A release goes on: its
+            // store finds the row, inserts nothing, and ends the schedule as
+            // sent through the usual checks; a message not inserted is not
+            // delivered again.
+            if matches!(mode, IngestMode::Live) {
+                emit(
+                    tracer,
+                    TraceAction::WriteDuplicate {
+                        msg_id: msg_id_label(event.id.as_bytes()),
+                        channel: channel_label(ch),
+                        claimed_community: claimed_community_from_event(&event),
+                    },
+                    state_for_request(tenant, auth.pubkey()),
+                );
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: true,
+                    message: "duplicate:".into(),
+                });
+            }
+        }
     }
 
     let migration_media = if migration_write {
@@ -4483,7 +4521,10 @@ async fn ingest_event_in_mode(
         // failure stores nothing, so the client is told and can resend it.
         // A refusal decided under the lock (for example, restoring a channel
         // that is not archived) is the client's error; anything else is ours.
-        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
+        let group = channel_row
+            .as_ref()
+            .is_some_and(|channel| super::groups::is_group(&channel.channel_type));
+        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state, group)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
                 Some(buzz_db::DbError::AccessDenied(reason)) => {

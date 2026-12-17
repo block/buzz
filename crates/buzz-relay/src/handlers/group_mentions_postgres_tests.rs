@@ -182,7 +182,7 @@ async fn g_tags_must_name_a_mentionable_group_of_the_community() {
         (channel.to_string(), "a stream"),
         (Uuid::new_v4().to_string(), "unknown"),
         ("team".to_owned(), "not a UUID"),
-        (team_id.to_uppercase(), "not canonical"),
+        (team.simple().to_string(), "not canonical"),
     ] {
         refused(
             publish(

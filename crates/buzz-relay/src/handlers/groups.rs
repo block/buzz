@@ -406,8 +406,9 @@ mod tests {
     /// Mutation: drop the UUID check, the dedupe or the cap → RED.
     #[test]
     fn mentioned_group_ids_are_distinct_uuids_up_to_the_cap() {
-        let a = uuid::Uuid::new_v4().to_string();
-        let b = uuid::Uuid::new_v4().to_string();
+        // Fixed ids with letters: an all-digit UUID has no uppercase form.
+        let a = "0f8e2c4a-6b1d-4e3f-9a7c-5d2b8e1f0a3c".to_owned();
+        let b = "b3c9d1e7-2f4a-4c8b-a6d0-e5f7a9b1c3d2".to_owned();
         let ids = mentioned_group_ids(&event(&[&["g", &a], &["p", "x"], &["g", &b], &["g", &a]]))
             .expect("two groups");
         assert_eq!(ids.len(), 2);

@@ -2544,6 +2544,7 @@ pub(crate) async fn persist_edit_metadata(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    group: bool,
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
@@ -2631,19 +2632,8 @@ pub(crate) async fn persist_edit_metadata(
         }
     }
     // All `t` tags together form the new label set. `["t", ""]` alone clears it.
-    // A channel's type never changes, so it is read only when a `t` value
-    // depends on it (a group's echoed discovery tag).
-    let group = echoes_mentionable_tag(event)
-        && super::groups::is_group(
-            &state
-                .db
-                .get_channel_for_event_write(buzz_db::Scope::Channel(
-                    tenant.community(),
-                    channel_id,
-                ))
-                .await?
-                .channel_type,
-        );
+    // `group` is the channel's type as ingest already read it; a type never
+    // changes, so it decides a group's echoed discovery tag without a read.
     if let Some(labels) = channel_labels_from_tags(event, group) {
         edit.columns.labels = Some(labels.map_err(|e| anyhow::anyhow!("{e}"))?);
     }
@@ -2856,15 +2846,6 @@ pub(crate) fn channel_labels_from_tags(
     } else {
         Some(buzz_core::channel::parse_channel_labels(values))
     }
-}
-
-/// Whether an event names the group discovery value among its `t` tags, so
-/// that reading its labels depends on the channel type.
-fn echoes_mentionable_tag(event: &Event) -> bool {
-    event.tags.iter().any(|tag| {
-        tag.kind() == nostr::TagKind::t()
-            && tag.content() == Some(buzz_core::channel::MENTIONABLE_GROUP_TAG)
-    })
 }
 
 /// The channel type a kind:9007 asks for: `stream` without a `channel_type`
