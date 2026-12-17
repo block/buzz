@@ -592,6 +592,14 @@ it held back are dropped. A wake is tied to the lease generation it matched
 under, so a phone that renews its lease while such a match waits for its retry
 can get that message's push twice, or not at all.
 
+A DM is a conversation here like any other, so a muted DM is quiet for push.
+A DM message that tags the person still wakes them, by the rule above. Desktop
+tags only an agent partner, and current phones tag a person in a one-to-one
+DM only when the sender's phone does not yet know whether they are an agent,
+but older phone builds tag every DM partner on each message. A muted DM from such
+a phone still wakes the person: a known limit, since the relay cannot tell
+that tag from a typed mention.
+
 Push and the list differ here on purpose:
 
 - A conversation mute reaches its threads for push. In the list it does not.
@@ -622,12 +630,16 @@ that woke it. A lease without it, as every older phone sends, gets every push
 it got before, with either setting on.
 
 A relay built before `skip_aware` rejects a lease that carries it as an
-unknown field, and that phone then gets no pushes from that relay. Upgrade
-every relay node for a community before releasing a phone build that sends
-it. A phone that stops sending it clears it with its next lease to an
-upgraded relay. A relay node on an older build leaves the stored value as it
-was when it renews a lease, so after a relay rollback, a phone that has since
-stopped sending it keeps it until it renews through an upgraded node.
+unknown field, and that phone then gets no pushes from that relay. A relay
+that accepts it lists `buzz-push-skip-aware` in NIP-11 `supported_extensions`
+beside `buzz-push-v1`, and a phone sends it only to a relay that lists it, so
+a relay that was never upgraded keeps working with new phones. During a
+rolling upgrade a phone can read an upgraded node's document and then reach an
+older node, which rejects the lease, so keep that window short. The relay stores
+the lease generation that opted in, and the opt-in counts only while that is
+still the lease's generation. A lease renewed without the field, by a phone
+that stopped sending it or through a node on an older build, wakes for
+everything again.
 
 ## Moving over from NIP-RS
 

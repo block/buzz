@@ -643,11 +643,18 @@ pub(crate) async fn nip11_document(
     ) {
         info.supported_extensions
             .get_or_insert_default()
-            .push("buzz-push-v1".to_string());
+            .extend(PUSH_EXTENSIONS.map(str::to_string));
         info.push = Some(push);
     }
     Ok(info)
 }
+
+/// The extension names listed beside a push descriptor: the push contract,
+/// and the lease members this relay accepts beyond it.
+const PUSH_EXTENSIONS: [&str; 2] = [
+    "buzz-push-v1",
+    crate::handlers::push_lease::SKIP_AWARE_EXTENSION,
+];
 
 /// Fetch the icon for the same immutable tenant that supplied NIP-11 policy.
 /// A decoration lookup failure omits the icon.
@@ -970,6 +977,35 @@ mod tests {
             descriptor["push_kinds"],
             serde_json::json!(crate::handlers::push_lease::PUSH_KINDS)
         );
+        // Shipped phones reject a descriptor with a member they don't know,
+        // so its members stay exactly these.
+        let members: std::collections::BTreeSet<&str> = descriptor
+            .as_object()
+            .expect("descriptor object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "class_support",
+                "h_grammar",
+                "keys",
+                "limitation",
+                "origin",
+                "push_kinds"
+            ]
+            .into()
+        );
+        // Beside the descriptor, the relay names `skip_aware` support as an
+        // extension, and a lease carrying it parses, so a client can tell
+        // this relay from one that rejects the member. Mutation: drop the
+        // name → RED.
+        assert_eq!(PUSH_EXTENSIONS, ["buzz-push-v1", "buzz-push-skip-aware"]);
+        let lease = r#"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[],"skip_aware":true}"#;
+        let parsed = crate::handlers::push_lease::parse_plaintext(lease, 4096)
+            .expect("an advertised member parses");
+        assert!(parsed.skip_aware);
     }
 
     #[test]

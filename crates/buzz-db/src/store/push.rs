@@ -384,7 +384,7 @@ pub async fn accept_lease_event(
     )
     .await?;
 
-    let skip_aware = active.is_some_and(|active| active.skip_aware);
+    let skip_aware_generation = skip_aware_generation(active.as_ref(), &version);
     let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = active
         .map_or((false, None, None, None, None), |active| {
             (
@@ -398,19 +398,19 @@ pub async fn accept_lease_event(
     if let Err(error) = sqlx::query(
         r#"INSERT INTO push_leases (community_id,author,installation_id,source_event_id,
             source_created_at,generation,active,endpoint_hash,endpoint_grant,max_class,
-            subscriptions,expires_at,skip_aware) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            subscriptions,expires_at,skip_aware_generation) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         ON CONFLICT (community_id,author,installation_id) DO UPDATE SET
             source_event_id=EXCLUDED.source_event_id, source_created_at=EXCLUDED.source_created_at,
             generation=EXCLUDED.generation, active=EXCLUDED.active, endpoint_enabled=true,
             endpoint_hash=EXCLUDED.endpoint_hash,
             endpoint_grant=EXCLUDED.endpoint_grant, max_class=EXCLUDED.max_class,
             subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at,
-            skip_aware=EXCLUDED.skip_aware, updated_at=now()"#,
+            skip_aware_generation=EXCLUDED.skip_aware_generation, updated_at=now()"#,
     )
     .bind(community.as_uuid()).bind(author).bind(installation_id)
     .bind(version.source_event_id).bind(version.source_created_at).bind(version.generation)
     .bind(is_active).bind(endpoint_hash).bind(endpoint_grant)
-    .bind(max_class).bind(subscriptions).bind(version.expires_at).bind(skip_aware)
+    .bind(max_class).bind(subscriptions).bind(version.expires_at).bind(skip_aware_generation)
     .execute(tx.conn()).await
     {
         if let Some(outcome) = constraint_acceptance_outcome(&error) {
@@ -465,6 +465,19 @@ pub async fn replace_active_lease(
     .await
 }
 
+/// The generation an active lease that is skip-aware (NIP-PL `skip_aware`)
+/// stores with its opt-in. The lease counts as skip-aware only while this
+/// equals its current generation, so a renewal by a relay that predates the
+/// column, which raises the generation without writing this, drops it.
+fn skip_aware_generation(
+    active: Option<&ActiveLease<'_>>,
+    version: &LeaseVersion<'_>,
+) -> Option<i64> {
+    active
+        .is_some_and(|active| active.skip_aware)
+        .then_some(version.generation)
+}
+
 /// Revoke one installation with a higher-generation inactive replacement.
 pub async fn revoke_lease(
     pool: &PgPool,
@@ -494,7 +507,7 @@ async fn replace_lease(
         ),
         None => (false, None, None, None, None),
     };
-    let skip_aware = active.is_some_and(|active| active.skip_aware);
+    let skip_aware_generation = skip_aware_generation(active.as_ref(), &version);
 
     // T1b: an activating replacement can flip the community from "no eligible
     // lease" to "eligible"; serialize it against the event producer's shared
@@ -518,7 +531,7 @@ async fn replace_lease(
         INSERT INTO push_leases (
             community_id, author, installation_id, source_event_id,
             source_created_at, generation, active, endpoint_hash,
-            endpoint_grant, max_class, subscriptions, expires_at, skip_aware
+            endpoint_grant, max_class, subscriptions, expires_at, skip_aware_generation
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT (community_id, author, installation_id) DO UPDATE SET
             source_event_id = EXCLUDED.source_event_id,
@@ -531,7 +544,7 @@ async fn replace_lease(
             max_class = EXCLUDED.max_class,
             subscriptions = EXCLUDED.subscriptions,
             expires_at = EXCLUDED.expires_at,
-            skip_aware = EXCLUDED.skip_aware,
+            skip_aware_generation = EXCLUDED.skip_aware_generation,
             updated_at = now()
         WHERE (
                 EXCLUDED.source_created_at > push_leases.source_created_at
@@ -556,7 +569,7 @@ async fn replace_lease(
     .bind(max_class)
     .bind(subscriptions)
     .bind(version.expires_at)
-    .bind(skip_aware)
+    .bind(skip_aware_generation)
     .fetch_optional(tx.conn())
     .await?;
 
@@ -1055,7 +1068,8 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
     let rows = sqlx::query(
-        "SELECT author, installation_id, generation, subscriptions, expires_at, skip_aware \
+        "SELECT author, installation_id, generation, subscriptions, expires_at, \
+         COALESCE(skip_aware_generation = generation, false) AS skip_aware \
          FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
          AND expires_at > EXTRACT(EPOCH FROM now())::bigint",
     )
@@ -1199,7 +1213,7 @@ pub async fn claim_due_wakes(
         RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
                   l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-                  o.attempts, l.skip_aware
+                  o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
         "#,
     )
     .bind(community.as_uuid())
@@ -1232,7 +1246,7 @@ pub async fn revalidate_wake_for_send(
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
                l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-               o.attempts, l.skip_aware
+               o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
         FROM push_wake_outbox o
         JOIN push_leases l
           ON l.community_id = o.community_id
@@ -2017,11 +2031,12 @@ mod postgres_tests {
         assert!(events.iter().all(|e| e.channel_id.is_none()));
     }
 
-    /// Both lease writers store the lease's NIP-PL `skip_aware` capability,
-    /// and a renewal without it clears it, so the matcher reads what the
-    /// current lease says. Mutations: leave the column out of either writer's
-    /// update → RED (the stale true survives a renewal without it); bind
-    /// false → RED (the first lease reads false).
+    /// Both lease writers store the generation that carried the lease's
+    /// NIP-PL `skip_aware` capability, and a renewal without it clears it, so
+    /// the matcher reads what the current lease says. Mutations: leave the
+    /// column out of either writer's update → RED (a renewal that opts in
+    /// again keeps the earlier generation and reads false); store a constant
+    /// instead of the generation → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn both_lease_writers_store_the_current_skip_aware_capability() {
@@ -2046,7 +2061,7 @@ mod postgres_tests {
                 .collect::<Vec<_>>()
         };
         let mut seen = Vec::new();
-        for (generation, skip_aware) in [(1_i64, true), (2, false)] {
+        for (generation, skip_aware) in [(1_i64, true), (2, false), (3, true)] {
             let created_at = 100 + generation as u64;
             let event = lease_event(&keys, "install", created_at);
             let outcome = accept_lease_event(
@@ -2068,7 +2083,7 @@ mod postgres_tests {
             assert_eq!(outcome, AcceptLeaseOutcome::Accepted);
             seen.extend(read().await);
         }
-        for (generation, skip_aware) in [(3_i64, true), (4, false)] {
+        for (generation, skip_aware) in [(4_i64, false), (5, true)] {
             let outcome = replace_active_lease(
                 &pool,
                 community,
@@ -2087,7 +2102,10 @@ mod postgres_tests {
             assert_eq!(outcome, ReplaceLeaseOutcome::Accepted);
             seen.extend(read().await);
         }
-        assert_eq!(seen, [(1, true), (2, false), (3, true), (4, false)]);
+        assert_eq!(
+            seen,
+            [(1, true), (2, false), (3, true), (4, false), (5, true)]
+        );
     }
 
     #[tokio::test]
@@ -2532,6 +2550,114 @@ mod postgres_tests {
             EnqueueWakeOutcome::Enqueued(id) => id,
             other => panic!("expected fresh enqueue, got {other:?}"),
         }
+    }
+
+    /// What each read says about the lease at `generation`: the matcher's
+    /// load, then a wake queued under it (for a message of its own),
+    /// claimed and revalidated.
+    async fn skip_aware_reads(
+        pool: &PgPool,
+        community: CommunityId,
+        author: &[u8],
+        generation: i64,
+    ) -> (Vec<(i64, bool)>, bool, bool) {
+        let event = [30 + generation as u8; 32];
+        let matched = active_match_leases(pool, community)
+            .await
+            .expect("load leases")
+            .into_iter()
+            .map(|lease| (lease.generation, lease.skip_aware))
+            .collect::<Vec<_>>();
+        let id = enqueue_one(pool, community, author, &event, generation).await;
+        let claim = claim_due_wakes(
+            pool,
+            community,
+            1,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim")
+        .pop()
+        .expect("claimed wake");
+        let RevalidateWakeOutcome::Deliver(sent) =
+            revalidate_wake_for_send(pool, community, id, claim.claim_id)
+                .await
+                .expect("revalidate")
+        else {
+            panic!("the wake is still authorized");
+        };
+        (matched, claim.skip_aware, sent.skip_aware)
+    }
+
+    /// A relay built before `skip_aware_generation` renews a lease with its
+    /// own upsert, which raises the generation and leaves the column alone.
+    /// The opt-in a newer relay stored counts only for the generation that
+    /// carried it, so after that renewal the matcher's lease load, the wake
+    /// claim and send-time revalidation all read the lease as not
+    /// skip-aware; a later renewal that carries it again opts back in.
+    /// Mutations: read the stored opt-in without its generation → RED (the
+    /// older renewal still reads skip-aware); store it without the
+    /// generation → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_older_relays_renewal_drops_the_skip_aware_opt_in() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let author = [21; 32];
+        let subscriptions = serde_json::json!([]);
+        let renew = |generation: i64| {
+            replace_active_lease(
+                &pool,
+                community,
+                &author,
+                "install",
+                LeaseVersion {
+                    source_event_id: &[0; 32],
+                    source_created_at: 100 + generation,
+                    generation,
+                    expires_at: i64::MAX / 2,
+                },
+                ActiveLease {
+                    endpoint_hash: &[22; 32],
+                    endpoint_grant: "opaque-grant",
+                    max_class: "default",
+                    subscriptions: &subscriptions,
+                    skip_aware: true,
+                },
+            )
+        };
+        assert_eq!(
+            renew(1).await.expect("opt in"),
+            ReplaceLeaseOutcome::Accepted
+        );
+        let opted_in = skip_aware_reads(&pool, community, &author, 1).await;
+        let older = sqlx::query(
+            "UPDATE push_leases SET source_event_id = $3, source_created_at = 102, \
+             generation = 2, updated_at = now() \
+             WHERE community_id = $1 AND author = $2 AND installation_id = 'install'",
+        )
+        .bind(community.as_uuid())
+        .bind(author.as_slice())
+        .bind([24_u8; 32].as_slice())
+        .execute(&pool)
+        .await
+        .expect("renew the way an older relay does");
+        assert_eq!(older.rows_affected(), 1);
+        let after_older = skip_aware_reads(&pool, community, &author, 2).await;
+        assert_eq!(
+            renew(3).await.expect("opt in again"),
+            ReplaceLeaseOutcome::Accepted
+        );
+        let again = skip_aware_reads(&pool, community, &author, 3).await;
+        assert_eq!(
+            [opted_in, after_older, again],
+            [
+                (vec![(1, true)], true, true),
+                (vec![(2, false)], false, false),
+                (vec![(3, true)], true, true),
+            ],
+            "opted in, after an older relay's renewal, opted in again"
+        );
     }
 
     #[tokio::test]

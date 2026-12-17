@@ -19,6 +19,13 @@ pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 45_001, 45_003];
 
 /// NIP-PL addressable push-lease event kind.
 pub const KIND_PUSH_LEASE: u32 = 30_350;
+
+/// The NIP-11 `supported_extensions` name that says this relay accepts
+/// [`LeasePlaintext::skip_aware`]. A relay built before it rejects a lease
+/// that carries the member, so a client sends it only where this is listed.
+/// It is a name rather than a push-descriptor member because shipped phones
+/// reject a descriptor with a member they don't know.
+pub const SKIP_AWARE_EXTENSION: &str = "buzz-push-skip-aware";
 /// Largest integer represented exactly by interoperable JSON number implementations.
 pub const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
 

@@ -708,3 +708,34 @@ async fn only_a_skip_aware_lease_loses_wakes_to_mutes_and_agents_only() {
         );
     }
 }
+
+/// A lease renewed by a relay built before the opt-in's generation was
+/// stored keeps its earlier opt-in in the row, but the renewal raised the
+/// generation, so the matcher no longer treats the lease as skip-aware and
+/// its muted message wakes again. Mutation: read the stored opt-in without
+/// its generation → RED (the muted message stays quiet).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_older_relays_renewal_makes_the_lease_wake_for_everything_again() {
+    let room = Room::new().await;
+    let muted_message = room.message(room.muted, None, false);
+    room.ingest(muted_message.clone()).await;
+    room.mute(room.muted, None).await;
+    let batch = room.batch(&[&muted_message]).await;
+    let before = room.wakes(&batch, true, false).await;
+    sqlx::query(
+        "UPDATE push_leases SET generation = generation + 1, updated_at = now() \
+         WHERE community_id = $1 AND author = $2",
+    )
+    .bind(room.community.as_uuid())
+    .bind(room.reader.public_key().to_bytes().as_slice())
+    .execute(room.state.db.pool())
+    .await
+    .expect("renew the way an older relay does");
+    let after = room.wakes(&batch, true, false).await;
+    assert_eq!(
+        (before, after),
+        (vec![false], vec![true]),
+        "opted in, then after an older relay's renewal"
+    );
+}
