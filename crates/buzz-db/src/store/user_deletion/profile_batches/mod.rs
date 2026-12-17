@@ -81,9 +81,9 @@ struct Plan {
     /// Agents whose definitions are deleted only because they have no user
     /// row here; every write rechecks that none has appeared.
     absent: Vec<String>,
-    /// Leading operations that must commit together: those definitions and
-    /// their dependents.
-    atomic: usize,
+    /// Lengths of the leading groups of operations that must each commit
+    /// whole: those definitions and their dependents.
+    atomic: Vec<usize>,
 }
 
 impl UserDeletionStore {
@@ -159,12 +159,31 @@ impl UserDeletionStore {
             .await?;
         let mut plan = plan::build(&mut snapshot, options).await?;
         snapshot.rollback().await?;
-        let atomic_cost: usize = plan.ops[..plan.atomic]
+        // Each group of definitions selected because their agent has no user
+        // row here commits whole with its dependents; the rest one row at a time.
+        let mut units = Vec::new();
+        let mut at = 0;
+        for len in &plan.atomic {
+            units.push(at..at + len);
+            at += len;
+        }
+        units.extend((at..plan.ops.len()).map(|i| i..i + 1));
+        let costs: Vec<usize> = units
             .iter()
-            .map(rows::Operation::cost)
-            .sum();
-        if atomic_cost > usize::from(options.batch_size) {
-            plan.blockers.push(format!("agent definitions selected because their agent has no user row here, with their dependents, need one batch; rerun with batch-size of at least {atomic_cost}"));
+            .map(|unit| {
+                plan.ops[unit.clone()]
+                    .iter()
+                    .map(rows::Operation::cost)
+                    .sum()
+            })
+            .collect();
+        let largest = costs[..plan.atomic.len()]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if largest > usize::from(options.batch_size) {
+            plan.blockers.push(format!("an agent definition selected because its agent has no user row here, with its dependents, needs one batch; rerun with batch-size of at least {largest}"));
         }
         line(
             writer,
@@ -207,19 +226,19 @@ impl UserDeletionStore {
         let replacements = events::sign_snapshots(&plan, signer.as_ref())?;
         let mut groups = Vec::new();
         let mut start = 0;
-        let mut count = atomic_cost;
-        for (index, op) in plan.ops.iter().enumerate().skip(plan.atomic) {
-            if op.cost() > usize::from(options.batch_size) {
+        let mut count = 0;
+        for (unit, &cost) in units.iter().zip(&costs) {
+            if unit.len() == 1 && cost > usize::from(options.batch_size) {
                 return Err(invalid(
                     "archive replacement needs batch-size of at least 2",
                 ));
             }
-            if count + op.cost() > usize::from(options.batch_size) {
-                groups.push(&plan.ops[start..index]);
-                start = index;
+            if count > 0 && count + cost > usize::from(options.batch_size) {
+                groups.push(&plan.ops[start..unit.start]);
+                start = unit.start;
                 count = 0;
             }
-            count += op.cost();
+            count += cost;
         }
         if start < plan.ops.len() {
             groups.push(&plan.ops[start..]);
@@ -327,13 +346,17 @@ impl UserDeletionStore {
                 ));
             }
             tx.commit().await?;
-            skipped.merge(remaining.skipped);
+            skipped.merge(remaining.skipped.clone());
             if let Some(stage) = stage {
                 skipped = self.record_skipped(stage, &plan.scope, &skipped).await?;
             }
             // The journal keeps history; the result lists what still exists.
             // A later attempt may have deleted a definition an earlier one kept.
-            skipped = surviving(&mut conn, plan.scope.community, skipped).await?;
+            // The final check's definitions come first so a capped journal of
+            // since-deleted events cannot crowd out ones known to remain.
+            let history = surviving(&mut conn, plan.scope.community, skipped).await?;
+            skipped = remaining.skipped;
+            skipped.merge(history);
             if let Some((lease, id)) = stage {
                 let mut tx = self.pool.begin().await?;
                 super::validate_cleanup_stage(

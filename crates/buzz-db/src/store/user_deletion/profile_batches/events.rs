@@ -312,10 +312,8 @@ pub(super) async fn definitions_of(
     scope: &Scope,
     agent: &str,
 ) -> Result<Skipped> {
-    // scope-lint: manual: filters events by community_id = $1
     let rows = sqlx::query("SELECT encode(id,'hex') AS id, kind, encode(pubkey,'hex') AS author,
-          COALESCE((SELECT lower(tag->>1) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
-            WHERE tag->>0='d' LIMIT 1),'') AS named
+          CASE WHEN pg_column_size(tags)<=65536 THEN tags END AS tags
         FROM events e
         WHERE community_id=$1 AND kind IN (30177,30179) AND pubkey<>decode($2,'hex')
         AND (pubkey=decode($3,'hex') OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
@@ -330,6 +328,13 @@ pub(super) async fn definitions_of(
     let mut skipped = Skipped::default();
     for row in rows {
         let signer: String = row.try_get("author")?;
+        let tags: Value = row
+            .try_get::<Option<Value>, _>("tags")?
+            .ok_or_else(|| invalid("profile tags exceed 64 KiB"))?;
+        // The same rule as planning: a definition must name exactly one
+        // well-formed agent. Failing rolls back the agent's removal, and the
+        // retry's plan reports the same malformed definition.
+        let named = subject(&tags, "d")?;
         let reason = if signer == agent {
             "is signed by a target agent"
         } else {
@@ -339,7 +344,7 @@ pub(super) async fn definitions_of(
             event: row.try_get("id")?,
             kind: row.try_get("kind")?,
             signer,
-            agent: row.try_get("named")?,
+            agent: named,
             reason: reason.into(),
         });
     }
