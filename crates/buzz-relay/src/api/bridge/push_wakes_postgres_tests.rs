@@ -169,6 +169,20 @@ async fn push_wakes_return_a_readers_own_group_only_wakes() {
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(ids(&body), vec![group_only.id.to_hex()]);
 
+    // Many newer direct mentions do not crowd an older group mention out of
+    // a limited read: they are left out before the limit.
+    for n in 0..25 {
+        let direct = f
+            .message(&alice, open, &[&["p", &me], &["t", &n.to_string()]])
+            .await;
+        f.wake(&bob, &direct, "delivered", 3600).await;
+    }
+    let (status, body) = f
+        .request(&bob, "/query", json!([{"push_wakes": 1, "limit": 20}]))
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(ids(&body), vec![group_only.id.to_hex()]);
+
     // Nobody's wakes are an empty answer.
     let (status, body) = f
         .request(&Keys::generate(), "/query", json!([{"push_wakes": 1}]))

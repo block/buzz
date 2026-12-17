@@ -76,12 +76,20 @@ pub(super) async fn resolve(
     if ids.is_empty() {
         return Ok(None);
     }
+    Ok(Some(vec![read_filter(&ids, request.since)]))
+}
+
+/// The ordinary filter that reads the events of wakes `ids` back. The ids
+/// came from the writer, so their events are read there too
+/// (`consistency: strong`): a replica behind it could miss an event that was
+/// just woken for.
+fn read_filter(ids: &[Vec<u8>], since: Option<u64>) -> Value {
     let ids: Vec<String> = ids.iter().map(hex::encode).collect();
-    let mut read = json!({"ids": ids, "kinds": KINDS, "limit": ids.len()});
-    if let Some(since) = request.since {
+    let mut read = json!({"ids": ids, "kinds": KINDS, "limit": ids.len(), "consistency": "strong"});
+    if let Some(since) = since {
         read["since"] = json!(since);
     }
-    Ok(Some(vec![read]))
+    read
 }
 
 /// Whether `event`'s `p` tags name `reader_hex`, by the rule push matches
@@ -92,4 +100,18 @@ pub(super) fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
             && tag.content() == Some(reader_hex)
             && !buzz_core::filter::is_workflow_owner_attribution(event, tag)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The read-back runs on the writer the wake ids came from.
+    /// Mutation: drop `consistency: strong` → RED.
+    #[test]
+    fn wakes_are_read_back_on_the_writer() {
+        let read = super::read_filter(&[vec![1; 32]], Some(5));
+        assert_eq!(read["consistency"], "strong");
+        assert_eq!(read["ids"], serde_json::json!([hex::encode([1u8; 32])]));
+        assert_eq!(read["since"], 5);
+        assert_eq!(read["limit"], 1);
+    }
 }

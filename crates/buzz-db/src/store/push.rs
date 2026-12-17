@@ -1412,12 +1412,22 @@ pub async fn disable_endpoint_generation(
 /// [`recent_wake_event_ids`]: only live wakes (`expires_at` after now), which
 /// `push_wake_outbox_author_recent` range-scans, however many expired rows the
 /// author has.
+///
+/// A wake whose event `p`-tags the author is left out before `LIMIT`, so
+/// many newer direct mentions cannot crowd out an older group mention. A
+/// workflow's event is kept for the caller's own check: its owner's `p` is
+/// attribution, not a mention.
 const RECENT_WAKE_EVENT_IDS_SQL: &str = "SELECT event_id FROM ( \
-         SELECT DISTINCT ON (event_id) event_id, created_at FROM push_wake_outbox \
-         WHERE community_id = $1 AND author = $2 \
-           AND state IN ('sending', 'delivered') \
-           AND expires_at > EXTRACT(EPOCH FROM now())::bigint \
-         ORDER BY event_id, created_at DESC \
+         SELECT DISTINCT ON (o.event_id) o.event_id, o.created_at FROM push_wake_outbox o \
+         WHERE o.community_id = $1 AND o.author = $2 \
+           AND o.state IN ('sending', 'delivered') \
+           AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM events e \
+               WHERE e.community_id = o.community_id AND e.id = o.event_id \
+                 AND e.tags @> jsonb_build_array(jsonb_build_array('p', $4::text)) \
+                 AND NOT e.tags @> '[[\"buzz:workflow\", \"true\"]]'::jsonb) \
+         ORDER BY o.event_id, o.created_at DESC \
      ) w ORDER BY created_at DESC LIMIT $3";
 
 /// The source event ids of `author`'s most recent wakes that the push gateway
@@ -1437,6 +1447,7 @@ pub async fn recent_wake_event_ids(
         .bind(community.as_uuid())
         .bind(author)
         .bind(limit)
+        .bind(hex::encode(author))
         .fetch_all(&mut *connection)
         .await?)
 }
@@ -2880,6 +2891,7 @@ mod postgres_tests {
         .bind(community.as_uuid())
         .bind([27u8; 32].as_slice())
         .bind(20_i64)
+        .bind(hex::encode([27u8; 32]))
         .fetch_one(&mut *tx)
         .await
         .expect("explain");
