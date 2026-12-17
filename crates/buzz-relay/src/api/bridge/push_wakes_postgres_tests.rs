@@ -183,6 +183,62 @@ async fn push_wakes_return_a_readers_own_group_only_wakes() {
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(ids(&body), vec![group_only.id.to_hex()]);
 
+    // A workflow message that also mentions the reader directly is a direct
+    // mention (only its owner-attribution `p` is not), so many newer ones do
+    // not crowd out the older group-only wakes either.
+    for n in 0..25 {
+        let workflow = f
+            .message(
+                &alice,
+                open,
+                &[
+                    &["buzz:workflow", "true"],
+                    &["p", &me],
+                    &["t", &format!("w{n}")],
+                ],
+            )
+            .await;
+        f.wake(&bob, &workflow, "delivered", 3600).await;
+    }
+    let (status, body) = f
+        .request(&bob, "/query", json!([{"push_wakes": 1, "limit": 20}]))
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(ids(&body), vec![group_only.id.to_hex()]);
+
+    // Wakes the read-back would drop take no place in the limit either:
+    // deleted direct mentions, and wakes for kinds no group is mentioned in.
+    for n in 0..25 {
+        let gone = f
+            .message(&alice, open, &[&["p", &me], &["t", &format!("d{n}")]])
+            .await;
+        f.wake(&bob, &gone, "delivered", 3600).await;
+        sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(gone.id.as_bytes().as_slice())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        // One reaction per target, so each is a new event.
+        let target = f.message(&alice, open, &[&["t", &format!("x{n}")]]).await;
+        let reaction = EventBuilder::new(Kind::Custom(7), "+")
+            .tags([
+                Tag::parse(["h", &open.to_string()]).unwrap(),
+                Tag::parse(["e", &target.id.to_hex()]).unwrap(),
+            ])
+            .sign_with_keys(&alice)
+            .unwrap();
+        let (status, body) = f.request(&alice, "/events", json!(reaction)).await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert_eq!(body["accepted"], true, "{body}");
+        f.wake(&bob, &reaction, "delivered", 3600).await;
+    }
+    let (status, body) = f
+        .request(&bob, "/query", json!([{"push_wakes": 1, "limit": 20}]))
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(ids(&body), vec![group_only.id.to_hex()]);
+
     // Only a tag named `p` whose first value is the reader mentions them: an
     // event that carries their key under another tag (or after `p` in one)
     // is still a group-only wake and is returned.

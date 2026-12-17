@@ -1411,47 +1411,45 @@ pub async fn disable_endpoint_generation(
 
 /// [`recent_wake_event_ids`]: only live wakes (`expires_at` after now), which
 /// `push_wake_outbox_author_recent` range-scans, however many expired rows the
-/// author has.
-///
-/// A wake whose event `p`-tags the author (a tag whose name is `p` and whose
-/// first value is the author, the rule push mentions by) is left out before
-/// `LIMIT`, so many newer direct mentions cannot crowd out an older group
-/// mention. A workflow's event is kept for the caller's own check: its
-/// owner's `p` is attribution, not a mention.
-const RECENT_WAKE_EVENT_IDS_SQL: &str = "SELECT event_id FROM ( \
-         SELECT DISTINCT ON (o.event_id) o.event_id, o.created_at FROM push_wake_outbox o \
-         WHERE o.community_id = $1 AND o.author = $2 \
-           AND o.state IN ('sending', 'delivered') \
-           AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM events e \
-               WHERE e.community_id = o.community_id AND e.id = o.event_id \
-                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) t \
-                             WHERE t->>0 = 'p' AND t->>1 = $4::text) \
-                 AND NOT e.tags @> '[[\"buzz:workflow\", \"true\"]]'::jsonb) \
-         ORDER BY o.event_id, o.created_at DESC \
-     ) w ORDER BY created_at DESC LIMIT $3";
+/// author has. One row per event, newest first, after the keyset cursor
+/// `($4, $5)` when given. It selects candidates only: which of them mention
+/// the author is the caller's rule, not this query's.
+const RECENT_WAKE_EVENT_IDS_SQL: &str = "SELECT event_id, created_at FROM ( \
+         SELECT DISTINCT ON (event_id) event_id, created_at FROM push_wake_outbox \
+         WHERE community_id = $1 AND author = $2 \
+           AND state IN ('sending', 'delivered') \
+           AND expires_at > EXTRACT(EPOCH FROM now())::bigint \
+         ORDER BY event_id, created_at DESC \
+     ) w \
+     WHERE $4::timestamptz IS NULL OR (created_at, event_id) < ($4, $5::bytea) \
+     ORDER BY created_at DESC, event_id DESC LIMIT $3";
 
-/// The source event ids of `author`'s most recent wakes that the push gateway
-/// was asked to deliver and that are still useful (not past `expires_at`),
-/// newest first, at most `limit`. A wake carries no event data, so a woken
-/// client reads these back (see the relay's push-wakes read).
+/// A keyset cursor into [`recent_wake_event_ids`]: the last row a page returned.
+pub type WakeCursor = (DateTime<Utc>, Vec<u8>);
+
+/// One page of `author`'s live wakes the push gateway was asked to deliver,
+/// newest first: each source event once, as the cursor that continues after
+/// it. A wake carries no event data, so a woken client reads these back (see
+/// the relay's push-wakes read).
 pub async fn recent_wake_event_ids(
     pool: &PgPool,
     community: CommunityId,
     author: &[u8],
+    after: Option<&WakeCursor>,
     limit: i64,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Vec<WakeCursor>> {
     let mut connection =
         acquire_operation_connection(pool, crate::observability::WriterOperation::Authorization)
             .await?;
-    Ok(sqlx::query_scalar(RECENT_WAKE_EVENT_IDS_SQL)
+    let rows: Vec<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(RECENT_WAKE_EVENT_IDS_SQL)
         .bind(community.as_uuid())
         .bind(author)
         .bind(limit)
-        .bind(hex::encode(author))
+        .bind(after.map(|(at, _)| *at))
+        .bind(after.map(|(_, id)| id.clone()))
         .fetch_all(&mut *connection)
-        .await?)
+        .await?;
+    Ok(rows.into_iter().map(|(id, at)| (at, id)).collect())
 }
 
 /// Delete terminal/expired outbox rows older than a retention cutoff.
@@ -1675,18 +1673,20 @@ impl Db {
         crate::push::author_admitted(&self.pool, community, author.as_bytes(), admission).await
     }
 
-    /// The source event ids of the lease author's recent, still-useful wakes,
-    /// newest first, at most `limit` (see [`crate::push::recent_wake_event_ids`]).
+    /// One page of the lease author's live wakes, newest first, after `after`
+    /// (see [`crate::push::recent_wake_event_ids`]).
     ///
     /// Scope: [`Scope::User`], the lease author.
     #[datastore_span(name = "recent_push_wake_event_ids", system = "postgresql")]
     pub async fn recent_push_wake_event_ids(
         &self,
         scope: Scope,
+        after: Option<&crate::push::WakeCursor>,
         limit: i64,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<crate::push::WakeCursor>> {
         let (community, author) = scope.user_key()?;
-        crate::push::recent_wake_event_ids(&self.pool, community, author.as_bytes(), limit).await
+        crate::push::recent_wake_event_ids(&self.pool, community, author.as_bytes(), after, limit)
+            .await
     }
 
     /// Mark a fenced wake claim delivered.
@@ -2893,7 +2893,8 @@ mod postgres_tests {
         .bind(community.as_uuid())
         .bind([27u8; 32].as_slice())
         .bind(20_i64)
-        .bind(hex::encode([27u8; 32]))
+        .bind(None::<DateTime<Utc>>)
+        .bind(None::<Vec<u8>>)
         .fetch_one(&mut *tx)
         .await
         .expect("explain");
@@ -2938,10 +2939,17 @@ mod postgres_tests {
             .await
             .expect("insert wake");
         }
-        let ids = recent_wake_event_ids(&pool, community, &author, 20)
+        let page = recent_wake_event_ids(&pool, community, &author, None, 1)
             .await
             .expect("read");
-        assert_eq!(ids, vec![vec![2u8; 32], vec![1u8; 32]]);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].1, vec![2u8; 32]);
+        // The keyset cursor continues after the last row.
+        let next = recent_wake_event_ids(&pool, community, &author, page.last(), 20)
+            .await
+            .expect("read");
+        let ids: Vec<Vec<u8>> = next.into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, vec![vec![1u8; 32]]);
     }
 
     #[tokio::test]

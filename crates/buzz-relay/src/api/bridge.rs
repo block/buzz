@@ -2582,11 +2582,6 @@ async fn query_member_events(
                     if !crate::handlers::req::event_visible_to_reader(&se.event, &pubkey_bytes) {
                         continue;
                     }
-                    // Push wakes return only group-only wakes: the caller's
-                    // own `#p` read finds the rest.
-                    if push_wakes && push_wakes::mentions_reader(&se.event, &authed_pubkey_hex) {
-                        continue;
-                    }
                     if let Ok(v) = serde_json::to_value(&se.event) {
                         events.push(v);
                     }

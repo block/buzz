@@ -62,12 +62,7 @@ pub(super) async fn resolve(
     if request.push_wakes != 1 || !(1..=MAX_LIMIT).contains(&request.limit) {
         return Err(invalid());
     }
-    let ids = state
-        .db
-        .recent_push_wake_event_ids(
-            buzz_db::Scope::User(tenant.community(), *reader),
-            i64::from(request.limit),
-        )
+    let ids = group_only_wakes(state, tenant, reader, request.limit as usize)
         .await
         .map_err(|error| {
             tracing::error!(%error, "push wakes read failed");
@@ -77,6 +72,67 @@ pub(super) async fn resolve(
         return Ok(None);
     }
     Ok(Some(vec![read_filter(&ids, request.since)]))
+}
+
+/// Candidates one page of the outbox read holds; small under test, so the
+/// tests' few dozen wakes span several pages.
+const PAGE: i64 = if cfg!(test) { 10 } else { 100 };
+/// The most pages one read takes. Wakes stay live for an hour, so this bounds
+/// a reader who was woken for thousands of direct mentions in that hour.
+const MAX_PAGES: usize = 20;
+
+/// The event ids of `reader`'s newest live wakes that do not mention them,
+/// at most `limit`. The outbox supplies candidates newest first; one counts
+/// only when its stored event is found, is a mention kind, and does not
+/// mention the reader by [`mentions_reader`]'s rule alone, so no number of
+/// newer direct mentions crowds out an older group mention. Pages until
+/// `limit` are found or the candidates run out.
+async fn group_only_wakes(
+    state: &AppState,
+    tenant: &TenantContext,
+    reader: &nostr::PublicKey,
+    limit: usize,
+) -> buzz_db::Result<Vec<Vec<u8>>> {
+    let reader_hex = reader.to_hex();
+    let scope = buzz_db::Scope::User(tenant.community(), *reader);
+    let mut found = Vec::new();
+    let mut after = None;
+    for _ in 0..MAX_PAGES {
+        let page = state
+            .db
+            .recent_push_wake_event_ids(scope.clone(), after.as_ref(), PAGE)
+            .await?;
+        let ids: Vec<&[u8]> = page.iter().map(|(_, id)| id.as_slice()).collect();
+        let events = state
+            .db
+            .get_events_by_ids(buzz_db::Scope::Community(tenant.community()), &ids)
+            .await?;
+        // A candidate counts only when its event is found (not deleted), is
+        // a kind a group can be mentioned in, and does not mention the
+        // reader: anything else the read-back would drop, so it must not
+        // take a place in the limit.
+        let keep: std::collections::HashSet<&[u8]> = events
+            .iter()
+            .filter(|stored| {
+                KINDS.contains(&stored.event.kind.as_u16())
+                    && !mentions_reader(&stored.event, &reader_hex)
+            })
+            .map(|stored| stored.event.id.as_bytes().as_slice())
+            .collect();
+        for (_, id) in &page {
+            if keep.contains(id.as_slice()) {
+                found.push(id.clone());
+                if found.len() == limit {
+                    return Ok(found);
+                }
+            }
+        }
+        if page.len() < PAGE as usize {
+            break;
+        }
+        after = page.last().cloned();
+    }
+    Ok(found)
 }
 
 /// The ordinary filter that reads the events of wakes `ids` back. The ids
@@ -94,7 +150,7 @@ fn read_filter(ids: &[Vec<u8>], since: Option<u64>) -> Value {
 
 /// Whether `event`'s `p` tags name `reader_hex`, by the rule push matches
 /// mentions with (a workflow's owner attribution is no mention).
-pub(super) fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
+fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
     event.tags.iter().any(|tag| {
         tag.as_slice().first().map(String::as_str) == Some("p")
             && tag.content() == Some(reader_hex)
