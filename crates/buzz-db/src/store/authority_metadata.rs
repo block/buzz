@@ -15,7 +15,12 @@ use crate::{Db, Scope};
 use buzz_datastore_tracing::datastore_span;
 
 /// The channels whose kind:39000 a user may read without reading the channel:
-/// [`Db::group_metadata_channels`]. `$1` is the community, `$2` the user.
+/// [`Db::group_metadata_channels`]. `$1` is the community, `$2` the user. A
+/// reader's member-channel read selects the same arms with its memberships
+/// (`channel_members::get_member_channels_read_at`), apart from them, so a
+/// grant can never widen the reader's channels; the named access lookup
+/// (`channel_members::get_named_access`) limits them to the channels it is
+/// asked about.
 ///
 /// Each branch seeks an index: the authority by the partial index on the
 /// channels that name one, the creator by `idx_channels_created_by`. The

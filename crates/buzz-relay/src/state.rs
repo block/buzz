@@ -1708,6 +1708,13 @@ impl ChannelAccess {
             .iter()
             .chain(self.open.iter().flat_map(|open| open.named_only.iter()))
     }
+
+    /// The channels whose kind:39000 the reader may read without reading the
+    /// channel (NIP-MA), from the same read as its memberships. They are no
+    /// membership and in none of the sets above.
+    pub fn metadata_grants(&self) -> &[Uuid] {
+        &self.member.metadata_grants
+    }
 }
 
 /// Minimum spacing between live thread-summary emits for one thread root on
@@ -1819,6 +1826,8 @@ pub struct AppState {
     /// Keeps a [`Self::member_channels_cache`] read that straddles an
     /// invalidation of its key from being cached.
     member_channels_loads: Arc<crate::load_fence::LoadFence<(CommunityId, Vec<u8>)>>,
+    /// Lets concurrent misses on [`Self::member_channels_cache`] share one read.
+    pub(crate) member_channels_reads: Arc<crate::shared_reads::SharedReads<(CommunityId, Vec<u8>)>>,
     /// Listed open channel IDs per community, the half of every reader's
     /// accessible set that does not depend on the reader. Invalidated with
     /// the community's accessible channels, and used only for
@@ -2237,6 +2246,10 @@ impl AppState {
                     .build(),
             ),
             member_channels_loads: Arc::new(crate::load_fence::LoadFence::new(10_000)),
+            member_channels_reads: Arc::new(crate::shared_reads::SharedReads::new(
+                10_000,
+                shared_read_wait,
+            )),
             // Readers use an entry only for `OPEN_CHANNELS_MAX_AGE`; the TTL
             // just reclaims memory and keeps expired entries around long
             // enough to count their misses as `expired` rather than `absent`.
@@ -2590,6 +2603,22 @@ impl AppState {
         let key = (community_id, pubkey.to_vec());
         self.member_channels_loads
             .invalidate(&key, || self.member_channels_cache.invalidate(&key));
+    }
+
+    /// Drop `pubkey`'s cached member channels, which carry its metadata grants
+    /// ([`buzz_db::channel_members::ChannelSet::metadata_grants`]), on this pod
+    /// and every other: call it for each key whose grant a write changes (the
+    /// authority and the creator of a channel created with an authority, of
+    /// one whose first list landed, or whose authority changed). It is the
+    /// membership drop, which these keys' member channels have no other reason
+    /// to take.
+    pub fn invalidate_metadata_grants(
+        &self,
+        tenant: &TenantContext,
+        channel_id: Uuid,
+        pubkey: &[u8],
+    ) {
+        self.invalidate_membership(tenant, channel_id, pubkey);
     }
 
     /// Invalidate all users' accessible-channels cache (e.g. new open channel created).
@@ -3452,6 +3481,12 @@ impl AppState {
     /// for its key ran while it read. Otherwise a read that saw a membership
     /// just before its removal would grant it to later requests for the
     /// entry's whole life.
+    ///
+    /// Concurrent misses for one key share one read, the way the open half's
+    /// do ([`Self::open_channels`]): the first takes the key's gate in
+    /// [`Self::member_channels_reads`] and reads, the rest wait for it, for at
+    /// most the gate's bound, and use its entry. A waiter whose leader failed,
+    /// was cancelled or hung reads on its own.
     async fn member_channels(
         &self,
         key: (CommunityId, Vec<u8>),
@@ -3462,11 +3497,22 @@ impl AppState {
             >,
         >,
     ) -> Result<(Arc<buzz_db::channel_members::ChannelSet>, bool), buzz_db::DbError> {
-        if let Some(cached) = self
-            .member_channels_cache
-            .get(&key)
-            .filter(|member| member.read_at.elapsed() < MEMBER_CHANNELS_MAX_AGE)
-        {
+        let fresh = || {
+            self.member_channels_cache
+                .get(&key)
+                .filter(|member| member.read_at.elapsed() < MEMBER_CHANNELS_MAX_AGE)
+        };
+        if let Some(cached) = fresh() {
+            metrics::counter!("buzz_accessible_channels_cache_hits_total").increment(1);
+            return Ok((cached.set, false));
+        }
+        // Concurrent misses for one key share one read, as for the open half
+        // ([`Self::open_channels`]): the first takes the key's gate and reads,
+        // the rest wait for it and use its entry. A waiter whose leader
+        // failed, was cancelled or hung reads on its own after the gate's
+        // bounded wait.
+        let _turn = self.member_channels_reads.turn(key.clone()).await;
+        if let Some(cached) = fresh() {
             metrics::counter!("buzz_accessible_channels_cache_hits_total").increment(1);
             return Ok((cached.set, false));
         }
@@ -3487,6 +3533,29 @@ impl AppState {
         >,
     ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
         Ok(self.member_channels(key, read).await?.0)
+    }
+
+    /// [`Self::member_channels_set`] without the key's gate, for the tests of
+    /// the load fence, which need reads of one key that overlap.
+    #[cfg(test)]
+    async fn member_channels_set_ungated(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
+        if let Some(cached) = self
+            .member_channels_cache
+            .get(&key)
+            .filter(|member| member.read_at.elapsed() < MEMBER_CHANNELS_MAX_AGE)
+        {
+            return Ok(cached.set);
+        }
+        self.read_member_channels(key, read).await
     }
 
     /// Reads the member half for `key` and caches it if no invalidation for
@@ -3612,6 +3681,7 @@ impl AppState {
             buzz_db::channel_members::ChannelSet {
                 implicit: channels,
                 named_only: Vec::new(),
+                ..Default::default()
             },
         );
         self.open_channels_cache.insert(
@@ -5630,6 +5700,7 @@ pub(crate) mod tests {
         let stale = ChannelSet {
             implicit: Vec::new(),
             named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+            ..Default::default()
         };
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let refresh = {
@@ -5679,6 +5750,7 @@ pub(crate) mod tests {
         let first = ChannelSet {
             implicit: Vec::new(),
             named_only: vec![(Uuid::from_u128(1), "system".to_owned())],
+            ..Default::default()
         };
         let (release_a, held_a) = tokio::sync::oneshot::channel::<()>();
         let a = {
@@ -5695,17 +5767,24 @@ pub(crate) mod tests {
             })
         };
         until_loading(&state.member_channels_loads, &key).await;
+        // A strong refresh never waits on another request's read, so it
+        // overlaps A's. (A plain miss would wait for A at the key's gate.)
         let (started_b, b_started) = tokio::sync::oneshot::channel::<()>();
         let b = {
             let state = state.clone();
             let key = key.clone();
             tokio::spawn(async move {
+                let mut access = ChannelAccess::default();
                 state
-                    .member_channels_set(key, async move {
-                        started_b.send(()).ok();
-                        std::future::pending::<()>().await;
-                        Ok(read_now(ChannelSet::default()))
-                    })
+                    .refresh_member_channels_from(
+                        key,
+                        async move {
+                            started_b.send(()).ok();
+                            std::future::pending::<()>().await;
+                            Ok(read_now(ChannelSet::default()))
+                        },
+                        &mut access,
+                    )
                     .await
             })
         };
@@ -5729,6 +5808,180 @@ pub(crate) mod tests {
         assert_eq!(*served, first, "the next lookup is a hit on A's set");
     }
 
+    /// Concurrent misses for one reader's member half, which carries its
+    /// metadata grants, share one read: the first takes the key's gate and
+    /// reads, the rest wait for it and use its entry. A burst of reconnects
+    /// for one reader (every socket of one identity) costs one writer-pool
+    /// read, not one per socket, however many have a grant to look up.
+    /// Mutation: drop the gate in `member_channels` → every miss reads (RED).
+    #[tokio::test]
+    async fn concurrent_member_channel_misses_share_one_read() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let key = (
+            CommunityId::from_uuid(Uuid::from_u128(0xAAAE)),
+            vec![7u8; 32],
+        );
+        let grant = Uuid::from_u128(42);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let misses: Vec<_> = (0..8)
+            .map(|_| {
+                let (state, key, reads) = (state.clone(), key.clone(), Arc::clone(&reads));
+                tokio::spawn(async move {
+                    state
+                        .member_channels_set(key, async move {
+                            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            Ok(read_now(ChannelSet {
+                                metadata_grants: vec![grant],
+                                ..Default::default()
+                            }))
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for miss in misses {
+            let set = miss.await.expect("join").expect("the shared read");
+            assert_eq!(set.metadata_grants, vec![grant]);
+        }
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "eight concurrent misses made one read"
+        );
+    }
+
+    /// A leader that fails or hangs does not strand its waiters: each reads on
+    /// its own, a failed leader's at once and a hung leader's once the gate's
+    /// bounded wait ends. Another key is not held up by either.
+    /// Mutation: wait on the gate without a bound → the hung case never ends
+    /// (RED); return the leader's failure to the waiters → they fail with it
+    /// (RED).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_or_hung_member_read_leader_lets_the_waiters_read_on_their_own() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAF));
+        let key = (community, vec![7u8; 32]);
+        let other = (community, vec![8u8; 32]);
+        let own = Uuid::from_u128(5);
+        let waiters = |reads: &Arc<std::sync::atomic::AtomicUsize>| {
+            (0..4)
+                .map(|_| {
+                    let (state, key, reads) = (state.clone(), key.clone(), Arc::clone(reads));
+                    tokio::spawn(async move {
+                        state
+                            .member_channels_set(key, async move {
+                                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Ok(read_now(ChannelSet {
+                                    metadata_grants: vec![own],
+                                    ..Default::default()
+                                }))
+                            })
+                            .await
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The leader fails: it drops the gate without an entry.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leader = state
+            .member_channels_reads
+            .turn(key.clone())
+            .await
+            .expect("no read in flight");
+        let parked = waiters(&reads);
+        tokio::task::yield_now().await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(leader);
+        for waiter in parked {
+            let set = waiter.await.expect("join").expect("a waiter reads");
+            assert_eq!(set.metadata_grants, vec![own]);
+        }
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the waiters read for themselves"
+        );
+
+        // The leader hangs: the waiters give up at the gate's bound.
+        state.member_channels_cache.invalidate(&key);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hung = state
+            .member_channels_reads
+            .turn(key.clone())
+            .await
+            .expect("no read in flight");
+        let started = tokio::time::Instant::now();
+        let parked = waiters(&reads);
+        // Another key's read is not behind it.
+        state
+            .member_channels_set(other, async { Ok(read_now(ChannelSet::default())) })
+            .await
+            .expect("another key reads at once");
+        for waiter in parked {
+            waiter.await.expect("join").expect("a waiter reads");
+        }
+        let waited = started.elapsed();
+        let bound = state.db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
+        assert!(
+            waited >= bound && waited < bound + std::time::Duration::from_secs(1),
+            "waiters read once the gate's bound ({bound:?}) ended, after {waited:?}"
+        );
+        assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        drop(hung);
+    }
+
+    /// A member read that carries grants and straddles an invalidation of its
+    /// key (a grant changed while it read) answers its own request but is not
+    /// cached, so a stale grant is never served to later requests; the next
+    /// read sees the change. The grants are fenced like the memberships they
+    /// share an entry with.
+    /// Mutation: publish without the fence → the stale grant is cached (RED).
+    #[tokio::test]
+    async fn a_grant_read_that_straddles_its_invalidation_is_not_cached() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAB0));
+        let pubkey = vec![7u8; 32];
+        let key = (community, pubkey.clone());
+        let stale = ChannelSet {
+            metadata_grants: vec![Uuid::from_u128(1)],
+            ..Default::default()
+        };
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let load = {
+            let (state, key, stale) = (state.clone(), key.clone(), stale.clone());
+            tokio::spawn(async move {
+                state
+                    .member_channels_set(key, async move {
+                        held.await.ok();
+                        Ok(read_now(stale))
+                    })
+                    .await
+            })
+        };
+        until_loading(&state.member_channels_loads, &key).await;
+        // The grant changes while the read is in flight: its drop arrives.
+        state.invalidate_membership_local(community, Uuid::from_u128(1), &pubkey);
+        release.send(()).expect("the read is waiting");
+        let answered = load.await.expect("join").expect("read");
+        assert_eq!(*answered, stale, "the read answers its own request");
+        assert!(
+            state.member_channels_cache.get(&key).is_none(),
+            "a grant read that straddles an invalidation is not cached"
+        );
+        let fresh = state
+            .member_channels_set(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .await
+            .expect("read");
+        assert!(
+            fresh.metadata_grants.is_empty(),
+            "the next read sees the change"
+        );
+    }
+
     /// A member snapshot is dated from its read's connection checkout, not
     /// from its insert: one already [`MEMBER_CHANNELS_MAX_AGE`] old when it
     /// is published is not served to the next lookup, so a slow read cannot
@@ -5745,6 +5998,7 @@ pub(crate) mod tests {
         let old = ChannelSet {
             implicit: vec![Uuid::from_u128(1)],
             named_only: Vec::new(),
+            ..Default::default()
         };
         let aged = buzz_db::ReadAt {
             value: old.clone(),
@@ -5791,6 +6045,7 @@ pub(crate) mod tests {
         let stale = ChannelSet {
             implicit: vec![revoked],
             named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+            ..Default::default()
         };
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let task = {
@@ -5823,6 +6078,7 @@ pub(crate) mod tests {
                 Ok(read_now(ChannelSet {
                     implicit: vec![revoked],
                     named_only: Vec::new(),
+                    ..Default::default()
                 }))
             })
             .await
@@ -5885,6 +6141,7 @@ pub(crate) mod tests {
             buzz_db::channel_members::ChannelSet {
                 implicit: vec![member],
                 named_only: Vec::new(),
+                ..Default::default()
             },
         );
         assert!(state

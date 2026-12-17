@@ -58,7 +58,7 @@ pub struct EventQuery {
     /// so the read keeps its `channel_id = ANY(..)` seek. A query that reads
     /// kind:39000 admits those channels' kind:39000 rows and no other kind from
     /// them.
-    pub group_metadata_channels: Vec<Uuid>,
+    pub group_metadata_channels: Option<std::sync::Arc<crate::GrantSet>>,
     /// Return events created at or after this time.
     pub since: Option<DateTime<Utc>>,
     /// Return events created at or before this time.
@@ -167,7 +167,7 @@ impl EventQuery {
             channel_id: None,
             kinds: None,
             pubkey: None,
-            group_metadata_channels: Vec::new(),
+            group_metadata_channels: None,
             since: None,
             until: None,
             limit: None,
@@ -218,15 +218,14 @@ impl EventQuery {
             Some(channels) => {
                 let mut keys = channels.clone();
                 // The kind:39000 arm reads these channels too, so the scope
-                // that routes the read names them. A set, so thousands of
-                // grants cost a pass each, not a scan of the list per grant.
-                let mut named: std::collections::HashSet<Uuid> = keys.iter().copied().collect();
-                for channel in group_metadata_channels(self).into_iter().flatten() {
-                    if named.insert(*channel) {
-                        keys.push(*channel);
-                    }
+                // that routes the read names them. The grants beyond the
+                // channels already named are found by indexing the smaller
+                // side, and with no grants nothing is hashed at all.
+                if let Some(grants) = group_metadata_channels(self) {
+                    let beyond = crate::grant_set::grants_beyond(&keys, grants);
+                    keys.extend(beyond);
                 }
-                if self.channel_ids_include_global && named.insert(crate::HOME_CHANNEL_ID) {
+                if self.channel_ids_include_global && !keys.contains(&crate::HOME_CHANNEL_ID) {
                     keys.push(crate::HOME_CHANNEL_ID);
                 }
                 Scope::Channels(community, keys)
@@ -1569,7 +1568,7 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(format!(
             "({col_prefix}kind = {KIND_GROUP_METADATA} AND {col_prefix}channel_id = ANY("
         ))
-        .push_bind(channels.to_vec());
+        .push_bind(channels.as_slice().to_vec());
         qb.push("))");
     }
     qb.push(")");
@@ -1582,12 +1581,13 @@ const KIND_GROUP_METADATA: u32 = buzz_core::kind::KIND_NIP29_GROUP_METADATA;
 /// The channels whose kind:39000 a query reads past
 /// [`EventQuery::channel_ids`]: set when the query reads kind:39000 and the
 /// reader may read some channel's metadata without reading the channel.
-fn group_metadata_channels(q: &EventQuery) -> Option<&[Uuid]> {
+fn group_metadata_channels(q: &EventQuery) -> Option<&crate::GrantSet> {
     let reads_metadata = q
         .kinds
         .as_ref()
         .is_some_and(|kinds| kinds.contains(&(KIND_GROUP_METADATA as i32)));
-    Some(q.group_metadata_channels.as_slice())
+    q.group_metadata_channels
+        .as_deref()
         .filter(|channels| reads_metadata && !channels.is_empty())
 }
 
@@ -3739,7 +3739,9 @@ mod e_tag_filter_shape_tests {
         q.limit = Some(10);
         assert!(per_channel_scope(&q).is_some(), "without channels it is");
         assert!(!q.admits_group_metadata());
-        q.group_metadata_channels = vec![Uuid::new_v4()];
+        q.group_metadata_channels = Some(std::sync::Arc::new(crate::GrantSet::from_ids([
+            Uuid::new_v4(),
+        ])));
         assert!(q.admits_group_metadata());
         assert!(per_channel_scope(&q).is_none());
         q.kinds = Some(vec![9]);
@@ -3759,7 +3761,9 @@ mod e_tag_filter_shape_tests {
         q.channel_ids = Some(vec![named]);
         q.channel_ids_include_global = false;
         q.kinds = Some(vec![39000]);
-        q.group_metadata_channels = vec![granted, named];
+        q.group_metadata_channels = Some(std::sync::Arc::new(crate::GrantSet::from_ids([
+            granted, named,
+        ])));
         match q.scope() {
             Scope::Channels(_, keys) => {
                 assert!(keys.contains(&named) && keys.contains(&granted), "{keys:?}");
@@ -4358,11 +4362,13 @@ mod scope_rejection_tests {
         q.kinds = Some(vec![KIND_GROUP_METADATA as i32]);
         q.channel_ids = Some(channels.clone());
         q.channel_ids_include_global = false;
-        q.group_metadata_channels = grants
-            .iter()
-            .chain(grants.iter().take(many / 2))
-            .copied()
-            .collect();
+        q.group_metadata_channels = Some(std::sync::Arc::new(
+            grants
+                .iter()
+                .chain(grants.iter().take(many / 2))
+                .copied()
+                .collect(),
+        ));
         let started = std::time::Instant::now();
         let Scope::Channels(_, keys) = q.scope() else {
             panic!("a channel list");

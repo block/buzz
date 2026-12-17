@@ -855,6 +855,35 @@ enum Consistency {
     Malformed,
 }
 
+/// Whether a strong query reads the caller's member half fresh before it
+/// answers, instead of taking the cached one (the cached open half is kept):
+///
+/// - a strong read that needs named-only channels, or names a channel outside
+///   the cached implicit set, because the cache cannot answer for that name;
+/// - a strong filter that lists kind:39000 with no channel named, whose grants
+///   (NIP-MA, [`buzz_db::channel_members::ChannelSet::metadata_grants`]) come
+///   with that half and may predate a channel created on another pod.
+///
+/// A strong metadata filter that names only channels the cache holds (a listed
+/// open channel, say) is answered by it, and any other filter that asks for
+/// strong consistency never triggers the reload: it is a serial writer read.
+fn strong_read_needs_member_refresh(
+    raw_filters: &[Value],
+    filters: &[nostr::Filter],
+    implicit: &[uuid::Uuid],
+) -> bool {
+    let strong = |raw: &Value| matches!(extract_consistency(raw), Consistency::Strong);
+    (raw_filters.iter().any(strong)
+        && crate::handlers::system_channels::filters_need_named_only_channels(filters, implicit))
+        || raw_filters.iter().zip(filters).any(|(raw, filter)| {
+            strong(raw)
+                && crate::handlers::req::filter_reads_group_metadata(filter)
+                && crate::handlers::system_channels::named_channels(filter)
+                    .next()
+                    .is_none()
+        })
+}
+
 fn extract_consistency(raw: &Value) -> Consistency {
     let Some(value) = raw.get("consistency") else {
         return Consistency::Default;
@@ -2126,17 +2155,8 @@ async fn query_member_events(
         .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
     // A strong read must see the caller's own just-accepted write, such as a
     // system channel it just created, even on a pod that has not yet received
-    // the write's invalidation. When it needs named-only channels, its member
-    // half is read fresh; the cached open half is kept.
-    let strong = raw_filters
-        .iter()
-        .any(|raw| matches!(extract_consistency(raw), Consistency::Strong));
-    if strong
-        && crate::handlers::system_channels::filters_need_named_only_channels(
-            &filters,
-            &access.implicit,
-        )
-    {
+    // the write's invalidation: see [`strong_read_needs_member_refresh`].
+    if strong_read_needs_member_refresh(&raw_filters, &filters, &access.implicit) {
         state
             .refresh_member_channels(tenant.community(), &pubkey_bytes, &mut access)
             .await
@@ -2485,14 +2505,8 @@ async fn query_member_events(
     // surfacing them ahead of transient DB errors is strictly more predictable).
     // The metadata this reader may read without the channel (NIP-MA), looked
     // up once when any filter reads kind:39000.
-    let group_metadata_channels = crate::handlers::req::resolve_group_metadata_channels(
-        state,
-        tenant.community(),
-        &pubkey_bytes,
-        filters.iter(),
-    )
-    .await
-    .map_err(|e| db_read_error("group metadata lookup error", &e))?;
+    let group_metadata_channels =
+        crate::handlers::req::resolve_group_metadata_channels(filters.iter(), &access, &named_only);
     let mut catchall_queries: Vec<(usize, buzz_db::EventQuery, ReadRoute)> = Vec::new();
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if handled.contains(&idx) {
@@ -2923,14 +2937,8 @@ async fn count_member_events(
 
     // The metadata this reader may read without the channel (NIP-MA), looked
     // up once when any filter counts kind:39000.
-    let group_metadata_channels = crate::handlers::req::resolve_group_metadata_channels(
-        state,
-        tenant.community(),
-        &pubkey_bytes,
-        filters.iter(),
-    )
-    .await
-    .map_err(|e| db_read_error("group metadata lookup error", &e))?;
+    let group_metadata_channels =
+        crate::handlers::req::resolve_group_metadata_channels(filters.iter(), &access, &named_only);
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
         if let Some(channel) =
@@ -2978,12 +2986,12 @@ async fn count_member_events(
                 std::slice::from_ref(filter),
             )
             .unwrap_or_default();
-            let accessible: std::collections::HashSet<_> = accessible_channels.iter().collect();
             let reads_metadata = crate::handlers::req::filter_reads_group_metadata(filter);
-            if !requested.iter().any(|channel_id| {
-                accessible.contains(channel_id)
-                    || (reads_metadata && group_metadata_channels.contains(channel_id))
-            }) {
+            // One lookup per grant test, and the requested names indexed once
+            // against the readable scope: neither side is scanned per name.
+            if !(reads_metadata && group_metadata_channels.any_of(&requested)
+                || buzz_db::grant_set::any_named_in(&requested, &accessible_channels))
+            {
                 continue;
             }
             // Channel is accessible — count with pushability check.
@@ -5183,6 +5191,47 @@ pub(crate) mod postgres_tests {
     fn extract_before_id_non_string() {
         let raw = serde_json::json!({ "before_id": 12345 });
         assert!(matches!(extract_before_id(&raw), BeforeId::Malformed));
+    }
+
+    /// A strong query reloads the caller's memberships only when the cache
+    /// cannot answer: a strong list of kind:39000 (its grants come with them)
+    /// or a name outside the cached access. A strong filter that names a
+    /// channel the cache holds (a listed open channel), one for another kind,
+    /// and a metadata filter that is not strong do not.
+    /// Mutation: refresh for any strong filter, or for any filter that reads
+    /// kind:39000 → a case below that expects no reload fails (RED); never
+    /// refresh a strong list → the list case fails (RED).
+    #[test]
+    fn a_strong_read_reloads_memberships_only_when_the_cache_cannot_answer() {
+        let open = uuid::Uuid::new_v4();
+        let stale = uuid::Uuid::new_v4();
+        let needs = |raw: serde_json::Value| {
+            let filters: Vec<nostr::Filter> = vec![serde_json::from_value(raw.clone()).unwrap()];
+            strong_read_needs_member_refresh(&[raw], &filters, &[open])
+        };
+        let strong = |mut raw: serde_json::Value| {
+            raw["consistency"] = "strong".into();
+            raw
+        };
+        // A listed open channel the cache holds: answered, no reload.
+        assert!(!needs(strong(
+            serde_json::json!({"kinds": [39000], "#d": [open.to_string()]})
+        )));
+        assert!(!needs(strong(
+            serde_json::json!({"kinds": [39000], "#h": [open.to_string()]})
+        )));
+        // Another kind asking for strong consistency never triggers it.
+        assert!(!needs(strong(serde_json::json!({"kinds": [9]}))));
+        assert!(!needs(strong(
+            serde_json::json!({"kinds": [9], "#h": [open.to_string()]})
+        )));
+        // A list that is not strong is served from the cache.
+        assert!(!needs(serde_json::json!({"kinds": [39000]})));
+        // A strong list, or a name the cache cannot answer, reloads.
+        assert!(needs(strong(serde_json::json!({"kinds": [39000]}))));
+        assert!(needs(strong(
+            serde_json::json!({"kinds": [39000], "#d": [stale.to_string()]})
+        )));
     }
 
     #[test]

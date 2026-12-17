@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::channel::{row_to_channel_record, ChannelRecord};
 use crate::error::{DbError, Result};
+use crate::store::authority_metadata::GROUP_METADATA_CHANNELS_SQL;
 use crate::{CommunityTx, Db, ReadAt, Scope};
 use buzz_core::{
     kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
@@ -1968,6 +1969,13 @@ pub struct ChannelSet {
     pub implicit: Vec<Uuid>,
     /// Channels of every other type, with the type as text.
     pub named_only: Vec<(Uuid, String)>,
+    /// Channels whose kind:39000 the reader may read without reading the
+    /// channel (NIP-MA, [`crate::Db::group_metadata_channels`]). Only a
+    /// member-channel read fills it, in the same statement as the
+    /// memberships but apart from them: a grant is no membership and is in
+    /// neither of the sets above, so it can never widen the reader's
+    /// channels.
+    pub metadata_grants: Vec<Uuid>,
 }
 
 impl FromIterator<(Uuid, String)> for ChannelSet {
@@ -1998,7 +2006,8 @@ pub async fn get_member_channel_ids(
 }
 
 /// Every channel where the pubkey is an active member with read authority (not
-/// a writer), split by type, with
+/// a writer), split by type, and the channels whose kind:39000 it may read
+/// without the channel ([`ChannelSet::metadata_grants`]), with
 /// when its connection was checked out. Its implicit half is
 /// [`get_member_channel_ids`]; its named-only half is the member part of
 /// [`get_readable_named_only_channels`].
@@ -2017,26 +2026,36 @@ pub async fn get_member_channels_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        r#"
-        SELECT c.id, c.channel_type::text
-        FROM channels c
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          AND c.id = ANY(ARRAY(
-            SELECT cm.channel_id FROM channel_members cm
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-              AND cm.role::text <> 'writer'
-          ))
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(pubkey)
-    .fetch_all(&mut *connection)
-    .await?;
-    Ok(ReadAt {
-        value: rows.into_iter().collect(),
-        read_at,
-    })
+    // One statement, so the grants and the memberships are one snapshot, and
+    // a reader with no authority channel costs no round trip of its own for
+    // them. A grant row carries no type and is kept out of the member sets.
+    // scope-lint: manual: every arm pins community_id = $1 (GROUP_METADATA_CHANNELS_SQL does)
+    let sql = format!(
+        "SELECT c.id, c.channel_type::text, false FROM channels c \
+         WHERE c.community_id = $1 AND c.deleted_at IS NULL \
+           AND c.id = ANY(ARRAY( \
+             SELECT cm.channel_id FROM channel_members cm \
+             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
+               AND cm.role::text <> 'writer')) \
+         UNION ALL \
+         SELECT g.id, NULL, true FROM ({GROUP_METADATA_CHANNELS_SQL}) g"
+    );
+    let rows: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(pubkey)
+        .fetch_all(&mut *connection)
+        .await?;
+    let mut members = Vec::new();
+    let mut metadata_grants = Vec::new();
+    for (id, channel_type, grant) in rows {
+        match channel_type {
+            Some(channel_type) if !grant => members.push((id, channel_type)),
+            _ => metadata_grants.push(id),
+        }
+    }
+    let mut value: ChannelSet = members.into_iter().collect();
+    value.metadata_grants = metadata_grants;
+    Ok(ReadAt { value, read_at })
 }
 
 /// The open half of [`get_accessible_channel_ids`]: listed open channels of
@@ -2140,13 +2159,54 @@ pub async fn get_readable_named_only_channels(
     pubkey: &[u8],
     named: &[Uuid],
 ) -> Result<Vec<ReadableNamedOnlyChannel>> {
+    Ok(named_access(pool, community_id, pubkey, named, false)
+        .await?
+        .channels)
+}
+
+/// What [`get_named_access`] found: the channels
+/// [`get_readable_named_only_channels`] finds, and which of the named channels
+/// the reader may read a kind of without reading the channel (NIP-MA).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamedAccess {
+    /// The readable non-legacy channels, as [`get_readable_named_only_channels`].
+    pub channels: Vec<ReadableNamedOnlyChannel>,
+    /// The named channels whose kind:39000 the reader may read without the
+    /// channel ([`crate::Db::group_metadata_channels`]'s rule), apart from the
+    /// channels above: no membership.
+    pub metadata_grants: Vec<Uuid>,
+}
+
+/// [`get_readable_named_only_channels`] and, in the same statement, the grants
+/// among `named` (a reader that names nothing has none to look for, and gets
+/// none). This is the one owner of the grants of a channel a request names: a
+/// cached access read can predate a channel created on another pod, so the
+/// names it cannot answer are looked up here, uncached, with the rest of what
+/// the reader may read of them, and a failure is this lookup's failure, not a
+/// second query's.
+pub async fn get_named_access(
+    pool: &PgPool,
+    community_id: CommunityId,
+    pubkey: &[u8],
+    named: &[Uuid],
+) -> Result<NamedAccess> {
+    named_access(pool, community_id, pubkey, named, true).await
+}
+
+async fn named_access(
+    pool: &PgPool,
+    community_id: CommunityId,
+    pubkey: &[u8],
+    named: &[Uuid],
+    with_grants: bool,
+) -> Result<NamedAccess> {
     let mut connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
     // scope-lint: manual: named_only_channels_sql() filters every arm on community_id = $1
-    let sql = named_only_channels_sql(!named.is_empty());
+    let sql = named_only_channels_sql(!named.is_empty(), with_grants && !named.is_empty());
     let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
         .bind(pubkey);
@@ -2157,20 +2217,26 @@ pub async fn get_readable_named_only_channels(
     };
     let rows = query.fetch_all(&mut *connection).await?;
 
-    rows.into_iter()
-        .map(|r| {
-            Ok(ReadableNamedOnlyChannel {
-                id: r.try_get("channel_id")?,
-                channel_type: r.try_get("channel_type")?,
-                opt_in: r.try_get("opt_in")?,
-            })
-        })
-        .collect()
+    let mut access = NamedAccess::default();
+    for row in rows {
+        let id = row.try_get("channel_id")?;
+        match row.try_get::<i16, _>("kind")? {
+            1 => access.metadata_grants.push(id),
+            _ => access.channels.push(ReadableNamedOnlyChannel {
+                id,
+                channel_type: row.try_get("channel_type")?,
+                opt_in: row.try_get("opt_in")?,
+            }),
+        }
+    }
+    Ok(access)
 }
 
 /// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
-/// `$2` the pubkey and, with `with_named`, `$3` the named channel ids.
-fn named_only_channels_sql(with_named: bool) -> String {
+/// `$2` the pubkey and, with `with_named`, `$3` the named channel ids. With
+/// `with_grants` (which needs `with_named`) it also returns, as rows of kind 1,
+/// the named channels the reader may read the metadata of without the channel.
+fn named_only_channels_sql(with_named: bool, with_grants: bool) -> String {
     // scope-lint: manual: every channels and channel_members arm binds community_id = $1
     let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
     // Built only from constants.
@@ -2190,9 +2256,10 @@ fn named_only_channels_sql(with_named: bool) -> String {
     } else {
         ""
     };
-    format!(
+    let channels = format!(
         r#"
-        SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
+        SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in,
+               0::int2 AS kind
         FROM (
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
           FROM channels c
@@ -2211,6 +2278,16 @@ fn named_only_channels_sql(with_named: bool) -> String {
         ) arms
         GROUP BY arms.id, arms.channel_type
         "#,
+    );
+    if !with_grants {
+        return channels;
+    }
+    // The grants among the named channels: the same rule as the member read's
+    // (`get_member_channels_read_at`), limited to `$3`.
+    format!(
+        "{channels} UNION ALL \
+         SELECT g.id, NULL::text, NULL::bool, 1::int2 FROM ({GROUP_METADATA_CHANNELS_SQL}) g \
+         WHERE g.id = ANY($3)"
     )
 }
 
@@ -3339,6 +3416,18 @@ impl Db {
         let (community_id, pubkey) = scope.user_key()?;
         let pubkey = pubkey.to_bytes();
         get_readable_named_only_channels(&self.pool, community_id, &pubkey, named).await
+    }
+
+    /// [`Db::get_readable_named_only_channels`] and the named channels the
+    /// reader may read the kind:39000 of without the channel, from the same
+    /// statement. See [`get_named_access`].
+    ///
+    /// Scope: [`Scope::User`], as [`Db::get_readable_named_only_channels`].
+    #[datastore_span(name = "get_named_access", system = "postgresql")]
+    pub async fn get_named_access(&self, scope: Scope, named: &[Uuid]) -> Result<NamedAccess> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_named_access(&self.pool, community_id, &pubkey, named).await
     }
 
     /// The type of channel `channel_id`, deleted or not, or `None` when no
