@@ -1132,6 +1132,13 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    // Ingest rejects relay-only kinds, but ephemeral kinds never reach it.
+    if is_ephemeral(kind_u32) && buzz_core::kind::is_relay_only_kind(kind_u32) {
+        reject("invalid");
+        write.ok(&conn, &event_id_hex, false, "restricted: relay-only kind");
+        return;
+    }
+
     // Observer frames and ephemeral kinds return before ingest, so they take
     // the ban / timeout write-block here. Persistent kinds get the same check
     // in ingest, and so does NIP-43 leave (28936), which is ephemeral-range but

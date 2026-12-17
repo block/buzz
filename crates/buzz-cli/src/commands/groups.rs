@@ -1,7 +1,7 @@
 //! `buzz groups`: groups are named lists of people, kept as channels of type
-//! `group` (NOSTR.md, "Groups"). A group is always open, only its owners and
-//! admins add people, and its members are people, never agents; the relay
-//! enforces all three. Ordinary channel reads leave groups out, so these
+//! `group` (NOSTR.md, "Groups"). A group is always open, its members are
+//! people, never agents, and it keeps `admin_adds` on unless told otherwise;
+//! the relay enforces all three. Ordinary channel reads leave groups out, so these
 //! commands ask for them with `#t:["group"]` or by ID.
 //!
 //! Every command checks that the relay advertises `buzz-groups`, after its
@@ -28,8 +28,8 @@ const GROUP_TYPE: &str = "group";
 /// Most kind:39002 memberships `groups list --member` reads.
 const MAX_LISTED_MEMBERSHIPS: u32 = 10_000;
 
-/// A group as `groups list` and `get` print it. Channel settings that a group
-/// cannot change (type, visibility, `admin_adds`, `ttl`) are left out.
+/// A group as `groups list` and `get` print it. Channel settings that this
+/// command does not manage (type, visibility, `admin_adds`, `ttl`) are left out.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct GroupSummary {
     group_id: String,
@@ -123,12 +123,14 @@ async fn require_group(client: &BuzzClient, group_id: Uuid) -> Result<(), CliErr
     }
 }
 
-/// Create a group; the caller becomes its owner, and `members` join it.
+/// Create a group; the caller becomes its owner, and `members` join it. With
+/// `admin_adds` off, people join and add others under the channel rules.
 pub async fn cmd_create_group(
     client: &BuzzClient,
     name: &str,
     description: Option<&str>,
     members: &[String],
+    admin_adds: bool,
 ) -> Result<(), CliError> {
     let group_id = Uuid::new_v4();
     let members: Vec<&str> = members.iter().map(String::as_str).collect();
@@ -138,6 +140,7 @@ pub async fn cmd_create_group(
         description,
         &client.public_key().to_hex(),
         &members,
+        admin_adds,
     )
     .map_err(|e| CliError::Usage(format!("{e}")))?;
     require_groups_support(client).await?;
@@ -311,7 +314,8 @@ pub async fn cmd_update_group(
 }
 
 /// Add people to a group, or change the role of people already in it, with
-/// `role`. Owners and admins only; the relay refuses agents.
+/// `role`. Owners and admins only while `admin_adds` is on (the default);
+/// the relay refuses agents.
 pub async fn cmd_add_group_members(
     client: &BuzzClient,
     group_id: &str,
@@ -357,7 +361,8 @@ pub async fn dispatch(
             name,
             description,
             member,
-        } => cmd_create_group(client, &name, description.as_deref(), &member).await,
+            admin_adds,
+        } => cmd_create_group(client, &name, description.as_deref(), &member, admin_adds).await,
         GroupsCmd::List {
             member,
             include_archived,
@@ -629,7 +634,7 @@ mod tests {
                 "{error:?}"
             );
         };
-        unsupported(cmd_create_group(&client, "reviewers", None, &[]).await);
+        unsupported(cmd_create_group(&client, "reviewers", None, &[], true).await);
         unsupported(list_groups(&client, false, false, 10).await.map(drop));
         unsupported(list_groups(&client, true, false, 10).await.map(drop));
         unsupported(get_group(&client, GROUP).await.map(drop));

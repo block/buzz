@@ -543,6 +543,12 @@ pub static GROUPS_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_GROUPS_ENABLED", true),
     "Enable groups.",
 );
+pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
+    "BUZZ_MENTIONABLE_GROUPS",
+    ACCESS,
+    strict_bool!("BUZZ_MENTIONABLE_GROUPS", false),
+    "Let messages mention mentionable groups.",
+);
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
     ACCESS,
@@ -1142,6 +1148,12 @@ pub static V1_RETENTION_SECONDS: Startup<Result<String, std::env::VarError>> = s
     V1,
     Parse::Custom(Ok),
     "Personal read retention in seconds; read only when v1 is enabled.",
+);
+pub static V1_READ_STATE_SIGNAL_ENABLED: Startup<bool> = startup(
+    "BUZZ_V1_READ_STATE_SIGNAL_ENABLED",
+    V1,
+    Parse::Lenient(false, exactly_true),
+    "Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled.",
 );
 pub static MEMBERSHIP_SNAPSHOT_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED",
@@ -1808,6 +1820,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
+    &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,
     &MESH_ENABLED,
@@ -1874,6 +1887,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &KLIPY_API_KEY,
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
+    &V1_READ_STATE_SIGNAL_ENABLED,
     &MEMBERSHIP_SNAPSHOT_ENABLED,
     &MEMBERSHIP_PUBLIC_ENABLED,
     &LIVE_MENTIONS_ENABLED,
