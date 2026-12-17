@@ -200,6 +200,7 @@ export function RepoDetailPage() {
   } = useRepoRefs(repoId, {
     ownerPubkey: repo?.owner,
     preview: showMockRepo,
+    enabled: repo !== undefined,
   });
 
   const defaultRef = refs?.head?.ref ?? "main";

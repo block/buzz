@@ -36,6 +36,7 @@ export function useRepoContext(
   } = useRepoRefs(repoId, {
     ownerPubkey: repo?.owner,
     preview,
+    enabled: repo !== undefined,
   });
 
   return {
