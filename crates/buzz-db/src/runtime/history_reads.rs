@@ -43,16 +43,6 @@ pub(crate) fn gate_for_read_pool(read_max_connections: u32) -> ConcurrencyGate {
     ConcurrencyGate::new(cap(read_max_connections) as usize)
 }
 
-/// A proved reader transaction plus the history permit it was admitted
-/// under, if any. The permit is released when the transaction is dropped,
-/// wherever the transaction travels: a per-call routed read, or a
-/// [`super::ReadSession`] the relay keeps for follow-up queries.
-///
-/// Owns the underlying [`sqlx::pool::PoolConnection`] directly so that
-/// checkouts marked clean (`mark_clean`) queue their `ROLLBACK` and skip
-/// `reader_release_check` (letting sqlx pipeline `ROLLBACK` + `Sync` in a
-/// single round trip), while errored, cancelled, or unchecked checkouts still
-/// run the full release check.
 pub(crate) struct ReaderTx {
     conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
     clean_release: bool,
@@ -75,7 +65,6 @@ impl ReaderTx {
         })
     }
 
-    /// Attach a history-read admission permit to this transaction.
     pub(crate) fn with_permit(mut self, permit: Option<GatePermit>) -> Self {
         self._permit = permit;
         self

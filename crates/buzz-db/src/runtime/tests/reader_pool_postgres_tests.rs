@@ -1204,8 +1204,6 @@ async fn live_history_reads_the_replica_on_the_next_real_beat() {
     );
 }
 
-/// Counts PostgreSQL v3 frontend SQL statements and wire round-trips passing
-/// through a local TCP proxy to Postgres.
 struct SqlCountingProxy {
     port: u16,
     counts: std::sync::Arc<std::sync::Mutex<SqlWireCounts>>,
@@ -1223,10 +1221,7 @@ struct SqlWireCounts {
     release_check: u64,
     events_select: u64,
     other_sql: u64,
-    /// Number of client TCP write batches carrying at least one Simple Query
-    /// (`Q`) or Extended Query Sync (`S`) — i.e., actual sequential wire RTTs.
     wire_rtts: u64,
-    /// Number of standalone `Sync` (`S`) messages without an accompanying `Q`/`E`.
     bare_syncs: u64,
 }
 
@@ -1407,9 +1402,6 @@ impl SqlCountingProxy {
     }
 }
 
-/// Reproducible benchmark: 500 routed replica event queries against local
-/// Postgres, reporting exact SQL statements per read, wire RTTs per read,
-/// `pg_stat_database` transaction deltas, wall-clock latency, and queries/sec.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Postgres"]
 async fn bench_proved_reader_500_queries() {
@@ -1440,7 +1432,6 @@ async fn bench_proved_reader_500_queries() {
     .await
     .expect("insert channel");
 
-    // Seed 50 events in the channel so each query returns a realistic page.
     let now = nostr::Timestamp::now().as_secs();
     for i in 0..50u64 {
         let ev = nostr::EventBuilder::new(nostr::Kind::Custom(9), format!("bench msg {i}"))
@@ -1482,8 +1473,6 @@ async fn bench_proved_reader_500_queries() {
         writer_options.get_port(),
     )
     .await;
-    // 1-connection proxied pool guarantees every query completes its release
-    // cycle before the next acquire, giving exact per-query SQL & RTT counts.
     let proxied_read_pool = Db::read_pool_options(1).connect_lazy_with(Db::reader_connect_options(
         (*writer_options).clone().host("127.0.0.1").port(proxy.port),
     ));
@@ -1498,7 +1487,6 @@ async fn bench_proved_reader_500_queries() {
     q.kinds = Some(vec![9]);
     q.limit = Some(20);
 
-    // Warm prepared statements on the single proxied connection.
     for _ in 0..5 {
         let rows = proxied_db
             .query_events_routed(q.scope(), "bench_warm", &q)
@@ -1509,7 +1497,6 @@ async fn bench_proved_reader_500_queries() {
     await_idle_floor(&proxied_read_pool, 1).await;
     proxy.reset();
 
-    // Exact wire-counted run: 100 queries on the single-connection proxied pool.
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let guard = metrics::set_default_local_recorder(&recorder);
@@ -1531,7 +1518,6 @@ async fn bench_proved_reader_500_queries() {
     let wire = proxy.snapshot();
     proxied_read_pool.close().await;
 
-    // Direct (non-proxied) 500-query wall-clock & pg_stat_database benchmark.
     let direct_read_pool = Db::read_pool_options(4)
         .connect_lazy_with(Db::reader_connect_options((*writer_options).clone()));
     let mut direct_db = Db::from_pools(writer.clone(), direct_read_pool.clone());
@@ -1637,10 +1623,6 @@ async fn bench_proved_reader_500_queries() {
         p99,
     );
 
-    // Pin the exact post-simplification wire counts:
-    // 4 SQL statements (BEGIN, observe_heartbeat, SELECT events, ROLLBACK) and
-    // 4 wire RTTs (ROLLBACK pipelined with sqlx's release Sync), with ZERO
-    // savepoints and ZERO release checks on clean returns.
     assert_eq!(wire.savepoint, 0, "must emit zero SAVEPOINT statements");
     assert_eq!(
         wire.rollback_savepoint, 0,
@@ -1666,9 +1648,6 @@ async fn bench_proved_reader_500_queries() {
     writer.close().await;
 }
 
-/// A deliberately dirtied reader session (either a leaked `BEGIN ISOLATION
-/// LEVEL REPEATABLE READ` or a mutated `SET SESSION CHARACTERISTICS`) returned
-/// without clean teardown is still caught and evicted by `reader_release_check`.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres"]
 async fn dirty_reader_session_is_caught_and_evicted_by_release_check() {
@@ -1711,7 +1690,6 @@ async fn dirty_reader_session_is_caught_and_evicted_by_release_check() {
             "{label}: reader_release_check must evict dirty session; got {closes:?}"
         );
 
-        // Next checkout must get a fresh backend with default read committed.
         let mut fresh = acquire_reader(&read_pool).await;
         let fresh_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *fresh)
@@ -1733,10 +1711,6 @@ async fn dirty_reader_session_is_caught_and_evicted_by_release_check() {
     read_pool.close().await;
 }
 
-/// Statement timeout (`read_deadline`) still fires and cancels slow queries
-/// inside `proved_reader` / `ReadSession` without nested savepoints, and a
-/// multi-pass borrowed `ReadTransaction` restores `statement_timeout` after a
-/// second pass tightens it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Postgres"]
 async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() {
@@ -1751,8 +1725,6 @@ async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() 
     db.read_pool_boot_ping_for_tests().await;
     await_idle_floor(&read_pool, 1).await;
 
-    // 1. Reader pool session carries READ_STATEMENT_TIMEOUT from after_connect,
-    //    and a slow query under a tightened read deadline is cancelled (57014).
     let mut conn = acquire_reader(&read_pool).await;
     let session_timeout: String = sqlx::query_scalar("SHOW statement_timeout")
         .fetch_one(&mut *conn)
@@ -1764,8 +1736,6 @@ async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() 
         "reader pool must install READ_STATEMENT_TIMEOUT at connect"
     );
 
-    // Inside a proved-reader style transaction, a slow query is cancelled by
-    // statement_timeout (57014).
     let mut tx = crate::runtime::history_reads::ReaderTx::begin(
         conn,
         Some(sqlx::SqlStr::from_static(
@@ -1789,12 +1759,9 @@ async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() 
         err.is_statement_cancelled(),
         "expected SQLSTATE 57014 query_canceled, got {err}"
     );
-    // Drop without mark_clean -> fails closed to reader_release_check.
     drop(tx);
     await_idle_floor(&read_pool, 1).await;
 
-    // 2. Borrowed multi-pass ReadTransaction tightens statement_timeout on pass 2
-    //    and restores the outer transaction's statement_timeout on finish().
     let conn2 = acquire_reader(&read_pool).await;
     let mut tx2 = crate::runtime::history_reads::ReaderTx::begin(
         conn2,

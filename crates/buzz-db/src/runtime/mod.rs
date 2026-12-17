@@ -334,10 +334,6 @@ pub struct Db {
 }
 
 tokio::task_local! {
-    /// Scoped strictly to one clean [`history_reads::ReaderTx`] pool-return
-    /// future so the reader pool's `after_release` hook can skip
-    /// `reader_release_check` without risking races with concurrent dirty or
-    /// unchecked releases.
     static SKIP_READER_RELEASE_CHECK: bool;
 }
 
@@ -1363,8 +1359,6 @@ impl Db {
             })
     }
 
-    /// Whether the current pool-return task was spawned by a clean [`history_reads::ReaderTx`]
-    /// teardown and may skip `reader_release_check`.
     fn should_skip_reader_release_check() -> bool {
         SKIP_READER_RELEASE_CHECK
             .try_with(|skip| *skip)

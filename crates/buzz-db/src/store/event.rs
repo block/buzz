@@ -1241,15 +1241,7 @@ const BEGIN_WITH_READ_DEADLINE_SQL: &str = concat!(
 /// How an event read runs under [`READ_STATEMENT_TIMEOUT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadDeadline {
-    /// The session already runs under it (reader-pool `after_connect`), inside
-    /// a long-lived `ReadSession` transaction that stays open across follow-up
-    /// reads: skips the per-read tighten, keeps a savepoint so relation locks
-    /// end with the read and a cancelled follow-up leaves the session usable.
     Session,
-    /// The session already runs under it (reader-pool `after_connect`), inside
-    /// a one-shot `Db::proved_reader` transaction that unconditionally rolls
-    /// back as soon as this read finishes or errors: skips both the tighten
-    /// and the redundant nested savepoint.
     SessionOneShot,
     /// Tighten it for this read only, as writer sessions run under a longer
     /// timeout of their own.
@@ -1271,10 +1263,6 @@ pub async fn tighten_session_read_statement_timeout(
         .map(|_| ())
 }
 
-/// Lower `statement_timeout` to `$1` unless it is already tighter, returning
-/// both the previous value and the resulting value in one round trip. Used when
-/// a multi-pass `ReadTransaction` borrows an already-open outer transaction so
-/// `finish()` can restore the outer transaction's `statement_timeout`.
 const TIGHTEN_STATEMENT_TIMEOUT_RETURNING_PREV_SQL: &str =
     "WITH prev AS MATERIALIZED (SELECT current_setting('statement_timeout') AS val) \
      SELECT prev.val, set_config('statement_timeout', \
@@ -1283,43 +1271,14 @@ const TIGHTEN_STATEMENT_TIMEOUT_RETURNING_PREV_SQL: &str =
           THEN $1::text ELSE prev.val END, true) \
      FROM prev";
 
-/// How a [`ReadTransaction`] holds its connection.
 enum ReadTxHandle<'c> {
-    /// Owns a transaction or savepoint and rolls it back on `finish()` / drop.
     Owned(sqlx::Transaction<'c, sqlx::Postgres>),
-    /// Borrows an already-open `REPEATABLE READ, READ ONLY` transaction (from
-    /// `Db::proved_reader`) whose session already enforces
-    /// [`READ_STATEMENT_TIMEOUT`]. Avoids nested `SAVEPOINT` and
-    /// `ROLLBACK TO SAVEPOINT` round trips; if a later split pass tightens
-    /// `statement_timeout`, `restore_timeout` records the previous value to
-    /// restore on `finish()`.
     Borrowed {
         conn: &'c mut sqlx::PgConnection,
         restore_timeout: Option<String>,
     },
 }
 
-/// The statements of one event read, in one transaction that reads one
-/// snapshot under one deadline.
-///
-/// A read split at the recent-pass floor (see `recent_pass`) runs its passes
-/// as separate statements, and they must see the same rows: under
-/// `READ COMMITTED` a replacement that commits between them (a replaceable
-/// event, an artifact head) can move a live row from below the floor to
-/// above it, out of both passes. Outside a transaction this opens
-/// `REPEATABLE READ, READ ONLY`, whose snapshot every statement reads. Inside
-/// a proved replica transaction with [`ReadDeadline::Session`], it borrows the
-/// already-open `REPEATABLE READ, READ ONLY` transaction directly without a
-/// nested savepoint; inside an arbitrary transaction with
-/// [`ReadDeadline::PerRead`], it takes a savepoint so a tighten or failed
-/// statement leaves the outer transaction usable and restored.
-///
-/// The read runs under [`READ_STATEMENT_TIMEOUT`] without changing the
-/// deadline for anything else on the connection, and its statements share
-/// it: each after the first runs under what the earlier ones left.
-/// [`ReadDeadline::PerRead`] tightens the deadline in the transaction or
-/// savepoint. Rolling it back (or restoring a tightened timeout on a borrowed
-/// transaction) reverts every tighten.
 pub(crate) struct ReadTransaction<'c> {
     handle: ReadTxHandle<'c>,
     started: std::time::Instant,
@@ -1395,7 +1354,6 @@ impl<'c> ReadTransaction<'c> {
         }
     }
 
-    /// End the read, rolling back or restoring everything it set.
     pub(crate) async fn finish(self) -> Result<()> {
         match self.handle {
             ReadTxHandle::Owned(tx) => Ok(tx.rollback().await?),
@@ -1428,9 +1386,6 @@ async fn tighten_read_deadline(
     Ok(())
 }
 
-/// Run a single-statement event read as a [`ReadTransaction`], except when
-/// `deadline` is [`ReadDeadline::Session`], where the session (and any outer
-/// proved-reader transaction) already carries the deadline and snapshot.
 pub(crate) async fn fetch_with_read_deadline(
     conn: &mut sqlx::PgConnection,
     query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
@@ -5829,10 +5784,6 @@ mod postgres_tests {
             .expect("reset");
     }
 
-    /// Inside a replica read session's transaction, `ReadDeadline::Session`
-    /// skips the tighten (the reader pool installs the deadline at connect)
-    /// and keeps its savepoint so locks end with the read; `SessionOneShot`
-    /// skips both the tighten and the savepoint; `PerRead` still tightens.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn session_deadline_reads_skip_the_tighten_and_release_locks() {
