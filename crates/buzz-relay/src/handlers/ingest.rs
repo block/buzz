@@ -1080,7 +1080,7 @@ pub(crate) async fn check_channel_membership(
     state: &AppState,
     ch_id: Uuid,
     pubkey_bytes: &[u8],
-    channel: Option<&buzz_db::channel::ChannelRecord>,
+    channel: Option<&buzz_db::channel::ChannelWriteMeta>,
     write: ChannelWrite,
 ) -> Result<(), IngestError> {
     let is_member = state
@@ -1093,11 +1093,7 @@ pub(crate) async fn check_channel_membership(
     let fetched;
     let channel = match channel {
         Some(ch) => ch,
-        None => match state
-            .db
-            .get_channel_for_event_write(buzz_db::Scope::Channel(community_id, ch_id))
-            .await
-        {
+        None => match state.channel_write_meta_cached(community_id, ch_id).await {
             Ok(ch) => {
                 fetched = ch;
                 &fetched
@@ -1165,8 +1161,7 @@ async fn is_active_writer(
     pubkey_bytes: &[u8],
 ) -> Result<bool, buzz_db::DbError> {
     let role = state
-        .db
-        .get_member_role(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
+        .member_role_cached(community_id, ch_id, pubkey_bytes)
         .await?;
     Ok(role.as_deref() == Some(buzz_db::channel::MemberRole::Writer.as_str()))
 }
@@ -1191,7 +1186,7 @@ pub(crate) async fn may_post(
     community_id: CommunityId,
     ch_id: Uuid,
     pubkey_bytes: &[u8],
-    channel: &buzz_db::channel::ChannelRecord,
+    channel: &buzz_db::channel::ChannelWriteMeta,
     is_member: bool,
     write: ChannelWrite,
 ) -> Result<bool, buzz_db::DbError> {
@@ -1210,8 +1205,7 @@ pub(crate) async fn may_post(
         return Ok(open_for_all);
     }
     let role = state
-        .db
-        .get_member_role(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
+        .member_role_cached(community_id, ch_id, pubkey_bytes)
         .await?;
     Ok(role_may_post(role.as_deref(), write))
 }
@@ -1263,21 +1257,39 @@ pub(crate) async fn check_channel_write(
     Ok(())
 }
 
-/// Load the channel row for the write gates. A missing row is `Ok(None)`, and
-/// callers keep their missing-row behavior. Any other lookup error is returned
-/// as an internal error, so the write is denied instead of silently skipping
-/// the archive check.
+/// Load lightweight channel write-gate metadata (from the fenced write-meta
+/// cache). A missing row is `Ok(None)`, and callers keep their missing-row
+/// behavior. Any other lookup error is returned as an internal error, so the
+/// write is denied instead of silently skipping the archive check.
 pub(crate) async fn load_channel_for_write(
     tenant: &TenantContext,
     state: &AppState,
     ch_id: Uuid,
-) -> Result<Option<buzz_db::channel::ChannelRecord>, IngestError> {
+) -> Result<Option<buzz_db::channel::ChannelWriteMeta>, IngestError> {
     match state
-        .db
-        .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), ch_id))
+        .channel_write_meta_cached(tenant.community(), ch_id)
         .await
     {
         Ok(channel) => Ok(Some(channel)),
+        Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(None),
+        Err(e) => Err(IngestError::Internal(format!("error: database error: {e}"))),
+    }
+}
+
+/// Uncached variant of [`load_channel_for_write`] for scheduled checks and
+/// releases, which always observe fresh archive/delete state directly from the
+/// writer pool.
+async fn load_channel_for_write_fresh(
+    tenant: &TenantContext,
+    state: &AppState,
+    ch_id: Uuid,
+) -> Result<Option<buzz_db::channel::ChannelWriteMeta>, IngestError> {
+    match state
+        .db
+        .get_channel_write_meta_read_at(buzz_db::Scope::Channel(tenant.community(), ch_id))
+        .await
+    {
+        Ok(read) => Ok(Some(read.value)),
         Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(None),
         Err(e) => Err(IngestError::Internal(format!("error: database error: {e}"))),
     }
@@ -3469,7 +3481,10 @@ async fn ingest_event_in_mode(
     // it later in this request); each gate keeps its existing missing-row
     // behavior.
     let mut channel_row = match channel_id {
-        Some(ch_id) => load_channel_for_write(tenant, state, ch_id).await?,
+        Some(ch_id) if matches!(mode, IngestMode::Live) => {
+            load_channel_for_write(tenant, state, ch_id).await?
+        }
+        Some(ch_id) => load_channel_for_write_fresh(tenant, state, ch_id).await?,
         None => None,
     };
     // E1 phase-2 (§4.8 phase-2 addendum): resolve the fan-out visibility once,
@@ -3482,7 +3497,7 @@ async fn ingest_event_in_mode(
     // "assume open" (fence 1).
     let threaded_visibility = match (channel_id, &channel_row) {
         (Some(ch_id), Some(row)) => state
-            .channel_visibility_cached(tenant.community(), ch_id, Some(row))
+            .channel_visibility_cached(tenant.community(), ch_id, Some(row.visibility.as_str()))
             .await
             .ok()
             .map(|visibility| crate::state::ThreadedChannelVisibility {
@@ -3704,7 +3719,11 @@ async fn ingest_event_in_mode(
         // and initial members pass the membership gate then). Read it again
         // so the archived and group gates below see it.
         if channel_row.is_none() && kind_u32 != KIND_NIP29_CREATE_GROUP {
-            channel_row = load_channel_for_write(tenant, state, ch_id).await?;
+            channel_row = if matches!(mode, IngestMode::Live) {
+                load_channel_for_write(tenant, state, ch_id).await?
+            } else {
+                load_channel_for_write_fresh(tenant, state, ch_id).await?
+            };
             // A kind that skipped the membership gate had no read of its
             // channel there. One still missing now would reach its
             // validator unchecked by the gates below, and a group created
@@ -4242,9 +4261,12 @@ async fn ingest_event_in_mode(
         // the event in the same transaction. Ordering is load-bearing: active
         // duplicate reactions must return before storing a duplicate kind:7 event.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+        let refresh_channel_ttl = channel_row
+            .as_ref()
+            .is_none_or(|ch| ch.ttl_seconds.is_some());
         let (stored_event, was_inserted) = match state
             .db
-            .insert_reaction_event_with_thread_metadata(
+            .insert_reaction_event_with_thread_metadata_with_ttl_refresh(
                 channel_id.map_or_else(
                     || buzz_db::Scope::Home(tenant.community()),
                     |channel| buzz_db::Scope::Channel(tenant.community(), channel),
@@ -4254,6 +4276,7 @@ async fn ingest_event_in_mode(
                 &target_id,
                 &actor_bytes,
                 emoji,
+                refresh_channel_ttl,
             )
             .await
             .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
@@ -4631,6 +4654,9 @@ async fn ingest_event_in_mode(
         // One commit stores the message and resurfaces the DM, so a failure
         // stores neither and the client's resend is not a duplicate.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+        let refresh_channel_ttl = channel_row
+            .as_ref()
+            .is_none_or(|ch| ch.ttl_seconds.is_some());
         let (stored_event, inserted, snapshots) =
             crate::handlers::side_effects::persist_dm_message(
                 tenant,
@@ -4638,6 +4664,7 @@ async fn ingest_event_in_mode(
                 &event,
                 dm,
                 thread_params,
+                refresh_channel_ttl,
             )
             .await
             .map_err(|e| {
@@ -4653,12 +4680,16 @@ async fn ingest_event_in_mode(
         (stored_event, inserted)
     } else {
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+        let refresh_channel_ttl = channel_row
+            .as_ref()
+            .is_none_or(|ch| ch.ttl_seconds.is_some());
         match state
             .db
-            .insert_event_with_thread_metadata(
+            .insert_event_with_thread_metadata_with_ttl_refresh(
                 buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
                 &event,
                 thread_params,
+                refresh_channel_ttl,
             )
             .await
         {

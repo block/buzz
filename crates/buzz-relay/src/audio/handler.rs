@@ -2544,7 +2544,9 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
             )
             .await
         {
-            Ok(true) => {}
+            Ok(true) => {
+                state.invalidate_channel_write_meta(&self.tenant, room.channel_id);
+            }
             Ok(false) => return true,
             Err(error) => {
                 warn!(channel_id = %room.channel_id, %error, "auto-archive failed, huddle stays alive");
@@ -3316,7 +3318,7 @@ async fn check_membership_for_admission(
             tenant.community(),
             lifecycle_parent_id,
             pubkey_bytes,
-            write_scope,
+            &write_scope.write_meta(),
             scope_member,
             crate::handlers::ingest::ChannelWrite::Post,
         )
@@ -3345,7 +3347,7 @@ async fn check_membership_for_admission(
             tenant.community(),
             channel_id,
             pubkey_bytes,
-            &channel,
+            &channel.write_meta(),
             is_member,
             crate::handlers::ingest::ChannelWrite::Post,
         )

@@ -1051,7 +1051,7 @@ pub async fn validate_admin_event(
                     tenant.community(),
                     channel_id,
                     &actor_bytes,
-                    &channel,
+                    &channel.write_meta(),
                     true,
                     super::ingest::ChannelWrite::Post,
                 )
@@ -2715,8 +2715,12 @@ pub(crate) async fn persist_edit_metadata(
         return Ok((write.stored, false));
     }
 
-    // The changes are committed. What follows only updates live state, so a
-    // failure is logged; the next read sees the committed channel.
+    // The changes are committed. Drop cached write-gate metadata on every pod
+    // immediately so archive/unarchive, visibility, TTL, join_role, and
+    // admin_adds changes take effect on the very next write.
+    state.invalidate_channel_write_meta(tenant, channel_id);
+    // What follows only updates live state, so a failure is logged; the next
+    // read sees the committed channel.
     if unlisted_changed && new_visibility.is_none() {
         // Unlisting changes which channels a read that names none can see;
         // nobody loses access, so no subscription is evicted.
@@ -5014,11 +5018,15 @@ pub async fn persist_dm_message(
     event: &Event,
     channel_id: Uuid,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
+    refresh_channel_ttl: bool,
 ) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Channel(tenant.community(), channel_id))
         .await?;
+    if !refresh_channel_ttl {
+        tx.skip_channel_ttl_refresh(channel_id);
+    }
     let stored =
         persist_dm_message_in_transaction(&mut tx, state, event, channel_id, thread_meta).await?;
     tx.commit().await?;

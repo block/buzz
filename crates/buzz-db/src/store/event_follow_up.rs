@@ -171,3 +171,345 @@ fn sqlstate(error: &DbError) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::{ChannelType, ChannelVisibility};
+    use crate::{migration, Db, DbConfig, Scope};
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use sqlx::postgres::PgPoolOptions;
+    use std::time::Duration;
+
+    struct TempDb {
+        admin_url: String,
+        db_name: String,
+        db_url: String,
+    }
+
+    impl TempDb {
+        async fn create() -> Self {
+            let admin_url = std::env::var("BUZZ_POSTGRES_ADMIN_URL")
+                .unwrap_or_else(|_| "postgres://localhost:5432/postgres".to_owned());
+            let db_name = format!("buzz_write_perf_{}", Uuid::new_v4().simple());
+            let admin = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&admin_url)
+                .await
+                .expect("connect to postgres admin url");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+                .execute(&admin)
+                .await
+                .expect("create temporary database");
+            admin.close().await;
+
+            let db_url = match admin_url.rfind('/') {
+                Some(idx) => format!("{}/{db_name}", &admin_url[..idx]),
+                None => format!("{admin_url}/{db_name}"),
+            };
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&db_url)
+                .await
+                .expect("connect to temporary database");
+            migration::run_migrations(&pool)
+                .await
+                .expect("run migrations on temporary database");
+            pool.close().await;
+
+            Self {
+                admin_url,
+                db_name,
+                db_url,
+            }
+        }
+
+        async fn drop_db(self) {
+            let admin = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&self.admin_url)
+                .await
+                .expect("connect to postgres admin url for drop");
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.db_name
+            )))
+            .execute(&admin)
+            .await;
+            admin.close().await;
+        }
+    }
+
+    #[test]
+    fn ttl_refresh_channel_skips_channel_create() {
+        let ch = Uuid::new_v4();
+        assert_eq!(ttl_refresh_channel(Some(ch), 9), Some(ch));
+        assert_eq!(ttl_refresh_channel(Some(ch), KIND_CHANNEL_CREATE), None);
+        assert_eq!(ttl_refresh_channel(None, 9), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() {
+        let tmp = TempDb::create().await;
+        let db = Db::new(&DbConfig {
+            database_url: tmp.db_url.clone(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("open db");
+
+        let community_uuid = Uuid::new_v4();
+        let community = CommunityId::from_uuid(community_uuid);
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(community_uuid)
+            .bind(format!("ttl-skip-{}.example", community_uuid.simple()))
+            .execute(db.pool())
+            .await
+            .expect("create community");
+
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_bytes();
+
+        let permanent = db
+            .create_channel(
+                Scope::Home(community),
+                "permanent-general",
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &pubkey,
+                None,
+            )
+            .await
+            .expect("create permanent channel");
+        assert!(permanent.ttl_seconds.is_none());
+
+        let expiring = db
+            .create_channel(
+                Scope::Home(community),
+                "expiring-general",
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &pubkey,
+                Some(3600),
+            )
+            .await
+            .expect("create expiring channel");
+        assert_eq!(expiring.ttl_seconds, Some(3600));
+
+        // Hold the EXCLUSIVE channel TTL advisory lock for the permanent channel
+        // on a separate connection. If the write path attempted `refresh_channel_ttls`
+        // (SAVEPOINT + shared advisory lock + UPDATE channels), it would block here.
+        let mut locker = db.pool().begin().await.expect("begin locker tx");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(crate::channel::channel_ttl_lock_key(
+                community,
+                permanent.id,
+            ))
+            .execute(&mut *locker)
+            .await
+            .expect("acquire exclusive channel ttl lock");
+
+        let perm_event = EventBuilder::new(Kind::Custom(9), "permanent msg")
+            .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
+            .sign_with_keys(&keys)
+            .expect("sign permanent event");
+
+        let (_stored, inserted) = tokio::time::timeout(
+            Duration::from_secs(2),
+            db.insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, permanent.id),
+                &perm_event,
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("permanent channel write must not block on TTL advisory lock")
+        .expect("insert permanent event");
+        assert!(inserted);
+        locker.rollback().await.expect("release locker");
+
+        let perm_deadline: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT ttl_deadline FROM channels WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(permanent.id)
+        .fetch_one(db.pool())
+        .await
+        .expect("read permanent deadline");
+        assert!(perm_deadline.is_none());
+
+        // Set the expiring channel's deadline back and verify a write with
+        // `refresh_channel_ttl = true` pushes it forward.
+        let old_deadline = Utc::now() + chrono::Duration::seconds(600);
+        sqlx::query("UPDATE channels SET ttl_deadline = $3 WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(expiring.id)
+            .bind(old_deadline)
+            .execute(db.pool())
+            .await
+            .expect("rewind expiring deadline");
+
+        let exp_event = EventBuilder::new(Kind::Custom(9), "expiring msg")
+            .tag(Tag::parse(["h", &expiring.id.to_string()]).expect("h tag"))
+            .sign_with_keys(&keys)
+            .expect("sign expiring event");
+        let (_stored, inserted) = db
+            .insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, expiring.id),
+                &exp_event,
+                None,
+                true,
+            )
+            .await
+            .expect("insert expiring event");
+        assert!(inserted);
+
+        let new_deadline: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT ttl_deadline FROM channels WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(expiring.id)
+        .fetch_one(db.pool())
+        .await
+        .expect("read expiring deadline");
+        assert!(
+            new_deadline.is_some_and(|d| d > old_deadline + chrono::Duration::seconds(2400)),
+            "expiring channel ttl_deadline must refresh forward: old={old_deadline}, new={new_deadline:?}"
+        );
+
+        // Verify direct reply to root combines reply_count and descendant_count
+        // updates into a single UPDATE and increments both counters.
+        let root_ts =
+            DateTime::from_timestamp(perm_event.created_at.as_secs() as i64, 0).expect("ts");
+        let reply_event = EventBuilder::new(Kind::Custom(9), "direct reply")
+            .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
+            .sign_with_keys(&keys)
+            .expect("sign reply");
+        let reply_ts =
+            DateTime::from_timestamp(reply_event.created_at.as_secs() as i64, 0).expect("ts");
+        let meta = crate::event::ThreadMetadataParams {
+            event_created_at: reply_ts,
+            event_id: reply_event.id.as_bytes(),
+            channel_id: permanent.id,
+            parent_event_id: Some(perm_event.id.as_bytes()),
+            parent_event_created_at: Some(root_ts),
+            root_event_id: Some(perm_event.id.as_bytes()),
+            root_event_created_at: Some(root_ts),
+            depth: 1,
+            broadcast: false,
+        };
+        let (_stored, inserted) = db
+            .insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, permanent.id),
+                &reply_event,
+                Some(meta),
+                false,
+            )
+            .await
+            .expect("insert direct reply");
+        assert!(inserted);
+        let (reply_count, descendant_count): (i32, i32) = sqlx::query_as(
+            "SELECT reply_count, descendant_count FROM thread_metadata \
+             WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(perm_event.id.as_bytes().as_slice())
+        .fetch_one(db.pool())
+        .await
+        .expect("read root thread metadata");
+        assert_eq!(reply_count, 1);
+        assert_eq!(descendant_count, 1);
+
+        // Verify inline created_at floor rejects stale events and rolls back
+        // both events and search_outbox atomically.
+        db.enable_search_outbox()
+            .await
+            .expect("enable search outbox");
+        let fresh_search_event = EventBuilder::new(Kind::Custom(9), "searchable fresh")
+            .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
+            .sign_with_keys(&keys)
+            .expect("sign fresh searchable");
+        let (_stored, inserted) = db
+            .insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, permanent.id),
+                &fresh_search_event,
+                None,
+                false,
+            )
+            .await
+            .expect("insert fresh searchable");
+        assert!(inserted);
+        let outbox_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM search_outbox WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(fresh_search_event.id.as_bytes().as_slice())
+        .fetch_one(db.pool())
+        .await
+        .expect("count search outbox");
+        assert_eq!(
+            outbox_count, 1,
+            "CTE must enqueue exactly one search_outbox row"
+        );
+
+        // Replaying the same event must be a duplicate and enqueue zero extra rows.
+        let (_stored, dup_inserted) = db
+            .insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, permanent.id),
+                &fresh_search_event,
+                None,
+                false,
+            )
+            .await
+            .expect("duplicate insert");
+        assert!(!dup_inserted);
+        let outbox_count_after_dup: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM search_outbox WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(fresh_search_event.id.as_bytes().as_slice())
+        .fetch_one(db.pool())
+        .await
+        .expect("count search outbox after dup");
+        assert_eq!(outbox_count_after_dup, 1);
+
+        // Stale event below CREATED_AT_FLOOR_SECS must be rejected and leave zero rows.
+        let stale_ts = (Utc::now() - chrono::Duration::seconds(3600)).timestamp() as u64;
+        let stale_event = EventBuilder::new(Kind::Custom(9), "stale below floor")
+            .custom_created_at(Timestamp::from_secs(stale_ts))
+            .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
+            .sign_with_keys(&keys)
+            .expect("sign stale");
+        let stale_res = db
+            .insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, permanent.id),
+                &stale_event,
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(stale_res, Err(DbError::CreatedAtFloorRejected)),
+            "expected CreatedAtFloorRejected, got {stale_res:?}"
+        );
+        let stale_outbox: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM search_outbox WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(stale_event.id.as_bytes().as_slice())
+        .fetch_one(db.pool())
+        .await
+        .expect("count stale search outbox");
+        assert_eq!(
+            stale_outbox, 0,
+            "rolled-back floor rejection must not leave outbox row"
+        );
+
+        db.pool().close().await;
+        tmp.drop_db().await;
+    }
+}

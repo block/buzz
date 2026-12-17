@@ -79,6 +79,13 @@ pub enum CacheInvalidation {
         /// Channel whose visibility changed.
         channel_id: Uuid,
     },
+    /// Drop cached lightweight write-gate metadata for a single channel.
+    /// Mirrors `invalidate_channel_write_meta` (e.g. edit, archive, unarchive,
+    /// or TTL change).
+    ChannelWriteMeta {
+        /// Channel whose write metadata changed.
+        channel_id: Uuid,
+    },
     /// Drop all membership / accessible / visibility caches. Mirrors
     /// `invalidate_channel_deleted`.
     ChannelDeleted,
@@ -260,6 +267,9 @@ mod tests {
             CacheInvalidation::Restrictions,
             CacheInvalidation::Visibility {
                 channel_id: Uuid::from_u128(0xabcd),
+            },
+            CacheInvalidation::ChannelWriteMeta {
+                channel_id: Uuid::from_u128(0xef01),
             },
         ] {
             let json = serde_json::to_string(&msg).unwrap();

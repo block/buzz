@@ -1193,6 +1193,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         channel.host.clone(),
                     );
                     let channel_id = channel.channel_id;
+                    reaper_state.invalidate_channel_write_meta(&tenant, channel_id);
                     // Emit a system message so members see why the channel was archived.
                     if let Err(e) = buzz_relay::handlers::side_effects::emit_system_message(
                         &tenant,

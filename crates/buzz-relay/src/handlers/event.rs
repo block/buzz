@@ -1518,7 +1518,7 @@ pub(super) async fn publish_channel_ephemeral_read(
     event: Event,
     ch_id: uuid::Uuid,
     pubkey_bytes: &[u8],
-    channel: Option<buzz_db::channel::ChannelRecord>,
+    channel: Option<buzz_db::channel::ChannelWriteMeta>,
 ) -> Result<(), IngestError> {
     // Membership refusals are client-input rejections, and the shared
     // gate's message text is surfaced verbatim.

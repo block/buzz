@@ -157,3 +157,6 @@ pub fn resolve_ttl(event: &nostr::Event, ephemeral_ttl_override: Option<i32>) ->
 
 /// NIP-AR artifact lifecycle.
 pub mod artifact;
+
+#[cfg(test)]
+mod write_path_perf_postgres_tests;
