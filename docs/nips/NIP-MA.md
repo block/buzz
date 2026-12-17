@@ -718,9 +718,11 @@ this is opt-in.
 NIP-CL says a client relying on channel-state tags MUST check that the
 relay's key signed the event. For a channel with a membership authority,
 the kind:39002 is the exception: the client checks the authority's
-signature instead. A relay-signed membership answer (such as NIP-CL's
-compact membership modes) can still find a channel, but a reader that
-grants anything outside the relay uses the list from [Readers](#readers).
+signature instead. A client that trusts the relay may skip that check and
+take the newest list, as [Readers](#readers) allows. A relay-signed
+membership answer (such as NIP-CL's compact membership modes) can still
+find a channel, but a reader that grants anything outside the relay uses
+the list from [Readers](#readers).
 
 NIP-CL's and Buzz's NOSTR.md channel-type rules, such as a group having
 no agents, are rules the relay enforces when it decides membership. In a
