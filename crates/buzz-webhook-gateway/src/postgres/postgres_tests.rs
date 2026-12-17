@@ -316,3 +316,79 @@ async fn concurrent_admissions_share_verified_quota() {
         InsertOutcome::RateLimited
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
+async fn blocked_integration_does_not_exhaust_admission_pool() {
+    let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap();
+    let control = PgPool::connect(&url).await.unwrap();
+    PostgresStore::migrate_scratch(&control).await.unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let store = std::sync::Arc::new(PostgresStore::new(pool));
+    let now = Utc::now();
+    let mut integrations = Vec::new();
+    for _ in 0..2 {
+        let id = Uuid::new_v4();
+        store
+            .apply(
+                Operation {
+                    operation_id: Uuid::new_v4(),
+                    integration_id: id,
+                    revision: 1,
+                    mutation: Mutation::CreateIntegration {
+                        registration: None,
+                        community_host: "relay.example.org".into(),
+                        provider: Provider::Github,
+                        config: IntegrationConfig::default(),
+                    },
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        integrations.push((id, seed_test_secret(store.as_ref(), id, now).await));
+    }
+    let delivery = |(integration_id, secret_id), id: String| NewDelivery {
+        integration_id,
+        secret_id,
+        delivery_id: id,
+        event_type: "push".into(),
+        body: b"{}".to_vec(),
+        received_at: now,
+    };
+    let mut holder = control.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))")
+        .bind(integrations[0].0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..4 {
+        let store = store.clone();
+        let item = delivery(integrations[0], format!("blocked-{i}"));
+        tasks.spawn(async move { store.admit_delivery(item, 100).await.unwrap() });
+    }
+    wait_for_blocked_admission(&control, holder_pid).await;
+    // Give all spawned requests a chance to contend while the database lock stays held.
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    let healthy = tokio::time::timeout(
+        StdDuration::from_secs(2),
+        store.admit_delivery(delivery(integrations[1], "healthy".into()), 100),
+    )
+    .await
+    .expect("unrelated integration should not wait for the exhausted pool")
+    .unwrap();
+    assert_eq!(healthy, InsertOutcome::Inserted);
+    holder.commit().await.unwrap();
+    while let Some(result) = tasks.join_next().await {
+        assert_eq!(result.unwrap(), InsertOutcome::Inserted);
+    }
+}

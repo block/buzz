@@ -13,6 +13,10 @@ use crate::store::{
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{postgres::PgRow, AssertSqlSafe, PgPool, Postgres, Row, Transaction};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -31,11 +35,15 @@ const GATEWAY_TABLES: [&str; 9] = [
 
 pub struct PostgresStore {
     pool: PgPool,
+    admission_locks: Mutex<HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl PostgresStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            admission_locks: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -630,6 +638,26 @@ impl Store for PostgresStore {
         delivery: NewDelivery,
         per_minute: u32,
     ) -> Result<InsertOutcome, StoreError> {
+        // Wait locally before checking out a connection, so a blocked integration
+        // cannot occupy the whole pool. Weak entries are pruned on each admission;
+        // their number is bounded by concurrent admissions, not integration history.
+        let lock = {
+            let mut locks = self
+                .admission_locks
+                .lock()
+                .map_err(|_| StoreError::Unavailable(None))?;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks
+                .entry(delivery.integration_id)
+                .or_default()
+                .upgrade()
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(delivery.integration_id, Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        let _admission_guard = lock.lock().await;
         let mut tx = self.pool.begin().await?;
         // Rotation and deletion take the exclusive lock on this same key.
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
