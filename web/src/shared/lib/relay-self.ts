@@ -1,14 +1,14 @@
 /**
- * Fetch the active relay's NIP-11 `self` pubkey (its own signing key, hex).
+ * Relay NIP-11 `self` pubkey helpers.
  *
- * Buzz signs authoritative kind:30618 repo-state events with this key
- * (`build_ref_state_event` / `relay_keypair`). Clients must scope ref queries
- * to `authors: [self]` so spoofed 30618 events from other pubkeys are ignored.
+ * Buzz signs authoritative kind:30618 repo-state events with the relay keypair
+ * (see crates/buzz-relay/src/api/git/manifest_event.rs). Clients must scope
+ * ref-state queries to that pubkey so spoofed 30618 events from other pubkeys
+ * are ignored.
  *
- * Returns `null` when the relay advertises no `self` or an invalid key.
- * Network / malformed-document failures reject.
+ * This module is intentionally alias-free (no `@/` imports, no
+ * `import.meta.env`) so `node --test` can import it directly.
  */
-import { relayHttpBaseUrl } from "@/shared/lib/relay-url";
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/;
 
@@ -16,7 +16,17 @@ type Nip11Document = {
   self?: unknown;
 };
 
-/** Validate and normalize a NIP-11 `self` value to lowercase hex, or null. */
+/** Minimal `fetch` signature accepted by {@link fetchRelaySelfPubkey}. */
+export type FetchLike = (
+  input: string,
+  init?: { headers?: Record<string, string>; signal?: AbortSignal },
+) => Promise<{
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}>;
+
+/** Validate and normalize a hex pubkey (e.g. NIP-11 `self`) to lowercase, or null. */
 export function parseRelaySelfPubkey(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const normalized = value.toLowerCase();
@@ -26,36 +36,46 @@ export function parseRelaySelfPubkey(value: unknown): string | null {
 /**
  * Trusted authors for a kind:30618 repo-state query.
  *
- * Matches desktop `fetchRepoState`: relay `self` is required (Buzz signs
- * 30618 with the relay keypair). The repo owner is included when known for
- * NIP-34 interop with owner-published state announcements.
+ * The relay `self` pubkey is required (Buzz signs 30618 with the relay
+ * keypair); throws if it is not a valid hex pubkey. The repo owner is included
+ * when it is a valid pubkey, for NIP-34 interop with owner-published state.
  */
 export function trustedRepoRefAuthors(
   relaySelf: string,
   ownerPubkey?: string | null,
 ): string[] {
-  return [
-    ...new Set(
-      [ownerPubkey, relaySelf]
-        .map((value) => (typeof value === "string" ? value.toLowerCase() : ""))
-        .filter((value) => HEX_PUBKEY.test(value)),
-    ),
-  ];
+  const relay = parseRelaySelfPubkey(relaySelf);
+  if (!relay) {
+    throw new Error("Invalid relay `self` pubkey for kind:30618 query");
+  }
+  const owner = parseRelaySelfPubkey(ownerPubkey);
+  return owner && owner !== relay ? [relay, owner] : [relay];
 }
 
-/** GET the relay NIP-11 document and return its `self` pubkey, or null. */
+/**
+ * GET the relay NIP-11 document (`<httpBaseUrl>/info`) and return its `self`
+ * pubkey as lowercase hex.
+ *
+ * Resolves `null` only when the relay answers 2xx but advertises no (or an
+ * invalid) `self`. Rejects on network errors, non-2xx responses (the error
+ * message includes the HTTP status), and malformed JSON.
+ */
 export async function fetchRelaySelfPubkey(
-  signal?: AbortSignal,
+  httpBaseUrl: string,
+  {
+    fetch: fetchImpl,
+    signal,
+  }: { fetch?: FetchLike; signal?: AbortSignal } = {},
 ): Promise<string | null> {
-  const httpUrl = relayHttpBaseUrl();
+  const doFetch: FetchLike = fetchImpl ?? ((input, init) => fetch(input, init));
   // Prefer `/info` (always JSON) — same document as Accept-negotiated `/`.
-  const response = await fetch(`${httpUrl.replace(/\/+$/, "")}/info`, {
+  const response = await doFetch(`${httpBaseUrl.replace(/\/+$/, "")}/info`, {
     headers: { Accept: "application/nostr+json" },
     signal,
   });
   if (!response.ok) {
-    return null;
+    throw new Error(`Relay NIP-11 request failed: HTTP ${response.status}`);
   }
-  const doc = (await response.json()) as Nip11Document;
-  return parseRelaySelfPubkey(doc.self);
+  const doc = (await response.json()) as Nip11Document | null;
+  return parseRelaySelfPubkey(doc?.self);
 }

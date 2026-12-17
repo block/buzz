@@ -1,29 +1,32 @@
 /**
- * Mirrors the pure helpers in relay-self.ts. Run with:
- *   node --test web/src/shared/lib/relay-self.test.mjs
- *
- * Kept self-contained because buzz-web has no vitest/ts-node runner.
- * If these assertions drift from relay-self.ts, update both.
+ * Unit tests for the production relay-self helpers. Run with:
+ *   pnpm --dir web test:unit
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const HEX_PUBKEY = /^[0-9a-f]{64}$/;
+import {
+  fetchRelaySelfPubkey,
+  parseRelaySelfPubkey,
+  trustedRepoRefAuthors,
+} from "./relay-self.ts";
 
-function parseRelaySelfPubkey(value) {
-  if (typeof value !== "string") return null;
-  const normalized = value.toLowerCase();
-  return HEX_PUBKEY.test(normalized) ? normalized : null;
-}
+const RELAY = "b".repeat(64);
+const OWNER = "c".repeat(64);
 
-function trustedRepoRefAuthors(relaySelf, ownerPubkey) {
-  return [
-    ...new Set(
-      [ownerPubkey, relaySelf]
-        .map((value) => (typeof value === "string" ? value.toLowerCase() : ""))
-        .filter((value) => HEX_PUBKEY.test(value)),
-    ),
-  ];
+function fakeFetch(response, calls = []) {
+  return async (input, init) => {
+    calls.push({ input, init });
+    if (response instanceof Error) throw response;
+    return {
+      ok: response.status >= 200 && response.status < 300,
+      status: response.status,
+      json: async () => {
+        if (response.body instanceof Error) throw response.body;
+        return response.body;
+      },
+    };
+  };
 }
 
 test("parseRelaySelfPubkey accepts lowercase hex", () => {
@@ -45,13 +48,66 @@ test("parseRelaySelfPubkey rejects invalid values", () => {
 });
 
 test("trustedRepoRefAuthors requires relay self and dedupes owner", () => {
-  const relay = "b".repeat(64);
-  const owner = "c".repeat(64);
-  assert.deepEqual(trustedRepoRefAuthors(relay), [relay]);
-  assert.deepEqual(
-    trustedRepoRefAuthors(relay, owner).sort(),
-    [owner, relay].sort(),
+  assert.deepEqual(trustedRepoRefAuthors(RELAY), [RELAY]);
+  assert.deepEqual(trustedRepoRefAuthors(RELAY, OWNER), [RELAY, OWNER]);
+  assert.deepEqual(trustedRepoRefAuthors(RELAY, RELAY.toUpperCase()), [RELAY]);
+  assert.deepEqual(trustedRepoRefAuthors(RELAY, "not-a-key"), [RELAY]);
+  assert.deepEqual(trustedRepoRefAuthors(RELAY.toUpperCase(), null), [RELAY]);
+});
+
+test("trustedRepoRefAuthors throws on an invalid relay self", () => {
+  assert.throws(() => trustedRepoRefAuthors("", OWNER), /relay `self`/);
+  assert.throws(() => trustedRepoRefAuthors("not-a-key", OWNER));
+});
+
+test("fetchRelaySelfPubkey GETs /info and returns normalized self", async () => {
+  const calls = [];
+  const controller = new AbortController();
+  const self = await fetchRelaySelfPubkey("https://relay.example/", {
+    fetch: fakeFetch(
+      { status: 200, body: { self: RELAY.toUpperCase() } },
+      calls,
+    ),
+    signal: controller.signal,
+  });
+  assert.equal(self, RELAY);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].input, "https://relay.example/info");
+  assert.equal(calls[0].init.headers.Accept, "application/nostr+json");
+  assert.equal(calls[0].init.signal, controller.signal);
+});
+
+test("fetchRelaySelfPubkey returns null for a 2xx document without self", async () => {
+  for (const body of [{}, { self: "nope" }, null]) {
+    const self = await fetchRelaySelfPubkey("https://relay.example", {
+      fetch: fakeFetch({ status: 200, body }),
+    });
+    assert.equal(self, null);
+  }
+});
+
+test("fetchRelaySelfPubkey rejects non-2xx responses with the status", async () => {
+  for (const status of [404, 503]) {
+    await assert.rejects(
+      fetchRelaySelfPubkey("https://relay.example", {
+        fetch: fakeFetch({ status, body: { self: RELAY } }),
+      }),
+      new RegExp(`HTTP ${status}`),
+    );
+  }
+});
+
+test("fetchRelaySelfPubkey rejects network and malformed-document failures", async () => {
+  await assert.rejects(
+    fetchRelaySelfPubkey("https://relay.example", {
+      fetch: fakeFetch(new TypeError("network down")),
+    }),
+    /network down/,
   );
-  assert.deepEqual(trustedRepoRefAuthors(relay, relay), [relay]);
-  assert.deepEqual(trustedRepoRefAuthors(relay, "not-a-key"), [relay]);
+  await assert.rejects(
+    fetchRelaySelfPubkey("https://relay.example", {
+      fetch: fakeFetch({ status: 200, body: new SyntaxError("bad json") }),
+    }),
+    /bad json/,
+  );
 });

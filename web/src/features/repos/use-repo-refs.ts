@@ -4,7 +4,7 @@ import {
   fetchRelaySelfPubkey,
   trustedRepoRefAuthors,
 } from "@/shared/lib/relay-self";
-import { relayWsUrl } from "@/shared/lib/relay-url";
+import { relayHttpBaseUrl, relayWsUrl } from "@/shared/lib/relay-url";
 import { dedup } from "./use-repos";
 
 export interface RepoRefs {
@@ -60,7 +60,7 @@ async function fetchRepoRefs(
   // (see crates/buzz-relay/.../manifest_event.rs). Scope the query to that
   // pubkey — matching desktop fetchRepoState — so ReposWrite holders cannot
   // spoof refs. Include the repo owner when known for NIP-34 interop.
-  const relayPubkey = await fetchRelaySelfPubkey();
+  const relayPubkey = await fetchRelaySelfPubkey(relayHttpBaseUrl());
   if (!relayPubkey) {
     throw new Error(
       "Relay NIP-11 `self` pubkey unavailable; refusing unscoped kind:30618 query",
