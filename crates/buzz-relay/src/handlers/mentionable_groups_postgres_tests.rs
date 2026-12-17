@@ -349,6 +349,18 @@ async fn mentionable_follows_the_switch_and_group_authority() {
         .expect("labels cleared by echoing only the discovery tag");
     assert!(labels_of(group_state_tags(&on, &tenant, group, 39000).await).is_empty());
     assert!(published_mentionable(&on, &tenant, group).await);
+    // A group created with its eight labels and the echoed discovery tag
+    // keeps the eight.
+    let mut create_tags: Vec<[&str; 2]> = eight.iter().map(|l| ["t", l.as_str()]).collect();
+    create_tags.push(["t", "mentionable"]);
+    let create_tags: Vec<&[&str]> = create_tags.iter().map(|t| &t[..]).collect();
+    let echoed_at_create = create_group(&on, &tenant, &owner, "Echoed", &create_tags)
+        .await
+        .expect("a group created with its labels and the echoed discovery tag");
+    assert_eq!(
+        labels_of(group_state_tags(&on, &tenant, echoed_at_create, 39000).await),
+        eight
+    );
     // A stream keeps `mentionable` as an ordinary label.
     edit_channel(&on, &tenant, &owner, stream, &[&["t", "mentionable"]])
         .await

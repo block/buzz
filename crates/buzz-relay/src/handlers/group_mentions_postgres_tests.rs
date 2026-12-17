@@ -145,7 +145,7 @@ async fn g_tags_must_name_a_mentionable_group_of_the_community() {
     .await
     .expect("an edit mentioning the group");
     let forum = create_channel(&on, &tenant, &owner, &[&["channel_type", "forum"]]).await;
-    publish(
+    let post = publish(
         &on,
         &tenant,
         &owner,
@@ -154,6 +154,26 @@ async fn g_tags_must_name_a_mentionable_group_of_the_community() {
     )
     .await
     .expect("a forum post mentioning the group");
+    publish(
+        &on,
+        &tenant,
+        &owner,
+        45003,
+        &[&["h", &forum.to_string()], &["e", &post], &["g", &team_id]],
+    )
+    .await
+    .expect("a forum comment mentioning the group");
+    refused(
+        publish(
+            &on,
+            &tenant,
+            &owner,
+            45003,
+            &[&["h", &forum.to_string()], &["e", &post], &["g", &quiet_id]],
+        )
+        .await,
+        "a forum comment naming an unmentionable group",
+    );
 
     for (id, what) in [
         (quiet_id.clone(), "not mentionable"),
