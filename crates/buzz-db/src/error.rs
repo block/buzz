@@ -91,6 +91,11 @@ pub enum DbError {
     #[error("a group named \"{0}\" already exists")]
     GroupNameTaken(String),
 
+    /// Another group in the community already has this handle (the
+    /// `idx_channels_group_handle` index, migration 20261215152500).
+    #[error("a group with handle \"{0}\" already exists")]
+    GroupHandleTaken(String),
+
     /// The requested member is not in the channel.
     #[error("member not found in channel {0}")]
     MemberNotFound(uuid::Uuid),
@@ -453,6 +458,7 @@ impl DatastoreSpanError for DbError {
             E::ChannelNameTaken(_) => "channel_name_taken",
             E::GitAnnouncementRejected(_) => "git_announcement_rejected",
             E::GroupNameTaken(_) => "group_name_taken",
+            E::GroupHandleTaken(_) => "group_handle_taken",
             E::MemberNotFound(_) => "member_not_found",
             E::NotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
