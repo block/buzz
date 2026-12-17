@@ -10,7 +10,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{
-    community, create_channel, group_state_tags, http_auth, state,
+    community, create_channel, group_state_tags, http_auth, req_event_ids, state,
 };
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
@@ -208,6 +208,33 @@ async fn a_person_converts_a_group_dm_in_place() {
             hex(keys)
         );
     }
+
+    // Clients read the stored conversion back: any member by its id (the
+    // conversion line's proof), and the converter by author and channel (to
+    // learn its id after an uncertain result).
+    let conversion_id = conversion.id.to_hex();
+    assert_eq!(
+        req_event_ids(
+            &state,
+            &tenant,
+            &c,
+            serde_json::json!({"ids": [conversion_id]})
+        )
+        .await,
+        vec![conversion_id.clone()],
+        "a member reads the conversion by id"
+    );
+    assert_eq!(
+        req_event_ids(
+            &state,
+            &tenant,
+            &a,
+            serde_json::json!({"authors": [hex(&a)], "kinds": [9002], "#h": [dm.to_string()]}),
+        )
+        .await,
+        vec![conversion_id],
+        "the converter finds their conversion by author and channel"
+    );
 
     // The same people now get a new, empty DM.
     let again = open_dm(&state, &tenant, &a, &[&b, &c]).await;
