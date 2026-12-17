@@ -72,11 +72,11 @@ the fields, then apply the index migration to verify it.
 
 ## Serving fleet
 
-Before deploying this relay change while `BUZZ_ARTIFACT_INCREMENTAL_ENABLED=true`,
-roll out a Buzz client that accepts both Boolean values of `permanentChannelsOnly`.
+Before deploying this relay change, roll out a Buzz client that accepts both
+Boolean values of `permanentChannelsOnly`.
 There is no separate TTL sync flag. Older clients require `true` and stop
-syncing durable artifacts, including Nexus tasks, with no fallback.
-Do not mix relays with different TTL scope rules while the gate is on.
+syncing durable artifacts, including tasks, with no fallback.
+Do not mix relays with different TTL scope rules during cutover.
 New relays reset old progress tokens so clients rediscover omitted artifacts.
 
 All instances must use the same configured relay signing key, because that key

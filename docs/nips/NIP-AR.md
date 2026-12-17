@@ -416,10 +416,10 @@ NIP-11 advertises:
 {"version":1,"overlapSeconds":120,"pageRows":100,"currentRows":100,"responseBytes":8388608,"permanentChannelsOnly":false,"checkpointLifetimeSeconds":2592000}
 ```
 
-Before deploying this relay change while `BUZZ_ARTIFACT_INCREMENTAL_ENABLED=true`,
-roll out a Buzz client that accepts both Boolean values of `permanentChannelsOnly`.
+Before deploying this relay change, roll out a Buzz client that accepts both
+Boolean values of `permanentChannelsOnly`.
 There is no separate TTL sync flag. Older clients require `true` and stop
-syncing durable artifacts, including Nexus tasks, with no fallback.
+syncing durable artifacts, including tasks, with no fallback.
 
 Pages shrink to the response byte bound. A single oversized result returns
 HTTP 413 `incremental_limit`. A current-ID batch can return that error; the client
