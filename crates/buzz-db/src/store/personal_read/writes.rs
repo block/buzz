@@ -408,12 +408,13 @@ async fn before(
 /// mention was unread by the activity feed's test, so it arrived after both
 /// the read position of its channel or thread and the account's start. One
 /// the position already covers is stamped read all the same, a change no
-/// read can see.
+/// read can see. So is one with no `received_at` (written before 0118 and
+/// never backfilled): the feed does not list it.
 async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message) -> Result<bool> {
     let was_unread: Option<bool> = sqlx::query_scalar(
         "UPDATE event_mentions m SET read_at=now()
          WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.event_id=$3 AND m.read_at IS NULL
-         RETURNING m.received_at > GREATEST(
+         RETURNING m.received_at IS NOT NULL AND m.received_at > GREATEST(
              COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f
                  WHERE f.community_id=$1 AND f.actor=$4 AND f.channel_id=m.channel_id
                    AND f.root_id=COALESCE(m.root_id, ''::bytea)), '-infinity'),

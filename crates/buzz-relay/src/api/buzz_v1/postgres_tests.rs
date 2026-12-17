@@ -1640,3 +1640,44 @@ async fn accessory_a_write_that_changes_nothing_signals_no_one() {
         "that mention read again"
     );
 }
+
+// Regression for #10436: pre-0118 mentions may never be backfilled.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_legacy_mention_read_and_retry() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.unwrap();
+    let id = f.post("before migration", 1, true).await;
+    let pool = f.state.db.pool();
+    sqlx::query(
+        "UPDATE event_mentions SET received_at = NULL
+         WHERE community_id = $1 AND event_id = decode($2, 'hex')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let intent = json!({"type":"mark_read","target":{"channel_id":f.channel},"message_id":id});
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        let result = f.write(json!([intent])).await;
+        let stamped: bool = sqlx::query_scalar(
+            "SELECT read_at IS NOT NULL FROM event_mentions
+             WHERE community_id = $1 AND event_id = decode($2, 'hex') AND received_at IS NULL",
+        )
+        .bind(f.community.as_uuid())
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        attempts.push((
+            result["outcomes"].clone(),
+            stamped,
+            f.signals(&mut phone).await.len(),
+        ));
+    }
+    assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
+}
