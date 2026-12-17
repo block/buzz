@@ -553,7 +553,7 @@ pub static MEMBERSHIP_AUTHORITY_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_AUTHORITY_ENABLED",
     ACCESS,
     strict_bool!("BUZZ_MEMBERSHIP_AUTHORITY_ENABLED", false),
-    "Let new channels name a membership authority (NIP-MA).",
+    "Let new channels name a membership authority (NIP-MA). Keep this off until all old writers have drained. This release tags new metadata publications only. Historical tagging and validation must precede NIP-MA advertisement.",
 );
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
@@ -1721,7 +1721,7 @@ pub static DISCOVERY_REPAIR_LOOKBACK_HOURS: Startup<i64> = startup(
             raw,
         ))
     }),
-    "Missing channel discovery repair lookback at startup; 0 disables. A second startup pass over every channel adds the `community` tag (NIP-MA) to older kind:39000 events; 0 disables it too.",
+    "Missing channel discovery repair lookback at startup; 0 disables.",
 );
 pub static STORAGE_METRICS: Startup<crate::storage_sweep::StorageMetricsMode> = startup(
     "BUZZ_STORAGE_METRICS",

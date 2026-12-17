@@ -4012,9 +4012,6 @@ async fn ingest_event_in_mode(
             channel_type,
         )
         .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        if membership_authority.is_some() {
-            super::membership_authority::require_repaired_metadata(tenant, state).await?;
-        }
 
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)
