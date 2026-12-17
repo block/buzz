@@ -20,6 +20,9 @@ const gates = [
   "security",
   "schema-plan",
 ];
+// Gates whose suite is one plain job, so they read its `result`. Every other
+// gate reads its reusable workflow's granular output.
+const plainJobGates = new Set(["schema-plan"]);
 test("ci-contracts: runs on every event with no condition or dependency", () => {
   const body = workflow.match(/^  ci-contracts:\n([\s\S]*?)(?=^  [\w-]+:)/m)[1];
   assert.doesNotMatch(body, /^ {4}(if|needs):/m);
@@ -53,7 +56,12 @@ for (const gate of gates) {
   }
   function check(selection, result) {
     assert.match(body, /SELECTION_RESULT: \$\{\{ needs.changes.result \}\}/);
-    assert.match(body, /RESULT: \$\{\{ needs\.[\w-]+\.(?:outputs\.[\w_]+|result) \}\}/);
+    assert.match(
+      body,
+      plainJobGates.has(gate)
+        ? /RESULT: \$\{\{ needs\.[\w-]+\.result \}\}/
+        : /RESULT: \$\{\{ needs\.[\w-]+\.outputs\.[\w_]+ \}\}/,
+    );
     return spawnSync("bash", ["-c", command], {
       env: { ...process.env, SELECTION_RESULT: selection, RESULT: result },
       timeout: 1000,

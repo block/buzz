@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { annotations, mergeReviews, renderSummary, reviewReport } from "./schema-plan.mjs";
+import { annotations, mergeReviews, PG_SPRITE_RELEASE, renderSummary, reviewReport } from "./schema-plan.mjs";
 
 const root = "/work/buzz";
 const script = path.join(import.meta.dirname, "schema-plan.mjs");
@@ -163,30 +163,151 @@ test("a drop passes with a Rule 5 warning", () => {
 });
 
 test("a change pg-sprite cannot run online yet passes with a warning", () => {
-  const got = review(report([tableFile("events", [setExpression])]), 2);
+  const addCollatedColumn = {
+    sql: 'ALTER TABLE public.channels ADD COLUMN name_ci text COLLATE "C"',
+    kind: "add-column",
+    destructive: false,
+    route: "refuse",
+    disposition: "refuse",
+    reason: "unsupported-statement",
+    class: "capability-boundary",
+    decisions: [{ operation: "ADD COLUMN name_ci", route: "refuse", reason: "unsupported-operation" }],
+  };
+  const got = review(report([tableFile("channels", [addCollatedColumn])]), 2);
   assert.deepEqual(got.errors, []);
-  assert.deepEqual(files(got.warnings), ["schema/tables/public/events.sql"]);
-  assert.equal(got.warnings[0].title, "pg-sprite cannot run this online yet");
-  assert.equal(
-    got.warnings[0].message,
-    "`set-generated-expression` on `public.events` needs a separately reviewed procedure, and the PR must name it (Rule 6, `unsupported-statement`).",
-  );
+  assert.deepEqual(titled(got.warnings), [[
+    "schema/tables/public/channels.sql",
+    "pg-sprite cannot run this online yet",
+    "`add-column` on `public.channels` needs a separately reviewed procedure, and the PR must name it (Rule 6, `unsupported-statement`).",
+  ]]);
   assert.equal(got.rows[0].verdict, "Refused");
+});
+
+test("a refused change to the generated search column fails under Rule 6", () => {
+  const got = review(report([tableFile("events", [setExpression])]), 2);
+  assert.deepEqual(got.warnings, []);
+  assert.deepEqual(titled(got.errors), [[
+    "schema/tables/public/events.sql",
+    "Rule 6: rewrites the table",
+    "`set-generated-expression` on `public.events` rewrites or blocks the table while it runs, which Rule 6 forbids whether or not pg-sprite can run it (`unsupported-statement`). Use the expand and contract steps in docs/database.md instead.",
+  ]]);
+  assert.equal(got.rows[0].verdict, "Refused");
+});
+
+test("a refused persistence change fails under Rule 6 and flags the rest of the file", () => {
+  const unlogged = {
+    path: `${root}/schema/tables/public/events.sql`,
+    kind: "table",
+    outcome: "refused",
+    result: {
+      outcome: "refused",
+      reason: "not-native-safe-rewrite-required",
+      class: "capability-boundary",
+      detail: "table persistence (unlogged) differs between live and desired",
+    },
+  };
+  const got = review(report([unlogged]), 2);
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 6: rewrites the table"]);
+  assert.deepEqual(got.warnings.map((w) => w.title), ["Rest of the file not planned"]);
 });
 
 test("a statement pg-sprite leaves to an operator passes with a warning", () => {
   const got = review(report([functionInTableFile]), 2);
   assert.deepEqual(got.errors, []);
-  assert.deepEqual(titled(got.warnings), [[
-    "schema/tables/public/channel_pins.sql",
-    "Runs outside pg-sprite",
-    "pg-sprite does not plan this file. An operator runs it by hand (`unsupported-statement`). A desired file holds one CREATE TABLE, its indexes, and its row security; nothing was planned or executed.",
-  ]]);
+  assert.deepEqual(titled(got.warnings), [
+    [
+      "schema/tables/public/channel_pins.sql",
+      "Runs outside pg-sprite",
+      "pg-sprite does not plan this file. An operator runs it by hand (`unsupported-statement`). A desired file holds one CREATE TABLE, its indexes, and its row security; nothing was planned or executed.",
+    ],
+    [
+      "schema/tables/public/channel_pins.sql",
+      "Rest of the file not planned",
+      "pg-sprite planned none of this file's other changes. Check each against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.",
+    ],
+  ]);
   assert.deepEqual(got.rows, []);
 });
 
+test("a rename fails under Rule 5, not as a write block", () => {
+  const renameColumn = {
+    sql: "ALTER TABLE public.channels RENAME COLUMN topic TO subject",
+    kind: "rename-column",
+    destructive: false,
+    route: "native",
+    disposition: "rewrite-required",
+    decisions: [{ operation: "RENAME COLUMN topic", route: "native", reason: "app-breaking-rename" }],
+    guidance: "expand-contract-column",
+  };
+  const got = review(report([tableFile("channels", [renameColumn])]), 2);
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 5: breaks the running release"]);
+  assert.match(got.errors[0].message, /calls `expand-contract-column`/);
+  assert.equal(got.rows[0].verdict, "Breaks the running release");
+  assert.equal(got.rows[0].why, "Queries that use the old name fail as soon as it commits.");
+});
+
+test("a NOT NULL column with no default fails, though the scratch table is empty", () => {
+  const notNull = {
+    ...addColumn,
+    sql: "ALTER TABLE public.channels ADD COLUMN owner_id uuid NOT NULL",
+    decisions: [{ operation: "ADD COLUMN owner_id", route: "native", reason: "metadata-only" }],
+  };
+  notNull.exec_sql = [notNull.sql];
+  const got = review(report([tableFile("channels", [notNull])]));
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 6: fails on a table with rows"]);
+  const generated = { ...notNull, sql: "ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL" };
+  assert.deepEqual(review(report([tableFile("channels", [generated])])).errors, []);
+  assert.deepEqual(review(report([tableFile("channels", [addColumn])])).errors, []);
+});
+
+test("an index built on the partitioned events table passes with a warning", () => {
+  const partitionedIndex = {
+    sql: "CREATE INDEX events_kind_idx ON public.events (kind)",
+    kind: "create-index",
+    destructive: false,
+    route: "native",
+    disposition: "execute",
+    execution: "partitioned-index-build",
+    decisions: [{ operation: "CREATE INDEX events_kind_idx", route: "native", reason: "online-idiom" }],
+    exec_sql: ["CREATE INDEX events_kind_idx ON public.events (kind)"],
+  };
+  const got = review(report([tableFile("events", [partitionedIndex])]));
+  assert.deepEqual(got.errors, []);
+  assert.deepEqual(got.warnings.map((w) => w.title), ["Partitioned table needs its own procedure"]);
+  assert.equal(got.rows[0].verdict, "Needs its own procedure");
+});
+
+test("a live partition the file declares differently is a warning", () => {
+  const partitions = {
+    path: `${root}/schema/partitions/events.sql`,
+    kind: "partitions",
+    outcome: "no_changes",
+    result: {
+      schema: "public",
+      table: "events",
+      statements: [],
+      advisories: [{ kind: "partition-bound-differs", partition: "events_default", bound: "DEFAULT", desired_bound: "FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')" }],
+    },
+  };
+  const got = review(report([partitions]));
+  assert.deepEqual(got.errors, []);
+  assert.deepEqual(got.warnings.map((w) => w.title), ["Partition bound differs"]);
+});
+
+test("a row-type advisory needs nothing, and an unknown advisory fails", () => {
+  const rowType = tableFile("channels", [addColumn], [{ kind: "row-type-change", column: "slow_mode_seconds", change: "add" }]);
+  assert.deepEqual(review(report([rowType])).warnings, []);
+  const unknown = tableFile("channels", [], [{ kind: "brand-new" }]);
+  assert.deepEqual(review(report([unknown])).errors.map((e) => e.title), ["Unknown to this check"]);
+});
+
+test("guidance links follow the pg-sprite release bin/ pins", () => {
+  const pins = readdirSync(path.join(import.meta.dirname, "..", "bin")).filter((name) => name.startsWith(".pg-sprite-"));
+  assert.deepEqual(pins, [`.pg-sprite-${PG_SPRITE_RELEASE.slice(1)}.pkg`]);
+});
+
 test("refusals pg-sprite will not lift fail the check", () => {
-  for (const cls of ["by-design", "environmental", "invariant-violation", "project-rule"]) {
+  for (const cls of ["by-design", "environmental", "invariant-violation"]) {
     const statement = { ...setExpression, class: cls };
     const got = review(report([tableFile("events", [statement])]), 2);
     assert.deepEqual(files(got.errors), ["schema/tables/public/events.sql"], cls);
@@ -208,7 +329,7 @@ test("a statement that blocks as written fails under Rule 6 and names pg-sprite'
   assert.deepEqual(titled(got.errors), [[
     "schema/tables/public/channels.sql",
     "Rule 6: blocks writes as written",
-    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md#add-column-then-constraint",
+    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/v0.5.11/docs/suggest-report.md#add-column-then-constraint",
   ]]);
   assert.deepEqual(got.warnings, []);
   assert.deepEqual(got.rows[0], {

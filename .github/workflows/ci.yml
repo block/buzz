@@ -335,11 +335,13 @@ jobs:
           persist-credentials: false
       # The schemas this change starts from: the PR's base, the merge queue's
       # base, or the commit a push replaced. They go in base/ after the main
-      # checkout, which would otherwise clean them away.
+      # checkout, which would otherwise clean them away. A push that creates
+      # the branch replaced no commit (`before` is all zeros), so it plans
+      # from its own commit and finds no change.
       - name: Check out the base commit's schemas
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
           path: base
           sparse-checkout: |
             schema

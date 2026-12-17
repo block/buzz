@@ -13,15 +13,23 @@
 // file that needs attention:
 //
 //   error    the change breaks docs/database.md, or the run itself failed.
-//            Rule 6: a change that rewrites a table (pg-sprite's background
-//            copy route, whether or not pg-sprite can run it yet), a change
-//            that blocks writes as written and has no online form pg-sprite
-//            can run, and a refusal pg-sprite will never lift.
+//            Rule 5: a rename the running release still reads. Rule 6: a
+//            change that rewrites a table (pg-sprite's background copy
+//            route, or a refusal for a rewrite, whether or not pg-sprite can
+//            run it yet), a change that blocks writes as written and has no
+//            online form pg-sprite can run, a NOT NULL column added with no
+//            default, and a refusal pg-sprite will never lift.
 //   warning  the change is allowed but needs a reviewed step of its own:
 //            a drop (a contract step under Rule 5), a table removed from
 //            schema/ (the plan drops nothing for it), a change pg-sprite
-//            cannot run online yet (Rule 6 wants a reviewed procedure), or
-//            a statement it leaves to an operator.
+//            cannot run online yet or an index or attach on a partitioned
+//            table (Rule 6 wants a reviewed procedure), a statement it
+//            leaves to an operator, or a live object the plan leaves as it
+//            is.
+//
+// pg-sprite plans against the base schema in an empty scratch database, so
+// it cannot see a refusal that depends on a table's rows. The NOT NULL
+// check below stands in for the one Rule 6 names.
 //
 // Rules 1, 2 and 4 (no triggers, functions or foreign keys, and the schema/
 // layout) are `just migration-lint`'s job, so this script does not repeat
@@ -54,9 +62,19 @@ const REFUSAL_CLASSES = {
   environmental: "error",
   // pg-sprite found its own state incoherent.
   "invariant-violation": "error",
-  // A project rule passed to pg-sprite refused the change.
-  "project-rule": "error",
 };
+
+// A refusal for one of these is a rewrite or a write-blocking change, which
+// Rule 6 forbids whatever its class: pg-sprite refuses a persistence or
+// collation change with `not-native-safe-rewrite-required`, and a changed
+// stored generated expression recomputes every row under an exclusive lock.
+const REWRITE_REFUSAL_REASONS = new Set(["not-native-safe-rewrite-required"]);
+const REWRITE_REFUSAL_KINDS = new Set(["set-generated-expression"]);
+
+// How pg-sprite runs work on a partitioned table that docs/database.md
+// keeps outside the out-of-band envelope: an index or key built on a
+// partitioned parent, and a partition attached to a live parent.
+const PARTITIONED_EXECUTIONS = new Set(["partitioned-index-build", "partitioned-key-build", "online-attach"]);
 
 // Who pg-sprite says runs work it does not plan, as a sentence for the summary.
 const OWNERS = {
@@ -80,8 +98,10 @@ const KNOWN_ROUTES = new Set(["native", "copy-and-swap", "refuse"]);
 //   refuse            refused; `class` says whether pg-sprite will lift it.
 const KNOWN_DISPOSITIONS = new Set(["execute", "rewrite-required", "unavailable", "refuse"]);
 
-// Where pg-sprite documents each `guidance` code, by its heading's anchor.
-const GUIDANCE_DOCS = "https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md";
+// Where pg-sprite documents each `guidance` code, by its heading's anchor,
+// at the release bin/ pins. schema-plan.test.mjs fails when the two differ.
+export const PG_SPRITE_RELEASE = "v0.5.11";
+const GUIDANCE_DOCS = `https://github.com/block/pg-sprite/blob/${PG_SPRITE_RELEASE}/docs/suggest-report.md`;
 
 // reviewReport classifies a parsed pg-sprite directory report. `root` is the
 // checkout the report's paths are made relative to. Each finding carries a
@@ -105,12 +125,17 @@ export function reviewReport(report, { exitCode, root }) {
 
   for (const entry of report.files ?? []) {
     const file = path.relative(root, path.resolve(root, entry.path));
+    // Every finding below is about this file.
+    const findings = {
+      fail: (title, message) => fail(file, title, message),
+      warn: (title, message) => warn(file, title, message),
+    };
     if (!KNOWN_OUTCOMES.has(entry.outcome)) {
-      fail(file, "Unknown to this check", `pg-sprite reported outcome "${entry.outcome}", which this check does not know.`);
+      findings.fail("Unknown to this check", `pg-sprite reported outcome "${entry.outcome}", which this check does not know.`);
       continue;
     }
     if (entry.outcome === "error") {
-      fail(file, "pg-sprite could not plan this file", sentence(entry.error ?? "no reason given"));
+      findings.fail("pg-sprite could not plan this file", sentence(entry.error ?? "no reason given"));
       continue;
     }
     const result = entry.result ?? {};
@@ -118,54 +143,30 @@ export function reviewReport(report, { exitCode, root }) {
     const target = qualifiedName(result);
 
     if (!Array.isArray(result.statements)) {
-      // A file-level verdict: pg-sprite planned nothing for the file.
+      // A file-level verdict: pg-sprite stopped at the first change it
+      // refused, and planned none of the file's other changes.
       if (entry.outcome === "refused") {
-        refusal(file, result, "this file", fail, warn);
+        refusal(result, "this file", findings);
+        findings.warn("Rest of the file not planned", "pg-sprite planned none of this file's other changes. Check each against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.");
       }
       continue;
     }
 
     let refusedStatements = 0;
     for (const statement of result.statements) {
-      const what = `\`${statement.kind}\` on \`${target}\``;
       if (statement.disposition !== "execute") {
         refusedStatements++;
       }
-      if (!KNOWN_ROUTES.has(statement.route)) {
-        fail(file, "Unknown to this check", `pg-sprite chose route "${statement.route}" for ${what}, which this check does not know.`);
-        continue;
-      }
-      if (!KNOWN_DISPOSITIONS.has(statement.disposition)) {
-        fail(file, "Unknown to this check", `pg-sprite gave ${what} disposition "${statement.disposition}", which this check does not know.`);
-        continue;
-      }
-      review.rows.push({ file, ...verdict(statement) });
-      if (isRefused(statement)) {
-        refusal(file, statement, what, fail, warn);
-        continue;
-      }
-      if (statement.disposition === "rewrite-required") {
-        fail(file, "Rule 6: blocks writes as written", `${capitalize(what)} blocks writes while it runs, and pg-sprite has no online form it can run instead. ${manualSteps(statement.guidance)}`);
-        continue;
-      }
-      if (statement.disposition === "unavailable") {
-        fail(file, "Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`, and pg-sprite cannot run it online yet. Use the expand and contract steps in docs/database.md instead.`);
-        continue;
-      }
-      if (statement.route === "copy-and-swap") {
-        fail(file, "Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`. Use the expand and contract steps in docs/database.md instead.`);
-      }
-      if (statement.destructive) {
-        warn(file, "Drop needs a contract step", `${operations(statement)} deletes data from \`${target}\`. Ship it only after no running release reads it (Rule 5).`);
+      const row = reviewStatement(statement, target, findings);
+      if (row) {
+        review.rows.push({ file, ...row });
       }
     }
     if (entry.outcome === "refused" && refusedStatements === 0) {
-      fail(file, "Plan incomplete", "pg-sprite refused this file, and this check found no refused statement in it. Its log is in the \"Plan\" step.");
+      findings.fail("Plan incomplete", "pg-sprite refused this file, and this check found no refused statement in it. Its log is in the \"Plan\" step.");
     }
     for (const advisory of result.advisories ?? []) {
-      if (advisory.kind === "enum-label-kept") {
-        warn(file, "Enum label stays", `\`${target}\` keeps label \`${advisory.label}\`, because PostgreSQL cannot drop a label from an enum type.`);
-      }
+      reviewAdvisory(advisory, target, findings);
     }
   }
 
@@ -179,6 +180,114 @@ export function reviewReport(report, { exitCode, root }) {
     warn(null, `Removed from ${directory}/`, `\`${object}\` is gone from ${directory}/, and the plan drops nothing for it. Drop it in a contract step of its own (Rule 5).`);
   }
   return review;
+}
+
+// reviewStatement records what one planned statement breaks or needs, and
+// returns its row in the plan table, or null for a statement whose route or
+// disposition this check does not know.
+function reviewStatement(statement, target, findings) {
+  const what = `\`${statement.kind}\` on \`${target}\``;
+  const unknown = unknownShape(statement, what);
+  if (unknown) {
+    findings.fail("Unknown to this check", unknown);
+    return null;
+  }
+  if (statement.disposition === "execute") {
+    reviewRunnable(statement, what, target, findings);
+  } else {
+    reviewHeld(statement, what, target, findings);
+  }
+  return verdict(statement);
+}
+
+// unknownShape names a route or disposition this check does not know, or
+// returns null when it knows both.
+function unknownShape(statement, what) {
+  if (!KNOWN_ROUTES.has(statement.route)) {
+    return `pg-sprite chose route "${statement.route}" for ${what}, which this check does not know.`;
+  }
+  if (!KNOWN_DISPOSITIONS.has(statement.disposition)) {
+    return `pg-sprite gave ${what} disposition "${statement.disposition}", which this check does not know.`;
+  }
+  return null;
+}
+
+// reviewHeld records a statement pg-sprite will not run: refused, a rename,
+// blocking as written, or a rewrite it cannot run yet.
+function reviewHeld(statement, what, target, findings) {
+  if (isRefused(statement)) {
+    refusal(statement, what, findings);
+  } else if (renames(statement)) {
+    findings.fail("Rule 5: breaks the running release", `${capitalize(what)} renames something the running release still reads, so its queries fail as soon as the rename commits. ${manualSteps(statement.guidance)}`);
+  } else if (statement.disposition === "rewrite-required") {
+    findings.fail("Rule 6: blocks writes as written", `${capitalize(what)} blocks writes while it runs, and pg-sprite has no online form it can run instead. ${manualSteps(statement.guidance)}`);
+  } else {
+    findings.fail("Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`, and pg-sprite cannot run it online yet. Use the expand and contract steps in docs/database.md instead.`);
+  }
+}
+
+// reviewRunnable records what a statement pg-sprite would run breaks or
+// needs before it ships.
+function reviewRunnable(statement, what, target, findings) {
+  if (statement.route === "copy-and-swap") {
+    findings.fail("Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`. Use the expand and contract steps in docs/database.md instead.`);
+  }
+  if (addsNotNullWithoutDefault(statement)) {
+    findings.fail("Rule 6: fails on a table with rows", `${operations(statement)} adds a NOT NULL column with no default to \`${target}\`, which PostgreSQL refuses once the table holds a row. pg-sprite planned it against an empty table, so it could not see that. Add the column with a default, or add it nullable and backfill it (Rule 3).`);
+  }
+  if (statement.destructive) {
+    findings.warn("Drop needs a contract step", `${operations(statement)} deletes data from \`${target}\`. Ship it only after no running release reads it (Rule 5).`);
+  }
+  if (PARTITIONED_EXECUTIONS.has(statement.execution)) {
+    findings.warn("Partitioned table needs its own procedure", `pg-sprite runs ${what} as \`${statement.execution}\`, which docs/database.md keeps outside out-of-band apply. The PR must name the reviewed procedure that runs it (Rule 6).`);
+  }
+}
+
+// renames says whether a statement renames a column or table: pg-sprite
+// marks it rewrite-required because no SQL replaces it, but what it breaks
+// is the running release's queries, not the table's writes.
+function renames(statement) {
+  return (statement.decisions ?? []).some((d) => d.reason === "app-breaking-rename");
+}
+
+// addsNotNullWithoutDefault spots an ADD COLUMN that PostgreSQL refuses on a
+// table with rows. pg-sprite refuses it only when the live table has rows,
+// and the scratch tables it plans against have none. A generated, identity
+// or serial column fills every row, so it is left out.
+function addsNotNullWithoutDefault(statement) {
+  if (statement.kind !== "add-column") {
+    return false;
+  }
+  const sql = statement.sql ?? "";
+  const notNull = /\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b/i.test(sql);
+  const fills = /\bDEFAULT\b|\bGENERATED\b|\b(?:small|big)?serial\b/i.test(sql);
+  return notNull && !fills;
+}
+
+// Each advisory pg-sprite can attach to a file's plan, as the warning it
+// raises, or null for one that needs nothing from a reviewer.
+const ADVISORIES = {
+  "enum-label-kept": (target, a) => ["Enum label stays", `\`${target}\` keeps label \`${a.label}\`, because PostgreSQL cannot drop a label from an enum type.`],
+  "partition-undeclared": (target, a) => ["Partition not declared", `\`${target}\` has partition \`${a.partition}\`, which the file does not declare. The plan never drops or detaches a partition, so it stays.`],
+  "partition-bound-differs": (target, a) => ["Partition bound differs", `Partition \`${a.partition}\` of \`${target}\` has bound \`${a.bound}\`, and the file declares \`${a.desired_bound}\`. The plan never re-bounds a partition, so the live bound stays.`],
+  "invalid-index-rebuild": (target, a) => ["Invalid index in the way", `\`${target}\` has invalid index \`${a.index}\` under a name the file declares, so the planned \`CREATE INDEX\` cannot run until it is removed.`],
+  "invalid-index-undeclared": (target, a) => ["Invalid index left in place", `\`${target}\` has invalid index \`${a.index}\`, which the file does not declare. The plan does not drop it.`],
+  // A column added, dropped or retyped changes the row type, which the
+  // statement's own row and the Rule 5 drop warning already cover.
+  "row-type-change": null,
+};
+
+// reviewAdvisory warns for an advisory a reviewer needs to see, and fails
+// for one this check does not know.
+function reviewAdvisory(advisory, target, findings) {
+  if (!Object.hasOwn(ADVISORIES, advisory.kind)) {
+    findings.fail("Unknown to this check", `pg-sprite attached advisory "${advisory.kind}" to \`${target}\`, which this check does not know.`);
+    return;
+  }
+  const describe = ADVISORIES[advisory.kind];
+  if (describe) {
+    findings.warn(...describe(target, advisory));
+  }
 }
 
 // isRefused says whether pg-sprite refused a planned statement. A statement
@@ -198,29 +307,37 @@ function manualSteps(guidance) {
 }
 
 // refusal records a refused statement or file by its refusal class.
-function refusal(file, verdict, what, fail, warn) {
+function refusal(verdict, what, findings) {
   const severity = REFUSAL_CLASSES[verdict.class];
   const detail = verdict.detail ? ` ${sentence(verdict.detail)}` : "";
   if (severity === undefined) {
-    fail(file, "Unknown to this check", `pg-sprite refused ${what} with class "${verdict.class}" (${verdict.reason}), which this check does not know.${detail}`);
+    findings.fail("Unknown to this check", `pg-sprite refused ${what} with class "${verdict.class}" (${verdict.reason}), which this check does not know.${detail}`);
+    return;
+  }
+  if (severity === "warning" && refusesRewrite(verdict)) {
+    findings.fail("Rule 6: rewrites the table", `${capitalize(what)} rewrites or blocks the table while it runs, which Rule 6 forbids whether or not pg-sprite can run it (\`${verdict.reason}\`). Use the expand and contract steps in docs/database.md instead.${detail}`);
     return;
   }
   switch (verdict.class) {
     case "capability-boundary":
-      warn(file, "pg-sprite cannot run this online yet", `${capitalize(what)} needs a separately reviewed procedure, and the PR must name it (Rule 6, \`${verdict.reason}\`).${detail}`);
+      findings.warn("pg-sprite cannot run this online yet", `${capitalize(what)} needs a separately reviewed procedure, and the PR must name it (Rule 6, \`${verdict.reason}\`).${detail}`);
       return;
     case "no-online-safety-problem":
-      warn(file, "Runs outside pg-sprite", `pg-sprite does not plan ${what}. ${OWNERS[verdict.owner] ?? `Its owner is "${verdict.owner}"`} (\`${verdict.reason}\`).${detail}`);
+      findings.warn("Runs outside pg-sprite", `pg-sprite does not plan ${what}. ${OWNERS[verdict.owner] ?? `Its owner is "${verdict.owner}"`} (\`${verdict.reason}\`).${detail}`);
       return;
     case "by-design":
-      fail(file, "pg-sprite never runs this form", `Write ${what} in a form pg-sprite can run online (\`${verdict.reason}\`).${detail}`);
-      return;
-    case "project-rule":
-      fail(file, "Buzz schema rule", `A Buzz schema rule refused ${what} (\`${verdict.reason}\`).${detail}`);
+      findings.fail("pg-sprite never runs this form", `Write ${what} in a form pg-sprite can run online (\`${verdict.reason}\`).${detail}`);
       return;
     default:
-      fail(file, "pg-sprite stopped", `pg-sprite stopped on ${what} (${verdict.class}: \`${verdict.reason}\`). Rerun the check, and report it to pg-sprite if it fails again.${detail}`);
+      findings.fail("pg-sprite stopped", `pg-sprite stopped on ${what} (${verdict.class}: \`${verdict.reason}\`). Rerun the check, and report it to pg-sprite if it fails again.${detail}`);
   }
+}
+
+// refusesRewrite says whether a refused statement or file would rewrite or
+// block the table: one on the copy route, or one whose kind or reason is a
+// rewrite. A file-level verdict carries no kind or route, only its reason.
+function refusesRewrite(verdict) {
+  return verdict.route === "copy-and-swap" || REWRITE_REFUSAL_KINDS.has(verdict.kind) || REWRITE_REFUSAL_REASONS.has(verdict.reason);
 }
 
 // What a decision's reason means for the table, in words. A reason missing
@@ -235,6 +352,7 @@ const REASONS = {
   "volatile-default": "PostgreSQL computes the default for every row.",
   "generated-stored": "A stored generated column is computed for every row.",
   "not-null-without-default": "Existing rows have no value for the column.",
+  "app-breaking-rename": "Queries that use the old name fail as soon as it commits.",
 };
 
 // Statement kinds whose effect is clearer than their decision's reason.
@@ -246,25 +364,43 @@ const KIND_REASONS = {
 // verdict is one row of the plan table: the statement, what pg-sprite does
 // with it, why, and the SQL it runs when that differs from the statement.
 function verdict(statement) {
-  const exec = statement.exec_sql ?? [];
-  const asWritten = exec.length === 1 && exec[0] === statement.sql;
-  const why = KIND_REASONS[statement.kind] ?? reasons(statement);
   if (isRefused(statement)) {
     return { sql: statement.sql, verdict: "Refused", why: `\`${statement.reason}\``, exec: [] };
   }
+  const why = KIND_REASONS[statement.kind] ?? reasons(statement);
+  const notRun = notRunVerdict(statement);
+  if (notRun) {
+    return { sql: statement.sql, verdict: notRun, why, exec: [] };
+  }
+  const exec = statement.exec_sql ?? [];
+  const asWritten = exec.length === 1 && exec[0] === statement.sql;
+  return { sql: statement.sql, verdict: runVerdict(statement, asWritten), why, exec: asWritten ? [] : exec };
+}
+
+// notRunVerdict names why the plan does not run a statement pg-sprite did
+// not refuse, or returns null when it does.
+function notRunVerdict(statement) {
+  if (renames(statement)) {
+    return "Breaks the running release";
+  }
   if (statement.disposition === "rewrite-required") {
-    return { sql: statement.sql, verdict: "Blocks as written", why, exec: [] };
+    return "Blocks as written";
   }
   if (statement.route === "copy-and-swap" || statement.disposition === "unavailable") {
-    return { sql: statement.sql, verdict: "Rewrites the table", why, exec: [] };
+    return "Rewrites the table";
   }
+  return null;
+}
+
+// runVerdict says how a statement the plan runs touches the table.
+function runVerdict(statement, asWritten) {
   if (statement.destructive) {
-    return { sql: statement.sql, verdict: "Drops data", why, exec: asWritten ? [] : exec };
+    return "Drops data";
   }
-  if (!asWritten) {
-    return { sql: statement.sql, verdict: "Online in a safer form", why, exec };
+  if (PARTITIONED_EXECUTIONS.has(statement.execution)) {
+    return "Needs its own procedure";
   }
-  return { sql: statement.sql, verdict: "Online as written", why, exec: [] };
+  return asWritten ? "Online as written" : "Online in a safer form";
 }
 
 function reasons(statement) {
