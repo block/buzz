@@ -5693,13 +5693,13 @@ DROP FUNCTION community_deletion_lock_key(UUID);
                 .release_serving_write_lease(&lease)
                 .await
                 .expect("release lease");
-            db.bind_nip_fi_issuers_to_active(
-                Scope::Fleet,
-                &[community],
-                &["https://issuer.example".to_string()],
-            )
-            .await
-            .expect("bulk bind takes the shared deletion locks");
+            db.control_plane()
+                .bind_nip_fi_issuers_to_active(
+                    &[community],
+                    &["https://issuer.example".to_string()],
+                )
+                .await
+                .expect("bulk bind takes the shared deletion locks");
             let mut deletion = db.pool.begin().await.expect("begin deletion");
             lock_community_deletion(&mut deletion, community)
                 .await
@@ -12667,7 +12667,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
 
         let upgrade = db
-            .community_auth_policy_status(Scope::Fleet, upgrade_id, "operator")
+            .control_plane()
+            .community_auth_policy_status(upgrade_id, "operator")
             .await
             .unwrap()
             .expect("receipt survives purge");

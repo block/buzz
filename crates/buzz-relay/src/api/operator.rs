@@ -1084,7 +1084,8 @@ pub async fn community_nip_fi_binding(
         .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
     let record = state
         .db
-        .lookup_nip_fi_binding_by_host(Scope::Fleet, &normalized_host)
+        .control_plane()
+        .lookup_nip_fi_binding_by_host(&normalized_host)
         .await
         .map_err(|e| internal_error(&format!("look up NIP-FI binding: {e}")))?
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "community not found"))?;
@@ -3088,7 +3089,8 @@ mod postgres_tests {
                 assert_eq!(row.is_some(), created, "create_only={create_only} {host}");
                 let bound = state
                     .db
-                    .nip_fi_bound_hosts(Scope::Fleet, &[host.to_string()])
+                    .control_plane()
+                    .nip_fi_bound_hosts(&[host.to_string()])
                     .await
                     .expect("bound hosts");
                 assert_eq!(
@@ -3120,7 +3122,8 @@ mod postgres_tests {
                 .expect("community");
                 assert_eq!(&record.host, host);
                 let issuers = db
-                    .nip_fi_bound_hosts(Scope::Fleet, std::slice::from_ref(host))
+                    .control_plane()
+                    .nip_fi_bound_hosts(std::slice::from_ref(host))
                     .await
                     .expect("bound hosts");
                 assert_eq!(!issuers.is_empty(), bound, "start {start}: {host}");

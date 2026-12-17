@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::error::{DbError, Result};
 use crate::observability::WriterOperation;
 use crate::store::nip_fi_disconnect::{
-    lock_nip_fi_targets_shared, nip_fi_fence_sql, storage_clock_now_on, NipFiDisconnectMode,
+    nip_fi_fence_sql, storage_clock_now_on, NipFiDisconnectMode,
 };
 use crate::user_mentions::MentionRow;
 use crate::{CommunityTx, Db, WriteScope};
@@ -106,7 +106,7 @@ impl NipFiAdmissionTime {
 /// Checked inside the acceptance transaction against durable disconnect records
 /// and stored on `scheduled_sends` so the background disconnect sweep cancels
 /// matching pending sends and release-time enforcement re-checks disconnect
-/// records (serialized against [`Db::claim_nip_fi_disconnect`]) before any send can
+/// records (serialized against [`crate::ControlPlane::claim_nip_fi_disconnect`]) before any send can
 /// execute (NIP-FI §Deferred actions).
 #[derive(Clone, Copy, Debug)]
 pub struct NipFiAdmissionContext<'a> {
@@ -1140,7 +1140,7 @@ pub async fn cancel_schedules_in_transaction(
 ///
 /// If `due_nip_fi` is present, acquires shared per-`(issuer, target)` advisory
 /// locks and re-checks `nip_fi_disconnects` inside the same transaction,
-/// serializing against [`Db::claim_nip_fi_disconnect`] so no release can
+/// serializing against [`crate::ControlPlane::claim_nip_fi_disconnect`] so no release can
 /// commit after a disconnect answers `200` and no schedule in a community that
 /// later aborts deletion back to `active` can release.
 ///
@@ -1167,7 +1167,14 @@ where
             .author
             .try_into()
             .map_err(|_| DbError::InvalidData("schedule author must be 32 bytes".to_string()))?;
-        lock_nip_fi_targets_shared(tx.conn(), fi.modes, fi.issuer, &author, fi.owner).await?;
+        crate::store::nip_fi_disconnect::lock_nip_fi_targets_shared(
+            tx.conn(),
+            fi.modes,
+            fi.issuer,
+            &author,
+            fi.owner,
+        )
+        .await?;
         if is_admission_fenced(
             tx.conn(),
             fi.modes,

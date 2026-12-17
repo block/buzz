@@ -259,7 +259,8 @@ async fn disconnect(
         max_connection_lifetime_secs: 60,
     };
     assert_eq!(
-        db.claim_nip_fi_disconnect(mode, &claim)
+        db.control_plane()
+            .claim_nip_fi_disconnect(mode, &claim)
             .await
             .expect("record disconnect"),
         NipFiClaimOutcome::Claimed
@@ -505,6 +506,7 @@ async fn a_whole_key_disconnect_orders_placement_and_stays_effective_after_pruni
     expire_disconnect(&fixture.db, &issuer, now).await;
     fixture
         .db
+        .control_plane()
         .prune_expired_nip_fi_disconnects(100)
         .await
         .expect("prune");
@@ -524,6 +526,7 @@ async fn a_whole_key_disconnect_orders_placement_and_stays_effective_after_pruni
     assert_eq!(sweep.disabled, 1);
     fixture
         .db
+        .control_plane()
         .prune_expired_nip_fi_disconnects(100)
         .await
         .expect("prune swept disconnect");
@@ -561,7 +564,11 @@ async fn a_pruner_that_ignores_shadow_keeps_a_shadow_fence_for_an_enabled_grant(
     .await
     .expect("connect a pruner that ignores shadow disconnects");
     assert_eq!(
-        pruner.prune_expired_nip_fi_disconnects(100).await.unwrap(),
+        pruner
+            .control_plane()
+            .prune_expired_nip_fi_disconnects(100)
+            .await
+            .unwrap(),
         0
     );
     assert!(disconnect_exists(&pruner, &issuer).await);

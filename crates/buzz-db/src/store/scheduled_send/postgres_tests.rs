@@ -594,20 +594,21 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
     // Disconnect writes only `nip_fi_disconnects` and does not touch `scheduled_sends`.
     let until_secs = now.0 + 60;
     assert_eq!(
-        f.db.claim_nip_fi_disconnect(
-            NipFiDisconnectMode::Enforce,
-            &disconnect_claim(
-                &iss_a,
-                "jti-owner-cutoff",
-                owner_pk,
-                Some(cutoff),
-                until_secs,
-                0,
-                1
-            ),
-        )
-        .await
-        .expect("record disconnect"),
+        f.db.control_plane()
+            .claim_nip_fi_disconnect(
+                NipFiDisconnectMode::Enforce,
+                &disconnect_claim(
+                    &iss_a,
+                    "jti-owner-cutoff",
+                    owner_pk,
+                    Some(cutoff),
+                    until_secs,
+                    0,
+                    1
+                ),
+            )
+            .await
+            .expect("record disconnect"),
         NipFiClaimOutcome::Claimed
     );
     assert_eq!(
@@ -902,12 +903,13 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     // tenant communities (fenced or active). Then the single-leader disconnect
     // sweep cancels active communities and skips fenced/tombstoned ones.
     let outcome =
-        f.db.claim_nip_fi_disconnect(
-            NipFiDisconnectMode::Enforce,
-            &disconnect_claim(&issuer, "jti-fenced", author_bytes, None, now.0 - 1, 0, 100),
-        )
-        .await
-        .expect("disconnect must commit even when one community is write-fenced");
+        f.db.control_plane()
+            .claim_nip_fi_disconnect(
+                NipFiDisconnectMode::Enforce,
+                &disconnect_claim(&issuer, "jti-fenced", author_bytes, None, now.0 - 1, 0, 100),
+            )
+            .await
+            .expect("disconnect must commit even when one community is write-fenced");
     assert_eq!(outcome, NipFiClaimOutcome::Claimed);
 
     f.db.cancel_disconnected_schedules(ENFORCE_ONLY, now.0, None, 100)
@@ -928,7 +930,8 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         .execute(f.db.pool())
         .await
         .expect("age retain_until_secs");
-    f.db.prune_expired_nip_fi_disconnects(100)
+    f.db.control_plane()
+        .prune_expired_nip_fi_disconnects(100)
         .await
         .expect("sweep-gated prune");
     let still_kept: i64 = sqlx::query_scalar(
@@ -1073,7 +1076,8 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     // Once no fenced pending send remains, the sweep-gated pruner deletes the
     // expired disconnect row.
     assert!(
-        f.db.prune_expired_nip_fi_disconnects(100)
+        f.db.control_plane()
+            .prune_expired_nip_fi_disconnects(100)
             .await
             .expect("prune after cancel")
             >= 1
@@ -1160,9 +1164,10 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         let race_jti = format!("jti-race-{i}");
         let race_claim =
             disconnect_claim(&race_issuer, &race_jti, racer_bytes, None, t0.0 - 1, 0, 100);
+        let control = f.db.control_plane();
         let ((_, accept_outcome), disc_res) = tokio::join!(
             store_gen1(&f.db, f.community, &racer, &sched, ACTIVE, nip_fi, T),
-            f.db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &race_claim)
+            control.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &race_claim)
         );
         assert_eq!(
             disc_res.expect("race disconnect"),
@@ -1232,20 +1237,21 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
 
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         assert_eq!(
-            f.db.claim_nip_fi_disconnect(
-                NipFiDisconnectMode::Enforce,
-                &disconnect_claim(
-                    &delayed_issuer,
-                    "jti-delayed",
-                    delayed_bytes,
-                    None,
-                    now_before.0 - 1,
-                    0,
-                    100
-                ),
-            )
-            .await
-            .expect("record disconnect"),
+            f.db.control_plane()
+                .claim_nip_fi_disconnect(
+                    NipFiDisconnectMode::Enforce,
+                    &disconnect_claim(
+                        &delayed_issuer,
+                        "jti-delayed",
+                        delayed_bytes,
+                        None,
+                        now_before.0 - 1,
+                        0,
+                        100
+                    ),
+                )
+                .await
+                .expect("record disconnect"),
             NipFiClaimOutcome::Claimed
         );
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -1339,6 +1345,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         let iss_for_disc = ser_issuer.clone();
         let disc_handle = tokio::spawn(async move {
             db_for_disc
+                .control_plane()
                 .claim_nip_fi_disconnect(
                     NipFiDisconnectMode::Enforce,
                     &disconnect_claim(

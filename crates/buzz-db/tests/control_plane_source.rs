@@ -105,6 +105,267 @@ const MOVED: &[Moved] = &[
             },
         ],
     },
+    Moved {
+        table: "nip_fi_command_replays",
+        owner: "src/store/nip_fi_disconnect.rs",
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "nip_fi_disconnects",
+        owner: "src/store/nip_fi_disconnect.rs",
+        exceptions: &[
+            // A tenant read of the disconnect record: the scheduled-send sweep predicate
+            // asks whether a disconnect fenced a schedule. It is a read, and it runs
+            // under the per-target shared lock the owner module exports.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "latest_disconnect_recorded",
+                references: 1,
+            },
+            // The next four are reads of the disconnect record that build the query
+            // with `concat!` from a literal and the fence macro. The scan counts the
+            // literal, so each site is pinned: a fifth, or one fewer, fails.
+            //
+            // The check that a disconnect fences a scheduled send's admission.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "is_admission_fenced",
+                references: 1,
+            },
+            // The sweep that cancels pending sends a disconnect fenced.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "cancel_disconnected_schedules",
+                references: 1,
+            },
+            // Grant admission reads which grants a disconnect already covers, after it
+            // takes the shared locks.
+            Exception {
+                file: "src/store/agent_grant/admission.rs",
+                item: "lock_and_find_disabled",
+                references: 1,
+            },
+            // The grant sweep finds the grants a disconnect covers, across communities.
+            Exception {
+                file: "src/store/agent_grant/admission.rs",
+                item: "disable_disconnected_grants",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    // Not a table: the owner module's own name. Tenant code that calls the lock
+    // helpers or the fence macro serializes with the disconnect claim without
+    // naming the tables, so this entry pins those calls too.
+    Moved {
+        table: "nip_fi_disconnect",
+        owner: "src/store/nip_fi_disconnect.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root, and its public types are
+            // re-exported by name.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 2,
+            },
+            // Grant admission takes the shared per-target lock before it admits, so a
+            // concurrent disconnect claim waits for it. It names no table. `HELPERS`
+            // checks that this is exactly one qualified call.
+            Exception {
+                file: "src/store/agent_grant/admission.rs",
+                item: "lock_and_find_disabled",
+                references: 1,
+            },
+            // Scheduled-send release imports the fence macro and the clock helper.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "",
+                references: 1,
+            },
+            // Scheduled-send release takes the same shared lock, one qualified call
+            // that `HELPERS` checks.
+            Exception {
+                file: "src/store/scheduled_send.rs",
+                item: "mark_schedule_sent_in_transaction",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "community_nip_fi_issuers",
+        owner: "src/store/nip_fi_binding.rs",
+        exceptions: &[
+            // The policy receipt read joins the bound issuers to report whether the
+            // receipt is still pending.
+            Exception {
+                file: "src/store/community_auth.rs",
+                item: "RECEIPT",
+                references: 1,
+            },
+            // The known cross-scope write: a policy change checks the bound issuer, updates
+            // the community row and writes its receipt in one tenant transaction under
+            // the deletion lock, the host lease and the owner row locks. Splitting it
+            // means idempotent steps.
+            Exception {
+                file: "src/store/community_auth.rs",
+                item: "set_community_nip_fi_policy",
+                references: 1,
+            },
+            // The community-deletion catalog names the table in its expected and purge
+            // lists. It deletes the community's rows in the deletion transaction.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "EXPECTED_SCOPED_TABLES",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "PURGE_SCOPED_TABLES",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    Moved {
+        table: "community_auth_upgrades",
+        owner: "src/store/community_auth.rs",
+        exceptions: &[
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
+    // Only the fleet-keyed state steps are on `ControlPlane`. The steps that
+    // write an action with moderation, membership or event rows in one
+    // transaction are in the owner file on `Db` (see the owner's `impl Db`).
+    Moved {
+        table: "relay_admin_actions",
+        owner: "src/store/relay_admin_actions.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 1,
+            },
+            // The admin report DTO is built from the action record type.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "from_record",
+                references: 1,
+            },
+            // The operator report detail read joins the report's active action. It is a
+            // cross-community read.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "get_report",
+                references: 1,
+            },
+            // The community-deletion catalog lists the action table and purges it with
+            // the community's other rows.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "RELAY_ADMIN_TABLES",
+                references: 2,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 2,
+            },
+        ],
+    },
+    Moved {
+        table: "product_feedback",
+        owner: "src/store/product_feedback.rs",
+        exceptions: &[
+            // The module is re-exported from the crate root.
+            Exception {
+                file: "src/lib.rs",
+                item: "",
+                references: 1,
+            },
+            // The operator feedback list joins the community host for display.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "list_feedback",
+                references: 1,
+            },
+            // The operator feedback read joins the community host for display.
+            Exception {
+                file: "src/store/admin_moderation.rs",
+                item: "get_feedback",
+                references: 1,
+            },
+            // The community-deletion catalog lists the table as not purged by community
+            // id, and clears its provenance column instead.
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "EXCLUDED_SCOPED_TABLES",
+                references: 1,
+            },
+            Exception {
+                file: "src/store/deletion.rs",
+                item: "PROVENANCE_TABLES",
+                references: 1,
+            },
+            // User deletion deletes and scrubs the feedback a deleted account submitted,
+            // as a deployment-global account batch (`GlobalCommand`) and a tenant
+            // account batch.
+            //
+            // The key column and cursor for the batch selector.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "pagination",
+                references: 1,
+            },
+            // The global batch delete.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "GLOBAL_OPERATIONS",
+                references: 1,
+            },
+            // The tenant batch scrub.
+            Exception {
+                file: "src/store/user_deletion/account_batches/operations.rs",
+                item: "OPERATIONS",
+                references: 1,
+            },
+            // The user-deletion table registry names every table to record
+            // its deletion policy. It runs no SQL.
+            Exception {
+                file: "src/store/user_deletion/table_registry.rs",
+                item: "TABLE_POLICIES",
+                references: 1,
+            },
+        ],
+    },
 ];
 
 /// Every place outside the owner that names a moved table, as problems:
@@ -173,6 +434,150 @@ fn problems(lib: &Path, moved: &[Moved]) -> Vec<String> {
 fn only_the_owner_and_listed_places_name_a_moved_table() {
     let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
     let problems = problems(&lib, MOVED);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A helper that tenant code calls to write a control-plane table inside its
+/// own transaction, and the only functions allowed to call it.
+///
+/// The module-name entry in `MOVED` counts mentions of `operator_listener`,
+/// but an import hides calls from it: after
+/// `use crate::operator_listener::enqueue_mentions_in_transaction;` the calls
+/// are single-segment paths the scan does not record, and the import alone
+/// counts once, so it passes with both calls deleted. This check counts the
+/// helper's own name instead and tells imports from calls.
+struct Helper {
+    name: &'static str,
+    owner: &'static str,
+    /// Each writer must make exactly one qualified call.
+    writers: &'static [(&'static str, &'static str)],
+}
+
+const HELPERS: &[Helper] = &[
+    Helper {
+        name: "enqueue_mentions_in_transaction",
+        owner: "src/store/operator_listener.rs",
+        writers: &[
+            ("src/store/event.rs", "insert_event_in_transaction"),
+            ("src/store/event.rs", "insert_event_with_thread_metadata_tx"),
+        ],
+    },
+    Helper {
+        name: "lock_nip_fi_targets_shared",
+        owner: "src/store/nip_fi_disconnect.rs",
+        writers: &[
+            (
+                "src/store/agent_grant/admission.rs",
+                "lock_and_find_disabled",
+            ),
+            (
+                "src/store/scheduled_send.rs",
+                "mark_schedule_sent_in_transaction",
+            ),
+        ],
+    },
+];
+
+/// Problems with how code outside the owner reaches a helper: any import of
+/// it, a path to it used as a value (not called), a call from a function that
+/// is not a listed writer, and a listed writer without exactly one qualified
+/// call.
+///
+/// The scan records a path to the helper whether it is called or not, so
+/// `let _ = crate::store::owner::helper;` mentions it once and takes no lock.
+/// Calls are therefore counted from the scan's own list of callees, and any
+/// mention outside the owner with no matching call is a value use. A helper
+/// bound to a local and called through it has no qualified call, so the
+/// writer fails as no longer calling it.
+fn helper_problems(lib: &Path, helpers: &[Helper]) -> Vec<String> {
+    let root = lib
+        .parent()
+        .and_then(Path::parent)
+        .expect("lib.rs sits in <crate>/src");
+    let scanned = scan(lib);
+    let mut problems = scanned.errors.clone();
+    for helper in helpers {
+        let relative = |mention: &buzz_scope_lint::source::Mention| {
+            mention
+                .file
+                .strip_prefix(root)
+                .unwrap_or(&mention.file)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let mut calls: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for call in &scanned.calls {
+            if !call.names(helper.name) {
+                continue;
+            }
+            let file = relative(call);
+            if file != helper.owner {
+                *calls.entry((file, call.item.clone())).or_default() += 1;
+            }
+        }
+        let mut mentioned: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for mention in &scanned.mentions {
+            if !mention.names(helper.name) {
+                continue;
+            }
+            let file = relative(mention);
+            if file == helper.owner {
+                continue;
+            }
+            if mention.import {
+                problems.push(format!(
+                    "`{}` is imported in {file} line {}: call it by its qualified path from a \
+                     listed writer, so the guard can count the calls.",
+                    helper.name, mention.line
+                ));
+                continue;
+            }
+            *mentioned.entry((file, mention.item.clone())).or_default() += 1;
+        }
+        for ((file, item), named) in &mentioned {
+            let called = calls
+                .get(&(file.clone(), item.clone()))
+                .copied()
+                .unwrap_or(0);
+            if *named != called {
+                problems.push(format!(
+                    "`{}` is used as a value in {file} `{item}` ({} path(s) named, {called} \
+                     called): call it by its qualified path, so the guard can count the lock.",
+                    helper.name, named
+                ));
+            }
+        }
+        for ((file, item), count) in &calls {
+            let listed = helper.writers.iter().any(|(f, i)| f == file && i == item);
+            if !listed {
+                problems.push(format!(
+                    "`{}` is called in {file} `{item}`, which is not a listed writer.",
+                    helper.name
+                ));
+            } else if *count != 1 {
+                problems.push(format!(
+                    "`{}` is named {count} time(s) in {file} `{item}`, exactly 1 qualified call \
+                     is allowed.",
+                    helper.name
+                ));
+            }
+        }
+        for (file, item) in helper.writers {
+            if !calls.contains_key(&((*file).to_owned(), (*item).to_owned())) {
+                problems.push(format!(
+                    "`{}` is no longer called in {file} `{item}`: drop the writer.",
+                    helper.name
+                ));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn only_the_listed_writers_call_the_enqueue_helper_once_by_qualified_path() {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let problems = helper_problems(&lib, HELPERS);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -373,4 +778,264 @@ fn a_whole_identifier_match_ignores_longer_names() {
         ],
     );
     assert_eq!(tree.problems(FIXTURE_MOVED), Vec::<String>::new());
+}
+
+/// A query built with `concat!` from a literal and a macro, the way the
+/// fence macro builds its predicate. The literal still names the table.
+const MIXED_ALLOWED: &str = concat!(
+    "pub fn allowed() -> String {\n",
+    "    concat!(\"DELETE FROM moved_table WHERE \", fence!()).to_owned()\n",
+    "}\n",
+);
+
+#[test]
+fn a_listed_mixed_concat_site_passes() {
+    let tree = Tree::new(
+        "mixed-clean",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", MIXED_ALLOWED),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    assert_eq!(tree.problems(FIXTURE_MOVED), Vec::<String>::new());
+}
+
+#[test]
+fn a_new_mixed_concat_site_fails() {
+    let tree = Tree::new(
+        "mixed-added",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            ("src/store/allowed.rs", MIXED_ALLOWED),
+            (
+                "src/store/added.rs",
+                "pub fn added() -> String { concat!(\"SELECT 1 FROM moved_table WHERE \", fence!()).to_owned() }\n",
+            ),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/added.rs `added` names it 1 time(s)"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_second_mixed_concat_site_in_a_listed_function_fails() {
+    let tree = Tree::new(
+        "mixed-second",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                concat!(
+                    "pub fn allowed() -> (String, String) {\n",
+                    "    (concat!(\"DELETE FROM moved_table WHERE \", fence!()).to_owned(),\n",
+                    "     concat!(\"SELECT 1 FROM moved_table WHERE \", fence!()).to_owned())\n",
+                    "}\n",
+                ),
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("src/store/allowed.rs `allowed` names it 2 time(s)"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_listed_mixed_concat_site_that_went_away_fails() {
+    let tree = Tree::new(
+        "mixed-stale",
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", STORE),
+            ("src/store/owner.rs", OWNER),
+            (
+                "src/store/allowed.rs",
+                "pub fn allowed() -> String { fence!().to_owned() }\n",
+            ),
+            ("src/store/added.rs", "pub fn added() {}\n"),
+        ],
+    );
+    let problems = tree.problems(FIXTURE_MOVED);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("drop the exception"), "{problems:?}");
+}
+
+const FIXTURE_HELPERS: &[Helper] = &[Helper {
+    name: "helper",
+    owner: "src/store/owner.rs",
+    writers: &[("src/store/writer.rs", "write")],
+}];
+const HELPER_STORE: &str = "mod owner;\nmod writer;\n";
+const HELPER_OWNER: &str = "pub(crate) fn helper() {}\n";
+
+/// A crate whose one writer has the given source.
+fn helper_tree(name: &str, writer: &str) -> Tree {
+    Tree::new(
+        name,
+        &[
+            ("src/lib.rs", LIB),
+            ("src/store/mod.rs", HELPER_STORE),
+            ("src/store/owner.rs", HELPER_OWNER),
+            ("src/store/writer.rs", writer),
+        ],
+    )
+}
+
+fn helper_problems_of(tree: &Tree) -> Vec<String> {
+    helper_problems(&tree.0.join("src/lib.rs"), FIXTURE_HELPERS)
+}
+
+#[test]
+fn one_qualified_call_in_the_listed_writer_passes() {
+    let tree = helper_tree(
+        "helper-clean",
+        "pub fn write() { crate::store::owner::helper(); }\n",
+    );
+    assert_eq!(helper_problems_of(&tree), Vec::<String>::new());
+}
+
+#[test]
+fn an_imported_helper_called_twice_fails() {
+    let tree = helper_tree(
+        "helper-imported",
+        concat!(
+            "pub fn write() {\n",
+            "    use crate::store::owner::helper;\n",
+            "    helper();\n",
+            "    helper();\n",
+            "}\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("is imported in src/store/writer.rs")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("no longer called")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_import_with_no_call_fails() {
+    let tree = helper_tree(
+        "helper-import-only",
+        "pub fn write() { use crate::store::owner::helper; }\n",
+    );
+    let problems = helper_problems_of(&tree);
+    assert!(
+        problems.iter().any(|p| p.contains("is imported in")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_deleted_qualified_call_fails() {
+    let tree = helper_tree("helper-deleted", "pub fn write() {}\n");
+    let problems = helper_problems_of(&tree);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("no longer called"), "{problems:?}");
+}
+
+#[test]
+fn two_qualified_calls_in_the_writer_fail() {
+    let tree = helper_tree(
+        "helper-twice",
+        concat!(
+            "pub fn write() {\n",
+            "    crate::store::owner::helper();\n",
+            "    crate::store::owner::helper();\n",
+            "}\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("2 time(s)"), "{problems:?}");
+}
+
+#[test]
+fn a_value_reference_in_place_of_the_call_fails() {
+    let tree = helper_tree(
+        "helper-value",
+        "pub fn write() { let _ = crate::store::owner::helper; }\n",
+    );
+    let problems = helper_problems_of(&tree);
+    assert!(
+        problems.iter().any(|p| p.contains("used as a value")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("no longer called")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_value_reference_beside_the_call_fails() {
+    let tree = helper_tree(
+        "helper-value-beside",
+        concat!(
+            "pub fn write() {\n",
+            "    crate::store::owner::helper();\n",
+            "    let _ = crate::store::owner::helper;\n",
+            "}\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("used as a value"), "{problems:?}");
+}
+
+#[test]
+fn a_helper_bound_to_a_local_and_called_twice_fails() {
+    let tree = helper_tree(
+        "helper-bound",
+        concat!(
+            "pub fn write() {\n",
+            "    let lock = crate::store::owner::helper;\n",
+            "    lock();\n",
+            "    lock();\n",
+            "}\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert!(
+        problems.iter().any(|p| p.contains("used as a value")),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("no longer called")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_qualified_call_from_another_function_fails() {
+    let tree = helper_tree(
+        "helper-other",
+        concat!(
+            "pub fn write() { crate::store::owner::helper(); }\n",
+            "pub fn other() { crate::store::owner::helper(); }\n",
+        ),
+    );
+    let problems = helper_problems_of(&tree);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("`other`"), "{problems:?}");
 }

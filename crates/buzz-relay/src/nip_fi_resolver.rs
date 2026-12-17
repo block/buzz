@@ -30,7 +30,6 @@
 //! number; a "not found" read while the sequence moved is not cached.
 //! Snapshot reads are lock-free.
 
-use buzz_db::Scope;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -173,7 +172,8 @@ pub trait BindingSource: Send + Sync + 'static {
 impl BindingSource for buzz_db::Db {
     fn load<'a>(&'a self, registry: &'a [String], max_rows: usize) -> BoxFuture<'a, SnapshotRows> {
         async move {
-            self.load_nip_fi_binding_snapshot(Scope::Fleet, registry, max_rows)
+            self.control_plane()
+                .load_nip_fi_binding_snapshot(registry, max_rows)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -186,7 +186,8 @@ impl BindingSource for buzz_db::Db {
         registry: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, String>> {
         async move {
-            self.lookup_nip_fi_admission_binding(Scope::Fleet, host, registry)
+            self.control_plane()
+                .lookup_nip_fi_admission_binding(host, registry)
                 .await
                 .map_err(|e| e.to_string())
         }

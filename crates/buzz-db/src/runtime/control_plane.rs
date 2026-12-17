@@ -24,6 +24,15 @@ use crate::Db;
 /// (the operator roster and its audit trail). The rest of the operator-global
 /// tables move in later steps. `crates/buzz-db/tests/control_plane_source.rs`
 /// lists the tenant code that still touches a moved table.
+///
+/// The NIP-FI replay and disconnect store (`nip_fi_command_replays`,
+/// `nip_fi_disconnects`), the community issuer bindings
+/// (`community_nip_fi_issuers`), the policy-change receipts
+/// (`community_auth_upgrades`), the admin-action state (`relay_admin_actions`)
+/// and `product_feedback` also live here. Only their fleet-keyed calls are
+/// methods on this type. A writer that changes one of those rows together with
+/// a community's rows in one transaction stays on [`Db`] as a known
+/// cross-scope write.
 #[derive(Clone, Debug)]
 pub struct ControlPlane {
     pub(crate) pool: PgPool,

@@ -6,7 +6,6 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::nip_fi_grant_fence_sql;
-use crate::nip_fi_disconnect::lock_nip_fi_targets_shared;
 use crate::observability::{acquire_writer, WriterOperation};
 use crate::scheduled_send::{
     deferred_disconnect_modes, is_admission_fenced, latest_disconnect_recorded,
@@ -125,7 +124,8 @@ pub(super) async fn lock_and_find_disabled(
         let owner = owner
             .try_into()
             .map_err(|_| DbError::InvalidData("grant owner must be 32 bytes".to_string()))?;
-        lock_nip_fi_targets_shared(tx.conn(), modes, issuer, owner, None).await?;
+        crate::nip_fi_disconnect::lock_nip_fi_targets_shared(tx.conn(), modes, issuer, owner, None)
+            .await?;
     }
 
     let ids: Vec<_> = admitted

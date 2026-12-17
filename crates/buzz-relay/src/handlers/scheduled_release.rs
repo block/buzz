@@ -818,7 +818,12 @@ pub(crate) async fn run_pass_with_watermark(
     let retention_succeeded = if retention && !cancel.is_cancelled() {
         let now = clock();
         if state.config.nip_fi.mode.evaluates() {
-            if let Err(e) = state.db.prune_expired_nip_fi_disconnects(1_000).await {
+            if let Err(e) = state
+                .db
+                .control_plane()
+                .prune_expired_nip_fi_disconnects(1_000)
+                .await
+            {
                 warn!(
                     "nip-fi expired disconnect prune failed (isolated from release cadence): {e}"
                 );
