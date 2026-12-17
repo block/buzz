@@ -28,8 +28,14 @@ fn classify_accepts_uniform_case_npubs_and_rejects_mixed_case() {
     let k = Keys::generate().public_key();
     let lower = nostr::ToBech32::to_bech32(&k).unwrap();
     let upper = lower.to_ascii_uppercase();
+    let letter = (5..lower.len())
+        .find(|&i| lower.as_bytes()[i].is_ascii_lowercase())
+        .unwrap();
     let mut mixed = lower.clone();
-    mixed.replace_range(8..9, &lower[8..9].to_ascii_uppercase());
+    mixed.replace_range(
+        letter..=letter,
+        &lower[letter..=letter].to_ascii_uppercase(),
+    );
     assert_ne!(mixed, lower);
 
     let entries = classify(&strings(&[&lower, &upper]));
