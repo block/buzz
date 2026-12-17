@@ -127,7 +127,7 @@ secret, in:
   advertised endpoint, a caller MUST connect and confirm, by numeric user ID,
   that a process of the same user holds the server side of that connection
   (the process table through libproc on macOS, `/proc/net/tcp` on Linux). If
-  it cannot confirm this within about one second, it MUST send nothing on that
+  it cannot confirm this within about five seconds, it MUST send nothing on that
   connection. This is the check
   `buzz-agent-command` performs for advertised agent sessions
   (block/buzz-app `crates/agent-command`).

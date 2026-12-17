@@ -205,7 +205,11 @@ mod darwin {
     fn all_pids() -> Result<Vec<c_int>, ()> {
         // SAFETY: a null buffer of size 0 only asks for the count.
         let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        let mut room = usize::try_from(count).map_err(|_| ())? + 64;
+        // libproc returns 0 on failure, and a success lists at least this process.
+        if count <= 0 {
+            return Err(());
+        }
+        let mut room = count as usize + 64;
         // A list that fills the buffer may have lost processes started
         // meanwhile, so it is read again with more room.
         for _ in 0..4 {
@@ -214,6 +218,9 @@ mod darwin {
             // SAFETY: `pids` holds `bytes` bytes.
             let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
             let listed = usize::try_from(listed).map_err(|_| ())?;
+            if listed == 0 {
+                return Err(());
+            }
             if listed < room {
                 pids.truncate(listed);
                 return Ok(pids);
@@ -250,12 +257,17 @@ mod darwin {
         // SAFETY: a null buffer of size 0 only asks for the size.
         let size =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        // A process this user cannot read reports no descriptors.
+        let count = usize::try_from(size).ok()? / ENTRY;
+        if count == 0 {
+            return None;
+        }
         let mut fds = vec![
             proc_fdinfo {
                 proc_fd: 0,
                 proc_fdtype: 0
             };
-            usize::try_from(size).ok()? / ENTRY
+            count
         ];
         let bytes = c_int::try_from(fds.len() * ENTRY).ok()?;
         // SAFETY: `fds` holds `bytes` bytes.
@@ -279,19 +291,20 @@ mod darwin {
 
     fn uid(pid: c_int) -> Option<u32> {
         const SIZE: usize = size_of::<libc::proc_bsdinfo>();
-        const UID: usize = std::mem::offset_of!(libc::proc_bsdinfo, pbi_uid);
-        let mut info = [0u8; SIZE];
+        // SAFETY: `proc_bsdinfo` is plain integers and byte arrays, for which
+        // all zeros is a valid value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         // SAFETY: `info` holds `SIZE` bytes, the size of `struct proc_bsdinfo`.
         let read = unsafe {
             libc::proc_pidinfo(
                 pid,
                 libc::PROC_PIDTBSDINFO,
                 0,
-                info.as_mut_ptr().cast(),
+                (&raw mut info).cast(),
                 SIZE as c_int,
             )
         };
-        (usize::try_from(read) == Ok(SIZE)).then(|| u32::from_ne_bytes(word(&info, UID)))
+        (usize::try_from(read) == Ok(SIZE)).then_some(info.pbi_uid)
     }
 
     /// Whether `info`, a `struct socket_fdinfo`, is the server side of the
@@ -622,29 +635,31 @@ mod tests {
     #[test]
     fn socket_info_matches_only_this_loopback_server_side() {
         use darwin::*;
-        let info = |kind: i32, vflag: u8, local: [u8; 4], lport: u16, fport: u16| {
-            let mut info = [0u8; SOCKET_FDINFO_SIZE];
-            info[SOI_KIND..SOI_KIND + 4].copy_from_slice(&kind.to_ne_bytes());
-            info[INSI_VFLAG] = vflag;
-            info[INSI_LADDR4..INSI_LADDR4 + 4].copy_from_slice(&local);
-            info[INSI_FADDR4..INSI_FADDR4 + 4].copy_from_slice(&[127, 0, 0, 1]);
-            for (at, port) in [(INSI_LPORT, lport), (INSI_FPORT, fport)] {
-                info[at..at + 4].copy_from_slice(&i32::from(port.to_be()).to_ne_bytes());
-            }
-            info
-        };
+        let info =
+            |kind: i32, vflag: u8, local: [u8; 4], foreign: [u8; 4], lport: u16, fport: u16| {
+                let mut info = [0u8; SOCKET_FDINFO_SIZE];
+                info[SOI_KIND..SOI_KIND + 4].copy_from_slice(&kind.to_ne_bytes());
+                info[INSI_VFLAG] = vflag;
+                info[INSI_LADDR4..INSI_LADDR4 + 4].copy_from_slice(&local);
+                info[INSI_FADDR4..INSI_FADDR4 + 4].copy_from_slice(&foreign);
+                for (at, port) in [(INSI_LPORT, lport), (INSI_FPORT, fport)] {
+                    info[at..at + 4].copy_from_slice(&i32::from(port.to_be()).to_ne_bytes());
+                }
+                info
+            };
         let loopback = [127, 0, 0, 1];
         assert!(is_server_side(
-            &info(SOCKINFO_TCP, INI_IPV4, loopback, 4100, 50000),
+            &info(SOCKINFO_TCP, INI_IPV4, loopback, loopback, 4100, 50000),
             4100,
             50000
         ));
         for other in [
-            info(SOCKINFO_TCP, INI_IPV4, loopback, 50000, 4100),
-            info(SOCKINFO_TCP, INI_IPV4, loopback, 4100, 50001),
-            info(SOCKINFO_TCP, INI_IPV4, [10, 0, 0, 1], 4100, 50000),
-            info(SOCKINFO_TCP, 2, loopback, 4100, 50000),
-            info(1, INI_IPV4, loopback, 4100, 50000),
+            info(SOCKINFO_TCP, INI_IPV4, loopback, loopback, 50000, 4100),
+            info(SOCKINFO_TCP, INI_IPV4, loopback, loopback, 4100, 50001),
+            info(SOCKINFO_TCP, INI_IPV4, [10, 0, 0, 1], loopback, 4100, 50000),
+            info(SOCKINFO_TCP, INI_IPV4, loopback, [10, 0, 0, 1], 4100, 50000),
+            info(SOCKINFO_TCP, 2, loopback, loopback, 4100, 50000),
+            info(1, INI_IPV4, loopback, loopback, 4100, 50000),
         ] {
             assert!(!is_server_side(&other, 4100, 50000));
         }
