@@ -25,7 +25,7 @@ use crate::{
 };
 
 mod suppression;
-use suppression::{match_batch, wake_muted_since_match, JobMatch};
+use suppression::{match_batch, send_suppression_applies, wake_quiet_since_match, JobMatch};
 
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
 // until expiry. Dropping HTTP cannot recall requests already accepted by the
@@ -239,8 +239,14 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
+    let either_skip_on =
+        state.config.push_v1_mutes_enabled || state.config.push_skip_agents_only_enabled;
     Ok(MatchContext {
-        skip_aware: skip_aware_leases(&leases),
+        skip_aware: if either_skip_on {
+            skip_aware_leases(&leases)
+        } else {
+            SkipAwareLeases::new()
+        },
         leases,
         memberships,
         named_only,
@@ -540,7 +546,7 @@ fn push_filter_reads_channel(
 
 /// Send-time authorization for every wake class: the lease author still
 /// passes the connection gate, and a channel wake still passes the channel
-/// rule.
+/// rule and the matcher's suppression.
 async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
@@ -560,38 +566,53 @@ async fn wake_authorized(
     let Some(channel) = wake.channel_id else {
         return Ok(true);
     };
-    Ok(channel_authorizes_wake(state, wake, channel).await?
-        && !wake_muted_since_match(state, wake, channel).await?)
+    channel_wake_authorized(state, wake, channel).await
 }
 
-/// Send-time counterpart of the matcher's channel rule: the lease author is a
-/// member, or the event mentions them and the channel is still listed.
-async fn channel_authorizes_wake(
+/// Send-time counterpart of the matcher's channel rule and suppression. The
+/// lease author is a member, or the event mentions them and the channel is
+/// still listed; and the suppression the matcher applied still lets the wake
+/// out ([`wake_quiet_since_match`]). Both read the message, loaded once and
+/// only when one of them needs it; a message no longer stored sends nothing.
+async fn channel_wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
     channel: uuid::Uuid,
 ) -> buzz_db::Result<bool> {
-    if state
+    let member = state
         .db
         .is_member(Scope::Channel(wake.community, channel), &wake.author)
-        .await?
-    {
-        return Ok(true);
-    }
-    if state
-        .db
-        .listed_channels_among(Scope::Channels(wake.community, [channel].to_vec()))
-        .await?
-        .is_empty()
-    {
+        .await?;
+    if !member && !channel_is_listed(state, wake.community, channel).await? {
         return Ok(false);
     }
-    let author_hex = hex::encode(&wake.author);
-    Ok(state
+    if member && !send_suppression_applies(state, wake) {
+        return Ok(true);
+    }
+    let Some(stored) = state
         .db
         .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
         .await?
-        .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
+    else {
+        return Ok(false);
+    };
+    if !member && !mentions_reader(&stored.event, &hex::encode(&wake.author)) {
+        return Ok(false);
+    }
+    Ok(!wake_quiet_since_match(state, wake, channel, &stored).await?)
+}
+
+/// Whether `channel` is still listed, so a mention there reaches a nonmember.
+async fn channel_is_listed(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    channel: uuid::Uuid,
+) -> buzz_db::Result<bool> {
+    Ok(!state
+        .db
+        .listed_channels_among(Scope::Channels(community, [channel].to_vec()))
+        .await?
+        .is_empty())
 }
 
 /// Match-time counterpart of REQ's filter-level `#p` authorization gate.
@@ -694,33 +715,8 @@ async fn deliver_one(
     http: &reqwest::Client,
     claimed: buzz_db::push::ClaimedWake,
 ) {
-    let outcome = match state
-        .db
-        .revalidate_push_wake(
-            Scope::Community(claimed.community),
-            claimed.id,
-            claimed.claim_id,
-        )
-        .await
-    {
-        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
-        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(claimed.community),
-                    claimed.id,
-                    claimed.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
-        Err(e) => {
-            warn!(wake=%claimed.id, "push revalidation failed: {e}");
-            record_delivery("worker_error");
-            return;
-        }
+    let Some(outcome) = revalidated(state, &claimed, "push revalidation failed").await else {
+        return;
     };
     if outcome.attempt == 1 {
         let wake_queue_seconds = Utc::now()
@@ -761,33 +757,8 @@ async fn deliver_one(
     }
     // Membership I/O above can race lease replacement. Re-run the generation
     // fence as the final database operation before transport.
-    let outcome = match state
-        .db
-        .revalidate_push_wake(
-            Scope::Community(outcome.community),
-            outcome.id,
-            outcome.claim_id,
-        )
-        .await
-    {
-        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
-        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
-        Err(e) => {
-            warn!(wake=%outcome.id, "final push revalidation failed: {e}");
-            record_delivery("worker_error");
-            return;
-        }
+    let Some(outcome) = revalidated(state, &outcome, "final push revalidation failed").await else {
+        return;
     };
     let serving_write = match buzz_deletion::acquire_serving_write(
         &state.db,
@@ -951,6 +922,41 @@ async fn deliver_one(
     }
     if let Err(error) = serving_write.finish().await {
         warn!(wake=%outcome.id, %error, "failed to release community serving lease after push delivery");
+    }
+}
+
+/// The claimed wake as it stands now, when it may still be sent. A wake that
+/// can never be sent is failed; one whose claim alone ran out (the worker
+/// took too long) is left for the next claim, since failing it would drop a
+/// wake still owed; on an error it stays claimed until its claim runs out.
+async fn revalidated(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    failure: &'static str,
+) -> Option<Box<buzz_db::push::ClaimedWake>> {
+    let checked = state
+        .db
+        .revalidate_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+        .await;
+    match checked {
+        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => Some(wake),
+        Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired) => {
+            record_delivery("claim_expired");
+            None
+        }
+        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
+            let _ = state
+                .db
+                .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+                .await;
+            record_delivery("suppressed");
+            None
+        }
+        Err(e) => {
+            warn!(wake=%wake.id, "{failure}: {e}");
+            record_delivery("worker_error");
+            None
+        }
     }
 }
 
@@ -1541,7 +1547,7 @@ mod shutdown_tests {
 
 #[cfg(test)]
 mod postgres_tests {
-    use super::{channel_authorizes_wake, load_match_context, match_job};
+    use super::{channel_wake_authorized, load_match_context, match_job};
     use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
 
@@ -2003,7 +2009,7 @@ mod postgres_tests {
             let wake = wake(&batch.jobs[index]);
             let state = &state;
             async move {
-                channel_authorizes_wake(state, &wake, channel)
+                channel_wake_authorized(state, &wake, channel)
                     .await
                     .expect("revalidate")
             }

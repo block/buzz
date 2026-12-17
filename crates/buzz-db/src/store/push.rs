@@ -162,8 +162,12 @@ pub struct ClaimedWake {
 pub enum RevalidateWakeOutcome {
     /// The claim and current lease still authorize delivery.
     Deliver(Box<ClaimedWake>),
-    /// The claim was lost or the lease rotated, revoked, expired, or disabled.
+    /// The claim was lost, the wake expired, its message is gone, or the
+    /// lease rotated, revoked, expired, or disabled: it can never be sent.
     Suppressed,
+    /// Only the worker's claim ran out: the wake is still owed and the next
+    /// claim takes it, so the worker leaves it as it is.
+    ClaimExpired,
 }
 
 /// Current active lease candidate for matcher evaluation.
@@ -1231,7 +1235,9 @@ pub async fn claim_due_wakes(
 ///
 /// This exact community + generation + endpoint join is the load-bearing RF1
 /// gate. Claim-time eligibility and replacement-time cancellation are only
-/// optimizations; neither can replace this send-time check.
+/// optimizations; neither can replace this send-time check. A claim that
+/// passes every check but has run out is [`RevalidateWakeOutcome::ClaimExpired`],
+/// not suppressed: the wake is still owed, and failing it would drop it.
 pub async fn revalidate_wake_for_send(
     pool: &PgPool,
     community: CommunityId,
@@ -1246,7 +1252,8 @@ pub async fn revalidate_wake_for_send(
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
                l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-               o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
+               o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware,
+               COALESCE(o.lease_until >= now(), false) AS claim_live
         FROM push_wake_outbox o
         JOIN push_leases l
           ON l.community_id = o.community_id
@@ -1262,7 +1269,6 @@ pub async fn revalidate_wake_for_send(
           AND o.id = $2
           AND o.claim_id = $3
           AND o.state = 'sending'
-          AND o.lease_until >= now()
           AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint
           AND l.active
           AND l.endpoint_enabled
@@ -1275,11 +1281,15 @@ pub async fn revalidate_wake_for_send(
     .fetch_optional(&mut *connection)
     .await?;
 
-    row.map(row_to_claimed_wake)
-        .transpose()?
-        .map_or(Ok(RevalidateWakeOutcome::Suppressed), |wake| {
-            Ok(RevalidateWakeOutcome::Deliver(Box::new(wake)))
-        })
+    let Some(row) = row else {
+        return Ok(RevalidateWakeOutcome::Suppressed);
+    };
+    if !row.try_get::<bool, _>("claim_live")? {
+        return Ok(RevalidateWakeOutcome::ClaimExpired);
+    }
+    Ok(RevalidateWakeOutcome::Deliver(Box::new(
+        row_to_claimed_wake(row)?,
+    )))
 }
 
 /// Whether a lease author still passes the relay's connection gate: no active

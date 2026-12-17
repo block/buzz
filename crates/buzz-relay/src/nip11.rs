@@ -643,18 +643,23 @@ pub(crate) async fn nip11_document(
     ) {
         info.supported_extensions
             .get_or_insert_default()
-            .extend(PUSH_EXTENSIONS.map(str::to_string));
+            .extend(push_extensions(state.config.push_lease_v2_advertised));
         info.push = Some(push);
     }
     Ok(info)
 }
 
 /// The extension names listed beside a push descriptor: the push contract,
-/// and the lease members this relay accepts beyond it.
-const PUSH_EXTENSIONS: [&str; 2] = [
-    "buzz-push-v1",
-    crate::handlers::push_lease::SKIP_AWARE_EXTENSION,
-];
+/// and lease plaintext v2 once the operator says every relay node behind the
+/// origin accepts it.
+fn push_extensions(lease_v2_advertised: bool) -> Vec<String> {
+    let v2 = lease_v2_advertised.then_some(crate::handlers::push_lease::LEASE_V2_EXTENSION);
+    ["buzz-push-v1"]
+        .into_iter()
+        .chain(v2)
+        .map(str::to_string)
+        .collect()
+}
 
 /// Fetch the icon for the same immutable tenant that supplied NIP-11 policy.
 /// A decoration lookup failure omits the icon.
@@ -834,6 +839,51 @@ mod tests {
         }
     }
 
+    // A client sends lease v2 only where NIP-11 lists `buzz-push-lease-v2`
+    // beside `buzz-push-v1`, so the document lists it exactly while
+    // `BUZZ_PUSH_LEASE_V2_ADVERTISED` is on. Mutations: list it with the
+    // setting off, drop it with it on, or ignore the setting → RED.
+    #[tokio::test]
+    async fn lease_v2_is_advertised_only_while_the_operator_setting_is_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for advertised in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.push_enabled = true;
+            config.push_lease_v2_advertised = advertised;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let push: Vec<&str> = document["supported_extensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|name| name.as_str())
+                .filter(|name| name.starts_with("buzz-push"))
+                .collect();
+            let expected: &[&str] = if advertised {
+                &["buzz-push-v1", "buzz-push-lease-v2"]
+            } else {
+                &["buzz-push-v1"]
+            };
+            assert_eq!(push, expected, "advertised={advertised}");
+        }
+    }
+
     // A client offers groups only where NIP-11 advertises `buzz-groups`, so
     // the document carries it exactly when `BUZZ_GROUPS_ENABLED` is on.
     #[tokio::test]
@@ -997,14 +1047,11 @@ mod tests {
             ]
             .into()
         );
-        // Beside the descriptor, the relay names `skip_aware` support as an
-        // extension, and a lease carrying it parses, so a client can tell
-        // this relay from one that rejects the member. Mutation: drop the
-        // name → RED.
-        assert_eq!(PUSH_EXTENSIONS, ["buzz-push-v1", "buzz-push-skip-aware"]);
-        let lease = r#"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[],"skip_aware":true}"#;
+        // A v2 lease carrying `skip_aware`, as a client sends where the
+        // relay offers v2, parses.
+        let lease = r#"{"v":2,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[],"skip_aware":true}"#;
         let parsed = crate::handlers::push_lease::parse_plaintext(lease, 4096)
-            .expect("an advertised member parses");
+            .expect("an offered v2 lease parses");
         assert!(parsed.skip_aware);
     }
 

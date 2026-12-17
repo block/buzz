@@ -252,10 +252,23 @@ impl Room {
     }
 
     /// Whether the delivery worker's send-time check still lets `wake` out,
-    /// with the flag set to `enabled`.
+    /// with the mutes flag set to `enabled`.
     async fn sends(&self, wake: &buzz_db::push::ClaimedWake, enabled: bool) -> bool {
+        self.sends_with(wake, enabled, false).await
+    }
+
+    /// Whether the delivery worker's send-time check still lets `wake` out,
+    /// with the mutes and agents-only settings as given.
+    async fn sends_with(
+        &self,
+        wake: &buzz_db::push::ClaimedWake,
+        mutes: bool,
+        agents_only: bool,
+    ) -> bool {
         let mut state = (*self.state).clone();
-        Arc::make_mut(&mut state.config).push_v1_mutes_enabled = enabled;
+        let config = Arc::make_mut(&mut state.config);
+        config.push_v1_mutes_enabled = mutes;
+        config.push_skip_agents_only_enabled = agents_only;
         wake_authorized(&state, wake).await.expect("revalidate")
     }
 
@@ -665,6 +678,68 @@ async fn agents_only_messages_wake_only_whom_they_tag_when_enabled() {
     room.assert_wakes(&cases, Setting::AgentsOnly).await;
 }
 
+/// The agents-only rule turned on after the matcher queued a wake still holds
+/// it back at send time, by the matcher's own rule: an agents-only message
+/// goes quiet unless it tags the reader, and an agents-only thread title goes
+/// quiet even though it tags them. With mutes off, a mute the reader set
+/// holds nothing back. Mutations: drop the agents-only rule from the
+/// send-time check → RED (the plain agents-only wake sends); drop its title
+/// rule → RED (the title sends); drop its mention exemption → RED (the
+/// tagged agents-only wake is held back); read the mute with mutes off → RED
+/// (the muted channel's message is held back).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn agents_only_turned_on_after_matching_holds_back_queued_wakes() {
+    let room = Room::new().await;
+    let open = room.open;
+    let title = room.message_with(
+        open,
+        [
+            Tag::parse(["audience", "agents"]).unwrap(),
+            Tag::parse(["thread-title", "1"]).unwrap(),
+            Tag::public_key(room.reader.public_key()),
+        ],
+    );
+    // (label, message, its channel, sends once the setting is on)
+    let cases = [
+        ("plain", room.message(open, None, false), open, true),
+        ("agents-only", room.agents_only(open, false), open, false),
+        (
+            "agents-only, tags me",
+            room.agents_only(open, true),
+            open,
+            true,
+        ),
+        ("agents-only title, tags me", title, open, false),
+        (
+            "muted channel, mutes off",
+            room.message(room.muted, None, false),
+            room.muted,
+            true,
+        ),
+    ];
+    for (_, event, _, _) in &cases {
+        room.ingest(event.clone()).await;
+    }
+    room.mute(room.muted, None).await;
+    let events: Vec<&nostr::Event> = cases.iter().map(|(_, event, _, _)| event).collect();
+    let matched = room.wakes(&room.batch(&events).await, false, false).await;
+    let mut sent = Vec::new();
+    for (label, event, channel, _) in &cases {
+        let wake = room.queued_wake(event, *channel);
+        sent.push((*label, room.sends_with(&wake, false, true).await));
+    }
+    let expected: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(label, _, _, sends)| (*label, *sends))
+        .collect();
+    assert_eq!(
+        (matched, sent),
+        (vec![true; cases.len()], expected),
+        "matched with the setting off, then sent with it on"
+    );
+}
+
 /// Both skips apply only to a lease that says it can take them (NIP-PL
 /// `skip_aware`), at match time and at send time. With both settings on and
 /// the same mute, a skip-aware lease loses the muted message and the
@@ -737,5 +812,51 @@ async fn an_older_relays_renewal_makes_the_lease_wake_for_everything_again() {
         (before, after),
         (vec![false], vec![true]),
         "opted in, then after an older relay's renewal"
+    );
+}
+
+/// A wake whose claim ran out while the worker held it (the send-time checks
+/// took too long) is still owed: the worker leaves it rather than failing it,
+/// and the next claim takes it under the same id. Mutation: fail the wake on
+/// an expired claim → RED (the next claim finds nothing).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_wake_whose_claim_ran_out_is_left_for_the_next_claim() {
+    let room = Room::new().await;
+    let event = room.message(room.open, None, false);
+    room.ingest(event.clone()).await;
+    sqlx::query(
+        "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
+             lease_generation, endpoint_hash, event_id, class, expires_at) \
+         VALUES ($1, $2, 'phone', 1, $3, $4, 'default', $5)",
+    )
+    .bind(room.community.as_uuid())
+    .bind(room.reader.public_key().to_bytes().as_slice())
+    .bind([42u8; 32].as_slice())
+    .bind(event.id.as_bytes().as_slice())
+    .bind(i64::MAX / 2)
+    .execute(room.state.db.pool())
+    .await
+    .expect("queue wake");
+    let claim = |until| {
+        room.state
+            .db
+            .claim_due_push_wakes(Scope::Community(room.community), 10, until)
+    };
+    let held = claim(chrono::Utc::now() - chrono::TimeDelta::seconds(1))
+        .await
+        .expect("claim");
+    let ids: Vec<Uuid> = held.iter().map(|wake| wake.id).collect();
+    for wake in held {
+        deliver_one(&room.state, &reqwest::Client::new(), wake).await;
+    }
+    let next = claim(chrono::Utc::now() + chrono::TimeDelta::seconds(60))
+        .await
+        .expect("claim");
+    let next: Vec<Uuid> = next.iter().map(|wake| wake.id).collect();
+    assert_eq!(
+        (ids.len(), next),
+        (1, ids),
+        "the next claim takes the same wake"
     );
 }

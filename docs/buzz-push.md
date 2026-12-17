@@ -7,10 +7,13 @@ stable specification after validating the design through launch and use.
 - Relays advertise `buzz-push-v1`, never `nip-pl`. Updated clients require it.
 - Compatible changes keep the capability name. Incompatible behavior that
   clients must distinguish gets a new version.
-- A relay that accepts the NIP-PL `skip_aware` lease member also lists
-  `buzz-push-skip-aware`; a client sends the member only where it is listed.
-  It is an extension name, not a push-descriptor member, because shipped
-  mobile builds reject a descriptor with a member they don't know.
+- A relay lists `buzz-push-lease-v2` only while
+  `BUZZ_PUSH_LEASE_V2_ADVERTISED=true` (off by default; turn it on once every
+  node behind the origin accepts v2). A client sends a NIP-PL v2 lease, the
+  only version with the optional `skip_aware` member, only where it is listed,
+  and retries once as v1 if a node rejects it. It is an extension name, not a
+  push-descriptor member, because shipped mobile builds reject a descriptor
+  with a member they don't know.
 - Each gateway serves one server-configured Apple application and APNs transport.
   Enrollment, transcripts, grants, leases and discovery have no application-profile
   selector. The relay advertises transport classes in `class_support`.

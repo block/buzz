@@ -15,26 +15,67 @@ enum Verdict {
     Defer,
 }
 
+/// What suppression reads from a message's tags, scanned once per message
+/// and shared by every lease it matched, at match time and at send time.
+#[derive(Debug, Default)]
+pub(super) struct MessageFacts {
+    /// Agents-only: it earns no person's attention.
+    agents_only: bool,
+    /// It claims to be a thread title (NIP-TT).
+    title: bool,
+    /// The pubkeys it tags, lowercased, by the mention index's rule.
+    tagged: HashSet<String>,
+}
+
+impl MessageFacts {
+    pub(super) fn of(event: &nostr::Event) -> Self {
+        Self {
+            agents_only: !buzz_core::attention::earns_attention(event),
+            title: is_thread_title(event),
+            tagged: tagged_readers(event),
+        }
+    }
+
+    /// The verdict the message's tags settle without read state, or `None`
+    /// when only the reader's read state can. An agents-only thread title
+    /// (NIP-TT) stays quiet when the agents-only rule is on, even for someone
+    /// it tags. Otherwise a message that tags the reader always wakes, as a
+    /// mention gets through a mute in the activity list; else an agents-only
+    /// message is quiet with that rule on.
+    fn tag_verdict(&self, skip_agents_only: bool, reader_hex: &str) -> Option<Verdict> {
+        let agents_only = skip_agents_only && self.agents_only;
+        if agents_only && self.title {
+            return Some(Verdict::Quiet("agents_only_title"));
+        }
+        if self.tagged.contains(reader_hex) {
+            return Some(Verdict::Wake);
+        }
+        agents_only.then_some(Verdict::Quiet("agents_only"))
+    }
+}
+
 impl MatchContext {
-    /// Suppression after matching, from the lease author's own state. An
-    /// agents-only thread title (NIP-TT) stays quiet when the agents-only
-    /// rule is on, even for someone it tags. Otherwise a message that tags
-    /// them always wakes, as a mention gets through a mute in the activity
-    /// list, and needs no read state; else it is quiet when agents-only with
-    /// that rule on, or as [`Self::read_verdict`] says.
-    fn verdict(&self, event: &buzz_core::StoredEvent, author: &[u8], author_hex: &str) -> Verdict {
-        let agents_only =
-            self.skip_agents_only && !buzz_core::attention::earns_attention(&event.event);
-        if agents_only && is_thread_title(&event.event) {
-            return Verdict::Quiet("agents_only_title");
+    /// The tags `event` brings to suppression, scanned only when a lease in
+    /// the batch is skip-aware, since no other lease reads them.
+    pub(super) fn message_facts(&self, event: &nostr::Event) -> MessageFacts {
+        if self.skip_aware.is_empty() {
+            return MessageFacts::default();
         }
-        if tags_reader(&event.event, author_hex) {
-            return Verdict::Wake;
-        }
-        if agents_only {
-            return Verdict::Quiet("agents_only");
-        }
-        self.read_verdict(event, author)
+        MessageFacts::of(event)
+    }
+
+    /// Suppression after matching, from the lease author's own state: what
+    /// the message's tags settle ([`MessageFacts::tag_verdict`]), else what
+    /// [`Self::read_verdict`] says.
+    fn verdict(
+        &self,
+        facts: &MessageFacts,
+        event: &buzz_core::StoredEvent,
+        author: &[u8],
+    ) -> Verdict {
+        facts
+            .tag_verdict(self.skip_agents_only, &hex::encode(author))
+            .unwrap_or_else(|| self.read_verdict(event, author))
     }
 
     /// What the lease author's `/buzz/v1` read state says: quiet when every
@@ -55,11 +96,15 @@ impl MatchContext {
         }
     }
 
-    /// The filter matches `wakes` for `event` that its lease authors' own
-    /// state lets through, and whether any verdict was deferred.
+    /// The filter matches `wakes` for `job` that its lease authors' own
+    /// state lets through, and whether any verdict was deferred. On the job's
+    /// last attempt a deferred verdict wakes instead: the job won't be tried
+    /// again, and an extra wake costs less than a lost one, as for a lease
+    /// that never opted in.
     pub(super) fn suppress(
         &self,
-        event: &buzz_core::StoredEvent,
+        facts: &MessageFacts,
+        job: &buzz_db::push::BatchedMatch,
         wakes: Vec<buzz_db::push::WakeRequest>,
     ) -> JobMatch {
         if self.suppresses_nothing() {
@@ -68,14 +113,19 @@ impl MatchContext {
                 deferred: false,
             };
         }
+        let last_try = job.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS;
         let mut kept = JobMatch::default();
         for wake in wakes {
             if !self.lease_is_skip_aware(&wake) {
                 kept.wakes.push(wake);
                 continue;
             }
-            match self.verdict(event, &wake.author, &hex::encode(&wake.author)) {
+            match self.verdict(facts, &job.event, &wake.author) {
                 Verdict::Wake => kept.wakes.push(wake),
+                Verdict::Defer if last_try => {
+                    metrics::counter!("buzz_push_deferred_woken_total").increment(1);
+                    kept.wakes.push(wake);
+                }
                 Verdict::Quiet(reason) => {
                     metrics::counter!("buzz_push_quiet_total", "reason" => reason).increment(1);
                 }
@@ -115,22 +165,28 @@ impl MatchContext {
     pub(super) fn read_state_probes(
         &self,
         batch: &buzz_db::push::ClaimedMatchBatch,
+        facts: &[MessageFacts],
         matches: &[anyhow::Result<Vec<buzz_db::push::WakeRequest>>],
     ) -> Vec<buzz_db::push::ReadStateProbe> {
         let mut probes: Vec<buzz_db::push::ReadStateProbe> = batch
             .jobs
             .iter()
+            .zip(facts)
             .zip(matches)
-            .filter_map(|(job, matched)| {
-                Some((&job.event, job.event.channel_id?, matched.as_ref().ok()?))
+            .filter_map(|((job, facts), matched)| {
+                Some((
+                    &job.event,
+                    facts,
+                    job.event.channel_id?,
+                    matched.as_ref().ok()?,
+                ))
             })
-            .flat_map(|(event, channel_id, wakes)| {
+            .flat_map(|(event, facts, channel_id, wakes)| {
                 wakes
                     .iter()
-                    .filter(|wake| {
+                    .filter(move |wake| {
                         self.lease_is_skip_aware(wake)
-                            && self.verdict(event, &wake.author, &hex::encode(&wake.author))
-                                == Verdict::Defer
+                            && self.verdict(facts, event, &wake.author) == Verdict::Defer
                     })
                     .map(move |wake| buzz_db::push::ReadStateProbe {
                         channel_id,
@@ -156,7 +212,8 @@ pub(super) struct JobMatch {
 /// Every job's match, filters first. Each job's leases are matched by their
 /// filters, then the `/buzz/v1` read state is loaded once for the batch, only
 /// for the matched lease authors whose verdict needs it, and then each job's
-/// matches go through [`MatchContext::suppress`].
+/// matches go through [`MatchContext::suppress`]. Each message's tags are
+/// scanned once ([`MessageFacts`]) for both steps.
 pub(super) async fn match_batch(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
@@ -167,15 +224,21 @@ pub(super) async fn match_batch(
         .iter()
         .map(|job| match_job(job, context))
         .collect();
+    let facts: Vec<MessageFacts> = batch
+        .jobs
+        .iter()
+        .map(|job| context.message_facts(&job.event.event))
+        .collect();
     if context.read_state.is_none() {
-        let probes = context.read_state_probes(batch, &matches);
+        let probes = context.read_state_probes(batch, &facts, &matches);
         context.read_state = load_read_state(state, batch.community, &probes).await;
     }
     batch
         .jobs
         .iter()
+        .zip(&facts)
         .zip(matches)
-        .map(|(job, matched)| matched.map(|wakes| context.suppress(&job.event, wakes)))
+        .map(|((job, facts), matched)| matched.map(|wakes| context.suppress(facts, job, wakes)))
         .collect()
 }
 
@@ -205,19 +268,21 @@ pub(super) async fn load_read_state(
         .ok()
 }
 
-/// Whether `event` tags `reader_hex` (lowercase) by the mention index's rule:
-/// a `p` tag naming them in any case, not workflow owner attribution. This is
-/// the exemption from suppression, so a message the mention feed lists for
+/// The pubkeys `event` tags by the mention index's rule, lowercased: a `p`
+/// tag naming them in any case, not workflow owner attribution. A tagged
+/// reader is exempt from suppression, so a message the mention feed lists for
 /// them is never held back.
-pub(super) fn tags_reader(event: &nostr::Event, reader_hex: &str) -> bool {
-    event.tags.iter().any(|tag| {
-        let parts = tag.as_slice();
-        parts.first().is_some_and(|name| name == "p")
-            && parts
-                .get(1)
-                .is_some_and(|pubkey| pubkey.eq_ignore_ascii_case(reader_hex))
-            && !is_workflow_owner_attribution(event, tag)
-    })
+fn tagged_readers(event: &nostr::Event) -> HashSet<String> {
+    event
+        .tags
+        .iter()
+        .filter(|tag| {
+            tag.as_slice().first().is_some_and(|name| name == "p")
+                && !is_workflow_owner_attribution(event, tag)
+        })
+        .filter_map(|tag| tag.as_slice().get(1))
+        .map(|pubkey| pubkey.to_ascii_lowercase())
+        .collect()
 }
 
 /// Whether `event` claims to be a thread title (NIP-TT): a top-level kind 9
@@ -241,25 +306,31 @@ pub(super) fn is_thread_title(event: &nostr::Event) -> bool {
     event.kind.as_u16() == 9 && one_claim && !replies
 }
 
-/// Send-time counterpart of the matcher's mute rule, so a mute or unfollow
-/// set after the wake was queued still holds it back. Mute state changes no
-/// lease generation, so lease revalidation cannot catch it. Like the matcher,
-/// it applies only to a skip-aware lease's wake (the generation fence makes
-/// it the lease that matched). The message is read first: a mention gets
-/// through with no read-state query, and a message no longer stored sends
-/// nothing. A failed read is an error, so the wake retries.
-pub(super) async fn wake_muted_since_match(
+/// Send-time counterpart of the matcher's suppression, so a mute, unfollow
+/// or setting turned on after the wake was queued still holds it back: mute
+/// state and settings change no lease generation, so lease revalidation
+/// cannot catch them. Like the matcher, it applies only to a skip-aware
+/// lease's wake (the generation fence makes it the lease that matched), and
+/// it reads `stored`, the message the channel rule already loaded. Its tags
+/// settle a mention, an agents-only message or title with no read-state
+/// query; only the rest reads the lease author's read state.
+pub(super) async fn wake_quiet_since_match(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
     channel: uuid::Uuid,
+    stored: &buzz_core::StoredEvent,
 ) -> buzz_db::Result<bool> {
-    if !state.config.push_v1_mutes_enabled || !wake.skip_aware {
+    if !send_suppression_applies(state, wake) {
         return Ok(false);
     }
-    match wake_tags_author(state, wake, channel).await? {
-        Some(true) => return Ok(false),
-        None => return Ok(true),
-        Some(false) => {}
+    let mutes = state.config.push_v1_mutes_enabled;
+    let agents_only = state.config.push_skip_agents_only_enabled;
+    let facts = MessageFacts::of(&stored.event);
+    match facts.tag_verdict(agents_only, &hex::encode(&wake.author)) {
+        Some(Verdict::Quiet(_)) => return Ok(true),
+        Some(_) => return Ok(false),
+        None if !mutes => return Ok(false),
+        None => {}
     }
     let read_state = state
         .db
@@ -275,17 +346,13 @@ pub(super) async fn wake_muted_since_match(
     Ok(read_state.quiet_for(Some(channel), &wake.event_id, &wake.author))
 }
 
-/// Whether the wake's stored message tags its lease author, or `None` when the
-/// message is no longer stored.
-pub(super) async fn wake_tags_author(
+/// Whether [`wake_quiet_since_match`] can hold `wake` back: its lease is
+/// skip-aware and either skip is on.
+pub(super) fn send_suppression_applies(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
-    channel: uuid::Uuid,
-) -> buzz_db::Result<Option<bool>> {
-    let author_hex = hex::encode(&wake.author);
-    Ok(state
-        .db
-        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
-        .await?
-        .map(|stored| tags_reader(&stored.event, &author_hex)))
+) -> bool {
+    let either_skip_on =
+        state.config.push_v1_mutes_enabled || state.config.push_skip_agents_only_enabled;
+    wake.skip_aware && either_skip_on
 }

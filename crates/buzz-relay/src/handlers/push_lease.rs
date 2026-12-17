@@ -20,12 +20,14 @@ pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 45_001, 45_003];
 /// NIP-PL addressable push-lease event kind.
 pub const KIND_PUSH_LEASE: u32 = 30_350;
 
-/// The NIP-11 `supported_extensions` name that says this relay accepts
-/// [`LeasePlaintext::skip_aware`]. A relay built before it rejects a lease
-/// that carries the member, so a client sends it only where this is listed.
-/// It is a name rather than a push-descriptor member because shipped phones
-/// reject a descriptor with a member they don't know.
-pub const SKIP_AWARE_EXTENSION: &str = "buzz-push-skip-aware";
+/// The NIP-11 `supported_extensions` name that offers lease plaintext v2,
+/// which adds [`LeasePlaintext::skip_aware`]. Every relay of this build
+/// accepts v2, but one built before it rejects a v2 lease, so the name is
+/// listed only once an operator says every relay node behind the origin
+/// accepts it (`BUZZ_PUSH_LEASE_V2_ADVERTISED`), and a client sends v2 only
+/// where it is listed. It is a name rather than a push-descriptor member
+/// because shipped phones reject a descriptor with a member they don't know.
+pub const LEASE_V2_EXTENSION: &str = "buzz-push-lease-v2";
 /// Largest integer represented exactly by interoperable JSON number implementations.
 pub const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
 
@@ -46,7 +48,7 @@ pub struct LeasePlaintext {
     pub transport: Option<String>,
     pub endpoint: Option<String>,
     pub subscriptions: Option<Vec<Subscription>>,
-    /// Optional on an active lease: the installation presents a wake only
+    /// Optional on an active v2 lease: the installation presents a wake only
     /// from what the executor would itself wake it for, so the executor may
     /// skip messages from the lease author's own relay-local state (muted or
     /// unfollowed scopes, agents-only messages). Absent means false, and the
@@ -184,7 +186,10 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
     } else {
         &["v", "origin", "generation", "active"]
     };
-    let optional: &[&str] = if active { &["skip_aware"] } else { &[] };
+    // v1 stays exactly as it shipped; only an active v2 lease may carry
+    // `skip_aware`.
+    let v2 = object.get("v").and_then(Value::as_u64) == Some(2);
+    let optional: &[&str] = if active && v2 { &["skip_aware"] } else { &[] };
     if let Some(key) = required.iter().find(|key| !object.contains_key(**key)) {
         return Err(format!("missing {key}"));
     }
@@ -197,9 +202,9 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
     serde_json::from_value(value).map_err(|e| format!("invalid lease schema: {e}"))
 }
 
-/// Validate a parsed v1 plaintext against the server-resolved descriptor policy.
+/// Validate a parsed v1 or v2 plaintext against the server-resolved descriptor policy.
 pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Result<(), String> {
-    if body.v != 1 {
+    if !matches!(body.v, 1 | 2) {
         return Err("unsupported version".into());
     }
     if body.generation == 0 || body.generation > MAX_SAFE_JSON_INTEGER {
@@ -646,38 +651,55 @@ mod tests {
         );
     }
 
-    /// An active lease may say it is skip-aware (NIP-PL `skip_aware`); a
-    /// lease without the member, as every older phone sends, parses as
-    /// before and is not skip-aware. An inactive lease keeps its minimal
-    /// schema, and the member must be a boolean. Mutations: drop the member
-    /// from the optional list → RED (the skip-aware lease is rejected); allow
-    /// it on an inactive lease → RED; default it to true → RED (the older
-    /// lease reads skip-aware).
+    /// An active v2 lease may say it is skip-aware (NIP-PL `skip_aware`);
+    /// v1 stays exactly as it shipped and rejects the member, and a lease
+    /// without it parses as before and is not skip-aware. An inactive lease
+    /// keeps its minimal schema, the member must be a boolean, and no other
+    /// version is accepted. Mutations: let v1 carry the member → RED; drop it
+    /// from v2's optional list → RED; allow it on an inactive lease → RED;
+    /// default it to true → RED; accept any version → RED.
     #[test]
-    fn active_leases_may_say_they_are_skip_aware() {
-        let lease = |extra: &str| {
+    fn active_v2_leases_may_say_they_are_skip_aware() {
+        let lease = |v: u8, extra: &str| {
             format!(
-                r##"{{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[]{extra}}}"##
+                r##"{{"v":{v},"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[]{extra}}}"##
             )
         };
         let skip_aware = |body: &str| parse_plaintext(body, 4096).map(|lease| lease.skip_aware);
-        assert_eq!(skip_aware(&lease("")), Ok(false), "older lease");
-        assert_eq!(skip_aware(&lease(r#","skip_aware":true"#)), Ok(true));
-        assert_eq!(skip_aware(&lease(r#","skip_aware":false"#)), Ok(false));
+        assert_eq!(skip_aware(&lease(1, "")), Ok(false), "v1 lease");
+        assert_eq!(skip_aware(&lease(2, "")), Ok(false), "v2 lease without it");
+        assert_eq!(skip_aware(&lease(2, r#","skip_aware":true"#)), Ok(true));
+        assert_eq!(skip_aware(&lease(2, r#","skip_aware":false"#)), Ok(false));
+        assert_eq!(
+            skip_aware(&lease(1, r#","skip_aware":true"#)),
+            Err("unknown field: skip_aware".to_string()),
+            "v1 is unchanged"
+        );
         assert!(
-            skip_aware(&lease(r#","skip_aware":"yes""#))
+            skip_aware(&lease(2, r#","skip_aware":"yes""#))
                 .unwrap_err()
                 .starts_with("invalid lease schema"),
             "a non-boolean is rejected"
         );
         assert_eq!(
             parse_plaintext(
-                r##"{"v":1,"origin":"o","generation":1,"active":false,"skip_aware":true}"##,
+                r##"{"v":2,"origin":"o","generation":1,"active":false,"skip_aware":true}"##,
                 1024,
             )
             .unwrap_err(),
             "unknown field: skip_aware"
         );
+        let version = |v: u8| {
+            let body = parse_plaintext(
+                &format!(r##"{{"v":{v},"origin":"o","generation":1,"active":false}}"##),
+                1024,
+            )
+            .expect("inactive lease parses");
+            validate_plaintext(&body, &limits())
+        };
+        assert_eq!(version(1), Ok(()));
+        assert_eq!(version(2), Ok(()));
+        assert_eq!(version(3), Err("unsupported version".to_string()));
     }
 
     #[test]

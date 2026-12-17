@@ -11,7 +11,26 @@ fn job_match(
     job: &buzz_db::push::BatchedMatch,
     context: &MatchContext,
 ) -> anyhow::Result<JobMatch> {
-    Ok(context.suppress(&job.event, match_job(job, context)?))
+    let facts = context.message_facts(&job.event.event);
+    Ok(context.suppress(&facts, job, match_job(job, context)?))
+}
+
+/// The probes [`match_batch`] would load for `batch` with `context`.
+fn probes_for(
+    context: &MatchContext,
+    batch: &buzz_db::push::ClaimedMatchBatch,
+) -> Vec<buzz_db::push::ReadStateProbe> {
+    let matches: Vec<_> = batch
+        .jobs
+        .iter()
+        .map(|job| match_job(job, context))
+        .collect();
+    let facts: Vec<_> = batch
+        .jobs
+        .iter()
+        .map(|job| context.message_facts(&job.event.event))
+        .collect();
+    context.read_state_probes(batch, &facts, &matches)
 }
 
 /// With `skip_agents_only`, an agents-only message wakes only a lease
@@ -19,7 +38,8 @@ fn job_match(
 /// off, wakes as before. Mutations: drop the rule → RED (plain
 /// agents-only wakes); drop its mention exemption → RED (tagged
 /// agents-only stays quiet); apply it to every message → RED (plain
-/// message stays quiet).
+/// message stays quiet); count workflow owner attribution as a mention →
+/// RED (the owner's agents-only workflow message wakes).
 #[test]
 fn agents_only_messages_wake_only_whom_they_tag() {
     let reader = nostr::Keys::generate();
@@ -35,12 +55,19 @@ fn agents_only_messages_wake_only_whom_they_tag() {
     };
     let agents: &[&str] = &["audience", "agents"];
     let mention: &[&str] = &["p", &me];
+    let owner: &[&str] = &["p", &me, "", "owner"];
+    let workflow: &[&str] = &["buzz:workflow", "true"];
     // (label, tags, wakes with the rule on)
-    let cases: [(&str, &[&[&str]], bool); 4] = [
+    let cases: [(&str, &[&[&str]], bool); 5] = [
         ("plain", &[], true),
         ("for everyone", &[&["audience", "details"]], true),
         ("agents-only", &[agents], false),
         ("agents-only, tags me", &[agents, mention], true),
+        (
+            "agents-only workflow, I own it",
+            &[agents, workflow, owner],
+            false,
+        ),
     ];
     for skip in [true, false] {
         let woken: Vec<(&str, bool)> = cases
@@ -175,10 +202,7 @@ fn skips_apply_only_to_leases_that_say_they_can_take_them() {
         claim_id: uuid::Uuid::nil(),
         jobs: vec![job.clone()],
     };
-    let probes = |context: &MatchContext| {
-        let matches = vec![match_job(&job, context)];
-        context.read_state_probes(&batch, &matches).len()
-    };
+    let probes = |context: &MatchContext| probes_for(context, &batch).len();
     assert_eq!(
         [probes(&failed), probes(&with_tablet(None, false))],
         [1, 0],
@@ -260,7 +284,9 @@ fn suppression_is_bypassed_only_when_nothing_can_be_held_back() {
 /// wakes; only an untagged channel match defers. Mutations: check the read
 /// state before mentions → RED (the mention defers); treat a missing read
 /// state as awake → RED (the plain match wakes); as quiet → RED (it is
-/// dropped, not deferred); defer outside a channel → RED.
+/// dropped, not deferred); defer outside a channel → RED. On the job's last
+/// attempt the plain match wakes instead of deferring. Mutation: keep
+/// deferring on the last attempt → RED (the last try drops it).
 #[test]
 fn without_read_state_only_untagged_matches_defer() {
     let reader = nostr::Keys::generate();
@@ -284,6 +310,14 @@ fn without_read_state_only_untagged_matches_defer() {
         (!matched.wakes.is_empty(), matched.deferred),
         (true, false),
         "outside a channel"
+    );
+    let mut last_try = channel_job(channel, &[]);
+    last_try.attempt = buzz_db::push::MAX_MATCH_ATTEMPTS;
+    let matched = job_match(&last_try, &context).unwrap();
+    assert_eq!(
+        (!matched.wakes.is_empty(), matched.deferred),
+        (true, false),
+        "plain, on the last attempt"
     );
 }
 
@@ -372,13 +406,8 @@ fn read_state_is_probed_only_for_matches_that_wait_on_it() {
             channel_job(channel, &[&["audience", "agents"]]),
         ],
     };
-    let matches: Vec<_> = batch
-        .jobs
-        .iter()
-        .map(|job| match_job(job, &context))
-        .collect();
     assert_eq!(
-        context.read_state_probes(&batch, &matches),
+        probes_for(&context, &batch),
         [buzz_db::push::ReadStateProbe {
             channel_id: channel,
             event_id: plain.event.event.id.as_bytes().to_vec(),

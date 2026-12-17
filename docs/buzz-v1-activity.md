@@ -594,8 +594,8 @@ that moment can still go quiet. Following adds nothing a lease would not
 already wake. Messages outside a channel are unchanged. If the relay cannot
 read this state when it matches, a message that tags the person still wakes
 them and the rest waits for a retry. A match is tried a bounded number of
-times, so if the state stays unreadable past the last try, the untagged pushes
-it held back are dropped. A wake is tied to the lease generation it matched
+times, and if the state is still unreadable on the last try, the pushes it
+held back go out as if nothing were muted. A wake is tied to the lease generation it matched
 under, so a phone that renews its lease while such a match waits for its retry
 can get that message's push twice, or not at all.
 
@@ -628,25 +628,36 @@ tags, as NIP-TT says it never notifies.
 
 #### Older phones and deploy order
 
-Both settings apply only to a lease that carries the NIP-PL member
-`skip_aware: true`, when the relay matches and again when it sends. A phone
-sets it only once it shows just the message that woke it. A wake carries no
-event id (NIP-PL), and a phone that answers one by showing the newest message
-its lease matches can show a newer skipped message and never show the one
-that woke it. A lease without it, as every older phone sends, gets every push
-it got before, with either setting on.
+Both settings apply only to a NIP-PL v2 lease that carries `skip_aware: true`,
+when the relay matches and again when it sends. A phone sets it only once it
+shows just the message that woke it. A wake carries no event id (NIP-PL), and a
+phone that answers one by showing the newest message its lease matches can show
+a newer skipped message and never show the one that woke it. A v1 lease, as
+every older phone sends, gets every push it got before, with either setting on.
+v1 is unchanged: a v1 lease that carries `skip_aware` is rejected as an unknown
+field, as before.
 
-A relay built before `skip_aware` rejects a lease that carries it as an
-unknown field, and that phone then gets no pushes from that relay. A relay
-that accepts it lists `buzz-push-skip-aware` in NIP-11 `supported_extensions`
-beside `buzz-push-v1`, and a phone sends it only to a relay that lists it, so
-a relay that was never upgraded keeps working with new phones. During a
-rolling upgrade a phone can read an upgraded node's document and then reach an
-older node, which rejects the lease, so keep that window short. The relay stores
-the lease generation that opted in, and the opt-in counts only while that is
-still the lease's generation. A lease renewed without the field, by a phone
-that stopped sending it or through a node on an older build, wakes for
+A relay built before v2 rejects a v2 lease (`unsupported version`, or `unknown
+field` for `skip_aware`), and that phone would then get no pushes from it. So
+the relay lists `buzz-push-lease-v2` in NIP-11 `supported_extensions`, beside
+`buzz-push-v1`, only while `BUZZ_PUSH_LEASE_V2_ADVERTISED=true`, which is off by
+default. A phone sends v2 only to a relay that lists it. Turn the setting on
+only once every relay node behind the origin runs a build that accepts v2, so a
+phone that reads the document never reaches a node that rejects the lease. If a
+node rejects a v2 lease anyway, renewals included, the phone drops what it
+cached and sends that lease once more as v1.
+
+The relay stores the lease generation that opted in, and the opt-in counts only
+while that is still the lease's generation. A lease renewed as v1, by a phone
+that stopped sending v2 or through a node on an older build, wakes for
 everything again.
+
+To roll back to a build without this change, turn
+`BUZZ_PUSH_LEASE_V2_ADVERTISED` off first, then leave the
+`push_leases.skip_aware_generation` column in place and start the older build
+with `BUZZ_AUTO_MIGRATE=false`. That includes any older pod that restarts while
+the rollout is still in progress: with automatic migration on, an older build
+refuses to start on a database with a migration it does not know.
 
 ## Moving over from NIP-RS
 
