@@ -10,6 +10,7 @@ pub(crate) mod access;
 /// Live mention subscriptions: opt-in marker, request validation, NIP-11 descriptor.
 pub mod addressed;
 mod admission;
+mod audit_worker;
 mod build_info;
 #[cfg(test)]
 mod clippy_ban_witness;
