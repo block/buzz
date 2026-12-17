@@ -451,6 +451,15 @@ mod tests {
     }
 
     #[test]
+    fn build_advertises_nip45() {
+        let info = RelayInfo::build(None, None, false, DEFAULT_MAX_FRAME_BYTES, None, None, None);
+        assert!(
+            info.supported_nips.contains(&45),
+            "RelayInfo::build must advertise NIP-45 (COUNT)"
+        );
+    }
+
+    #[test]
     fn supported_nips_includes_nip56() {
         assert!(
             SUPPORTED_NIPS.contains(&56),
