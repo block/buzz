@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunCause;
+use buzz_db::Scope;
 
 use crate::AgentMentions;
 use evalexpr::HashMapContext;
@@ -635,7 +636,7 @@ pub async fn dispatch_action(
                     // load the wrong row and drive a side effect under it.
                     let wf_run = engine
                         .db
-                        .get_workflow_run(community_id, run_id)
+                        .get_workflow_run(Scope::Community(community_id), run_id)
                         .await
                         .map_err(|e| {
                             WorkflowError::WebhookError(format!(
@@ -644,7 +645,7 @@ pub async fn dispatch_action(
                         })?;
                     let workflow = engine
                         .db
-                        .get_workflow(community_id, wf_run.workflow_id)
+                        .get_workflow(Scope::Community(community_id), wf_run.workflow_id)
                         .await
                         .map_err(|e| {
                             WorkflowError::WebhookError(format!(
@@ -743,14 +744,14 @@ pub async fn dispatch_action(
                 SendDm { to, text } => {
                     let run = engine
                         .db
-                        .get_workflow_run(community_id, run_id)
+                        .get_workflow_run(Scope::Community(community_id), run_id)
                         .await
                         .map_err(|e| WorkflowError::WebhookError(format!(
                             "SendDm: failed to load workflow run {run_id}: {e}"
                         )))?;
                     let workflow = engine
                         .db
-                        .get_workflow(community_id, run.workflow_id)
+                        .get_workflow(Scope::Community(community_id), run.workflow_id)
                         .await
                         .map_err(|e| WorkflowError::WebhookError(format!(
                             "SendDm: failed to load workflow {}: {e}", run.workflow_id
@@ -852,7 +853,9 @@ pub async fn dispatch_action(
 
                     #[cfg(feature = "reqwest")]
                     {
-                        let result = call_webhook_impl(url, method_str, headers, body).await?;
+                        let result = call_webhook_impl(
+                            url, method_str, headers, body, engine.config.allow_http_webhooks,
+                        ).await?;
                         Ok(StepResult::Completed(result))
                     }
 
@@ -1021,24 +1024,43 @@ async fn check_ssrf(host: &str, port: u16) -> Result<std::net::IpAddr, WorkflowE
 const WEBHOOK_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[cfg(feature = "reqwest")]
-async fn call_webhook_impl(
+async fn prepare_webhook_request(
     url: &str,
     method: &str,
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &Option<String>,
-) -> Result<JsonValue, WorkflowError> {
-    use reqwest::Client;
+    allow_http: bool,
+) -> Result<reqwest::RequestBuilder, WorkflowError> {
     use std::time::Duration;
 
     let parsed_url = reqwest::Url::parse(url)
         .map_err(|e| WorkflowError::WebhookError(format!("invalid URL: {e}")))?;
 
+    let default_port = match parsed_url.scheme() {
+        "https" => 443,
+        "http" if allow_http => 80,
+        _ => {
+            let schemes = if allow_http { "HTTP or HTTPS" } else { "HTTPS" };
+            return Err(WorkflowError::WebhookError(format!(
+                "webhook URL must use {schemes}"
+            )));
+        }
+    };
+    if let Some(headers) = headers {
+        for name in headers.keys() {
+            if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case(":authority") {
+                return Err(WorkflowError::WebhookError(format!(
+                    "webhook header '{name}' cannot override the destination"
+                )));
+            }
+        }
+    }
+
     let host = parsed_url
         .host_str()
         .ok_or_else(|| WorkflowError::WebhookError("URL has no host".into()))?;
 
-    // Default ports: 443 for https, 80 for http.
-    let port = parsed_url.port_or_known_default().unwrap_or(80);
+    let port = parsed_url.port().unwrap_or(default_port);
 
     let safe_ip = check_ssrf(host, port).await?;
 
@@ -1046,7 +1068,7 @@ async fn call_webhook_impl(
     // This disables connection pooling but is required for SSRF safety: without
     // pinning, reqwest performs its own DNS resolution which could return a
     // different address than the one validated above (DNS rebinding TOCTOU).
-    let client = Client::builder()
+    let client = buzz_core::http::client_builder()
         .timeout(Duration::from_secs(10))
         // A system proxy would resolve the original hostname itself, bypassing
         // the validated and pinned address above.
@@ -1060,7 +1082,7 @@ async fn call_webhook_impl(
     let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;
 
-    let mut req = client.request(method_parsed, url);
+    let mut req = client.request(method_parsed, parsed_url);
 
     if let Some(hdrs) = headers {
         for (k, v) in hdrs {
@@ -1072,7 +1094,19 @@ async fn call_webhook_impl(
         req = req.body(b.clone());
     }
 
-    let resp = req
+    Ok(req)
+}
+
+#[cfg(feature = "reqwest")]
+async fn call_webhook_impl(
+    url: &str,
+    method: &str,
+    headers: &Option<std::collections::HashMap<String, String>>,
+    body: &Option<String>,
+    allow_http: bool,
+) -> Result<JsonValue, WorkflowError> {
+    let resp = prepare_webhook_request(url, method, headers, body, allow_http)
+        .await?
         .send()
         .await
         .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;
@@ -1118,7 +1152,7 @@ fn shared_http_client() -> &'static reqwest::Client {
     use std::sync::LazyLock;
     use std::time::Duration;
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
+        buzz_core::http::client_builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("HTTP client build must succeed")
@@ -1228,7 +1262,7 @@ pub async fn execute_run(
     engine
         .db
         .update_workflow_run(
-            community_id,
+            Scope::Community(community_id),
             run_id,
             buzz_db::workflow::RunStatus::Running,
             0,
@@ -1278,7 +1312,11 @@ pub async fn execute_from_step(
 
     // Mark run as Running now that we have a permit (resume from approval).
     // Preserve the existing execution trace from pre-approval steps.
-    let existing_trace = match engine.db.get_workflow_run(community_id, run_id).await {
+    let existing_trace = match engine
+        .db
+        .get_workflow_run(Scope::Community(community_id), run_id)
+        .await
+    {
         Ok(r) => r.execution_trace,
         Err(e) => {
             warn!(
@@ -1291,7 +1329,7 @@ pub async fn execute_from_step(
     engine
         .db
         .update_workflow_run(
-            community_id,
+            Scope::Community(community_id),
             run_id,
             buzz_db::workflow::RunStatus::Running,
             start_index as i32,
@@ -1474,6 +1512,99 @@ async fn execute_steps(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn webhook_rejects_disallowed_destinations_at_execution() {
+        for (allow_http, url, header, expected) in [
+            (
+                false,
+                "http://example.invalid",
+                None,
+                "webhook URL must use HTTPS",
+            ),
+            (
+                false,
+                "ftp://example.invalid",
+                None,
+                "webhook URL must use HTTPS",
+            ),
+            (
+                false,
+                "https://example.invalid",
+                Some("hOsT"),
+                "cannot override the destination",
+            ),
+            (
+                false,
+                "https://example.invalid",
+                Some(":AuThOrItY"),
+                "cannot override the destination",
+            ),
+            (false, "https://127.0.0.1", None, "SSRF blocked"),
+            (
+                true,
+                "ftp://example.invalid",
+                None,
+                "webhook URL must use HTTP or HTTPS",
+            ),
+            (true, "http://127.0.0.1", None, "SSRF blocked"),
+            (
+                true,
+                "http://example.invalid",
+                Some("Host"),
+                "cannot override the destination",
+            ),
+            (
+                true,
+                "http://example.invalid",
+                Some(":authority"),
+                "cannot override the destination",
+            ),
+        ] {
+            let headers =
+                header.map(|name| HashMap::from([(name.to_owned(), "unused".to_owned())]));
+            let err = call_webhook_impl(url, "POST", &headers, &None, allow_http)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn webhook_allows_public_http_when_enabled() {
+        let url = "http://1.1.1.1/notify";
+        let request = prepare_webhook_request(url, "POST", &None, &None, true)
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.url().as_str(), url);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn webhook_preserves_https_destination_credentials_and_body() {
+        // A public IP literal lets us build the actual outbound request without network I/O.
+        let url = "https://1.1.1.1:8443/notify";
+        let headers = HashMap::from([("Authorization".to_owned(), "Bearer example".to_owned())]);
+        let request =
+            prepare_webhook_request(url, "PUT", &Some(headers), &Some("ready".into()), false)
+                .await
+                .unwrap()
+                .build()
+                .unwrap();
+
+        assert_eq!(request.url().as_str(), url);
+        assert_eq!(request.method(), reqwest::Method::PUT);
+        assert_eq!(request.headers()["authorization"], "Bearer example");
+        assert!(!request.headers().contains_key("host"));
+        assert_eq!(
+            request.body().unwrap().as_bytes(),
+            Some(b"ready".as_slice())
+        );
+    }
 
     fn make_trigger() -> TriggerContext {
         TriggerContext {

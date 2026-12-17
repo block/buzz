@@ -75,7 +75,7 @@ async fn retry_exhaustion_propagates_the_last_error_after_three_attempts() {
         .to_string()
         .starts_with("test_worker database startup"));
     assert!(error.to_string().contains("3 attempt(s)"));
-    assert!(matches!(error.source, DbError::Sqlx(sqlx::Error::Io(_))));
+    assert!(matches!(error.source.driver(), Some(sqlx::Error::Io(_))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -91,8 +91,8 @@ async fn hung_initialization_is_bounded_to_97_seconds_including_backoff() {
     assert_eq!(attempts.get(), 3);
     assert_eq!(started.elapsed(), Duration::from_secs(97));
     assert!(matches!(
-        error.source,
-        DbError::Sqlx(sqlx::Error::PoolTimedOut)
+        error.source.driver(),
+        Some(sqlx::Error::PoolTimedOut)
     ));
 }
 
@@ -152,9 +152,9 @@ impl sqlx::error::DatabaseError for ServerError {
 
 #[test]
 fn classifier_table_covers_every_retry_and_class_arm() {
-    let io = |kind: ErrorKind| DbError::Sqlx(sqlx::Error::Io(kind.into()));
+    let io = |kind: ErrorKind| DbError::from(sqlx::Error::Io(kind.into()));
     let cases: Vec<(DbError, bool, &str)> = vec![
-        (DbError::Sqlx(sqlx::Error::PoolTimedOut), true, "timeout"),
+        (DbError::from(sqlx::Error::PoolTimedOut), true, "timeout"),
         (io(ErrorKind::ConnectionReset), true, "io"),
         (io(ErrorKind::ConnectionRefused), true, "io"),
         (io(ErrorKind::ConnectionAborted), true, "io"),
@@ -166,33 +166,33 @@ fn classifier_table_covers_every_retry_and_class_arm() {
         (io(ErrorKind::PermissionDenied), false, "io"),
         (io(ErrorKind::NotFound), false, "io"),
         (io(ErrorKind::Unsupported), false, "io"),
-        (DbError::Sqlx(sqlx::Error::Tls("x".into())), false, "tls"),
+        (DbError::from(sqlx::Error::Tls("x".into())), false, "tls"),
         (
-            DbError::Sqlx(sqlx::Error::Configuration("x".into())),
+            DbError::from(sqlx::Error::Configuration("x".into())),
             false,
             "configuration",
         ),
         (
-            DbError::Sqlx(sqlx::Error::Protocol("x".into())),
+            DbError::from(sqlx::Error::Protocol("x".into())),
             false,
             "protocol",
         ),
         (
-            DbError::Sqlx(sqlx::Error::Database(Box::new(ServerError("28P01")))),
+            DbError::from(sqlx::Error::Database(Box::new(ServerError("28P01")))),
             false,
             "authentication",
         ),
         (
-            DbError::Sqlx(sqlx::Error::Database(Box::new(ServerError("28000")))),
+            DbError::from(sqlx::Error::Database(Box::new(ServerError("28000")))),
             false,
             "authentication",
         ),
         (
-            DbError::Sqlx(sqlx::Error::Database(Box::new(ServerError("53300")))),
+            DbError::from(sqlx::Error::Database(Box::new(ServerError("53300")))),
             false,
             "database",
         ),
-        (DbError::Sqlx(sqlx::Error::RowNotFound), false, "other"),
+        (DbError::from(sqlx::Error::RowNotFound), false, "other"),
     ];
     for (error, retry, class) in cases {
         assert_eq!(

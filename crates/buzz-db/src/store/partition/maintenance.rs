@@ -637,6 +637,7 @@ async fn attempt_change(
             return Ok(LockedAttempt::Refused(reason));
         }
     }
+    // scope-lint: fleet: partition maintenance locks a partitioned table and its counterparts for every community
     // Parent first, in the order writers lock: an insert takes the parent and
     // then the foreign-key counterparts its constraint check reads. Waiting on
     // a counterpart while holding the parent could deadlock with such a writer.
@@ -809,6 +810,7 @@ async fn configure_maintenance_transaction(connection: &mut PgConnection) -> Res
 }
 
 async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
+    // scope-lint: fleet: partition maintenance LOCK/DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .execute(&mut *connection)
         .await?;
@@ -816,6 +818,7 @@ async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
 }
 
 async fn execute_ddl(connection: &mut PgConnection, sql: String) -> Result<()> {
+    // scope-lint: fleet: partition maintenance DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
         .await?;
@@ -1132,14 +1135,19 @@ async fn verify_inheritance(
 
 fn classify_error(error: &DbError) -> PartitionMaintenanceOutcome {
     match error {
-        DbError::Sqlx(sqlx::Error::Database(database)) => match database.code().as_deref() {
-            // A deadlock victim lost a lock race; the next pass retries.
-            Some("55P03" | "40P01") => PartitionMaintenanceOutcome::LockTimeout,
-            Some("57014" | "25P03") => PartitionMaintenanceOutcome::Deadline,
+        // A deadlock victim lost a lock race; the next pass retries.
+        DbError::LockTimeout(_) | DbError::Deadlock(_) => PartitionMaintenanceOutcome::LockTimeout,
+        DbError::Cancelled(_) => PartitionMaintenanceOutcome::Deadline,
+        _ => match error.driver() {
+            // idle_in_transaction_session_timeout
+            Some(sqlx::Error::Database(database))
+                if database.code().as_deref() == Some("25P03") =>
+            {
+                PartitionMaintenanceOutcome::Deadline
+            }
+            Some(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
             _ => PartitionMaintenanceOutcome::Error,
         },
-        DbError::Sqlx(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
-        _ => PartitionMaintenanceOutcome::Error,
     }
 }
 

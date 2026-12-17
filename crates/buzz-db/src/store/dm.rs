@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::channel::ChannelRecord;
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db, Scope};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -197,7 +197,7 @@ async fn find_dm_in<'e>(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels
         WHERE community_id = $1
           AND participant_hash = $2
@@ -247,6 +247,7 @@ async fn find_opened_dm(
     if by_people {
         return Ok(Some(found));
     }
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: HashSet<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -374,6 +375,8 @@ async fn find_or_create_dm(
         format!("Group DM ({})", participants.len())
     };
 
+    // DM ids stay UUIDv4 like channel ids: push leases accept only v4 `#h`
+    // values (see `create_channel`).
     let id = Uuid::new_v4();
 
     // A savepoint, so losing to a concurrent open of the same DM leaves the
@@ -437,7 +440,7 @@ async fn find_or_create_dm(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -478,6 +481,7 @@ pub async fn list_dms_for_user(
 
     // Fetch DM channel IDs where this user is an active member.
     let channel_rows = if let Some(ts) = cursor_ts {
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         sqlx::query(
             r#"
             SELECT c.id, c.created_at, c.updated_at
@@ -503,6 +507,7 @@ pub async fn list_dms_for_user(
         .fetch_all(pool)
         .await?
     } else {
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         sqlx::query(
             r#"
             SELECT c.id, c.created_at, c.updated_at
@@ -535,6 +540,7 @@ pub async fn list_dms_for_user(
         let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
         // Fetch participants for this DM.
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         let member_rows = sqlx::query(
             r#"
             SELECT cm.pubkey, cm.role::text AS role, u.display_name
@@ -670,6 +676,22 @@ pub enum DmGrowth {
     /// first: they choose whether those people see its history. Nothing was
     /// written.
     NeedsChoice,
+    /// The caller added agents only, and someone named is not an agent, even
+    /// one already in the DM. Nothing was written.
+    NotAllAgents,
+}
+
+/// Who [`grow_dm`] lets join, and what it does when people would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmGrowMode {
+    /// People and agents join; people with the DM's history.
+    Include,
+    /// Agents join; people joining a DM of two or more people are
+    /// [`DmGrowth::NeedsChoice`].
+    Ask,
+    /// Everyone named must be an agent, or nothing happens:
+    /// [`DmGrowth::NotAllAgents`].
+    AgentsOnly,
 }
 
 /// Add `additions` to the DM `channel_id` in place, keeping its history.
@@ -688,10 +710,12 @@ pub enum DmGrowth {
 /// ([`release_dm_identity`]) takes a new one only when people join. Each agent
 /// that joins needs `policy`'s permission ([`check_joining_agents`]).
 ///
-/// With `ask`, people joining a DM of two or more people are not added: that
-/// is [`DmGrowth::NeedsChoice`], so the caller can ask whether they see its
-/// history. Agents alone still join, and a DM of at most one person still
-/// starts a new DM.
+/// With [`DmGrowMode::Ask`], people joining a DM of two or more people are
+/// not added: that is [`DmGrowth::NeedsChoice`], so the caller can ask whether
+/// they see its history. Agents alone still join, and a DM of at most one
+/// person still starts a new DM. With [`DmGrowMode::AgentsOnly`], every named
+/// key is checked first, under the lock and before the capacity check: if
+/// any is not an agent, that is [`DmGrowth::NotAllAgents`].
 ///
 /// `actor` must be an active member. The DM must be live and not archived, and
 /// may hold at most [`MAX_DM_PEOPLE`] people afterwards. Re-adding members is
@@ -708,7 +732,7 @@ pub async fn grow_dm(
     actor: &[u8],
     additions: &[&[u8]],
     policy: AgentAddPolicy<'_>,
-    ask: bool,
+    mode: DmGrowMode,
 ) -> Result<DmGrowth> {
     for pk in additions {
         if pk.len() != 32 {
@@ -728,6 +752,13 @@ pub async fn grow_dm(
     crate::channel_members::lock_channel_for_member_put(&mut tx, channel_id).await?;
 
     let members = locked_dm_members(tx.conn(), community_id, channel_id, actor).await?;
+    if mode == DmGrowMode::AgentsOnly {
+        let named = agents_among(tx.conn(), community_id, additions).await?;
+        if additions.iter().any(|pk| !named.contains(*pk)) {
+            tx.rollback().await?;
+            return Ok(DmGrowth::NotAllAgents);
+        }
+    }
     let stored: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT participant_hash FROM channels WHERE community_id = $1 AND id = $2",
     )
@@ -760,7 +791,7 @@ pub async fn grow_dm(
         return Ok(DmGrowth::PeopleStartNewDm);
     }
     let people_join = count_people(&grown, &agents) != count_people(&current, &agents);
-    if ask && people_join {
+    if mode == DmGrowMode::Ask && people_join {
         tx.rollback().await?;
         return Ok(DmGrowth::NeedsChoice);
     }
@@ -883,6 +914,7 @@ pub async fn fork_dm(
     )
     .await?;
     if !created {
+        // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(
             "UPDATE channel_members SET hidden_at = NULL \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
@@ -929,6 +961,7 @@ async fn locked_dm_members(
     {
         return Err(DbError::AccessDenied("DM is archived".to_string()));
     }
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -1016,6 +1049,7 @@ pub(crate) async fn release_dm_identity(
     let Some(stored) = stored else {
         return Ok(());
     };
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -1089,6 +1123,7 @@ pub async fn hide_dm(
     // visible (see [`lock_dm_for_unhide`]): it lands before or after it.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let result = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1128,6 +1163,7 @@ pub async fn unhide_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     sqlx::query(
         r#"
         UPDATE channel_members
@@ -1153,7 +1189,7 @@ pub async fn unhide_dm(
 /// a channel settings write before the channel row, so the message takes it
 /// before both.
 pub async fn lock_dm_for_unhide(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<bool> {
@@ -1165,6 +1201,7 @@ pub async fn lock_dm_for_unhide(
     )
     .await?;
     // A separate statement, so its snapshot is taken after the lock.
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let hidden = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey <> $3 \
@@ -1184,11 +1221,12 @@ pub async fn lock_dm_for_unhide(
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
 pub async fn unhide_dm_for_recipients(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
     let community_id = tx.community();
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         r#"
         UPDATE channel_members
@@ -1226,7 +1264,7 @@ pub struct DmVisibilityState {
 /// snapshot writer takes this lock before it reads, so an older hidden set can
 /// never replace a newer one.
 pub async fn lock_dm_visibility(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     relay_pubkey: &[u8],
     viewer: &[u8],
 ) -> Result<DmVisibilityState> {
@@ -1247,6 +1285,7 @@ pub async fn lock_dm_visibility(
             .execute(tx.conn()),
     )
     .await?;
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let hidden = sqlx::query_scalar(
         r#"
         SELECT cm.channel_id
@@ -1292,6 +1331,7 @@ pub async fn list_hidden_dms(
     community_id: CommunityId,
     pubkey: &[u8],
 ) -> Result<Vec<Uuid>> {
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let rows = sqlx::query(
         r#"
         SELECT cm.channel_id
@@ -1351,6 +1391,9 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
         join_role: row.try_get("join_role")?,
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
+        admin_adds: row.try_get("admin_adds")?,
+        mentionable: row.try_get("mentionable")?,
+        handle: row.try_get("handle")?,
     })
 }
 
@@ -1358,25 +1401,31 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
 
 impl Db {
     /// Find an existing DM by its participant hash.
+    ///
+    /// Scope: [`Scope::Home`]: the hash is unique across the community.
     #[datastore_span(name = "find_dm_by_participants", system = "postgresql")]
     pub async fn find_dm_by_participants(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         participant_hash: &[u8],
     ) -> Result<Option<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         crate::dm::find_dm_by_participants(&self.pool, community_id, participant_hash).await
     }
 
     /// Create or return an existing DM channel.
+    ///
+    /// Scope: [`Scope::Home`]: the channel id is made here.
     #[datastore_span(name = "create_dm", system = "postgresql")]
     pub async fn create_dm(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         participants: &[&[u8]],
         created_by: &[u8],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
     ) -> Result<(ChannelRecord, bool)> {
+        let community_id = scope.home_key()?;
         crate::dm::create_dm(
             &self.pool,
             community_id,
@@ -1389,38 +1438,48 @@ impl Db {
     }
 
     /// Create or reuse a DM without unhiding it; true only for the creator.
+    ///
+    /// Scope: [`Scope::Home`]: the channel id is made here.
     #[datastore_span(name = "create_dm_if_missing", system = "postgresql")]
     pub async fn create_dm_if_missing(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         participants: &[&[u8]],
         created_by: &[u8],
     ) -> Result<(ChannelRecord, bool)> {
+        let community_id = scope.home_key()?;
         crate::dm::create_dm_if_missing(&self.pool, community_id, participants, created_by).await
     }
 
     /// List all DMs for a user.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// memberships in every DM channel.
     #[datastore_span(name = "list_dms_for_user", system = "postgresql")]
     pub async fn list_dms_for_user(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         limit: u32,
         cursor: Option<Uuid>,
     ) -> Result<Vec<DmRecord>> {
-        crate::dm::list_dms_for_user(&self.pool, community_id, pubkey, limit, cursor).await
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        crate::dm::list_dms_for_user(&self.pool, community_id, &pubkey, limit, cursor).await
     }
 
     /// Open or retrieve a DM for the given participants.
+    ///
+    /// Scope: [`Scope::Home`]: the DM is found by its participants or made here.
     #[datastore_span(name = "open_dm", system = "postgresql")]
     pub async fn open_dm(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[&[u8]],
         created_by: &[u8],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
     ) -> Result<(ChannelRecord, bool)> {
+        let community_id = scope.home_key()?;
         crate::dm::open_dm(
             &self.pool,
             community_id,
@@ -1433,16 +1492,18 @@ impl Db {
     }
 
     /// Add members to a DM in place, keeping its history.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "grow_dm", system = "postgresql")]
     pub async fn grow_dm(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         actor: &[u8],
         additions: &[&[u8]],
         policy: AgentAddPolicy<'_>,
-        ask: bool,
+        mode: DmGrowMode,
     ) -> Result<DmGrowth> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::grow_dm(
             &self.pool,
             community_id,
@@ -1450,23 +1511,25 @@ impl Db {
             actor,
             additions,
             policy,
-            ask,
+            mode,
         )
         .await
     }
 
     /// Start a DM of everyone in a DM plus `additions`, without its history,
     /// or return the DM they already have.
+    ///
+    /// Scope: [`Scope::Channel`] naming the source DM. The new DM is made here.
     #[datastore_span(name = "fork_dm", system = "postgresql")]
     pub async fn fork_dm(
         &self,
-        community_id: CommunityId,
-        source: Uuid,
+        scope: Scope,
         actor: &[u8],
         additions: &[&[u8]],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
     ) -> Result<(ChannelRecord, bool, Vec<Vec<u8>>)> {
+        let (community_id, source) = scope.channel_key()?;
         crate::dm::fork_dm(
             &self.pool,
             community_id,
@@ -1483,35 +1546,32 @@ impl Db {
     ///
     /// The DM is not deleted — it can be restored by opening a new DM with
     /// the same participants.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "hide_dm", system = "postgresql")]
-    pub async fn hide_dm(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<()> {
+    pub async fn hide_dm(&self, scope: Scope, pubkey: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::hide_dm(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Unhide a DM channel for a specific user.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "unhide_dm", system = "postgresql")]
-    pub async fn unhide_dm(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<()> {
+    pub async fn unhide_dm(&self, scope: Scope, pubkey: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::unhide_dm(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// List the channel IDs of all DMs the given user currently has hidden.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// memberships in every DM channel.
     #[datastore_span(name = "list_hidden_dms", system = "postgresql")]
-    pub async fn list_hidden_dms(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        crate::dm::list_hidden_dms(&self.pool, community_id, pubkey).await
+    pub async fn list_hidden_dms(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        crate::dm::list_hidden_dms(&self.pool, community_id, &pubkey).await
     }
 }
 

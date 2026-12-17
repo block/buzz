@@ -1,7 +1,9 @@
 //! NIP-PM pin list writes through the production entry points.
 
 use super::*;
+use crate::Scope;
 use buzz_core::kind::{KIND_PIN_MESSAGE, KIND_SYSTEM_MESSAGE, KIND_UNPIN_MESSAGE};
+use buzz_core::CommunityId;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
 
@@ -67,7 +69,7 @@ impl Fixture {
     async fn message_in(&self, channel: Uuid, kind: u32) -> Event {
         let message = event(kind, channel, None);
         self.db
-            .insert_event(self.community, &message, Some(channel))
+            .insert_event(Scope::Channel(self.community, channel), &message)
             .await
             .expect("message");
         message
@@ -90,8 +92,7 @@ impl Fixture {
         };
         self.db
             .apply_pin_command(
-                self.community,
-                self.channel,
+                Scope::Channel(self.community, self.channel),
                 command,
                 target.id.as_bytes(),
                 change,
@@ -174,9 +175,8 @@ impl Fixture {
             .collect();
         self.db
             .insert_deletion_event(
-                self.community,
+                Scope::Channel(self.community, self.channel),
                 deletion,
-                Some(self.channel),
                 None,
                 &targets,
                 &self.relay,
@@ -520,7 +520,7 @@ async fn erased_command_records_expire_after_an_hour() {
     }
 
     let removed =
-        f.db.reap_expired_pin_command_records()
+        f.db.reap_expired_pin_command_records(Scope::Fleet)
             .await
             .expect("sweep");
     assert!(removed >= 3, "removed {removed}");
@@ -597,7 +597,7 @@ async fn a_message_delete_locks_only_the_months_it_reads() {
         for round in 0..10 {
             let mut tx = crate::begin_community_event_write_transaction(
                 &f.db.pool,
-                f.community,
+                crate::WriteScope::Community(f.community),
                 crate::observability::WriterOperation::EventWrite,
             )
             .await

@@ -17,6 +17,28 @@ use serde::{Deserialize, Serialize};
 mod versions_xml;
 use versions_xml::parse_object_versions_page;
 
+fn version_read_error(status: u16, body: &[u8]) -> MediaError {
+    #[derive(Deserialize)]
+    struct S3ErrorBody {
+        #[serde(rename = "Code")]
+        code: String,
+    }
+    let code = quick_xml::de::from_reader::<_, S3ErrorBody>(body)
+        .ok()
+        .map(|value| value.code);
+    let message = match &code {
+        Some(code) => format!("version read failed: {status} {code}"),
+        None => format!("version read failed: {status}"),
+    };
+    match (status, code.as_deref()) {
+        // Reads start at byte zero. An unsatisfiable range identifies an empty receipt.
+        (404, Some("NoSuchKey" | "NoSuchVersion"))
+        | (416, Some("InvalidRange"))
+        | (410 | 412, _) => MediaError::InvalidObjectVersion(message),
+        _ => MediaError::StorageError(message),
+    }
+}
+
 /// A stream of byte chunks from S3, usable with `axum::body::Body::from_stream()`.
 pub type ByteStream = Pin<Box<dyn futures_core::Stream<Item = Result<Bytes, MediaError>> + Send>>;
 
@@ -57,6 +79,8 @@ pub struct ObjectVersionRef {
 pub struct ObjectVersionsPage {
     /// Object versions and delete markers returned by this page.
     pub entries: Vec<ObjectVersionEntry>,
+    /// ETags pin the bytes of mutable null versions between listing and reading.
+    pub null_version_etags: HashMap<String, String>,
     /// Next key marker for truncated listings.
     pub next_key_marker: Option<String>,
     /// Next version-id marker for truncated listings.
@@ -68,7 +92,13 @@ pub struct ObjectVersionsPage {
 /// S3-compatible object storage client.
 pub struct MediaStorage {
     bucket: Box<Bucket>,
+    /// `bucket` without rust-s3's whole-request deadline, which would also
+    /// cover a streamed body that the client reading it paces.
+    stream_bucket: Box<Bucket>,
 }
+
+#[path = "storage_checked_delete.rs"]
+mod checked_delete;
 
 impl MediaStorage {
     /// Create a new storage client from config.
@@ -116,7 +146,16 @@ impl MediaStorage {
             S3AddressingStyle::Path => bucket.with_path_style(),
             S3AddressingStyle::Virtual => bucket,
         };
-        Ok(Self { bucket })
+        Ok(Self::with_bucket(bucket))
+    }
+
+    fn with_bucket(bucket: Box<Bucket>) -> Self {
+        let mut stream_bucket = bucket.clone();
+        stream_bucket.set_request_timeout(None);
+        Self {
+            bucket,
+            stream_bucket,
+        }
     }
 
     /// Store an object from a byte slice.
@@ -182,11 +221,16 @@ impl MediaStorage {
     /// The full object is never buffered — intended for streaming large
     /// blobs (video) directly into HTTP responses via `Body::from_stream()`.
     pub async fn get_stream(&self, key: &str) -> Result<ByteStream, MediaError> {
-        let response = self
-            .bucket
-            .get_object_stream(key)
-            .await
-            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let request = self.stream_bucket.get_object_stream(key);
+        // Waiting for the response keeps the bucket's deadline; only the body
+        // goes without one.
+        let response = match self.bucket.request_timeout() {
+            Some(limit) => tokio::time::timeout(limit, request)
+                .await
+                .map_err(|_| MediaError::StorageError("storage response timed out".into()))?,
+            None => request.await,
+        }
+        .map_err(|e| MediaError::StorageError(e.to_string()))?;
 
         if response.status_code == 404 {
             return Err(MediaError::NotFound);
@@ -547,6 +591,63 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[tokio::test]
+    async fn a_streamed_body_outlives_the_request_deadline() {
+        const CHUNKS: usize = 5;
+        let app = axum::Router::new().fallback(|| async {
+            let chunks = futures_util::stream::unfold(0, |sent| async move {
+                (sent < CHUNKS).then_some(())?;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Some((Ok::<_, std::io::Error>(vec![b'x'; 10]), sent + 1))
+            });
+            (
+                [("content-length", (CHUNKS * 10).to_string())],
+                axum::body::Body::from_stream(chunks),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let region = Region::Custom {
+            region: "us-east-1".into(),
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let creds = Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
+        let mut bucket = Bucket::new("buzz-media", region, creds)
+            .unwrap()
+            .with_path_style();
+        bucket.set_request_timeout(Some(std::time::Duration::from_millis(250)));
+        let storage = MediaStorage::with_bucket(bucket);
+
+        let mut stream = storage.get_stream("a.png").await.unwrap();
+        let mut body = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(body.len(), CHUNKS * 10);
+    }
+
+    #[test]
+    fn failed_version_reads_distinguish_receipts_from_storage_failures() {
+        for (status, code, skippable) in [
+            (404, "NoSuchVersion", true),
+            (404, "NoSuchKey", true),
+            (416, "InvalidRange", true),
+            (412, "PreconditionFailed", true),
+            (404, "NoSuchBucket", false),
+            (404, "", false),
+            (403, "AccessDenied", false),
+            (503, "ServiceUnavailable", false),
+        ] {
+            let body = format!("<Error><Code>{code}</Code></Error>");
+            let error = version_read_error(status, body.as_bytes());
+            assert_eq!(
+                matches!(error, MediaError::InvalidObjectVersion(_)),
+                skippable,
+                "{status} {code}"
+            );
+        }
+    }
+
     /// The bulk-delete fold is the retry-idempotence contract: legacy MinIO
     /// absent-key errors count as success, version artifacts are surfaced for
     /// fail-closed handling, and anything else stays a per-key failure.
@@ -687,6 +788,7 @@ mod tests {
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: "http://localhost:3000/media".to_string(),
             upload_records_enabled: false,
@@ -850,6 +952,19 @@ impl MediaStorage {
         version_id: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, MediaError> {
+        self.get_small_version_matching(key, version_id, max_bytes, None)
+            .await
+    }
+
+    /// Read a bounded version and verify its returned ETag when a listing
+    /// identified a mutable null version.
+    pub async fn get_small_version_matching(
+        &self,
+        key: &str,
+        version_id: &str,
+        max_bytes: usize,
+        etag: Option<&str>,
+    ) -> Result<Vec<u8>, MediaError> {
         let bucket = self
             .bucket
             .with_extra_query(HashMap::from([(
@@ -860,17 +975,29 @@ impl MediaStorage {
         let response = bucket
             .get_object_range(key, 0, Some(max_bytes as u64))
             .await
-            .map_err(|e| MediaError::StorageError(e.to_string()))?;
-        if response.status_code() != 200 && response.status_code() != 206 {
-            return Err(MediaError::StorageError(format!(
-                "version read failed: {}",
-                response.status_code()
-            )));
+            .map_err(|error| match error {
+                s3::error::S3Error::HttpFailWithBody(code, body) => {
+                    version_read_error(code, body.as_bytes())
+                }
+                other => MediaError::StorageError(other.to_string()),
+            })?;
+        if !matches!(response.status_code(), 200 | 206) {
+            return Err(version_read_error(
+                response.status_code(),
+                response.as_slice(),
+            ));
         }
         if response.as_slice().len() > max_bytes {
-            return Err(MediaError::StorageError(
+            return Err(MediaError::InvalidObjectVersion(
                 "upload record exceeds size bound".into(),
             ));
+        }
+        if let Some(expected) = etag {
+            if response.headers().get("etag").map(String::as_str) != Some(expected) {
+                return Err(MediaError::InvalidObjectVersion(
+                    "listed upload record ETag changed".into(),
+                ));
+            }
         }
         Ok(response.to_vec())
     }

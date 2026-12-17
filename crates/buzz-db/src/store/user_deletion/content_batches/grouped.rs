@@ -1,6 +1,6 @@
 //! Session worklist and set-based validation/mutations. No caller-supplied SQL.
 use super::*;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use execute::{items, selection};
 
 fn tables(batch: &Value) -> Result<Vec<&str>> {
@@ -38,6 +38,7 @@ fn active(table: &str) -> &'static str {
 }
 
 pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Plan) -> Result<()> {
+    // scope-lint: manual: {table} from fixed selection() list; WHERE t.community_id=$1
     sqlx::query(
         "CREATE TEMP TABLE content_batch_work (
         table_name text NOT NULL, row_key jsonb NOT NULL, batch bigint NOT NULL,
@@ -87,7 +88,8 @@ pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Pla
     Ok(())
 }
 
-pub(super) async fn execute(tx: &mut AdmittedTx, batch: &Value) -> Result<()> {
+pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
+    // scope-lint: manual: {table} from fixed selection() list; all have t.community_id=$1
     let community = *tx.community().as_uuid();
     let number = batch["number"]
         .as_i64()
@@ -95,6 +97,12 @@ pub(super) async fn execute(tx: &mut AdmittedTx, batch: &Value) -> Result<()> {
     for table in tables(batch)? {
         let pred = predicate(table)?;
         let active = active(table);
+        // `FOR UPDATE`, never a weaker lock: it must conflict with the
+        // `FOR KEY SHARE` that reply and reaction writers take on the event
+        // they name (`reference_check::lock_event`), so a writer in flight
+        // finishes before this batch rechecks for references, and a later one
+        // finds the event gone. The lock order matches theirs: side rows,
+        // reactions among them, sort before events (`tables`).
         let query = format!(
             "SELECT w.fingerprint=md5(to_jsonb(t)::text) AND NOT({active})
             FROM {table} t JOIN content_batch_work w ON w.table_name=$2 AND {pred}
@@ -118,18 +126,46 @@ pub(super) async fn execute(tx: &mut AdmittedTx, batch: &Value) -> Result<()> {
         } else if matches!(table, "workflow_runs" | "workflow_approvals") {
             workflows::scrub(tx, number, table, expected).await?;
         } else {
+            let mentions = table == "event_mentions";
+            let returning = if mentions {
+                " RETURNING t.event_id, t.event_created_at, t.channel_id, t.pubkey_hex"
+            } else {
+                ""
+            };
             let query = format!(
                 "DELETE FROM {table} t USING content_batch_work w
                 WHERE t.community_id=$1 AND w.table_name=$2 AND w.batch=$3 AND {pred}
-                  AND w.action='would_delete'"
+                  AND w.action='would_delete'{returning}"
             );
-            let affected = sqlx::query(sqlx::AssertSqlSafe(query))
-                .bind(community)
-                .bind(table)
-                .bind(number)
-                .execute(tx.conn())
-                .await?
-                .rows_affected();
+            let affected = if mentions {
+                // The mentioned users' index rows are not deleted here: that
+                // is another key. Queue the cleanup, carrying who each event
+                // mentioned, in this transaction.
+                // scope-lint: manual: deletes from event_mentions WHERE t.community_id=$1; content_batch_work is not a tenant table
+                let rows: Vec<crate::user_mentions::MentionRow> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(query))
+                        .bind(community)
+                        .bind(table)
+                        .bind(number)
+                        .fetch_all(tx.conn())
+                        .await?;
+                let affected = rows.len() as u64;
+                crate::user_mentions::stage_removed(
+                    tx,
+                    &crate::user_mentions::removed_from_rows(rows),
+                )
+                .await?;
+                affected
+            } else {
+                // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
+                sqlx::query(sqlx::AssertSqlSafe(query))
+                    .bind(community)
+                    .bind(table)
+                    .bind(number)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected()
+            };
             if affected as usize != expected {
                 return Err(invalid(
                     "planned rows missing or unsupported action; current batch rolled back",
@@ -146,6 +182,7 @@ async fn children(
     number: i64,
     table: &str,
 ) -> Result<()> {
+    // scope-lint: manual: outer query reads temp table; every dependent EXISTS has community_id=$1
     let dependent = match table {
         "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')",
         "events" => "EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
@@ -174,10 +211,13 @@ async fn children(
     Ok(())
 }
 
-async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
+async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
+    // The events are locked `FOR UPDATE` (see `execute`), and this is a later
+    // statement under READ COMMITTED: it sees every reply or reaction that
+    // committed while that lock waited for its writer.
     let referenced: bool = sqlx::query_scalar(include_str!("recheck.sql"))
         .bind(community)
         .bind(number)
@@ -194,6 +234,20 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
     if referenced || !legacy.is_empty() {
         return Err(invalid("new surviving references appeared; current batch rolled back; rerun to classify delete versus scrub"));
     }
+    // Queue the index changes while every row and its edit target still exist.
+    let (changed, changed_at): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) =
+        sqlx::query_as::<_, (Vec<u8>, DateTime<Utc>)>(
+            "SELECT decode(row_key->>'id','hex'),(row_key->>'created_at')::timestamptz
+         FROM content_batch_work WHERE table_name='events' AND batch=$1
+           AND action IN ('would_delete','would_scrub')",
+        )
+        .bind(number)
+        .fetch_all(tx.conn())
+        .await?
+        .into_iter()
+        .unzip();
+    crate::search_outbox::enqueue_events_in_transaction(tx, &changed, &changed_at).await?;
+    forget_activity_previews(tx.conn(), community, number).await?;
     // Keep counters consistent in every committed prefix, including interruption.
     sqlx::query(include_str!("account.sql"))
         .bind(community)
@@ -213,16 +267,7 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
         // A pin command's `e` tag names its target, not an ancestor to keep.
         .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
         .execute(tx.conn()).await?;
-    sqlx::query(
-        "DELETE FROM thread_metadata tm USING content_batch_work w
-        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
-          AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
-          AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz",
-    )
-    .bind(community)
-    .bind(number)
-    .execute(tx.conn())
-    .await?;
+    erase_event_metadata(tx, number).await?;
     sqlx::query(
         "DELETE FROM events e USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
@@ -236,12 +281,84 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verify_remaining(
+async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
+    let community = *tx.community().as_uuid();
+    sqlx::query(
+        "DELETE FROM thread_metadata tm USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
+          AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
+          AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "DELETE FROM agent_grant_admissions a USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND a.community_id=$1 AND a.event_id=decode(w.row_key->>'id','hex')",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+/// Clear the activity list's cached previews of the batch's erased and
+/// scrubbed messages: a channel row whose head or head edit is one, and a
+/// thread row whose newest reply is one. Runs while the events and their
+/// thread metadata still exist, and finds each row by its primary key. The
+/// rows are left unverified, so the next read rebuilds them from what is
+/// left.
+async fn forget_activity_previews(
     conn: &mut PgConnection,
-    options: &ContentBatchOptions,
-    start: &Value,
+    community: Uuid,
+    number: i64,
 ) -> Result<()> {
-    let targets: Vec<Vec<u8>> = start["target_pubkeys"]
+    sqlx::query(
+        "UPDATE channel_heads h SET head_id = NULL, head_created_at = NULL,
+            head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
+            head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
+            updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
+            JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
+                AND e.created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
+        WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
+            AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL,
+            activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
+            JOIN thread_metadata tm ON tm.community_id = $1
+                AND tm.event_id = decode(w.row_key->>'id','hex')
+                AND tm.event_created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND tm.root_event_id IS NOT NULL) gone
+        WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
+            AND h.activity_id = gone.event_id",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The plan's target pubkeys, decoded.
+pub(super) fn targets(start: &Value) -> Result<Vec<Vec<u8>>> {
+    start["target_pubkeys"]
         .as_array()
         .ok_or_else(|| invalid("missing internal targets"))?
         .iter()
@@ -249,24 +366,131 @@ pub(super) async fn verify_remaining(
             hex::decode(k.as_str().unwrap_or_default())
                 .map_err(|_| invalid("invalid internal target"))
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// Most rows of each cache one run's last step clears, so its exclusive
+/// section stays the size of a batch. More are left to the next run, and
+/// this one's check refuses with "rerun".
+const STALE_PREVIEWS: i64 = 1_000;
+
+/// Cached rows whose preview still names a target, by primary key.
+pub(super) struct StalePreviews {
+    channels: Vec<Uuid>,
+    roots: Vec<Vec<u8>>,
+}
+
+impl StalePreviews {
+    pub(super) fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.roots.is_empty()
+    }
+}
+
+/// The cached rows whose preview still names a target, after every batch:
+/// a row a writer upserted from a snapshot taken before a batch committed,
+/// or one naming a message an earlier run erased. A rerun plans only what is
+/// left, so [`forget_activity_previews`] never sees these. The same scan
+/// [`verify_remaining`] does, run without the community write lock.
+pub(super) async fn stale_previews(
+    conn: &mut PgConnection,
+    community: Uuid,
+    targets: &[Vec<u8>],
+) -> Result<StalePreviews> {
+    let channels = sqlx::query_scalar(
+        "SELECT channel_id FROM channel_heads
+        WHERE community_id = $1 AND head_pubkey = ANY($2) LIMIT $3",
+    )
+    .bind(community)
+    .bind(targets)
+    .bind(STALE_PREVIEWS)
+    .fetch_all(&mut *conn)
+    .await?;
+    let roots = sqlx::query_scalar(
+        "SELECT root_id FROM thread_heads
+        WHERE community_id = $1 AND activity_pubkey = ANY($2) LIMIT $3",
+    )
+    .bind(community)
+    .bind(targets)
+    .bind(STALE_PREVIEWS)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(StalePreviews { channels, roots })
+}
+
+/// Clear the previews [`stale_previews`] found, each row by its primary key
+/// and only while it still names a target, the way
+/// [`forget_activity_previews`] clears a batch's. The rows are left
+/// unverified, so the next read rebuilds them.
+pub(super) async fn forget_stale_previews(
+    conn: &mut PgConnection,
+    community: Uuid,
+    targets: &[Vec<u8>],
+    stale: &StalePreviews,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL,
+            head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
+            head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
+            updated_at = clock_timestamp()
+        WHERE community_id = $1 AND channel_id = ANY($2) AND head_pubkey = ANY($3)",
+    )
+    .bind(community)
+    .bind(&stale.channels)
+    .bind(targets)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL,
+            activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
+        WHERE community_id = $1 AND root_id = ANY($2) AND activity_pubkey = ANY($3)",
+    )
+    .bind(community)
+    .bind(&stale.roots)
+    .bind(targets)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn verify_remaining(
+    conn: &mut PgConnection,
+    options: &ContentBatchOptions,
+    start: &Value,
+) -> Result<()> {
+    let targets = targets(start)?;
     let relay = start["trusted_relay_pubkey"].as_str();
-    let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
-        OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
-        OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
-        OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
-        OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))",include_str!("authored.sql"));
-    let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
-        .bind(options.community)
-        .bind(&targets)
-        .bind(relay)
-        .bind(KINDS)
-        .fetch_one(&mut *conn)
-        .await?;
-    if remains || workflows::remaining(conn, options.community, &targets).await? {
+    if remains(conn, options.community, &targets, relay).await? {
         return Err(invalid(
             "supported rows remain after execution; deletion incomplete; rerun",
         ));
     }
     Ok(())
+}
+
+/// Whether any row content cleanup deletes for `targets` remains. Content runs
+/// this after execution, and profile cleanup runs it before removing a user.
+pub(in crate::store::user_deletion) async fn remains(
+    conn: &mut PgConnection,
+    community: Uuid,
+    targets: &[Vec<u8>],
+    relay: Option<&str>,
+) -> Result<bool> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
+    let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
+        OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
+        OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
+        OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
+        OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
+        OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))
+        OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
+        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))",include_str!("authored.sql"));
+    let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(community)
+        .bind(targets)
+        .bind(relay)
+        .bind(KINDS)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(remains || workflows::remaining(conn, community, targets).await?)
 }

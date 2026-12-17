@@ -9,6 +9,7 @@ struct ListVersionFields {
     key: Option<String>,
     version_id: Option<String>,
     size: Option<u64>,
+    etag: Option<String>,
 }
 
 fn local_name(name: &[u8]) -> &[u8] {
@@ -40,6 +41,7 @@ fn parse_list_version_entry(
     reader: &mut Reader<&[u8]>,
     start: &BytesStart<'_>,
     kind: ObjectVersionKind,
+    null_etags: &mut std::collections::HashMap<String, String>,
 ) -> Result<ObjectVersionEntry, MediaError> {
     let mut fields = ListVersionFields::default();
     loop {
@@ -48,6 +50,14 @@ fn parse_list_version_entry(
                 b"Key" => set_once(&mut fields.key, read_element_text(reader, &child)?)?,
                 b"VersionId" => {
                     set_once(&mut fields.version_id, read_element_text(reader, &child)?)?
+                }
+                b"ETag" => {
+                    let text = read_element_text(reader, &child)?;
+                    fields.etag = Some(
+                        quick_xml::escape::unescape(&text)
+                            .map_err(xml_error)?
+                            .into_owned(),
+                    );
                 }
                 b"Size" => {
                     let size = read_element_text(reader, &child)?;
@@ -70,6 +80,11 @@ fn parse_list_version_entry(
                         "ListObjectVersions entry missing VersionId".to_string(),
                     )
                 })?;
+                if version_id == "null" {
+                    if let Some(etag) = fields.etag {
+                        null_etags.insert(key.clone(), etag);
+                    }
+                }
                 return Ok(ObjectVersionEntry {
                     key,
                     version_id,
@@ -95,6 +110,7 @@ pub(super) fn parse_object_versions_page(xml: &[u8]) -> Result<ObjectVersionsPag
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(true);
     let mut entries = Vec::new();
+    let mut null_version_etags = std::collections::HashMap::new();
     let mut next_key_marker = None;
     let mut next_version_id_marker = None;
     let mut is_truncated = None;
@@ -114,11 +130,13 @@ pub(super) fn parse_object_versions_page(xml: &[u8]) -> Result<ObjectVersionsPag
                     &mut reader,
                     &start,
                     ObjectVersionKind::Object,
+                    &mut null_version_etags,
                 )?),
                 b"DeleteMarker" => entries.push(parse_list_version_entry(
                     &mut reader,
                     &start,
                     ObjectVersionKind::DeleteMarker,
+                    &mut null_version_etags,
                 )?),
                 b"IsTruncated" => {
                     let value = read_element_text(&mut reader, &start)?;
@@ -176,6 +194,7 @@ pub(super) fn parse_object_versions_page(xml: &[u8]) -> Result<ObjectVersionsPag
 
     Ok(ObjectVersionsPage {
         entries,
+        null_version_etags,
         next_key_marker,
         next_version_id_marker,
         is_truncated,

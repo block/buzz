@@ -15,6 +15,9 @@
 //! - All paths produce an [`AuthContext`] bound to the connection.
 //! - No JWT validation, no token management, no IdP runtime dependency.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Channel access checking trait and helpers.
 pub mod access;
 /// Authentication error types.
@@ -69,24 +72,23 @@ pub use nip98_replay::{
     nip98_replay_key, nip98_replay_key_for_scope, Nip98ReplayGuard, DEFAULT_REPLAY_TTL_SECS,
     MAX_REPLAY_TTL_SECS,
 };
-pub use rate_limit::{
-    ip_rate_limit_key, rate_limit_key, LimitType, RateLimitConfig, RateLimitResult, RateLimiter,
-};
+pub use rate_limit::{ip_rate_limit_key, rate_limit_key, LimitType, RateLimitResult, RateLimiter};
 pub use scope::{parse_scopes, Scope};
 
 pub use nip_fi::{
-    command_replay_key, validate_nip_fi_config, AssertionKeySet, AssertionPolicyId, BindRefusal,
-    CanonicalCapabilities, ClientSubjectPosture, CommandError, CommandIssuerPolicy,
-    CommandPolicyError, CommandReplayGuard, CommandResult, CommandVerifier, CommunityBinding,
-    CommunityBindingError, ConfidentialAssertion, CrossPodMergeResult, DenialClass, DenySetFull,
+    command_replay_key, validate_nip_fi_config, ActorClass, AssertionKeySet, AssertionPolicyId,
+    BindRefusal, CanonicalCapabilities, ClaimOutcome, ClientSubjectPosture, CommandClaim,
+    CommandError, CommandIssuerPolicy, CommandPolicyError, CommandReplayGuard, CommandResult,
+    CommandVerifier, CommunityBinding, CommunityBindingError, ConfidentialAssertion,
+    CrossPodMergeResult, DenialClass, DenyEntry, DenyScope, DenySetFull, DenyStatus,
     FederatedAssertionVerifier, FederatedIdentity, FederatedIdentityDiscovery, FreshnessClass,
     HttpJwksFetcher, IssuerCapacity, IssuerJwksConfig, IssuerKeySource, IssuerPolicy,
-    IssuerPolicyError, IssuerRegistry, JwksFetchError, JwksFetcher, JwksSourceContract,
-    NipFiDenyMap, NipFiMode, NipFiStartupError, ProductionJwksSource, ProvisionBindingError,
-    ProvisionBindingPolicy, RevalidationDependencies, SubjectClass, SubjectClassContract,
-    TokenClass, TransportContractId, VerifiedAssertion, VerifierError, VerifyAssertion,
-    CLIENT_ATTACHED_HEADER, COMMAND_JWT_TYP, MAX_COMMAND_AGE_SECONDS, NOSTR_OWNER_PUBKEY_CLAIM,
-    NOSTR_PUBKEY_CLAIM, OAUTH_CLIENT_ID_CLAIM,
+    IssuerPolicyError, IssuerRegistry, JwksFetchError, JwksFetcher, JwksSourceContract, LoadDenies,
+    LoadDeniesError, NipFiDenyMap, NipFiMode, NipFiStartupError, ProductionJwksSource,
+    ProvisionBindingError, ProvisionBindingPolicy, RevalidationDependencies, SubjectClass,
+    SubjectClassContract, TokenClass, TransportContractId, VerifiedAssertion, VerifierError,
+    VerifyAssertion, CLIENT_ATTACHED_HEADER, COMMAND_JWT_TYP, MAX_COMMAND_AGE_SECONDS,
+    NOSTR_OWNER_PUBKEY_CLAIM, NOSTR_PUBKEY_CLAIM, OAUTH_CLIENT_ID_CLAIM,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -140,30 +142,15 @@ impl AuthContext {
     }
 }
 
-/// Top-level authentication configuration, typically loaded from the relay's TOML config file.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct AuthConfig {
-    /// Per-user and per-IP rate limit thresholds.
-    #[serde(default)]
-    pub rate_limits: RateLimitConfig,
-}
-
 /// Simplified auth service — NIP-42 and NIP-98 only.
 /// No JWT validation, no token management, no IdP runtime dependency.
-#[derive(Debug, Clone)]
-pub struct AuthService {
-    config: AuthConfig,
-}
+#[derive(Debug, Clone, Default)]
+pub struct AuthService;
 
 impl AuthService {
-    /// Create a new `AuthService` with the given configuration.
-    pub fn new(config: AuthConfig) -> Self {
-        Self { config }
-    }
-
-    /// Return a reference to the auth configuration.
-    pub fn config(&self) -> &AuthConfig {
-        &self.config
+    /// Create a new `AuthService`.
+    pub fn new() -> Self {
+        Self
     }
 
     /// Verify a NIP-42 AUTH event and return an [`AuthContext`].
@@ -233,7 +220,7 @@ mod tests {
     }
 
     fn test_service() -> AuthService {
-        AuthService::new(AuthConfig::default())
+        AuthService::new()
     }
 
     #[test]

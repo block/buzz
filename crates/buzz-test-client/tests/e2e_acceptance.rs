@@ -7,6 +7,9 @@
 //! RELAY_URL=ws://localhost:3000 cargo test -p buzz-test-client --test e2e_acceptance -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::io::Read;
 use std::net::UdpSocket;
 use std::process::{Command, Output, Stdio};
@@ -55,7 +58,9 @@ fn probe_with_env(args: &[&str], envs: &[(&str, &str)]) -> (Output, Vec<String>)
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let addr = agent.local_addr().unwrap().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_buzz-acceptance"))
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_buzz_acceptance")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_buzz-acceptance").into());
+    let mut child = Command::new(binary)
         .args(args)
         .args(["--statsd-addr", &addr, "--tag", "env:test"])
         .env_remove("BUZZ_PRIVATE_KEY")

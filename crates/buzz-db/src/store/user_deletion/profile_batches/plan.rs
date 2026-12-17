@@ -96,21 +96,39 @@ pub(super) async fn validate_ownership(conn: &mut PgConnection, scope: &Scope) -
 }
 
 pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Result<Vec<String>> {
+    // scope-lint: manual: {table} from fixed list; every SELECT EXISTS has community_id=$1
     let mut blockers = Vec::new();
     // Static fragments only. These checks also run immediately before final user removal.
-    // Repository announcements/state (30617/30618) survive content and profile cleanup.
-    // Keep this exemption narrow: other authored content still requires disposition.
     for (table, selector) in [
         ("api_tokens","owner_pubkey=ANY($2::bytea[])"),
-        ("workflows","owner_pubkey=ANY($2::bytea[])"),
         ("channel_members","pubkey=ANY($2::bytea[])"),
         ("relay_members","pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)"),
-        ("events","pubkey=ANY($2::bytea[]) AND kind NOT IN (0,10100,30177,30179,9035,9036,30617,30618)"),
         ("archived_identities","NOT(pubkey=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)) AND (actor=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k) OR replaced_by=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k))"),
     ] {
         let sql=format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE community_id=$1 AND ({selector}))");
         let exists:bool=sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(scope.community).bind(&scope.bytes).fetch_one(&mut *conn).await?;
         if exists {blockers.push(format!("{table}: content/account cleanup or shared-reference disposition required"));}
+    }
+    // Rerun the earlier stages' own completion checks, so profile never
+    // removes a user while either stage still has rows to delete. Each costs
+    // a fixed number of queries however many agents the human owns.
+    if content_remains(conn, scope).await? {
+        blockers.push(CONTENT_BLOCKER.into());
+    }
+    if super::super::account_batches::remains(conn, scope.community, &scope.targets).await? {
+        blockers.push(ACCOUNT_BLOCKER.into());
+    }
+    // Report one actionable blocker at a time, including on the final recheck.
+    if let Some((id, name, owner)) = sqlx::query_as::<_, (uuid::Uuid, String, String)>(
+        "SELECT id, name, encode(owner_pubkey,'hex') FROM workflows WHERE community_id=$1
+         AND owner_pubkey=ANY($2::bytea[]) ORDER BY id LIMIT 1",
+    )
+    .bind(scope.community)
+    .bind(&scope.bytes)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        blockers.push(format!("Workflow {name:?} ({id}) in community {} belongs to {owner}. Transfer it to a continuing owner, then resume deletion.", scope.community));
     }
     // Avoid silently erasing an ownership link through the users self-FK.
     let rows=sqlx::query("SELECT encode(pubkey,'hex') AS pubkey FROM users WHERE community_id=$1 AND agent_owner_pubkey=ANY($2::bytea[]) AND NOT(pubkey=ANY($2::bytea[])) LIMIT 1")
@@ -120,4 +138,28 @@ pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Resu
         blockers.push("unselected agent depends on a target identity".into());
     }
     Ok(blockers)
+}
+
+pub(super) const CONTENT_BLOCKER: &str =
+    "content: rows content cleanup deletes remain; rerun content cleanup";
+pub(super) const ACCOUNT_BLOCKER: &str =
+    "account: rows account cleanup deletes remain; rerun account cleanup";
+
+/// Content's completion check, once per trusted relay key supplied here:
+/// content runs with at most one, which decides which relay-signed events it
+/// attributes to the target.
+async fn content_remains(conn: &mut PgConnection, scope: &Scope) -> Result<bool> {
+    let relays: Vec<Option<&str>> = if scope.relays.is_empty() {
+        vec![None]
+    } else {
+        scope.relays.iter().map(|key| Some(key.as_str())).collect()
+    };
+    for relay in relays {
+        if super::super::content_batches::remains(conn, scope.community, &scope.bytes, relay)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

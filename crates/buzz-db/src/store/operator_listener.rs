@@ -1,15 +1,16 @@
 //! Deployment-global operator-listener mention registrations and delivery outbox.
 
+use crate::Scope;
 use std::collections::HashSet;
 
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, TimeDelta, Utc};
 use nostr::Event;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row as _};
+use sqlx::{PgPool, Postgres, Row as _};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{observability, CommunityId, Db};
 use buzz_core::StoredEvent;
 
@@ -91,7 +92,7 @@ fn event_targets(event: &Event) -> Vec<Vec<u8>> {
 /// Insert one outbox row for each registered listener matching the event's
 /// `p` tags. The caller owns the transaction and must commit it with the event.
 pub(crate) async fn enqueue_mentions_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
 ) -> Result<u64> {
     let community_id = tx.community();
@@ -107,27 +108,22 @@ pub(crate) async fn enqueue_mentions_in_transaction(
         crate::error::DbError::InvalidTimestamp(event.created_at.as_secs() as i64),
     )?;
 
-    let mut query = QueryBuilder::<Postgres>::new(
+    let target_slices: Vec<&[u8]> = targets.iter().map(Vec::as_slice).collect();
+    Ok(sqlx::query(
         "INSERT INTO operator_listener_outbox \
          (listener_pubkey, target_pubkey, community_id, event_id, event_kind, event_created_at) \
-         SELECT r.listener_pubkey, r.target_pubkey, ",
-    );
-    query
-        .push_bind(community_id.as_uuid())
-        .push(", ")
-        .push_bind(event.id.as_bytes().as_slice())
-        .push(", ")
-        .push_bind(kind as i32)
-        .push(", ")
-        .push_bind(event_created_at)
-        .push(" FROM operator_listener_pubkeys r WHERE r.target_pubkey IN (");
-    let mut separated = query.separated(", ");
-    for target in &targets {
-        separated.push_bind(target.as_slice());
-    }
-    separated.push_unseparated(") ON CONFLICT DO NOTHING");
-
-    Ok(query.build().execute(tx.conn()).await?.rows_affected())
+         SELECT r.listener_pubkey, r.target_pubkey, $1, $2, $3, $4 \
+         FROM operator_listener_pubkeys r WHERE r.target_pubkey = ANY($5) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(community_id.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .bind(kind as i32)
+    .bind(event_created_at)
+    .bind(target_slices)
+    .execute(tx.conn())
+    .await?
+    .rows_affected())
 }
 
 /// Register target pubkeys for one deployment-global listener.
@@ -145,20 +141,16 @@ pub async fn register_pubkeys(
         .filter_map(|target| seen.insert(target.as_slice()).then_some(target.as_slice()))
         .collect();
     let mut connection = acquire_maintenance_writer(pool).await?;
-    let mut query = QueryBuilder::<Postgres>::new(
-        "INSERT INTO operator_listener_pubkeys (listener_pubkey, target_pubkey) ",
-    );
-    query.push_values(unique_target_pubkeys, |mut bind, target| {
-        bind.push_bind(listener_pubkey).push_bind(target);
-    });
-    query.push(
-        " ON CONFLICT (listener_pubkey, target_pubkey) DO UPDATE SET created_at = EXCLUDED.created_at",
-    );
-    Ok(query
-        .build()
-        .execute(&mut *connection)
-        .await?
-        .rows_affected())
+    Ok(sqlx::query(
+        "INSERT INTO operator_listener_pubkeys (listener_pubkey, target_pubkey) \
+         SELECT $1, target FROM unnest($2::bytea[]) AS targets(target) \
+         ON CONFLICT (listener_pubkey, target_pubkey) DO UPDATE SET created_at = EXCLUDED.created_at",
+    )
+    .bind(listener_pubkey)
+    .bind(unique_target_pubkeys)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected())
 }
 
 /// Remove target pubkeys for one deployment-global listener.
@@ -171,22 +163,15 @@ pub async fn remove_pubkeys(
         return Ok(0);
     }
     let mut connection = acquire_maintenance_writer(pool).await?;
-    let mut query = QueryBuilder::<Postgres>::new(
-        "DELETE FROM operator_listener_pubkeys WHERE listener_pubkey = ",
-    );
-    query
-        .push_bind(listener_pubkey)
-        .push(" AND target_pubkey IN (");
-    let mut separated = query.separated(", ");
-    for target in target_pubkeys {
-        separated.push_bind(target.as_slice());
-    }
-    separated.push_unseparated(")");
-    Ok(query
-        .build()
-        .execute(&mut *connection)
-        .await?
-        .rows_affected())
+    Ok(sqlx::query(
+        "DELETE FROM operator_listener_pubkeys \
+         WHERE listener_pubkey = $1 AND target_pubkey = ANY($2)",
+    )
+    .bind(listener_pubkey)
+    .bind(target_pubkeys)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected())
 }
 
 /// Delete registrations older than the operator-listener retention period.
@@ -261,7 +246,8 @@ pub async fn claim_deliveries(
 /// relay's connection gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryAdmission {
-    /// The target (or its owner, below) must be a community member.
+    /// Deployment-wide floor: the target (or its owner, below) must be a
+    /// community member. A members-only community requires it regardless.
     pub require_membership: bool,
     /// An agent whose recorded owner is a member counts as a member (NIP-OA).
     pub allow_owner_membership: bool,
@@ -305,19 +291,20 @@ pub async fn load_deliverable_event(
                SELECT 1 FROM community_bans b \
                WHERE b.community_id = $3 AND b.pubkey IN (SELECT pubkey FROM principals) \
                  AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
-           AND (NOT $6 OR EXISTS ( \
+           AND (NOT ($6 OR co.require_relay_membership) OR EXISTS ( \
                SELECT 1 FROM relay_members rm \
                WHERE rm.community_id = $3 AND rm.pubkey IN ( \
                    SELECT encode(p.pubkey, 'hex') FROM principals p \
                    WHERE $7 OR p.pubkey = $2))) \
-           AND (e.channel_id IS NULL OR EXISTS ( \
+           AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
                SELECT 1 FROM channels c \
                WHERE c.community_id = e.community_id AND c.id = e.channel_id \
                  AND c.deleted_at IS NULL \
                  AND (c.visibility = 'open' OR EXISTS ( \
                      SELECT 1 FROM channel_members m \
                      WHERE m.community_id = c.community_id AND m.channel_id = c.id \
-                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL))))",
+                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL \
+                       AND m.role::text <> 'writer'))))",
     )
     .bind(&delivery.listener_pubkey)
     .bind(&delivery.target_pubkey)
@@ -420,95 +407,137 @@ pub async fn reap_deliveries(pool: &PgPool) -> Result<u64> {
 
 impl Db {
     /// Register target pubkeys for one configured operator listener.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "register_operator_listener_pubkeys", system = "postgresql")]
     pub async fn register_operator_listener_pubkeys(
         &self,
+        scope: Scope,
         listener_pubkey: &[u8],
         target_pubkeys: &[Vec<u8>],
     ) -> Result<u64> {
+        scope.fleet_key()?;
         register_pubkeys(&self.pool, listener_pubkey, target_pubkeys).await
     }
 
     /// Remove target pubkeys for one configured operator listener.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "remove_operator_listener_pubkeys", system = "postgresql")]
     pub async fn remove_operator_listener_pubkeys(
         &self,
+        scope: Scope,
         listener_pubkey: &[u8],
         target_pubkeys: &[Vec<u8>],
     ) -> Result<u64> {
+        scope.fleet_key()?;
         remove_pubkeys(&self.pool, listener_pubkey, target_pubkeys).await
     }
 
     /// Claim due operator-listener deliveries.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_operator_listener_deliveries", system = "postgresql")]
     pub async fn claim_operator_listener_deliveries(
         &self,
+        scope: Scope,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Vec<ClaimedDelivery>> {
+        scope.fleet_key()?;
         claim_deliveries(&self.pool, limit, lease_until).await
     }
 
     /// Load a claimed delivery's event if its target may still receive it.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_operator_listener_delivery_event", system = "postgresql")]
     pub async fn load_operator_listener_delivery_event(
         &self,
+        scope: Scope,
         delivery: &ClaimedDelivery,
         admission: DeliveryAdmission,
     ) -> Result<Option<StoredEvent>> {
+        scope.fleet_key()?;
         load_deliverable_event(&self.pool, delivery, admission).await
     }
 
     /// Mark one operator-listener delivery successful.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "complete_operator_listener_delivery", system = "postgresql")]
     pub async fn complete_operator_listener_delivery(
         &self,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         complete_delivery(&self.pool, id, claim_id).await
     }
 
     /// Retry one operator-listener delivery.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "retry_operator_listener_delivery", system = "postgresql")]
     pub async fn retry_operator_listener_delivery(
         &self,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         retry_delivery(&self.pool, id, claim_id, next).await
     }
 
     /// Release a delivery claim that this pod cannot route.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "release_operator_listener_delivery", system = "postgresql")]
     pub async fn release_operator_listener_delivery(
         &self,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         release_unroutable_delivery(&self.pool, id, claim_id, next).await
     }
 
     /// Delete one operator-listener delivery after terminal failure.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "fail_operator_listener_delivery", system = "postgresql")]
-    pub async fn fail_operator_listener_delivery(&self, id: Uuid, claim_id: Uuid) -> Result<bool> {
+    pub async fn fail_operator_listener_delivery(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        claim_id: Uuid,
+    ) -> Result<bool> {
+        scope.fleet_key()?;
         fail_delivery(&self.pool, id, claim_id).await
     }
 
     /// Reap stale deliveries.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_operator_listener_deliveries", system = "postgresql")]
-    pub async fn reap_operator_listener_deliveries(&self) -> Result<u64> {
+    pub async fn reap_operator_listener_deliveries(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         reap_deliveries(&self.pool).await
     }
 
     /// Delete operator-listener registrations older than thirty days.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "delete_expired_operator_listener_pubkeys",
         system = "postgresql"
     )]
-    pub async fn delete_expired_operator_listener_pubkeys(&self) -> Result<u64> {
+    pub async fn delete_expired_operator_listener_pubkeys(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         delete_expired_pubkeys(&self.pool).await
     }
 }
@@ -778,7 +807,7 @@ mod postgres_tests {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            CommunityId::from_uuid(community_id),
+            crate::WriteScope::Community(CommunityId::from_uuid(community_id)),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -876,6 +905,66 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .expect("delete test registration");
+    }
+
+    /// One registration call takes a list with a repeated target; removal
+    /// takes only the named targets of that listener, with an unknown one in
+    /// the list, and leaves another listener's rows alone.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn register_and_remove_take_target_lists() {
+        let pool = setup_pool().await;
+        let listener = Keys::generate().public_key().as_bytes().to_vec();
+        let bystander = Keys::generate().public_key().as_bytes().to_vec();
+        let targets: Vec<Vec<u8>> = (0..3)
+            .map(|_| Keys::generate().public_key().as_bytes().to_vec())
+            .collect();
+        let unknown = Keys::generate().public_key().as_bytes().to_vec();
+        let count = |listener: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM operator_listener_pubkeys WHERE listener_pubkey = $1",
+                )
+                .bind(listener)
+                .fetch_one(&pool)
+                .await
+                .expect("count registrations")
+            }
+        };
+
+        let repeated = vec![targets[0].clone(), targets[1].clone(), targets[0].clone()];
+        assert_eq!(
+            register_pubkeys(&pool, &listener, &repeated)
+                .await
+                .expect("register"),
+            2
+        );
+        register_pubkeys(&pool, &listener, &targets[2..])
+            .await
+            .expect("register the third target");
+        register_pubkeys(&pool, &bystander, &targets[..1])
+            .await
+            .expect("register the bystander");
+        assert_eq!(count(listener.clone()).await, 3);
+
+        let removed = remove_pubkeys(
+            &pool,
+            &listener,
+            &[targets[0].clone(), targets[2].clone(), unknown],
+        )
+        .await
+        .expect("remove");
+        assert_eq!(removed, 2);
+        assert_eq!(count(listener.clone()).await, 1);
+        assert_eq!(count(bystander.clone()).await, 1);
+
+        remove_pubkeys(&pool, &listener, &targets)
+            .await
+            .expect("remove the rest");
+        remove_pubkeys(&pool, &bystander, &targets)
+            .await
+            .expect("remove the bystander");
     }
 
     #[tokio::test]

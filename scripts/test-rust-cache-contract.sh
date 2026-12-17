@@ -54,10 +54,11 @@ uses_index = 0
 while uses_index < uses_values.length
   coordinate = uses_values[uses_index][2]
   uses_index += 1
-  next unless coordinate.is_a?(String) && coordinate.start_with?("./")
+  local_path = coordinate[%r{\A(?:\./|\$/)(.*)\z}m, 1] if coordinate.is_a?(String)
+  next unless local_path
 
   clean_root = root.realpath
-  target = (clean_root / coordinate.delete_prefix("./")).cleanpath
+  target = (clean_root / local_path).cleanpath
   resolved_target = target.exist? ? target.realpath : target
   root_prefix = "#{clean_root}#{File::SEPARATOR}"
   inside_root = resolved_target == clean_root || resolved_target.to_s.start_with?(root_prefix)

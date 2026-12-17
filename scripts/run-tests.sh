@@ -84,6 +84,10 @@ run_unit_tests() {
   run_test_step "buzz-audit tests" \
     cargo test -p buzz-audit --lib -- --nocapture
 
+  # The docs/database.md migration lint, also run by `just migration-lint`.
+  run_test_step "buzz-migration-lint tests" \
+    cargo test -p buzz-migration-lint -- --nocapture
+
   run_test_step "buzz-auth unit tests" \
     cargo test -p buzz-auth --lib -- --nocapture
 
@@ -98,6 +102,12 @@ run_unit_tests() {
   run_test_step "buzz-pubsub conn_control tests" \
     cargo test -p buzz-pubsub --lib conn_control::tests:: -- --nocapture
 
+  # Pub/sub keepalive against a scripted fake Redis (infra-free). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-pubsub keepalive tests" \
+    cargo test -p buzz-pubsub --lib -- --nocapture keepalive::tests:: subscriber::tests::keepalive:: \
+      cache_invalidation::tests::subscriber_drops_socket_when_pong_withheld
+
   # Shared Redis connection timeout bounds (loopback fake peers; infra-free).
   # Mirrors `just test-unit`.
   run_test_step "buzz-pubsub connection tests" \
@@ -108,6 +118,11 @@ run_unit_tests() {
   run_test_step "buzz-pubsub full-queue retain test" \
     cargo test -p buzz-pubsub --lib -- --exact --nocapture \
       tests::queue_full_retain_does_not_wait_and_schedules_reconciliation
+
+  # NIP-FI Postgres disconnect store validation & retention rounding (infra-free).
+  # Mirrors `just test-unit`.
+  run_test_step "buzz-db NIP-FI disconnect store tests" \
+    cargo test -p buzz-db --lib store::nip_fi_disconnect::tests:: -- --nocapture
 
   run_test_step "buzz-voice tests" \
     cargo test -p buzz-voice --lib -- --nocapture
@@ -141,16 +156,6 @@ run_unit_tests() {
   run_test_step "buzz-deletion unit tests" \
     cargo test -p buzz-deletion --lib -- --nocapture
 
-  # Keep the relay-to-agent trust-boundary regressions in the fallback path
-  # when cargo-nextest is unavailable.
-  run_test_step "buzz-acp tests" \
-    cargo test -p buzz-acp -- --nocapture
-
-  # Keep MCP lifecycle coverage in step with the nextest path.
-  run_test_step "buzz-dev-mcp tests" \
-    cargo test -p buzz-dev-mcp -- --nocapture
-
-
   # buzz-db migrator/lint unit tests (no infra): guard the embedded-migrator
   # invariant (exactly the consolidated 0001; cutover/backfill stays an operator
   # script, not startup state) and the tenant-scoping lints. The Postgres-backed
@@ -162,10 +167,20 @@ run_unit_tests() {
   run_test_step "buzz-db source-policy tests" \
     cargo test -p buzz-db --test observability_source -- --nocapture
 
+  # Datastore span macro and its error-text privacy tests (no infra).
+  # Mirrors the nextest path in `just test-unit`.
+  run_test_step "buzz-datastore-tracing tests" \
+    cargo test -p buzz-datastore-tracing -- --nocapture
+
   # buzz-search unit tests (no infra); its Postgres suite runs in the
   # PostgreSQL lane.
   run_test_step "buzz-search unit tests" \
     cargo test -p buzz-search --lib -- --nocapture
+
+  # buzz-outbox worker tests (in-memory queue, no infra). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-outbox unit tests" \
+    cargo test -p buzz-outbox --lib -- --nocapture
 
   run_test_step "buzz-media storage snapshot serialization test" \
     cargo test -p buzz-media --lib bucket_index::tests::bucket_snapshot_json_round_trip_preserves_community_keys -- --exact --nocapture
@@ -188,39 +203,23 @@ run_unit_tests() {
   run_test_step "buzz-admin user-deletion intake command tests" \
     cargo test -p buzz-admin user_deletions::tests -- --nocapture
 
+  run_test_step "buzz-admin deletion warning log subscriber test" \
+    cargo test -p buzz-admin tests::log_subscriber_writes_deletion_warnings_as_json -- --exact --nocapture
+
   # Multi-tenant conformance gate: independent replay checker + golden
   # fixtures (buzz-conformance). Pure in-process trace replay, no infra.
   run_test_step "buzz-conformance tests" \
     cargo test -p buzz-conformance -- --nocapture
 
+  run_test_step "buzz-git-gate tests" \
+    cargo test -p buzz-git-gate -- --nocapture
+
   run_test_step "buzz-push-gateway tests" \
     cargo test -p buzz-push-gateway -- --nocapture
   run_test_step "buzz-push-gateway personal development tests" \
     cargo test -p buzz-push-gateway --features personal-dev-app-attest -- --nocapture
-
-  # Kubernetes backend provider: pure decision layers driven by a fake
-  # substrate, no cluster. Mirrors the nextest path in `just test-unit` —
-  # the two lists must stay in step or the fallback silently covers less.
-  run_test_step "buzz-backend-kubernetes tests" \
-    cargo test -p buzz-backend-kubernetes -- --nocapture
-
-  # Keep fallback parity with `just test-unit`: one LaunchDarkly-feature run
-  # exercises both default and feature-gated buzz-feature-flags tests.
-  run_test_step "buzz-feature-flags tests (launchdarkly)" \
-    cargo test -p buzz-feature-flags --features launchdarkly -- --nocapture
-
-  # buzz-agent model-capabilities corpus: the Rust half of the cross-language
-  # drift guard. model_capabilities.rs embeds scripts/model-capabilities.json +
-  # scripts/normative-corpus.json via include_str! and replays the full locked
-  # corpus as pure in-process tests (no infra). Mirrors the nextest path in
-  # `just test-unit` — the two lists must stay in step.
-  run_test_step "buzz-agent unit tests" \
-    cargo test -p buzz-agent --lib -- --nocapture
-
-  # ACP author-gate and queue tests are pure unit tests. Keep this fallback in
-  # step with `just test-unit`; ignored lifecycle tests run elsewhere.
-  run_test_step "buzz-acp unit tests" \
-    cargo test -p buzz-acp --lib -- --nocapture
+  run_test_step "buzz-webhook-gateway tests" \
+    cargo test -p buzz-webhook-gateway -- --nocapture
 
   # Mirror the relay filters from `just test-unit`: the three handler modules,
   # storage-snapshot helpers, readiness and router unit suites, and the single
@@ -251,6 +250,9 @@ run_unit_tests() {
 
   run_test_step "buzz-relay storage snapshot tests" \
     cargo test -p buzz-relay --lib storage_sweep::tests:: -- --nocapture
+
+  run_test_step "buzz-relay command persistence span tests" \
+    cargo test -p buzz-relay --lib handlers::command_executor::span_tests:: -- --nocapture
 
   # Mirror the four audio/FI suites from `just test-unit`'s nextest expression.
   # These are infra-free (no DB, no Redis); the `#[ignore]`-gated DB witnesses
@@ -323,7 +325,8 @@ run_unit_tests() {
       handlers::req::tests::dropped_terminal_frame_cancels_connection \
       handlers::req::tests::revoke_dropped_terminal_frame_cancels_connection \
       handlers::req::tests::count_fallback_covers_filters_that_can_match_private_deletions \
-      handlers::req::tests::group_state_t_and_creator_tags_reach_sql_only_for_group_state_kinds
+      handlers::req::tests::group_state_t_and_creator_tags_reach_sql_only_for_group_state_kinds \
+      handlers::req::tests::profile_tags_reach_sql_only_for_profile_kinds
 
   # Access log line tests, mirroring `just test-unit`'s module filters.
   run_test_step "buzz-relay access log tests" \
@@ -355,6 +358,8 @@ run_unit_tests() {
       connection::tests::shutdown_terminalizes_auth_stalled_on_database_before_late_success \
       connection::terminal_close_delivery_tests::upgrade_would_deny_line_without_auth_logs_absent_at_close \
       handlers::event::tests::observer_owner_cache_is_scoped_to_community \
+      handlers::event::tests::fanout_event_frame_matches_legacy_format_byte_for_byte \
+      handlers::event::tests::fanout_event_frame_escapes_sub_id \
       state::tests::shared_counter_between_direct_and_fanout \
       api::bridge::postgres_tests::nip98_replay_check_logs_only_its_refusal \
       api::bridge::postgres_tests::warn_only_artifact_read_lines_keep_the_filter_summary \
@@ -388,6 +393,9 @@ run_unit_tests() {
 
   run_test_step "buzz-relay readiness tests" \
     cargo test -p buzz-relay --lib readiness::tests:: -- --nocapture
+
+  run_test_step "buzz-relay thread-window error mapping tests" \
+    cargo test -p buzz-relay --lib api::bridge::thread_window::tests:: -- --nocapture
 
   run_test_step "buzz-relay accessible-channel cache tests" \
     cargo test -p buzz-relay --lib -- --exact --nocapture \
@@ -528,6 +536,7 @@ run_unit_tests() {
     handlers::auth::tests::shadow_root_auth_records_unavailable_owner_read
     handlers::ingest::postgres_tests::relay_admin_ban_maps_to_blocked_auth_failure
     handlers::ingest::postgres_tests::relay_admin_internal_maps_to_error_not_client_fault
+    handlers::ingest::postgres_tests::edit_admission_requires_exactly_one_valid_target
     handlers::auth::tests::shadow_root_invalid_nip42_retires_without_record
     handlers::auth::tests::nip42_denial_class_separates_internal_failure_from_bad_evidence
     handlers::event::tests::fanout_access::owner_only_kinds_keep_only_the_owner
@@ -569,10 +578,20 @@ run_unit_tests() {
 
   run_test_step "buzz-relay runtime concurrency caps" \
     cargo test -p buzz-relay --lib concurrency_limits::tests:: -- --nocapture
-  run_test_step "buzz-relay feature-flag provider selection" \
-    cargo test -p buzz-relay --lib feature_flags::tests:: -- --nocapture
+  run_test_step "buzz-relay settings registry and provider" \
+    cargo test -p buzz-relay --lib settings:: -- --nocapture
+  run_test_step "buzz-relay process env parse rules" \
+    cargo test -p buzz-relay --lib process_env:: -- --nocapture
+  run_test_step "buzz-relay clippy env-read ban config" \
+    cargo test -p buzz-relay --lib clippy_ban_witness:: -- --nocapture
   run_test_step "buzz-relay AUTH concurrency shed" \
     cargo test -p buzz-relay --lib handlers::auth::tests::auth_cap_sheds_a_verified_login_with_a_bare_close -- --exact --nocapture
+
+  run_test_step "buzz-relay store-call scope tests" \
+    cargo test -p buzz-relay --lib -- --exact --nocapture \
+      handlers::req::tests::channel_scoped_query_names_every_key_it_reads \
+      handlers::artifact_sync::tests::requests_use_the_narrowest_scope_for_their_channels \
+      state::tests::user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths
 
   run_test_step "buzz-relay mesh receive lifetime regression" \
     cargo test -p buzz-relay --lib mesh_boot::tests::demo_echo_retains_pending_receive_across_housekeeping_ticks -- --exact --nocapture

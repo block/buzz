@@ -93,7 +93,7 @@ pub const CREATED_AT_FLOOR_SECS: i64 = 960;
 /// commit hook, candidate tracking or ordering against TTL refresh is needed.
 /// NULL-channel rows never enter covered channel windows and need no query.
 pub(crate) async fn guard_event_created_at_floor(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     created_at: DateTime<Utc>,
     channel_id: Option<Uuid>,
 ) -> crate::Result<()> {
@@ -308,6 +308,8 @@ impl ResolveOutcome {
 #[derive(Debug, Default)]
 pub struct ReplicaFence {
     inner: Mutex<FenceInner>,
+    /// Woken after every recorded entry, for readers waiting on a newer beat.
+    recorded: tokio::sync::Notify,
 }
 
 impl ReplicaFence {
@@ -351,7 +353,34 @@ impl ReplicaFence {
             committed_at,
             fence_wall,
         });
+        drop(inner);
+        self.recorded.notify_waiters();
         RecordOutcome::Recorded
+    }
+
+    /// Wait until the fence holds a heartbeat sent at or after `since`, or
+    /// until `deadline`. Returns whether it does. Wakes on each recorded
+    /// beat rather than polling, so a reconnect wave of waiters costs no
+    /// work between beats.
+    pub async fn wait_for_beat_sent_since(&self, since: Instant, deadline: Instant) -> bool {
+        loop {
+            let recorded = self.recorded.notified();
+            tokio::pin!(recorded);
+            // Register before checking, so a beat recorded in between wakes us.
+            recorded.as_mut().enable();
+            if self
+                .newest()
+                .is_some_and(|entry| entry.committed_at >= since)
+            {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline.into(), recorded)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
     }
 
     /// Resolve the strongest proof a reader session's observation supports:
@@ -434,6 +463,8 @@ impl ReplicaFence {
             committed_at,
             fence_wall: ts,
         });
+        drop(inner);
+        self.recorded.notify_waiters();
     }
 }
 
@@ -510,6 +541,25 @@ impl ProbeError {
             Self::PreparedTransactions { .. } => "prepared_transactions",
             Self::HeartbeatRowMissing => "heartbeat_row_missing",
             Self::Deadline(_) => "deadline",
+        }
+    }
+}
+
+impl crate::error::DatastoreSpanError for ProbeError {
+    fn span_error_type(&self) -> &'static str {
+        match self {
+            Self::Writer(e) => e.span_error_type(),
+            Self::MaskedActivity { .. } => "masked_activity",
+            Self::PreparedTransactions { .. } => "prepared_transactions",
+            Self::HeartbeatRowMissing => "heartbeat_row_missing",
+            Self::Deadline(_) => "deadline",
+        }
+    }
+
+    fn span_driver_error(&self) -> Option<crate::error::SpanDriverError<'_>> {
+        match self {
+            Self::Writer(e) => e.span_driver_error(),
+            _ => None,
         }
     }
 }
@@ -887,9 +937,11 @@ pub const AURORA_IDENTITY_FN: &str = "aurora_db_instance_identifier";
 /// a wrong answer.
 #[datastore_span(
     name = "replica_fence_reader_supports_aurora_identity",
-    system = "postgresql"
+    system = "postgresql",
+    pool = "reader"
 )]
 pub async fn reader_supports_aurora_identity(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    // scope-lint: manual: calls an Aurora identity function, touches no table
     match sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {AURORA_IDENTITY_FN}()"
     )))
@@ -914,6 +966,7 @@ pub async fn observe_heartbeat(
     conn: &mut PgConnection,
     aurora: bool,
 ) -> Result<Option<HeartbeatObservation>, sqlx::Error> {
+    // scope-lint: manual: reads replica_heartbeat only, not a tenant table
     const ADDR_PID: &str = "COALESCE(host(inet_server_addr()) || ':' || \
          inet_server_port()::text, 'local') || ' pid=' || pg_backend_pid()::text";
     let sql = if aurora {

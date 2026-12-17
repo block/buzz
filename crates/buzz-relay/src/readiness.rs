@@ -54,23 +54,27 @@ const DEPENDENCY_SAMPLE_STALE_AFTER: Duration = DEPENDENCY_SAMPLE_INTERVAL.satur
 /// Readiness answers a local lifecycle question, so this set cannot grow with
 /// the number of shared dependencies the relay talks to.
 #[cfg(test)]
-pub(crate) const READINESS_REASON_LABELS: [&str; 2] = ["ready", "shutting_down"];
+pub(crate) const READINESS_REASON_LABELS: [&str; 3] =
+    ["ready", "shutting_down", "backfills_incomplete"];
 
 /// Maximum raw Prometheus series emitted by readiness and its dependency
 /// diagnostics for one pod.
 ///
-/// - 2 probe reasons
+/// - 3 probe reasons
 /// - 11 valid dependency/outcome pairs (Postgres 5, Redis 3, catalog 3)
 /// - 4 histograms x (15 configured buckets + `+Inf` + count + sum) = 72
 /// - 2 readiness gauges (overall lifecycle + completion epoch)
 #[cfg(test)]
-pub(crate) const READINESS_RAW_SERIES_PER_POD: usize = 2 + 11 + (4 * 18) + 1 + 1;
+pub(crate) const READINESS_RAW_SERIES_PER_POD: usize = 3 + 11 + (4 * 18) + 1 + 1;
 
 /// Terminal outcome of one readiness probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadinessReason {
     Ready,
     ShuttingDown,
+    /// A required automatic backfill has not completed. See
+    /// `docs/data-backfills.md`.
+    BackfillsIncomplete,
 }
 
 impl ReadinessReason {
@@ -78,6 +82,7 @@ impl ReadinessReason {
         match self {
             Self::Ready => "ready",
             Self::ShuttingDown => "shutting_down",
+            Self::BackfillsIncomplete => "backfills_incomplete",
         }
     }
 
@@ -396,7 +401,9 @@ async fn deletion_catalog_check(db: &Db, deadline: Instant) -> DeletionCatalogOu
 
 fn classify_deletion_catalog_result(result: buzz_db::Result<()>) -> DeletionCatalogOutcome {
     match result {
-        Err(DbError::Sqlx(sqlx::Error::PoolTimedOut)) => DeletionCatalogOutcome::OperationTimeout,
+        // The check's own deadline comes back as a pool timeout. An
+        // unreachable database counts the same way.
+        Err(DbError::Unavailable(_)) => DeletionCatalogOutcome::OperationTimeout,
         Err(error) => {
             tracing::debug!(error = %error, "Deletion catalog readiness validation failed");
             DeletionCatalogOutcome::OperationError
@@ -845,15 +852,21 @@ mod tests {
             .map(DeletionCatalogOutcome::label),
             ["success", "operation_timeout", "operation_error"]
         );
-        assert_eq!(READINESS_RAW_SERIES_PER_POD, 87);
+        assert_eq!(READINESS_RAW_SERIES_PER_POD, 88);
     }
 
     #[test]
     fn deletion_catalog_deadline_is_a_timeout_not_an_operation_error() {
-        assert_eq!(
-            classify_deletion_catalog_result(Err(DbError::Sqlx(sqlx::Error::PoolTimedOut))),
-            DeletionCatalogOutcome::OperationTimeout
-        );
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            assert_eq!(
+                classify_deletion_catalog_result(Err(DbError::from(error))),
+                DeletionCatalogOutcome::OperationTimeout
+            );
+        }
         assert_eq!(
             classify_deletion_catalog_result(Err(DbError::InvalidData("catalog".into()))),
             DeletionCatalogOutcome::OperationError
@@ -1566,7 +1579,12 @@ mod tests {
     #[test]
     fn readiness_reason_labels_are_the_closed_lifecycle_set() {
         assert_eq!(
-            [ReadinessReason::Ready, ReadinessReason::ShuttingDown].map(ReadinessReason::label),
+            [
+                ReadinessReason::Ready,
+                ReadinessReason::ShuttingDown,
+                ReadinessReason::BackfillsIncomplete,
+            ]
+            .map(ReadinessReason::label),
             READINESS_REASON_LABELS
         );
     }

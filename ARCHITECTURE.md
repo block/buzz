@@ -126,7 +126,7 @@ Buzz is a Rust monorepo, licensed Apache 2.0 under Block, Inc.
 ### Crate Dependency Hierarchy
 
 ```
-buzz-core    (zero I/O — types, verification, filter matching, kind registry)
+buzz-core    (zero default I/O — types, verification, filter matching, kind registry; opt-in `http-client` feature)
     │
     ├── buzz-db          (Postgres: events, channels, tokens, workflows, audit)
     ├── buzz-auth        (NIP-42, NIP-98, API tokens, scopes, rate limiting)
@@ -137,15 +137,15 @@ buzz-core    (zero I/O — types, verification, filter matching, kind registry)
          │
          └── buzz-relay       (ties everything together — the server)
 
-buzz-acp            (agent harness — bridges relay @mentions → AI agents via ACP/JSON-RPC)
-buzz-sdk            (typed Nostr event builders — used by buzz-acp and buzz-cli)
+buzz-sdk            (typed Nostr event builders)
 buzz-media          (Blossom/S3 media storage)
 buzz-cli            (agent-first CLI)
 buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
+buzz-outbox         (workers that drain the buzz-db outbox; the relay runs the admin-delivery and reminder workers)
 ```
 
-**Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, `buzz-search` never calls `buzz-db`, etc. The one sanctioned exception is `buzz-audit`, which calls `buzz_db::deletion::guard_community_write` to admit each audit append into its community before taking the chain lock. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
+**Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every relay crate reaches Postgres through `buzz-db`. The standalone `buzz-push-gateway` and `buzz-webhook-gateway` services each own a separate database and connection pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
 
 ---
 
@@ -395,7 +395,7 @@ subscribed (PR #6996).
 
 ### buzz-core — Shared Types and Verification
 
-**Zero I/O.** The foundation every other crate builds on. Explicitly prohibits tokio, sqlx, redis, and axum in its `Cargo.toml`.
+**Zero default I/O.** The foundation every other crate builds on. Explicitly prohibits tokio, sqlx, redis, and axum in its `Cargo.toml`; an opt-in `http-client` feature enables `reqwest` for the shared outbound HTTP client builder (`buzz_core::http::client_builder`) used by crates that already make HTTP requests.
 
 **Key types:**
 
@@ -472,10 +472,11 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 | `reaction.rs` | Reaction storage and retrieval |
 | `thread.rs` | Thread/reply tracking |
 | `user.rs` | User profile storage |
+| `outbox.rs` | Generic transactional outbox: enqueue in an admitted transaction, scope scans, scope-keyed leased claims, lease-fenced finish, scope-keyed prune |
 | `error.rs` | Database error types |
 
 **Channel types:** `Stream`, `Forum`, `Dm`, `Workflow`, `System`  
-**Member roles:** `Owner`, `Admin`, `Member`, `Guest`, `Bot`  
+**Member roles:** `Owner`, `Admin`, `Member`, `Guest`, `Bot`, `Writer` (write-only: posts chat, replies and reacts but cannot read; `channel_members` read queries exclude it, writes look the role up)  
 **Workflow statuses:** `Active`, `Disabled`, `Archived`  
 **Run statuses:** `Pending`, `Running`, `WaitingApproval`, `Completed`, `Failed`, `Cancelled`
 
@@ -585,7 +586,8 @@ kind 30180 (custom emoji entries) until an operator runs the updated maintenance
 script, which must happen before the emoji migration rollout.
 
 **Key behaviors:**
-- `SearchService::new(pool)` wraps a `PgPool`; `search(&SearchQuery)` runs a
+- `SearchService::new(store)` wraps a `buzz_db::SearchStore`, which owns the
+  search pool and the FTS SQL (`buzz_db::search`); `search(&SearchQuery)` runs a
   parameterized FTS query against the `events.search_tsv` GIN index and returns
   `SearchResult` (candidate `SearchHit`s). Prefix-mode relevance (outside
   profile search) ranks only the newest 1000 matches, which Postgres may read
@@ -606,6 +608,75 @@ events (indexing is the `search_tsv` generated column on the `events` insert).
 
 ---
 
+### buzz-outbox — Outbox Workers
+
+Runs the generic transactional outbox in `buzz-db` (`store/outbox.rs`). A
+writer queues an item in the admitted transaction that makes the change, so
+the change and its follow-up work commit together. Every item belongs to one
+`buzz_db::Scope`, a channel or the community's home, and its dedup key is
+unique within that scope and kind. The writer's `CommunityTx` scope must
+cover the item's scope.
+
+A `Worker` for one kind scans for scopes with due items, the one read across
+scopes, and claims up to one batch from them in turn, each claim keyed by its
+scope. It runs its `Handler` on every item of the batch at once, starting
+each scope's items as soon as its claim returns, so the batch size is also
+the handler concurrency, and records each outcome: done
+(deleted, or kept as a record that holds its dedup key), retry with jittered
+exponential backoff, defer (due again later on the same attempt), or fail. A
+claim fails items that expired or used every attempt. Each claim's deadline
+is its lease, less a margin, from just before the claim. The worker abandons
+a handler still running at its deadline and retries the item, and starts no
+handler after it: an item from a claim that came back late is released at
+once, which hands back its attempt. A finish locks the item and changes it
+only while its claim still holds it and, except for a release, while the
+lease has not ended by the database clock at that moment, so a worker whose
+lease ended records no work, whether or not another claim took the item. A
+release lands after the lease only if no other claim took the item. A lease
+that ends without a finish or release counts as an attempt, the same as a
+crash; the worker releases a late batch at once, so this happens only when
+the release itself is delayed past the lease. Delivery is at least once
+while a worker reaches the database within its lease; an item with
+`max_attempts` 1 can be exhausted without a handler run if its worker stalls
+for a full lease. Each `Policy` sets a kind's batch, lease, poll interval,
+backoff and record retention, with floors on every interval and the lease; a
+deferral waits at least the poll interval. The worker prunes old records
+itself, one scope at a time.
+
+Every claim, finish and prune runs under community admission, so a community
+whose deletion has started is refused and its rows go with the deletion
+purge. The scans apply no admission; the worker leaves a community whose
+claim admission refuses out of its scans for a minute, and after a refusal
+scans again at once without it, so such rows cannot hide other scopes. Once
+shutdown starts the worker begins no new claim or prune round. A scope whose claim comes back empty without a refusal is left
+out only for the rest of that tick. The crate has no SQL: `Queue` is the storage seam, and
+`buzz_db::outbox::OutboxStore` (from `Db::outbox_store()`) implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
+`buzz_outbox_age_seconds{kind}`.
+
+**In the relay:** the admin-delivery worker (`handlers/admin_outbox_worker.rs`)
+is the first. Finalizing a report enforcement queues its tombstone, kick
+notice and moderation notices as items of kind `relay_admin` in the same
+transaction, in the channel they are about or the community's home; the worker
+delivers them with five attempts and keeps done records for 30 days. Its
+legacy table, `relay_admin_outbox`, is drained but no longer written: relays
+that predate the generic outbox may queue there during a rolling deploy, so the
+relay also runs a drain of that table until a later release drops it.
+
+The reminder worker (`handlers/reminder_delivery.rs`) handles `reminder.due`
+items. Storing a reminder (`kind:30300` with a `not_before`) queues one item per
+event version in the same transaction, due at `not_before`. The handler resolves
+the item to the live event and publishes it under a `delivered_at` claim whose
+token comes from the item, so a retry finds its own claim and delivers at least
+once. An item whose version was replaced, deleted or delivered finishes without
+publishing. The scan now only queues items for reminders written before the
+queue; it stays until they are backfilled.
+
+**Does NOT:** run the other per-feature outboxes (push wake and match queue,
+operator-listener mentions, search indexing). They keep their own tables until
+each moves here in its own change.
+
+---
+
 ### buzz-audit — Hash-Chain Audit Log
 
 Tamper-evident append-only log with SHA-256 hash chaining.
@@ -614,7 +685,7 @@ Tamper-evident append-only log with SHA-256 hash chaining.
 
 **Hash covers:** seq (big-endian bytes), timestamp (RFC3339), event_id, event_kind (big-endian), actor_pubkey, action string, channel_id (16 bytes or 16 zero bytes if None), canonical metadata JSON (BTreeMap for deterministic key ordering), prev_hash.
 
-**Single-writer guarantee:** each append runs in one transaction that first passes community write admission (the shared community deletion lock plus the active/undeleted check, via `buzz-db`'s `DeletionStore::guard_transaction`), then takes a per-community `pg_advisory_xact_lock`. Both locks release on commit or rollback, including a dropped future.
+**Single-writer guarantee:** `buzz_db::AuditLog::append` runs each append in one transaction. It first passes community write admission (the shared community deletion lock plus the active/undeleted check), then takes a per-community `pg_advisory_xact_lock`, reads the chain head, and inserts the row that `buzz-audit` builds from it. Both locks release on commit or rollback, including a dropped future.
 
 **10 audit actions:** `EventCreated`, `EventDeleted`, `ChannelCreated`, `ChannelUpdated`, `ChannelDeleted`, `MemberAdded`, `MemberRemoved`, `AuthSuccess`, `AuthFailure`, `RateLimitExceeded`.
 
@@ -655,7 +726,7 @@ Note: Both `TriggerDef` and `ActionDef` use serde internally-tagged enums. Trigg
 | `send_dm` | Direct message to a user (pubkey hex or `{{trigger.author}}`) |
 | `set_channel_topic` | Update channel topic |
 | `add_reaction` | React to the trigger message |
-| `call_webhook` | HTTP POST to external URL (SSRF-protected, redirects disabled, 1 MiB response cap) |
+| `call_webhook` | Request to a public URL (POST by default). HTTPS is required unless the operator enables plain HTTP. The URL supplies the destination host. Workflow-supplied `Host` and `:authority` are rejected. Redirects are disabled and responses are capped at 1 MiB. |
 | `request_approval` | Suspend execution; fields: `from`, `message`, `timeout` (default 24h) |
 | `delay` | Pause execution (max 300 seconds) |
 
@@ -721,11 +792,12 @@ pub struct AppState {
 ```
 
 Postgres pools use the closed physical role vocabulary `writer`, `reader`,
-`audit`, and `search`. The periodic sampler retains cheap SQLx pool handles and
-exports `buzz_db_pool_connections{pool_role,state}` for the bounded states
-`idle` and `active`, `buzz_db_pool_max_connections{pool_role}` for capacity,
-and `buzz_db_pool_configured{pool_role}`. All four roles are always present (16
-raw gauge series total); absent optional pools report zero. Current pool size is
+`audit`, `search`, `search_primary`, and `search_indexer`. The periodic sampler
+retains cheap SQLx pool handles and exports
+`buzz_db_pool_connections{pool_role,state}` for the bounded states `idle` and
+`active`, `buzz_db_pool_max_connections{pool_role}` for capacity, and
+`buzz_db_pool_configured{pool_role}`. All six roles are always present (24 raw
+gauge series total); absent optional pools report zero. Current pool size is
 exactly the sum of its idle and active connection gauges. The legacy
 `buzz_db_pool_*` writer gauges and `buzz_db_read_pool_*` reader gauges remain
 for dashboard compatibility. Pool sizing and aggregate deployment connection
@@ -743,7 +815,7 @@ pub struct ConnectionState {
 pub enum AuthState { Pending { challenge: String }, Authenticated(AuthContext), Failed }
 ```
 
-**Community FI admission:** Protected HTTP and root/audio WebSocket requests read the normalized Host's active authentication policy from the primary database. Stored `requires_nip_fi` OR global enforce requires FI; repair mode denies first. HTTP middleware shares one request-local policy read with handlers. Root NIP-11 and `/info` publish a no-store host-specific requirement and compatible capability fields. Policy lookup failure is unavailable, never optional. See [community auth upgrades](docs/community-auth-upgrades.md); completed activation additionally requires existing-session drain evidence.
+**Community FI admission:** Protected HTTP and root/audio WebSocket requests read the normalized Host's active authentication policy from the primary database. Stored `requires_nip_fi` OR global enforce requires FI, as does membership in the shadow-mode `BUZZ_NIP_FI_ENFORCE_PERCENT` cohort; repair mode denies first. HTTP middleware shares one request-local policy read with handlers. Root NIP-11 and `/info` publish a no-store host-specific requirement and compatible capability fields. Policy lookup failure is unavailable, never optional. See [community auth upgrades](docs/community-auth-upgrades.md); completed activation additionally requires existing-session drain evidence.
 
 **HTTP endpoints:**
 
@@ -779,40 +851,6 @@ pub enum AuthState { Pending { challenge: String }, Authenticated(AuthContext), 
 
 ---
 
-### buzz-acp — Agent Communication Protocol Harness
-
-Standalone binary that bridges Buzz relay events to AI agents via the [Agent Communication Protocol](https://agentclientprotocol.com/) (ACP).
-
-**Architecture:**
-
-```
-Buzz Relay ──WS──→ buzz-acp ──stdio (ACP/JSON-RPC)──→ Agent (goose/codex/claude)
-```
-
-`buzz-acp` spawns AI agent subprocesses (1–32, default 1), connects to the relay via WebSocket with NIP-42 auth, discovers channels via REST API, and queues `@mention` events per channel. At most one prompt is in-flight per channel. Queued events are batched into a single prompt sent via `session/prompt` over ACP.
-
-**Key modules:**
-
-| Module | LOC | Responsibility |
-|--------|-----|---------------|
-| `relay.rs` | 3,143 | WebSocket + REST relay connection, NIP-42 auth |
-| `queue.rs` | 2,565 | Per-channel event queue, batching, dedup |
-| `main.rs` | 2,457 | Event loop, pool orchestration, heartbeat |
-| `pool.rs` | 2,253 | N-agent pool, claim/return lifecycle |
-| `config.rs` | 1,903 | CLI/env/TOML configuration |
-| `acp.rs` | 1,785 | ACP client, stdio JSON-RPC, timeouts |
-| `filter.rs` | 814 | Subscription rules, evalexpr filtering |
-
-**Key behaviors:**
-- Pool of 1–32 agent subprocesses with claim/return lifecycle.
-- Per-channel queuing: at most one prompt in-flight per channel; subsequent @mentions queue until the agent responds.
-- Crash recovery: agent subprocess crashes are detected and the agent is respawned.
-- Depends on `buzz-core` (kind constants) and `buzz-sdk` (relay/REST utilities).
-
-**Does NOT:** persist state.
-
----
-
 ### buzz-admin — Operator CLI
 
 Subcommands:
@@ -822,10 +860,12 @@ Subcommands:
 | `add-member` | Add a pubkey to the relay membership list (`--pubkey`, `--role`); accepts npub or hex; publishes kind:13534 roster |
 | `remove-member` | Remove a pubkey from the relay membership list (`--pubkey`, optional `--role` guard); publishes kind:13534 roster |
 | `list-members` | List all relay members |
+| `membership-policy` | Close, open or show one community's members-only setting through the signed operator route (`--origin`, `--key-file`, `--community-id`, `--host`, then `close`, `open` or `status`) |
+| `backfills` | List, show, start, pause, resume, retry, or validate operator-managed data backfills through the signed `/api/admin/v1/backfills` routes on the admin host (`--origin`, `--key-file`; see `docs/data-backfills.md`) |
 | `generate-key` | Generate a new Nostr keypair (for bootstrapping) |
 | `deletions` | Submit, inspect, approve, abort, unblock, run, or drain durable whole-community deletion requests |
 | `storage-snapshot` | Run one isolated S3 accounting scan and publish its complete Postgres snapshot |
-| `reconcile-channels` | Emit kind:39000/39002 discovery events for channels missing them (idempotent) |
+| `reconcile-channels` | Emit kind:39000–39002 discovery events for channels that have no kind:39000, or republish one channel's kind:39002 roster with `--channel` (requires `--relay-key` or `BUZZ_RELAY_PRIVATE_KEY`) |
 
 The `buzz-admin` binary is shipped in the relay Docker image (`/usr/local/bin/buzz-admin`) and is the recommended way to manage relay membership in production. Use `./run.sh add-member`, `./run.sh remove-member`, and `./run.sh list-members` in Docker Compose deployments.
 
@@ -922,7 +962,7 @@ HTTP permits key substitution and issuer impersonation.
 ### Webhook Security
 
 - Workflow webhooks: constant-time XOR comparison of stored UUID secret (not HMAC — compares the secret directly, not a body MAC)
-- Outbound webhooks (CallWebhook): SSRF protection + redirects disabled + 1 MiB response cap
+- Outbound `call_webhook` actions require HTTPS by default. Operators can allow HTTP with `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS=true`. Both modes reject workflow-supplied `Host` and `:authority` headers. The sender checks for private addresses, disables redirects, and limits responses to 1 MiB.
 
 ---
 
@@ -951,7 +991,6 @@ Docker Compose provides the full local development stack. All services include h
 | `workflow_runs` | Execution records with trigger context and trace |
 | `workflow_approvals` | Approval gates (token stored as SHA-256 hash) |
 | `audit_log` | Hash-chain audit entries; per-community chain/head in multi-community mode |
-| `delivery_log` | Delivery tracking (partitioned; Rust module pending) |
 
 ### Redis Key Patterns
 

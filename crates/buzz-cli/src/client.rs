@@ -199,7 +199,7 @@ fn is_moderation_kind(kind: u16) -> bool {
 
 /// Returns `true` for command kinds the relay executes on receipt, outside
 /// event storage and its event-ID deduplication: moderation (9040–9044),
-/// relay-admin (9030–9033), identity archive and unarchive requests
+/// relay-admin (9030–9034), identity archive and unarchive requests
 /// (9035–9036) and the NIP-43 leave request (28936). A blind re-send can
 /// repeat the mutation, so they get the non-idempotent retry policy.
 fn executes_without_dedup(kind: u16) -> bool {
@@ -214,6 +214,13 @@ fn executes_without_dedup(kind: u16) -> bool {
 /// (equivalent to `reqwest::StatusCode::is_success()` for u16).
 fn resp_was_success(status: u16) -> bool {
     (200..300).contains(&status)
+}
+
+/// A relay canvas CAS rejection (409 `conflict: canvas …`): the head moved,
+/// the expected head was deleted, or the write would not supersede the head.
+/// The canvas commands settle these by reading the canvas back.
+pub(crate) fn is_canvas_conflict(e: &CliError) -> bool {
+    matches!(e, CliError::Relay { status: 409, body } if body.contains("conflict: canvas"))
 }
 
 /// Returns `true` if a stored-event exhaustion error is ambiguous (the relay
@@ -250,7 +257,9 @@ fn is_safe_media_path_segment(sha256_ext: &str) -> bool {
     match segments.as_slice() {
         [hash] => is_lower_hex_sha256(hash),
         [hash, ext] => is_lower_hex_sha256(hash) && is_safe_media_ext(ext),
-        [hash, "thumb", "webp" | "jpg"] => is_lower_hex_sha256(hash),
+        [hash, "thumb", "webp" | "jpg"] | [hash, "emoji" | "medium" | "large", "webp"] => {
+            is_lower_hex_sha256(hash)
+        }
         _ => false,
     }
 }
@@ -282,7 +291,8 @@ fn media_url_from_input(relay_url: &str, input: &str) -> Result<String, CliError
         };
         if !is_safe_media_path_segment(sha256_ext) {
             return Err(CliError::Usage(
-                "media path must be sha256, sha256.ext, or sha256.thumb.{webp,jpg}".to_string(),
+                "media path must be sha256, sha256.ext, or an image variant like sha256.thumb.webp"
+                    .to_string(),
             ));
         }
         let relay = url::Url::parse(relay_url)
@@ -311,7 +321,8 @@ fn media_url_from_input(relay_url: &str, input: &str) -> Result<String, CliError
     }
     if !is_safe_media_path_segment(sha256_ext) {
         return Err(CliError::Usage(
-            "media input must be sha256, sha256.ext, or sha256.thumb.{webp,jpg}".to_string(),
+            "media input must be sha256, sha256.ext, or an image variant like sha256.thumb.webp"
+                .to_string(),
         ));
     }
     Ok(format!(
@@ -376,6 +387,30 @@ mod media_download_tests {
             media_url_from_input("https://relay.example/", &format!("/media/{hash}.jpg")).unwrap(),
             format!("https://relay.example/media/{hash}.jpg")
         );
+    }
+
+    #[test]
+    fn media_url_accepts_image_variants() {
+        let hash = "a".repeat(64);
+        for variant in [
+            "thumb.webp",
+            "thumb.jpg",
+            "emoji.webp",
+            "medium.webp",
+            "large.webp",
+        ] {
+            assert!(
+                media_url_from_input("https://relay.example", &format!("{hash}.{variant}")).is_ok(),
+                "{variant}"
+            );
+        }
+        for variant in ["emoji.jpg", "small.webp", "thumb.png"] {
+            assert!(
+                media_url_from_input("https://relay.example", &format!("{hash}.{variant}"))
+                    .is_err(),
+                "{variant}"
+            );
+        }
     }
 
     #[test]
@@ -571,11 +606,10 @@ impl BuzzClient {
     /// A value of zero for either variable is treated as invalid and falls back to the default.
     /// A client for the relay at `relay_url`, as configured.
     pub fn new(relay_url: String, credentials: Credentials) -> Result<Self, CliError> {
-        let http = reqwest::Client::builder()
+        let http = buzz_core::http::client_builder()
             // Never replay credentials to a redirect target: reqwest strips
             // `Authorization` across origins but not `x-auth-tag` or the
             // NIP-FI assertion. A 3xx surfaces as a relay error instead.
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()
@@ -1123,8 +1157,7 @@ impl BuzzClient {
         let url = format!("{}{path}", self.relay_url);
         let body = serde_json::to_vec(body).map_err(|e| CliError::Other(e.to_string()))?;
         let unknown = |detail: String| CliError::DeliveryUnknown(detail);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let http = buzz_core::http::client_builder()
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()?;
@@ -1161,7 +1194,7 @@ impl BuzzClient {
     /// Submit a signed Nostr event via POST /events.
     ///
     /// For command kinds the relay executes without deduplication (moderation
-    /// 9040–9044, relay-admin 9030–9033, identity archive 9035–9036, NIP-43
+    /// 9040–9044, relay-admin 9030–9034, identity archive 9035–9036, NIP-43
     /// leave 28936), an ambiguous
     /// outcome (mid-request error, body loss, non-ingest 429, or 502/503/504)
     /// surfaces as `CliError::DeliveryUnknown` instead of being retried.  These
@@ -1361,7 +1394,7 @@ impl BuzzClient {
             // Once an attempt may have been stored, no later answer settles
             // the outcome, except a canvas 409, which the canvas command
             // resolves by looking the canvas up.
-            let settled = matches!(e, CliError::Relay { status: 409, body } if body.contains("canvas changed"));
+            let settled = is_canvas_conflict(e);
             if is_stored_event_exhaustion_ambiguous(e)
                 || (maybe_delivered.load(std::sync::atomic::Ordering::Relaxed) && !settled)
             {
@@ -1589,10 +1622,8 @@ impl BuzzClient {
     pub async fn download_media(&self, input: &str) -> Result<bytes::Bytes, CliError> {
         let url = media_url_from_input(&self.relay_url, input)?;
         // Use a dedicated client: 120 s timeout, no redirect forwarding.
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(Duration::from_secs(120))
-            // Do not forward Authorization or x-auth-tag to redirect targets.
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CliError::Other(format!("http client init failed: {e}")))?;
         self.with_retry_body(|| {

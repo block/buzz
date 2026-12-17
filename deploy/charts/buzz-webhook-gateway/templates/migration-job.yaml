@@ -1,0 +1,39 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrate
+  labels: {{- include "webhook.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "webhook.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+      {{- with .Values.migration.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- include "webhook.podSecurity" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "webhook.image" . | quote }}
+          args: ["--migrate-only"]
+          securityContext: {{- include "webhook.containerSecurity" . | nindent 12 }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.migration.existingSecret | quote }}
+                  key: DATABASE_URL
+            - name: BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE
+              value: {{ required "set migration.runtimeDatabaseRole to the runtime database login" .Values.migration.runtimeDatabaseRole | quote }}
+          resources: {{- toYaml .Values.migration.resources | nindent 12 }}

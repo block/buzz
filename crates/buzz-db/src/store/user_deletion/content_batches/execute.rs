@@ -52,6 +52,28 @@ async fn execute_session(
     writer: &mut impl Write,
     stage: Option<(&EntityLease, Uuid)>,
 ) -> Result<ContentBatchSummary> {
+    let mut plan = prepare_session(session, options).await?;
+    plan.start["record"] = json!("delete_start");
+    plan.start["read_only"] = json!(false);
+    plan.start["execution"] =
+        json!("print each batch, commit, then print batch_committed; rerun after interruption");
+    line(writer, &plan.start)?;
+    for batch in &plan.batches {
+        execute_owned_batch(session, options, &plan.start, batch, writer, stage).await?;
+    }
+    forget_stale_previews(session, options, &plan.start, stage).await?;
+    grouped::verify_remaining(&mut *session.acquire().await?, options, &plan.start).await?;
+    plan.summary.record = "delete_complete";
+    line(writer, &plan.summary)?;
+    Ok(plan.summary)
+}
+
+/// Plan the run on the session's one connection and load the plan into its
+/// temporary worklist, in one repeatable-read snapshot.
+pub(super) async fn prepare_session(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+) -> Result<Plan> {
     let mut planning = session.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='30s'")
         .execute(&mut *planning)
@@ -67,24 +89,13 @@ async fn execute_session(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *planning)
         .await?;
-    let mut plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
+    let plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
     if plan.summary.warnings != 0 {
         return Err(invalid("selected records have active-work warnings; nothing deleted; inspect --read-only output"));
     }
     grouped::prepare(&mut planning, options.community, &plan).await?;
     planning.commit().await?;
-    plan.start["record"] = json!("delete_start");
-    plan.start["read_only"] = json!(false);
-    plan.start["execution"] =
-        json!("print each batch, commit, then print batch_committed; rerun after interruption");
-    line(writer, &plan.start)?;
-    for batch in &plan.batches {
-        execute_owned_batch(session, options, &plan.start, batch, writer, stage).await?;
-    }
-    grouped::verify_remaining(&mut *session.acquire().await?, options, &plan.start).await?;
-    plan.summary.record = "delete_complete";
-    line(writer, &plan.summary)?;
-    Ok(plan.summary)
+    Ok(plan)
 }
 
 pub(super) fn items(batch: &Value) -> Result<&Vec<Value>> {
@@ -95,21 +106,29 @@ pub(super) fn items(batch: &Value) -> Result<&Vec<Value>> {
 
 // SQL identifiers and key expressions are exclusively from this static list.
 // JSON keys are bound parameters, never interpolated SQL or caller input.
+// It is also the table list content cleanup declares to the table registry.
+pub(super) const SELECTIONS: &[(&str, &str)] = &[
+    ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
+    ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
+    ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
+    ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
+    ("push_wake_outbox", "id=($2->>'id')::uuid"),
+    ("operator_listener_outbox", "id=($2->>'id')::uuid"),
+    ("workflows", "id=($2->>'id')::uuid"),
+    ("workflow_runs", "id=($2->>'id')::uuid"),
+    ("workflow_approvals", "token=decode($2->>'token','hex')"),
+    ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
+    ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
+    ("scheduled_sends", "author=decode($2->>'author','hex') AND schedule_id=$2->>'schedule_id'"),
+];
+
 pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
-    Ok(match item["table"].as_str() {
-        Some("events") => ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
-        Some("reactions") => ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
-        Some("event_mentions") => ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
-        Some("push_match_queue") => ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
-        Some("push_wake_outbox") => ("push_wake_outbox", "id=($2->>'id')::uuid"),
-        Some("operator_listener_outbox") => ("operator_listener_outbox", "id=($2->>'id')::uuid"),
-        Some("workflows") => ("workflows", "id=($2->>'id')::uuid"),
-        Some("workflow_runs") => ("workflow_runs", "id=($2->>'id')::uuid"),
-        Some("workflow_approvals") => ("workflow_approvals", "token=decode($2->>'token','hex')"),
-        Some("scheduled_workflow_fires") => ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
-        Some("push_leases") => ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
-        _ => return Err(invalid("unknown internal batch table")),
-    })
+    let table = item["table"].as_str();
+    SELECTIONS
+        .iter()
+        .copied()
+        .find(|(name, _)| Some(*name) == table)
+        .ok_or_else(|| invalid("unknown internal batch table"))
 }
 
 pub(super) async fn execute_owned_batch(
@@ -122,6 +141,54 @@ pub(super) async fn execute_owned_batch(
 ) -> Result<()> {
     // A blocked or failed output must never hold a community write lock.
     line(writer, batch)?;
+    let mut tx = admitted(session, options, start, stage).await?;
+    grouped::execute(&mut tx, batch).await?;
+    if let Some((lease, _)) = stage {
+        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+    }
+    tx.commit().await?;
+    line(
+        writer,
+        &json!({"record":"batch_committed", "number":batch["number"], "items":items(batch)?.len()}),
+    )?;
+    Ok(())
+}
+
+/// Clear the cached previews that still name a target once every batch has
+/// committed (see [`grouped::stale_previews`]), so a row that slipped past a
+/// batch does not keep every rerun refusing. Found without the lock; only a
+/// run that finds some takes it, admitted like a batch.
+async fn forget_stale_previews(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+    start: &Value,
+    stage: Option<(&EntityLease, Uuid)>,
+) -> Result<()> {
+    let targets = grouped::targets(start)?;
+    let stale =
+        grouped::stale_previews(&mut *session.acquire().await?, options.community, &targets)
+            .await?;
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let mut tx = admitted(session, options, start, stage).await?;
+    grouped::forget_stale_previews(tx.conn(), options.community, &targets, &stale).await?;
+    if let Some((lease, _)) = stage {
+        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Begin a transaction holding the community's exclusive deletion lock,
+/// with the plan's ownership and any stage's approved scope rechecked, and
+/// admit it for the community's writes.
+async fn admitted(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+    start: &Value,
+    stage: Option<(&EntityLease, Uuid)>,
+) -> Result<crate::CommunityTx> {
     let community = options.community;
     let mut tx = session.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -136,8 +203,14 @@ pub(super) async fn execute_owned_batch(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
-    // Serving writers already hold the shared form of this lock. Keep the
-    // exclusive section short: at most one bounded batch, never the whole run.
+    // Serving writers hold the shared form of this lock, so taking it
+    // exclusive keeps every writer out of the community while the batch runs:
+    // that is the exclusion in force today. Keep the section short: at most one
+    // bounded batch, never the whole run. The batch does not depend on it for
+    // replies and reactions: their writers lock the event they name
+    // `FOR KEY SHARE` and the batch locks it `FOR UPDATE` (`grouped::execute`),
+    // which `parent_locks_postgres_tests` proves with this lock bypassed. The
+    // lock still orders the outbox check below against an indexer's first read.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(crate::deletion::community_deletion_lock_key(
             crate::CommunityId::from_uuid(community),
@@ -146,12 +219,17 @@ pub(super) async fn execute_owned_batch(
         .await?;
     crate::deletion::guard_community_write(&mut tx, crate::CommunityId::from_uuid(community))
         .await?;
+    // This runs outside the relay (`buzz-admin user-deletions`), where nothing
+    // else turns the outbox on. An indexer marks the database before it reads
+    // any message, and its reads wait for this lock, so checking here, per
+    // batch, also covers an indexer that starts mid-job.
+    crate::search_outbox::enable_if_indexed(&mut tx).await?;
     ownership::recheck(&mut tx, options, start).await?;
     if let Some((lease, stage_id)) = stage {
         let request = crate::store::entity_deletion::lock_owned(&mut tx, lease).await?;
         crate::store::entity_deletion::validate_approved_inventory(&mut tx, &request).await?;
         let expected = crate::user_deletion::UserDeletionInventory::read(&request)?
-            .inputs(&request.target, Some(community))?;
+            .non_owner_inputs(&request.target, Some(community))?;
         let inputs: Option<Value> = sqlx::query_scalar("SELECT metadata_json->'inputs' FROM entity_deletion_stage_history WHERE id=$1 AND request_id=$2 AND stage='purge_content' AND target_community_id=$3 AND is_current AND status='running' FOR UPDATE")
             .bind(stage_id).bind(lease.request_id).bind(community).fetch_optional(&mut *tx).await?;
         if request.target != normalize_user_deletion_pubkey(&options.pubkey)?
@@ -160,20 +238,10 @@ pub(super) async fn execute_owned_batch(
             return Err(invalid("content stage differs from approved scope"));
         }
     }
-    let mut tx = crate::AdmittedTx::admit(
+    crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(session.clone()),
-        crate::CommunityId::from_uuid(community),
+        crate::WriteScope::Community(crate::CommunityId::from_uuid(community)),
     )
-    .await?;
-    grouped::execute(&mut tx, batch).await?;
-    if let Some((lease, _)) = stage {
-        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
-    }
-    tx.commit().await?;
-    line(
-        writer,
-        &json!({"record":"batch_committed", "number":batch["number"], "items":items(batch)?.len()}),
-    )?;
-    Ok(())
+    .await
 }

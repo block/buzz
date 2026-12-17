@@ -9,6 +9,7 @@ use axum::{
 };
 use buzz_auth::DenialClass;
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -194,7 +195,10 @@ async fn admission_checks(
     crate::nip_fi_test_hooks::before_http_ban_recheck(principal.tenant.community()).await;
     let restrictions = state
         .db
-        .moderation_restriction_state(principal.tenant.community(), &principal.actor.to_bytes())
+        .moderation_restriction_state(
+            Scope::Home(principal.tenant.community()),
+            &principal.actor.to_bytes(),
+        )
         .await
         .map_err(|_| {
             crate::nip_fi_http::owner_refused(
@@ -221,12 +225,20 @@ async fn admission_checks(
     Ok(())
 }
 
-/// Largest serialized API response; a larger one is a 503.
+/// Largest serialized API response, except a `since` read; a larger one is
+/// a 503.
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(super) fn response(value: impl serde::Serialize) -> Result<Response, Error> {
-    let bytes = serde_json::to_vec(&value).map_err(|_| Error::unavailable())?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
+    json_response(
+        serde_json::to_vec(&value).map_err(|_| Error::unavailable())?,
+        MAX_RESPONSE_BYTES,
+    )
+}
+
+/// A response of JSON already serialized; a 503 when longer than `limit`.
+pub(super) fn json_response(bytes: Vec<u8>, limit: usize) -> Result<Response, Error> {
+    if bytes.len() > limit {
         return Err(Error::unavailable());
     }
     Ok((

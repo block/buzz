@@ -1,6 +1,8 @@
 use super::*;
 use crate::event::EventQuery;
 use crate::workflow::{create_workflow_run, get_workflow, upsert_workflow};
+use crate::Scope;
+use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
 async fn setup() -> (Db, CommunityId) {
@@ -9,7 +11,10 @@ async fn setup() -> (Db, CommunityId) {
         .expect("connect test database");
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("workflow-delete-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("workflow-delete-{}.example", Uuid::new_v4()),
+        )
         .await
         .expect("create community")
         .id;
@@ -48,7 +53,7 @@ async fn seed(
     .custom_created_at(Timestamp::from(created_at))
     .sign_with_keys(keys)
     .expect("sign definition");
-    db.replace_parameterized_event(community, &event, d_tag, None)
+    db.replace_parameterized_event(Scope::Home(community), &event, d_tag)
         .await
         .expect("seed definition");
     EventQuery {
@@ -61,7 +66,7 @@ async fn seed(
 
 async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
     assert_eq!(
-        db.query_events(query)
+        db.query_events(query.scope(), query)
             .await
             .expect("fresh definition query")
             .len(),
@@ -72,7 +77,7 @@ async fn assert_present(db: &Db, query: &EventQuery, id: Uuid) {
 
 async fn assert_absent(db: &Db, query: &EventQuery, id: Uuid) {
     assert!(db
-        .query_events(query)
+        .query_events(query.scope(), query)
         .await
         .expect("fresh definition query")
         .is_empty());
@@ -87,7 +92,7 @@ async fn assert_absent(db: &Db, query: &EventQuery, id: Uuid) {
 async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable() {
     let (db, community) = setup().await;
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("other-{}.example", Uuid::new_v4()))
         .await
         .expect("other community")
         .id;
@@ -102,7 +107,7 @@ async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable(
 
     let unchanged = db
         .delete_workflow_by_coordinate(
-            community,
+            Scope::Community(community),
             &Keys::generate().public_key().to_bytes(),
             &d_tag,
             now as i64,
@@ -135,8 +140,8 @@ async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable(
     .await
     .expect("scheduled claim linked to run");
     let (first, second) = tokio::join!(
-        db.delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64),
-        db.delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64),
+        db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64),
+        db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64),
     );
     let first = first.expect("first deletion");
     let second = second.expect("concurrent deletion");
@@ -152,11 +157,12 @@ async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable(
     assert_absent(&db, &query, id).await;
     assert_present(&db, &other_query, id).await;
     assert!(matches!(
-        db.get_workflow_run(community, run_id).await,
+        db.get_workflow_run(Scope::Community(community), run_id)
+            .await,
         Err(DbError::NotFound(_))
     ));
     let unchanged = db
-        .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("repeat deletion");
     assert!(!unchanged.changed);
@@ -174,7 +180,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     let now = Timestamp::now().as_secs();
     let query = seed(&db, community, &keys, id, &d_tag, now).await;
     let unchanged = db
-        .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64 - 1)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64 - 1)
         .await
         .expect("stale deletion");
     assert!(!unchanged.changed);
@@ -188,14 +194,14 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
         .await
         .expect("legacy deletion");
     assert_eq!(
-        db.query_events(&query)
+        db.query_events(query.scope(), &query)
             .await
             .expect("orphan definition")
             .len(),
         1
     );
     let repaired = db
-        .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("repair deletion");
     assert!(repaired.changed, "orphan-only cleanup must dispatch");
@@ -205,7 +211,7 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     let legacy_id = Uuid::new_v4();
     let legacy = seed(&db, community, &keys, legacy_id, "legacy-name", now).await;
     db.soft_delete_by_coordinate(
-        community,
+        Scope::Community(community),
         KIND_WORKFLOW_DEF as i32,
         &owner,
         "legacy-name",
@@ -214,7 +220,12 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     .await
     .expect("remove definition to leave only executable projection");
     let repaired = db
-        .delete_workflow_by_coordinate(community, &owner, "legacy-name", now as i64)
+        .delete_workflow_by_coordinate(
+            Scope::Community(community),
+            &owner,
+            "legacy-name",
+            now as i64,
+        )
         .await
         .expect("name coordinate deletion");
     assert!(repaired.changed, "projection-only cleanup must dispatch");
@@ -244,7 +255,7 @@ async fn workflow_deletion_rolls_back_both_representations_on_failure() {
     .await
     .expect("install failure trigger");
     let result = db
-        .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await;
     sqlx::raw_sql(
         "DROP TRIGGER reject_workflow_definition_delete ON events; \
@@ -255,7 +266,7 @@ async fn workflow_deletion_rolls_back_both_representations_on_failure() {
     .expect("remove failure trigger");
     assert!(result.is_err());
     assert_present(&db, &query, id).await;
-    db.delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+    db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("retry after failure");
     assert_absent(&db, &query, id).await;
@@ -281,12 +292,12 @@ async fn legacy_stored_deletion_repair_has_one_committed_dispatch_owner() {
         .sign_with_keys(&keys)
         .expect("sign legacy deletion");
     // Older relay versions could persist the request without applying deletion.
-    db.insert_event_with_thread_metadata(community, &deletion, None, None)
+    db.insert_event_with_thread_metadata(Scope::Home(community), &deletion, None)
         .await
         .expect("legacy request");
     let (first, second) = tokio::join!(
-        db.insert_workflow_deletion(community, &deletion, &owner, &d_tag),
-        db.insert_workflow_deletion(community, &deletion, &owner, &d_tag),
+        db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag),
+        db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag),
     );
     let (_, first_dispatch, _) = first.expect("first repair");
     let (_, second_dispatch, _) = second.expect("concurrent repair");
@@ -296,7 +307,7 @@ async fn legacy_stored_deletion_repair_has_one_committed_dispatch_owner() {
     );
     assert_absent(&db, &query, id).await;
     assert!(
-        !db.insert_workflow_deletion(community, &deletion, &owner, &d_tag)
+        !db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag)
             .await
             .expect("completed duplicate")
             .1
@@ -340,14 +351,14 @@ async fn quiescing_community_rejects_workflow_deletion_at_admission_before_repla
     let bounded = std::time::Duration::from_secs(5);
     let by_coordinate = tokio::time::timeout(
         bounded,
-        db.delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64),
+        db.delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64),
     )
     .await
     .expect("admission must reject before waiting on the replacement lock")
     .expect_err("a quiescing community must reject coordinate deletion");
     let with_request = tokio::time::timeout(
         bounded,
-        db.insert_workflow_deletion(community, &deletion, &owner, &d_tag),
+        db.insert_workflow_deletion(Scope::Community(community), &deletion, &owner, &d_tag),
     )
     .await
     .expect("admission must reject before any deletion write")
@@ -416,28 +427,40 @@ async fn workflow_deletion_removes_children_without_cascades() {
     .execute(&db.pool)
     .await
     .expect("scheduled claim linked to run");
-    // One approval hangs off the workflow; the other names a different
+    // One approval hangs off the workflow. The other names a different
     // workflow but this workflow's run, so only the run_id branch reaches it.
-    for (token, workflow_id) in [("workflow-approval", id), ("run-approval", other)] {
-        crate::workflow::create_approval(
-            &db.pool,
-            crate::workflow::CreateApprovalParams {
-                community_id: community,
-                token,
-                workflow_id,
-                run_id,
-                step_id: "gate",
-                step_index: 0,
-                approver_spec: "@anyone",
-                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-            },
-        )
-        .await
-        .expect("approval");
-    }
+    // `create_approval` now refuses that pair, so insert it as a row written
+    // before the check.
+    crate::workflow::create_approval(
+        &db.pool,
+        community,
+        crate::workflow::CreateApprovalParams {
+            token: "workflow-approval",
+            workflow_id: id,
+            run_id,
+            step_id: "gate",
+            step_index: 0,
+            approver_spec: "@anyone",
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        },
+    )
+    .await
+    .expect("approval");
+    sqlx::query(
+        "INSERT INTO workflow_approvals (community_id, token, workflow_id, run_id, step_id, \
+         step_index, approver_spec, status, expires_at) \
+         VALUES ($1, $2, $3, $4, 'gate', 0, '@anyone', 'pending', NOW() + INTERVAL '1 hour')",
+    )
+    .bind(community.as_uuid())
+    .bind(Uuid::new_v4().as_bytes().to_vec())
+    .bind(other)
+    .bind(run_id)
+    .execute(&db.pool)
+    .await
+    .expect("cross-workflow approval written before the check");
 
     let outcome = db
-        .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
         .await
         .expect("delete without cascades");
     assert!(outcome.changed);
@@ -492,7 +515,7 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_run() {
     let deleter = Db::from_pool(crate::test_support::named_pool(&name).await);
     let deletion = tokio::spawn(async move {
         deleter
-            .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+            .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
             .await
     });
     crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
@@ -542,9 +565,12 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_cross_workflow_appro
     crate::store::reference_check::require_workflow(&mut inserter, community, other)
         .await
         .expect("lock workflow as the approval writer does");
-    crate::store::reference_check::require_workflow_run(&mut inserter, community, run_id)
+    // The approval writer now refuses a run of another workflow. A row like
+    // this can still exist from before that check, so lock the run the way
+    // that older writer did.
+    crate::store::reference_check::require_workflow_run(&mut inserter, community, id, run_id)
         .await
-        .expect("lock run as the approval writer does");
+        .expect("lock run as the older approval writer did");
     sqlx::query(
         "INSERT INTO workflow_approvals (community_id, token, workflow_id, run_id, step_id, \
          step_index, approver_spec, status, expires_at) \
@@ -562,7 +588,7 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_cross_workflow_appro
     let deleter = Db::from_pool(crate::test_support::named_pool(&name).await);
     let deletion = tokio::spawn(async move {
         deleter
-            .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+            .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
             .await
     });
     crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
@@ -637,7 +663,7 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
     let deleter = Db::from_pool(crate::test_support::named_pool(&name).await);
     let deletion = tokio::spawn(async move {
         deleter
-            .delete_workflow_by_coordinate(community, &owner, &d_tag, now as i64)
+            .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
             .await
     });
     crate::test_support::wait_for_lock_wait(&db.pool, &name).await;
@@ -675,9 +701,9 @@ async fn workflow_deletion_waits_for_concurrent_fire_attach_without_deadlock() {
 /// Take the locks a workflow delete takes first: the workflow row and its
 /// runs, `FOR UPDATE`. The caller finishes the delete with
 /// [`delete_workflow_with_children`] and commits.
-async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> AdmittedTx {
+async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -> CommunityTx {
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin delete");
     sqlx::query("SELECT id FROM workflows WHERE community_id = $1 AND id = $2 FOR UPDATE")
@@ -703,7 +729,7 @@ async fn begin_delete_holding_locks(db: &Db, community: CommunityId, id: Uuid) -
 /// Returns the writer's result, which ran strictly after the delete.
 async fn write_while_delete_holds_locks<T: Send + 'static>(
     db: &Db,
-    mut holder: AdmittedTx,
+    mut holder: CommunityTx,
     workflow_id: Uuid,
     writer: impl FnOnce(Db) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>,
 ) -> T {
@@ -743,7 +769,7 @@ async fn fire_claim_waits_for_workflow_delete_and_leaves_no_orphan_fire() {
     let claim = write_while_delete_holds_locks(&db, holder, id, move |writer| {
         Box::pin(async move {
             writer
-                .claim_scheduled_workflow_fire(community, id, chrono::Utc::now())
+                .claim_scheduled_workflow_fire(Scope::Community(community), id, chrono::Utc::now())
                 .await
         })
     })
@@ -790,7 +816,7 @@ async fn run_create_waits_for_workflow_delete_and_leaves_no_orphan_run() {
         Box::pin(async move {
             writer
                 .create_workflow_run(
-                    community,
+                    Scope::Community(community),
                     id,
                     None,
                     None,
@@ -812,9 +838,13 @@ async fn run_create_waits_for_workflow_delete_and_leaves_no_orphan_run() {
     );
 }
 
-/// An approval racing the delete of the workflow it names, or of the run it
-/// names under another workflow, waits on that parent's lock and then fails.
-async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_workflow: bool) {
+/// An approval racing its workflow's delete waits for the delete and is
+/// rejected. A cross-workflow approval no longer reaches this race:
+/// `create_approval` refuses a run of another workflow up front
+/// (`create_approval_rejects_missing_workflow_or_run_without_foreign_keys`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn approval_create_waits_for_workflow_delete_and_leaves_no_orphan_approval() {
     let (db, community) = setup().await;
     let keys = Keys::generate();
     let now = Timestamp::now().as_secs();
@@ -832,24 +862,22 @@ async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_w
     )
     .await
     .expect("run");
-    // Either the approval names the workflow being deleted, or it names the
-    // surviving workflow and only its run belongs to the deleted one.
-    let approval_workflow = if names_deleted_workflow { id } else { other };
-
     let holder = begin_delete_holding_locks(&db, community, id).await;
     let approved = write_while_delete_holds_locks(&db, holder, id, move |writer| {
         Box::pin(async move {
             writer
-                .create_approval(crate::workflow::CreateApprovalParams {
-                    community_id: community,
-                    token: "racing-approval",
-                    workflow_id: approval_workflow,
-                    run_id,
-                    step_id: "gate",
-                    step_index: 0,
-                    approver_spec: "@anyone",
-                    expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                })
+                .create_approval(
+                    Scope::Community(community),
+                    crate::workflow::CreateApprovalParams {
+                        token: "racing-approval",
+                        workflow_id: id,
+                        run_id,
+                        step_id: "gate",
+                        step_index: 0,
+                        approver_spec: "@anyone",
+                        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                    },
+                )
                 .await
         })
     })
@@ -865,16 +893,4 @@ async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_w
         "no orphan approval may survive the delete"
     );
     assert!(get_workflow(&db.pool, community, other).await.is_ok());
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn approval_create_waits_for_workflow_delete_and_leaves_no_orphan_approval() {
-    approval_waits_for_delete_and_leaves_no_orphan_approval(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn cross_workflow_approval_create_waits_for_run_delete_and_leaves_no_orphan_approval() {
-    approval_waits_for_delete_and_leaves_no_orphan_approval(false).await;
 }

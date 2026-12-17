@@ -19,7 +19,7 @@ tokio        = { workspace = true, features = ["test-util"] }
 [dependencies]
 unicode-normalization = "0.1.25"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 base64       = { workspace = true }
 chrono       = { workspace = true }
 dashmap      = { workspace = true }

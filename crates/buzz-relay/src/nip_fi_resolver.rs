@@ -30,6 +30,7 @@
 //! number; a "not found" read while the sequence moved is not cached.
 //! Snapshot reads are lock-free.
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -98,17 +99,29 @@ impl Default for ResolverBounds {
     }
 }
 
+#[cfg(test)]
+impl ResolverBounds {
+    /// [`Self::from_snapshot`] over the process environment.
+    pub fn from_env(db_pool_size: u32) -> Result<Self, ConfigError> {
+        Self::from_snapshot(&*crate::config::load_env()?, db_pool_size)
+    }
+}
+
 impl ResolverBounds {
     /// Read the tunable bounds from the environment, defaulting unset ones,
     /// and keep `max_inflight` below `db_pool_size` (at least 1).
-    pub fn from_env(db_pool_size: u32) -> Result<Self, ConfigError> {
+    pub fn from_snapshot(
+        env: &crate::settings::registry::EnvSnapshot,
+        db_pool_size: u32,
+    ) -> Result<Self, ConfigError> {
         let d = Self::default();
         let bounded = |name: &str, max: u64, default: usize| -> Result<usize, ConfigError> {
-            Ok(crate::nip_fi_config::parse_u64_bounded(name, 1, max)?
+            Ok(crate::nip_fi_config::parse_u64_bounded(env, name, 1, max)?
                 .map_or(default, |v| v as usize))
         };
         let below_interval = REFRESH_INTERVAL.as_millis() as u64 - 1;
         let refresh_timeout = crate::nip_fi_config::parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS",
             1,
             below_interval,
@@ -160,7 +173,7 @@ pub trait BindingSource: Send + Sync + 'static {
 impl BindingSource for buzz_db::Db {
     fn load<'a>(&'a self, registry: &'a [String], max_rows: usize) -> BoxFuture<'a, SnapshotRows> {
         async move {
-            self.load_nip_fi_binding_snapshot(registry, max_rows)
+            self.load_nip_fi_binding_snapshot(Scope::Fleet, registry, max_rows)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -173,7 +186,7 @@ impl BindingSource for buzz_db::Db {
         registry: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, String>> {
         async move {
-            self.lookup_nip_fi_admission_binding(host, registry)
+            self.lookup_nip_fi_admission_binding(Scope::Fleet, host, registry)
                 .await
                 .map_err(|e| e.to_string())
         }

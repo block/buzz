@@ -1,4 +1,5 @@
 //! Fresh media reads use primary-database event and channel state.
+use crate::Scope;
 use crate::{Db, DbError, Result};
 use buzz_core::{kind, media::reference_hashes, CommunityId};
 use buzz_datastore_tracing::datastore_span;
@@ -23,11 +24,14 @@ fn edit_governed_kinds_sql() -> String {
         .join(",")
 }
 
-fn edit_target(alias: &str) -> String {
+/// The id the message edit aliased `alias` targets, in the exact spelling
+/// `idx_events_media_edit_target` indexes.
+pub(crate) fn edit_target(alias: &str) -> String {
     MEDIA_EDIT_TARGET_SQL.replacen("(tags,", &format!("({alias}.tags,"), 1)
 }
 
 pub(super) fn latest_message_edit_sql() -> String {
+    // scope-lint: manual: events WHERE e.community_id=$1; only edit_target() is formatted
     format!("SELECT e.* FROM events e WHERE e.community_id=$1 AND e.channel_id=$2 AND e.kind=40003 AND e.deleted_at IS NULL AND {}=$3 ORDER BY e.created_at DESC,e.id DESC LIMIT 1", edit_target("e"))
 }
 
@@ -53,17 +57,37 @@ pub struct MessageEditState {
     pub edit: Option<nostr::Event>,
 }
 
+/// Record sticky publication boundaries inside an existing admitted transaction.
+/// Used by atomic scheduled-send release so uploader previews are only consumed
+/// when the message actually commits.
+pub async fn record_media_publications_in_transaction(
+    tx: &mut crate::CommunityTx,
+    hashes: &[String],
+) -> Result<()> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, hash FROM unnest($2::text[]) AS hashes(hash) ON CONFLICT DO NOTHING")
+        .bind(tx.community().as_uuid())
+        .bind(hashes)
+        .execute(tx.conn())
+        .await?;
+    Ok(())
+}
+
 impl Db {
     /// Read effective edit metadata using the normalized-target
     /// index. Channel membership, source liveness and edit selection share a
     /// repeatable-read primary snapshot; no replica or membership cache is used.
+    ///
+    /// Scope: [`Scope::Channel`].
     pub async fn message_edit_state(
         &self,
-        community: CommunityId,
-        channel: uuid::Uuid,
+        scope: Scope,
         target: &[u8],
         reader: &[u8],
     ) -> Result<Option<MessageEditState>> {
+        let (community, channel) = scope.channel_key()?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
@@ -75,14 +99,20 @@ impl Db {
         // get_readable_named_only_channels}.
         // The channel is explicitly named by this read, so open unlisted and
         // named-only channels follow the normal explicit-channel read policy.
-        let original_sql = format!("SELECT e.* FROM events e JOIN channels c ON c.community_id=e.community_id AND c.id=e.channel_id WHERE e.community_id=$1 AND e.channel_id=$2 AND e.id=$3 AND e.kind IN ({}) AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.pubkey=$4 AND cm.removed_at IS NULL))", edit_governed_kinds_sql());
-        let original = sqlx::query(sqlx::AssertSqlSafe(original_sql))
-            .bind(community.as_uuid())
-            .bind(channel)
-            .bind(target)
-            .bind(reader)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let governed_kinds: Vec<i32> = buzz_core::media::EDIT_GOVERNED_KINDS
+            .iter()
+            .map(|kind| i32::from(*kind))
+            .collect();
+        let original = sqlx::query(
+            "SELECT e.* FROM events e JOIN channels c ON c.community_id=e.community_id AND c.id=e.channel_id WHERE e.community_id=$1 AND e.channel_id=$2 AND e.id=$3 AND e.kind = ANY($5) AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.pubkey=$4 AND cm.removed_at IS NULL AND cm.role::text<>'writer'))",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(target)
+        .bind(reader)
+        .bind(governed_kinds)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(original) = original else {
             tx.commit().await?;
             return Ok(None);
@@ -91,6 +121,7 @@ impl Db {
             .ok_or_else(|| DbError::InvalidData("unreadable original message row".into()))?
             .event;
         let sql = latest_message_edit_sql();
+        // scope-lint: manual: latest_message_edit_sql reads events WHERE e.community_id=$1
         let edit = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(channel)
@@ -109,13 +140,16 @@ impl Db {
 
     /// Record possession after the upload pipeline verified the actual bytes.
     /// Independent of optional audit and moderation records; admission fences deletion.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "record_media_upload", system = "postgresql")]
     pub async fn record_media_upload(
         &self,
-        community: CommunityId,
+        scope: Scope,
         sha256: &str,
         pubkey: &[u8],
     ) -> Result<()> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -130,19 +164,17 @@ impl Db {
 
     /// Record a sticky publication boundary before dispatch, even if the later
     /// command fails. This grants no read access and survives source purging.
-    pub async fn record_media_publications(
-        &self,
-        community: CommunityId,
-        hashes: Vec<String>,
-    ) -> Result<()> {
+    ///
+    /// Scope: [`Scope::Home`].
+    pub async fn record_media_publications(&self, scope: Scope, hashes: Vec<String>) -> Result<()> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING")
-            .bind(community.as_uuid()).bind(hashes).execute(tx.conn()).await?;
+        record_media_publications_in_transaction(&mut tx, &hashes).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -151,11 +183,15 @@ impl Db {
     /// or read replica. A repeatable-read snapshot covers both indexed references
     /// and profile fallback, including the absence check for uploader previews.
     /// `visible` is the ordinary relay REQ visibility predicate.
+    ///
+    /// Scope: [`Scope::Community`] (lookup by media hash). It scans the
+    /// messages that reference the hash in every channel and checks the
+    /// reader's membership in those channels.
     #[allow(clippy::too_many_arguments)] // Complete tenant/media/reader authority stays explicit.
     #[datastore_span(name = "media_access", system = "postgresql")]
     pub async fn media_access(
         &self,
-        community: CommunityId,
+        scope: Scope,
         sha256: &str,
         ext: &str,
         base: &str,
@@ -163,6 +199,7 @@ impl Db {
         for_publication: bool,
         visible: fn(&nostr::Event, &[u8]) -> bool,
     ) -> Result<MediaAccess> {
+        let community = scope.whole_community_key()?;
         let _permit = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             self.media_authorization_slots.acquire(),
@@ -296,61 +333,22 @@ pub(super) fn media_reference_query(
     probe: usize,
     readable_only: bool,
 ) -> QueryBuilder<Postgres> {
-    let mut query = QueryBuilder::<Postgres>::new("");
-    query.push("SELECT id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,");
-    query.push(if readable_only { "true" } else { "false" });
-    query.push(" AS readable FROM (");
-    query.push("SELECT e.id,e.pubkey,e.created_at,e.kind,");
-    query.push(if probe == 3 {
-        "jsonb_path_query_array(e.tags, 'strict $[*] ? (@[0] == \"link-preview\")') AS tags,"
-    } else {
-        "e.tags,"
-    });
-    query.push(
-                "e.content,e.sig,e.received_at,e.channel_id, \
-                 (e.deleted_at IS NULL AND (e.channel_id IS NULL OR EXISTS ( \
-                     SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
-                     AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
-                         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \
-                         AND m.removed_at IS NULL AND m.pubkey="
-            );
+    // Keep candidate discovery behind a MATERIALIZED fence so PostgreSQL cannot
+    // fold expensive readability SubPlans into the partition scan. A single tag
+    // containment predicate (rather than OR branches with a SubPlan) preserves
+    // GIN bitmap scans instead of scanning the community/deleted_at B-tree.
+    // scope-lint: manual: matched filters events by bound community_id; subqueries join on community_id
+    let mut query = QueryBuilder::<Postgres>::new(
+        "WITH matched AS MATERIALIZED (SELECT e.community_id,e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,e.deleted_at FROM events e WHERE e.community_id=",
+    );
     query
-        .push_bind(pubkey)
-        .push(format!(
-            ")))) AND (e.kind <> 40003 OR EXISTS (SELECT 1 FROM events original \
-                WHERE original.community_id=e.community_id AND original.channel_id=e.channel_id \
-                AND original.deleted_at IS NULL AND original.kind IN ({}) \
-                AND ",
-            edit_governed_kinds_sql(),
-        ))
-        .push(edit_target("e"))
-        .push(
-            "=original.id AND NOT EXISTS (SELECT 1 FROM events newer \
-                    WHERE newer.community_id=e.community_id AND newer.channel_id=e.channel_id \
-                    AND newer.kind=40003 AND newer.deleted_at IS NULL \
-                    AND (newer.created_at,newer.id) > (e.created_at,e.id) AND ",
-        )
-        .push(edit_target("newer"))
-        .push("=original.id))) ");
-    if probe == 3 {
-        // The renderer retains snapshots unless the original or any live
-        // edit suppresses them; later body edits never undo suppression.
-        query.push(format!("AND e.kind IN ({}) AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb) AND EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
-            .push(edit_target("edit")).push("=e.id) AND NOT EXISTS (SELECT 1 FROM events suppressed WHERE suppressed.community_id=e.community_id AND suppressed.channel_id=e.channel_id AND suppressed.kind=40003 AND suppressed.deleted_at IS NULL AND ")
-            .push(edit_target("suppressed")).push("=e.id AND EXISTS (SELECT 1 FROM jsonb_array_elements(suppressed.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb))");
-    } else {
-        query.push(format!("AND (e.kind NOT IN ({}) OR NOT EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
-            .push(edit_target("edit")).push("=e.id))");
-    }
-    query
-        .push(") AS readable FROM events e WHERE e.community_id=")
         .push_bind(*community.as_uuid())
         .push(" AND e.deleted_at IS NULL");
     if probe == 2 {
         // Never scan message bodies. Only profiles and personas have content references;
         // current profiles are indexed by community/kind/deleted_at.
         query
-            .push(" AND e.kind IN (0,30175) AND e.deleted_at IS NULL AND (strpos(e.content, ")
+            .push(" AND e.kind IN (0,30175) AND (strpos(e.content, ")
             .push_bind(sha256)
             .push(") > 0) AND CASE WHEN e.content IS JSON OBJECT THEN ((e.kind=0 AND ((jsonb_typeof(COALESCE(e.content::jsonb->'picture', e.content::jsonb->'image'))='string' AND strpos(COALESCE(e.content::jsonb->'picture',e.content::jsonb->'image') #>> '{}', ")
             .push_bind(sha256)
@@ -360,6 +358,69 @@ pub(super) fn media_reference_query(
             .push_bind(sha256)
             .push(") > 0)) ELSE false END");
     } else {
+        let selected: Vec<serde_json::Value> = if probe == 0 {
+            needles[..1].to_vec()
+        } else {
+            needles[1..]
+                .iter()
+                .filter(|needle| probe != 3 || needle[0][0].as_str() == Some("link-preview"))
+                .cloned()
+                .collect()
+        };
+        query
+            .push(" AND e.tags @> ANY(")
+            .push_bind(selected)
+            .push("::jsonb[])");
+    }
+    query.push(") ");
+    query.push("SELECT e.id,e.pubkey,e.created_at,e.kind,");
+    query.push(if probe == 3 {
+        "jsonb_path_query_array(e.tags, 'strict $[*] ? (@[0] == \"link-preview\")') AS tags,"
+    } else {
+        "e.tags,"
+    });
+    query.push("e.content,e.sig,e.received_at,e.channel_id,");
+    query.push(if readable_only { "true" } else { "false" });
+    query.push(" AS readable FROM matched e WHERE true");
+    if readable_only {
+        query.push(
+                " AND (e.deleted_at IS NULL AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
+                     SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
+                     AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
+                         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \
+                         AND m.removed_at IS NULL AND m.role::text <> 'writer' AND m.pubkey="
+            );
+        query
+            .push_bind(pubkey)
+            .push(format!(
+                ")))) AND (e.kind <> 40003 OR EXISTS (SELECT 1 FROM events original \
+                WHERE original.community_id=e.community_id AND original.channel_id=e.channel_id \
+                AND original.deleted_at IS NULL AND original.kind IN ({}) \
+                AND ",
+                edit_governed_kinds_sql(),
+            ))
+            .push(edit_target("e"))
+            .push(
+                "=original.id AND NOT EXISTS (SELECT 1 FROM events newer \
+                    WHERE newer.community_id=e.community_id AND newer.channel_id=e.channel_id \
+                    AND newer.kind=40003 AND newer.deleted_at IS NULL \
+                    AND (newer.created_at,newer.id) > (e.created_at,e.id) AND ",
+            )
+            .push(edit_target("newer"))
+            .push("=original.id))) ");
+        if probe == 3 {
+            // The renderer retains snapshots unless the original or any live
+            // edit suppresses them; later body edits never undo suppression.
+            query.push(format!("AND e.kind IN ({}) AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb) AND EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
+            .push(edit_target("edit")).push("=e.id) AND NOT EXISTS (SELECT 1 FROM events suppressed WHERE suppressed.community_id=e.community_id AND suppressed.channel_id=e.channel_id AND suppressed.kind=40003 AND suppressed.deleted_at IS NULL AND ")
+            .push(edit_target("suppressed")).push("=e.id AND EXISTS (SELECT 1 FROM jsonb_array_elements(suppressed.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb))");
+        } else {
+            query.push(format!("AND (e.kind NOT IN ({}) OR NOT EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
+            .push(edit_target("edit")).push("=e.id))");
+        }
+        query.push(")");
+    }
+    if probe != 2 {
         query.push(" AND (");
         let selected = if probe == 0 {
             &needles[..1]
@@ -425,9 +486,7 @@ pub(super) fn media_reference_query(
         }
         query.push(")");
     }
-    query.push(") candidate");
     if readable_only {
-        query.push(" WHERE readable");
         // Match the ordinary visibility classes before budgeting candidates.
         // The relay predicate still performs its authoritative final check.
         let gated: Vec<i32> = kind::P_GATED_KINDS

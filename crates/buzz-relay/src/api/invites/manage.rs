@@ -3,6 +3,7 @@
 //! Neither response nor access line carries an invite code or its hash, and
 //! request errors are fixed strings that never echo input.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -96,7 +97,7 @@ pub async fn list_invites(
 
     let invites = match state
         .db
-        .list_relay_invites(tenant.community(), limit, before)
+        .list_relay_invites(Scope::Home(tenant.community()), limit, before)
         .await
     {
         Ok(invites) => invites,
@@ -179,7 +180,7 @@ pub async fn revoke_invite(
 
     let revoked = state
         .db
-        .revoke_relay_invite(tenant.community(), &pubkey.to_hex(), selector)
+        .revoke_relay_invite(Scope::Home(tenant.community()), &pubkey.to_hex(), selector)
         .await;
     match revoked {
         Ok(Some(revoked)) => {

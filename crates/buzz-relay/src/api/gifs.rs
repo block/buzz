@@ -39,9 +39,8 @@ const MAX_UPSTREAM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// a non-success status that the handlers map to a generic `502`, and the
 /// `Location` target is never read or forwarded.
 pub fn build_gif_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    buzz_core::http::client_builder()
         .timeout(UPSTREAM_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("static GIF HTTP client configuration")
 }
@@ -139,7 +138,9 @@ async fn enforce_search_admission(
     tenant: &buzz_core::TenantContext,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let limit = state.auth.config().rate_limits.gif_searches_per_min;
+    let limit = state
+        .feature_flags
+        .for_community(&crate::settings::GIF_SEARCHES_PER_MIN, tenant.community());
     match crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         tenant,
@@ -375,8 +376,8 @@ mod tests {
                 .await
                 .expect("test pubsub"),
         );
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),

@@ -8,11 +8,11 @@ use nostr::Event;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{
     error::Result,
     event::{insert_event_with_thread_metadata_tx, ThreadMetadataParams},
-    Db,
+    Db, Scope, HOME_CHANNEL_ID,
 };
 use buzz_core::{CommunityId, StoredEvent};
 
@@ -87,65 +87,68 @@ pub struct ActiveReactionRecord {
 // -- Write operations ---------------------------------------------------------
 
 const ADD_REACTION_SQL: &str = r#"
-        INSERT INTO reactions (community_id, event_created_at, event_id, pubkey, emoji, reaction_event_id)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        INSERT INTO reactions (community_id, event_created_at, event_id, pubkey, emoji, reaction_event_id, channel_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (community_id, event_created_at, event_id, pubkey, emoji) DO UPDATE SET
             created_at = NOW(),
             removed_at = NULL,
-            reaction_event_id = COALESCE(EXCLUDED.reaction_event_id, reactions.reaction_event_id)
+            reaction_event_id = COALESCE(EXCLUDED.reaction_event_id, reactions.reaction_event_id),
+            channel_id = EXCLUDED.channel_id
         WHERE reactions.removed_at IS NOT NULL
         "#;
 
-/// Add (or re-activate) a reaction.
+/// Narrowing of a reaction read by the channel stored on the row.
 ///
-/// Returns `Ok(true)` if the reaction was added or re-activated, `Ok(false)` if
-/// the reaction is already active (duplicate, no change made).
-///
-/// Uses `INSERT ... ON CONFLICT DO UPDATE` to eliminate the TOCTOU race where
-/// two concurrent adds both see no existing row and then race to INSERT.
-pub async fn add_reaction(
-    pool: &PgPool,
-    community: CommunityId,
-    event_id: &[u8],
-    event_created_at: DateTime<Utc>,
-    pubkey: &[u8],
-    emoji: &str,
-    reaction_event_id: Option<&[u8]>,
-) -> Result<bool> {
-    let mut tx = crate::begin_community_event_write_transaction(
-        pool,
-        community,
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
-    let result = sqlx::query(ADD_REACTION_SQL)
-        .bind(community.as_uuid())
-        .bind(event_created_at)
-        .bind(event_id)
-        .bind(pubkey)
-        .bind(emoji)
-        .bind(reaction_event_id)
-        .execute(tx.conn())
-        .await?;
+/// Rows written before the `channel_id` column existed hold NULL until a
+/// backfill fills them, so every read keeps matching NULL. A row of a
+/// channel-less target holds [`HOME_CHANNEL_ID`].
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelNarrowing {
+    /// Match rows of every channel.
+    any: bool,
+    /// The channel to match when `any` is false.
+    channel: Uuid,
+}
 
-    tx.commit().await?;
-
-    // Three cases:
-    // (a) New reaction (no existing row): INSERT succeeds → rows_affected = 1 → true.
-    // (b) Reactivating (row exists, removed_at IS NOT NULL): WHERE matches → UPDATE fires
-    //     → rows_affected = 1 → true.
-    // (c) Active duplicate (row exists, removed_at IS NULL): WHERE fails → no UPDATE
-    //     → rows_affected = 0 → false. Caller should short-circuit and not store the event.
-    Ok(result.rows_affected() != 0)
+impl ChannelNarrowing {
+    /// A channel scope narrows to its channel, a home scope to the home
+    /// channel id. Any other community scope finds rows by event id alone.
+    pub fn from_scope(scope: &Scope) -> Self {
+        match scope {
+            Scope::Channel(_, channel) => Self {
+                any: false,
+                channel: *channel,
+            },
+            Scope::Home(_) => Self {
+                any: false,
+                channel: HOME_CHANNEL_ID,
+            },
+            _ => Self {
+                any: true,
+                channel: HOME_CHANNEL_ID,
+            },
+        }
+    }
 }
 
 /// Add (or re-activate) a reaction inside an existing transaction.
 ///
-/// Uses the same `INSERT ... ON CONFLICT DO UPDATE ... WHERE removed_at IS NOT NULL`
-/// statement as [`add_reaction`], preserving the new / re-activate / active-duplicate
-/// semantics while letting callers atomically couple the reaction row to other writes.
-pub(crate) async fn add_reaction_tx(
-    tx: &mut AdmittedTx,
+/// `channel_id` is the target event's channel as stored on the target row,
+/// `None` when it has none; the row stores [`HOME_CHANNEL_ID`] for `None`. The
+/// only caller reads it from the target inside the same transaction, so no
+/// caller-supplied scope can set it.
+///
+/// Three cases:
+/// (a) New reaction (no existing row): INSERT succeeds, `rows_affected` = 1, `true`.
+/// (b) Reactivating (row exists, `removed_at IS NOT NULL`): the WHERE matches and the
+///     UPDATE fires, `rows_affected` = 1, `true`. The channel is written again, so an
+///     old row without one is repaired.
+/// (c) Active duplicate (row exists, `removed_at IS NULL`): the WHERE fails and nothing
+///     changes, `rows_affected` = 0, `false`. The caller short-circuits and does not
+///     store the event.
+async fn add_reaction_tx(
+    tx: &mut CommunityTx,
+    channel_id: Option<Uuid>,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     pubkey: &[u8],
@@ -160,6 +163,7 @@ pub(crate) async fn add_reaction_tx(
         .bind(pubkey)
         .bind(emoji)
         .bind(reaction_event_id)
+        .bind(channel_id.unwrap_or(HOME_CHANNEL_ID))
         .execute(tx.conn())
         .await?;
 
@@ -169,8 +173,9 @@ pub(crate) async fn add_reaction_tx(
 /// Atomically insert a kind:7 reaction event and its reaction row.
 ///
 /// Ordering is load-bearing: resolve target, upsert/reactivate the reaction row,
-/// check `rows_affected`, then insert the kind:7 event. Active duplicates return
-/// before event insertion so duplicate reactions never store a duplicate kind:7.
+/// check `rows_affected`, lock the target `FOR KEY SHARE`, then insert the
+/// kind:7 event. Active duplicates return before event insertion so duplicate
+/// reactions never store a duplicate kind:7.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_reaction_event_with_thread_metadata(
     pool: &PgPool,
@@ -184,13 +189,52 @@ pub async fn insert_reaction_event_with_thread_metadata(
 ) -> Result<ReactionEventInsertOutcome> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    let outcome = insert_reaction_event_in_transaction(
+        &mut tx,
+        reaction_event,
+        channel_id,
+        thread_meta,
+        target_event_id,
+        actor_pubkey,
+        emoji,
+    )
+    .await?;
+    match outcome {
+        ReactionEventInsertOutcome::Inserted { .. } => tx.commit().await?,
+        ReactionEventInsertOutcome::TargetMissing | ReactionEventInsertOutcome::Duplicate => {
+            tx.rollback().await?
+        }
+    }
+    Ok(outcome)
+}
 
+/// The body of [`insert_reaction_event_with_thread_metadata`] on a caller-owned
+/// transaction. The caller commits an `Inserted` outcome and rolls back the
+/// others.
+///
+/// Lock order: the reaction row (the child) first, then the target event
+/// `FOR KEY SHARE`, then the kind:7 event and its metadata. A user-deletion
+/// content batch locks reaction rows before events too, so neither side holds
+/// the event while it waits for a reaction row. The lock makes the batch wait
+/// for this write and then see its reaction, or run first and make this
+/// write report `TargetMissing`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_reaction_event_in_transaction(
+    tx: &mut CommunityTx,
+    reaction_event: &Event,
+    channel_id: Option<Uuid>,
+    thread_meta: Option<ThreadMetadataParams<'_>>,
+    target_event_id: &[u8],
+    actor_pubkey: &[u8],
+    emoji: &str,
+) -> Result<ReactionEventInsertOutcome> {
+    let community_id = tx.community();
     let target_row = sqlx::query(
-        "SELECT created_at FROM events \
+        "SELECT created_at, channel_id FROM events \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL \
          ORDER BY created_at DESC LIMIT 1",
     )
@@ -200,14 +244,16 @@ pub async fn insert_reaction_event_with_thread_metadata(
     .await?;
 
     let Some(target_row) = target_row else {
-        tx.rollback().await?;
         return Ok(ReactionEventInsertOutcome::TargetMissing);
     };
     let target_created_at: DateTime<Utc> = target_row.get("created_at");
+    // The reaction row lives in the channel of the event it reacts to.
+    let target_channel: Option<Uuid> = target_row.try_get("channel_id")?;
 
-    // Preserve add_reaction's exact new / re-activate / active-duplicate semantics.
+    // New / re-activate / active-duplicate semantics: see `add_reaction_tx`.
     let reaction_inserted = add_reaction_tx(
-        &mut tx,
+        tx,
+        target_channel,
         target_event_id,
         target_created_at,
         actor_pubkey,
@@ -217,21 +263,31 @@ pub async fn insert_reaction_event_with_thread_metadata(
     .await?;
 
     if !reaction_inserted {
-        tx.rollback().await?;
         return Ok(ReactionEventInsertOutcome::Duplicate);
     }
 
-    crate::event::acquire_canvas_event_write_lock_if_needed(&mut tx, reaction_event, channel_id)
-        .await?;
-    let (stored_event, was_inserted) =
-        insert_event_with_thread_metadata_tx(&mut tx, reaction_event, channel_id, thread_meta)
-            .await?;
-
-    if was_inserted {
-        crate::insert_mentions_in_transaction(&mut tx, reaction_event, channel_id).await?;
+    // The target was resolved without a lock, and a content batch may have
+    // erased it since. Lock it now that the reaction row is written, and
+    // refuse a target that is gone.
+    if !crate::store::reference_check::lock_event(
+        tx.conn(),
+        community_id,
+        target_event_id,
+        target_created_at,
+        true,
+    )
+    .await?
+    {
+        return Ok(ReactionEventInsertOutcome::TargetMissing);
     }
 
-    tx.commit().await?;
+    crate::event::acquire_canvas_event_write_lock_if_needed(tx, reaction_event, channel_id).await?;
+    let (stored_event, was_inserted) =
+        insert_event_with_thread_metadata_tx(tx, reaction_event, channel_id, thread_meta).await?;
+
+    if was_inserted {
+        crate::insert_mentions_in_transaction(tx, reaction_event, channel_id).await?;
+    }
 
     Ok(ReactionEventInsertOutcome::Inserted {
         stored_event: Box::new(stored_event),
@@ -252,7 +308,7 @@ pub async fn remove_reaction(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -291,7 +347,7 @@ pub async fn remove_reaction_by_source_event_id(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -318,6 +374,7 @@ pub async fn remove_reaction_by_source_event_id(
 pub async fn get_active_reaction_record(
     pool: &PgPool,
     community: CommunityId,
+    narrowing: ChannelNarrowing,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     pubkey: &[u8],
@@ -338,6 +395,7 @@ pub async fn get_active_reaction_record(
           AND pubkey = $4
           AND emoji = $5
           AND removed_at IS NULL
+          AND ($6 OR channel_id IS NULL OR channel_id = $7)
         LIMIT 1
         "#,
     )
@@ -346,6 +404,8 @@ pub async fn get_active_reaction_record(
     .bind(event_created_at)
     .bind(pubkey)
     .bind(emoji)
+    .bind(narrowing.any)
+    .bind(narrowing.channel)
     .fetch_optional(&mut *connection)
     .await?;
 
@@ -372,7 +432,7 @@ pub async fn set_reaction_event_id(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -414,6 +474,7 @@ pub async fn set_reaction_event_id(
 pub async fn get_reactions(
     pool: &PgPool,
     community: CommunityId,
+    narrowing: ChannelNarrowing,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     limit: u32,
@@ -439,6 +500,7 @@ pub async fn get_reactions(
               AND event_id = $2
               AND event_created_at = $3
               AND removed_at IS NULL
+              AND ($5 OR channel_id IS NULL OR channel_id = $6)
             ORDER BY emoji
             LIMIT $4
         ) g ON g.emoji = r.emoji
@@ -446,6 +508,7 @@ pub async fn get_reactions(
           AND r.event_id = $2
           AND r.event_created_at = $3
           AND r.removed_at IS NULL
+          AND ($5 OR r.channel_id IS NULL OR r.channel_id = $6)
         ORDER BY r.emoji, r.created_at
         "#,
     )
@@ -453,6 +516,8 @@ pub async fn get_reactions(
     .bind(event_id)
     .bind(event_created_at)
     .bind(limit as i64)
+    .bind(narrowing.any)
+    .bind(narrowing.channel)
     .fetch_all(&mut *connection)
     .await?;
 
@@ -505,6 +570,7 @@ pub async fn get_reactions(
 pub async fn get_reactions_bulk(
     pool: &PgPool,
     community: CommunityId,
+    narrowing: ChannelNarrowing,
     event_ids: &[(&[u8], DateTime<Utc>)],
 ) -> Result<Vec<BulkReactionEntry>> {
     if event_ids.is_empty() {
@@ -530,6 +596,7 @@ pub async fn get_reactions_bulk(
               AND event_id = $2
               AND event_created_at = $3
               AND removed_at IS NULL
+              AND ($4 OR channel_id IS NULL OR channel_id = $5)
             GROUP BY emoji
             ORDER BY emoji
             "#,
@@ -537,6 +604,8 @@ pub async fn get_reactions_bulk(
         .bind(community.as_uuid())
         .bind(*event_id)
         .bind(event_created_at)
+        .bind(narrowing.any)
+        .bind(narrowing.channel)
         .fetch_all(&mut *connection)
         .await?;
 
@@ -565,6 +634,12 @@ pub async fn get_reactions_bulk(
 
 impl Db {
     /// Atomically insert a kind:7 reaction event and its reaction row.
+    ///
+    /// Scope: [`Scope::Channel`] with the reaction event's channel, or
+    /// [`Scope::Home`] when it has none. The event is written in that channel.
+    /// A cross-scope read: the target event is looked up by id, and
+    /// `thread_meta` names its own parent rows, in whatever channel they are.
+    /// It also writes one mention row per p-tagged user ([`Scope::User`]).
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(
         name = "insert_reaction_event_with_thread_metadata",
@@ -572,14 +647,14 @@ impl Db {
     )]
     pub async fn insert_reaction_event_with_thread_metadata(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
         thread_meta: Option<ThreadMetadataParams<'_>>,
         target_event_id: &[u8],
         actor_pubkey: &[u8],
         emoji: &str,
     ) -> Result<ReactionEventInsertOutcome> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::reaction::insert_reaction_event_with_thread_metadata(
             &self.pool,
             community_id,
@@ -593,39 +668,22 @@ impl Db {
         .await
     }
 
-    /// Add (or re-activate) a reaction.
-    #[datastore_span(name = "add_reaction", system = "postgresql")]
-    pub async fn add_reaction(
-        &self,
-        community: CommunityId,
-        event_id: &[u8],
-        event_created_at: DateTime<Utc>,
-        pubkey: &[u8],
-        emoji: &str,
-        reaction_event_id: Option<&[u8]>,
-    ) -> Result<bool> {
-        crate::reaction::add_reaction(
-            &self.pool,
-            community,
-            event_id,
-            event_created_at,
-            pubkey,
-            emoji,
-            reaction_event_id,
-        )
-        .await
-    }
-
     /// Soft-delete a reaction.
+    ///
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// The row's key fixes its place, so the channel does not narrow the
+    /// update. Pass the target event's [`Scope::Channel`], or [`Scope::Home`]
+    /// when it has none.
     #[datastore_span(name = "remove_reaction", system = "postgresql")]
     pub async fn remove_reaction(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: DateTime<Utc>,
         pubkey: &[u8],
         emoji: &str,
     ) -> Result<bool> {
+        let community = scope.community_key()?;
         crate::reaction::remove_reaction(
             &self.pool,
             community,
@@ -638,12 +696,16 @@ impl Db {
     }
 
     /// Soft-delete a reaction by its source event ID.
+    ///
+    /// Scope: any community scope (lookup by reaction event id, cross-scope).
+    /// Pass the most specific scope the caller knows.
     #[datastore_span(name = "remove_reaction_by_source_event_id", system = "postgresql")]
     pub async fn remove_reaction_by_source_event_id(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reaction_event_id: &[u8],
     ) -> Result<bool> {
+        let community = scope.community_key()?;
         crate::reaction::remove_reaction_by_source_event_id(
             &self.pool,
             community,
@@ -653,18 +715,25 @@ impl Db {
     }
 
     /// Look up the active reaction row for one actor + emoji + target tuple.
+    ///
+    /// Scope: any community scope (lookup by target event id). A
+    /// [`Scope::Channel`] or [`Scope::Home`] also narrows to rows stored with
+    /// that channel (or the home channel id); rows with no stored channel yet
+    /// always match. Pass the target event's scope.
     #[datastore_span(name = "get_active_reaction_record", system = "postgresql")]
     pub async fn get_active_reaction_record(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: DateTime<Utc>,
         pubkey: &[u8],
         emoji: &str,
     ) -> Result<Option<crate::reaction::ActiveReactionRecord>> {
+        let community = scope.community_key()?;
         crate::reaction::get_active_reaction_record(
             &self.pool,
             community,
+            crate::reaction::ChannelNarrowing::from_scope(&scope),
             event_id,
             event_created_at,
             pubkey,
@@ -674,16 +743,22 @@ impl Db {
     }
 
     /// Backfill the source event ID on an active reaction row.
+    ///
+    /// Scope: any community scope (lookup by target event id, cross-scope).
+    /// The row's key fixes its place, so the channel does not narrow the
+    /// update. Pass the target event's [`Scope::Channel`], or [`Scope::Home`]
+    /// when it has none.
     #[datastore_span(name = "set_reaction_event_id", system = "postgresql")]
     pub async fn set_reaction_event_id(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: DateTime<Utc>,
         pubkey: &[u8],
         emoji: &str,
         reaction_event_id: &[u8],
     ) -> Result<bool> {
+        let community = scope.community_key()?;
         crate::reaction::set_reaction_event_id(
             &self.pool,
             community,
@@ -697,18 +772,25 @@ impl Db {
     }
 
     /// Get all active reactions for an event, grouped by emoji.
+    ///
+    /// Scope: any community scope (lookup by target event id). A
+    /// [`Scope::Channel`] or [`Scope::Home`] also narrows to rows stored with
+    /// that channel (or the home channel id); rows with no stored channel yet
+    /// always match. Pass the target event's scope.
     #[datastore_span(name = "get_reactions", system = "postgresql")]
     pub async fn get_reactions(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: DateTime<Utc>,
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Vec<crate::reaction::ReactionGroup>> {
+        let community = scope.community_key()?;
         crate::reaction::get_reactions(
             &self.pool,
             community,
+            crate::reaction::ChannelNarrowing::from_scope(&scope),
             event_id,
             event_created_at,
             limit,
@@ -718,13 +800,25 @@ impl Db {
     }
 
     /// Batch-fetch emoji counts for a set of (event_id, event_created_at) pairs.
+    ///
+    /// Scope: any community scope (lookup by event ids that may span
+    /// channels, cross-scope). A [`Scope::Channel`] or [`Scope::Home`] also
+    /// narrows to rows stored with that channel, as in `get_reactions`; pass
+    /// the whole-community scope for event ids from several channels.
     #[datastore_span(name = "get_reactions_bulk", system = "postgresql")]
     pub async fn get_reactions_bulk(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event_ids: &[(&[u8], DateTime<Utc>)],
     ) -> Result<Vec<crate::reaction::BulkReactionEntry>> {
-        crate::reaction::get_reactions_bulk(&self.pool, community, event_ids).await
+        let community = scope.community_key()?;
+        crate::reaction::get_reactions_bulk(
+            &self.pool,
+            community,
+            crate::reaction::ChannelNarrowing::from_scope(&scope),
+            event_ids,
+        )
+        .await
     }
 }
 
@@ -964,6 +1058,7 @@ mod postgres_tests {
             crate::reaction::get_active_reaction_record(
                 &pool,
                 community_b,
+                crate::reaction::ChannelNarrowing::from_scope(&Scope::Community(community_b)),
                 target.id.as_bytes(),
                 DateTime::from_timestamp(target.created_at.as_secs() as i64, 0).unwrap(),
                 &actor_pubkey,
@@ -1016,6 +1111,7 @@ mod postgres_tests {
             crate::reaction::get_active_reaction_record(
                 &pool,
                 community,
+                crate::reaction::ChannelNarrowing::from_scope(&Scope::Community(community)),
                 target.id.as_bytes(),
                 target_created_at,
                 &actor_pubkey,
@@ -1095,6 +1191,7 @@ mod postgres_tests {
         let active = crate::reaction::get_active_reaction_record(
             &pool,
             community,
+            crate::reaction::ChannelNarrowing::from_scope(&Scope::Community(community)),
             target.id.as_bytes(),
             target_created_at,
             &actor_pubkey,
@@ -1143,9 +1240,8 @@ mod postgres_tests {
 
         let error = db
             .insert_reaction_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &reaction,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: reaction.id.as_bytes(),
                     event_created_at: reaction_ts,
@@ -1237,9 +1333,8 @@ mod postgres_tests {
 
         let outcome = db
             .insert_reaction_event_with_thread_metadata(
-                community,
+                Scope::Channel(community, channel),
                 &reaction,
-                Some(channel),
                 Some(ThreadMetadataParams {
                     event_id: reaction.id.as_bytes(),
                     event_created_at: reaction_ts,
@@ -1268,6 +1363,7 @@ mod postgres_tests {
         let reaction_row = crate::reaction::get_active_reaction_record(
             &pool,
             community,
+            crate::reaction::ChannelNarrowing::from_scope(&Scope::Community(community)),
             target.id.as_bytes(),
             target_created_at,
             &actor_pubkey,
@@ -1331,6 +1427,8 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
         let community_a = CommunityId::from_uuid(make_test_community(&pool).await);
         let community_b = CommunityId::from_uuid(make_test_community(&pool).await);
+        let home_a = Scope::Home(community_a);
+        let home_b = Scope::Home(community_b);
 
         // Identical referenced-event shape across both tenants.
         let event_id = [0xABu8; 32];
@@ -1340,36 +1438,36 @@ mod postgres_tests {
 
         // (1) Add succeeds under A (this INSERT 500'd before the fix).
         assert!(
-            db.add_reaction(
+            add_row(
+                &pool,
                 community_a,
+                None,
                 &event_id,
                 event_created_at,
                 &pubkey,
-                emoji,
-                None
+                emoji
             )
-            .await
-            .expect("add reaction under A"),
+            .await,
             "first reaction under A must be inserted"
         );
         // Idempotent: re-adding the same active reaction is a no-op.
         assert!(
-            !db.add_reaction(
+            !add_row(
+                &pool,
                 community_a,
+                None,
                 &event_id,
                 event_created_at,
                 &pubkey,
-                emoji,
-                None
+                emoji
             )
-            .await
-            .expect("duplicate reaction under A"),
+            .await,
             "active duplicate under A must not re-insert"
         );
 
         // (2) Visible on A, invisible on B (grouped read path).
         let groups_a = db
-            .get_reactions(community_a, &event_id, event_created_at, 100, None)
+            .get_reactions(home_a.clone(), &event_id, event_created_at, 100, None)
             .await
             .expect("get reactions A");
         assert_eq!(groups_a.len(), 1, "A must see its own reaction group");
@@ -1377,7 +1475,7 @@ mod postgres_tests {
         assert_eq!(groups_a[0].count, 1);
 
         let groups_b = db
-            .get_reactions(community_b, &event_id, event_created_at, 100, None)
+            .get_reactions(home_b.clone(), &event_id, event_created_at, 100, None)
             .await
             .expect("get reactions B");
         assert!(
@@ -1387,59 +1485,77 @@ mod postgres_tests {
 
         // (3) Active-record lookup is scoped: present on A, absent on B.
         assert!(
-            db.get_active_reaction_record(community_a, &event_id, event_created_at, &pubkey, emoji)
-                .await
-                .expect("active record A")
-                .is_some(),
+            db.get_active_reaction_record(
+                home_a.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji
+            )
+            .await
+            .expect("active record A")
+            .is_some(),
             "A's active reaction record must be present"
         );
         assert!(
-            db.get_active_reaction_record(community_b, &event_id, event_created_at, &pubkey, emoji)
-                .await
-                .expect("active record B")
-                .is_none(),
+            db.get_active_reaction_record(
+                home_b.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji
+            )
+            .await
+            .expect("active record B")
+            .is_none(),
             "B must not find A's active reaction record"
         );
 
         // (4) B can add the identical shape independently (no PK collision).
         assert!(
-            db.add_reaction(
+            add_row(
+                &pool,
                 community_b,
+                None,
                 &event_id,
                 event_created_at,
                 &pubkey,
-                emoji,
-                None
+                emoji
             )
-            .await
-            .expect("add reaction under B"),
+            .await,
             "B must be able to add the same shape as its own scoped row"
         );
 
         // (5) Removing from B does not touch A's row.
         assert!(
-            db.remove_reaction(community_b, &event_id, event_created_at, &pubkey, emoji)
+            db.remove_reaction(home_b.clone(), &event_id, event_created_at, &pubkey, emoji)
                 .await
                 .expect("remove under B"),
             "B remove must affect B's own row"
         );
         assert!(
-            db.get_active_reaction_record(community_a, &event_id, event_created_at, &pubkey, emoji)
-                .await
-                .expect("active record A after B remove")
-                .is_some(),
+            db.get_active_reaction_record(
+                home_a.clone(),
+                &event_id,
+                event_created_at,
+                &pubkey,
+                emoji
+            )
+            .await
+            .expect("active record A after B remove")
+            .is_some(),
             "A's reaction must survive a B-side removal"
         );
 
         // (6) A remove affects only A; A's read now empty.
         assert!(
-            db.remove_reaction(community_a, &event_id, event_created_at, &pubkey, emoji)
+            db.remove_reaction(home_a.clone(), &event_id, event_created_at, &pubkey, emoji)
                 .await
                 .expect("remove under A"),
             "A remove must affect A's row"
         );
         let groups_a_after = db
-            .get_reactions(community_a, &event_id, event_created_at, 100, None)
+            .get_reactions(home_a.clone(), &event_id, event_created_at, 100, None)
             .await
             .expect("get reactions A after remove");
         assert!(
@@ -1588,7 +1704,7 @@ mod postgres_tests {
 
         let writer = crate::begin_community_event_write_transaction(
             &pool,
-            community,
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -1636,5 +1752,469 @@ mod postgres_tests {
             .rollback()
             .await
             .expect("rollback post-release contender");
+    }
+
+    async fn stored_reaction_channel(
+        pool: &PgPool,
+        community: CommunityId,
+        target_id: &[u8],
+        pubkey: &[u8],
+    ) -> Option<Uuid> {
+        sqlx::query_scalar(
+            "SELECT channel_id FROM reactions \
+             WHERE community_id = $1 AND event_id = $2 AND pubkey = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(target_id)
+        .bind(pubkey)
+        .fetch_one(pool)
+        .await
+        .expect("read stored reaction channel")
+    }
+
+    async fn clear_reaction_channel(pool: &PgPool, community: CommunityId, target_id: &[u8]) {
+        sqlx::query(
+            "UPDATE reactions SET channel_id = NULL WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(target_id)
+        .execute(pool)
+        .await
+        .expect("simulate an old row without a channel");
+    }
+
+    /// The kind:7 writer stores the channel of the event it reacts to, and the
+    /// home channel id for an event with no channel, whether that event stores
+    /// NULL today or the home id later.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn reaction_row_stores_the_target_channel() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid).await;
+        let actor = Keys::generate();
+        let actor_pubkey = actor.public_key().to_bytes();
+
+        for (target_channel, stored_event_channel, expected) in [
+            (Some(channel), Some(channel), channel),
+            (None, None, HOME_CHANNEL_ID),
+            (None, Some(HOME_CHANNEL_ID), HOME_CHANNEL_ID),
+        ] {
+            let target = make_text_event(&format!("target {}", Uuid::new_v4()));
+            insert_event(&pool, community, &target, target_channel)
+                .await
+                .expect("insert target");
+            if stored_event_channel == Some(HOME_CHANNEL_ID) {
+                sqlx::query(
+                    "UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2",
+                )
+                .bind(community.as_uuid())
+                .bind(target.id.as_bytes().as_slice())
+                .bind(HOME_CHANNEL_ID)
+                .execute(&pool)
+                .await
+                .expect("store the home id on the target");
+            }
+            let reaction = make_reaction_event(&actor, &target.id.to_hex(), "👍");
+            let outcome = insert_reaction_event_with_thread_metadata(
+                &pool,
+                community,
+                &reaction,
+                target_channel,
+                None,
+                target.id.as_bytes(),
+                &actor_pubkey,
+                "👍",
+            )
+            .await
+            .expect("insert reaction");
+            assert!(matches!(
+                outcome,
+                ReactionEventInsertOutcome::Inserted { .. }
+            ));
+            assert_eq!(
+                stored_reaction_channel(&pool, community, target.id.as_bytes(), &actor_pubkey)
+                    .await,
+                Some(expected),
+                "target channel {target_channel:?}, stored event channel {stored_event_channel:?}"
+            );
+        }
+    }
+
+    /// Insert a reaction row without a target event, through the production
+    /// insert statement. For tests of tenant scoping, where the target is not
+    /// under test.
+    async fn add_row(
+        pool: &PgPool,
+        community: CommunityId,
+        channel: Option<Uuid>,
+        event_id: &[u8],
+        event_created_at: DateTime<Utc>,
+        pubkey: &[u8],
+        emoji: &str,
+    ) -> bool {
+        let mut tx = crate::begin_community_event_write_transaction(
+            pool,
+            crate::WriteScope::channel_or_home(community, channel),
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .expect("begin reaction transaction");
+        let added = add_reaction_tx(
+            &mut tx,
+            channel,
+            event_id,
+            event_created_at,
+            pubkey,
+            emoji,
+            None,
+        )
+        .await
+        .expect("add reaction row");
+        tx.commit().await.expect("commit reaction row");
+        added
+    }
+
+    /// React to `target` through the production kind:7 writer. `caller_channel`
+    /// is the channel the caller puts on the reaction event; it may be stale.
+    async fn react(
+        pool: &PgPool,
+        community: CommunityId,
+        caller_channel: Option<Uuid>,
+        target: &nostr::Event,
+        actor: &Keys,
+    ) -> ReactionEventInsertOutcome {
+        let reaction = make_reaction_event(actor, &target.id.to_hex(), "👍");
+        insert_reaction_event_with_thread_metadata(
+            pool,
+            community,
+            &reaction,
+            caller_channel,
+            None,
+            target.id.as_bytes(),
+            &actor.public_key().to_bytes(),
+            "👍",
+        )
+        .await
+        .expect("insert reaction")
+    }
+
+    fn target_created_at(target: &nostr::Event) -> DateTime<Utc> {
+        DateTime::from_timestamp(target.created_at.as_secs() as i64, 0).expect("target time")
+    }
+
+    /// Re-activating a removed row writes the channel again, so an old row
+    /// without one is repaired. An active duplicate changes nothing.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn reactivation_sets_the_channel_and_an_active_duplicate_does_not() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid).await;
+        let db = Db::from_pool(pool.clone());
+        let scope = Scope::Channel(community, channel);
+        let target = make_text_event("reactivation target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert target");
+        let target_id = target.id.as_bytes().to_vec();
+        let actor = Keys::generate();
+        let pubkey = actor.public_key().to_bytes();
+
+        assert!(matches!(
+            react(&pool, community, Some(channel), &target, &actor).await,
+            ReactionEventInsertOutcome::Inserted { .. }
+        ));
+        assert_eq!(
+            stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+            Some(channel)
+        );
+
+        // An old row has no channel. A duplicate of the active row leaves it.
+        clear_reaction_channel(&pool, community, &target_id).await;
+        assert!(matches!(
+            react(&pool, community, Some(channel), &target, &actor).await,
+            ReactionEventInsertOutcome::Duplicate
+        ));
+        assert_eq!(
+            stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+            None
+        );
+
+        // Removing and reacting again repairs it.
+        assert!(db
+            .remove_reaction(scope, &target_id, target_created_at(&target), &pubkey, "👍")
+            .await
+            .expect("remove"));
+        assert!(matches!(
+            react(&pool, community, Some(channel), &target, &actor).await,
+            ReactionEventInsertOutcome::Inserted { .. }
+        ));
+        assert_eq!(
+            stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+            Some(channel)
+        );
+    }
+
+    /// The row's channel comes from the target row, never from the caller's
+    /// channel. A stale or wrong caller channel cannot store a wrong channel on
+    /// a new row, overwrite the channel of an existing row when it is
+    /// reactivated, or change it on an active duplicate.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn reaction_channel_comes_from_the_target_not_the_caller() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid).await;
+        let stale = make_test_channel(&pool, community_uuid).await;
+        let db = Db::from_pool(pool.clone());
+
+        // A target in `channel`, reacted to with a caller channel that is
+        // another channel, then with none.
+        let target = make_text_event("channel target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert channel target");
+        let target_id = target.id.as_bytes().to_vec();
+        for (caller, name) in [(Some(stale), "stale channel"), (None, "no channel")] {
+            let actor = Keys::generate();
+            let pubkey = actor.public_key().to_bytes();
+            assert!(matches!(
+                react(&pool, community, caller, &target, &actor).await,
+                ReactionEventInsertOutcome::Inserted { .. }
+            ));
+            assert_eq!(
+                stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+                Some(channel),
+                "new row, caller {name}"
+            );
+
+            // An active duplicate keeps the channel.
+            assert!(matches!(
+                react(&pool, community, caller, &target, &actor).await,
+                ReactionEventInsertOutcome::Duplicate
+            ));
+            assert_eq!(
+                stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+                Some(channel),
+                "duplicate, caller {name}"
+            );
+
+            // Reactivation keeps the target's channel.
+            assert!(db
+                .remove_reaction(
+                    Scope::Channel(community, channel),
+                    &target_id,
+                    target_created_at(&target),
+                    &pubkey,
+                    "👍"
+                )
+                .await
+                .expect("remove"));
+            assert!(matches!(
+                react(&pool, community, caller, &target, &actor).await,
+                ReactionEventInsertOutcome::Inserted { .. }
+            ));
+            assert_eq!(
+                stored_reaction_channel(&pool, community, &target_id, &pubkey).await,
+                Some(channel),
+                "reactivation, caller {name}"
+            );
+        }
+
+        // A channel-less target reacted to with a caller channel stores the
+        // home id.
+        let home_target = make_text_event("home target");
+        insert_event(&pool, community, &home_target, None)
+            .await
+            .expect("insert channel-less target");
+        let actor = Keys::generate();
+        assert!(matches!(
+            react(&pool, community, Some(stale), &home_target, &actor).await,
+            ReactionEventInsertOutcome::Inserted { .. }
+        ));
+        assert_eq!(
+            stored_reaction_channel(
+                &pool,
+                community,
+                home_target.id.as_bytes(),
+                &actor.public_key().to_bytes()
+            )
+            .await,
+            Some(HOME_CHANNEL_ID)
+        );
+    }
+
+    /// Reads narrow by the scope's channel. A row with no stored channel (an
+    /// old row), a row with the home id and a row with a channel are each
+    /// visible to the scope that owns them, and a channel row is hidden from
+    /// another channel. Every read path is covered.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn reaction_reads_narrow_by_the_scope_channel() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid).await;
+        let other = make_test_channel(&pool, community_uuid).await;
+        let db = Db::from_pool(pool.clone());
+        let created_at = Utc::now();
+        let pubkey = [9u8; 32];
+
+        // The same target id and time is used for each row kind in turn.
+        for (target_id, stored, owner, not_owner) in [
+            (
+                [0x71u8; 32],
+                Some(channel),
+                Scope::Channel(community, channel),
+                vec![Scope::Channel(community, other), Scope::Home(community)],
+            ),
+            (
+                [0x72u8; 32],
+                Some(HOME_CHANNEL_ID),
+                Scope::Home(community),
+                vec![Scope::Channel(community, channel)],
+            ),
+            // An old row with no channel is visible to every scope.
+            (
+                [0x73u8; 32],
+                None,
+                Scope::Channel(community, channel),
+                vec![],
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO reactions \
+                 (community_id, event_created_at, event_id, pubkey, emoji, channel_id) \
+                 VALUES ($1, $2, $3, $4, '👍', $5)",
+            )
+            .bind(community.as_uuid())
+            .bind(created_at)
+            .bind(target_id.as_slice())
+            .bind(pubkey.as_slice())
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .expect("insert reaction row");
+
+            let mut visible = vec![owner, Scope::Community(community)];
+            let mut hidden = not_owner;
+            if stored.is_none() {
+                visible.extend([Scope::Home(community), Scope::Channel(community, other)]);
+            }
+            for scope in visible.drain(..) {
+                assert_eq!(
+                    db.get_reactions(scope.clone(), &target_id, created_at, 10, None)
+                        .await
+                        .expect("get_reactions")
+                        .len(),
+                    1,
+                    "get_reactions {scope:?} stored {stored:?}"
+                );
+                assert!(
+                    db.get_active_reaction_record(
+                        scope.clone(),
+                        &target_id,
+                        created_at,
+                        &pubkey,
+                        "👍"
+                    )
+                    .await
+                    .expect("get_active_reaction_record")
+                    .is_some(),
+                    "get_active_reaction_record {scope:?} stored {stored:?}"
+                );
+                let bulk = db
+                    .get_reactions_bulk(scope.clone(), &[(target_id.as_slice(), created_at)])
+                    .await
+                    .expect("get_reactions_bulk");
+                assert_eq!(
+                    bulk.len(),
+                    1,
+                    "get_reactions_bulk {scope:?} stored {stored:?}"
+                );
+            }
+            for scope in hidden.drain(..) {
+                assert!(
+                    db.get_reactions(scope.clone(), &target_id, created_at, 10, None)
+                        .await
+                        .expect("get_reactions")
+                        .is_empty(),
+                    "get_reactions {scope:?} stored {stored:?}"
+                );
+                assert!(
+                    db.get_active_reaction_record(
+                        scope.clone(),
+                        &target_id,
+                        created_at,
+                        &pubkey,
+                        "👍"
+                    )
+                    .await
+                    .expect("get_active_reaction_record")
+                    .is_none(),
+                    "get_active_reaction_record {scope:?} stored {stored:?}"
+                );
+                assert!(
+                    db.get_reactions_bulk(scope.clone(), &[(target_id.as_slice(), created_at)])
+                        .await
+                        .expect("get_reactions_bulk")
+                        .is_empty(),
+                    "get_reactions_bulk {scope:?} stored {stored:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::error::DbError;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A wrong scope kind is rejected before any statement runs, so a pool
+    /// that never connects is enough.
+    #[tokio::test]
+    async fn reaction_calls_reject_the_wrong_scope_kind() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let event_id = [1u8; 32];
+        let now = Utc::now();
+
+        let err = db
+            .get_reactions(Scope::Fleet, &event_id, now, 10, None)
+            .await
+            .expect_err("fleet scope names no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let user = Scope::User(community, nostr::Keys::generate().public_key());
+        let err = db
+            .insert_reaction_event_with_thread_metadata(
+                user.clone(),
+                &nostr::EventBuilder::new(nostr::Kind::Reaction, "+")
+                    .sign_with_keys(&nostr::Keys::generate())
+                    .expect("sign"),
+                None,
+                &event_id,
+                &[2u8; 32],
+                "+",
+            )
+            .await
+            .expect_err("user scope is not a channel or home");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .remove_reaction_by_source_event_id(Scope::Fleet, &event_id)
+            .await
+            .expect_err("fleet scope names no community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
 }

@@ -11,7 +11,12 @@ use sqlx::{PgConnection, PgPool, Row};
 use crate::error::{DbError, Result};
 use crate::Db;
 
+mod gin_pending_lists;
 mod maintenance;
+
+pub use gin_pending_lists::{
+    GinPendingListCleanIndex, GinPendingListCleanOptions, GinPendingListCleanReport,
+};
 
 pub use maintenance::{
     maintain_partitions, PartitionMaintenanceOutcome, PartitionMaintenancePolicy,
@@ -567,10 +572,10 @@ fn is_concurrent_drop(error: &DbError) -> bool {
     match error {
         DbError::PartitionDroppedMidAudit(_) => true,
         // `relation_contains_rows` names a leaf that no longer exists.
-        DbError::Sqlx(sqlx::Error::Database(database)) => {
-            database.code().as_deref() == Some("42P01")
-        }
-        _ => false,
+        _ => matches!(
+            error.driver(),
+            Some(sqlx::Error::Database(database)) if database.code().as_deref() == Some("42P01")
+        ),
     }
 }
 
@@ -1017,6 +1022,7 @@ async fn relation_contains_rows(
     schema: &str,
     relation: &str,
 ) -> Result<bool> {
+    // scope-lint: fleet: partition audit checks whether a catch-all events partition holds any rows
     let sql = format!(
         "SELECT EXISTS (SELECT 1 FROM ONLY {}.{} LIMIT 1)",
         quote_identifier(schema),
@@ -1648,7 +1654,7 @@ mod tests {
         assert!(!is_concurrent_drop(&DbError::InvalidData(
             "bound".to_string()
         )));
-        assert!(!is_concurrent_drop(&DbError::Sqlx(
+        assert!(!is_concurrent_drop(&DbError::from(
             sqlx::Error::PoolTimedOut
         )));
     }

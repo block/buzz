@@ -5,6 +5,7 @@ use crate::{
 };
 use axum::{http::StatusCode, Json};
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use nostr::{EventId, PublicKey};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -44,8 +45,7 @@ pub(super) async fn query(
     let snapshot = state
         .db
         .message_edit_state(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             target.as_bytes(),
             reader.as_bytes(),
         )

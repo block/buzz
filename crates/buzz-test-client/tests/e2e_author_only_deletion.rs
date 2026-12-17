@@ -22,6 +22,9 @@
 //! Without it, the search test only checks that results stay within the
 //! permitted sets, not that search actually returns them.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::collections::BTreeSet;
 use std::time::Duration;
 

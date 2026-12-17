@@ -210,8 +210,8 @@ fn parse_auth_tag(input: &str, public_key: &PublicKey) -> Result<AuthTag, CliErr
             public_key.to_hex()
         ))
     })?;
-    // Canonical wire form derives from the parsed-and-verified tag
-    // (same shape as buzz-acp's RestClient), never from raw input.
+    // Canonical wire form derives from the parsed-and-verified tag, never
+    // from raw input.
     let canonical = serde_json::to_string(tag.as_slice())
         .map_err(|e| CliError::Auth(format!("BUZZ_AUTH_TAG serialization failed: {e}")))?;
     Ok(AuthTag {
@@ -574,6 +574,26 @@ fn customer_id(secret_key_bytes: &[u8], relay_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_auth_tag_reports_a_syntax_error() {
+        let result = parse_auth_tag("[]", &Keys::generate().public_key());
+        assert!(
+            matches!(result, Err(CliError::Auth(message)) if message.starts_with("BUZZ_AUTH_TAG is malformed:"))
+        );
+    }
+
+    #[test]
+    fn credential_input_accepts_plain_tags_for_only_the_signed_agent() {
+        let owner = Keys::generate();
+        let agent = Keys::generate().public_key();
+        for conditions in ["", "kind=9"] {
+            let json = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent, conditions).unwrap();
+            let parsed = parse_auth_tag(&json, &agent).unwrap();
+            assert_eq!(parsed.json, json);
+            assert!(parse_auth_tag(&json, &Keys::generate().public_key()).is_err());
+        }
+    }
 
     // -----------------------------------------------------------------------
     // customer_id

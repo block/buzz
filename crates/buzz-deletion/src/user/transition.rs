@@ -41,7 +41,7 @@ fn decide_next(request: &EntityRequest, history: &[EntityStage]) -> Result<Stage
         return Ok(StageTransition::Finished);
     }
     let Some(current) = progress.current.take() else {
-        if request.status != "approved" || !history.is_empty() {
+        if !request.can_initialize() || !history.is_empty() {
             return Err(invalid(
                 "started request has no current stage or terminal outcome",
             ));
@@ -57,11 +57,14 @@ fn decide_next(request: &EntityRequest, history: &[EntityStage]) -> Result<Stage
     };
     match current.status.as_str() {
         "pending" | "running" | "failed" => Ok(StageTransition::Resume(current.id)),
-        "completed" => {
+        "completed" | "submitted" => {
+            if current.status == "submitted" && current.stage != "delete_owned_community" {
+                return Err(invalid("unexpected submitted stage"));
+            }
             let outcome = decision(&current)?;
             let successor = progress.apply(&inventory, &current, outcome)?;
             if successor.is_none()
-                && progress.completed_communities.len() != inventory.communities.len()
+                && progress.visited_communities.len() != inventory.communities.len()
             {
                 return Err(invalid("terminal transition leaves uncovered communities"));
             }
@@ -86,6 +89,10 @@ fn saved_stage(
         stage: step.name.to_owned(),
         community: step.community,
         inputs: inventory.inputs(&request.target, step.community)?,
+        // Saved when account deletion becomes current, so stepwise runs show it
+        // before the operator verifies cleanup, and it outlives the stage.
+        warning: (step.name == "delete_account")
+            .then(buzz_db::user_deletion::table_registry::coverage_gaps),
     })
 }
 

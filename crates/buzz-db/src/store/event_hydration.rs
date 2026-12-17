@@ -5,7 +5,7 @@ use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, QueryBuilder};
 
-use crate::{Db, DbError, Result, RouteDecision, RoutePredicate};
+use crate::{Db, DbError, Result, RouteDecision, RoutePredicate, Scope};
 
 const MAX_BATCH: usize = 500;
 
@@ -31,6 +31,7 @@ fn validate(hits: &[([u8; 32], i64)]) -> Result<Vec<Lookup>> {
 }
 
 fn lookup_sql(community: CommunityId, keys: &[Lookup]) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: events WHERE community_id = bound first; other predicates only AND
     let mut query = QueryBuilder::new(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
          FROM events WHERE community_id = ",
@@ -55,16 +56,17 @@ async fn lookup_on(
     conn: &mut PgConnection,
     community: CommunityId,
     keys: &[Lookup],
+    reader: Option<crate::git_visibility::Reader>,
 ) -> Result<Vec<StoredEvent>> {
     // Not a cached prepared statement: after five runs PostgreSQL may switch it
     // to a generic plan, which on PG16 prunes only at executor startup, after
     // every `events` partition and index is already locked. The SQL text also
     // varies with the batch size, which would fill the statement cache.
-    let rows = lookup_sql(community, keys)
-        .build()
-        .persistent(false)
-        .fetch_all(conn)
-        .await?;
+    let mut query = lookup_sql(community, keys);
+    if let Some(reader) = reader {
+        crate::git_visibility::push_filter(&mut query, "events", &reader);
+    }
+    let rows = query.build().persistent(false).fetch_all(conn).await?;
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(event) = crate::event::row_to_stored_event(row)? {
@@ -88,13 +90,17 @@ impl Db {
     /// pruning, not a completeness proof. A missing row degrades to a skipped
     /// search hit downstream. The caller must use a classified search-hydration
     /// path (see [`Db::query_events_routed`] for the classification contract).
+    ///
+    /// Scope: any community scope (hydration by event id). The caller passes
+    /// the most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_events_by_ids_at_routed", system = "postgresql")]
     pub async fn get_events_by_ids_at_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
         hits: &[([u8; 32], i64)],
     ) -> Result<Vec<StoredEvent>> {
+        let community = scope.community_key()?;
         let keys = validate(hits)?;
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -108,7 +114,7 @@ impl Db {
             .await?
         {
             RouteDecision::Replica(mut tx, _entry, reason) => {
-                match lookup_on(&mut tx, community, &keys).await {
+                match lookup_on(&mut tx, community, &keys, None).await {
                     Ok(events) => {
                         Self::record_route(path, "replica", reason);
                         return Ok(events);
@@ -118,7 +124,7 @@ impl Db {
                         return Err(error);
                     }
                     Err(error) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {error}");
+                        tracing::warn!(path, error_kind = %error.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         // Release the reader and its history permit before the
                         // writer re-run, so a replica-error burst can't fill the cap.
@@ -133,8 +139,36 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        lookup_on(&mut conn, community, &keys).await
+        lookup_on(&mut conn, community, &keys, None).await
     }
+}
+
+pub(crate) async fn hydrate_git_visible(
+    pool: &sqlx::PgPool,
+    role: crate::DbPoolRole,
+    community: CommunityId,
+    hits: &[([u8; 32], i64)],
+    reader: crate::git_visibility::Reader,
+) -> Result<Vec<StoredEvent>> {
+    let keys = validate(hits)?;
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = std::time::Instant::now();
+    let connection = pool.acquire().await;
+    let outcome = match &connection {
+        Ok(_) => "ok",
+        Err(sqlx::Error::PoolTimedOut) => "timeout",
+        Err(_) => "error",
+    };
+    metrics::histogram!(
+        "buzz_search_hydration_pool_acquire_seconds",
+        "pool_role" => role.as_str(),
+        "outcome" => outcome,
+    )
+    .record(start.elapsed().as_secs_f64());
+    let mut conn = connection?;
+    lookup_on(&mut conn, community, &keys, Some(reader)).await
 }
 
 #[cfg(test)]

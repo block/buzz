@@ -66,6 +66,10 @@ fn dial(client: &Client, config: &AsyncConnectionConfig) -> Arc<Dial> {
 /// retired. So no caller waits longer than [`REDIS_CONNECT_TIMEOUT`] plus
 /// [`REDIS_RESPONSE_TIMEOUT`] per command, during an outage or otherwise.
 pub fn redis_connection(redis_url: &str) -> Result<RedisConnection, PubSubError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the bounded wrapper; the config below sets the connect and response timeouts"
+    )]
     let client = Client::open(redis_url)?;
     let config = AsyncConnectionConfig::new()
         .set_connection_timeout(Some(REDIS_CONNECT_TIMEOUT))

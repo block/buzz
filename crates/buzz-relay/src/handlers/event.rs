@@ -1,5 +1,6 @@
 //! EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 
+use buzz_db::Scope;
 use std::{collections::HashMap, sync::Arc};
 
 use axum::body::Bytes;
@@ -23,6 +24,7 @@ use nostr::{Event, PublicKey};
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::state::AppState;
+use crate::subscription::FanoutMatch;
 
 use super::ingest::{reject_with_transport, IngestAuth, IngestError};
 
@@ -63,7 +65,12 @@ fn record_event_processing(start: std::time::Instant, outcome: &'static str) {
 }
 
 fn event_frame_for_sub(sub_id: &str, event_json: &str) -> String {
-    format!(r#"["EVENT","{}",{}]"#, sub_id, event_json)
+    // A JSON `Value` displays as JSON, so quotes and backslashes are escaped.
+    format!(
+        r#"["EVENT",{},{}]"#,
+        serde_json::Value::from(sub_id),
+        event_json
+    )
 }
 
 fn event_frame_bytes_for_sub(sub_id: &str, event_json: &str) -> Arc<Bytes> {
@@ -83,23 +90,53 @@ where
     frames
 }
 
-fn send_fanout_frames<'a, I>(
+/// Queue each match's EVENT frame, to the subscription it was made on only:
+/// a match whose registration a same-ID REQ replaced while the gate ran is
+/// dropped (see [`SubscriptionRegistry::send_to_holder`]). Returns how many
+/// connections could not take a frame.
+///
+/// A live mention subscription that could not take its frame lost a mention
+/// the client cannot see, and was promised every one: delivery to it stops in
+/// the same critical section as the failed send, and it is closed with a
+/// `CLOSED`, so the client resubscribes and replays history (see
+/// [`super::close::close_overflowed_mention_subscription`]). Its failed send
+/// does not count toward the connection's slow-client grace, which its other
+/// subscriptions keep.
+/// The matches here are past the access gates, so nothing more is checked.
+fn send_fanout_frames(
     state: &AppState,
-    recipients: I,
-    frames: &HashMap<&'a str, Arc<Bytes>>,
-) -> u32
-where
-    I: IntoIterator<Item = (crate::subscription::ConnId, &'a str)>,
-{
+    recipients: &[FanoutMatch],
+    frames: &HashMap<&str, Arc<Bytes>>,
+) -> u32 {
     let mut drop_count = 0u32;
-    for (conn_id, sub_id) in recipients {
+    for found in recipients {
         let frame = frames
-            .get(sub_id)
+            .get(found.sub_id())
             .expect("fan-out frame cache covers every recipient subscription id");
-        if !state
-            .conn_manager
-            .send_to_text_bytes(conn_id, Arc::clone(frame))
-        {
+        if found.holder_addressed {
+            let sent = state.sub_registry.send_to_addressed_holder(found, || {
+                state
+                    .conn_manager
+                    .try_send_text_bytes_outside_grace(found.conn_id(), Arc::clone(frame))
+            });
+            match sent {
+                Some(crate::subscription::AddressedSend::Lost(retired)) => {
+                    drop_count += 1;
+                    super::close::close_overflowed_mention_subscription(state, found, retired);
+                }
+                // The connection is closing; its teardown retires the holder,
+                // and a closed channel is not a full buffer.
+                Some(crate::subscription::AddressedSend::ConnectionClosed) => drop_count += 1,
+                Some(crate::subscription::AddressedSend::Queued) | None => {}
+            }
+            continue;
+        }
+        let sent = state.sub_registry.send_to_holder(found, || {
+            state
+                .conn_manager
+                .send_to_text_bytes(found.conn_id(), Arc::clone(frame))
+        });
+        if sent == Some(false) {
             drop_count += 1;
         }
     }
@@ -122,6 +159,10 @@ where
 /// absent bundle falls back to the fresh fail-closed lookup below, never to
 /// "assume open". Membership checks stay fresh either way; the threaded value
 /// only replaces the visibility SELECT.
+///
+/// A test entry point for plain matches made by hand: production code gates
+/// [`FanoutMatch`]es through [`check_fanout_access`].
+#[cfg(test)]
 pub async fn filter_fanout_by_access(
     state: &AppState,
     community_id: CommunityId,
@@ -129,27 +170,144 @@ pub async fn filter_fanout_by_access(
     matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
 ) -> Vec<(crate::subscription::ConnId, crate::subscription::SubId)> {
+    // Plain matches made by hand: nothing here went through an addressed scope.
+    let matches = matches
+        .into_iter()
+        .map(|key| FanoutMatch {
+            key,
+            generation: 0,
+            addressed: false,
+            holder_addressed: false,
+        })
+        .collect();
     check_fanout_access(state, community_id, stored_event, matches, threaded)
         .await
         .allowed
+        .into_iter()
+        .map(|found| found.key)
+        .collect()
 }
 
 /// The result of the fan-out access gate.
 struct FanoutAccess {
     /// Recipients that may receive the event.
-    allowed: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    allowed: Vec<FanoutMatch>,
     /// Recipients dropped because a visibility or membership lookup failed,
     /// not because they lack access.
-    unverified: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    unverified: Vec<FanoutMatch>,
 }
 
-/// `filter_fanout_by_access`, also reporting the recipients it dropped
-/// only because a lookup failed.
+/// The fan-out access gate, also reporting the recipients it dropped only
+/// because a lookup failed.
 async fn check_fanout_access(
     state: &AppState,
     community_id: CommunityId,
     stored_event: &StoredEvent,
-    matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    matches: Vec<FanoutMatch>,
+    threaded: Option<&crate::state::ThreadedChannelVisibility>,
+) -> FanoutAccess {
+    let (matches, unverified_addressed) =
+        gate_addressed_recipients(state, community_id, stored_event, matches).await;
+    let mut access =
+        check_channel_fanout_access(state, community_id, stored_event, matches, threaded).await;
+    access.unverified.extend(unverified_addressed);
+    access
+}
+
+/// Access lookups [`gate_addressed_recipients`] runs at once.
+const ADDRESSED_ACCESS_LOOKUPS: usize = 16;
+
+/// The read-scope gate for live mention subscriptions (see
+/// [`crate::addressed`]). An addressed subscription matches a channel event
+/// without naming the channel, so its delivery must itself prove the channel
+/// is one the recipient reads. The proof is the set history uses for the same
+/// filter: the recipient's cached channel access, which leaves out system and
+/// other named-only channels and unlisted open channels. A scoped token's
+/// narrowing is already part of the match. The private-channel membership
+/// check in [`check_channel_fanout_access`] still applies after this.
+///
+/// Returns the matches that may continue, and the addressed recipients dropped
+/// because the access lookup failed (fail closed, as for visibility).
+async fn gate_addressed_recipients(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    let Some(channel_id) = stored_event.channel_id else {
+        return (matches, Vec::new());
+    };
+    use futures_util::StreamExt as _;
+    // Each addressed match's connection, when it belongs to this community.
+    let readers: Vec<Option<Vec<u8>>> = matches
+        .iter()
+        .map(|found| {
+            // The flag the match was made with, never the registry's current
+            // answer for the ID: the lookups below await, and a same-ID REQ
+            // may have replaced the holder (delivery is fenced on its
+            // generation).
+            if !found.addressed {
+                return None;
+            }
+            let conn_id = found.conn_id();
+            if state.conn_manager.community_for_conn(conn_id) != Some(community_id) {
+                return None;
+            }
+            state.conn_manager.pubkey_for_conn(conn_id)
+        })
+        .collect();
+    // One access read per reader, however many of its subscriptions match,
+    // and several readers at once, so a cold cache after a rollout does not
+    // hold the worker for one read per reader in turn.
+    let distinct: std::collections::HashSet<Vec<u8>> = readers.iter().flatten().cloned().collect();
+    let lookups = distinct.into_iter().map(|pubkey| async move {
+        let verdict = match state
+            .can_read_channel_cached(community_id, &pubkey, channel_id)
+            .await
+        {
+            Ok(readable) => Some(readable),
+            Err(e) => {
+                warn!(
+                    %channel_id,
+                    error_kind = %e.kind(),
+                    "addressed fan-out: channel access lookup failed"
+                );
+                None
+            }
+        };
+        (pubkey, verdict)
+    });
+    let readable: std::collections::HashMap<Vec<u8>, Option<bool>> =
+        futures_util::stream::iter(lookups)
+            .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
+            .collect()
+            .await;
+    let mut passed = Vec::with_capacity(matches.len());
+    let mut unverified = Vec::new();
+    for (found, reader) in matches.into_iter().zip(&readers) {
+        if !found.addressed {
+            passed.push(found);
+            continue;
+        }
+        let Some(pubkey) = reader else {
+            continue;
+        };
+        match readable.get(pubkey).copied().flatten() {
+            Some(true) => passed.push(found),
+            Some(false) => {}
+            None => unverified.push(found),
+        }
+    }
+    (passed, unverified)
+}
+
+/// The access gate behind [`check_fanout_access`] for channel and global
+/// subscriptions.
+async fn check_channel_fanout_access(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
 ) -> FanoutAccess {
     let verified = |allowed| FanoutAccess {
@@ -162,8 +320,8 @@ async fn check_fanout_access(
     // community A may never receive an event labelled community B.
     let matches: Vec<_> = matches
         .into_iter()
-        .filter(|(conn_id, _)| {
-            state.conn_manager.community_for_conn(*conn_id) == Some(community_id)
+        .filter(|found| {
+            state.conn_manager.community_for_conn(found.conn_id()) == Some(community_id)
         })
         .collect();
 
@@ -177,10 +335,10 @@ async fn check_fanout_access(
         let author = stored_event.event.pubkey.to_bytes();
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
+            .filter(|found| {
                 state
                     .conn_manager
-                    .pubkey_for_conn(*conn_id)
+                    .pubkey_for_conn(found.conn_id())
                     .is_some_and(|pk| pk == author)
             })
             .collect()
@@ -195,8 +353,8 @@ async fn check_fanout_access(
         let author = stored_event.event.pubkey.to_bytes();
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
-                let Some(pk) = state.conn_manager.pubkey_for_conn(*conn_id) else {
+            .filter(|found| {
+                let Some(pk) = state.conn_manager.pubkey_for_conn(found.conn_id()) else {
                     return false;
                 };
                 // Author always receives their own events.
@@ -220,10 +378,10 @@ async fn check_fanout_access(
     let matches = if buzz_core::kind::RESULT_GATED_KINDS.contains(&kind) {
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
+            .filter(|found| {
                 state
                     .conn_manager
-                    .pubkey_for_conn(*conn_id)
+                    .pubkey_for_conn(found.conn_id())
                     .is_some_and(|pk| {
                         buzz_core::filter::reader_authorized_for_event(
                             &stored_event.event,
@@ -231,6 +389,35 @@ async fn check_fanout_access(
                         )
                     })
             })
+            .collect()
+    } else {
+        matches
+    };
+
+    let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
+        let ids: std::collections::HashSet<_> =
+            matches.iter().map(|found| found.conn_id()).collect();
+        let recipients: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| state.conn_manager.git_subscription_reader(id))
+            .collect();
+        let allowed = match state
+            .db
+            .git_metadata_recipients(community_id, stored_event, &recipients)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
+            Err(error) => {
+                warn!(error_kind = %error.kind(), "Git metadata access lookup failed");
+                return FanoutAccess {
+                    allowed: Vec::new(),
+                    unverified: matches,
+                };
+            }
+        };
+        matches
+            .into_iter()
+            .filter(|found| allowed.contains(&found.conn_id()))
             .collect()
     } else {
         matches
@@ -274,28 +461,25 @@ async fn check_fanout_access(
     // recipient: each read would wait on the pool in turn.
     let recipients: Vec<_> = matches
         .into_iter()
-        .filter_map(|(conn_id, sub_id)| {
-            Some((
-                conn_id,
-                sub_id,
-                state.conn_manager.pubkey_for_conn(conn_id)?,
-            ))
+        .filter_map(|found| {
+            let pubkey = state.conn_manager.pubkey_for_conn(found.conn_id())?;
+            Some((found, pubkey))
         })
         .collect();
     let members = state
         .members_cached(
             community_id,
             channel_id,
-            recipients.iter().map(|(.., pubkey)| pubkey.clone()),
+            recipients.iter().map(|(_, pubkey)| pubkey.clone()),
         )
         .await;
     let mut allowed = Vec::with_capacity(recipients.len());
     let mut unverified = Vec::new();
-    for (conn_id, sub_id, pubkey) in recipients {
+    for (found, pubkey) in recipients {
         if members.members.contains(&pubkey) {
-            allowed.push((conn_id, sub_id));
+            allowed.push(found);
         } else if members.unverified.contains(&pubkey) {
-            unverified.push((conn_id, sub_id));
+            unverified.push(found);
         }
     }
     FanoutAccess {
@@ -312,9 +496,9 @@ pub(crate) async fn route_fanout_matches(
     state: &AppState,
     community_id: CommunityId,
     stored: &StoredEvent,
-    matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+    matches: Vec<FanoutMatch>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
-) -> Vec<(crate::subscription::ConnId, crate::subscription::SubId)> {
+) -> Vec<FanoutMatch> {
     state.artifact_syncs.signal_access_change(stored, &matches);
     let access = check_fanout_access(state, community_id, stored, matches, threaded).await;
     // A sync that the gate could not check loses this change, so its copy is
@@ -359,17 +543,8 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
             return;
         }
     };
-    let frames = fanout_frame_cache(
-        matches.iter().map(|(_, sub_id)| sub_id.as_str()),
-        &event_json,
-    );
-    let drop_count = send_fanout_frames(
-        state,
-        matches
-            .iter()
-            .map(|(conn_id, sub_id)| (*conn_id, sub_id.as_str())),
-        &frames,
-    );
+    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
+    let drop_count = send_fanout_frames(state, &matches, &frames);
     if drop_count > 0 {
         tracing::warn!(
             event_id = %stored.event.id.to_hex(),
@@ -379,6 +554,39 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
     }
 }
 
+/// Deliver a committed relay-signed event once: to other relays through Redis,
+/// then to this relay's subscribers. Both sides pass every recipient through
+/// the access gate. Clients that miss it read the stored event on their next
+/// fetch. Whether Redis accepted it.
+pub(crate) async fn deliver_relay_event(
+    state: &AppState,
+    tenant: &TenantContext,
+    stored: &StoredEvent,
+) -> bool {
+    let community = tenant.community();
+    let topic = match stored.channel_id {
+        Some(channel) => EventTopic::Channel(channel),
+        None => EventTopic::Global,
+    };
+    state.mark_local_event(community, &stored.event.id);
+    let published = match state
+        .pubsub
+        .publish_event(tenant, topic, &stored.event)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            state
+                .local_event_ids
+                .invalidate(&(community, stored.event.id.to_bytes()));
+            warn!(event_id = %stored.event.id.to_hex(), "Redis publish failed: {e}");
+            false
+        }
+    };
+    fan_out_event_to_local_subscribers(state, community, stored).await;
+    published
+}
+
 /// Fan out one event received from Redis pub/sub to this relay's local subscribers.
 #[tracing::instrument(skip_all)]
 pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pubsub::ChannelEvent) {
@@ -386,7 +594,14 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
         return;
     }
     let community_id = channel_event.community_id;
-    deliver_pubsub_event(state, community_id, &pubsub_stored_event(channel_event)).await;
+    let route = pubsub_route(&channel_event);
+    deliver_pubsub_event(
+        state,
+        community_id,
+        &pubsub_stored_event(channel_event),
+        route,
+    )
+    .await;
 }
 
 /// Report whether `channel_event` is the Redis echo of an event this relay
@@ -396,13 +611,24 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
 /// *different* community is a distinct delivery and must not be suppressed.
 /// The cache has TTL-based eviction (60s) so entries are bounded regardless of
 /// subscriber health.
+///
+/// An event can be published to two topics: its channel's, and an addressed
+/// partition. Each topic's echo is recorded and consumed separately (the
+/// addressed one in `local_addressed_event_ids`), so the first echo back does
+/// not consume the record the second needs.
 pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::ChannelEvent) -> bool {
     let echo_key = (
         channel_event.community_id,
         channel_event.event.id.to_bytes(),
     );
-    if state.local_event_ids.get(&echo_key).is_some() {
-        state.local_event_ids.invalidate(&echo_key);
+    let record = match channel_event.topic {
+        buzz_pubsub::EventTopic::Addressed => &state.local_addressed_event_ids,
+        buzz_pubsub::EventTopic::Channel(_) | buzz_pubsub::EventTopic::Global => {
+            &state.local_event_ids
+        }
+    };
+    if record.get(&echo_key).is_some() {
+        record.invalidate(&echo_key);
         return true;
     }
     false
@@ -410,16 +636,23 @@ pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::Cha
 
 /// The `StoredEvent` a Redis event fans out as.
 ///
-/// The Redis topic carries the tenant-local routing scope explicitly:
-/// `Channel(id)` for a per-channel event, `Global` for a channel-less one.
-/// Convert back to the `Option<Uuid>` channel id `fan_out()` indexes on —
-/// `Global` selects the global subscriber index.
+/// The publishing relay resolved the channel id: the `Channel(id)` topic's own
+/// id, the addressed envelope's id, or none for a channel-less event, which
+/// selects the global subscriber index. It never comes from the event's tags.
 pub(crate) fn pubsub_stored_event(channel_event: buzz_pubsub::ChannelEvent) -> StoredEvent {
-    let channel_id = match channel_event.topic {
-        buzz_pubsub::EventTopic::Channel(id) => Some(id),
-        buzz_pubsub::EventTopic::Global => None,
-    };
-    StoredEvent::new(channel_event.event, channel_id)
+    StoredEvent::new(channel_event.event, channel_event.channel_id)
+}
+
+/// Which subscription scopes the topic `channel_event` arrived on delivers to.
+pub(crate) fn pubsub_route(
+    channel_event: &buzz_pubsub::ChannelEvent,
+) -> crate::subscription::FanoutRoute {
+    match channel_event.topic {
+        buzz_pubsub::EventTopic::Addressed => crate::subscription::FanoutRoute::Addressed,
+        buzz_pubsub::EventTopic::Channel(_) | buzz_pubsub::EventTopic::Global => {
+            crate::subscription::FanoutRoute::Channel
+        }
+    }
 }
 
 /// Deliver one Redis event that is not a local echo to this relay's local
@@ -428,8 +661,11 @@ pub(crate) async fn deliver_pubsub_event(
     state: &Arc<AppState>,
     community_id: CommunityId,
     stored: &StoredEvent,
+    route: crate::subscription::FanoutRoute,
 ) {
-    let matches = state.sub_registry.fan_out_scoped(community_id, stored);
+    let matches = state
+        .sub_registry
+        .fan_out_routed(community_id, stored, route);
     let matches = route_fanout_matches(state, community_id, stored, matches, None).await;
     metrics::counter!("buzz_multinode_fanout_total").increment(1);
     if matches.is_empty() {
@@ -442,17 +678,8 @@ pub(crate) async fn deliver_pubsub_event(
             return;
         }
     };
-    let frames = fanout_frame_cache(
-        matches.iter().map(|(_, sub_id)| sub_id.as_str()),
-        &event_json,
-    );
-    let drop_count = send_fanout_frames(
-        state,
-        matches
-            .iter()
-            .map(|(conn_id, sub_id)| (*conn_id, sub_id.as_str())),
-        &frames,
-    );
+    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
+    let drop_count = send_fanout_frames(state, &matches, &frames);
     if drop_count > 0 {
         tracing::warn!(
             event_id = %stored.event.id.to_hex(),
@@ -569,12 +796,8 @@ async fn dispatch_persistent_event_inner(
             return 0;
         }
     };
-    let recipients: Vec<_> = matches
-        .iter()
-        .map(|(target_conn_id, sub_id)| (*target_conn_id, sub_id.as_str()))
-        .collect();
-    let frames = fanout_frame_cache(recipients.iter().map(|(_, sub_id)| *sub_id), &event_json);
-    let drop_count = send_fanout_frames(state, recipients, &frames);
+    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
+    let drop_count = send_fanout_frames(state, &matches, &frames);
     if drop_count > 0 {
         tracing::warn!(
             event_id = %event_id_hex,
@@ -764,6 +987,12 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    if let Err(message) = crate::admission::migration::validate_kind(&event) {
+        reject("invalid");
+        write.ok(&conn, &event_id_hex, false, message);
+        return;
+    }
+
     // Observer frames and ephemeral kinds return before ingest, so they take
     // the ban / timeout write-block here. Persistent kinds get the same check
     // in ingest, and so does NIP-43 leave (28936), which is ephemeral-range but
@@ -776,8 +1005,11 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 .await
         {
             let (message, reason) = match e.into_legacy() {
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Internal(_) | IngestError::Ban { .. } => (
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Internal(_)
+                | IngestError::Migration(_)
+                | IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_) => (
                     "error: internal error checking restriction state".to_string(),
                     "error",
                 ),
@@ -918,8 +1150,9 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                     IngestError::CanvasConflict(message) => (message, "invalid"),
                     IngestError::AuthFailed(message) => (message, "auth"),
                     IngestError::Internal(message) => (message, "error"),
-                    // `into_legacy` never returns `Ban`; it would fail closed here.
-                    IngestError::Ban { .. } => {
+                    IngestError::Migration(refusal) => (refusal.message(), "rate-limited"),
+                    // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                    IngestError::Ban { .. } | IngestError::NipFiDenied(_) => {
                         ("error: internal server error".to_string(), "error")
                     }
                 };
@@ -930,11 +1163,18 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    // The permit below is refused once the session's deadline, which the
+    // assertion's own deadline bounds, has passed, and is held through
+    // ingest: a class is recorded only while its assertion is live.
     let ingest_auth = IngestAuth::Nip42 {
         pubkey: auth_pubkey,
         scopes,
         channel_ids,
         conn_id,
+        issuer: conn
+            .nip_fi_assertion
+            .as_ref()
+            .map(buzz_auth::VerifiedAssertion::actor_class),
     };
 
     // B2: acquire effect permit immediately before the persistent ingest call.
@@ -961,7 +1201,42 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         }
     };
 
-    match super::ingest::ingest_event(&state, &conn.tenant, event, ingest_auth).await {
+    // Only schedule instructions and agent role grants consume deferred admission; avoid locking
+    // `nip_fi_gate` / `auth_state` or allocating strings on ordinary live events.
+    let deferred = matches!(
+        kind_u32,
+        buzz_core::kind::KIND_SCHEDULE_INSTRUCTION | buzz_core::kind::KIND_AGENT_ROLE_GRANT
+    )
+    .then(|| super::ingest::DeferredActionAdmission {
+        nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
+            super::ingest::DeferredNipFi::from_assertion(
+                a,
+                conn.nip_fi_gate.admitted_at_mono,
+                conn.nip_fi_gate.admitted_at_storage,
+            )
+        }),
+        nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
+        admitted_owner: conn
+            .nip_fi_assertion
+            .as_ref()
+            .and_then(|a| a.owner().map(|pk| pk.to_bytes()))
+            .or_else(|| match conn.auth_state_snapshot() {
+                crate::connection::AuthState::Authenticated(ctx) => {
+                    ctx.agent_owner_pubkey.map(|pk| pk.to_bytes())
+                }
+                _ => None,
+            }),
+    });
+
+    match super::ingest::ingest_event_with_deferred_admission(
+        &state,
+        &conn.tenant,
+        event,
+        ingest_auth,
+        deferred,
+    )
+    .await
+    {
         Ok(result) => {
             if result.accepted {
                 // buzz_events_stored_total is emitted inside ingest_event()
@@ -990,8 +1265,11 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 IngestError::Rejected(m) => (m.clone(), "invalid"),
                 IngestError::CanvasConflict(m) => (m.clone(), "invalid"),
                 IngestError::AuthFailed(m) => (m.clone(), "auth"),
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Internal(_) | IngestError::Ban { .. } => {
+                IngestError::Migration(refusal) => (refusal.message(), "rate-limited"),
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Internal(_)
+                | IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_) => {
                     ("error: internal server error".to_string(), "error")
                 }
             };
@@ -1192,7 +1470,7 @@ async fn set_agent_presence(
         let candidates: Vec<Vec<u8>> = unknown.iter().map(|a| a.to_bytes().to_vec()).collect();
         let linked = state
             .db
-            .owned_agents_among(community, &owner_bytes, &candidates)
+            .owned_agents_among(Scope::Home(community), &owner_bytes, &candidates)
             .await
             .map_err(|e| {
                 warn!(event_id = %event.id.to_hex(), "agent presence owner lookup failed: {e}");
@@ -1218,13 +1496,29 @@ async fn set_agent_presence(
 
 /// Publishes a verified channel-scoped ephemeral event to the channel's live
 /// subscribers, on this node and through Redis to the others. The sender must
-/// be a channel member.
+/// be a channel member, and the channel must not be a group.
 async fn publish_channel_ephemeral(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     event: Event,
     ch_id: uuid::Uuid,
     pubkey_bytes: &[u8],
+) -> Result<(), IngestError> {
+    // The membership gate reads this row anyway, so fetching it here costs
+    // no extra query on the per-pulse typing path.
+    let channel = super::ingest::load_channel_for_write(tenant, state, ch_id).await?;
+    publish_channel_ephemeral_read(state, tenant, event, ch_id, pubkey_bytes, channel).await
+}
+
+/// [`publish_channel_ephemeral`] after its channel read: `channel` is the
+/// row read before the membership gate, `None` if it was missing then.
+pub(super) async fn publish_channel_ephemeral_read(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    ch_id: uuid::Uuid,
+    pubkey_bytes: &[u8],
+    channel: Option<buzz_db::channel::ChannelRecord>,
 ) -> Result<(), IngestError> {
     // Membership refusals are client-input rejections, and the shared
     // gate's message text is surfaced verbatim.
@@ -1233,11 +1527,24 @@ async fn publish_channel_ephemeral(
         state,
         ch_id,
         pubkey_bytes,
-        None,
+        channel.as_ref(),
         super::ingest::ChannelWrite::Post,
     )
-    .await
-    .map_err(IngestError::Rejected)?;
+    .await?;
+    // The gate refuses a channel that is still missing, so a miss that
+    // passed it is a channel created since, which may be a group whose
+    // creator the gate just passed. Refuse it rather than publish without
+    // the group check; typing is resent on the next pulse.
+    let Some(channel) = channel else {
+        return Err(IngestError::Rejected("invalid: channel not found".into()));
+    };
+    // A group is open, so anything published to it reaches anyone who names it.
+    if super::groups::is_group(&channel.channel_type) {
+        return Err(IngestError::Rejected(format!(
+            "invalid: {}",
+            super::groups::GROUP_TAKES_NO_POSTS
+        )));
+    }
 
     // Mark as local before Redis publish to prevent double-delivery when
     // the event comes back through the Redis subscriber loop.
@@ -1350,11 +1657,10 @@ fn observer_frame_rate_limited(
     }
 }
 
-/// Handle encrypted agent observer frames (kind 24200).
+/// Handle encrypted agent observer frames (kind 24200) sent over WebSocket.
 ///
-/// These frames bypass storage and are routed as global ephemeral events. The
-/// relay gates publication by the existing `agent_owner_pubkey` mapping and
-/// gates subscription in the REQ handler via the cleartext `p` tag.
+/// The publish rules are [`publish_agent_observer_frame`]'s; this maps its
+/// outcome onto the OK frame.
 async fn handle_agent_observer_event(
     event: Event,
     conn_id: uuid::Uuid,
@@ -1363,138 +1669,157 @@ async fn handle_agent_observer_event(
     state: Arc<AppState>,
     write: &mut crate::access::WriteLog,
 ) {
-    let event_clone = event.clone();
-    let verify_result = tokio::task::spawn_blocking(move || verify_event(&event_clone)).await;
-    match verify_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            write.ok(&conn, event_id_hex, false, &format!("invalid: {e}"));
-            return;
-        }
-        Err(_) => {
-            write.ok(&conn, event_id_hex, false, "error: internal error");
-            return;
+    // A connection that authenticated via NIP-OA already proved its owner.
+    let session_owner = match conn.auth_state_snapshot() {
+        crate::connection::AuthState::Authenticated(ctx) => ctx.agent_owner_pubkey,
+        _ => None,
+    };
+    match publish_agent_observer_frame(&state, &conn.tenant, event, session_owner.as_ref()).await {
+        Ok(()) => write.ok(&conn, event_id_hex, true, ""),
+        Err(e) => {
+            let (reason, message) = match e.into_legacy() {
+                IngestError::AuthFailed(m) => ("auth", m),
+                IngestError::Internal(m) => {
+                    warn!(conn_id = %conn_id, event_id = %event_id_hex, "agent observer frame failed: {m}");
+                    ("error", "error: internal server error".to_string())
+                }
+                IngestError::Rejected(m) | IngestError::CanvasConflict(m) => ("invalid", m),
+                // Admission refusals that cannot reach the observer handler fail closed.
+                IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_)
+                | IngestError::Migration(_) => ("error", "error: internal error".to_string()),
+            };
+            reject(reason);
+            write.ok(&conn, event_id_hex, false, &message);
         }
     }
+}
 
-    // Freshness check: reject observer frames with stale/future timestamps
+/// Publish an observer frame (kind 24200) received over HTTP `POST /events`.
+///
+/// Agents that publish only over HTTP send their telemetry, such as a
+/// `control_result`, this way. The NIP-98 caller must be the frame's author;
+/// the rest are the WebSocket rules ([`publish_agent_observer_frame`]).
+pub(crate) async fn publish_http_agent_observer(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    auth_pubkey: PublicKey,
+) -> Result<(), IngestError> {
+    if event.pubkey != auth_pubkey {
+        return Err(IngestError::AuthFailed(
+            "invalid: event pubkey does not match authenticated identity".into(),
+        ));
+    }
+    super::ingest::enforce_write_restriction(
+        state,
+        tenant,
+        KIND_AGENT_OBSERVER_FRAME,
+        &auth_pubkey,
+    )
+    .await?;
+    super::ingest::map_serving_fence_state(
+        state.is_community_active_cached(tenant.community()).await,
+    )?;
+    publish_agent_observer_frame(state, tenant, event, None).await
+}
+
+/// Verify, authorize and fan out one encrypted agent observer frame
+/// (kind 24200), for every transport.
+///
+/// Frames are never stored: they go to local subscribers and, through Redis,
+/// to other nodes. The frame must be signed, within ±5 minutes of now, and
+/// either agent-to-owner telemetry or owner-to-agent control between an agent
+/// and its owner (`agent_owner_pubkey`). Telemetry is rate limited per agent;
+/// control frames are not. An unknown `frame` value is accepted and dropped.
+/// `session_owner`, the publisher's NIP-OA-verified owner when the transport
+/// knows it, skips the ownership lookup when it matches. Subscription is gated
+/// in the REQ handler by the cleartext `p` tag.
+pub(crate) async fn publish_agent_observer_frame(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    session_owner: Option<&PublicKey>,
+) -> Result<(), IngestError> {
+    let event_clone = event.clone();
+    match tokio::task::spawn_blocking(move || verify_event(&event_clone)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(IngestError::Rejected(format!("invalid: {e}"))),
+        Err(_) => return Err(IngestError::Internal("error: internal error".into())),
+    }
+
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
     if (event_ts - now).unsigned_abs() > 300 {
-        write.ok(
-            &conn,
-            event_id_hex,
-            false,
-            "invalid: observer frame timestamp outside ±5 minute freshness window",
-        );
-        return;
+        return Err(IngestError::Rejected(
+            "invalid: observer frame timestamp outside ±5 minute freshness window".into(),
+        ));
     }
 
-    let route = match agent_observer_route(&event) {
-        Ok(Some(route)) => route,
-        Ok(None) => {
-            // Unknown frame value — silently drop, no error to publisher.
-            write.ok(&conn, event_id_hex, true, "");
-            return;
-        }
-        Err(message) => {
-            reject("invalid");
-            write.ok(&conn, event_id_hex, false, &message);
-            return;
-        }
+    let Some(route) = agent_observer_route(&event).map_err(IngestError::Rejected)? else {
+        // Unknown frame value — silently drop, no error to publisher.
+        return Ok(());
     };
 
-    // Fast path: if this connection authenticated via NIP-OA and the verified
-    // owner matches the observer frame's target owner, skip the DB lookup entirely.
-    let session_owner_match = {
-        if let crate::connection::AuthState::Authenticated(ctx) = conn.auth_state_snapshot() {
-            ctx.agent_owner_pubkey.as_ref() == Some(&route.owner)
-        } else {
-            false
-        }
-    };
-
+    let community = tenant.community();
     let agent_bytes = route.agent.to_bytes().to_vec();
     let owner_bytes = route.owner.to_bytes().to_vec();
-    let cache_key = (
-        conn.tenant.community(),
-        agent_bytes.clone(),
-        owner_bytes.clone(),
-    );
-    let is_owner = if session_owner_match {
+    let cache_key = (community, agent_bytes.clone(), owner_bytes.clone());
+    let is_owner = if session_owner == Some(&route.owner) {
         true
+    } else if let Some(cached) = state.observer_owner_cache.get(&cache_key) {
+        cached
     } else {
-        match state.observer_owner_cache.get(&cache_key) {
-            Some(cached) => cached,
-            None => {
-                let result = state
-                    .db
-                    .is_agent_owner(conn.tenant.community(), &agent_bytes, &owner_bytes)
-                    .await;
-                match result {
-                    Ok(v) => {
-                        state.observer_owner_cache.insert(cache_key, v);
-                        v
-                    }
-                    Err(e) => {
-                        warn!(conn_id = %conn_id, event_id = %event_id_hex, "agent observer owner check failed: {e}");
-                        write.ok(&conn, event_id_hex, false, "error: internal server error");
-                        return;
-                    }
-                }
-            }
-        }
+        let is_owner = state
+            .db
+            .is_agent_owner(Scope::Home(community), &agent_bytes, &owner_bytes)
+            .await
+            .map_err(|e| {
+                IngestError::Internal(format!("agent observer owner check failed: {e}"))
+            })?;
+        state.observer_owner_cache.insert(cache_key, is_owner);
+        is_owner
     };
     if !is_owner {
-        reject("auth");
-        write.ok(
-            &conn,
-            event_id_hex,
-            false,
-            "restricted: observer frame is not authorized for this agent owner",
-        );
-        return;
+        return Err(IngestError::AuthFailed(
+            "restricted: observer frame is not authorized for this agent owner".into(),
+        ));
     }
 
     // Rate limit telemetry frames only (100/sec per agent).
     // Control frames (owner → agent) bypass the limiter — they are rare and must not
     // be starved by bursty telemetry from the agent.
     if matches!(route.direction, AgentObserverDirection::Telemetry) {
-        let agent_key: [u8; 32] = agent_bytes.as_slice().try_into().unwrap_or([0u8; 32]);
-        if observer_frame_rate_limited(&state, conn.tenant.community(), agent_key) {
-            write.ok(
-                &conn,
-                event_id_hex,
-                false,
-                "rate-limited: observer frame rate exceeded (100/sec per agent)",
-            );
-            return;
+        let agent_key: [u8; 32] = route.agent.to_bytes();
+        if observer_frame_rate_limited(state, community, agent_key) {
+            return Err(IngestError::Rejected(
+                "rate-limited: observer frame rate exceeded (100/sec per agent)".into(),
+            ));
         }
     }
 
-    state.mark_local_event(conn.tenant.community(), &event.id);
+    state.mark_local_event(community, &event.id);
     if let Err(e) = state
         .pubsub
-        .publish_event(&conn.tenant, EventTopic::Global, &event)
+        .publish_event(tenant, EventTopic::Global, &event)
         .await
     {
         state
             .local_event_ids
-            .invalidate(&(conn.tenant.community(), event.id.to_bytes()));
-        warn!(conn_id = %conn_id, event_id = %event_id_hex, "Agent observer publish failed: {e}");
+            .invalidate(&(community, event.id.to_bytes()));
+        warn!(event_id = %event.id.to_hex(), "Agent observer publish failed: {e}");
     }
 
-    let stored_event = StoredEvent::new(event.clone(), None);
     debug!(
-        event_id = %event_id_hex,
+        event_id = %event.id.to_hex(),
         agent = %route.agent.to_hex(),
         owner = %route.owner.to_hex(),
         direction = ?route.direction,
         "Agent observer fan-out"
     );
-    fan_out_event_to_local_subscribers(&state, conn.tenant.community(), &stored_event).await;
-
-    write.ok(&conn, event_id_hex, true, "");
+    let stored_event = StoredEvent::new(event, None);
+    fan_out_event_to_local_subscribers(state, community, &stored_event).await;
+    Ok(())
 }
 
 fn agent_observer_route(event: &Event) -> Result<Option<AgentObserverRoute>, String> {
@@ -1592,6 +1917,15 @@ mod tests {
                 .as_ref(),
             expected.as_bytes()
         );
+    }
+
+    #[test]
+    fn fanout_event_frame_escapes_sub_id() {
+        for sub_id in [r#"quote"d"#, r"back\slash", r#"a","b"#] {
+            let frame = super::event_frame_for_sub(sub_id, r#"{"id":"abc"}"#);
+            let parsed: serde_json::Value = serde_json::from_str(&frame).expect(&frame);
+            assert_eq!(parsed, serde_json::json!(["EVENT", sub_id, {"id": "abc"}]));
+        }
     }
 
     #[test]
@@ -2501,6 +2835,7 @@ mod tests {
                         ChannelEvent {
                             community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                             topic: EventTopic::Global,
+                            channel_id: None,
                             event,
                         },
                     )
@@ -2596,6 +2931,7 @@ mod tests {
                 ChannelEvent {
                     community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2619,6 +2955,7 @@ mod tests {
                 ChannelEvent {
                     community_id: community,
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2661,6 +2998,7 @@ mod tests {
                 ChannelEvent {
                     community_id: community_b,
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2690,6 +3028,7 @@ mod tests {
                 ChannelEvent {
                     community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                     topic: EventTopic::Global,
+                    channel_id: None,
                     event,
                 },
             )
@@ -2804,236 +3143,6 @@ mod tests {
             origin_fanout.abort();
             receiver_fanout.abort();
         }
-
-        /// Regression guard: the `EventCreated` audit entry must record the
-        /// caller-resolved *actor*, not the stored event's claimed author. For
-        /// relay-signed events (workflow posts, side-effect emits) the event
-        /// author is the relay key, while the actor is the human who triggered
-        /// the action — deriving the audit actor from `event.pubkey` would erase
-        /// that human from the trail. This test signs the event with one key and
-        /// passes a *different* actor hex, then asserts `audit_log.actor_pubkey`
-        /// is the actor, not the signer.
-        #[tokio::test]
-        async fn audit_records_caller_actor_not_relay_signer_for_relay_signed_event() {
-            use buzz_core::event::StoredEvent;
-            use buzz_core::tenant::{CommunityId, TenantContext};
-
-            let Some((state, audit_shutdown, pool)) = super::fanout_access::audit_state().await
-            else {
-                eprintln!("skipping audit-actor provenance test: Postgres/Redis unavailable");
-                return;
-            };
-
-            // Seed a community so the audit_log FK is satisfiable.
-            let community_uuid = Uuid::new_v4();
-            let host = format!("audit-actor-test-{}.example", community_uuid.simple());
-            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
-                .bind(community_uuid)
-                .bind(&host)
-                .execute(&pool)
-                .await
-                .expect("seed community");
-            let tenant = TenantContext::resolved(CommunityId::from_uuid(community_uuid), host);
-
-            // Relay-signed event tagged buzz:workflow so workflow triggering is
-            // skipped; the signer is the RELAY key, distinct from the actor.
-            let signer = &state.relay_keypair;
-            let actor = Keys::generate();
-            let actor_hex = actor.public_key().to_hex();
-            assert_ne!(
-                signer.public_key().to_hex(),
-                actor_hex,
-                "test precondition: relay signer must differ from actor"
-            );
-            let event = EventBuilder::new(Kind::from(KIND_PRESENCE_UPDATE as u16), "online")
-                .tags([nostr::Tag::parse(["buzz:workflow", "true"]).expect("workflow tag")])
-                .sign_with_keys(signer)
-                .expect("sign relay event");
-            let event_id_hex = event.id.to_hex();
-            let stored = StoredEvent::new(event, None);
-
-            super::super::dispatch_persistent_event_inner(
-                &tenant,
-                &state,
-                &stored,
-                KIND_PRESENCE_UPDATE,
-                &actor_hex,
-                true,
-                None,
-            )
-            .await;
-
-            // Flush the audit worker so the row is committed before we read it.
-            audit_shutdown
-                .drain(std::time::Duration::from_secs(5))
-                .await;
-
-            let actor_bytes: Vec<u8> = sqlx::query_scalar(
-                "SELECT actor_pubkey FROM audit_log \
-                 WHERE community_id = $1 AND object_id = $2",
-            )
-            .bind(community_uuid)
-            .bind(&event_id_hex)
-            .fetch_one(&pool)
-            .await
-            .expect("audit row written");
-
-            assert_eq!(
-                actor_bytes,
-                actor.public_key().to_bytes().to_vec(),
-                "audit must record the caller-supplied actor"
-            );
-            assert_ne!(
-                actor_bytes,
-                signer.public_key().to_bytes().to_vec(),
-                "audit must NOT record the relay signer as the actor"
-            );
-        }
-
-        /// Integrated isolation: a community resolved from the request's
-        /// `TenantContext` at relay ingest lands in *that* community's audit
-        /// chain and nothing else. This is the conformance `audit_log` row's
-        /// "one chain per community" obligation proven through the *relay* path
-        /// (`dispatch_persistent_event`), not just the direct `AuditService::log`
-        /// call that `buzz_audit::service::tests::chains_are_independent_per_community`
-        /// covers — it pins that the host→`TenantContext`→chain wiring keeps
-        /// tenants isolated end-to-end. No WS-AUTH in the loop, so it is not
-        /// blocked on the NIP-42 work: it drives the dispatch fn directly with
-        /// two explicit tenants.
-        #[tokio::test]
-        async fn audit_chain_is_isolated_per_tenant_through_relay_ingest() {
-            use buzz_audit::AuditService;
-            use buzz_core::event::StoredEvent;
-            use buzz_core::tenant::{CommunityId, TenantContext};
-
-            let Some((state, audit_shutdown, pool)) = super::fanout_access::audit_state().await
-            else {
-                eprintln!("skipping audit isolation test: Postgres/Redis unavailable");
-                return;
-            };
-
-            // Two communities on the same relay process / same Postgres.
-            let mut tenants = Vec::new();
-            for label in ["a", "b"] {
-                let id = Uuid::new_v4();
-                let host = format!("audit-iso-{label}-{}.example", id.simple());
-                sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
-                    .bind(id)
-                    .bind(&host)
-                    .execute(&pool)
-                    .await
-                    .expect("seed community");
-                tenants.push((
-                    id,
-                    TenantContext::resolved(CommunityId::from_uuid(id), host),
-                ));
-            }
-            let (a_id, tenant_a) = &tenants[0];
-            let (b_id, tenant_b) = &tenants[1];
-
-            // Ingest one event under each tenant. Each event is signed by an
-            // arbitrary actor; the audit community comes from the *tenant*, not
-            // the event — that is the property under test. The two events carry
-            // distinct content so they get distinct ids: that is what makes the
-            // cross-leak assertions below non-trivial (each id must appear only
-            // in its own community's chain).
-            let actor = Keys::generate();
-            let actor_hex = actor.public_key().to_hex();
-            let ingest = |tenant: &TenantContext, content: &str| {
-                let event = EventBuilder::new(Kind::from(KIND_PRESENCE_UPDATE as u16), content)
-                    .sign_with_keys(&actor)
-                    .expect("sign event");
-                let object_id = event.id.to_hex();
-                let stored = StoredEvent::new(event, None);
-                (object_id, stored, tenant.clone())
-            };
-            let (a_object, a_stored, ta) = ingest(tenant_a, "online-a");
-            let (b_object, b_stored, tb) = ingest(tenant_b, "online-b");
-            assert_ne!(
-                a_object, b_object,
-                "test precondition: the two events must have distinct ids"
-            );
-
-            super::super::dispatch_persistent_event_inner(
-                &ta,
-                &state,
-                &a_stored,
-                KIND_PRESENCE_UPDATE,
-                &actor_hex,
-                true,
-                None,
-            )
-            .await;
-            super::super::dispatch_persistent_event_inner(
-                &tb,
-                &state,
-                &b_stored,
-                KIND_PRESENCE_UPDATE,
-                &actor_hex,
-                true,
-                None,
-            )
-            .await;
-
-            audit_shutdown
-                .drain(std::time::Duration::from_secs(5))
-                .await;
-
-            // Read each chain back through the operator-internal API.
-            let svc = AuditService::new(pool.clone());
-            let a_rows = svc
-                .get_entries(CommunityId::from_uuid(*a_id), 1, 1000)
-                .await
-                .expect("read A chain");
-            let b_rows = svc
-                .get_entries(CommunityId::from_uuid(*b_id), 1, 1000)
-                .await
-                .expect("read B chain");
-
-            // A's chain contains A's event and never B's; reverse holds too.
-            assert!(
-                a_rows.iter().all(|e| e.community_id == *a_id),
-                "A read leaked another community's rows"
-            );
-            assert!(
-                a_rows
-                    .iter()
-                    .any(|e| e.object_id.as_deref() == Some(a_object.as_str())),
-                "A's ingested event is missing from A's chain"
-            );
-            assert!(
-                !a_rows
-                    .iter()
-                    .any(|e| e.object_id.as_deref() == Some(b_object.as_str())),
-                "B's event id appeared in A's audit chain — tenant isolation broken"
-            );
-            assert!(
-                b_rows.iter().all(|e| e.community_id == *b_id),
-                "B read leaked another community's rows"
-            );
-            assert!(
-                !b_rows
-                    .iter()
-                    .any(|e| e.object_id.as_deref() == Some(a_object.as_str())),
-                "A's event id appeared in B's audit chain — tenant isolation broken"
-            );
-
-            // Each chain verifies independently over its own range.
-            let a_max = a_rows.iter().map(|e| e.seq).max().expect("A has entries");
-            let b_max = b_rows.iter().map(|e| e.seq).max().expect("B has entries");
-            assert!(
-                svc.verify_chain(CommunityId::from_uuid(*a_id), 1, a_max)
-                    .await
-                    .expect("verify A"),
-                "A's chain must verify independently"
-            );
-            assert!(
-                svc.verify_chain(CommunityId::from_uuid(*b_id), 1, b_max)
-                    .await
-                    .expect("verify B"),
-                "B's chain must verify independently"
-            );
-        }
     }
 
     mod fanout_access {
@@ -3068,9 +3177,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -3119,9 +3229,10 @@ mod tests {
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -3511,6 +3622,7 @@ mod tests {
                 buzz_pubsub::ChannelEvent {
                     community_id,
                     topic: buzz_pubsub::EventTopic::Channel(channel_id),
+                    channel_id: Some(channel_id),
                     event: artifact(channel_id).event,
                 },
             )
@@ -3552,6 +3664,393 @@ mod tests {
             assert_eq!(line["kind"], 9, "{line}");
             assert_eq!(line["event_id"], event.id.to_hex(), "{line}");
             assert!(line.get("pubkey").is_none(), "{line}");
+        }
+    }
+
+    /// A live mention subscription replaced by a same-ID REQ while its match
+    /// is in flight (gate, then send). The match carries the flag and the
+    /// registration generation it was made with; the gate trusts the flag and
+    /// the send is fenced on the generation.
+    mod addressed_replacement {
+        use buzz_core::tenant::CommunityId;
+        use buzz_core::StoredEvent;
+        use nostr::{EventBuilder, Filter, Keys, Kind, Tag};
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicU8;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, Mutex};
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+
+        use crate::handlers::event::{
+            fanout_frame_cache, route_fanout_matches, send_fanout_frames,
+        };
+        use crate::state::AppState;
+        use crate::subscription::{AddressedAccess, FanoutMatch, SubscriptionScope};
+
+        const SUB: &str = "m";
+
+        struct Reader {
+            conn: Uuid,
+            pubkey: String,
+            rx: mpsc::Receiver<axum::extract::ws::Message>,
+            cancel: CancellationToken,
+        }
+
+        fn community() -> CommunityId {
+            CommunityId::from_uuid(Uuid::nil())
+        }
+
+        /// A connection that keeps its outbound queue, and whose reader can
+        /// read exactly `readable` (both access halves cached, no database).
+        fn reader(state: &AppState, readable: Vec<Uuid>) -> Reader {
+            reader_with_buffer(state, readable, 8, 3)
+        }
+
+        /// [`reader`] with an outbound buffer of `buffer` frames and a grace
+        /// limit of `grace` consecutive full buffers before the connection is
+        /// cancelled as a slow client.
+        fn reader_with_buffer(
+            state: &AppState,
+            readable: Vec<Uuid>,
+            buffer: usize,
+            grace: u8,
+        ) -> Reader {
+            let keys = Keys::generate();
+            let pubkey = keys.public_key();
+            let conn = Uuid::new_v4();
+            let (tx, rx) = mpsc::channel(buffer);
+            let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            state.conn_manager.register(
+                conn,
+                tx,
+                ctrl_tx,
+                tokio::sync::mpsc::channel(1).0,
+                None,
+                cancel.clone(),
+                community(),
+                Arc::new(AtomicU8::new(0)),
+                Arc::new(Mutex::new(HashMap::new())),
+                grace,
+                crate::state::CommunityConnectionControl::new(CancellationToken::new()),
+            );
+            state
+                .conn_manager
+                .set_authenticated_pubkey(conn, pubkey.to_bytes().to_vec());
+            state.seed_accessible_channels(community(), pubkey.to_bytes().to_vec(), readable);
+            Reader {
+                conn,
+                pubkey: pubkey.to_hex(),
+                rx,
+                cancel,
+            }
+        }
+
+        fn mention_of(pubkey: &str, channel: Uuid) -> StoredEvent {
+            let event = EventBuilder::new(Kind::Custom(9), "hi")
+                .tags([Tag::parse(["p", pubkey]).expect("p tag")])
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            StoredEvent::new(event, Some(channel))
+        }
+
+        fn register_plain(state: &AppState, reader: &Reader, channel: Uuid) {
+            state.sub_registry.register_filters_scoped(
+                community(),
+                reader.conn,
+                SUB.to_string(),
+                vec![(
+                    Filter::new().kind(Kind::Custom(9)),
+                    SubscriptionScope::channels([channel]),
+                )],
+            );
+        }
+
+        fn register_addressed(state: &AppState, reader: &Reader) {
+            state.sub_registry.register_filters_scoped(
+                community(),
+                reader.conn,
+                SUB.to_string(),
+                vec![(
+                    Filter::new().kind(Kind::Custom(9)).custom_tags(
+                        nostr::SingleLetterTag::lowercase(nostr::Alphabet::P),
+                        [reader.pubkey.clone()],
+                    ),
+                    SubscriptionScope::default().with_addressed(AddressedAccess::default()),
+                )],
+            );
+        }
+
+        fn deliver(state: &AppState, matches: &[FanoutMatch], event: &StoredEvent) -> u32 {
+            let json = serde_json::to_string(&event.event).expect("event json");
+            let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &json);
+            send_fanout_frames(state, matches, &frames)
+        }
+
+        async fn state_with_open(channel: Uuid) -> Arc<AppState> {
+            let state = super::fanout_access::test_state().await;
+            state
+                .channel_visibility_cache
+                .insert((community(), channel), "open".to_string());
+            state
+        }
+
+        /// The gate applies to a match because of how the match was made, not
+        /// because of what holds the ID by the time the gate runs. An addressed
+        /// match whose holder became a plain subscription still has to pass the
+        /// gate, and a reader of an unlisted channel does not.
+        ///
+        /// Mutation: gate on the registry's current answer for the ID instead
+        /// of `FanoutMatch::addressed` → the unreadable mention passes (RED).
+        #[tokio::test]
+        async fn the_gate_uses_the_flag_the_match_was_made_with() {
+            let channel = Uuid::new_v4();
+            let state = state_with_open(channel).await;
+            let reader = reader(&state, Vec::new());
+            let event = mention_of(&reader.pubkey, channel);
+
+            register_addressed(&state, &reader);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            assert_eq!(matches.len(), 1);
+            assert!(matches[0].addressed);
+            // The holder becomes a plain subscription before the gate runs.
+            register_plain(&state, &reader, channel);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert!(
+                passed.is_empty(),
+                "an unreadable channel is gated: {passed:?}"
+            );
+
+            // Control: the same reader of a readable channel passes the gate.
+            let readable = Uuid::new_v4();
+            state
+                .channel_visibility_cache
+                .insert((community(), readable), "open".to_string());
+            state.seed_accessible_channels(
+                community(),
+                hex::decode(&reader.pubkey).expect("hex pubkey"),
+                vec![readable],
+            );
+            register_addressed(&state, &reader);
+            let event = mention_of(&reader.pubkey, readable);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1, "a readable channel is delivered");
+        }
+
+        /// A match is queued only on the registration it was made on, in both
+        /// directions, and a plain match never skips the gate by way of a
+        /// replacement.
+        ///
+        /// Mutation: send without `send_to_holder`'s generation check → the
+        /// unreadable mention is queued to the addressed replacement, and the
+        /// addressed match is queued to the plain replacement (RED).
+        #[tokio::test]
+        async fn a_match_is_not_sent_to_the_registration_that_replaced_its_holder() {
+            let channel = Uuid::new_v4();
+            let state = state_with_open(channel).await;
+            let mut reader = reader(&state, Vec::new());
+            let event = mention_of(&reader.pubkey, channel);
+
+            // Plain match, which skips the addressed gate; replaced by an
+            // addressed holder before the send. The reader cannot read the
+            // channel, so delivering it would be a leak.
+            register_plain(&state, &reader, channel);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            assert_eq!(matches.len(), 1);
+            assert!(!matches[0].addressed);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1, "a plain match passes the gate");
+            register_addressed(&state, &reader);
+            assert_eq!(deliver(&state, &passed, &event), 0);
+            assert!(
+                reader.rx.try_recv().is_err(),
+                "nothing queued: plain to addressed"
+            );
+
+            // Addressed match that passed the gate; replaced by a plain holder
+            // before the send.
+            let readable = Uuid::new_v4();
+            state
+                .channel_visibility_cache
+                .insert((community(), readable), "open".to_string());
+            state.seed_accessible_channels(
+                community(),
+                hex::decode(&reader.pubkey).expect("hex pubkey"),
+                vec![readable],
+            );
+            let event = mention_of(&reader.pubkey, readable);
+            register_addressed(&state, &reader);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1);
+            assert!(passed[0].addressed);
+            register_plain(&state, &reader, readable);
+            assert_eq!(deliver(&state, &passed, &event), 0);
+            assert!(
+                reader.rx.try_recv().is_err(),
+                "nothing queued: addressed to plain"
+            );
+
+            // Control: with no replacement the same match is queued.
+            register_addressed(&state, &reader);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+            assert_eq!(deliver(&state, &passed, &event), 0);
+            assert!(reader.rx.try_recv().is_ok(), "the current holder gets it");
+        }
+
+        /// A mention for `reader`, matched and gated as the fan-out does:
+        /// through the channel (`Some`) or, for a channel-less event, through
+        /// the subscription's global scope (`None`).
+        async fn mention_matches(
+            state: &AppState,
+            reader: &Reader,
+            channel: Option<Uuid>,
+        ) -> (StoredEvent, Vec<FanoutMatch>) {
+            let event = match channel {
+                Some(channel) => mention_of(&reader.pubkey, channel),
+                None => {
+                    let event = EventBuilder::new(Kind::Custom(9), "hi")
+                        .tags([Tag::parse(["p", &reader.pubkey]).expect("p tag")])
+                        .sign_with_keys(&Keys::generate())
+                        .expect("sign");
+                    StoredEvent::new(event, None)
+                }
+            };
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            let passed = route_fanout_matches(state, community(), &event, matches, None).await;
+            assert_eq!(passed.len(), 1);
+            (event, passed)
+        }
+
+        /// A client whose one-frame outbound buffer is full and whose live
+        /// mention subscription is matched by a mention: the frame is lost, so
+        /// delivery to that subscription stops at once and its close starts
+        /// (counted once), while the connection stays up. A second mention is
+        /// not even attempted, so nothing can follow the lost one.
+        async fn full_buffer_closes_the_subscription(channel: Option<Uuid>) {
+            let readable = Uuid::new_v4();
+            let state = state_with_open(readable).await;
+            let reader = reader_with_buffer(&state, vec![readable], 1, 100);
+            register_addressed(&state, &reader);
+            assert!(state
+                .conn_manager
+                .send_to(reader.conn, "earlier frame".to_string()));
+            // The buffer (one frame) is now full.
+            let channel = channel.map(|_| readable);
+            let (event, passed) = mention_matches(&state, &reader, channel).await;
+            assert!(passed[0].holder_addressed);
+
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let lost = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(lost, 1, "the frame is lost");
+            let next = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(next, 0, "a silenced subscription is not sent to");
+
+            assert!(!reader.cancel.is_cancelled(), "the connection stays up");
+            let closes: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_closes_total")
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(n) => n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .sum();
+            assert_eq!(closes, 1, "one close, counted once");
+        }
+
+        /// Mutation: cancel the connection for an addressed holder in
+        /// `send_fanout_frames` → it is cancelled (RED). Skip the silencing
+        /// check in `send_to_holder` → the second mention is attempted (RED).
+        #[tokio::test]
+        async fn a_full_buffer_on_an_addressed_holder_closes_the_subscription() {
+            full_buffer_closes_the_subscription(Some(Uuid::new_v4())).await;
+        }
+
+        /// A channel-less mention reaches the subscription through its global
+        /// scope, not the addressed one; losing it closes the subscription too.
+        ///
+        /// Mutation: key the close on the match's channel-scope flag
+        /// (`addressed`) instead of the subscription (`holder_addressed`) →
+        /// nothing is closed (RED).
+        #[tokio::test]
+        async fn a_full_buffer_on_a_channel_less_mention_closes_the_subscription() {
+            full_buffer_closes_the_subscription(None).await;
+        }
+
+        /// A mention sent to a connection whose outbound channel is closed
+        /// (an ordinary disconnect) is not a full buffer: through the real
+        /// fan-out send, nothing counts in `buzz_addressed_buffer_closes_total`
+        /// and the holder stays deliverable until teardown retires it.
+        ///
+        /// Mutation: map tokio's `TrySendError::Closed` to `FrameSend::Full` in
+        /// `try_send_text_bytes_outside_grace` → a close is counted (RED).
+        #[tokio::test]
+        async fn a_mention_to_a_closed_connection_counts_no_buffer_close() {
+            let readable = Uuid::new_v4();
+            let state = state_with_open(readable).await;
+            let reader = reader_with_buffer(&state, vec![readable], 4, 100);
+            register_addressed(&state, &reader);
+            let (event, passed) = mention_matches(&state, &reader, Some(readable)).await;
+            let Reader { rx, .. } = reader;
+            drop(rx);
+
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let lost = metrics::with_local_recorder(&recorder, || deliver(&state, &passed, &event));
+            assert_eq!(lost, 1, "the frame is not queued");
+            let closes: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_closes_total")
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(n) => n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .sum();
+            assert_eq!(closes, 0, "a closed channel is not a full buffer");
+        }
+
+        /// A plain subscription on a full buffer keeps the existing slow-client
+        /// grace: the connection is cancelled only after `grace` consecutive
+        /// failed deliveries.
+        ///
+        /// Mutation: cancel for any holder, not only an addressed one → the
+        /// connection is cancelled on the first lost frame (RED).
+        #[tokio::test]
+        async fn a_full_buffer_on_a_plain_subscription_does_not_cancel_early() {
+            let readable = Uuid::new_v4();
+            let state = state_with_open(readable).await;
+            let reader = reader_with_buffer(&state, vec![readable], 1, 3);
+            register_plain(&state, &reader, readable);
+            assert!(state
+                .conn_manager
+                .send_to(reader.conn, "earlier frame".to_string()));
+            // The buffer (one frame) is now full.
+            let event = mention_of(&reader.pubkey, readable);
+            let matches = state.sub_registry.fan_out_scoped(community(), &event);
+            assert_eq!(matches.len(), 1);
+            assert!(!matches[0].holder_addressed);
+            let passed = route_fanout_matches(&state, community(), &event, matches, None).await;
+
+            let mut cancelled_after = None;
+            for failed in 1..=3 {
+                assert_eq!(deliver(&state, &passed, &event), 1, "the frame is lost");
+                if reader.cancel.is_cancelled() && cancelled_after.is_none() {
+                    cancelled_after = Some(failed);
+                }
+            }
+            assert_eq!(
+                cancelled_after,
+                Some(3),
+                "cancelled by the grace, not early"
+            );
         }
     }
 
@@ -3731,6 +4230,7 @@ mod tests {
     // `state.config.database_url` (set by `DATABASE_URL` env var in CI, same
     // source `test_state()` uses — no hard-coded URL).
     mod postgres_tests {
+        use buzz_db::Scope;
 
         /// An authenticated WebSocket connection for `keys` in `tenant`, and
         /// the receiver its OK frames land on.
@@ -3821,7 +4321,7 @@ mod tests {
             let host = format!("ws-ban-gate-{}.test", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -3830,14 +4330,14 @@ mod tests {
             for keys in [&owner, &agent] {
                 state
                     .db
-                    .ensure_user(community, keys.public_key().as_bytes())
+                    .ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                     .await
                     .expect("ensure user");
             }
             state
                 .db
                 .set_agent_owner(
-                    community,
+                    Scope::Home(community),
                     agent.public_key().as_bytes(),
                     owner.public_key().as_bytes(),
                 )
@@ -3846,7 +4346,13 @@ mod tests {
             let owner_bytes = owner.public_key().to_bytes();
             state
                 .db
-                .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                .ban_community_member(
+                    Scope::Home(community),
+                    &owner_bytes,
+                    &owner_bytes,
+                    None,
+                    None,
+                )
                 .await
                 .expect("ban owner");
             (state, tenant, owner, agent)
@@ -3913,7 +4419,7 @@ mod tests {
             let host = format!("ws-cache-gate-{}.test", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -3921,7 +4427,7 @@ mod tests {
             let user = nostr::Keys::generate();
             state
                 .db
-                .ensure_user(community, user.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), user.public_key().as_bytes())
                 .await
                 .expect("ensure user");
             (state, tenant, user)
@@ -4469,6 +4975,244 @@ mod tests {
                 }
                 other => panic!("P1-b: expected Text OK frame, got {other:?}"),
             }
+        }
+
+        /// Regression guard: the `EventCreated` audit entry must record the
+        /// caller-resolved *actor*, not the stored event's claimed author. For
+        /// relay-signed events (workflow posts, side-effect emits) the event
+        /// author is the relay key, while the actor is the human who triggered
+        /// the action — deriving the audit actor from `event.pubkey` would erase
+        /// that human from the trail. This test signs the event with one key and
+        /// passes a *different* actor hex, then asserts `audit_log.actor_pubkey`
+        /// is the actor, not the signer.
+        #[tokio::test]
+        #[ignore = "requires Postgres and Redis — runs in postgres-ci nextest lane"]
+        async fn audit_records_caller_actor_not_relay_signer_for_relay_signed_event() {
+            use buzz_core::event::StoredEvent;
+            use buzz_core::kind::KIND_PRESENCE_UPDATE;
+            use buzz_core::tenant::{CommunityId, TenantContext};
+            use nostr::{EventBuilder, Keys, Kind};
+            use uuid::Uuid;
+
+            let Some((state, audit_shutdown, pool)) = super::fanout_access::audit_state().await
+            else {
+                eprintln!("skipping audit-actor provenance test: Postgres/Redis unavailable");
+                return;
+            };
+
+            // Seed a community so the audit_log FK is satisfiable.
+            let community_uuid = Uuid::new_v4();
+            let host = format!("audit-actor-test-{}.example", community_uuid.simple());
+            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                .bind(community_uuid)
+                .bind(&host)
+                .execute(&pool)
+                .await
+                .expect("seed community");
+            let tenant = TenantContext::resolved(CommunityId::from_uuid(community_uuid), host);
+
+            // Relay-signed event tagged buzz:workflow so workflow triggering is
+            // skipped; the signer is the RELAY key, distinct from the actor.
+            let signer = &state.relay_keypair;
+            let actor = Keys::generate();
+            let actor_hex = actor.public_key().to_hex();
+            assert_ne!(
+                signer.public_key().to_hex(),
+                actor_hex,
+                "test precondition: relay signer must differ from actor"
+            );
+            let event = EventBuilder::new(Kind::from(KIND_PRESENCE_UPDATE as u16), "online")
+                .tags([nostr::Tag::parse(["buzz:workflow", "true"]).expect("workflow tag")])
+                .sign_with_keys(signer)
+                .expect("sign relay event");
+            let event_id_hex = event.id.to_hex();
+            let stored = StoredEvent::new(event, None);
+
+            super::super::dispatch_persistent_event_inner(
+                &tenant,
+                &state,
+                &stored,
+                KIND_PRESENCE_UPDATE,
+                &actor_hex,
+                true,
+                None,
+            )
+            .await;
+
+            // Flush the audit worker so the row is committed before we read it.
+            audit_shutdown
+                .drain(std::time::Duration::from_secs(5))
+                .await;
+
+            let actor_bytes: Vec<u8> = sqlx::query_scalar(
+                "SELECT actor_pubkey FROM audit_log \
+                 WHERE community_id = $1 AND object_id = $2",
+            )
+            .bind(community_uuid)
+            .bind(&event_id_hex)
+            .fetch_one(&pool)
+            .await
+            .expect("audit row written");
+
+            assert_eq!(
+                actor_bytes,
+                actor.public_key().to_bytes().to_vec(),
+                "audit must record the caller-supplied actor"
+            );
+            assert_ne!(
+                actor_bytes,
+                signer.public_key().to_bytes().to_vec(),
+                "audit must NOT record the relay signer as the actor"
+            );
+        }
+
+        /// Integrated isolation: a community resolved from the request's
+        /// `TenantContext` at relay ingest lands in *that* community's audit
+        /// chain and nothing else. This is the conformance `audit_log` row's
+        /// "one chain per community" obligation proven through the *relay* path
+        /// (`dispatch_persistent_event`), not just the direct `AuditService::log`
+        /// call that `buzz_audit::service::tests::chains_are_independent_per_community`
+        /// covers — it pins that the host→`TenantContext`→chain wiring keeps
+        /// tenants isolated end-to-end. No WS-AUTH in the loop, so it is not
+        /// blocked on the NIP-42 work: it drives the dispatch fn directly with
+        /// two explicit tenants.
+        #[tokio::test]
+        #[ignore = "requires Postgres and Redis — runs in postgres-ci nextest lane"]
+        async fn audit_chain_is_isolated_per_tenant_through_relay_ingest() {
+            use buzz_audit::AuditService;
+            use buzz_core::event::StoredEvent;
+            use buzz_core::kind::KIND_PRESENCE_UPDATE;
+            use buzz_core::tenant::{CommunityId, TenantContext};
+            use nostr::{EventBuilder, Keys, Kind};
+            use uuid::Uuid;
+
+            let Some((state, audit_shutdown, pool)) = super::fanout_access::audit_state().await
+            else {
+                eprintln!("skipping audit isolation test: Postgres/Redis unavailable");
+                return;
+            };
+
+            // Two communities on the same relay process / same Postgres.
+            let mut tenants = Vec::new();
+            for label in ["a", "b"] {
+                let id = Uuid::new_v4();
+                let host = format!("audit-iso-{label}-{}.example", id.simple());
+                sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                    .bind(id)
+                    .bind(&host)
+                    .execute(&pool)
+                    .await
+                    .expect("seed community");
+                tenants.push((
+                    id,
+                    TenantContext::resolved(CommunityId::from_uuid(id), host),
+                ));
+            }
+            let (a_id, tenant_a) = &tenants[0];
+            let (b_id, tenant_b) = &tenants[1];
+
+            // Ingest one event under each tenant. Each event is signed by an
+            // arbitrary actor; the audit community comes from the *tenant*, not
+            // the event — that is the property under test. The two events carry
+            // distinct content so they get distinct ids: that is what makes the
+            // cross-leak assertions below non-trivial (each id must appear only
+            // in its own community's chain).
+            let actor = Keys::generate();
+            let actor_hex = actor.public_key().to_hex();
+            let ingest = |tenant: &TenantContext, content: &str| {
+                let event = EventBuilder::new(Kind::from(KIND_PRESENCE_UPDATE as u16), content)
+                    .sign_with_keys(&actor)
+                    .expect("sign event");
+                let object_id = event.id.to_hex();
+                let stored = StoredEvent::new(event, None);
+                (object_id, stored, tenant.clone())
+            };
+            let (a_object, a_stored, ta) = ingest(tenant_a, "online-a");
+            let (b_object, b_stored, tb) = ingest(tenant_b, "online-b");
+            assert_ne!(
+                a_object, b_object,
+                "test precondition: the two events must have distinct ids"
+            );
+
+            super::super::dispatch_persistent_event_inner(
+                &ta,
+                &state,
+                &a_stored,
+                KIND_PRESENCE_UPDATE,
+                &actor_hex,
+                true,
+                None,
+            )
+            .await;
+            super::super::dispatch_persistent_event_inner(
+                &tb,
+                &state,
+                &b_stored,
+                KIND_PRESENCE_UPDATE,
+                &actor_hex,
+                true,
+                None,
+            )
+            .await;
+
+            audit_shutdown
+                .drain(std::time::Duration::from_secs(5))
+                .await;
+
+            // Read each chain back through the operator-internal API.
+            let svc = AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let a_rows = svc
+                .get_entries(CommunityId::from_uuid(*a_id), 1, 1000)
+                .await
+                .expect("read A chain");
+            let b_rows = svc
+                .get_entries(CommunityId::from_uuid(*b_id), 1, 1000)
+                .await
+                .expect("read B chain");
+
+            // A's chain contains A's event and never B's; reverse holds too.
+            assert!(
+                a_rows.iter().all(|e| e.community_id == *a_id),
+                "A read leaked another community's rows"
+            );
+            assert!(
+                a_rows
+                    .iter()
+                    .any(|e| e.object_id.as_deref() == Some(a_object.as_str())),
+                "A's ingested event is missing from A's chain"
+            );
+            assert!(
+                !a_rows
+                    .iter()
+                    .any(|e| e.object_id.as_deref() == Some(b_object.as_str())),
+                "B's event id appeared in A's audit chain — tenant isolation broken"
+            );
+            assert!(
+                b_rows.iter().all(|e| e.community_id == *b_id),
+                "B read leaked another community's rows"
+            );
+            assert!(
+                !b_rows
+                    .iter()
+                    .any(|e| e.object_id.as_deref() == Some(a_object.as_str())),
+                "A's event id appeared in B's audit chain — tenant isolation broken"
+            );
+
+            // Each chain verifies independently over its own range.
+            let a_max = a_rows.iter().map(|e| e.seq).max().expect("A has entries");
+            let b_max = b_rows.iter().map(|e| e.seq).max().expect("B has entries");
+            assert!(
+                svc.verify_chain(CommunityId::from_uuid(*a_id), 1, a_max)
+                    .await
+                    .expect("verify A"),
+                "A's chain must verify independently"
+            );
+            assert!(
+                svc.verify_chain(CommunityId::from_uuid(*b_id), 1, b_max)
+                    .await
+                    .expect("verify B"),
+                "B's chain must verify independently"
+            );
         }
     }
 }

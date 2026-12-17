@@ -37,6 +37,13 @@ fn default_max_video_bytes() -> u64 {
     524_288_000 // 500 MB
 }
 
+/// Default maximum video duration in seconds (30 minutes).
+pub const DEFAULT_MAX_VIDEO_DURATION_SECS: u32 = 1800;
+
+fn default_max_video_duration_secs() -> u32 {
+    DEFAULT_MAX_VIDEO_DURATION_SECS
+}
+
 fn default_max_file_bytes() -> u64 {
     104_857_600 // 100 MB
 }
@@ -74,6 +81,9 @@ pub struct MediaConfig {
     /// Maximum upload size for video files (bytes). Default: 500 MB.
     #[serde(default = "default_max_video_bytes")]
     pub max_video_bytes: u64,
+    /// Maximum video duration (seconds). Default: 1800 (30 minutes).
+    #[serde(default = "default_max_video_duration_secs")]
+    pub max_video_duration_secs: u32,
     /// Maximum upload size for generic (non-image, non-video) files (bytes). Default: 100 MB.
     #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
@@ -120,6 +130,9 @@ impl MediaConfig {
         }
         if self.max_video_bytes == 0 {
             return Err("max_video_bytes must be > 0".to_string());
+        }
+        if self.max_video_duration_secs == 0 {
+            return Err("max_video_duration_secs must be > 0".to_string());
         }
         if self.max_file_bytes == 0 {
             return Err("max_file_bytes must be > 0".to_string());
@@ -173,6 +186,7 @@ mod tests {
             max_image_bytes: 1,
             max_gif_bytes: 1,
             max_video_bytes: 1,
+            max_video_duration_secs: 1800,
             max_file_bytes: 1,
             public_base_url: "http://localhost:3000/media".to_string(),
             upload_records_enabled: false,
@@ -223,6 +237,16 @@ mod tests {
 
         on.upload_port_header = Some("x-client-port".to_string());
         assert!(on.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_video_duration_fails_startup() {
+        let mut cfg = valid_config();
+        cfg.max_video_duration_secs = 0;
+        assert_eq!(
+            cfg.validate(),
+            Err("max_video_duration_secs must be > 0".to_string())
+        );
     }
 
     #[test]

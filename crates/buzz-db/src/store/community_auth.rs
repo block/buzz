@@ -3,6 +3,7 @@
 //! Receipts are deployment-global and intentionally survive target deletion:
 //! an operation UUID must never acquire a new meaning after a lost response.
 
+use crate::Scope;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use serde::Serialize;
@@ -129,8 +130,18 @@ pub struct CommunityAuthPolicy {
     pub requires_nip_fi: bool,
     /// Zero before the first operation; increases with every accepted CAS intent.
     pub policy_generation: i64,
+    /// Stored members-only admission. The global env flag remains a floor.
+    pub require_relay_membership: bool,
 }
 
+impl CommunityAuthPolicy {
+    /// Members-only admission for this community, given the deployment floor.
+    pub fn members_only(&self, global: bool) -> bool {
+        global || self.require_relay_membership
+    }
+}
+
+// scope-lint: manual: one upgrade row by operation_id; issuers match its target community by i.community_id = c.id
 // One statement gives status a single primary-database snapshot. Missing trust,
 // host/policy drift and terminal lifecycle never become a usable active result.
 const RECEIPT: &str = "SELECT u.operation_id, u.target_community_id, u.expected_host,
@@ -157,6 +168,55 @@ const RECEIPT: &str = "SELECT u.operation_id, u.target_community_id, u.expected_
     LEFT JOIN communities c ON c.id = u.target_community_id
     WHERE u.operation_id = $1";
 
+/// Most concurrent lease reads per process. The relay single-flights them
+/// per host, so this bounds distinct hosts refreshing at once; 4 leaves
+/// headroom for a rollout storm on a pod serving many hosts.
+const HOST_POLICY_POOL_SIZE: u32 = 4;
+/// Every lease statement finishes inside the relay's 500 ms read budget.
+const HOST_POLICY_STATEMENT_TIMEOUT: &str = "400";
+
+/// Connect the pool for host-policy lease reads
+/// ([`Db::community_auth_policy_lease_for_host`]) and nothing else.
+///
+/// Every HTTP request and WebSocket AUTH needs a lease younger than 1 s,
+/// filled within the relay's 500 ms budget. On the serving pool, a
+/// reconnect storm after a rollout drain queues the fill behind request
+/// traffic: it misses its budget, nothing is cached, and every request on
+/// the pod fails as authorization unavailable. Per-connection reads, such
+/// as the upgrade binding, stay on the serving pool so they cannot crowd
+/// out the single-flighted fill either.
+///
+/// It reuses the writer's credentials and connection lifetime, so it
+/// follows writer failover. It skips the writer `after_connect` policy:
+/// it only reads, so it installs only its own short timeouts. It is lazy,
+/// so a writer outage cannot make startup depend on it, and keeps one
+/// connection warm. Acquires bypass the writer pool metrics, as the fence
+/// probe's do, so its waits never read as serving-pool pressure.
+pub(crate) fn connect_host_policy_pool(writer: &sqlx::PgPool) -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(HOST_POLICY_POOL_SIZE)
+        .min_connections(1)
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .max_lifetime(writer.options().get_max_lifetime())
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query(
+                    "SELECT set_config('statement_timeout', $1, false), \
+                            set_config('idle_in_transaction_session_timeout', $1, false)",
+                )
+                .bind(HOST_POLICY_STATEMENT_TIMEOUT)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(
+            (*writer.connect_options())
+                .clone()
+                .application_name("buzz-host-policy"),
+        )
+}
+
 impl Db {
     /// Read a cacheable serving policy under the host's shared lease lock.
     ///
@@ -165,23 +225,24 @@ impl Db {
     /// committing. The lock and row read MUST be separate READ COMMITTED
     /// statements: a snapshot from before lock acquisition is not a lease.
     /// Contention refuses immediately; it never leaves a server-side lock wait.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn community_auth_policy_lease_for_host(
         &self,
+        scope: Scope,
         host: &str,
     ) -> Result<Option<CommunityAuthPolicy>> {
+        scope.fleet_key()?;
         let host = buzz_core::tenant::normalize_host(host);
-        let connection = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
+        let connection = self.host_policy_pool.acquire().await?;
+        // The pool's session sets the 400 ms statement timeout.
+        let mut tx = sqlx::Transaction::begin(
+            connection,
+            Some(sqlx::SqlStr::from_static(
+                "BEGIN ISOLATION LEVEL READ COMMITTED",
+            )),
         )
         .await?;
-        let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '400ms'")
-            .execute(&mut *tx)
-            .await?;
         let acquired: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1, hashtext($2))")
                 .bind(POLICY_LEASE_NAMESPACE)
@@ -204,11 +265,15 @@ impl Db {
     /// Bind a serving host and its authentication policy from one writer row.
     /// A lifecycle transition between earlier checks and this lookup cannot
     /// supply a tenant with another snapshot's optional policy.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "community_auth_binding_for_host", system = "postgresql")]
     pub async fn community_auth_binding_for_host(
         &self,
+        scope: Scope,
         host: &str,
     ) -> Result<Option<(crate::CommunityRecord, CommunityAuthPolicy)>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
@@ -228,6 +293,7 @@ impl Db {
                     community_id: row.try_get("id")?,
                     requires_nip_fi: row.try_get("requires_nip_fi")?,
                     policy_generation: row.try_get("policy_generation")?,
+                    require_relay_membership: row.try_get("require_relay_membership")?,
                 },
             ))
         })
@@ -235,11 +301,15 @@ impl Db {
     }
 
     /// Resolve active host policy in one writer read. No replica or cross-request cache.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "community_auth_policy_for_host", system = "postgresql")]
     pub async fn community_auth_policy_for_host(
         &self,
+        scope: Scope,
         host: &str,
     ) -> Result<Option<CommunityAuthPolicy>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -251,28 +321,54 @@ impl Db {
             .await?)
     }
 
-    /// Read current active-community policy from the writer, never a replica.
-    #[datastore_span(name = "community_auth_policy", system = "postgresql")]
-    pub async fn community_auth_policy(
-        &self,
-        community: CommunityId,
-    ) -> Result<Option<CommunityAuthPolicy>> {
+    /// Whether a community admits only relay members, read from the writer.
+    /// An inactive community counts as closed; a missing row counts as open.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "community_requires_relay_membership", system = "postgresql")]
+    pub async fn community_requires_relay_membership(&self, scope: Scope) -> Result<bool> {
+        let community = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
-        Ok(sqlx::query_as("SELECT id, requires_nip_fi, policy_generation FROM communities
+        Ok(sqlx::query_scalar(
+            "SELECT require_relay_membership OR archived_at IS NOT NULL
+            OR deleted_at IS NOT NULL OR deletion_state <> 'active' FROM communities WHERE id = $1",
+        )
+        .bind(community.as_uuid())
+        .fetch_optional(&mut *connection)
+        .await?
+        .unwrap_or(false))
+    }
+
+    /// Read current active-community policy from the writer, never a replica.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "community_auth_policy", system = "postgresql")]
+    pub async fn community_auth_policy(&self, scope: Scope) -> Result<Option<CommunityAuthPolicy>> {
+        let community = scope.home_key()?;
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_as("SELECT id, requires_nip_fi, policy_generation, require_relay_membership FROM communities
             WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'")
             .bind(community.as_uuid()).fetch_optional(&mut *connection).await?)
     }
 
     /// Recover any policy receipt for its original authenticated operator.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn community_auth_policy_status(
         &self,
+        scope: Scope,
         operation: Uuid,
         operator: &str,
     ) -> Result<Option<PolicyRecord>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -286,11 +382,22 @@ impl Db {
     }
 
     /// Apply a compare-and-set policy intent; identical committed replay is read-only.
+    ///
+    /// Scope: [`Scope::Home`], for the community `request` names.
+    /// A cross-scope write: it locks and reads the operation id across all
+    /// communities, and writes a receipt keyed by that id alone, so an id
+    /// keeps one meaning across the deployment.
     pub async fn set_community_nip_fi_policy(
         &self,
+        scope: Scope,
         request: &PolicyRequest,
         configured_trust: std::result::Result<(), &'static str>,
     ) -> Result<PolicyOutcome> {
+        if *scope.home_key()?.as_uuid() != request.tuple.community_id {
+            return Err(crate::DbError::InvalidData(
+                "policy request community does not match its scope".into(),
+            ));
+        }
         let desired = request.requires_nip_fi;
         let expected_generation = request.expected_policy_generation;
         let expected_state = request.expected_requires_nip_fi;
@@ -447,6 +554,9 @@ impl Db {
         Ok(PolicyOutcome::Accepted(Box::new(record)))
     }
 }
+
+mod membership_policy;
+pub use membership_policy::MembershipPolicyOutcome;
 
 #[cfg(test)]
 mod postgres_tests;

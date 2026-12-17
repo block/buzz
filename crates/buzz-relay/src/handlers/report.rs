@@ -17,6 +17,7 @@
 //! Lane ownership: L3 (Perci) — including the `required_scope_for_kind` /
 //! storage-suppression wiring in `ingest.rs`.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::tenant::TenantContext;
@@ -58,7 +59,7 @@ pub async fn handle_report_event(
         ParsedReportTarget::Event { event_id, .. } => {
             let stored = state
                 .db
-                .get_event_by_id(tenant.community(), &event_id)
+                .get_event_by_id(Scope::Community(tenant.community()), &event_id)
                 .await
                 .map_err(|e| format!("error: database error resolving report target: {e}"))?;
             // A target the reporter cannot read is rejected exactly like a
@@ -93,7 +94,7 @@ pub async fn handle_report_event(
                 let access = state
                     .db
                     .media_access(
-                        tenant.community(),
+                        Scope::Community(tenant.community()),
                         &sha_hex,
                         &meta.ext,
                         &base,
@@ -118,7 +119,7 @@ pub async fn handle_report_event(
     state
         .db
         .insert_moderation_report(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             NewReport {
                 report_event_id: event.id.as_bytes(),
                 reporter_pubkey: &reporter_pubkey,
@@ -154,19 +155,23 @@ async fn reporter_can_read(
         return Ok(false);
     }
     // Reading is enough to report: the role-table write rule does not
-    // apply, so a guest may report what it can read.
-    match super::ingest::check_channel_membership(
-        tenant.community(),
-        state,
-        channel_id,
-        reporter,
-        None,
-        super::ingest::ChannelWrite::Membership,
-    )
-    .await
+    // apply, so a guest may report what it can read. This is read authority,
+    // not a write gate: a `writer` is not a reader, so a private channel's
+    // event stays "not found" to it.
+    let community_id = tenant.community();
+    if state
+        .is_member_cached(community_id, channel_id, reporter)
+        .await
+        .map_err(|e| format!("error: database error: {e}"))?
     {
-        Ok(()) => Ok(true),
-        Err(reason) if reason.starts_with("error:") => Err(reason),
+        return Ok(true);
+    }
+    match state
+        .db
+        .get_channel_for_event_write(buzz_db::Scope::Channel(community_id, channel_id))
+        .await
+    {
+        Ok(channel) => Ok(channel.visibility == "open"),
         Err(_) => Ok(false),
     }
 }

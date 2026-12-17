@@ -526,7 +526,7 @@ pub async fn accept(
     state
         .db
         .accept_push_lease_event(
-            tenant.community(),
+            buzz_db::Scope::User(tenant.community(), event.pubkey),
             event,
             &envelope.installation_id,
             version,

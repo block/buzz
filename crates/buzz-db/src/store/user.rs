@@ -1,7 +1,9 @@
 //! User CRUD operations.
 
 use crate::error::Result;
+use crate::CommunityTx;
 use crate::Db;
+use crate::Scope;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use sqlx::PgPool;
@@ -144,27 +146,7 @@ pub async fn update_user_profile(
     about: Option<&str>,
     nip05_handle: Option<&str>,
 ) -> Result<()> {
-    let mut set_parts: Vec<String> = Vec::new();
-    let mut param_idx = 1u32;
-
-    if display_name.is_some() {
-        set_parts.push(format!("display_name = ${param_idx}"));
-        param_idx += 1;
-    }
-    if avatar_url.is_some() {
-        set_parts.push(format!("avatar_url = ${param_idx}"));
-        param_idx += 1;
-    }
-    if about.is_some() {
-        set_parts.push(format!("about = ${param_idx}"));
-        param_idx += 1;
-    }
-    if nip05_handle.is_some() {
-        set_parts.push(format!("nip05_handle = ${param_idx}"));
-        param_idx += 1;
-    }
-
-    if set_parts.is_empty() {
+    if display_name.is_none() && avatar_url.is_none() && about.is_none() && nip05_handle.is_none() {
         return Ok(());
     }
 
@@ -175,26 +157,26 @@ pub async fn update_user_profile(
         val.filter(|s| !s.is_empty())
     }
 
-    let sql = format!(
-        "UPDATE users SET {} WHERE community_id = ${param_idx} AND pubkey = ${}",
-        set_parts.join(", "),
-        param_idx + 1
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    if display_name.is_some() {
-        query = query.bind(empty_to_none(display_name));
-    }
-    if avatar_url.is_some() {
-        query = query.bind(empty_to_none(avatar_url));
-    }
-    if about.is_some() {
-        query = query.bind(empty_to_none(about));
-    }
-    if nip05_handle.is_some() {
-        query = query.bind(empty_to_none(nip05_handle));
-    }
-    query = query.bind(community_id.as_uuid());
-    query = query.bind(pubkey);
+    // One static statement: each flag says whether its column changes, so a
+    // `NULL` value (an empty string) can clear the column.
+    let query = sqlx::query(
+        "UPDATE users SET \
+         display_name = CASE WHEN $1 THEN $2::text ELSE display_name END, \
+         avatar_url = CASE WHEN $3 THEN $4::text ELSE avatar_url END, \
+         about = CASE WHEN $5 THEN $6::text ELSE about END, \
+         nip05_handle = CASE WHEN $7 THEN $8::text ELSE nip05_handle END \
+         WHERE community_id = $9 AND pubkey = $10",
+    )
+    .bind(display_name.is_some())
+    .bind(empty_to_none(display_name))
+    .bind(avatar_url.is_some())
+    .bind(empty_to_none(avatar_url))
+    .bind(about.is_some())
+    .bind(empty_to_none(about))
+    .bind(nip05_handle.is_some())
+    .bind(empty_to_none(nip05_handle))
+    .bind(community_id.as_uuid())
+    .bind(pubkey);
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community_id,
@@ -412,24 +394,40 @@ async fn set_agent_owner_with_operation(
         "agent owner user",
     )
     .await?;
-    // First mint wins: the locked read above saw no owner, and the lock keeps
-    // it that way until this transaction ends.
-    sqlx::query(
-        r#"UPDATE users SET agent_owner_pubkey = $1 WHERE community_id = $2 AND pubkey = $3 AND agent_owner_pubkey IS NULL"#,
+    let linked = write_agent_owner_in_transaction(&mut tx, agent_pubkey, owner_pubkey).await?;
+    tx.commit().await?;
+    Ok(linked)
+}
+
+/// Record an agent's first owner and its side effects under the admission lock.
+/// Callers validate the claim and ensure both users exist before writing.
+pub(super) async fn write_agent_owner_in_transaction(
+    tx: &mut CommunityTx,
+    agent_pubkey: &[u8],
+    owner_pubkey: &[u8],
+) -> Result<bool> {
+    let community = tx.community();
+    let updated = sqlx::query(
+        "UPDATE users SET agent_owner_pubkey = $3 \
+         WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NULL",
     )
-    .bind(owner_pubkey)
-    .bind(community_id.as_uuid())
+    .bind(community.as_uuid())
     .bind(agent_pubkey)
+    .bind(owner_pubkey)
     .execute(tx.conn())
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(false);
+    }
     crate::relay_invite::revoke_restricted_agent_invites(
         tx.conn(),
-        community_id,
+        community,
         agent_pubkey,
         owner_pubkey,
     )
     .await?;
-    tx.commit().await?;
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community, agent_pubkey).await?;
     Ok(true)
 }
 
@@ -531,6 +529,43 @@ pub async fn owned_agents_among(
     .await?)
 }
 
+/// Check whether `actor_pubkey` may remove `target_pubkey` from `channel_id`
+/// because the channel is a DM, the target is an agent, and the actor is a
+/// person: anyone in a DM may remove an agent from it. Channel type and
+/// agent ownership never change once set, so the answer needs no lock.
+pub async fn may_remove_agent_from_dm(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+) -> Result<bool> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS (
+            SELECT 1 FROM channels c
+            JOIN users t ON t.community_id = c.community_id AND t.pubkey = $3
+            WHERE c.community_id = $1 AND c.id = $2 AND c.channel_type = 'dm'
+              AND t.agent_owner_pubkey IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM users a
+                  WHERE a.community_id = $1 AND a.pubkey = $4
+                    AND a.agent_owner_pubkey IS NOT NULL
+              )
+        )"#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(target_pubkey)
+    .bind(actor_pubkey)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
 /// Check whether `actor_pubkey` is the `agent_owner_pubkey` of `target_pubkey`.
 /// Queries `agent_owner_pubkey` directly rather than going through
 /// `get_agent_channel_policy`, which would fetch unrelated fields.
@@ -599,19 +634,21 @@ impl Db {
     /// Returns `true` if a new row was inserted (first time), `false` if it
     /// already existed. Callers use the `true` return to increment
     /// `buzz_users_created_total`.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "ensure_user", system = "postgresql")]
-    pub async fn ensure_user(&self, community_id: CommunityId, pubkey: &[u8]) -> Result<bool> {
+    pub async fn ensure_user(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let community_id = scope.home_key()?;
         crate::user::ensure_user(&self.pool, community_id, pubkey).await
     }
 
     /// Ensure a principal while materializing an authenticated NIP-OA
     /// authorization relationship.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "ensure_user_for_authorization", system = "postgresql")]
-    pub async fn ensure_user_for_authorization(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<bool> {
+    pub async fn ensure_user_for_authorization(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let community_id = scope.home_key()?;
         ensure_user_with_operation(
             &self.pool,
             community_id,
@@ -622,26 +659,28 @@ impl Db {
     }
 
     /// Get a single user record by pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_user", system = "postgresql")]
-    pub async fn get_user(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Option<UserProfile>> {
+    pub async fn get_user(&self, scope: Scope, pubkey: &[u8]) -> Result<Option<UserProfile>> {
+        let community_id = scope.home_key()?;
         crate::user::get_user(&self.pool, community_id, pubkey).await
     }
 
     /// Update a user's profile fields.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "update_user_profile", system = "postgresql")]
     pub async fn update_user_profile(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         display_name: Option<&str>,
         avatar_url: Option<&str>,
         about: Option<&str>,
         nip05_handle: Option<&str>,
     ) -> Result<()> {
+        let community_id = scope.home_key()?;
         crate::user::update_user_profile(
             &self.pool,
             community_id,
@@ -655,48 +694,64 @@ impl Db {
     }
 
     /// Look up a user by NIP-05 handle.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_user_by_nip05", system = "postgresql")]
     pub async fn get_user_by_nip05(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         local_part: &str,
         domain: &str,
     ) -> Result<Option<UserProfile>> {
+        let community_id = scope.home_key()?;
         crate::user::get_user_by_nip05(&self.pool, community_id, local_part, domain).await
     }
 
     /// Search users by display name, NIP-05 handle, or pubkey prefix.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "search_users", system = "postgresql")]
     pub async fn search_users(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         query: &str,
         limit: u32,
     ) -> Result<Vec<UserSearchProfile>> {
+        let community_id = scope.home_key()?;
         crate::user::search_users(&self.pool, community_id, query, limit).await
     }
 
     /// Atomically set agent owner — only if no owner is currently assigned.
     /// Returns Ok(true) if set, Ok(false) if an owner already exists.
+    ///
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "set_agent_owner", system = "postgresql")]
     pub async fn set_agent_owner(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         agent_pubkey: &[u8],
         owner_pubkey: &[u8],
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         crate::user::set_agent_owner(&self.pool, community_id, agent_pubkey, owner_pubkey).await
     }
 
     /// Materialize an authenticated NIP-OA agent-owner relationship under
     /// authorization attribution.
+    ///
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "set_agent_owner_for_authorization", system = "postgresql")]
     pub async fn set_agent_owner_for_authorization(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         agent_pubkey: &[u8],
         owner_pubkey: &[u8],
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         set_agent_owner_with_operation(
             &self.pool,
             community_id,
@@ -708,65 +763,105 @@ impl Db {
     }
 
     /// Get the channel_add_policy and agent_owner_pubkey for a user.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_agent_channel_policy", system = "postgresql")]
     pub async fn get_agent_channel_policy(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<Option<(String, Option<Vec<u8>>)>> {
+        let community_id = scope.home_key()?;
         crate::user::get_agent_channel_policy(&self.pool, community_id, pubkey).await
     }
 
     /// [`Db::get_agent_channel_policy`] for several pubkeys in one query.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_agent_channel_policies", system = "postgresql")]
     pub async fn get_agent_channel_policies(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<std::collections::HashMap<Vec<u8>, AgentChannelPolicy>> {
+        let community_id = scope.home_key()?;
         crate::user::get_agent_channel_policies(&self.pool, community_id, pubkeys).await
     }
 
     /// List the agents owned by `owner_pubkey` in one community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_agents_for_owner", system = "postgresql")]
     pub async fn list_agents_for_owner(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
     ) -> Result<Vec<Vec<u8>>> {
+        let community_id = scope.home_key()?;
         crate::user::list_agents_for_owner(&self.pool, community_id, owner_pubkey).await
     }
 
     /// Of `candidates`, the agents owned by `owner_pubkey` in one community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "owned_agents_among", system = "postgresql")]
     pub async fn owned_agents_among(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         candidates: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>> {
+        let community_id = scope.home_key()?;
         crate::user::owned_agents_among(&self.pool, community_id, owner_pubkey, candidates).await
     }
 
-    /// Check whether `actor_pubkey` is the agent owner of `target_pubkey`.
-    #[datastore_span(name = "is_agent_owner", system = "postgresql")]
-    pub async fn is_agent_owner(
+    /// Check whether `actor_pubkey`, a person, may remove the agent
+    /// `target_pubkey` from the DM the scope names.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "may_remove_agent_from_dm", system = "postgresql")]
+    pub async fn may_remove_agent_from_dm(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        crate::user::may_remove_agent_from_dm(
+            &self.pool,
+            community_id,
+            channel_id,
+            target_pubkey,
+            actor_pubkey,
+        )
+        .await
+    }
+
+    /// Check whether `actor_pubkey` is the agent owner of `target_pubkey`.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "is_agent_owner", system = "postgresql")]
+    pub async fn is_agent_owner(
+        &self,
+        scope: Scope,
+        target_pubkey: &[u8],
+        actor_pubkey: &[u8],
+    ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         crate::user::is_agent_owner(&self.pool, community_id, target_pubkey, actor_pubkey).await
     }
 
     /// Set the channel_add_policy for a user.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "set_channel_add_policy", system = "postgresql")]
     pub async fn set_channel_add_policy(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         policy: &str,
     ) -> Result<()> {
+        let community_id = scope.home_key()?;
         crate::user::set_channel_add_policy(&self.pool, community_id, pubkey, policy).await
     }
 }
@@ -1040,5 +1135,81 @@ mod postgres_tests {
 
         assert_eq!(result.0, "owner_only");
         assert!(result.1.is_none(), "owner should be None when never set");
+    }
+    /// `update_user_profile` changes only the fields it is given, clears a
+    /// field given as an empty string, and stays inside its community.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn test_update_user_profile_sets_clears_and_keeps_fields() {
+        let db = setup_db().await;
+        let community = make_community(&db.pool).await;
+        let other = make_community(&db.pool).await;
+        let pk = random_pubkey();
+        for community in [community, other] {
+            ensure_user(&db.pool, community, &pk)
+                .await
+                .expect("ensure user");
+        }
+
+        update_user_profile(
+            &db.pool,
+            community,
+            &pk,
+            Some("Ada"),
+            Some("https://example.org/a.png"),
+            Some("about ada"),
+            Some("ada@example.org"),
+        )
+        .await
+        .expect("set every field");
+        let profile = get_user(&db.pool, community, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(profile.display_name.as_deref(), Some("Ada"));
+        assert_eq!(
+            profile.avatar_url.as_deref(),
+            Some("https://example.org/a.png")
+        );
+        assert_eq!(profile.about.as_deref(), Some("about ada"));
+        assert_eq!(profile.nip05_handle.as_deref(), Some("ada@example.org"));
+
+        // One field alone: the others keep their values.
+        update_user_profile(&db.pool, community, &pk, Some("Ada L"), None, None, None)
+            .await
+            .expect("set one field");
+        let profile = get_user(&db.pool, community, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(profile.display_name.as_deref(), Some("Ada L"));
+        assert_eq!(profile.about.as_deref(), Some("about ada"));
+        assert_eq!(profile.nip05_handle.as_deref(), Some("ada@example.org"));
+
+        // An empty string clears its column to NULL and only that column.
+        update_user_profile(&db.pool, community, &pk, None, Some(""), None, Some(""))
+            .await
+            .expect("clear two fields");
+        let profile = get_user(&db.pool, community, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(profile.display_name.as_deref(), Some("Ada L"));
+        assert_eq!(profile.avatar_url, None);
+        assert_eq!(profile.about.as_deref(), Some("about ada"));
+        assert_eq!(profile.nip05_handle, None);
+
+        // No field is a no-op.
+        update_user_profile(&db.pool, community, &pk, None, None, None, None)
+            .await
+            .expect("empty update");
+
+        // The same pubkey in another community is not touched.
+        let untouched = get_user(&db.pool, other, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(untouched.display_name, None);
+        assert_eq!(untouched.about, None);
     }
 }

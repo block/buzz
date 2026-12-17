@@ -31,6 +31,7 @@ enum PoolOperation {
     ReaderSubscriptionHistory,
     WriterEventWrite,
     WriterMaintenance,
+    SearchIndexerMaintenance,
 }
 
 /// Writer-pool operations. Reader-only combinations cannot be constructed.
@@ -44,11 +45,14 @@ pub(crate) enum WriterOperation {
     SubscriptionHistory,
     EventWrite,
     Maintenance,
+    /// [`Self::Maintenance`] on the search indexer's own writer pool, so its
+    /// waits are not counted as the serving writer's.
+    SearchIndexerMaintenance,
 }
 
 impl WriterOperation {
     #[cfg(test)]
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Bootstrap,
         Self::Readiness,
         Self::TenantResolution,
@@ -57,6 +61,7 @@ impl WriterOperation {
         Self::SubscriptionHistory,
         Self::EventWrite,
         Self::Maintenance,
+        Self::SearchIndexerMaintenance,
     ];
 
     const fn pair(self) -> PoolOperation {
@@ -69,6 +74,7 @@ impl WriterOperation {
             Self::SubscriptionHistory => PoolOperation::WriterSubscriptionHistory,
             Self::EventWrite => PoolOperation::WriterEventWrite,
             Self::Maintenance => PoolOperation::WriterMaintenance,
+            Self::SearchIndexerMaintenance => PoolOperation::SearchIndexerMaintenance,
         }
     }
 }
@@ -99,7 +105,7 @@ impl ReaderOperation {
 }
 
 impl PoolOperation {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::WriterBootstrap,
         Self::ReaderBootstrap,
         Self::WriterReadiness,
@@ -111,6 +117,7 @@ impl PoolOperation {
         Self::ReaderSubscriptionHistory,
         Self::WriterEventWrite,
         Self::WriterMaintenance,
+        Self::SearchIndexerMaintenance,
     ];
 
     pub(crate) const fn pool_role(self) -> &'static str {
@@ -118,6 +125,7 @@ impl PoolOperation {
             Self::ReaderBootstrap | Self::ReaderAuthorization | Self::ReaderSubscriptionHistory => {
                 DbPoolRole::Reader.as_str()
             }
+            Self::SearchIndexerMaintenance => DbPoolRole::SearchIndexer.as_str(),
             _ => DbPoolRole::Writer.as_str(),
         }
     }
@@ -133,7 +141,7 @@ impl PoolOperation {
                 "subscription_history"
             }
             Self::WriterEventWrite => "event_write",
-            Self::WriterMaintenance => "maintenance",
+            Self::WriterMaintenance | Self::SearchIndexerMaintenance => "maintenance",
         }
     }
 
@@ -142,7 +150,7 @@ impl PoolOperation {
     }
 }
 
-pub(crate) const POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 11] = [
+pub(crate) const POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 12] = [
     (DbPoolRole::Writer.as_str(), "bootstrap"),
     (DbPoolRole::Reader.as_str(), "bootstrap"),
     (DbPoolRole::Writer.as_str(), "readiness"),
@@ -154,9 +162,10 @@ pub(crate) const POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 11] = [
     (DbPoolRole::Reader.as_str(), "subscription_history"),
     (DbPoolRole::Writer.as_str(), "event_write"),
     (DbPoolRole::Writer.as_str(), "maintenance"),
+    (DbPoolRole::SearchIndexer.as_str(), "maintenance"),
 ];
 
-/// Eleven valid pairs × (12 histogram series + 1 start counter + 4 outcome counters + 1 gauge).
+/// Twelve valid pairs × (12 histogram series + 1 start counter + 4 outcome counters + 1 gauge).
 pub(crate) const POOL_ACQUIRE_RAW_SERIES_PER_POD: usize = POOL_ACQUIRE_VALID_PAIRS.len() * 18;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -655,6 +664,7 @@ mod tests {
         refresh_pool_waiters, LockType, Outcome, PoolAcquireAttempt, PoolOperation,
         ReaderOperation, TransactionOperation, TransactionTimer, WriterOperation,
     };
+    use crate::Scope;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Barrier};
@@ -677,6 +687,7 @@ mod tests {
                 PoolOperation::WriterSubscriptionHistory,
                 PoolOperation::WriterEventWrite,
                 PoolOperation::WriterMaintenance,
+                PoolOperation::SearchIndexerMaintenance,
             ]
         );
         assert_eq!(
@@ -687,7 +698,7 @@ mod tests {
                 PoolOperation::ReaderSubscriptionHistory,
             ]
         );
-        assert_eq!(super::POOL_ACQUIRE_RAW_SERIES_PER_POD, 198);
+        assert_eq!(super::POOL_ACQUIRE_RAW_SERIES_PER_POD, 216);
         assert_eq!(
             LockType::ALL.map(LockType::as_str),
             [
@@ -1082,7 +1093,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(published, expected);
-        assert!(published.iter().all(|(pool_role, _)| pool_role == "writer"));
+        assert!(published.iter().all(|(pool_role, _)| pool_role != "reader"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1472,10 +1483,7 @@ mod tests {
             )
             .await
             .expect_err("saturated deletion catalog checkout must time out");
-        assert!(matches!(
-            timeout,
-            crate::DbError::Sqlx(sqlx::Error::PoolTimedOut)
-        ));
+        assert!(matches!(timeout.driver(), Some(sqlx::Error::PoolTimedOut)));
         drop(held);
         db.validate_deletion_serving_catalog_for_readiness(
             tokio::time::Instant::now() + Duration::from_secs(2),
@@ -1544,6 +1552,7 @@ mod tests {
 
         writer_db
             .ensure_configured_community_for_bootstrap(
+                Scope::Fleet,
                 &format!(
                     "pool-operation-bootstrap-{}.invalid",
                     Uuid::new_v4().simple()
@@ -1562,18 +1571,23 @@ mod tests {
             crate::DbReadinessOutcome::Success
         );
         let _ = writer_db
-            .lookup_community_by_host("pool-operation-matrix.invalid")
+            .lookup_community_by_host(Scope::Fleet, "pool-operation-matrix.invalid")
             .await;
         let _ = writer_db
-            .lookup_community_by_host_for_management("pool-operation-matrix.invalid")
+            .lookup_community_by_host_for_management(Scope::Fleet, "pool-operation-matrix.invalid")
             .await;
-        let _ = writer_db.list_communities_owned_by(&"a".repeat(64)).await;
-        let _ = writer_db.lookup_community_host(test_scope).await;
         let _ = writer_db
-            .set_community_icon(test_scope, Some("pool-operation-matrix"))
+            .list_communities_owned_by(Scope::Fleet, &"a".repeat(64))
+            .await;
+        let _ = writer_db
+            .lookup_community_host(Scope::Fleet, test_scope)
+            .await;
+        let _ = writer_db
+            .set_community_icon(Scope::Home(test_scope), Some("pool-operation-matrix"))
             .await;
         let _ = writer_db
             .create_community_with_owner(
+                Scope::Fleet,
                 &format!("pool-operation-matrix-{}.invalid", Uuid::new_v4().simple()),
                 &"b".repeat(64),
                 &nostr::Keys::generate(),
@@ -1582,73 +1596,136 @@ mod tests {
             .map(|write| write.outcome);
         let _ = writer_db
             .archive_community_owned_by(
+                Scope::Fleet,
                 "pool-operation-matrix.invalid",
                 &"c".repeat(64),
                 "protected.invalid",
             )
             .await;
         let _ = writer_db
-            .unarchive_community_owned_by("pool-operation-matrix.invalid", &"c".repeat(64))
-            .await;
-        let _ = writer_db.community_of_channel(Uuid::new_v4()).await;
-        let _ = writer_db.communities_of_channels(&[Uuid::new_v4()]).await;
-        let _ = writer_db
-            .ensure_user_for_authorization(test_scope, &[17; 32])
-            .await;
-        let _ = writer_db
-            .set_agent_owner_for_authorization(test_scope, &[18; 32], &[19; 32])
-            .await;
-        let _ = writer_db.is_pubkey_allowed(test_scope, &[7; 32]).await;
-        let _ = writer_db
-            .is_agent_owner(test_scope, &[8; 32], &[9; 32])
+            .unarchive_community_owned_by(
+                Scope::Fleet,
+                "pool-operation-matrix.invalid",
+                &"c".repeat(64),
+            )
             .await;
         let _ = writer_db
-            .moderation_restriction_state(test_scope, &[14; 32])
+            .community_of_channel(Scope::Fleet, Uuid::new_v4())
             .await;
         let _ = writer_db
-            .get_agent_channel_policy(test_scope, &[15; 32])
+            .communities_of_channels(Scope::Fleet, &[Uuid::new_v4()])
             .await;
         let _ = writer_db
-            .get_thread_metadata_by_event(test_scope, &[10; 32])
-            .await;
-        let _ = writer_db.get_thread_summary(test_scope, &[16; 32]).await;
-        let _ = writer_db
-            .get_channel_for_event_write(test_scope, Uuid::new_v4())
+            .ensure_user_for_authorization(Scope::Home(test_scope), &[17; 32])
             .await;
         let _ = writer_db
-            .get_members_for_event_write(test_scope, Uuid::new_v4())
+            .set_agent_owner_for_authorization(Scope::Home(test_scope), &[18; 32], &[19; 32])
             .await;
         let _ = writer_db
-            .get_users_bulk_for_event_write(test_scope, &[vec![11; 32]])
+            .is_pubkey_allowed(Scope::Home(test_scope), &[7; 32])
+            .await;
+        let _ = writer_db
+            .is_agent_owner(Scope::Home(test_scope), &[8; 32], &[9; 32])
+            .await;
+        let _ = writer_db
+            .moderation_restriction_state(Scope::Home(test_scope), &[14; 32])
+            .await;
+        let _ = writer_db
+            .get_agent_channel_policy(Scope::Home(test_scope), &[15; 32])
+            .await;
+        let _ = writer_db
+            .get_thread_metadata_by_event(Scope::Community(test_scope), &[10; 32])
+            .await;
+        let _ = writer_db
+            .get_thread_summary(Scope::Community(test_scope), &[16; 32])
+            .await;
+        let _ = writer_db
+            .get_channel_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
+            .await;
+        let _ = writer_db
+            .get_members_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
+            .await;
+        let _ = writer_db
+            .get_users_bulk_for_event_write(Scope::Home(test_scope), &[vec![11; 32]])
             .await;
         let _ = writer_db
             .huddle_started_link_exists_for_event_write(
-                test_scope,
-                Uuid::new_v4(),
+                Scope::Channel(test_scope, Uuid::new_v4()),
                 Uuid::new_v4(),
                 &[12; 32],
             )
             .await;
         let _ = writer_db
-            .huddle_started_link_exists(test_scope, Uuid::new_v4(), Uuid::new_v4(), &[13; 32])
+            .huddle_started_link_exists(
+                Scope::Channel(test_scope, Uuid::new_v4()),
+                Uuid::new_v4(),
+                &[13; 32],
+            )
             .await;
-        let _ = writer_db.list_archived(test_scope).await;
+        let _ = writer_db.list_archived(Scope::Home(test_scope)).await;
         let _ = writer_db
-            .query_events_routed("pool_operation_matrix_writer", &query)
+            .query_events_routed(query.scope(), "pool_operation_matrix_writer", &query)
             .await;
         // The scope is not a live community, so admission rejects it after the
         // writer acquisition has been attributed to `event_write`.
-        let _ = writer_db.begin_event_write_transaction(test_scope).await;
         let _ = writer_db
-            .with_inactive_community_fence(test_scope, |_| ())
+            .begin_event_write_transaction(crate::WriteScope::Community(test_scope))
             .await;
-        let _ = writer_db.reap_expired_ephemeral_channels().await;
+        let _ = writer_db
+            .with_inactive_community_fence(Scope::Home(test_scope), |_| ())
+            .await;
+        let _ = writer_db
+            .reap_expired_ephemeral_channels(Scope::Fleet)
+            .await;
         let deletion_store = writer_db.deletion_store();
         let _ = deletion_store.reap_expired_serving_write_leases(1).await;
         let _ = deletion_store.serving_lease_stats().await;
-        let _ = routed_db.is_relay_member(test_scope, &"a".repeat(64)).await;
+        let indexer_pool = crate::SearchIndexerPool::connect(
+            &crate::DbConfig {
+                database_url: database_url.clone(),
+                acquire_timeout_secs: 5,
+                ..crate::DbConfig::default()
+            },
+            1,
+        )
+        .expect("connect production-method search indexer pool");
+        // A claim opens its transaction only when a row is queued.
+        crate::search_outbox::enable(&writer_pool)
+            .await
+            .expect("enable the search outbox");
+        let indexed = Uuid::new_v4();
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(indexed)
+            .bind(format!(
+                "pool-operation-indexed-{}.invalid",
+                indexed.simple()
+            ))
+            .execute(&writer_pool)
+            .await
+            .expect("create the indexed community");
+        writer_db
+            .insert_event(
+                Scope::Home(CommunityId::from_uuid(indexed)),
+                &nostr::EventBuilder::new(nostr::Kind::Custom(9), "pool operation matrix")
+                    .sign_with_keys(&nostr::Keys::generate())
+                    .expect("sign event"),
+            )
+            .await
+            .expect("queue an outbox row");
+        indexer_pool
+            .search_outbox_store()
+            .claim_batch_share(1, &[], 1)
+            .await
+            .expect("claim through the search indexer pool")
+            .expect("a claimed batch")
+            .complete()
+            .await
+            .expect("complete the claim");
         let _ = routed_db
-            .query_events_routed("pool_operation_matrix_reader", &query)
+            .is_relay_member(Scope::Home(test_scope), &"a".repeat(64))
+            .await;
+        let _ = routed_db
+            .query_events_routed(query.scope(), "pool_operation_matrix_reader", &query)
             .await;
         routed_db.refresh_pool_waiter_metrics();
 
@@ -1749,10 +1826,13 @@ mod tests {
             db.migrate().await.expect("migrate serving-write test DB");
         }
         let test_scope = db
-            .ensure_configured_community(&format!(
-                "pool-observability-{}.example",
-                uuid::Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!(
+                    "pool-observability-{}.example",
+                    uuid::Uuid::new_v4().simple()
+                ),
+            )
             .await
             .expect("create serving-write test community")
             .id;
@@ -1777,10 +1857,7 @@ mod tests {
             .is_serving_active(test_scope)
             .await
             .expect_err("saturated serving-write gate times out");
-        assert!(matches!(
-            timeout,
-            crate::DbError::Sqlx(sqlx::Error::PoolTimedOut)
-        ));
+        assert!(matches!(timeout.driver(), Some(sqlx::Error::PoolTimedOut)));
         drop(held);
 
         assert!(store

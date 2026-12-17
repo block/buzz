@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 mod execute;
 mod grouped;
+pub(super) use grouped::remains;
 mod legacy_replies;
 mod owned;
 mod ownership;
@@ -22,19 +23,7 @@ mod retention;
 mod rows;
 mod workflows;
 
-const KINDS: &[i32] = &[
-    5, 41010, 41011, 41012, 46020, 46030, 46031, 3, 10000, 10001, 10002, 10003, 30000, 30003,
-    30315, 30078, 30300, 30174, 44200, 43001, 43002, 43003, 43004, 43005, 43006, 30620, 30350, 1,
-    7, 9, 30023, 40001, 40002, 40003, 40004, 40005, 40006, 40007, 40008, 45001, 45002, 45003,
-    // Signer-owned definitions, including shared publications. Project membership
-    // grants no ownership over its repositories; their events remain excluded.
-    30175, 30176, 30178, 30030, 30180, 30621,
-    // Private per-viewer state: only the trusted relay's matching d/p snapshot.
-    30622, 1063,
-    // NIP-PM pin and unpin commands. A recent one keeps its ID and timestamp
-    // (`crate::pins::keeps_replay_record`).
-    40010, 40011,
-];
+use super::event_kinds::CONTENT as KINDS;
 const PAGE_SIZE: i64 = 100;
 use super::agent_ownership::MAX_TARGETS;
 const EVENT_COLUMNS: &str = "e.id,e.created_at,e.channel_id,e.kind,e.tags";
@@ -213,6 +202,7 @@ async fn plan(
     writer: &mut impl Write,
     collect: bool,
 ) -> Result<Plan> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; events branch adds it too
     if !(1..=100).contains(&options.batch_size) || !(1..=1_000_000).contains(&options.max_items) {
         return Err(invalid(
             "batch size must be 1–100 and max items must be 1–1,000,000",
@@ -249,9 +239,9 @@ async fn plan(
         "excluded_agents": excluded_agents,
         "target_pubkeys": target_pubkeys, "trusted_relay_pubkey": relay, "included_event_kinds": KINDS,
         "batch_size": options.batch_size, "max_items": options.max_items,
-        "scope": "user- and owned-agent-attributed events (including persona, team, emoji and project definitions), trusted-relay private hidden-DM snapshots, reactions and notification delivery; unused owned workflows and recorded personal workflow inputs/notes",
+        "scope": "user- and owned-agent-attributed events (including persona, team, emoji and project definitions), trusted-relay private hidden-DM snapshots, reactions, notification delivery and scheduled sends; unused owned workflows and recorded personal workflow inputs/notes",
         "hidden_dm_selection": "kind 30622 requires a trusted relay signer, no channel, and exactly one matching canonical d/p viewer; ambiguous or untrusted snapshots are not selected",
-        "preserved": "other users' events and reactions; member repositories; workflow history except recorded personal trigger inputs and approval notes",
+        "preserved": "other users' events and reactions; shared canvas revisions (40100), member repositories; workflow history except recorded personal trigger inputs and approval notes",
         "relay_attribution": if relay.is_some() { "enabled" } else { "not included; supply --relay-pubkey for relay-authored history" },
         "execution": "preview only; --delete prints and commits batches after execution checks",
         "thread_repairs": "reported separately from row items; metadata mutations are not expanded",
@@ -318,10 +308,10 @@ async fn plan(
             let scrub = needed.contains(&id)
                 || crate::pins::keeps_replay_record(event.kind, event.created_at, now);
             scrubbed_events += usize::from(scrub);
-            output
-                .repairs
-                .push(json!({"event_id": id, "channel_id": event.channel_id,
-                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}));
+            output.repairs.push(
+                json!({"event_id": id, "channel_id": crate::channel_from_db(event.channel_id),
+                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}),
+            );
             output.add(
                 "events",
                 json!({"id": id, "created_at": event.created_at}),
@@ -341,6 +331,7 @@ async fn plan(
             FROM excluded GROUP BY kind ORDER BY kind",
         include_str!("authored.sql")
     );
+    // scope-lint: manual: authored.sql and the events branch both filter community_id = $1
     let excluded: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(options.community)
         .bind(&targets)
@@ -362,6 +353,28 @@ async fn plan(
         summary,
         batches: output.collected.unwrap_or_default(),
     })
+}
+
+/// Tables content cleanup repairs or queues work in when it deletes or erases
+/// messages, beyond the rows it selects in [`execute::SELECTIONS`]. Written by
+/// hand: keep it in sync with the repair SQL, since a new repair of another
+/// table would not fail the registry check.
+#[cfg(test)]
+const REPAIRED_TABLES: &[&str] = &[
+    "thread_metadata",
+    "channel_heads",
+    "thread_heads",
+    "search_outbox",
+];
+
+/// Every table content cleanup changes, for the table registry's check.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    execute::SELECTIONS
+        .iter()
+        .map(|(table, _)| *table)
+        .chain(REPAIRED_TABLES.iter().copied())
+        .collect()
 }
 
 #[cfg(test)]
@@ -387,3 +400,17 @@ mod files_postgres_tests;
 
 #[cfg(test)]
 mod schedule_postgres_tests;
+#[cfg(test)]
+mod scheduled_send_postgres_tests;
+
+#[cfg(test)]
+mod search_postgres_tests;
+
+#[cfg(test)]
+mod activity_postgres_tests;
+
+#[cfg(test)]
+mod user_mentions_postgres_tests;
+
+#[cfg(test)]
+mod parent_locks_postgres_tests;

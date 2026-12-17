@@ -434,8 +434,12 @@ pub fn sanitized_reason_for(err: &crate::handlers::ingest::IngestError) -> Sanit
     match err {
         E::Rejected(_) => SanitizedReason::Invalid,
         E::CanvasConflict(_) => SanitizedReason::Invalid,
-        E::AuthFailed(_) => SanitizedReason::Restricted,
+        E::AuthFailed(_) | E::NipFiDenied(_) => SanitizedReason::Restricted,
         E::Internal(_) => SanitizedReason::ServerError,
+        E::Migration(crate::admission::migration::Refusal::Unavailable) => {
+            SanitizedReason::ServerError
+        }
+        E::Migration(_) => SanitizedReason::Restricted,
         // A ban refusal is sanitized as the error every transport sees.
         E::Ban { legacy, .. } => sanitized_reason_for(legacy),
     }

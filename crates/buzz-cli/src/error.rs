@@ -10,6 +10,10 @@ pub enum CliError {
     #[error("relay error {status}: {body}")]
     Relay { status: u16, body: String },
 
+    /// Relay response did not match the requested protocol.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
     /// Network-level failure (connect, timeout, DNS)
     #[error("network error: {}", fmt_reqwest_error(.0))]
     Network(#[from] reqwest::Error),
@@ -119,7 +123,7 @@ pub fn exit_code(e: &CliError) -> i32 {
                 2
             }
         }
-        CliError::Network(_) => 2,
+        CliError::Network(_) | CliError::Protocol(_) => 2,
         CliError::Auth(_) => 3,
         CliError::Key(_) => 3,
         CliError::Conflict(_) => 5,
@@ -143,6 +147,7 @@ pub fn print_error(e: &CliError) {
             }
         }
         CliError::Network(_) => "network_error",
+        CliError::Protocol(_) => "protocol_error",
         CliError::Auth(_) => "auth_error",
         CliError::Key(_) => "key_error",
         CliError::Conflict(_) => "conflict",

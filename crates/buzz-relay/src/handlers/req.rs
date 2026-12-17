@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use buzz_core::filter::filters_match;
 use buzz_core::kind::{
-    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_DELETION,
+    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_AGENT_OBSERVER_FRAME,
     KIND_HUDDLE_LIVENESS, P_GATED_KINDS, RESULT_GATED_KINDS, SHARED_GATED_KINDS,
 };
 use buzz_core::tenant::TenantContext;
@@ -85,7 +85,7 @@ pub async fn handle_admitted_req(
     state: Arc<AppState>,
 ) {
     let mut access = crate::access::ReadLog::req(&conn, &sub_id, &filters);
-    let (conn_id, pubkey_bytes, token_channel_ids) = {
+    let (conn_id, pubkey, token_channel_ids) = {
         match conn.auth_state_snapshot() {
             AuthState::Authenticated(ctx) => {
                 if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
@@ -102,9 +102,7 @@ pub async fn handle_admitted_req(
                     return;
                 }
 
-                let pk_bytes = ctx.pubkey.to_bytes().to_vec();
-
-                (conn.conn_id, pk_bytes, ctx.channel_ids.clone())
+                (conn.conn_id, ctx.pubkey.to_bytes(), ctx.channel_ids.clone())
             }
             _ => {
                 super::close::refuse_if_owner_with_notice(
@@ -120,6 +118,33 @@ pub async fn handle_admitted_req(
                 return;
             }
         }
+    };
+    let pubkey_bytes = pubkey.to_vec();
+
+    // A live mention subscription (see `crate::addressed`): validate it and
+    // match on the filter without its opt-in marker, which events do not carry.
+    let (filters, addressed) = if crate::addressed::any_marker(&filters) {
+        let refusal = if state.config.live_mentions_enabled {
+            crate::addressed::parse_req(&filters)
+        } else {
+            Err(crate::addressed::NOT_ENABLED.to_string())
+        };
+        match refusal {
+            Ok(filter) => (
+                vec![crate::addressed::clamp_history_limit(
+                    filter,
+                    state.config.send_buffer_size,
+                )],
+                true,
+            ),
+            Err(reason) => {
+                super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state).await;
+                access.deny("invalid_live_mentions");
+                return;
+            }
+        }
+    } else {
+        (filters, false)
     };
 
     let channel_id = extract_channel_id_from_filters(&filters);
@@ -183,7 +208,7 @@ pub async fn handle_admitted_req(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
-        Some(&cached_access),
+        &cached_access,
         token_channel_ids.as_deref(),
     )
     .await
@@ -377,7 +402,31 @@ pub async fn handle_admitted_req(
     // the fan_out() invariant in subscription.rs.
     if channel_id.is_none() {
         let authed_pubkey_hex = hex::encode(&pubkey_bytes);
-        if !p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
+        let candidates = observer_control_candidates(&filters, &authed_pubkey_hex);
+        let owned_agents = match owned_agents_cached(
+            &state,
+            conn.tenant.community(),
+            &pubkey_bytes,
+            candidates,
+        )
+        .await
+        {
+            Ok(owned) => owned,
+            Err(e) => {
+                warn!(conn_id = %conn_id, sub_id = %sub_id, "observer control owner lookup failed: {e}");
+                super::close::close_if_owner(
+                    &sub_id,
+                    owner,
+                    Some("error: agent ownership unavailable"),
+                    &conn,
+                    &state,
+                )
+                .await;
+                access.db_failed(&e);
+                return;
+            }
+        };
+        if !p_gated_filters_authorized_for_owner(&filters, &authed_pubkey_hex, &owned_agents) {
             super::close::close_if_owner(
                 &sub_id,
                 owner,
@@ -466,9 +515,9 @@ pub async fn handle_admitted_req(
                 &filters,
                 &accessible_channels,
                 &named_only,
-                token_channel_ids.is_none(),
+                token_channel_ids.as_deref(),
                 &conn.tenant,
-                &pubkey_bytes,
+                &pubkey,
                 &conn,
                 &state,
                 trace_state.as_ref(),
@@ -512,23 +561,52 @@ pub async fn handle_admitted_req(
 
     // Each filter routes live events under its own scope, so a channel one
     // filter names never reaches a sibling filter (see `filter_live_scope`).
+    // The link epoch live interest must be confirmed on (see
+    // `confirm_addressed_live`), read before the claim as NIP-AR sync does. An
+    // addressed holder records it, so a link-loss sweep retires only holders
+    // promised delivery on an older epoch.
+    let link_at_claim = *state.pubsub.link_state().borrow();
     let live_filters = filters
         .iter()
         .map(|filter| {
-            (
-                filter.clone(),
+            let scope = if addressed {
+                // Reads and live delivery both follow the reader's channel
+                // access; only a token's channel limit is fixed here.
+                SubscriptionScope::default().with_addressed(
+                    crate::subscription::AddressedAccess::new(token_channel_ids.as_deref())
+                        .on_link_epoch(link_at_claim.epoch),
+                )
+            } else {
                 super::system_channels::filter_live_scope(
                     filter,
                     &accessible_channels,
                     &named_only,
                     live_names,
-                ),
-            )
+                )
+            };
+            (filter.clone(), scope)
         })
         .collect();
     let Some(owner) = claim_admitted_live(&sub_id, owner, live_filters, &conn, &state).await else {
         return;
     };
+    if addressed && !confirm_addressed_live(link_at_claim, &conn, &state).await {
+        // Live delivery cannot be promised, so no history replay: the client
+        // would otherwise take a replay that has a gap behind it as complete.
+        super::close::close_if_owner(
+            &sub_id,
+            owner,
+            Some(crate::addressed::LIVE_UNAVAILABLE),
+            &conn,
+            &state,
+        )
+        .await;
+        access.error("live_delivery_unavailable");
+        return;
+    }
+    // Every mention live delivery now misses was committed before this
+    // instant, so the history read below must include all of them.
+    let live_since = std::time::Instant::now();
 
     debug!(conn_id = %conn_id, sub_id = %sub_id, "Subscription registered");
 
@@ -573,8 +651,17 @@ pub async fn handle_admitted_req(
                         })
                         .or(channel_id)
                 };
-                let mut params =
-                    filter_to_query_params(filter, per_filter_channel, conn.tenant.community());
+                let mut params = filter_to_query_params(
+                    filter,
+                    per_filter_channel,
+                    conn.tenant.community(),
+                    &state.relay_keypair.public_key(),
+                );
+                params.git_reader = git_metadata_reader(
+                    params.kinds.as_deref(),
+                    &pubkey,
+                    token_channel_ids.as_deref(),
+                );
                 params.before_id = before_ids.get(idx).cloned().flatten();
                 apply_channel_scope_to_query(
                     &mut params,
@@ -586,12 +673,9 @@ pub async fn handle_admitted_req(
                         &named_only,
                     ),
                 );
-                // Shared-gated visibility pushdown: set reader bytes so query_events
-                // appends the SQL visibility clause before ORDER/LIMIT, preventing
-                // newer private events from starving older shared ones off the page.
-                if filter_can_match_shared_gated_kinds(filter) {
-                    params.shared_gated_reader = Some(pubkey_bytes.clone());
-                }
+                super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
+                // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+                params.reader = Some(pubkey_bytes.clone());
                 (idx, per_filter_channel, params)
             })
             .collect();
@@ -606,7 +690,22 @@ pub async fn handle_admitted_req(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
                 async move {
-                    let filter_events = db.query_events_routed("req_historical", &params).await;
+                    // A live mention REQ confirmed its live interest at
+                    // `live_since`, so the read must see everything committed
+                    // before it: a lagging replica would miss a mention that
+                    // neither this page nor the live stream then delivers.
+                    let filter_events = if addressed {
+                        db.query_events_live_history(
+                            params.scope(),
+                            "req_historical",
+                            &params,
+                            live_since,
+                        )
+                        .await
+                    } else {
+                        db.query_events_routed(params.scope(), "req_historical", &params)
+                            .await
+                    };
                     (idx, per_filter_channel, filter_events)
                 }
             },
@@ -630,14 +729,16 @@ pub async fn handle_admitted_req(
                         error_kind = %e.kind(),
                         "Historical query failed"
                     );
-                    access.error(if e.is_statement_cancelled() {
+                    access.error(if e.is_live_history_unavailable() {
+                        "live_history_unavailable"
+                    } else if e.is_statement_cancelled() {
                         "query_timed_out"
                     } else {
                         "database_error"
                     });
                     // CLOSED, never EOSE: EOSE tells the client it has every
                     // stored event, so a resuming client would skip this history.
-                    return Some(history_read_closed_reason(&e));
+                    return Some(history_read_closed_reason(&e, addressed));
                 }
             };
 
@@ -663,7 +764,11 @@ pub async fn handle_admitted_req(
                     }
                     s.into_iter().collect()
                 };
-                let channel_communities = match state.db.communities_of_channels(&distinct).await {
+                let channel_communities = match state
+                    .db
+                    .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                    .await
+                {
                     Ok(m) => m,
                     Err(e) => {
                         warn!(
@@ -714,7 +819,19 @@ pub async fn handle_admitted_req(
                 }
 
                 let msg = RelayMessage::event(&sub_id, &stored.event);
-                if !super::close::send_if_owner(&sub_id, owner, msg, &conn).await {
+                let queued = if addressed {
+                    super::close::send_if_owner_or_end_connection(
+                        &sub_id,
+                        owner,
+                        msg,
+                        &conn,
+                        &state.sub_registry,
+                    )
+                    .await
+                } else {
+                    super::close::send_if_owner(&sub_id, owner, msg, &conn).await
+                };
+                if !queued {
                     return None;
                 }
                 access.queued_one();
@@ -725,7 +842,20 @@ pub async fn handle_admitted_req(
             }
         }
 
-        if super::close::send_if_owner(&sub_id, owner, RelayMessage::eose(&sub_id), &conn).await {
+        let eose = RelayMessage::eose(&sub_id);
+        let queued = if addressed {
+            super::close::send_if_owner_or_end_connection(
+                &sub_id,
+                owner,
+                eose,
+                &conn,
+                &state.sub_registry,
+            )
+            .await
+        } else {
+            super::close::send_if_owner(&sub_id, owner, eose, &conn).await
+        };
+        if queued {
             access.served();
         }
 
@@ -836,7 +966,7 @@ pub(crate) fn channels_needing_membership_check(
 /// sticky for the rest of the request.
 pub(crate) async fn confirm_requested_channel_access(
     state: &AppState,
-    community: buzz_core::tenant::CommunityId,
+    community: buzz_core::CommunityId,
     pubkey: &[u8],
     requested: &[uuid::Uuid],
     token_channel_ids: Option<&[uuid::Uuid]>,
@@ -854,7 +984,10 @@ pub(crate) async fn confirm_requested_channel_access(
     }
     let members: HashSet<uuid::Uuid> = state
         .db
-        .membership_pairs(community, &unconfirmed, &[pubkey.to_vec()])
+        .membership_pairs(
+            buzz_db::Scope::Channels(community, unconfirmed.to_vec()),
+            &[pubkey.to_vec()],
+        )
         .await?
         .into_iter()
         .map(|(channel_id, _)| channel_id)
@@ -914,14 +1047,15 @@ async fn handle_search_req(
     filters: &[Filter],
     implicit_channels: &[uuid::Uuid],
     named_only: &super::system_channels::NamedOnlyChannels,
-    include_global: bool,
+    token_channel_ids: Option<&[uuid::Uuid]>,
     tenant: &TenantContext,
-    reader_pubkey_bytes: &[u8],
+    reader_pubkey_bytes: &[u8; 32],
     conn: &ConnectionState,
     state: &AppState,
     trace_state: Option<&crate::conformance::AbstractState>,
     access: &mut crate::access::ReadLog,
 ) {
+    let include_global = token_channel_ids.is_none();
     // `None` means "no accessible channels and no global access" → EOSE,
     // exactly as the legacy string-filter helper short-circuited. A filter
     // that names a readable named-only channel can still match it.
@@ -997,6 +1131,9 @@ async fn handle_search_req(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
+        let git_reader =
+            git_metadata_reader(kinds.as_deref(), reader_pubkey_bytes, token_channel_ids);
+
         // Paginate: keep fetching pages until we've emitted `limit` results or
         // exhausted the search result set. Post-filtering discards an unpredictable
         // share of each page, so continuing past short yields gives the scan a
@@ -1020,9 +1157,15 @@ async fn handle_search_req(
                 per_page: SEARCH_PAGE_SIZE,
                 mode: buzz_search::SearchMode::FullText,
                 sort: buzz_search::SearchSort::Relevance,
+                from: None,
+                has: Vec::new(),
             };
 
-            let search_result = match state.search.search(&search_query).await {
+            let search_result = match state
+                .search
+                .search_with_git_reader(&search_query, git_reader.clone())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     // CLOSED, not EOSE: an empty EOSE would read as "no
@@ -1060,11 +1203,14 @@ async fn handle_search_req(
 
             if !hit_keys.is_empty() {
                 let events = match state
-                    .db
-                    .get_events_by_ids_at_routed(
+                    .search
+                    .hydrate_hits(
+                        &state.db,
+                        buzz_db::Scope::Community(tenant.community()),
                         "req_search_hydrate",
-                        tenant.community(),
                         &hit_keys,
+                        git_reader.clone(),
+                        &search_result,
                     )
                     .await
                 {
@@ -1119,18 +1265,21 @@ async fn handle_search_req(
                         }
                         s.into_iter().collect()
                     };
-                    let channel_communities =
-                        match state.db.communities_of_channels(&distinct).await {
-                            Ok(m) => m,
-                            Err(e) => {
-                                warn!(
-                                    sub_id = %sub_id,
-                                    error_kind = %e.kind(),
-                                    "conformance row-community lookup failed"
-                                );
-                                std::collections::HashMap::new()
-                            }
-                        };
+                    let channel_communities = match state
+                        .db
+                        .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            warn!(
+                                sub_id = %sub_id,
+                                error_kind = %e.kind(),
+                                "conformance row-community lookup failed"
+                            );
+                            std::collections::HashMap::new()
+                        }
+                    };
                     crate::conformance::record_read_by_id_rows(
                         &state.tracer,
                         state_snap,
@@ -1199,12 +1348,35 @@ async fn handle_search_req(
 /// Resolves accessible channels for the given pubkey and builds the query.
 pub async fn build_event_query_from_filter(
     filter: &Filter,
-    _pubkey_bytes: &[u8],
-    _state: &AppState,
-    community: buzz_core::tenant::CommunityId,
+    pubkey_bytes: &[u8; 32],
+    channel_ids: Option<&[uuid::Uuid]>,
+    state: &AppState,
+    community: buzz_core::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
-    filter_to_query_params(filter, channel_id, community)
+    let mut query = filter_to_query_params(
+        filter,
+        channel_id,
+        community,
+        &state.relay_keypair.public_key(),
+    );
+    query.git_reader = git_metadata_reader(query.kinds.as_deref(), pubkey_bytes, channel_ids);
+    query
+}
+
+/// Supply the reader only when a filter can return NIP-34 rows.
+pub(crate) fn git_metadata_reader(
+    kinds: Option<&[i32]>,
+    pubkey: &[u8; 32],
+    channel_ids: Option<&[uuid::Uuid]>,
+) -> Option<buzz_db::git_visibility::Reader> {
+    if !buzz_db::git_visibility::can_match(kinds) {
+        return None;
+    }
+    Some(buzz_db::git_visibility::Reader {
+        pubkey: *pubkey,
+        channel_ids: channel_ids.map(<[_]>::to_vec),
+    })
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before
@@ -1273,9 +1445,10 @@ pub fn filter_fully_pushable(filter: &Filter) -> bool {
             }
             _ => {
                 // Any other generic tag (#t, #k, etc.) is not pushed exactly.
-                // #t/#P on group-state kinds are matched in SQL
-                // (`group_state_tag_values`), but this fast path does not
-                // model them, so COUNT still post-filters them.
+                // #t/#P on group-state kinds and tags on kind:0 are matched
+                // in SQL (`group_state_tag_values`, `profile_tag_values`), but
+                // this fast path does not model them, so COUNT still
+                // post-filters them.
                 if !tag_values.is_empty() {
                     return false;
                 }
@@ -1327,10 +1500,17 @@ const PAGE_LIMIT_MAX: u32 = buzz_db::DEFAULT_MAX_PAGE_LIMIT as u32;
 ///
 /// Each filter is queried independently so that per-filter `limit` and time
 /// windows are respected. Results are deduplicated by event ID in the caller.
+///
+/// `relay` is the relay's signing key. A group-state filter (39000–39003)
+/// without `authors` reads only rows that key signed, which are all of them
+/// ([`buzz_core::kind::is_relay_only_kind`]). The key lets the group-state
+/// index `(community_id, kind, pubkey, d_tag, ...)` seek each `#d` value
+/// instead of reading every group-state row of the kind.
 fn filter_to_query_params(
     filter: &Filter,
     channel_id: Option<uuid::Uuid>,
-    community: buzz_core::tenant::CommunityId,
+    community: buzz_core::CommunityId,
+    relay: &nostr::PublicKey,
 ) -> EventQuery {
     let kinds: Option<Vec<i32>> = filter.kinds.as_ref().map(|ks| {
         if ks.is_empty() {
@@ -1375,6 +1555,9 @@ fn filter_to_query_params(
                     .collect::<Vec<_>>(),
             ),
         ),
+        None if super::system_channels::filter_is_group_state_only(filter) => {
+            (Some(relay.to_bytes().to_vec()), None)
+        }
         _ => (None, None),
     };
 
@@ -1468,7 +1651,8 @@ fn filter_to_query_params(
         .filter(|values| !values.is_empty())
         .map(|values| values.iter().map(|v| v.to_string()).collect());
 
-    let tag_values = group_state_tag_values(filter);
+    let mut tag_values = group_state_tag_values(filter);
+    tag_values.extend(profile_tag_values(filter));
     // NIP-CL: a membership notice's `#t` is its channel type. SQL keeps only
     // the types this filter may see; a filter without `#t` sees legacy types.
     let notice_channel_types = buzz_core::filter::notice_channel_types(filter);
@@ -1527,6 +1711,47 @@ fn group_state_tag_values(filter: &Filter) -> Vec<(String, Vec<String>)> {
         })
     })
     .collect()
+}
+
+/// Tag values to match in SQL before `LIMIT` when every filter kind is
+/// kind:0 (profile metadata). Without this, a page of the newest profiles is
+/// read first and the tag match runs after it, so a selective
+/// `{kinds:[0], #t:[<tag>], limit:n}` can return fewer than `n` matches, or
+/// none, while older matches exist.
+///
+/// Returns every tag `filter_to_query_params` does not already match in SQL:
+/// `#h` is the channel scope, `#e` and `#a` are exact tag matches, and a
+/// single `#p` reads `event_mentions`. As in [`group_state_tag_values`], the
+/// match is exact NIP-01 tag matching, and the caller's NIP-01 post-filter
+/// still runs on each event.
+fn profile_tag_values(filter: &Filter) -> Vec<(String, Vec<String>)> {
+    let profile_only = filter.kinds.as_ref().is_some_and(|kinds| {
+        !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_PROFILE)
+    });
+    if !profile_only {
+        return Vec::new();
+    }
+    filter
+        .generic_tags
+        .iter()
+        .filter(|(key, values)| {
+            !values.is_empty()
+                && match key.as_char() {
+                    'h' | 'e' | 'a' => false,
+                    'p' => values.len() > 1,
+                    _ => true,
+                }
+        })
+        .map(|(key, values)| {
+            (
+                key.to_string(),
+                values.iter().map(|value| value.to_string()).collect(),
+            )
+        })
+        .collect()
 }
 
 /// Push channel constraints into SQL before `LIMIT`.
@@ -1663,7 +1888,10 @@ async fn handle_huddle_liveness_req(
     crate::nip_fi_test_hooks::before_liveness_query(conn.tenant.community());
     let linked_sessions = match state
         .db
-        .huddle_started_links(conn.tenant.community(), parent_channel_ids, &session_ids)
+        .huddle_started_links(
+            buzz_db::Scope::Channels(conn.tenant.community(), parent_channel_ids.to_vec()),
+            &session_ids,
+        )
         .await
     {
         Ok(links) => links,
@@ -1794,10 +2022,34 @@ pub(crate) async fn claim_admitted_live(
     if !super::close::claim_locked(&mut subs, sub_id, owner, conn) {
         return None;
     }
+    let topics = SubscriptionScope::union(filters.iter().map(|(_, scope)| scope));
+    // The per-connection limit is checked here, under the lifecycle lock that
+    // serializes every claim on this connection, so concurrent REQs cannot
+    // each pass a check made before the claim. The ID being replaced does not
+    // count against it.
+    if topics.is_addressed()
+        && state
+            .sub_registry
+            .addressed_subscription_count(conn.conn_id, sub_id)
+            >= crate::addressed::MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN
+    {
+        super::close::retire_locked(&mut subs, sub_id, conn, state).await;
+        if !conn.send(RelayMessage::closed(
+            sub_id,
+            crate::addressed::TOO_MANY_SUBSCRIPTIONS,
+        )) {
+            conn.cancel.cancel();
+        }
+        return None;
+    }
     // A sync that held the ID stops; the registry entry and topics below are
     // replaced in place.
     state.artifact_syncs.remove(conn.conn_id, sub_id);
-    let topics = SubscriptionScope::union(filters.iter().map(|(_, scope)| scope));
+    if let AuthState::Authenticated(auth) = conn.auth_state_snapshot() {
+        state
+            .conn_manager
+            .set_subscription_channel_scope(conn.conn_id, auth.channel_ids);
+    }
     let replaced = state.sub_registry.register_filters_scoped(
         conn.tenant.community(),
         conn.conn_id,
@@ -1816,10 +2068,42 @@ pub(crate) async fn claim_admitted_live(
             .retain_topic(&conn.tenant, EventTopic::Channel(channel_id))
             .await;
     }
+    if topics.is_addressed() {
+        super::close::retain_addressed_topics(state, conn.tenant.community()).await;
+    }
     if let Some(replaced) = replaced {
         super::close::release_scope_topics(state, &conn.tenant, &replaced.scope).await;
     }
     Some(owner)
+}
+
+/// How long Redis may take to confirm the addressed and global topics.
+const ADDRESSED_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait until Redis confirms the addressed topic, and the global topic
+/// that channel-less mentions arrive on, for this connection's community, on
+/// the link epoch `at_claim` was read on and never a later one. A later change
+/// of the epoch closes the subscription (see `artifact_sync::watch_link`), so
+/// a subscription that passes here is live on an unbroken link from before its
+/// history is read.
+pub(super) async fn confirm_addressed_live(
+    at_claim: buzz_pubsub::LinkState,
+    conn: &ConnectionState,
+    state: &AppState,
+) -> bool {
+    if !at_claim.up {
+        return false;
+    }
+    let topics = [EventTopic::Addressed, EventTopic::Global];
+    let confirm_all = futures_util::future::join_all(
+        topics.map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
+    );
+    let Ok(confirmed) = tokio::time::timeout(ADDRESSED_CONFIRM_TIMEOUT, confirm_all).await else {
+        return false;
+    };
+    confirmed
+        .into_iter()
+        .all(|epoch| epoch.is_ok_and(|epoch| epoch == at_claim.epoch))
 }
 
 /// Admit and claim `sub_id` for a one-shot REQ in one step, as a handler run
@@ -1874,9 +2158,13 @@ pub(crate) const QUERY_TIMED_OUT_CLOSED: &str = "error: query timed out";
 /// error stays in the relay log, and clients treat it as retryable.
 pub(crate) const DATABASE_ERROR_CLOSED: &str = "error: database error";
 
-/// CLOSED reason for a failed REQ history read.
-fn history_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
-    if e.is_statement_cancelled() {
+/// CLOSED reason for a failed REQ history read. A live mention REQ whose
+/// history could not be read completely, for any reason, gets the retryable
+/// live-unavailable reason NIP-LM tells clients to back off and resubscribe on.
+fn history_read_closed_reason(e: &buzz_db::DbError, addressed: bool) -> &'static str {
+    if addressed || e.is_live_history_unavailable() {
+        crate::addressed::LIVE_UNAVAILABLE
+    } else if e.is_statement_cancelled() {
         QUERY_TIMED_OUT_CLOSED
     } else {
         DATABASE_ERROR_CLOSED
@@ -1887,11 +2175,12 @@ fn history_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
 /// (e.g. the read replica it queries is down).
 pub(crate) const SEARCH_FAILED_CLOSED: &str = "error: search failed";
 
-/// CLOSED reason for a failed NIP-50 search: a search cancelled by the search
-/// pool's statement timeout gets the stable timeout reason, like any other
-/// cancelled read; anything else is the retryable [`SEARCH_FAILED_CLOSED`].
+/// CLOSED reason for a failed NIP-50 search: a search that ran out of time
+/// (the Postgres statement timeout or an OpenSearch timeout) gets the stable
+/// timeout reason, like any other cancelled read; anything else is the
+/// retryable [`SEARCH_FAILED_CLOSED`].
 fn search_closed_reason(e: &buzz_search::SearchError) -> &'static str {
-    if e.is_statement_cancelled() {
+    if e.is_timeout() {
         QUERY_TIMED_OUT_CLOSED
     } else {
         SEARCH_FAILED_CLOSED
@@ -1937,7 +2226,112 @@ fn extract_channel_id_from_filters(filters: &[Filter]) -> Option<uuid::Uuid> {
     found_id
 }
 
+/// Most `#p` values one kind-24200 filter may name when it names agents the
+/// reader owns. It bounds the ownership read a REQ can cause.
+pub(crate) const MAX_OBSERVER_CONTROL_AGENTS: usize = 64;
+
+/// Whether `filter` names kinds explicitly and its only P-gated kind is
+/// `KIND_AGENT_OBSERVER_FRAME`. Only such a filter may name agents the reader
+/// owns in `#p` (NIP-AO control frames); a kindless filter or one that also
+/// names another P-gated kind keeps the reader-only rule.
+fn is_observer_control_filter(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_some_and(|kinds| {
+        let kinds = || kinds.iter().map(|kind| kind.as_u16() as u32);
+        kinds().any(|kind| kind == KIND_AGENT_OBSERVER_FRAME)
+            && kinds()
+                .all(|kind| kind == KIND_AGENT_OBSERVER_FRAME || !P_GATED_KINDS.contains(&kind))
+    })
+}
+
+/// The `#p` pubkeys, other than the reader, that kind-24200 filters name and
+/// that ownership could admit. Every other REQ yields none and so pays no
+/// ownership read. Filters over [`MAX_OBSERVER_CONTROL_AGENTS`] are skipped:
+/// the gate rejects them anyway.
+pub(crate) fn observer_control_candidates(
+    filters: &[Filter],
+    authed_pubkey_hex: &str,
+) -> Vec<nostr::PublicKey> {
+    let p_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+    let mut candidates = Vec::new();
+    for filter in filters {
+        if !is_observer_control_filter(filter)
+            || filter.ids.as_ref().is_some_and(|ids| !ids.is_empty())
+        {
+            continue;
+        }
+        let Some(values) = filter.generic_tags.get(&p_tag) else {
+            continue;
+        };
+        if values.len() > MAX_OBSERVER_CONTROL_AGENTS {
+            continue;
+        }
+        for value in values {
+            if value == authed_pubkey_hex {
+                continue;
+            }
+            if let Ok(pubkey) = nostr::PublicKey::from_hex(value) {
+                if !candidates.contains(&pubkey) {
+                    candidates.push(pubkey);
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Of `candidates`, the agents `owner` owns in `community`, as lowercase hex.
+///
+/// An owner link never changes once made, so a cached `true` in
+/// `observer_owner_cache` is final. The rest are asked in one
+/// `owned_agents_among` read, bounded by the caller's candidates; only `true`
+/// is cached, since a missing link may just not be made yet. No candidates
+/// means no read, which keeps a mass reconnect to at most one read per REQ
+/// that names agents.
+pub(crate) async fn owned_agents_cached(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    owner: &[u8],
+    candidates: Vec<nostr::PublicKey>,
+) -> Result<HashSet<String>, buzz_db::DbError> {
+    let key = |agent: &nostr::PublicKey| (community, agent.to_bytes().to_vec(), owner.to_vec());
+    let (owned, unknown): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|agent| state.observer_owner_cache.get(&key(agent)) == Some(true));
+    let mut owned: HashSet<String> = owned.iter().map(nostr::PublicKey::to_hex).collect();
+    if !unknown.is_empty() {
+        let bytes: Vec<Vec<u8>> = unknown.iter().map(|a| a.to_bytes().to_vec()).collect();
+        let linked = state
+            .db
+            .owned_agents_among(buzz_db::Scope::Home(community), owner, &bytes)
+            .await?;
+        for agent in unknown {
+            if linked.iter().any(|pubkey| pubkey[..] == agent.to_bytes()) {
+                state.observer_owner_cache.insert(key(&agent), true);
+                owned.insert(agent.to_hex());
+            }
+        }
+    }
+    Ok(owned)
+}
+
+/// The P-gate with the reader-only rule: every `#p` value must be the reader.
+/// COUNT and the HTTP bridge use it; a live REQ uses
+/// [`p_gated_filters_authorized_for_owner`].
 pub(crate) fn p_gated_filters_authorized(filters: &[Filter], authed_pubkey_hex: &str) -> bool {
+    p_gated_filters_authorized_for_owner(filters, authed_pubkey_hex, &HashSet::new())
+}
+
+/// Authorize filters that can match a P-gated kind. Each such filter's `#p`
+/// values must all be the reader, except that a filter whose only P-gated kind
+/// is `KIND_AGENT_OBSERVER_FRAME` may also name agents in `owned_agents`, at
+/// most [`MAX_OBSERVER_CONTROL_AGENTS`] values (NIP-AO: an owner's connection
+/// receives the control frames it sends to its agents). One failing filter
+/// fails them all.
+pub(crate) fn p_gated_filters_authorized_for_owner(
+    filters: &[Filter],
+    authed_pubkey_hex: &str,
+    owned_agents: &HashSet<String>,
+) -> bool {
     let p_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
     filters.iter().all(|filter| {
         let can_match_p_gated = filter.kinds.as_ref().is_none_or(|ks| {
@@ -1969,7 +2363,17 @@ pub(crate) fn p_gated_filters_authorized(filters: &[Filter], authed_pubkey_hex: 
         }
 
         filter.generic_tags.get(&p_tag).is_some_and(|values| {
-            !values.is_empty() && values.iter().all(|value| value == authed_pubkey_hex)
+            if values.is_empty() {
+                return false;
+            }
+            if values.iter().all(|value| value == authed_pubkey_hex) {
+                return true;
+            }
+            is_observer_control_filter(filter)
+                && values.len() <= MAX_OBSERVER_CONTROL_AGENTS
+                && values
+                    .iter()
+                    .all(|value| value == authed_pubkey_hex || owned_agents.contains(value))
         })
     })
 }
@@ -2023,22 +2427,6 @@ pub(crate) fn engram_filters_authorized(filters: &[Filter], authed_pubkey_hex: &
 
         filter.generic_tags.get(&p_tag).is_some_and(|values| {
             !values.is_empty() && values.iter().all(|v| v == authed_pubkey_hex)
-        })
-    })
-}
-
-/// Returns `true` if the filter CAN match author-only kinds — meaning it either
-/// has no `kinds` constraint (wildcard) or includes at least one author-only kind.
-///
-/// Used by the COUNT handler to force the fallback path (per-event filtering)
-/// instead of the fast `count_events()` which cannot exclude other authors'
-/// author-only events from the aggregate count.
-pub(crate) fn filter_can_match_author_only_kinds(filter: &Filter) -> bool {
-    filter.kinds.as_ref().is_none_or(|ks| {
-        ks.iter().any(|k| {
-            let k = k.as_u16() as u32;
-            // Deletions of author-only events inherit their privacy.
-            k == KIND_DELETION || AUTHOR_ONLY_KINDS.contains(&k)
         })
     })
 }
@@ -2180,12 +2568,78 @@ mod tests {
     use super::*;
     use nostr::{Alphabet, Filter, SingleLetterTag};
 
+    /// A fixed relay signing key for query construction tests.
+    fn test_relay() -> nostr::PublicKey {
+        nostr::Keys::parse(&"01".repeat(32))
+            .expect("relay key")
+            .public_key()
+    }
+
+    /// [`filter_to_query_params`] with [`test_relay`].
+    fn query_params(
+        filter: &Filter,
+        channel_id: Option<uuid::Uuid>,
+        community: buzz_core::CommunityId,
+    ) -> EventQuery {
+        filter_to_query_params(filter, channel_id, community, &test_relay())
+    }
+
+    /// Each channel pin on a history query maps to the scope that names it.
+    #[test]
+    fn channel_scoped_query_names_every_key_it_reads() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let readable = uuid::Uuid::new_v4();
+        let unreadable = uuid::Uuid::new_v4();
+        let h = SingleLetterTag::lowercase(Alphabet::H);
+        let scoped = |filter: &Filter, accessible: &[uuid::Uuid]| {
+            let mut query = EventQuery::for_community(community);
+            apply_channel_scope_to_query(&mut query, filter, None, accessible);
+            query.scope()
+        };
+
+        // No #h, readable channels: those channels plus channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[readable]),
+            buzz_db::Scope::Channels(community, vec![readable, buzz_db::HOME_CHANNEL_ID]),
+        );
+        // No #h, nothing readable: only channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[]),
+            buzz_db::Scope::Channels(community, vec![buzz_db::HOME_CHANNEL_ID]),
+        );
+        // Explicit #h narrowed to nothing readable: no keys at all.
+        let only_unreadable = Filter::new().custom_tag(h, unreadable.to_string());
+        assert_eq!(
+            scoped(&only_unreadable, &[readable]),
+            buzz_db::Scope::Channels(community, Vec::new()),
+        );
+
+        // One pinned channel.
+        let mut query = EventQuery::for_community(community);
+        query.channel_id = Some(readable);
+        assert_eq!(query.scope(), buzz_db::Scope::Channel(community, readable));
+
+        // No pin at all: every channel in the community.
+        let query = EventQuery::for_community(community);
+        assert_eq!(query.scope(), buzz_db::Scope::Community(community));
+    }
+
     fn lifecycle_conn() -> (
         ConnectionState,
         tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
     ) {
+        lifecycle_conn_with_buffer(8)
+    }
+
+    /// [`lifecycle_conn`] with an outbound buffer of `buffer` frames.
+    fn lifecycle_conn_with_buffer(
+        buffer: usize,
+    ) -> (
+        ConnectionState,
+        tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    ) {
         use std::sync::atomic::AtomicU8;
-        let (send_tx, send_rx) = tokio::sync::mpsc::channel(8);
+        let (send_tx, send_rx) = tokio::sync::mpsc::channel(buffer);
         let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(1);
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -2253,6 +2707,236 @@ mod tests {
                 other => panic!("expected text frame, got {other:?}"),
             })
             .collect()
+    }
+
+    fn addressed_filters(recipients: usize) -> Vec<Filter> {
+        let recipients: Vec<String> = (0..recipients)
+            .map(|_| nostr::Keys::generate().public_key().to_hex())
+            .collect();
+        vec![Filter::new().kind(nostr::Kind::Custom(9)).custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::P),
+            recipients,
+        )]
+    }
+
+    fn addressed_scope() -> Vec<SubscriptionScope> {
+        vec![SubscriptionScope::default()
+            .with_addressed(crate::subscription::AddressedAccess::default())]
+    }
+
+    async fn claim_addressed(
+        sub_id: &str,
+        conn: &ConnectionState,
+        state: &AppState,
+    ) -> Option<u64> {
+        let filters = addressed_filters(1)
+            .into_iter()
+            .zip(addressed_scope())
+            .collect();
+        claim_live_subscription(sub_id, filters, conn, state).await
+    }
+
+    async fn addressed_refcount(state: &AppState, conn: &ConnectionState) -> usize {
+        state
+            .pubsub
+            .topic_refcount(&conn.tenant, EventTopic::Addressed)
+            .await
+    }
+
+    /// An addressed claim retains the addressed topic once, a same-ID
+    /// replacement keeps them retained, and CLOSE releases them.
+    ///
+    /// Mutation: drop `retain_addressed_topics` from `claim_admitted_live` →
+    /// the first count is 0. Drop the `is_addressed` branch from
+    /// `release_scope_topics` → the last count stays 1.
+    #[tokio::test]
+    async fn addressed_claim_retains_the_topic_and_releases_it_on_close() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, _rx) = lifecycle_conn();
+        claim_addressed("m", &conn, &state).await.expect("claim");
+        assert_eq!(addressed_refcount(&state, &conn).await, 1);
+        claim_addressed("m", &conn, &state).await.expect("replace");
+        assert_eq!(
+            addressed_refcount(&state, &conn).await,
+            1,
+            "replacement is one holder"
+        );
+        // A second ID holds its own interest.
+        claim_addressed("n", &conn, &state).await.expect("claim n");
+        assert_eq!(addressed_refcount(&state, &conn).await, 2);
+
+        // Replacing the ID with a plain subscription releases the topic.
+        claim_live_subscription(
+            "n",
+            scoped(&text_filters(), Some(&[uuid::Uuid::new_v4()])),
+            &conn,
+            &state,
+        )
+        .await
+        .expect("replace with a plain subscription");
+        assert_eq!(addressed_refcount(&state, &conn).await, 1);
+
+        let conn = Arc::new(conn);
+        super::super::close::handle_close(
+            "m".into(),
+            Arc::clone(&conn),
+            Arc::new((*state).clone()),
+        )
+        .await;
+        assert_eq!(addressed_refcount(&state, &conn).await, 0);
+    }
+
+    /// A connection holds at most MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN
+    /// addressed subscriptions: the next new ID is refused with CLOSED under
+    /// the lifecycle lock and retains nothing, while replacing an ID at the
+    /// limit is allowed.
+    ///
+    /// Mutation: drop the cap check from `claim_admitted_live` → the extra ID
+    /// is claimed and no CLOSED is sent.
+    #[tokio::test]
+    async fn addressed_claims_are_capped_per_connection() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, mut rx) = lifecycle_conn();
+        let cap = crate::addressed::MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN;
+        for n in 0..cap {
+            claim_addressed(&format!("m{n}"), &conn, &state)
+                .await
+                .expect("within the cap");
+        }
+        let before = addressed_refcount(&state, &conn).await;
+        assert!(claim_addressed("extra", &conn, &state).await.is_none());
+        assert!(!registered(&state, &conn, "extra"));
+        assert_eq!(token(&conn, "extra").await, None, "no lifecycle entry");
+        assert_eq!(
+            addressed_refcount(&state, &conn).await,
+            before,
+            "a refused claim retains nothing"
+        );
+        let frames = closed_frames(&mut rx);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(
+            frames[0].contains("CLOSED") && frames[0].contains("too many live mention"),
+            "{frames:?}"
+        );
+        claim_addressed("m0", &conn, &state)
+            .await
+            .expect("replacing an ID at the cap");
+        assert_eq!(
+            state
+                .sub_registry
+                .addressed_subscription_count(conn.conn_id, "-"),
+            cap
+        );
+    }
+
+    /// A conn authenticated for `handle_req`, on a state that serves live
+    /// mentions when `enabled`.
+    fn mentions_conn(
+        state: &AppState,
+        enabled: bool,
+    ) -> (
+        Arc<ConnectionState>,
+        Arc<AppState>,
+        tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    ) {
+        let (conn, rx) = lifecycle_conn();
+        *conn.auth_state.lock().expect("auth state") =
+            AuthState::Authenticated(buzz_auth::AuthContext {
+                pubkey: nostr::Keys::generate().public_key(),
+                scopes: Vec::new(),
+                channel_ids: None,
+                auth_method: buzz_auth::AuthMethod::Nip42,
+                agent_owner_pubkey: None,
+            });
+        let mut state = state.clone();
+        Arc::make_mut(&mut state.config).live_mentions_enabled = enabled;
+        (Arc::new(conn), Arc::new(state), rx)
+    }
+
+    fn marked(filter: Filter) -> Filter {
+        filter.custom_tag(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
+            crate::addressed::MARKER,
+        )
+    }
+
+    /// Run `filters` as a REQ and return the one CLOSED reason it ends with.
+    async fn refused_reason(
+        state: &Arc<AppState>,
+        conn: &Arc<ConnectionState>,
+        rx: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+        filters: Vec<Filter>,
+    ) -> String {
+        let before = vec![None; filters.len()];
+        handle_req(
+            "m".into(),
+            filters,
+            before,
+            Arc::clone(conn),
+            Arc::clone(state),
+        )
+        .await;
+        let frames = closed_frames(rx);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame: serde_json::Value = serde_json::from_str(&frames[0]).expect("frame");
+        assert_eq!(frame[0], "CLOSED", "{frame}");
+        assert_eq!(frame[1], "m");
+        assert!(
+            state.sub_registry.get_filters(conn.conn_id, "m").is_none(),
+            "a refused REQ registers nothing"
+        );
+        frame[2].as_str().expect("reason").to_owned()
+    }
+
+    /// A REQ that carries the marker is refused with a clear CLOSED when the
+    /// relay does not serve live mentions, rather than opening a filter that
+    /// can never match.
+    ///
+    /// Mutation: skip the `live_mentions_enabled` check in `handle_admitted_req`
+    /// → the REQ passes validation and the reason is not "unsupported".
+    #[tokio::test]
+    async fn marked_req_is_refused_while_the_relay_does_not_serve_live_mentions() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, state, mut rx) = mentions_conn(&state, false);
+        let reason = refused_reason(
+            &state,
+            &conn,
+            &mut rx,
+            vec![marked(addressed_filters(1).remove(0))],
+        )
+        .await;
+        assert_eq!(reason, crate::addressed::NOT_ENABLED);
+    }
+
+    /// An addressed filter beside any other filter in the REQ is refused; so is
+    /// one over the `#p` budget.
+    ///
+    /// Mutation: let `parse_req` take the first marked filter and ignore the
+    /// rest → the mixed REQ is accepted (no CLOSED), the test fails.
+    #[tokio::test]
+    async fn mixed_and_over_budget_addressed_reqs_are_refused_with_a_clear_closed() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, state, mut rx) = mentions_conn(&state, true);
+        let mentions = marked(addressed_filters(2).remove(0));
+        let reason = refused_reason(
+            &state,
+            &conn,
+            &mut rx,
+            vec![mentions.clone(), Filter::new().kind(nostr::Kind::TextNote)],
+        )
+        .await;
+        assert!(
+            reason.starts_with("invalid:") && reason.contains("only filter"),
+            "{reason}"
+        );
+
+        let over =
+            marked(addressed_filters(crate::subscription::MAX_ADDRESSED_P_VALUES + 1).remove(0));
+        let reason = refused_reason(&state, &conn, &mut rx, vec![over]).await;
+        assert!(
+            reason.starts_with("restricted:") && reason.contains("#p"),
+            "{reason}"
+        );
     }
 
     /// A live REQ that reuses a sync's ID retires the sync, so fan-out
@@ -2491,7 +3175,7 @@ mod tests {
             &filters,
             &[],
             &super::super::system_channels::NamedOnlyChannels::default(),
-            true,
+            None,
             &conn.tenant,
             &[0; 32],
             &conn,
@@ -2558,7 +3242,7 @@ mod tests {
                         &filters,
                         &[],
                         &named_only,
-                        false,
+                        Some(&[]),
                         &conn.tenant,
                         &[0; 32],
                         &conn,
@@ -3275,9 +3959,9 @@ mod tests {
     #[test]
     fn huge_filter_limit_is_clamped_to_page_max() {
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
-        let q = filter_to_query_params(&Filter::new().limit(usize::MAX), None, community);
+        let q = query_params(&Filter::new().limit(usize::MAX), None, community);
         assert_eq!(q.limit, Some(buzz_db::DEFAULT_MAX_PAGE_LIMIT));
-        let q = filter_to_query_params(&Filter::new().limit(0), None, community);
+        let q = query_params(&Filter::new().limit(0), None, community);
         assert_eq!(q.limit, Some(0));
     }
 
@@ -3289,16 +3973,16 @@ mod tests {
             .kind(nostr::Kind::Custom(45010))
             .custom_tag(d, "a")
             .limit(1);
-        let q = filter_to_query_params(&artifact, None, community);
+        let q = query_params(&artifact, None, community);
         assert_eq!(q.d_tag_values, Some(vec!["a".to_string()]));
         assert_eq!(q.d_tag, None);
 
         // Mixed and kindless filters that can select artifact rows push it too.
         let mixed = artifact.clone().kind(nostr::Kind::Custom(45011));
-        let q = filter_to_query_params(&mixed, None, community);
+        let q = query_params(&mixed, None, community);
         assert_eq!(q.d_tag_values, Some(vec!["a".to_string()]));
         let kindless = Filter::new().custom_tag(d, "a").limit(1);
-        let q = filter_to_query_params(&kindless, None, community);
+        let q = query_params(&kindless, None, community);
         assert_eq!(q.d_tag_values, Some(vec!["a".to_string()]));
 
         // Filters that cannot select artifacts keep the generic post-filter path.
@@ -3306,7 +3990,7 @@ mod tests {
             .kind(nostr::Kind::Custom(9))
             .custom_tag(d, "a")
             .limit(1);
-        let q = filter_to_query_params(&other, None, community);
+        let q = query_params(&other, None, community);
         assert_eq!(q.d_tag_values, None);
     }
 
@@ -3319,7 +4003,7 @@ mod tests {
         // A filter asking for more than the relay advertises is clamped down to
         // exactly the advertised ceiling — the NIP-11 document is the promise,
         // this is the enforcement.
-        let greedy = filter_to_query_params(
+        let greedy = query_params(
             &Filter::new().limit(advertised as usize * 10),
             None,
             community,
@@ -3327,7 +4011,7 @@ mod tests {
         assert_eq!(greedy.limit, Some(advertised));
 
         // A filter with no `limit` gets the same ceiling, not something larger.
-        let unbounded = filter_to_query_params(&Filter::new(), None, community);
+        let unbounded = query_params(&Filter::new(), None, community);
         assert_eq!(unbounded.limit, Some(advertised));
 
         // Neither sets `max_limit`, so `query_events` applies its own default
@@ -3338,7 +4022,7 @@ mod tests {
         assert_eq!(buzz_db::DEFAULT_MAX_PAGE_LIMIT, advertised);
 
         // Under-ceiling requests are honored verbatim.
-        let modest = filter_to_query_params(&Filter::new().limit(10), None, community);
+        let modest = query_params(&Filter::new().limit(10), None, community);
         assert_eq!(modest.limit, Some(10));
     }
 
@@ -3418,8 +4102,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            filter_to_query_params(&filter(serde_json::json!([39000, 39002])), None, community)
-                .tag_values,
+            query_params(&filter(serde_json::json!([39000, 39002])), None, community).tag_values,
             vec![
                 (
                     "t".to_string(),
@@ -3431,20 +4114,148 @@ mod tests {
         );
         for kinds in [serde_json::json!([39000, 1]), serde_json::json!([30023])] {
             assert!(
-                filter_to_query_params(&filter(kinds.clone()), None, community)
+                query_params(&filter(kinds.clone()), None, community)
                     .tag_values
                     .is_empty(),
                 "kinds {kinds} must keep #t/#P as a post-filter"
             );
         }
         let kindless: Filter = serde_json::from_value(serde_json::json!({"#t": ["x"]})).unwrap();
-        assert!(filter_to_query_params(&kindless, None, community)
+        assert!(query_params(&kindless, None, community)
             .tag_values
             .is_empty());
         assert!(
             !filter_fully_pushable(&filter(serde_json::json!([39000]))),
             "containment can over-match, so COUNT must still post-filter"
         );
+    }
+
+    /// Mutation: drop `profile_tag_values` from `filter_to_query_params` → RED.
+    #[test]
+    fn profile_tags_reach_sql_only_for_profile_kinds() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let key = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let filter = |kinds: serde_json::Value, p: serde_json::Value| -> Filter {
+            serde_json::from_value(serde_json::json!({
+                "kinds": kinds,
+                "#t": ["integration", "bot"],
+                "#k": ["github"],
+                "#p": p,
+                "#h": [uuid::Uuid::nil().to_string()],
+                "#e": ["ef".repeat(32)],
+                "#a": [format!("30175:{key}:persona")],
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            query_params(
+                &filter(serde_json::json!([0]), serde_json::json!([key, other])),
+                None,
+                community
+            )
+            .tag_values,
+            vec![
+                ("k".to_string(), vec!["github".to_string()]),
+                ("p".to_string(), vec![key.clone(), other.clone()]),
+                (
+                    "t".to_string(),
+                    // Filter tag values are a set, so they arrive sorted.
+                    vec!["bot".to_string(), "integration".to_string()]
+                ),
+            ],
+            "#h, #e and #a already reach SQL"
+        );
+        let single_p = query_params(
+            &filter(serde_json::json!([0]), serde_json::json!([key])),
+            None,
+            community,
+        );
+        assert_eq!(single_p.p_tag_hex, Some(key.clone()));
+        assert!(
+            single_p.tag_values.iter().all(|(name, _)| name != "p"),
+            "a single #p already reads event_mentions"
+        );
+        for kinds in [serde_json::json!([0, 1]), serde_json::json!([1])] {
+            assert!(
+                query_params(
+                    &filter(kinds.clone(), serde_json::json!([key])),
+                    None,
+                    community
+                )
+                .tag_values
+                .is_empty(),
+                "kinds {kinds} must keep tags as a post-filter"
+            );
+        }
+        for filter in [
+            serde_json::json!({"#t": ["x"]}),
+            serde_json::json!({"kinds": [], "#t": ["x"]}),
+        ] {
+            let filter: Filter = serde_json::from_value(filter).unwrap();
+            assert!(
+                query_params(&filter, None, community).tag_values.is_empty(),
+                "kindless and empty kinds must keep tags as a post-filter"
+            );
+        }
+        // The skip list is lowercase: `#H` and `#P` are ordinary tags.
+        let uppercase: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [0],
+            "#H": ["x"],
+            "#P": [key],
+        }))
+        .unwrap();
+        let tag_values = query_params(&uppercase, None, community).tag_values;
+        assert!(tag_values.contains(&("H".to_string(), vec!["x".to_string()])));
+        assert!(tag_values.contains(&("P".to_string(), vec![key.clone()])));
+        assert!(
+            !filter_fully_pushable(&filter(serde_json::json!([0]), serde_json::json!([key]))),
+            "COUNT does not model profile tags, so it must still post-filter"
+        );
+    }
+
+    /// A group-state filter without `authors` reads by the relay's key, so the
+    /// `(community_id, kind, pubkey, d_tag)` index seeks each `#d` value. A
+    /// filter that names authors, or asks for any other kind, keeps its own.
+    /// Mutation: drop the group-state arm of the authors match → RED.
+    #[test]
+    fn group_state_reads_without_authors_use_the_relay_key() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let relay = test_relay().to_bytes().to_vec();
+        let author = "ab".repeat(32);
+        let parse = |v: serde_json::Value| -> Filter { serde_json::from_value(v).unwrap() };
+
+        for kinds in [
+            serde_json::json!([39000]),
+            serde_json::json!([39001, 39002]),
+            serde_json::json!([39003]),
+        ] {
+            let q = query_params(
+                &parse(serde_json::json!({"kinds": kinds, "#d": ["a", "b"]})),
+                None,
+                community,
+            );
+            assert_eq!(q.pubkey.as_ref(), Some(&relay), "kinds {kinds}");
+            assert_eq!(q.authors, None, "kinds {kinds}");
+        }
+
+        let named = query_params(
+            &parse(serde_json::json!({"kinds": [39000], "authors": [author]})),
+            None,
+            community,
+        );
+        assert_ne!(named.pubkey.as_ref(), Some(&relay), "named author wins");
+        assert!(named.pubkey.is_some());
+
+        for other in [
+            serde_json::json!({"kinds": [39000, 1], "#d": ["a"]}),
+            serde_json::json!({"kinds": [30023], "#d": ["a"]}),
+            serde_json::json!({"#d": ["a"]}),
+        ] {
+            let q = query_params(&parse(other.clone()), None, community);
+            assert_eq!(q.pubkey, None, "{other}");
+            assert_eq!(q.authors, None, "{other}");
+        }
     }
 
     /// `#a` reaches SQL as an exact match for every filter shape, so reads
@@ -3459,29 +4270,23 @@ mod tests {
         let parse = |v: serde_json::Value| -> Filter { serde_json::from_value(v).unwrap() };
 
         let reactions = parse(serde_json::json!({"kinds": [7], "#a": [addr]}));
-        let q = filter_to_query_params(&reactions, None, community);
+        let q = query_params(&reactions, None, community);
         assert_eq!(q.a_tags, Some(vec![addr.clone()]));
         assert!(q.tag_values.is_empty());
         assert!(filter_fully_pushable(&reactions));
 
         let kindless = parse(serde_json::json!({"#a": [addr, other]}));
         assert_eq!(
-            filter_to_query_params(&kindless, None, community).a_tags,
+            query_params(&kindless, None, community).a_tags,
             // Filter tag values are a set, so they arrive sorted.
             Some(vec![other.clone(), addr.clone()])
         );
         assert!(filter_fully_pushable(&kindless));
 
         let empty = parse(serde_json::json!({"kinds": [7], "#a": []}));
-        assert_eq!(
-            filter_to_query_params(&empty, None, community).a_tags,
-            Some(vec![])
-        );
+        assert_eq!(query_params(&empty, None, community).a_tags, Some(vec![]));
         let absent = parse(serde_json::json!({"kinds": [7]}));
-        assert_eq!(
-            filter_to_query_params(&absent, None, community).a_tags,
-            None
-        );
+        assert_eq!(query_params(&absent, None, community).a_tags, None);
 
         let with_k = parse(serde_json::json!({"kinds": [7], "#a": [addr], "#k": ["30175"]}));
         assert!(
@@ -3502,7 +4307,7 @@ mod tests {
                 }
                 let filter: Filter = serde_json::from_value(json).unwrap();
                 assert_eq!(
-                    filter_to_query_params(&filter, None, community).kinds,
+                    query_params(&filter, None, community).kinds,
                     Some(vec![]),
                     "empty {key} (with #a: {with_a}) must match nothing"
                 );
@@ -3512,7 +4317,7 @@ mod tests {
         let empty_d_value: Filter =
             serde_json::from_value(serde_json::json!({"kinds": [30175], "#d": [""]})).unwrap();
         assert_eq!(
-            filter_to_query_params(&empty_d_value, None, community).kinds,
+            query_params(&empty_d_value, None, community).kinds,
             Some(vec![30175]),
             "an empty string is a real #d value, not an empty set"
         );
@@ -3536,7 +4341,7 @@ mod tests {
 
         assert_eq!(extract_channel_id_from_filter(&filter), None);
         assert_eq!(
-            filter_to_query_params(
+            query_params(
                 &filter,
                 extract_channel_id_from_filter(&filter),
                 buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3630,7 +4435,7 @@ mod tests {
             "limit": 1
         }))
         .unwrap();
-        let mut query = filter_to_query_params(
+        let mut query = query_params(
             &filter,
             extract_channel_id_from_filter(&filter),
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3659,7 +4464,7 @@ mod tests {
             "#h": [authorized.to_string(), unauthorized.to_string()],
         }))
         .unwrap();
-        let mut query = filter_to_query_params(
+        let mut query = query_params(
             &filter,
             extract_channel_id_from_filter(&filter),
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3677,7 +4482,7 @@ mod tests {
         for values in [serde_json::json!([]), serde_json::json!(["not-a-uuid"])] {
             let filter: Filter =
                 serde_json::from_value(serde_json::json!({ "#h": values })).unwrap();
-            let mut query = filter_to_query_params(
+            let mut query = query_params(
                 &filter,
                 None,
                 buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3890,7 +4695,7 @@ mod tests {
         let nip33_filter = Filter::new()
             .kind(nostr::Kind::Custom(30023))
             .custom_tags(d_tag, ["my-slug"]);
-        let q = filter_to_query_params(
+        let q = query_params(
             &nip33_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3901,7 +4706,7 @@ mod tests {
         let non_nip33_filter = Filter::new()
             .kind(nostr::Kind::Custom(1))
             .custom_tags(d_tag, ["some-value"]);
-        let q2 = filter_to_query_params(
+        let q2 = query_params(
             &non_nip33_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3912,7 +4717,7 @@ mod tests {
         let mixed_filter = Filter::new()
             .kinds([nostr::Kind::Custom(30023), nostr::Kind::Custom(1)])
             .custom_tags(d_tag, ["slug"]);
-        let q3 = filter_to_query_params(
+        let q3 = query_params(
             &mixed_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3921,7 +4726,7 @@ mod tests {
 
         // No kinds specified → pushdown NOT active
         let no_kinds_filter = Filter::new().custom_tags(d_tag, ["slug"]);
-        let q4 = filter_to_query_params(
+        let q4 = query_params(
             &no_kinds_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3932,7 +4737,7 @@ mod tests {
         let multi_d_filter = Filter::new()
             .kind(nostr::Kind::Custom(30023))
             .custom_tags(d_tag, ["slug-a", "slug-b"]);
-        let q5 = filter_to_query_params(
+        let q5 = query_params(
             &multi_d_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3973,21 +4778,7 @@ mod tests {
     }
 
     #[test]
-    fn count_fallback_covers_filters_that_can_match_private_deletions() {
-        assert!(filter_can_match_author_only_kinds(&Filter::new()));
-        assert!(filter_can_match_author_only_kinds(
-            &Filter::new().id(nostr::EventId::all_zeros())
-        ));
-        assert!(filter_can_match_author_only_kinds(
-            &Filter::new().kinds([nostr::Kind::EventDeletion, nostr::Kind::TextNote])
-        ));
-        assert!(!filter_can_match_author_only_kinds(
-            &Filter::new().kind(nostr::Kind::TextNote)
-        ));
-    }
-
-    #[test]
-    fn push_lease_requires_self_author_filter_and_count_fallback() {
+    fn push_lease_requires_self_author_filter() {
         let (owner, other, _) = three_pubkeys();
         let owner_key = nostr::PublicKey::from_hex(&owner).unwrap();
         let other_key = nostr::PublicKey::from_hex(&other).unwrap();
@@ -4005,7 +4796,6 @@ mod tests {
         ));
         assert!(!author_only_filters_authorized(&[foreign], &owner));
         assert!(!author_only_filters_authorized(&[bare], &owner));
-        assert!(filter_can_match_author_only_kinds(&own));
     }
 
     #[test]
@@ -4181,6 +4971,131 @@ mod tests {
             ))
             .search("x");
         assert!(!p_gated_filters_authorized(&[f], &agent));
+    }
+
+    // ── NIP-AO: an owner's connection may subscribe to its agents' control frames ──
+
+    fn observer_filter(p_values: &[&str]) -> Filter {
+        Filter::new()
+            .kind(nostr::Kind::Custom(KIND_AGENT_OBSERVER_FRAME as u16))
+            .custom_tags(
+                SingleLetterTag::lowercase(Alphabet::P),
+                p_values.iter().copied(),
+            )
+    }
+
+    #[test]
+    fn observer_control_gate_admits_owned_agents_only() {
+        let (agent, owner, stranger) = three_pubkeys();
+        let owned = HashSet::from([agent.clone()]);
+        let gate =
+            |filters: &[Filter]| p_gated_filters_authorized_for_owner(filters, &owner, &owned);
+
+        assert!(gate(&[observer_filter(&[&agent])]), "owned agent");
+        assert!(
+            gate(&[observer_filter(&[&owner, &agent])]),
+            "self plus owned agent"
+        );
+        assert!(!gate(&[observer_filter(&[&stranger])]), "unowned agent");
+        assert!(
+            !gate(&[observer_filter(&[&agent, &stranger])]),
+            "one unowned value rejects the filter"
+        );
+        assert!(
+            !gate(&[observer_filter(&[&owner]), observer_filter(&[&stranger])]),
+            "one failing filter rejects the REQ"
+        );
+        // Without the owned set (COUNT, HTTP bridge), the reader-only rule holds.
+        assert!(!p_gated_filters_authorized(
+            &[observer_filter(&[&agent])],
+            &owner
+        ));
+    }
+
+    #[test]
+    fn observer_control_gate_keeps_reader_only_rule_for_other_p_gated_kinds() {
+        let (agent, owner, _) = three_pubkeys();
+        let owned = HashSet::from([agent.clone()]);
+        let p_tag = SingleLetterTag::lowercase(Alphabet::P);
+        let gate = |filter: Filter| p_gated_filters_authorized_for_owner(&[filter], &owner, &owned);
+
+        let gift_wrap = nostr::Kind::Custom(buzz_core::kind::KIND_GIFT_WRAP as u16);
+        assert!(!gate(
+            Filter::new().kind(gift_wrap).custom_tags(p_tag, [&agent])
+        ));
+        assert!(
+            !gate(observer_filter(&[&agent]).kind(gift_wrap)),
+            "24200 beside another P-gated kind"
+        );
+        assert!(
+            !gate(Filter::new().custom_tags(p_tag, [&agent])),
+            "a kindless filter can match every P-gated kind"
+        );
+        assert!(
+            gate(observer_filter(&[&agent]).kind(nostr::Kind::TextNote)),
+            "an ungated kind beside 24200 does not widen what the filter can read"
+        );
+    }
+
+    #[test]
+    fn observer_control_gate_caps_p_values() {
+        let owner = nostr::Keys::generate().public_key().to_hex();
+        let agents: Vec<String> = (0..=MAX_OBSERVER_CONTROL_AGENTS)
+            .map(|_| nostr::Keys::generate().public_key().to_hex())
+            .collect();
+        let owned: HashSet<String> = agents.iter().cloned().collect();
+        let refs: Vec<&str> = agents.iter().map(String::as_str).collect();
+
+        let at_cap = observer_filter(&refs[..MAX_OBSERVER_CONTROL_AGENTS]);
+        assert!(p_gated_filters_authorized_for_owner(
+            std::slice::from_ref(&at_cap),
+            &owner,
+            &owned
+        ));
+        assert_eq!(
+            observer_control_candidates(&[at_cap], &owner).len(),
+            MAX_OBSERVER_CONTROL_AGENTS
+        );
+
+        let over_cap = observer_filter(&refs);
+        assert!(!p_gated_filters_authorized_for_owner(
+            std::slice::from_ref(&over_cap),
+            &owner,
+            &owned
+        ));
+        assert!(
+            observer_control_candidates(&[over_cap], &owner).is_empty(),
+            "an over-cap filter causes no ownership read"
+        );
+    }
+
+    #[test]
+    fn observer_control_candidates_name_only_foreign_agents_in_24200_filters() {
+        let (agent, owner, other) = three_pubkeys();
+        let p_tag = SingleLetterTag::lowercase(Alphabet::P);
+        // The usual REQs (own telemetry, other kinds) cause no ownership read.
+        assert!(observer_control_candidates(&[observer_filter(&[&owner])], &owner).is_empty());
+        assert!(observer_control_candidates(
+            &[Filter::new()
+                .kind(nostr::Kind::TextNote)
+                .custom_tags(p_tag, [&agent])],
+            &owner
+        )
+        .is_empty());
+        assert!(
+            observer_control_candidates(&[Filter::new().custom_tags(p_tag, [&agent])], &owner)
+                .is_empty()
+        );
+
+        let candidates = observer_control_candidates(
+            &[
+                observer_filter(&[&owner, &agent, "not-a-pubkey"]),
+                observer_filter(&[&agent, &other]),
+            ],
+            &owner,
+        );
+        let hex: Vec<String> = candidates.iter().map(nostr::PublicKey::to_hex).collect();
+        assert_eq!(hex, vec![agent, other], "deduplicated, reader left out");
     }
 
     // ── filter_can_match_result_gated_kinds + result_gated_count_safe_for_pushdown ──
@@ -4853,7 +5768,7 @@ mod tests {
                 .sign_with_keys(&author)
                 .expect("sign bare");
             for event in [&root, &bare] {
-                db.insert_event(community, event, Some(channel))
+                db.insert_event(buzz_db::Scope::Channel(community, channel), event)
                     .await
                     .expect("insert event");
             }
@@ -4863,9 +5778,9 @@ mod tests {
                 .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel.to_string())
                 .custom_tag(SingleLetterTag::lowercase(Alphabet::E), root_hex)
                 .pubkeys([alice.public_key(), bob.public_key()]);
-            let params = filter_to_query_params(&filter, Some(channel), community);
+            let params = query_params(&filter, Some(channel), community);
             let ids: Vec<_> = db
-                .query_events_routed("req_historical", &params)
+                .query_events_routed(params.scope(), "req_historical", &params)
                 .await
                 .expect("query")
                 .into_iter()
@@ -4873,6 +5788,171 @@ mod tests {
                 .map(|stored| stored.event.id)
                 .collect();
             assert_eq!(ids, vec![bare.id], "two-value #p reads match NIP-01");
+        }
+    }
+
+    /// How many addressed buffer disconnects `recorder` has counted.
+    fn addressed_disconnects(snapshotter: &metrics_util::debugging::Snapshotter) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_disconnects_total")
+            .map(|(.., value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n) => n,
+                other => panic!("expected a counter, got {other:?}"),
+            })
+            .sum()
+    }
+
+    async fn claim_owner(conn: &ConnectionState, owner: u64) {
+        conn.subscriptions.lock().await.insert(
+            "m".to_string(),
+            crate::handlers::close::SubOwner {
+                owner,
+                claimed: true,
+            },
+        );
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A registry with no silenced holders, for replay sends exercised without one.
+    static REGISTRY: std::sync::LazyLock<crate::subscription::SubscriptionRegistry> =
+        std::sync::LazyLock::new(crate::subscription::SubscriptionRegistry::new);
+
+    /// An addressed replay frame that finds no room within the bound ends the
+    /// connection while the request still owns the ID, and is counted. The
+    /// same failure on an ordinary REQ's replay leaves the connection up.
+    ///
+    /// Mutation: drop the `cancel` after the failed reserve in
+    /// `send_replay_frame` → the connection stays up with no EOSE (RED).
+    #[tokio::test(start_paused = true)]
+    async fn an_addressed_replay_frame_that_never_finds_room_ends_the_connection() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (conn, _rx) = lifecycle_conn_with_buffer(1);
+        claim_owner(&conn, 7).await;
+
+        assert!(
+            super::super::close::send_if_owner_or_end_connection(
+                "m",
+                7,
+                "one".into(),
+                &conn,
+                &REGISTRY
+            )
+            .await,
+            "the first frame fits the one-slot buffer"
+        );
+        assert!(!conn.cancel.is_cancelled());
+        assert_eq!(addressed_disconnects(&snapshotter), 0);
+
+        // Control: an ordinary REQ's replay keeps the existing behavior.
+        assert!(!super::super::close::send_if_owner("m", 7, "two".into(), &conn).await);
+        assert!(
+            !conn.cancel.is_cancelled(),
+            "an ordinary replay never ends it"
+        );
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            !super::super::close::send_if_owner_or_end_connection(
+                "m",
+                7,
+                "three".into(),
+                &conn,
+                &REGISTRY
+            )
+            .await
+        );
+        assert!(started.elapsed() >= WAIT, "it waited the whole bound");
+        assert!(conn.cancel.is_cancelled(), "the connection ends");
+        assert_eq!(addressed_disconnects(&snapshotter), 1);
+    }
+
+    /// A buffer that other frames keep full but that drains inside the bound
+    /// takes the replay frame: no cancel, nothing counted.
+    ///
+    /// Mutation: try to send without waiting (`conn.send`) in
+    /// `send_replay_frame` → the frame is refused and the connection
+    /// cancelled (RED).
+    #[tokio::test(start_paused = true)]
+    async fn an_addressed_replay_frame_waits_for_room_that_comes_in_time() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (conn, mut rx) = lifecycle_conn_with_buffer(1);
+        claim_owner(&conn, 7).await;
+        assert!(conn.send("another backfill's frame".to_string()));
+
+        let (sent, ()) = tokio::join!(
+            super::super::close::send_if_owner_or_end_connection(
+                "m",
+                7,
+                "replay".into(),
+                &conn,
+                &REGISTRY
+            ),
+            async {
+                tokio::time::sleep(WAIT / 2).await;
+                assert!(rx.recv().await.is_some(), "the client drains a frame");
+            }
+        );
+
+        assert!(sent, "the frame was queued once room came");
+        assert!(!conn.cancel.is_cancelled());
+        assert_eq!(addressed_disconnects(&snapshotter), 0);
+        assert!(matches!(
+            rx.recv().await,
+            Some(axum::extract::ws::Message::Text(text)) if &*text == "replay"
+        ));
+    }
+
+    /// A request that a same-ID REQ superseded while it waited for room only
+    /// stops, whether room came or the wait ran out: the connection belongs to
+    /// its replacement, and nothing is counted.
+    ///
+    /// Mutation: cancel on a failed reserve before the ownership check in
+    /// `send_replay_frame` → the timed-out case cancels the connection (RED).
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_superseded_while_it_waits_for_room_does_not_end_the_connection() {
+        for room_comes in [true, false] {
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let (conn, mut rx) = lifecycle_conn_with_buffer(1);
+            claim_owner(&conn, 7).await;
+            assert!(conn.send("fills the buffer".to_string()));
+
+            let (sent, ()) = tokio::join!(
+                super::super::close::send_if_owner_or_end_connection(
+                    "m",
+                    7,
+                    "late".into(),
+                    &conn,
+                    &REGISTRY
+                ),
+                async {
+                    tokio::time::sleep(WAIT / 4).await;
+                    claim_owner(&conn, 8).await;
+                    if room_comes {
+                        tokio::time::sleep(WAIT / 4).await;
+                        assert!(rx.recv().await.is_some());
+                    }
+                }
+            );
+
+            assert!(!sent, "room_comes={room_comes}");
+            assert!(
+                !conn.cancel.is_cancelled(),
+                "room_comes={room_comes}: the replacement keeps the connection"
+            );
+            assert_eq!(addressed_disconnects(&snapshotter), 0);
+            if room_comes {
+                assert!(rx.try_recv().is_err(), "the late frame was not queued");
+            }
         }
     }
 }

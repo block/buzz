@@ -6,9 +6,10 @@
 -- namespace, so nothing else may live under it.
 --
 -- Everything SchemaBot cannot apply lives in this directory's other
--- subdirectories: `types/`, `partitions/`, and `seeds/`. This file composes
--- them into one fresh database, in load order: types → tables → partitions →
--- seeds. docs/database.md forbids triggers, functions, and foreign keys.
+-- subdirectories: `types/`, `sequences/`, `partitions/`, and `seeds/`. This
+-- file composes them into one fresh database, in load order: types →
+-- sequences → tables → partitions → seeds. docs/database.md forbids
+-- triggers, functions, and foreign keys.
 --
 -- `./bin/pgschema apply --file schema/schema.sql` resolves the `\i` includes
 -- relative to this file (it refuses `..`). `pgschema` skips INSERTs and some
@@ -56,10 +57,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i types/workflow_status.sql
 \i types/run_status.sql
 \i types/approval_status.sql
-\i types/delivery_method.sql
-\i types/subscription_status.sql
-\i types/pause_reason.sql
 \i types/channel_add_policy.sql
+\i sequences/search_index_version.sql
 
 -- tables
 \i tables/public/communities.sql
@@ -70,8 +69,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/personal_read_frontiers.sql
 \i tables/public/events.sql
 \i tables/public/event_mentions.sql
-\i tables/public/subscriptions.sql
-\i tables/public/delivery_log.sql
+\i tables/public/user_mentions.sql
+\i tables/public/user_mentions_activation.sql
 \i tables/public/workflows.sql
 \i tables/public/workflow_runs.sql
 \i tables/public/workflow_approvals.sql
@@ -92,11 +91,16 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/community_nip_fi_issuers.sql
 \i tables/public/_operator_global_tables.sql
 \i tables/public/git_repo_names.sql
+\i tables/public/git_grants.sql
 \i tables/public/parameterized_event_watermarks.sql
 \i tables/public/product_feedback.sql
 \i tables/public/push_leases.sql
 \i tables/public/push_wake_outbox.sql
 \i tables/public/push_match_queue.sql
+\i tables/public/search_backfill.sql
+\i tables/public/search_index_generations.sql
+\i tables/public/search_outbox.sql
+\i tables/public/outbox.sql
 \i tables/public/push_gateway_challenges.sql
 \i tables/public/push_gateway_installations.sql
 \i tables/public/push_gateway_delegations.sql
@@ -127,7 +131,6 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- partitions
 \i partitions/events.sql
-\i partitions/delivery_log.sql
 
 -- seeds
 \i seeds/communities.sql
@@ -164,6 +167,24 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 \i tables/public/community_auth_upgrades.sql
 \i seeds/community_auth_upgrades.sql
+\i seeds/search_index_generations.sql
+\i seeds/user_mentions_activation.sql
 
 \i tables/public/media_uploaders.sql
+\i tables/public/media_backfill_requests.sql
+\i seeds/media_backfill_requests.sql
 \i tables/public/media_publications.sql
+\i tables/public/nip_fi_command_replays.sql
+\i seeds/nip_fi_command_replays.sql
+\i tables/public/nip_fi_disconnects.sql
+\i seeds/nip_fi_disconnects.sql
+\i tables/public/backfills.sql
+\i seeds/backfills.sql
+\i tables/public/backfill_audit.sql
+\i seeds/backfill_audit.sql
+
+\i tables/public/scheduled_sends.sql
+\i tables/public/agent_grant_admissions.sql
+
+\i tables/public/channel_heads.sql
+\i tables/public/thread_heads.sql

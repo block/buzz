@@ -14,6 +14,7 @@ use axum::{
 };
 use base64::Engine;
 use buzz_db::channel::{ChannelType, ChannelVisibility, MemberRole};
+use buzz_db::Scope;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
 use std::{
@@ -122,9 +123,9 @@ async fn fixture(endpoint: &str, mode: super::media_access::MediaReadMode) -> Ar
             .await
             .unwrap(),
     );
-    let audit = buzz_audit::AuditService::new(pool.clone());
-    let auth = buzz_auth::AuthService::new(config.auth.clone());
-    let search = buzz_search::SearchService::new(pool);
+    let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+    let auth = buzz_auth::AuthService::new();
+    let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool));
     let workflow = Arc::new(buzz_workflow::WorkflowEngine::new(
         db.clone(),
         buzz_workflow::WorkflowConfig::default(),
@@ -168,6 +169,7 @@ async fn post(
             scopes: buzz_auth::Scope::all_known(),
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            issuer: None,
         },
     )
     .await
@@ -177,6 +179,101 @@ mod cli_edit_postgres_tests;
 mod emoji_reference_postgres_tests;
 mod reference_budget_postgres_tests;
 mod reference_formats_postgres_tests;
+
+/// Waits until every background shadow evaluation `state` started has ended,
+/// so later storage-read counts cannot include their sidecar lookups.
+async fn settle_shadow(state: &AppState) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.media_shadow_permits.available_permits()
+            < super::media_access::SHADOW_EVALUATIONS
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("shadow evaluations must finish");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn shadow_read_evaluates_in_background_within_its_bound() {
+    // Storage accepts connections and never answers, so the sidecar lookup
+    // that starts every evaluation cannot finish.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted, mut accepts) = tokio::sync::mpsc::unbounded_channel();
+    let stalled = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+            let _ = accepted.send(());
+        }
+    });
+    let state = fixture(&endpoint, super::media_access::MediaReadMode::Shadow).await;
+    let host = format!("shadow-media-{}.example", Uuid::new_v4());
+    state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
+    let tenant = crate::tenant::bind_community(&state.db, &host)
+        .await
+        .unwrap();
+    let (hash, reader) = ("9".repeat(64), Keys::generate().public_key());
+    let read = || {
+        super::media_access::enforce_read(
+            &state,
+            &tenant,
+            &hash,
+            reader.as_bytes(),
+            buzz_media::auth::BlossomStrictness::Permissive,
+        )
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), read())
+            .await
+            .expect("shadow read must not wait for its evaluation")
+            .is_ok(),
+        "shadow never refuses a read"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), accepts.recv())
+        .await
+        .expect("shadow evaluation must still run")
+        .unwrap();
+
+    // The stalled evaluation holds one permit; take the rest. The next read
+    // is served without an evaluation and counted as skipped.
+    let _rest = state
+        .media_shadow_permits
+        .try_acquire_many(state.media_shadow_permits.available_permits() as u32)
+        .unwrap();
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let skipped = metrics::with_local_recorder(&recorder, || {
+        futures::FutureExt::now_or_never(read()).expect("a skipped read must not wait")
+    });
+    assert!(skipped.is_ok(), "shadow never refuses a read");
+    let counted = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find_map(|(key, _, _, value)| {
+            let labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+            (key.key().name() == "buzz_media_read_access_total"
+                && labels == [("mode", "shadow"), ("reason", "skipped")])
+            .then_some(value)
+        });
+    assert!(matches!(
+        counted,
+        Some(metrics_util::debugging::DebugValue::Counter(1))
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        accepts.try_recv().is_err(),
+        "a skipped read is not evaluated"
+    );
+    stalled.abort();
+}
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -192,7 +289,11 @@ async fn private_media_revocation_http_journey() {
     });
     let state = fixture(&endpoint, super::media_access::MediaReadMode::Enforce).await;
     let host = format!("private-media-{}.example", Uuid::new_v4());
-    state.db.ensure_configured_community(&host).await.unwrap();
+    state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     let tenant = crate::tenant::bind_community(&state.db, &host)
         .await
         .unwrap();
@@ -202,14 +303,17 @@ async fn private_media_revocation_http_journey() {
     for keys in [&owner, &member, &survivor] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(
+                Scope::Home(tenant.community()),
+                keys.public_key().as_bytes(),
+            )
             .await
             .unwrap();
     }
     let channel = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "private-media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -224,8 +328,7 @@ async fn private_media_revocation_http_journey() {
         state
             .db
             .add_member(
-                tenant.community(),
-                channel,
+                Scope::Channel(tenant.community(), channel),
                 keys.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(owner.public_key().as_bytes()),
@@ -356,7 +459,7 @@ async fn private_media_revocation_http_journey() {
     );
     state
         .db
-        .insert_event(tenant.community(), &message, Some(channel))
+        .insert_event(Scope::Channel(tenant.community(), channel), &message)
         .await
         .unwrap();
     // A normal channel view can request attachments and avatars in parallel.
@@ -401,8 +504,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             member.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -470,7 +572,7 @@ async fn private_media_revocation_http_journey() {
     ] {
         let rollout = fixture(&endpoint, mode).await;
         assert_eq!(
-            router(rollout)
+            router(rollout.clone())
                 .oneshot(get(&member, &host, &hash, &hash, "GET", None))
                 .await
                 .unwrap()
@@ -478,11 +580,12 @@ async fn private_media_revocation_http_journey() {
             StatusCode::OK,
             "rollout mode {mode:?}"
         );
+        settle_shadow(&rollout).await;
     }
     let open = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "open-media",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -531,13 +634,16 @@ async fn private_media_revocation_http_journey() {
     let agent = Keys::generate();
     state
         .db
-        .ensure_user(tenant.community(), agent.public_key().as_bytes())
+        .ensure_user(
+            Scope::Home(tenant.community()),
+            agent.public_key().as_bytes(),
+        )
         .await
         .unwrap();
     state
         .db
         .set_agent_owner(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -546,8 +652,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .add_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             MemberRole::Member,
             Some(owner.public_key().as_bytes()),
@@ -566,8 +671,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -596,7 +700,11 @@ async fn private_media_revocation_http_journey() {
     let avatar = hex::encode(Sha256::digest(avatar_bytes));
     state
         .db
-        .record_media_upload(tenant.community(), &avatar, owner.public_key().as_bytes())
+        .record_media_upload(
+            Scope::Home(tenant.community()),
+            &avatar,
+            owner.public_key().as_bytes(),
+        )
         .await
         .unwrap();
     let sidecar = bucket
@@ -730,7 +838,7 @@ async fn private_media_revocation_http_journey() {
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &shared, Some(open))
+        .insert_event(Scope::Channel(tenant.community(), open), &shared)
         .await
         .unwrap();
     assert_eq!(
@@ -755,7 +863,7 @@ async fn private_media_revocation_http_journey() {
         state
             .db
             .record_media_upload(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &emoji_hash,
                 owner.public_key().as_bytes(),
             )
@@ -818,6 +926,7 @@ async fn private_media_revocation_http_journey() {
             .is_ok(),
             "shadow must not refuse a sidecar lookup error"
         );
+        settle_shadow(&shadow).await;
         assert!(super::media_access::enforce_read(
             &state,
             &tenant,
