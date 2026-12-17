@@ -123,6 +123,10 @@ pub(super) async fn live_reader_scoped(
     filter: serde_json::Value,
     channels: Option<Vec<Uuid>>,
 ) -> tokio::sync::mpsc::Receiver<axum::extract::ws::Message> {
+    // Whatever the test did before has finished sending its events: a
+    // subscriber registered while a fan-out is still running can be sent the
+    // event it was about to be sent as history too.
+    super::event::test_dispatch::settled().await;
     let (conn, mut frames) =
         super::group_state_postgres_tests::test_conn_scoped(tenant, reader, 256, channels);
     state.conn_manager.register(
@@ -162,7 +166,9 @@ pub(super) async fn live_reader_scoped(
 pub(super) async fn live_events(
     frames: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
 ) -> Vec<String> {
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Every fan-out the test caused has run to its end: a frame it sent is in
+    // the queue, and a delivery that did not happen will not happen later.
+    super::event::test_dispatch::settled().await;
     let mut seen = Vec::new();
     while let Ok(frame) = frames.try_recv() {
         let axum::extract::ws::Message::Text(text) = frame else {
@@ -255,6 +261,185 @@ async fn the_authority_and_the_creator_read_the_metadata_of_a_private_authority_
     }
 }
 
+/// The metadata-only grants come with the reader's member channels, in the
+/// one read and the one cache entry, and are dropped when a grant changes: a
+/// reader's later metadata reads cost a cache lookup (a community with no
+/// authority channel pays one cached empty answer), and a write that changes a
+/// grant drops the entry. A read that follows an unannounced change in the
+/// database is served from the entry (the stale answer is what proves it is
+/// cached), and one that follows the drop sees the change; a read that names
+/// the channel asks the database and sees it at once. The grants are in none of
+/// the reader's channel sets.
+/// Mutation: read the member channels from the database on every call
+/// instead of the cache → the second read follows the change (RED); drop the
+/// invalidation from `invalidate_metadata_grants` → the read after the drop
+/// is stale (RED); drop the entry drop from channel creation → the key's
+/// earlier empty entry hides its new channel (RED); put the grants in
+/// `implicit` → the reader's channel set holds a channel it is no member of
+/// (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_metadata_grants_are_cached_and_dropped_when_a_grant_changes() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-metadata-cache").await;
+    let authority = Keys::generate();
+    let creator = Keys::generate();
+    let community_id = tenant.community();
+    let key = authority.public_key().to_bytes();
+    // Before any channel names it, the authority's grants are empty, and cached.
+    assert!(state
+        .get_channel_access_cached(community_id, &key)
+        .await
+        .expect("access")
+        .metadata_grants()
+        .is_empty());
+    // Creating a channel that names it drops that entry: the grant is seen at once.
+    let channel = create_channel(
+        &state,
+        &tenant,
+        &creator,
+        &[
+            &["visibility", "private"],
+            &["membership_authority", &authority.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let metadata = metadata_id(&state, &tenant, channel).await;
+    let by_d = serde_json::json!({"kinds": [39000], "#d": [channel.to_string()]});
+    assert_eq!(
+        req_event_ids(&state, &tenant, &authority, by_d.clone()).await,
+        vec![metadata.clone()]
+    );
+    let access = state
+        .get_channel_access_cached(community_id, &key)
+        .await
+        .expect("access");
+    assert_eq!(access.metadata_grants(), [channel]);
+    assert!(
+        !access.implicit.contains(&channel),
+        "a metadata grant is no membership and joins no channel set"
+    );
+    // The database changes behind the cache: the entry still serves a list read
+    // (which names nothing the lookup could be asked about), while a read that
+    // names the channel asks the database and sees the change at once.
+    let list = serde_json::json!({"kinds": [39000]});
+    assert_eq!(
+        req_event_ids(&state, &tenant, &authority, list.clone()).await,
+        vec![metadata.clone()]
+    );
+    sqlx::query(
+        "UPDATE channels SET membership_authority = NULL WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel)
+    .execute(state.db.pool())
+    .await
+    .expect("change the grant");
+    assert_eq!(
+        req_event_ids(&state, &tenant, &authority, list.clone()).await,
+        vec![metadata],
+        "a cached grant is served to a list read until it is dropped"
+    );
+    assert!(
+        req_event_ids(&state, &tenant, &authority, by_d)
+            .await
+            .is_empty(),
+        "a read that names the channel does not take the cached grant"
+    );
+    // The drop makes the change visible to the list read too.
+    state.invalidate_metadata_grants(&tenant, channel, &key);
+    assert!(
+        req_event_ids(&state, &tenant, &authority, list)
+            .await
+            .is_empty(),
+        "the dropped grant is read again"
+    );
+}
+
+/// A reader's cached member channels, which carry its metadata grants, can
+/// predate a channel created on another pod. A read that names the channel
+/// asks the database in its named lookup, so a plain `#d` read, and a live
+/// `#d` subscription whose scope is fixed at registration, find it without a
+/// reconnect; a strong read refreshes the cached half, so even a read that
+/// names nothing sees it. A read that is neither keeps what the cache says
+/// until the entry is dropped or ages out.
+/// Mutation: take the named lookup's grants out of `NamedGrants::metadata_with`
+/// → the named read and the live subscription miss it (RED); drop the strong
+/// read's refresh of a kind:39000 list in `strong_read_needs_member_refresh`
+/// → the strong list misses it (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_channel_created_behind_a_cached_miss_is_found_by_a_named_or_strong_read() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-metadata-miss").await;
+    let (creator, authority) = (Keys::generate(), Keys::generate());
+    let community_id = tenant.community();
+    let key = authority.public_key().to_bytes().to_vec();
+    // The authority's entry is cached with no grant.
+    state
+        .get_channel_access_cached(community_id, &key)
+        .await
+        .expect("warm the entry");
+    let channel = create_channel(
+        &state,
+        &tenant,
+        &creator,
+        &[
+            &["visibility", "private"],
+            &["membership_authority", &authority.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let metadata = metadata_id(&state, &tenant, channel).await;
+    // This pod heard of the creation and dropped the entry. Put the old one
+    // back, as it stays on a pod that never hears of it.
+    let stale = || state.seed_member_channels((community_id, key.clone()), Default::default());
+    let by_d = serde_json::json!({"kinds": [39000], "#d": [channel.to_string()]});
+    let list = serde_json::json!({"kinds": [39000]});
+    let strong = serde_json::json!({"kinds": [39000], "consistency": "strong"});
+
+    // A read that names nothing keeps what the cache says.
+    stale();
+    assert!(
+        !http_read(&state, &tenant, &authority, list.clone())
+            .await
+            .0
+            .contains(&metadata),
+        "a list read is served from the cached miss"
+    );
+    // A read that names it confirms the miss: REQ, COUNT, `/query`, `/count`.
+    stale();
+    assert_eq!(
+        req_event_ids(&state, &tenant, &authority, by_d.clone()).await,
+        vec![metadata.clone()],
+        "REQ"
+    );
+    assert_eq!(count(&state, &tenant, &authority, by_d.clone()).await, 1);
+    assert_eq!(
+        http_read(&state, &tenant, &authority, by_d.clone()).await,
+        (vec![metadata.clone()], 1),
+        "/query and /count"
+    );
+    // A live subscription's scope is fixed at registration, from the
+    // confirmed grant: the re-signed event reaches it.
+    stale();
+    let mut live = live_reader(&state, &tenant, &authority, by_d.clone()).await;
+    super::side_effects::emit_group_discovery_events(&tenant, &state, channel)
+        .await
+        .expect("re-sign the discovery events");
+    let fresh = metadata_id(&state, &tenant, channel).await;
+    assert_eq!(live_events(&mut live).await, vec![fresh.clone()]);
+    // A strong read of a list refreshes the cached half and finds it.
+    stale();
+    assert!(
+        http_read(&state, &tenant, &authority, strong)
+            .await
+            .0
+            .contains(&fresh),
+        "a strong list read sees the channel"
+    );
+}
+
 /// The grant is for a private channel that names an authority: an ordinary
 /// private channel is still unread by a stranger, and an open authority
 /// channel's metadata is still public. (The database tests pin the grant's
@@ -293,7 +478,9 @@ async fn an_ordinary_or_open_channel_grants_nothing_new() {
 
 /// Live delivery follows the read rule: when the relay re-signs the channel's
 /// kind:39000, its authority and its creator, who hold a subscription on it,
-/// are sent the new event; an outsider's subscription is not.
+/// are sent the new event; an outsider's subscription is not. The creation's
+/// fan-out is settled before they subscribe, so the one event each is sent is
+/// the re-signed one.
 /// Mutation: drop the kind:39000 arm of the fan-out gate
 /// (`group_metadata_readers` in `check_channel_fanout_access`) → RED.
 #[tokio::test]
@@ -302,6 +489,11 @@ async fn a_resigned_metadata_event_reaches_the_authority_and_the_creator_live() 
     let state = with_flag(&state().await, true);
     let tenant = community(&state, "authority-metadata-live").await;
     let sealed = sealed(&state, &tenant, "private").await;
+    // The creation's own fan-out runs in a task of its own. Let it finish
+    // before the subscribers register: a slow one would deliver the original
+    // kind:39000 to them as well, and the test would read it as the re-signed
+    // event's.
+    super::event::test_dispatch::settled().await;
     let outsider = Keys::generate();
     let filter = serde_json::json!({"kinds": [39000], "#d": [sealed.channel.to_string()]});
 
@@ -503,6 +695,12 @@ async fn an_explicit_h_read_of_a_private_authority_channels_metadata_is_honored(
         false,
     )
     .await;
+    // Accepting that list drops the creator's cached grant (a later change).
+    state.invalidate_metadata_grants(
+        &tenant,
+        sealed.channel,
+        &sealed.creator.public_key().to_bytes(),
+    );
     let (req, counted, (query, bridge_count)) = reads(sealed.creator.clone(), by_h.clone()).await;
     assert!(
         req.is_empty() && counted == 0 && query.is_empty() && bridge_count == 0,

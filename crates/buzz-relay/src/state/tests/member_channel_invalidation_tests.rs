@@ -98,6 +98,7 @@ async fn check_routes(replacement: Replacement) {
             let channels = ChannelSet {
                 implicit: vec![stream],
                 named_only: vec![(Uuid::new_v4(), "system".to_owned())],
+                ..Default::default()
             };
             let empty = ChannelSet::default();
             let (stale, fresh) = if joined {
@@ -116,12 +117,12 @@ async fn check_routes(replacement: Replacement) {
             let loading_peer = (community, vec![3; 32]);
             let loading_neighbor = (neighbor, vec![3; 32]);
             let (release_peer, peer_released) = tokio::sync::oneshot::channel();
-            let mut peer = Box::pin(state.member_channels_set(
+            let mut peer = Box::pin(state.member_channels_set_ungated(
                 loading_peer.clone(),
                 held_read(peer_released, channels.clone()),
             ));
             let (release_neighbor, neighbor_released) = tokio::sync::oneshot::channel();
-            let mut other_community = Box::pin(state.member_channels_set(
+            let mut other_community = Box::pin(state.member_channels_set_ungated(
                 loading_neighbor.clone(),
                 held_read(neighbor_released, channels.clone()),
             ));
@@ -129,9 +130,11 @@ async fn check_routes(replacement: Replacement) {
             assert!(futures_util::poll!(other_community.as_mut()).is_pending());
 
             let (release_old, old_released) = tokio::sync::oneshot::channel();
-            let mut old = Box::pin(
-                state.member_channels_set(key.clone(), held_read(old_released, stale.clone())),
-            );
+            let mut old =
+                Box::pin(state.member_channels_set_ungated(
+                    key.clone(),
+                    held_read(old_released, stale.clone()),
+                ));
             assert!(futures_util::poll!(old.as_mut()).is_pending());
             route.apply(&state, community, stream, &reader);
             assert_eq!(cached(&state, &key), None, "{context}");
@@ -148,15 +151,17 @@ async fn check_routes(replacement: Replacement) {
 
             if matches!(replacement, Replacement::Completed) {
                 let answer = state
-                    .member_channels_set(key.clone(), async { Ok(read_now(fresh.clone())) })
+                    .member_channels_set_ungated(key.clone(), async { Ok(read_now(fresh.clone())) })
                     .await
                     .unwrap();
                 assert_eq!(*answer, *fresh, "{context}");
             }
             let (release_new, new_released) = tokio::sync::oneshot::channel();
-            let mut new = Box::pin(
-                state.member_channels_set(key.clone(), held_read(new_released, fresh.clone())),
-            );
+            let mut new =
+                Box::pin(state.member_channels_set_ungated(
+                    key.clone(),
+                    held_read(new_released, fresh.clone()),
+                ));
             if matches!(replacement, Replacement::Reading) {
                 assert!(futures_util::poll!(new.as_mut()).is_pending());
                 assert!(state.member_channels_loads.is_loading(&key), "{context}");
@@ -187,7 +192,9 @@ async fn check_routes(replacement: Replacement) {
                 "{context}: new snapshot is cached"
             );
             let hit = state
-                .member_channels_set(key.clone(), async { panic!("a fresh hit must not read") })
+                .member_channels_set_ungated(key.clone(), async {
+                    panic!("a fresh hit must not read")
+                })
                 .await
                 .unwrap();
             assert_eq!(*hit, *fresh, "{context}");

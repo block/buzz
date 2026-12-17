@@ -291,3 +291,70 @@ async fn a_creator_who_is_the_authority_keeps_reading() {
     f.store_list(&made, false).await;
     assert!(f.agree(&made, &creator).await);
 }
+
+/// The member-channel read carries the reader's metadata grants in the same
+/// statement as its memberships, apart from them: a grant is in neither
+/// channel set, so it never widens the reader's channels. The grants it lists
+/// are the set `group_metadata_channels` lists, and
+/// `get_named_access` answers the same rule for the channels it is asked about.
+/// Mutation: push the grant rows into `implicit` → the authority's channel set
+/// holds a channel it is no member of (RED); leave the creator's arm out of
+/// the member read's grants → the creator's grants are empty (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_member_read_carries_the_grants_apart_from_the_memberships() {
+    let f = Fixture::new().await;
+    let sealed = f.make(ChannelVisibility::Private, true).await;
+    let ordinary = f.make(ChannelVisibility::Private, false).await;
+    let authority = sealed.authority.as_ref().expect("an authority channel");
+
+    for (who, name) in [(authority, "authority"), (&sealed.creator, "creator")] {
+        let read =
+            f.db.get_member_channels_read_at(Scope::User(f.community, who.public_key()))
+                .await
+                .expect("member read")
+                .value;
+        assert_eq!(read.metadata_grants, vec![sealed.channel], "{name}");
+        assert!(
+            !read.implicit.contains(&sealed.channel)
+                && !read.named_only.iter().any(|(id, _)| *id == sealed.channel),
+            "{name}: a grant is in neither channel set"
+        );
+        assert_eq!(read.metadata_grants, f.set(who).await, "{name}: one rule");
+        // The named access lookup answers the same rule for the channels it is
+        // asked about, in the same statement as the readable channels, and
+        // adds nothing to those.
+        let named = |channels: Vec<Uuid>| {
+            let who = who.public_key();
+            let (db, community) = (&f.db, f.community);
+            async move {
+                db.get_named_access(Scope::User(community, who), &channels)
+                    .await
+                    .expect("named access")
+            }
+        };
+        let access = named(vec![sealed.channel, ordinary.channel]).await;
+        assert_eq!(
+            access.metadata_grants,
+            vec![sealed.channel],
+            "{name}: only the named channel it is granted"
+        );
+        assert!(
+            access.channels.iter().all(|c| c.id != sealed.channel),
+            "{name}: a grant is no readable channel"
+        );
+        assert!(named(vec![ordinary.channel])
+            .await
+            .metadata_grants
+            .is_empty());
+        assert!(named(Vec::new()).await.metadata_grants.is_empty());
+    }
+    // An ordinary channel's creator is an owner: a member, with no grant.
+    let read =
+        f.db.get_member_channels_read_at(Scope::User(f.community, ordinary.creator.public_key()))
+            .await
+            .expect("member read")
+            .value;
+    assert_eq!(read.implicit, vec![ordinary.channel]);
+    assert!(read.metadata_grants.is_empty());
+}

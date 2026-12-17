@@ -1,6 +1,5 @@
 //! NIP-45 COUNT handler — aggregate queries with channel access enforcement.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use nostr::Filter;
@@ -132,22 +131,10 @@ pub async fn handle_count(
 
     // The metadata this reader may read without the channel (NIP-MA), looked
     // up once when any filter counts kind:39000.
-    let group_metadata_channels = match super::req::resolve_group_metadata_channels(
-        &state,
-        conn.tenant.community(),
-        &pubkey_bytes,
-        filters.iter(),
-    )
-    .await
-    {
-        Ok(channels) => super::req::within_token_scope(channels, token_channel_ids.as_deref()),
-        Err(e) => {
-            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Group metadata lookup failed");
-            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
-            access.error("database_error");
-            return;
-        }
-    };
+    let group_metadata_channels = super::req::within_token_scope(
+        super::req::resolve_group_metadata_channels(filters.iter(), &cached_access, &named_only),
+        token_channel_ids.as_deref(),
+    );
 
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
@@ -252,15 +239,18 @@ pub async fn handle_count(
                 &accessible_channels,
                 &named_only,
             );
-            let scope: HashSet<_> = filter_scope.iter().collect();
             // A channel whose kind:39000 this reader may read without reading
-            // the channel (NIP-MA) is authorized for that kind only.
+            // the channel (NIP-MA) is authorized for that kind only. The
+            // requested names are indexed (the short side) and the filter's
+            // scope scanned once, not hashed whole.
             let reads_metadata = super::req::filter_reads_group_metadata(filter);
+            let in_scope =
+                buzz_db::grant_set::names_found_in(&requested_channels, [filter_scope.as_ref()]);
             let authorized_requested: Vec<_> = requested_channels
                 .iter()
                 .copied()
                 .filter(|channel_id| {
-                    scope.contains(channel_id)
+                    in_scope.contains(channel_id)
                         || (reads_metadata && group_metadata_channels.contains(channel_id))
                 })
                 .collect();
@@ -368,9 +358,7 @@ pub async fn handle_count(
                 filter,
                 &accessible_channels,
                 &named_only,
-            )
-            .into_owned();
-            query.channel_ids = Some(filter_scope.clone());
+            );
             super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
@@ -380,6 +368,10 @@ pub async fn handle_count(
                 &group_metadata_channels,
                 &filter_scope,
             );
+            // The readable list is the query's own: moved in (a copy only when
+            // the scope was borrowed, once), after the grants were narrowed
+            // from it by reference.
+            query.channel_ids = Some(filter_scope.into_owned());
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

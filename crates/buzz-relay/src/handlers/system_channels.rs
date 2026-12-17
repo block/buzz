@@ -54,9 +54,68 @@ pub(crate) struct NamedOnlyChannels {
     /// itself must still advertise the group: one written after it stopped
     /// being mentionable is left out by the same query.
     token_metadata_groups: Vec<Uuid>,
+    /// What the named lookup found of the channels it was asked about, beside
+    /// the readable ones: the grants to read a kind of a channel without
+    /// reading it (NIP-MA). See [`NamedGrants`].
+    grants: NamedGrants,
+}
+
+/// The grants the named access lookup
+/// ([`buzz_db::channel_members::get_named_access`]) found among the channels a
+/// request names outside its cached access, which a cached grant cannot answer
+/// for: it may predate a channel created, or a handoff made, on another pod.
+/// They come from the same statement as the readable named-only channels, so a
+/// reader that names nothing outside its access looks nothing up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NamedGrants {
+    /// The channels the lookup was asked about.
+    looked_up: Vec<Uuid>,
+    /// Those whose kind:39000 the reader may read without the channel.
+    metadata: Vec<Uuid>,
+}
+
+impl NamedGrants {
+    /// The reader's metadata grants for a request: `cached` (from its member
+    /// read) for every channel the lookup was not asked about, and the
+    /// lookup's own answer for those it was.
+    pub(crate) fn metadata_with(&self, cached: &[Uuid]) -> Vec<Uuid> {
+        // A reader with no cached grant has only the lookup's own.
+        if cached.is_empty() {
+            return self.metadata.clone();
+        }
+        // A set, not a scan of the lookup's names per cached grant: a reader
+        // may hold thousands of grants.
+        let looked_up: HashSet<&Uuid> = self.looked_up.iter().collect();
+        let mut grants: Vec<Uuid> = cached
+            .iter()
+            .copied()
+            .filter(|channel| !looked_up.contains(channel))
+            .collect();
+        grants.extend(&self.metadata);
+        grants
+    }
 }
 
 impl NamedOnlyChannels {
+    /// From [`buzz_db::channel_members::get_named_access`], which looked up
+    /// `named`: the readable channels, and the grants among `named`.
+    pub(crate) fn from_access(
+        access: &buzz_db::channel_members::NamedAccess,
+        named: &[Uuid],
+    ) -> Self {
+        let mut channels = Self::from_readable(&access.channels);
+        channels.grants = NamedGrants {
+            looked_up: named.to_vec(),
+            metadata: access.metadata_grants.clone(),
+        };
+        channels
+    }
+
+    /// The grants the named lookup found, if it ran.
+    pub(crate) fn grants(&self) -> &NamedGrants {
+        &self.grants
+    }
+
     /// From `(id, channel_type)` rows of non-legacy channels. A repeated
     /// channel is kept once.
     pub(crate) fn from_typed<S: AsRef<str>>(rows: impl IntoIterator<Item = (Uuid, S)>) -> Self {
@@ -163,18 +222,20 @@ pub(crate) fn filter_is_group_state_only(filter: &Filter) -> bool {
 /// Channel IDs that `filter` names: its `#h` values, and its `#d` values when
 /// the filter asks only for group-state kinds. Malformed values are skipped.
 pub(crate) fn named_channels(filter: &Filter) -> impl Iterator<Item = Uuid> + '_ {
-    let h = filter
-        .generic_tags
-        .get(&SingleLetterTag::lowercase(Alphabet::H));
-    let d = filter_is_group_state_only(filter)
+    h_named_channels(filter).chain(d_named_channels(filter))
+}
+
+/// Channel IDs that `filter` names with `#d`, when it asks only for group-state
+/// kinds (a `#d` of another kind is no channel). Malformed values are skipped.
+pub(crate) fn d_named_channels(filter: &Filter) -> impl Iterator<Item = Uuid> + '_ {
+    filter_is_group_state_only(filter)
         .then(|| {
             filter
                 .generic_tags
                 .get(&SingleLetterTag::lowercase(Alphabet::D))
         })
-        .flatten();
-    h.into_iter()
-        .chain(d)
+        .flatten()
+        .into_iter()
         .flatten()
         .filter_map(|value| value.parse::<Uuid>().ok())
 }
@@ -416,27 +477,32 @@ pub(crate) fn filter_live_scope(
     implicit: &[Uuid],
     named_only: &NamedOnlyChannels,
     names: LiveNames,
-    metadata_channels: &[Uuid],
+    metadata_channels: &buzz_db::GrantSet,
 ) -> SubscriptionScope {
-    let mut readable: HashSet<Uuid> = filter_channel_scope(filter, implicit, named_only)
-        .iter()
-        .copied()
-        .collect();
-    if super::req::filter_reads_group_metadata(filter) {
-        readable.extend(metadata_channels);
-    }
     let named: Vec<Uuid> = match names {
         LiveNames::All => named_channels(filter).collect(),
         LiveNames::HOnly => h_named_channels(filter).collect(),
     };
+    // The named channels the reader may read: found in its channel scope by
+    // indexing the names (the short side) and scanning the scope once, or
+    // granted the kind:39000 the filter reads. A filter that names nothing
+    // allocates nothing.
+    let in_scope = if named.is_empty() {
+        HashSet::new()
+    } else {
+        buzz_db::grant_set::names_found_in(
+            &named,
+            [filter_channel_scope(filter, implicit, named_only).as_ref()],
+        )
+    };
+    let reads_metadata = super::req::filter_reads_group_metadata(filter);
     // A scoped token's read of a mentionable group outside its channels is
     // historical only: the group may stop being mentionable while the
     // subscription is open.
-    let scope = SubscriptionScope::channels(
-        named
-            .into_iter()
-            .filter(|id| readable.contains(id) && !named_only.token_metadata_groups.contains(id)),
-    );
+    let scope = SubscriptionScope::channels(named.into_iter().filter(|id| {
+        (in_scope.contains(id) || (reads_metadata && metadata_channels.contains(id)))
+            && !named_only.token_metadata_groups.contains(id)
+    }));
     if filter
         .generic_tags
         .contains_key(&SingleLetterTag::lowercase(Alphabet::H))
@@ -493,15 +559,22 @@ pub(crate) async fn readable_named_only_channels_for_filters(
         )
     } else {
         metrics::counter!("buzz_named_only_channel_reads_total", "source" => "db").increment(1);
-        NamedOnlyChannels::from_readable(
-            &state
-                .db
-                .get_readable_named_only_channels(
-                    crate::state::user_scope(community, pubkey)?,
-                    &named,
-                )
-                .await?,
-        )
+        let scope = crate::state::user_scope(community, pubkey)?;
+        if filters.iter().any(super::req::filter_reads_group_metadata) {
+            // The grants to read a kind of a named channel without the channel
+            // (NIP-MA) come from this same lookup, not a second query after it.
+            NamedOnlyChannels::from_access(&state.db.get_named_access(scope, &named).await?, &named)
+        } else {
+            // No filter reads what a grant opens, so none is looked up: paging
+            // a channel the reader is no member of (an unlisted open one) asks
+            // the writer for the channel alone.
+            NamedOnlyChannels::from_readable(
+                &state
+                    .db
+                    .get_readable_named_only_channels(scope, &named)
+                    .await?,
+            )
+        }
     };
     if let Some(allowed) = token_channel_ids {
         // A scoped token may still find mentionable groups to mention, as it
@@ -595,6 +668,111 @@ mod tests {
         NamedOnlyChannels::from_typed(ids.iter().map(|id| (*id, channel_type.to_owned())))
     }
 
+    /// Merging a reader's cached grants with the lookup's is linear in both:
+    /// 50,000 cached grants against 50,000 looked-up names finish in a bound
+    /// that quadratic scanning (2.5 billion comparisons) cannot meet.
+    /// Mutation: filter with `looked_up.contains` on the list again → RED.
+    #[test]
+    fn merging_many_grants_is_not_quadratic() {
+        let many = 50_000;
+        let cached: Vec<Uuid> = (0..many).map(|_| Uuid::new_v4()).collect();
+        let looked_up: Vec<Uuid> = (0..many).map(|_| Uuid::new_v4()).collect();
+        let grants = NamedGrants {
+            looked_up: looked_up.clone(),
+            metadata: vec![looked_up[0]],
+        };
+        let started = std::time::Instant::now();
+        let merged = grants.metadata_with(&cached);
+        assert_eq!(merged.len(), many + 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The grants of the channels the named lookup was asked about are its own
+    /// answer, and every other channel keeps the reader's cached grant: a
+    /// channel created on another pod is found though the cache misses it, and
+    /// a grant the lookup no longer finds (a handoff elsewhere) is dropped,
+    /// while a request that looked nothing up uses the cache as it is.
+    /// Mutation: keep a cached grant for a channel the lookup was asked about →
+    /// the revoked grant is still read (RED); drop the lookup's answer → the
+    /// new channel is missed (RED).
+    #[test]
+    fn the_named_lookup_owns_the_grants_of_the_names_it_looked_up() {
+        let (cached_only, revoked, created, other) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let cached = [cached_only, revoked];
+        // No lookup ran: the cache as it is.
+        assert_eq!(
+            NamedOnlyChannels::default().grants().metadata_with(&cached),
+            cached.to_vec()
+        );
+        // A lookup of `revoked`, `created` and `other` found only `created`.
+        let access = buzz_db::channel_members::NamedAccess {
+            channels: Vec::new(),
+            metadata_grants: vec![created],
+        };
+        let named = [revoked, created, other];
+        let found = NamedOnlyChannels::from_access(&access, &named);
+        let mut grants = found.grants().metadata_with(&cached);
+        grants.sort();
+        let mut expected = vec![cached_only, created];
+        expected.sort();
+        assert_eq!(grants, expected);
+        // A reader with no cached grant has the lookup's own.
+        assert_eq!(found.grants().metadata_with(&[]), vec![created]);
+    }
+
+    /// A request whose names the reader's cached access answers makes no named
+    /// lookup, so no grant is looked up either; one that names a channel
+    /// outside it makes the lookup, which is the one read there is, and its
+    /// failure is that lookup's. The database is unreachable, so any read
+    /// fails: a filter naming only a readable channel succeeds, and one naming
+    /// a stale channel besides closes with the lookup's error, as it did before
+    /// grants (the readable channel does not save it).
+    /// Mutation: look the names up whatever the cache answers → the first case
+    /// fails (RED).
+    #[tokio::test]
+    async fn only_a_name_the_cache_cannot_answer_reads_the_database() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://buzz@127.0.0.1:1/buzz",
+        )
+        .await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let (readable, stale) = (Uuid::new_v4(), Uuid::new_v4());
+        let reader = Keys::generate().public_key().to_bytes().to_vec();
+        let read = |names: &[Uuid]| {
+            let filters = [filter(serde_json::json!({
+                "kinds": [39000],
+                "#d": names.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            }))];
+            let (state, reader) = (state.clone(), reader.clone());
+            async move {
+                readable_named_only_channels_for_filters(
+                    &state,
+                    community,
+                    &reader,
+                    &filters,
+                    &[readable],
+                    &crate::state::ChannelAccess::default(),
+                    None,
+                )
+                .await
+            }
+        };
+        assert!(read(&[readable]).await.is_ok(), "the cache answers");
+        assert!(
+            read(&[readable, stale]).await.is_err(),
+            "a stale name is looked up, and a failed lookup fails the read"
+        );
+    }
+
     #[test]
     fn named_system_channel_widens_only_its_own_filter() {
         let open = Uuid::new_v4();
@@ -659,12 +837,24 @@ mod tests {
         let readable = of_type("system", &[]);
         let by_d = filter(serde_json::json!({"kinds": [39000], "#d": [open.to_string()]}));
         assert_eq!(
-            filter_live_scope(&by_d, &[open], &readable, LiveNames::HOnly, &[]),
+            filter_live_scope(
+                &by_d,
+                &[open],
+                &readable,
+                LiveNames::HOnly,
+                &buzz_db::GrantSet::new()
+            ),
             SubscriptionScope::global()
         );
         let by_h = filter(serde_json::json!({"kinds": [9], "#h": [open.to_string()]}));
         assert_eq!(
-            filter_live_scope(&by_h, &[open], &readable, LiveNames::HOnly, &[]),
+            filter_live_scope(
+                &by_h,
+                &[open],
+                &readable,
+                LiveNames::HOnly,
+                &buzz_db::GrantSet::new()
+            ),
             SubscriptionScope::channels([open])
         );
     }
@@ -676,8 +866,15 @@ mod tests {
         let system = Uuid::new_v4();
         let implicit = vec![open];
         let readable = of_type("system", &[system]);
-        let live =
-            |json| filter_live_scope(&filter(json), &implicit, &readable, LiveNames::All, &[]);
+        let live = |json| {
+            filter_live_scope(
+                &filter(json),
+                &implicit,
+                &readable,
+                LiveNames::All,
+                &buzz_db::GrantSet::new(),
+            )
+        };
 
         // #h: own readable channels, no global topic.
         assert_eq!(
@@ -915,7 +1112,13 @@ mod tests {
                 reads,
                 "{f}"
             );
-            let live = filter_live_scope(&filter, &implicit, &named_only, LiveNames::All, &[]);
+            let live = filter_live_scope(
+                &filter,
+                &implicit,
+                &named_only,
+                LiveNames::All,
+                &buzz_db::GrantSet::new(),
+            );
             assert!(!live.channel_ids().contains(&group), "{f}");
         }
     }
@@ -970,6 +1173,7 @@ mod tests {
                     (member_system, "system".to_owned()),
                     (listed_system, "system".to_owned()),
                 ],
+                ..Default::default()
             },
         );
         state.open_channels_cache.insert(
