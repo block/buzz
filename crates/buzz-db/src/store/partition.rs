@@ -28,13 +28,12 @@ pub use gin_pending_lists::{
 
 pub use gin_tuning::{
     GinIndexTuneLeaf, GinIndexTuneOptions, GinIndexTuneReport, GinIndexTuning,
-    DEFAULT_RECOMMENDED_GIN_PENDING_LIST_LIMIT_KB, EVENTS_TAGS_GIN_INDEX_NAME,
-    MAX_GIN_PENDING_LIST_LIMIT_KB, MIN_GIN_PENDING_LIST_LIMIT_KB,
+    EVENTS_TAGS_GIN_INDEX_NAME, MAX_GIN_PENDING_LIST_LIMIT_KB, MIN_GIN_PENDING_LIST_LIMIT_KB,
 };
 
 pub use maintenance::{
-    maintain_partitions, maintain_partitions_with_gin_tuning, PartitionMaintenanceOutcome,
-    PartitionMaintenancePolicy, PARTITION_MANAGER_MONTHS_AHEAD,
+    maintain_partitions, PartitionMaintenanceOutcome, PartitionMaintenancePolicy,
+    PARTITION_MANAGER_MONTHS_AHEAD,
 };
 
 /// Tables that may be partition-managed. The allowlist prevents DDL injection.
@@ -633,18 +632,6 @@ impl Db {
         policy: PartitionMaintenancePolicy,
     ) -> Result<PartitionAudit> {
         maintain_partitions(&self.pool, months_ahead, policy).await
-    }
-
-    /// Issues bounded partition DDL and applies explicit GIN storage-parameter
-    /// tuning to newly created `idx_events_tags_gin` partition leaves.
-    #[datastore_span(name = "maintain_partitions_with_gin_tuning", system = "postgresql")]
-    pub async fn maintain_partitions_with_gin_tuning(
-        &self,
-        months_ahead: u32,
-        policy: PartitionMaintenancePolicy,
-        gin_tags_tuning: Option<GinIndexTuning>,
-    ) -> Result<PartitionAudit> {
-        maintain_partitions_with_gin_tuning(&self.pool, months_ahead, policy, gin_tags_tuning).await
     }
 }
 

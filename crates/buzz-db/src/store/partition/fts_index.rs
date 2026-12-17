@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use buzz_datastore_tracing::datastore_span;
 use serde::Serialize;
@@ -21,6 +21,7 @@ const MAX_LOCK_TIMEOUT_SECS: u64 = 30;
 const MIN_STATEMENT_TIMEOUT_SECS: u64 = 1;
 const MAX_RETIRE_STATEMENT_TIMEOUT_SECS: u64 = 300;
 const MAX_RESTORE_STATEMENT_TIMEOUT_SECS: u64 = 3600;
+const MAX_RETIRE_OUTBOX_LAG: Duration = Duration::from_secs(60);
 
 /// Status of one physical leaf index belonging to `idx_events_search_tsv`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -184,8 +185,10 @@ impl Db {
     ///
     /// When `opts.skip_opensearch_check` is false, this verifies that:
     /// 1. the `search_outbox` is enabled and maintained,
-    /// 2. an `active` OpenSearch generation exists and its index is created, and
-    /// 3. `search_backfill` has zero remaining communities for that generation.
+    /// 2. an `active` OpenSearch generation exists and its index is created,
+    /// 3. `search_backfill` has zero remaining communities for that generation, and
+    /// 4. `search_outbox` has zero queued or parked rows for that generation and
+    ///    bounded live outbox lag.
     ///
     /// Partitioned indexes are dropped inside a single short transaction with
     /// bounded `lock_timeout` and the partition-maintenance advisory lock;
@@ -343,6 +346,14 @@ impl Db {
                 });
             }
             let leaf_started = Instant::now();
+            if before.parent_present {
+                self.drop_standalone_index_concurrently(
+                    &schema_name,
+                    opts.lock_timeout_secs,
+                    opts.statement_timeout_secs,
+                )
+                .await?;
+            }
             self.create_index_concurrently(
                 &schema_name,
                 EVENTS_FTS_INDEX_NAME,
@@ -354,6 +365,11 @@ impl Db {
             leaves[0].action = "built_and_attached".to_string();
             leaves[0].duration_ms = elapsed_ms(leaf_started);
             let after = self.postgres_fts_index_status().await?;
+            if !after.is_ready() {
+                return Err(DbError::InvalidData(format!(
+                    "{EVENTS_FTS_INDEX_NAME} is not valid after restore attempt"
+                )));
+            }
             return Ok(RestorePostgresFtsReport {
                 dry_run: false,
                 already_present: false,
@@ -535,6 +551,33 @@ impl Db {
                 active.generation
             )));
         }
+        let readiness = self
+            .search_outbox_store()
+            .promote_readiness(active.generation)
+            .await?;
+        if readiness.building_queued > 0 {
+            return Err(DbError::InvalidData(format!(
+                "refusing to retire idx_events_search_tsv: active OpenSearch generation {} \
+                 still has {} unparked outbox rows",
+                active.generation, readiness.building_queued
+            )));
+        }
+        if readiness.building_parked > 0 {
+            return Err(DbError::InvalidData(format!(
+                "refusing to retire idx_events_search_tsv: active OpenSearch generation {} \
+                 has {} parked outbox rows",
+                active.generation, readiness.building_parked
+            )));
+        }
+        if let Some(lag) = readiness.oldest_null_lag {
+            if lag > MAX_RETIRE_OUTBOX_LAG {
+                return Err(DbError::InvalidData(format!(
+                    "refusing to retire idx_events_search_tsv: live outbox lag is {}s (limit {}s)",
+                    lag.as_secs(),
+                    MAX_RETIRE_OUTBOX_LAG.as_secs()
+                )));
+            }
+        }
         Ok(active.generation)
     }
 
@@ -650,6 +693,7 @@ impl Db {
         statement_timeout_secs: u64,
     ) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
+        conn.close_on_drop();
         let lock_timeout = format!("{lock_timeout_secs}s");
         let stmt_timeout = format!("{statement_timeout_secs}s");
         sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
@@ -660,11 +704,7 @@ impl Db {
             .bind(&stmt_timeout)
             .execute(&mut *conn)
             .await?;
-        let outcome = execute_fts_ddl(&mut conn, sql).await;
-        // Always close the connection on drop rather than returning modified
-        // session-level timeout GUCs to the shared pool.
-        conn.close_on_drop();
-        outcome
+        execute_fts_ddl(&mut conn, sql).await
     }
 
     async fn discover_events_partitions(&self) -> Result<(String, bool, Vec<String>)> {

@@ -30,10 +30,6 @@ pub const MIN_GIN_PENDING_LIST_LIMIT_KB: u32 = 64;
 /// Maximum operator-accepted value for `gin_pending_list_limit` (in KiB, 64 MiB).
 pub const MAX_GIN_PENDING_LIST_LIMIT_KB: u32 = 65_536;
 
-/// Recommended bounded pending-list limit (in KiB) for `idx_events_tags_gin`
-/// to prevent multi-second write stalls during bursty traffic.
-pub const DEFAULT_RECOMMENDED_GIN_PENDING_LIST_LIMIT_KB: u32 = 512;
-
 const MIN_LOCK_TIMEOUT_SECS: u64 = 1;
 const MAX_LOCK_TIMEOUT_SECS: u64 = 30;
 const MIN_STATEMENT_TIMEOUT_SECS: u64 = 1;
@@ -203,6 +199,22 @@ impl Db {
     /// without hiding earlier completed leaves.
     #[datastore_span(name = "tune_gin_index", system = "postgresql")]
     pub async fn tune_gin_index(&self, opts: GinIndexTuneOptions) -> Result<GinIndexTuneReport> {
+        self.tune_gin_index_with_cleaner(opts, |oid, lock_timeout, stmt_timeout| async move {
+            self.clean_gin_pending_list(oid, &lock_timeout, &stmt_timeout)
+                .await
+        })
+        .await
+    }
+
+    async fn tune_gin_index_with_cleaner<F, Fut>(
+        &self,
+        opts: GinIndexTuneOptions,
+        mut clean_pending_list: F,
+    ) -> Result<GinIndexTuneReport>
+    where
+        F: FnMut(Oid, String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+    {
         if !(MIN_LOCK_TIMEOUT_SECS..=MAX_LOCK_TIMEOUT_SECS).contains(&opts.lock_timeout_secs) {
             return Err(DbError::InvalidData(format!(
                 "lock_timeout_secs must be between {MIN_LOCK_TIMEOUT_SECS} and {MAX_LOCK_TIMEOUT_SECS}"
@@ -351,7 +363,7 @@ impl Db {
                     "ALTER INDEX {} {action}",
                     qualified_relation_name(&schema_name, &index_name)
                 );
-                let result: Result<(Vec<String>, u64)> = async {
+                let alter_result: Result<Vec<String>> = async {
                     let mut tx = self.pool.begin().await?;
                     sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
                         .bind(&lock_timeout)
@@ -362,19 +374,6 @@ impl Db {
                         .execute(&mut *tx)
                         .await?;
                     execute_gin_ddl(&mut tx, alter_sql).await?;
-                    let pages = if opts.clean_pending_lists {
-                        let cleaned: i64 = sqlx::query_scalar(
-                            "SELECT pg_catalog.gin_clean_pending_list($1::oid::regclass)",
-                        )
-                        .bind(oid)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        u64::try_from(cleaned).map_err(|_| {
-                            DbError::InvalidData("negative pending-page count".into())
-                        })?
-                    } else {
-                        0
-                    };
                     let after: Vec<String> = sqlx::query_scalar(
                         "SELECT COALESCE(reloptions, ARRAY[]::text[]) \
                          FROM pg_catalog.pg_class WHERE oid = $1::oid",
@@ -383,16 +382,33 @@ impl Db {
                     .fetch_one(&mut *tx)
                     .await?;
                     tx.commit().await?;
-                    Ok((after, pages))
+                    Ok(after)
                 }
                 .await;
 
-                match result {
-                    Ok((after, pages)) => {
+                match alter_result {
+                    Ok(after) => {
                         leaf.reloptions_after = after;
-                        leaf.pages_cleaned = pages;
                         report.indexes_updated += 1;
-                        report.total_pages_cleaned += pages;
+                        if opts.clean_pending_lists {
+                            match clean_pending_list(
+                                oid,
+                                lock_timeout.clone(),
+                                stmt_timeout.clone(),
+                            )
+                            .await
+                            {
+                                Ok(pages) => {
+                                    leaf.pages_cleaned = pages;
+                                    report.total_pages_cleaned += pages;
+                                }
+                                Err(error) => {
+                                    leaf.error = Some(format!(
+                                        "ALTER INDEX committed, but gin_clean_pending_list failed: {error}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     Err(error) => leaf.error = Some(error.to_string()),
                 }
@@ -403,6 +419,32 @@ impl Db {
         }
 
         Ok(report)
+    }
+
+    async fn clean_gin_pending_list(
+        &self,
+        oid: Oid,
+        lock_timeout: &str,
+        stmt_timeout: &str,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
+            .bind(lock_timeout)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, true)")
+            .bind(stmt_timeout)
+            .execute(&mut *tx)
+            .await?;
+        let cleaned: i64 =
+            sqlx::query_scalar("SELECT pg_catalog.gin_clean_pending_list($1::oid::regclass)")
+                .bind(oid)
+                .fetch_one(&mut *tx)
+                .await?;
+        let pages = u64::try_from(cleaned)
+            .map_err(|_| DbError::InvalidData("negative pending-page count".into()))?;
+        tx.commit().await?;
+        Ok(pages)
     }
 }
 

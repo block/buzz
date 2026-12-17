@@ -322,3 +322,200 @@ async fn restore_resumes_from_partial_on_only_parent_and_unattached_leaf() {
         .expect("events_p_past leaf report");
     assert_eq!(past.action, "attached_existing");
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn standalone_restore_drops_invalid_index_and_verifies_ready() {
+    let (db, _scratch) = migrated_db("fts_standalone_invalid").await;
+
+    sqlx::raw_sql(
+        "DROP TABLE events CASCADE; \
+         CREATE TABLE events (id bytea PRIMARY KEY, search_tsv tsvector);",
+    )
+    .execute(db.pool())
+    .await
+    .expect("create standalone events table");
+
+    let mut blocker = db.pool().begin().await.expect("begin blocker tx");
+    sqlx::query("INSERT INTO events (id, search_tsv) VALUES ($1, to_tsvector('simple', 'alpha'))")
+        .bind(vec![1_u8; 32])
+        .execute(&mut *blocker)
+        .await
+        .expect("hold uncommitted write on events");
+
+    let mut builder = db.pool().acquire().await.expect("acquire builder conn");
+    sqlx::query("SELECT pg_catalog.set_config('statement_timeout', '200ms', false)")
+        .execute(&mut *builder)
+        .await
+        .unwrap();
+    let failed = sqlx::query(
+        "CREATE INDEX CONCURRENTLY idx_events_search_tsv ON events USING GIN (search_tsv)",
+    )
+    .execute(&mut *builder)
+    .await;
+    builder.close_on_drop();
+    assert!(
+        failed.is_err(),
+        "expected concurrent build to time out while blocker holds snapshot"
+    );
+    blocker.rollback().await.unwrap();
+
+    let before = db.postgres_fts_index_status().await.unwrap();
+    assert!(before.parent_present, "{before:?}");
+    assert!(!before.parent_valid, "{before:?}");
+    assert_eq!(before.parent_kind.as_deref(), Some("standalone"));
+    assert!(!before.is_ready(), "{before:?}");
+
+    let restored = db
+        .restore_postgres_fts_index(RestorePostgresFtsOptions {
+            dry_run: false,
+            ..Default::default()
+        })
+        .await
+        .expect("standalone restore should drop invalid index and rebuild");
+    assert!(restored.restored);
+    assert!(restored.after.is_ready(), "{:?}", restored.after);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn retire_refuses_when_outbox_has_queued_parked_or_lagging_rows() {
+    let (db, _scratch) = migrated_db("fts_retire_outbox_guard").await;
+    let active_gen = setup_active_backfilled_opensearch(&db).await;
+
+    let community_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, 'fts-outbox.example')")
+        .bind(community_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO search_backfill (community_id, generation, completed_at) \
+         VALUES ($1, $2, NOW())",
+    )
+    .bind(community_id)
+    .bind(active_gen)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let event_id = vec![9_u8; 32];
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at, generation) \
+         VALUES ($1, $2, NOW(), $3)",
+    )
+    .bind(community_id)
+    .bind(&event_id)
+    .bind(active_gen)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let err = db
+        .retire_postgres_fts_index(RetirePostgresFtsOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must refuse while generation has unparked outbox rows");
+    assert!(
+        err.to_string().contains("unparked outbox rows"),
+        "unexpected error for queued outbox row: {err}"
+    );
+
+    sqlx::query(
+        "UPDATE search_outbox SET parked_at = NOW() \
+         WHERE community_id = $1 AND generation = $2",
+    )
+    .bind(community_id)
+    .bind(active_gen)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let err = db
+        .retire_postgres_fts_index(RetirePostgresFtsOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must refuse while generation has parked outbox rows");
+    assert!(
+        err.to_string().contains("parked outbox rows"),
+        "unexpected error for parked outbox row: {err}"
+    );
+
+    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
+        .bind(community_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at, generation, created_at) \
+         VALUES ($1, $2, NOW(), NULL, NOW() - INTERVAL '120 seconds')",
+    )
+    .bind(community_id)
+    .bind(&event_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let err = db
+        .retire_postgres_fts_index(RetirePostgresFtsOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("must refuse when live NULL-generation outbox lag exceeds limit");
+    assert!(
+        err.to_string().contains("live outbox lag"),
+        "unexpected error for lagging live outbox row: {err}"
+    );
+
+    sqlx::query("UPDATE search_outbox SET created_at = NOW() WHERE community_id = $1")
+        .bind(community_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let ok = db
+        .retire_postgres_fts_index(RetirePostgresFtsOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect("should allow dry run once outbox is drained and lag is bounded");
+    assert_eq!(ok.active_generation, Some(active_gen));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn run_concurrent_ddl_does_not_leak_mutated_timeouts_on_error() {
+    let (_db, scratch) = migrated_db("fts_ddl_timeout_leak").await;
+    let single_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(scratch.url())
+        .await
+        .expect("connect 1-connection pool");
+    let single_db = Db::from_pool(single_pool.clone());
+
+    let baseline_lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&single_pool)
+        .await
+        .unwrap();
+    assert_eq!(baseline_lock_timeout, "0");
+
+    let err = single_db
+        .run_concurrent_ddl("SELECT 1".into(), 7, u64::MAX)
+        .await
+        .expect_err("overflowing statement_timeout should fail second set_config");
+    assert!(!err.to_string().is_empty());
+
+    let after_lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&single_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_lock_timeout, baseline_lock_timeout,
+        "mutated session lock_timeout leaked back into pool after set_config error"
+    );
+}

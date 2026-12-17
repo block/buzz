@@ -207,7 +207,8 @@ async fn partition_maintenance_inherits_and_applies_gin_tuning_to_new_partitions
         fastupdate: Some(false),
         pending_list_limit_kb: Some(256),
     };
-    db2.maintain_partitions_with_gin_tuning(
+    crate::store::partition::maintenance::maintain_partitions_with_gin_tuning(
+        db2.pool(),
         PARTITION_MANAGER_MONTHS_AHEAD,
         PartitionMaintenancePolicy {
             create_enabled: true,
@@ -247,4 +248,90 @@ async fn partition_maintenance_inherits_and_applies_gin_tuning_to_new_partitions
             leaf.reloptions_before
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn tune_gin_index_commits_alter_before_cleaning_pending_list() {
+    let (db, _scratch) = migrated_db("gin_tune_commit_before_clean").await;
+    let observer_pool = db.pool().clone();
+
+    let report = db
+        .tune_gin_index_with_cleaner(
+            GinIndexTuneOptions {
+                dry_run: false,
+                partition: Some("events_p_past".into()),
+                fastupdate: Some(false),
+                clean_pending_lists: true,
+                ..Default::default()
+            },
+            move |oid, _lock_timeout, _stmt_timeout| {
+                let pool = observer_pool.clone();
+                async move {
+                    let relopts: Vec<String> = sqlx::query_scalar(
+                        "SELECT COALESCE(reloptions, ARRAY[]::text[]) \
+                         FROM pg_catalog.pg_class WHERE oid = $1::oid",
+                    )
+                    .bind(oid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    assert!(
+                        relopts.iter().any(|opt| opt == "fastupdate=off"),
+                        "ALTER INDEX reloptions must be committed and visible before cleanup starts: {relopts:?}"
+                    );
+
+                    let locks: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_catalog.pg_locks \
+                         WHERE relation = $1::oid AND mode = 'ShareUpdateExclusiveLock'",
+                    )
+                    .bind(oid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        locks, 0,
+                        "ShareUpdateExclusiveLock from ALTER INDEX must be released before cleanup"
+                    );
+
+                    Err(DbError::InvalidData("simulated cleanup failure".into()))
+                }
+            },
+        )
+        .await
+        .expect("tune_gin_index returns report even if cleanup fails");
+
+    assert_eq!(report.indexes_updated, 1, "{report:?}");
+    assert_eq!(report.total_pages_cleaned, 0, "{report:?}");
+    assert!(
+        report.indexes[0]
+            .reloptions_after
+            .iter()
+            .any(|opt| opt == "fastupdate=off"),
+        "{report:?}"
+    );
+    let err = report.indexes[0]
+        .error
+        .as_deref()
+        .expect("cleanup failure must be reported in leaf.error");
+    assert!(err.contains("ALTER INDEX committed"), "{err}");
+    assert!(err.contains("simulated cleanup failure"), "{err}");
+
+    let persisted: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(c.reloptions, ARRAY[]::text[]) \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+         JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+         JOIN pg_catalog.pg_am am ON am.oid = c.relam \
+         WHERE t.relname = 'events_p_past' \
+           AND am.amname = 'gin' \
+           AND c.relname LIKE '%tags%'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        persisted.iter().any(|opt| opt == "fastupdate=off"),
+        "ALTER INDEX must remain persisted after cleanup failure: {persisted:?}"
+    );
 }

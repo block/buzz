@@ -364,10 +364,8 @@ pub async fn maintain_partitions(
     maintain_partitions_at(pool, months_ahead, policy, Utc::now()).await
 }
 
-/// Audit and maintain partitions, explicitly applying `gin_tags_tuning` to newly
-/// created `idx_events_tags_gin` leaves when `Some` (in addition to inheriting
-/// uniform tuning from existing sibling leaves when `None`).
-pub async fn maintain_partitions_with_gin_tuning(
+#[cfg(test)]
+pub(super) async fn maintain_partitions_with_gin_tuning(
     pool: &PgPool,
     months_ahead: u32,
     policy: PartitionMaintenancePolicy,
