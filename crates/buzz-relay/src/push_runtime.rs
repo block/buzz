@@ -24,6 +24,9 @@ use crate::{
     state::AppState,
 };
 
+mod suppression;
+use suppression::{match_batch, wake_muted_since_match, JobMatch};
+
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
 // until expiry. Dropping HTTP cannot recall requests already accepted by the
 // gateway. Do not acknowledge, delete, or retry a job merely on cancellation.
@@ -131,41 +134,50 @@ async fn matcher_loop(state: &AppState) {
 /// exact (channel, lease author) membership pairs the jobs can consult, the
 /// batch's named-only channels (system channels and any type added later), its
 /// listed channels, where a mention reaches a non-member, the lease
-/// authors' `/buzz/v1` mutes and awake threads, empty unless
-/// `push_v1_mutes_enabled`, and whether agents-only messages are skipped
-/// (`push_skip_agents_only_enabled`).
+/// authors' `/buzz/v1` mutes and awake threads (empty unless
+/// `push_v1_mutes_enabled`; `None` until [`match_batch`] loads them for the
+/// leases whose filters matched, and when that load fails), and whether
+/// agents-only messages are skipped (`push_skip_agents_only_enabled`).
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
-    read_state: buzz_db::push::PushReadState,
+    read_state: Option<buzz_db::push::PushReadState>,
     skip_agents_only: bool,
 }
 
-impl MatchContext {
-    /// Why the message stays quiet for this lease author, if it does: it is
-    /// agents-only and that rule is on, or every scope it sits in is quiet for
-    /// them through `/buzz/v1`. A message that tags them always gets through,
-    /// as a mention gets through a mute in the activity list.
-    fn quiet_reason(
-        &self,
-        event: &buzz_core::StoredEvent,
-        author: &[u8],
-        author_hex: &str,
-    ) -> Option<&'static str> {
-        let reason =
-            if self.skip_agents_only && !buzz_core::attention::earns_attention(&event.event) {
-                "agents_only"
-            } else if self
-                .read_state
-                .quiet_for(event.channel_id, event.event.id.as_bytes(), author)
-            {
-                "v1_muted"
-            } else {
-                return None;
+/// What one job's match means for its batch: the metric result, the wakes to
+/// queue (the flush then settles the job), and whether the job goes back for
+/// another try. A failed match retries; a deferred verdict retries even after
+/// its other wakes are queued, so the reader it skipped is decided once their
+/// read state loads (see [`Settled::settle`] for how repeats are absorbed).
+#[derive(Debug)]
+struct JobOutcome {
+    result: &'static str,
+    wakes: Vec<buzz_db::push::WakeRequest>,
+    again: bool,
+}
+
+impl JobOutcome {
+    fn of(matched: anyhow::Result<JobMatch>) -> Self {
+        let Ok(JobMatch { wakes, deferred }) = matched else {
+            return Self {
+                result: "error",
+                wakes: Vec::new(),
+                again: true,
             };
-        (!mentions_reader(&event.event, author_hex)).then_some(reason)
+        };
+        let result = match (wakes.is_empty(), deferred) {
+            (false, _) => "matched",
+            (true, true) => "deferred",
+            (true, false) => "unmatched",
+        };
+        Self {
+            result,
+            wakes,
+            again: deferred,
+        }
     }
 }
 
@@ -208,53 +220,19 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
-    let read_state = load_read_state(state, batch, channels, &memberships).await?;
     Ok(MatchContext {
         leases,
         memberships,
         named_only,
         listed,
-        read_state,
+        read_state: (!state.config.push_v1_mutes_enabled).then(Default::default),
         skip_agents_only: state.config.push_skip_agents_only_enabled,
     })
 }
 
-/// The batch's `/buzz/v1` read state, empty unless `push_v1_mutes_enabled`.
-/// Only channel members' mutes are read: a non-member reaches a wake only by
-/// a mention, which a mute never holds back.
-async fn load_read_state(
-    state: &AppState,
-    batch: &buzz_db::push::ClaimedMatchBatch,
-    channels: Vec<uuid::Uuid>,
-    memberships: &HashSet<(uuid::Uuid, Vec<u8>)>,
-) -> anyhow::Result<buzz_db::push::PushReadState> {
-    if !state.config.push_v1_mutes_enabled {
-        return Ok(buzz_db::push::PushReadState::default());
-    }
-    let mut members: Vec<Vec<u8>> = memberships
-        .iter()
-        .map(|(_, author)| author.clone())
-        .collect();
-    members.sort_unstable();
-    members.dedup();
-    let event_ids: Vec<Vec<u8>> = batch
-        .jobs
-        .iter()
-        .map(|job| job.event.event.id.as_bytes().to_vec())
-        .collect();
-    Ok(state
-        .db
-        .push_read_state(
-            Scope::Channels(batch.community, channels),
-            &event_ids,
-            &members,
-        )
-        .await?)
-}
-
 async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
     let community = batch.community;
-    let context = match load_match_context(state, &batch).await {
+    let mut context = match load_match_context(state, &batch).await {
         Ok(context) => context,
         Err(e) => {
             // Shared context failed to load, so no job was evaluated: release
@@ -283,13 +261,13 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             return;
         }
     };
-    let mut completed = Vec::new();
-    let mut retry = Vec::new();
+    let mut settled = Settled::default();
     // Jobs whose wakes are pending the set-wise enqueue below: their
     // completion is decided by the flush, not by match evaluation.
     let mut pending = Vec::new();
     let mut wakes: Vec<buzz_db::push::WakeRequest> = Vec::new();
-    for job in &batch.jobs {
+    let results = match_batch(state, &batch, &mut context).await;
+    for (job, matched) in batch.jobs.iter().zip(results) {
         let match_queue_seconds = Utc::now()
             .signed_duration_since(job.event.received_at)
             .num_milliseconds()
@@ -297,28 +275,16 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             / 1_000.0;
         metrics::histogram!("buzz_push_match_queue_seconds").record(match_queue_seconds);
         let event_id = job.event.event.id.as_bytes().to_vec();
-        match match_job(job, &context) {
-            Ok(job_wakes) if job_wakes.is_empty() => {
-                metrics::counter!("buzz_push_match_jobs_total", "result" => "unmatched")
-                    .increment(1);
-                completed.push(event_id);
-            }
-            Ok(job_wakes) => {
-                metrics::counter!("buzz_push_match_jobs_total", "result" => "matched").increment(1);
-                pending.push((event_id, job.attempt));
-                wakes.extend(job_wakes);
-            }
-            Err(e) => {
-                metrics::counter!("buzz_push_match_jobs_total", "result" => "error").increment(1);
-                warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
-                if job.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS {
-                    // A poison event/lease must not retry forever or pin
-                    // delivered outbox retention through the rematch guard.
-                    completed.push(event_id);
-                } else {
-                    retry.push(event_id);
-                }
-            }
+        let matched = matched.inspect_err(|e| {
+            warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
+        });
+        let outcome = JobOutcome::of(matched);
+        metrics::counter!("buzz_push_match_jobs_total", "result" => outcome.result).increment(1);
+        if outcome.wakes.is_empty() {
+            settled.settle(event_id, job.attempt, outcome.again);
+        } else {
+            pending.push((event_id, job.attempt, outcome.again));
+            wakes.extend(outcome.wakes);
         }
     }
     // One transaction for every wake in the batch (T2b). InactiveLease and
@@ -339,23 +305,25 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
                 };
                 metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
             }
-            completed.extend(pending.into_iter().map(|(event_id, _)| event_id));
+            for (event_id, attempt, deferred) in pending {
+                settled.settle(event_id, attempt, deferred);
+            }
         }
         Err(e) => {
             metrics::counter!("buzz_push_wake_enqueue_errors_total").increment(1);
             warn!(%community, "push wake batch enqueue failed: {e}");
-            for (event_id, attempt) in pending {
-                if attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS {
-                    completed.push(event_id);
-                } else {
-                    retry.push(event_id);
-                }
+            for (event_id, attempt, _) in pending {
+                settled.settle(event_id, attempt, true);
             }
         }
     }
     if let Err(e) = state
         .db
-        .complete_push_match_batch(Scope::Community(community), batch.claim_id, &completed)
+        .complete_push_match_batch(
+            Scope::Community(community),
+            batch.claim_id,
+            &settled.completed,
+        )
         .await
     {
         warn!(%community, "push match batch completion failed: {e}");
@@ -365,7 +333,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         .retry_push_match_batch(
             Scope::Community(community),
             batch.claim_id,
-            &retry,
+            &settled.retry,
             Utc::now() + TimeDelta::seconds(2),
         )
         .await
@@ -374,8 +342,33 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     }
 }
 
-/// Pure match evaluation: no DB access. Returns the wake requests this job
-/// owes, which the caller flushes set-wise for the whole batch.
+/// The batch's jobs by where they go once settled: done, or back for
+/// another try.
+#[derive(Debug, Default)]
+struct Settled {
+    completed: Vec<Vec<u8>>,
+    retry: Vec<Vec<u8>>,
+}
+
+impl Settled {
+    /// Where a job goes once its wakes, if any, are queued: back for another
+    /// try when `again` (its match failed, was deferred, or its enqueue
+    /// failed) and attempts remain, otherwise done. A poison event or lease
+    /// must not retry forever or pin delivered outbox retention through the
+    /// rematch guard. A retried job's already-queued wakes are absorbed by the
+    /// outbox key `(community, endpoint, event)`, so a repeat reaches a phone
+    /// only if its push endpoint changed between tries.
+    fn settle(&mut self, event_id: Vec<u8>, attempt: i32, again: bool) {
+        if again && attempt < buzz_db::push::MAX_MATCH_ATTEMPTS {
+            self.retry.push(event_id);
+        } else {
+            self.completed.push(event_id);
+        }
+    }
+}
+
+/// The wake each lease whose filters match this job would get, before its
+/// author's own state is consulted. Pure: no DB access.
 fn match_job(
     job: &buzz_db::push::BatchedMatch,
     context: &MatchContext,
@@ -400,10 +393,6 @@ fn match_job(
             {
                 continue;
             }
-        }
-        if let Some(reason) = context.quiet_reason(&job.event, &lease.author, &author_hex) {
-            metrics::counter!("buzz_push_quiet_total", "reason" => reason).increment(1);
-            continue;
         }
         let Some(subscriptions) = readable_subscriptions(lease) else {
             continue;
@@ -553,37 +542,6 @@ async fn wake_authorized(
     };
     Ok(channel_authorizes_wake(state, wake, channel).await?
         && !wake_muted_since_match(state, wake, channel).await?)
-}
-
-/// Send-time counterpart of the matcher's mute rule, so a mute or unfollow
-/// set after the wake was queued still holds it back. Mute state changes no
-/// lease generation, so lease revalidation cannot catch it. A mention still
-/// gets through; a message no longer stored sends nothing.
-async fn wake_muted_since_match(
-    state: &AppState,
-    wake: &buzz_db::push::ClaimedWake,
-    channel: uuid::Uuid,
-) -> buzz_db::Result<bool> {
-    if !state.config.push_v1_mutes_enabled {
-        return Ok(false);
-    }
-    let read_state = state
-        .db
-        .push_read_state(
-            Scope::Channels(wake.community, vec![channel]),
-            std::slice::from_ref(&wake.event_id),
-            std::slice::from_ref(&wake.author),
-        )
-        .await?;
-    if !read_state.quiet_for(Some(channel), &wake.event_id, &wake.author) {
-        return Ok(false);
-    }
-    let author_hex = hex::encode(&wake.author);
-    Ok(!state
-        .db
-        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
-        .await?
-        .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
 }
 
 /// Send-time counterpart of the matcher's channel rule: the lease author is a
@@ -1118,7 +1076,7 @@ mod tests {
                 (future, "later-type".to_owned()),
             ]),
             listed: Default::default(),
-            read_state: Default::default(),
+            read_state: Some(Default::default()),
             skip_agents_only: false,
         };
         let job = |channel: Option<uuid::Uuid>| {
@@ -1213,7 +1171,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
-            read_state: Default::default(),
+            read_state: Some(Default::default()),
             skip_agents_only: false,
         };
         let relay = nostr::Keys::generate();
@@ -1264,7 +1222,7 @@ mod tests {
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
-                read_state: Default::default(),
+                read_state: Some(Default::default()),
                 skip_agents_only: false,
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
@@ -1288,11 +1246,6 @@ mod tests {
         assert_eq!(gated(&[&agent, &owner]), 0, "two mentions over the gate");
     }
 
-    /// A non-member's lease wakes only for a message that mentions them in a
-    /// listed channel. Mutations: drop the mention check → RED
-    /// (plain and someone-else messages wake); drop the listed check →
-    /// RED (private, unlisted or system mentions wake); count owner
-    /// attribution as a mention → RED.
     /// A lease this relay cannot read (here a subscription field it does not
     /// know, and a filter it cannot parse) is skipped on its own: the job
     /// still succeeds and every readable lease still wakes. Mutation: fail
@@ -1322,7 +1275,7 @@ mod tests {
             memberships: readers.iter().map(|keys| (channel, author(keys))).collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
-            read_state: Default::default(),
+            read_state: Some(Default::default()),
             skip_agents_only: false,
         };
         let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1341,70 +1294,11 @@ mod tests {
         assert_eq!(woken, vec![author(&readers[0])]);
     }
 
-    /// With `skip_agents_only`, an agents-only message wakes only a lease
-    /// author it tags; every other message, and every message with the rule
-    /// off, wakes as before. Mutations: drop the rule → RED (plain
-    /// agents-only wakes); drop its mention exemption → RED (tagged
-    /// agents-only stays quiet); apply it to every message → RED (plain
-    /// message stays quiet).
-    #[test]
-    fn agents_only_messages_wake_only_whom_they_tag() {
-        let reader = nostr::Keys::generate();
-        let channel = uuid::Uuid::new_v4();
-        let author = reader.public_key().to_bytes().to_vec();
-        let me = reader.public_key().to_hex();
-        let context = |skip_agents_only: bool| MatchContext {
-            leases: vec![buzz_db::push::MatchLease {
-                author: author.clone(),
-                installation_id: "phone".into(),
-                generation: 1,
-                subscriptions: serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
-                expires_at: Utc::now().timestamp() + 3600,
-            }],
-            memberships: [(channel, author.clone())].into_iter().collect(),
-            named_only: NamedOnlyChannels::default(),
-            listed: Default::default(),
-            read_state: Default::default(),
-            skip_agents_only,
-        };
-        let sender = nostr::Keys::generate();
-        let wakes = |skip: bool, tags: &[&[&str]]| {
-            let event = EventBuilder::new(Kind::Custom(9), "hi")
-                .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
-                .tags(
-                    tags.iter()
-                        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
-                )
-                .sign_with_keys(&sender)
-                .unwrap();
-            let job = buzz_db::push::BatchedMatch {
-                event: buzz_core::StoredEvent::new(event, Some(channel)),
-                attempt: 1,
-            };
-            !match_job(&job, &context(skip)).unwrap().is_empty()
-        };
-        let agents: &[&str] = &["audience", "agents"];
-        let mention: &[&str] = &["p", &me];
-        // (label, tags, wakes with the rule on)
-        let cases: [(&str, &[&[&str]], bool); 4] = [
-            ("plain", &[], true),
-            ("for everyone", &[&["audience", "details"]], true),
-            ("agents-only", &[agents], false),
-            ("agents-only, tags me", &[agents, mention], true),
-        ];
-        for skip in [true, false] {
-            let woken: Vec<(&str, bool)> = cases
-                .iter()
-                .map(|(label, tags, _)| (*label, wakes(skip, tags)))
-                .collect();
-            let expected: Vec<(&str, bool)> = cases
-                .iter()
-                .map(|(label, _, on)| (*label, *on || !skip))
-                .collect();
-            assert_eq!(woken, expected, "skip_agents_only={skip}");
-        }
-    }
-
+    /// A non-member's lease wakes only for a message that mentions them in a
+    /// listed channel. Mutations: drop the mention check → RED
+    /// (plain and someone-else messages wake); drop the listed check →
+    /// RED (private, unlisted or system mentions wake); count owner
+    /// attribution as a mention → RED.
     #[test]
     fn nonmember_wakes_only_when_mentioned_in_a_listed_channel() {
         let outsider = nostr::Keys::generate();
@@ -1426,7 +1320,7 @@ mod tests {
             memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
-            read_state: Default::default(),
+            read_state: Some(Default::default()),
             skip_agents_only: false,
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
@@ -1545,6 +1439,10 @@ mod delivery_postgres_tests;
 #[cfg(test)]
 #[path = "push_runtime/v1_mutes_postgres_tests.rs"]
 mod v1_mutes_postgres_tests;
+
+#[cfg(test)]
+#[path = "push_runtime/suppression_tests.rs"]
+mod suppression_tests;
 
 #[cfg(test)]
 mod shutdown_tests {

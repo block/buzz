@@ -462,8 +462,10 @@ clock skew, and messages with the identical stamp are read together.
 ### Push
 
 A phone's push lease (NIP-PL) says what may wake it. Two relay settings, both
-off by default, hold back more. A message that tags the lease's author with
-`p` always gets through both.
+off by default, hold back more. Both apply after a lease's filters match, from
+the lease author's own state, and never widen what a filter matches. A message
+that tags the lease's author with `p` (in any letter case, as the mention feed
+counts it) always gets through both, except an agents-only thread title.
 
 With `BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay skips a message where every
 scope it sits in is quiet for the lease's author through this API. It checks
@@ -476,22 +478,41 @@ between still holds it back:
 | a reply | its thread is `muted` or unfollowed, or the conversation is `muted` and the thread is not awake for them |
 | a reply broadcast to the channel | the conversation is `muted` and the thread is not awake for them |
 
-A mute of a conversation reaches the threads in it, unlike in the list. A
-thread there stays awake, and still wakes the person, if they follow it or
-were part of it within the last 30 days, by the list's own rule: they replied,
-or a reply that [earns attention](#what-earns-attention) answered their message
-or tagged them. A reply that answers them counts at once. Their own reply
-counts once the relay has recorded it, a moment after it is stored, so another
-reply in that moment can still go quiet. Following adds nothing a
-lease would not already wake. Messages outside a channel are unchanged. The
-setting reads only the state this API holds, so turn it on once phones keep
-their mutes and follows here; until then a phone's own lease filters keep
-doing what they do.
+A thread is awake in a muted conversation if they follow it or were part of it
+within the last 30 days, by the list's own rule: they replied, or a reply that
+[earns attention](#what-earns-attention) answered their message or tagged
+them. A reply that answers them counts at once. Their own reply counts once
+the relay has recorded it, a moment after it is stored, so another reply in
+that moment can still go quiet. Following adds nothing a lease would not
+already wake. Messages outside a channel are unchanged. If the relay cannot
+read this state when it matches, a message that tags the person still wakes
+them and the rest waits for a retry. A match is tried a bounded number of
+times, so if the state stays unreadable past the last try, the untagged pushes
+it held back are dropped.
+
+Push and the list differ here on purpose:
+
+- A conversation mute reaches its threads for push. In the list it does not.
+- A broadcast reply in an unmuted conversation still wakes the person though
+  its thread is muted, because it also sits in the conversation's timeline.
+- A tagged agents-only message wakes the person it tags. In the list it stays
+  quiet.
+
+The setting takes effect only while `BUZZ_V1_ENABLED` is on as well: the
+took-part times come from the activity writer, which runs only then. Turn it
+on only after every relay node runs with `BUZZ_V1_ENABLED` and the activity
+backfill has finished, once phones keep their mutes and follows here. On a
+rollback, turn it off before turning `BUZZ_V1_ENABLED` off.
 
 With `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED=true` the relay skips an agents-only
 message (`["audience","agents"]`) for every lease except those of the people it
-tags. This differs from the list, where such a message stays quiet even for
-someone it tags.
+tags. An agents-only thread title (NIP-TT) stays quiet even for the people it
+tags, as NIP-TT says it never notifies.
+
+Before turning either setting on, phones must show only the message that woke
+them. A wake carries no event id (NIP-PL), and a phone that answers one by
+showing the newest message its lease matches can show a newer skipped
+message and never show the one that woke it.
 
 ## Moving over from NIP-RS
 

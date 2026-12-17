@@ -105,45 +105,67 @@ async fn reply_places(
     .collect()
 }
 
-/// The `(channel, root_id)` scopes a batch's messages sit in: each channel's
-/// timeline (an empty `root_id`), and each reply's thread.
-fn batch_scopes(channels: &[Uuid], replies: &HashMap<Vec<u8>, ReplyPlace>) -> Vec<(Uuid, Vec<u8>)> {
-    let mut scopes: Vec<(Uuid, Vec<u8>)> = channels
+/// A lease author whose filters matched a message and whose wake depends on
+/// their read state: the message's channel, its id, and the author.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReadStateProbe {
+    /// The channel the message is in.
+    pub channel_id: Uuid,
+    /// The message's event id.
+    pub event_id: Vec<u8>,
+    /// The lease author.
+    pub actor: Vec<u8>,
+}
+
+/// Each `(channel, root_id, actor)` to read: a probe's channel timeline (an
+/// empty `root_id`) and, for a reply, its thread, for that probe's author
+/// only. Each is one primary-key lookup.
+fn probe_scopes(
+    probes: &[ReadStateProbe],
+    replies: &HashMap<Vec<u8>, ReplyPlace>,
+) -> (Vec<Uuid>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut scopes: Vec<(Uuid, Vec<u8>, Vec<u8>)> = probes
         .iter()
-        .map(|channel| (*channel, Vec::new()))
-        .chain(
-            replies
-                .values()
-                .map(|place| (place.channel_id, place.root_id.clone())),
-        )
+        .flat_map(|probe| {
+            let thread = replies
+                .get(&probe.event_id)
+                .map(|place| (place.channel_id, place.root_id.clone(), probe.actor.clone()));
+            std::iter::once((probe.channel_id, Vec::new(), probe.actor.clone())).chain(thread)
+        })
         .collect();
     scopes.sort_unstable();
     scopes.dedup();
-    scopes
+    let mut columns = (Vec::new(), Vec::new(), Vec::new());
+    for (channel, root, actor) in scopes {
+        columns.0.push(channel);
+        columns.1.push(root);
+        columns.2.push(actor);
+    }
+    columns
 }
 
-/// The rows `actors` hold on exactly the given `(channel, root_id)` scopes
-/// that are muted, or keep a thread awake (followed, or taken part in within
-/// the activity list's horizon), as `((channel, actor, root_id), awake)`. A
-/// taken-part row is read only where its actor muted the channel, the one
+/// The rows the probes' authors hold on exactly their probes' scopes that are
+/// muted, or keep a thread awake (followed, or taken part in within the
+/// activity list's horizon), as `((channel, actor, root_id), awake)`, in the
+/// scope's channels only. A taken-part row is read only where its actor muted the channel, the one
 /// place it matters, so busy unmuted threads add no rows. The activity writer
 /// records a person's own reply a moment after it commits, so another reply
 /// matched in that moment does not see it yet; a reply answering them does
 /// not wait on that (see [`ReplyPlace::answers`]).
 async fn scope_states(
     connection: &mut sqlx::PgConnection,
-    community: CommunityId,
-    actors: &[Vec<u8>],
-    scopes: &[(Uuid, Vec<u8>)],
+    scope: &Scope,
+    scopes: (Vec<Uuid>, Vec<Vec<u8>>, Vec<Vec<u8>>),
 ) -> Result<Vec<((Uuid, Vec<u8>, Vec<u8>), bool)>> {
-    let (channels, roots): (Vec<Uuid>, Vec<Vec<u8>>) = scopes.iter().cloned().unzip();
+    let (community, allowed) = scope.channels_key()?;
+    let (channels, roots, actors) = scopes;
     sqlx::query(
         "SELECT f.channel_id, f.actor, f.root_id, f.state <> 'muted' AS awake \
-         FROM personal_read_frontiers f \
-         JOIN UNNEST($3::uuid[], $4::bytea[]) AS s(channel_id, root_id) \
-           ON f.channel_id = s.channel_id AND f.root_id = s.root_id \
-         WHERE f.community_id = $1 AND f.actor = ANY($2) \
-           AND (f.state IN ('muted', 'followed') \
+         FROM UNNEST($2::uuid[], $3::bytea[], $4::bytea[]) AS s(channel_id, root_id, actor) \
+         JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = s.actor \
+           AND f.channel_id = s.channel_id AND f.root_id = s.root_id \
+           AND f.channel_id = ANY($6) \
+         WHERE (f.state IN ('muted', 'followed') \
              OR (f.root_id <> ''::bytea \
                AND f.engaged_at >= now() - make_interval(secs => $5) \
                AND EXISTS (SELECT 1 FROM personal_read_frontiers m \
@@ -152,10 +174,11 @@ async fn scope_states(
                    AND m.state = 'muted')))",
     )
     .bind(community.as_uuid())
-    .bind(actors)
     .bind(&channels)
     .bind(&roots)
+    .bind(&actors)
     .bind(crate::store::activity::HORIZON_SECONDS as f64)
+    .bind(allowed)
     .fetch_all(connection)
     .await?
     .into_iter()
@@ -173,25 +196,25 @@ async fn scope_states(
 }
 
 impl Db {
-    /// Load the batch's `/buzz/v1` read state for push filtering: two
+    /// Load the `/buzz/v1` read state push filtering needs for `probes`: two
     /// statements on one connection. Only muted rows and the rows that keep a
-    /// thread awake are read, and only on the scopes the batch's messages sit
-    /// in (each channel's timeline and each reply's thread) for the given
-    /// actors, so the result is bounded by those people's rows there. Callers pass only the lease authors a
-    /// mute can matter for: a non-member reaches a wake only by a mention,
-    /// which a mute never holds back.
+    /// thread awake are read, and only for each probe's author on the scopes
+    /// its message sits in (its channel timeline and, for a reply, its
+    /// thread). Callers pass only lease authors whose filters matched and
+    /// whose wake a mute can hold back: a message that tags its reader never
+    /// needs this.
     ///
-    /// Scope: [`Scope::Channels`], the batch's channels. A cross-actor read:
-    /// it reads the given lease authors' muted rows in those channels.
+    /// Scope: [`Scope::Channels`], the probes' channels; a probe in any other
+    /// channel reads nothing. A cross-actor read: it reads the given lease
+    /// authors' rows on their probes' scopes.
     #[datastore_span(name = "push_read_state", system = "postgresql")]
     pub async fn push_read_state(
         &self,
         scope: Scope,
-        event_ids: &[Vec<u8>],
-        actors: &[Vec<u8>],
+        probes: &[ReadStateProbe],
     ) -> Result<PushReadState> {
-        let (community, channels) = scope.channels_key()?;
-        if channels.is_empty() || actors.is_empty() {
+        let (_, channels) = scope.channels_key()?;
+        if channels.is_empty() || probes.is_empty() {
             return Ok(PushReadState::default());
         }
         let mut connection = acquire_operation_connection(
@@ -199,9 +222,13 @@ impl Db {
             crate::observability::WriterOperation::Maintenance,
         )
         .await?;
-        let replies = reply_places(&mut connection, &scope, event_ids).await?;
-        let scopes = batch_scopes(channels, &replies);
-        let (awake, muted) = scope_states(&mut connection, community, actors, &scopes)
+        let mut event_ids: Vec<Vec<u8>> =
+            probes.iter().map(|probe| probe.event_id.clone()).collect();
+        event_ids.sort_unstable();
+        event_ids.dedup();
+        let replies = reply_places(&mut connection, &scope, &event_ids).await?;
+        let scopes = probe_scopes(probes, &replies);
+        let (awake, muted) = scope_states(&mut connection, &scope, scopes)
             .await?
             .into_iter()
             .partition::<Vec<_>, _>(|(_, awake)| *awake);
@@ -327,18 +354,41 @@ mod tests {
         assert!(!state.quiet_for(None, TOP, ACTOR), "no channel");
     }
 
-    /// The lookup reads each channel's timeline once and each reply's thread
-    /// once, never every root crossed with every channel.
+    /// Each probe reads only its own author's rows, on its message's channel
+    /// timeline and, for a reply, its thread; each scope once. Mutations:
+    /// pair an author with another probe's scopes → RED (alice reads the
+    /// second channel, bob the first's thread); skip reply threads → RED.
     #[test]
-    fn batch_scopes_are_each_timeline_and_each_reply_thread() {
+    fn probes_read_only_their_own_scopes() {
         let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (alice, bob) = (vec![1u8; 32], vec![2u8; 32]);
         let replies = state(first, &[], &[]).replies;
+        let probe = |channel_id, event: &[u8], actor: &Vec<u8>| ReadStateProbe {
+            channel_id,
+            event_id: event.to_vec(),
+            actor: actor.clone(),
+        };
+        let probes = [
+            probe(first, TOP, &alice),
+            probe(first, REPLY, &alice),
+            probe(first, BROADCAST, &alice),
+            probe(first, TOP, &bob),
+            probe(second, TOP, &bob),
+        ];
+        let (channels, roots, actors) = probe_scopes(&probes, &replies);
+        let scopes: Vec<(Uuid, Vec<u8>, Vec<u8>)> = channels
+            .into_iter()
+            .zip(roots)
+            .zip(actors)
+            .map(|((channel, root), actor)| (channel, root, actor))
+            .collect();
         assert_eq!(
-            batch_scopes(&[second, first], &replies),
+            scopes,
             [
-                (first, Vec::new()),
-                (first, ROOT.to_vec()),
-                (second, Vec::new())
+                (first, Vec::new(), alice.clone()),
+                (first, Vec::new(), bob.clone()),
+                (first, ROOT.to_vec(), alice),
+                (second, Vec::new(), bob),
             ]
         );
     }

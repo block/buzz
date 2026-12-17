@@ -1,0 +1,318 @@
+//! Suppression after matching: what a lease author's own state (the
+//! agents-only rule, `/buzz/v1` read state) does to the wakes their filters
+//! matched, and how the batch loads that state and settles its jobs.
+
+use super::*;
+use nostr::{EventBuilder, Kind, Tag};
+
+/// One job's match against the read state already in `context`: its filter
+/// matches, then suppression, as [`match_batch`] runs them.
+fn job_match(
+    job: &buzz_db::push::BatchedMatch,
+    context: &MatchContext,
+) -> anyhow::Result<JobMatch> {
+    Ok(context.suppress(&job.event, match_job(job, context)?))
+}
+
+/// With `skip_agents_only`, an agents-only message wakes only a lease
+/// author it tags; every other message, and every message with the rule
+/// off, wakes as before. Mutations: drop the rule → RED (plain
+/// agents-only wakes); drop its mention exemption → RED (tagged
+/// agents-only stays quiet); apply it to every message → RED (plain
+/// message stays quiet).
+#[test]
+fn agents_only_messages_wake_only_whom_they_tag() {
+    let reader = nostr::Keys::generate();
+    let channel = uuid::Uuid::new_v4();
+    let author = reader.public_key().to_bytes().to_vec();
+    let me = reader.public_key().to_hex();
+    let wakes = |skip: bool, tags: &[&[&str]]| {
+        let context = member_context(&author, channel, Some(Default::default()), skip);
+        !job_match(&channel_job(channel, tags), &context)
+            .unwrap()
+            .wakes
+            .is_empty()
+    };
+    let agents: &[&str] = &["audience", "agents"];
+    let mention: &[&str] = &["p", &me];
+    // (label, tags, wakes with the rule on)
+    let cases: [(&str, &[&[&str]], bool); 4] = [
+        ("plain", &[], true),
+        ("for everyone", &[&["audience", "details"]], true),
+        ("agents-only", &[agents], false),
+        ("agents-only, tags me", &[agents, mention], true),
+    ];
+    for skip in [true, false] {
+        let woken: Vec<(&str, bool)> = cases
+            .iter()
+            .map(|(label, tags, _)| (*label, wakes(skip, tags)))
+            .collect();
+        let expected: Vec<(&str, bool)> = cases
+            .iter()
+            .map(|(label, _, on)| (*label, *on || !skip))
+            .collect();
+        assert_eq!(woken, expected, "skip_agents_only={skip}");
+    }
+}
+
+/// One member's lease in one channel, with `read_state` as loaded (None =
+/// the read-state query failed) and the agents-only rule as given.
+fn member_context(
+    author: &[u8],
+    channel: uuid::Uuid,
+    read_state: Option<buzz_db::push::PushReadState>,
+    skip_agents_only: bool,
+) -> MatchContext {
+    MatchContext {
+        leases: vec![buzz_db::push::MatchLease {
+            author: author.to_vec(),
+            installation_id: "phone".into(),
+            generation: 1,
+            subscriptions: serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
+            expires_at: Utc::now().timestamp() + 3600,
+        }],
+        memberships: [(channel, author.to_vec())].into_iter().collect(),
+        named_only: NamedOnlyChannels::default(),
+        listed: Default::default(),
+        read_state,
+        skip_agents_only,
+    }
+}
+
+/// A kind 9 in `channel` from a fresh sender, with `tags`.
+fn channel_job(channel: uuid::Uuid, tags: &[&[&str]]) -> buzz_db::push::BatchedMatch {
+    let event = EventBuilder::new(Kind::Custom(9), "hi")
+        .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+        .tags(
+            tags.iter()
+                .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+        )
+        .sign_with_keys(&nostr::Keys::generate())
+        .unwrap();
+    buzz_db::push::BatchedMatch {
+        event: buzz_core::StoredEvent::new(event, Some(channel)),
+        attempt: 1,
+    }
+}
+
+/// Whether `tags` wake the reader of `context`, and whether its verdict
+/// was deferred, for a message in `channel`.
+fn outcome(context: &MatchContext, channel: uuid::Uuid, tags: &[&[&str]]) -> (bool, bool) {
+    let matched = job_match(&channel_job(channel, tags), context).unwrap();
+    (!matched.wakes.is_empty(), matched.deferred)
+}
+
+/// A message that tags the reader gets through their mute in any letter
+/// case, as the mention index lowercases. Mutation: compare
+/// case-sensitively → RED (the uppercase mention stays quiet).
+#[test]
+fn mentions_in_any_case_wake_through_mutes() {
+    let reader = nostr::Keys::generate();
+    let channel = uuid::Uuid::new_v4();
+    let author = reader.public_key().to_bytes().to_vec();
+    let lower = reader.public_key().to_hex();
+    let upper = lower.to_uppercase();
+    let muted = buzz_db::push::PushReadState {
+        muted: [(channel, author.clone(), Vec::new())].into(),
+        ..Default::default()
+    };
+    let context = member_context(&author, channel, Some(muted), false);
+    let open = member_context(&author, channel, Some(Default::default()), false);
+    assert_eq!(
+        [
+            outcome(&context, channel, &[]),
+            outcome(&context, channel, &[&["p", &lower]]),
+            outcome(&context, channel, &[&["p", &upper]]),
+            outcome(&open, channel, &[]),
+        ],
+        [(false, false), (true, false), (true, false), (true, false)],
+        "muted plain, muted tags me, muted tags me uppercase, open plain"
+    );
+}
+
+/// When the read state fails to load, a mention still wakes, an agents-only
+/// message the rule settles stays quiet and a message outside any channel
+/// wakes; only an untagged channel match defers. Mutations: check the read
+/// state before mentions → RED (the mention defers); treat a missing read
+/// state as awake → RED (the plain match wakes); as quiet → RED (it is
+/// dropped, not deferred); defer outside a channel → RED.
+#[test]
+fn without_read_state_only_untagged_matches_defer() {
+    let reader = nostr::Keys::generate();
+    let channel = uuid::Uuid::new_v4();
+    let author = reader.public_key().to_bytes().to_vec();
+    let upper = reader.public_key().to_hex().to_uppercase();
+    let context = member_context(&author, channel, None, true);
+    assert_eq!(
+        [
+            outcome(&context, channel, &[]),
+            outcome(&context, channel, &[&["p", &upper]]),
+            outcome(&context, channel, &[&["audience", "agents"]]),
+        ],
+        [(false, true), (true, false), (false, false)],
+        "plain, tags me uppercase, agents-only"
+    );
+    let mut outside = channel_job(channel, &[]);
+    outside.event.channel_id = None;
+    let matched = job_match(&outside, &context).unwrap();
+    assert_eq!(
+        (!matched.wakes.is_empty(), matched.deferred),
+        (true, false),
+        "outside a channel"
+    );
+}
+
+/// With the agents-only rule on, an agents-only thread title (NIP-TT)
+/// stays quiet even for someone it tags; a title for everyone, an
+/// agents-only message that is not a title (a reply carrying the tag, a
+/// malformed claim) and every message with the rule off wake whom they
+/// tag. Mutations: drop the title rule → RED (the tagged agents-only
+/// title wakes); drop its agents-only check → RED (the title for
+/// everyone goes quiet); drop the reply exclusion → RED.
+#[test]
+fn agents_only_thread_titles_stay_quiet_even_for_whom_they_tag() {
+    let reader = nostr::Keys::generate();
+    let channel = uuid::Uuid::new_v4();
+    let author = reader.public_key().to_bytes().to_vec();
+    let me = reader.public_key().to_hex();
+    let root = "a".repeat(64);
+    let mention: &[&str] = &["p", &me];
+    let agents: &[&str] = &["audience", "agents"];
+    let title: &[&str] = &["thread-title", "1"];
+    let reply: &[&str] = &["e", &root, "", "reply"];
+    // (label, tags, wakes with the rule on)
+    let cases: [(&str, &[&[&str]], bool); 5] = [
+        ("agents-only title", &[agents, title, mention], false),
+        ("title for everyone", &[title, mention], true),
+        ("agents-only, not a title", &[agents, mention], true),
+        (
+            "agents-only reply with the tag",
+            &[agents, title, reply, mention],
+            true,
+        ),
+        (
+            "agents-only, malformed claim",
+            &[agents, &["thread-title", "0"], mention],
+            true,
+        ),
+    ];
+    for skip in [true, false] {
+        let context = member_context(&author, channel, Some(Default::default()), skip);
+        let woken: Vec<(&str, bool)> = cases
+            .iter()
+            .map(|(label, tags, _)| {
+                let matched = job_match(&channel_job(channel, tags), &context).unwrap();
+                (*label, !matched.wakes.is_empty())
+            })
+            .collect();
+        let expected: Vec<(&str, bool)> = cases
+            .iter()
+            .map(|(label, _, on)| (*label, *on || !skip))
+            .collect();
+        assert_eq!(woken, expected, "skip_agents_only={skip}");
+    }
+}
+
+/// Filters first: read state is read only for a lease author whose
+/// filters matched and whose verdict waits on it, one probe per message.
+/// A lease whose filters miss, a message that tags its reader and one the
+/// agents-only rule settles add no probe. Mutations: probe every member
+/// lease → RED (carol, whose filter misses, is probed); probe every match
+/// → RED (the mention and the agents-only message are probed).
+#[test]
+fn read_state_is_probed_only_for_matches_that_wait_on_it() {
+    let (alice, carol) = (nostr::Keys::generate(), nostr::Keys::generate());
+    let channel = uuid::Uuid::new_v4();
+    let alice_key = alice.public_key().to_bytes().to_vec();
+    let carol_key = carol.public_key().to_bytes().to_vec();
+    let mut context = member_context(&alice_key, channel, None, true);
+    context.leases.push(buzz_db::push::MatchLease {
+        author: carol_key.clone(),
+        installation_id: "carol".into(),
+        generation: 1,
+        subscriptions: serde_json::json!([{"filter": {"kinds": [7]}, "class": "default"}]),
+        expires_at: Utc::now().timestamp() + 3600,
+    });
+    context.memberships.insert((channel, carol_key));
+    let alice_hex = alice.public_key().to_hex();
+    let plain = channel_job(channel, &[]);
+    let batch = buzz_db::push::ClaimedMatchBatch {
+        community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+        claim_id: uuid::Uuid::nil(),
+        jobs: vec![
+            plain.clone(),
+            channel_job(channel, &[&["p", &alice_hex]]),
+            channel_job(channel, &[&["audience", "agents"]]),
+        ],
+    };
+    let matches: Vec<_> = batch
+        .jobs
+        .iter()
+        .map(|job| match_job(job, &context))
+        .collect();
+    assert_eq!(
+        context.read_state_probes(&batch, &matches),
+        [buzz_db::push::ReadStateProbe {
+            channel_id: channel,
+            event_id: plain.event.event.id.as_bytes().to_vec(),
+            actor: alice_key,
+        }]
+    );
+}
+
+/// A failed or deferred match goes back for another try, even when its
+/// other wakes are queued, until its last attempt; a settled match is
+/// done. Mutations: complete deferred jobs → RED; retry past the last
+/// attempt → RED.
+#[test]
+fn deferred_and_failed_jobs_retry_until_their_last_attempt() {
+    let wake = || buzz_db::push::WakeRequest {
+        author: vec![3],
+        installation_id: "phone".into(),
+        lease_generation: 1,
+        event_id: vec![2],
+        class: "default".into(),
+        expires_at: 0,
+    };
+    let outcome = |matched: anyhow::Result<JobMatch>| {
+        let outcome = JobOutcome::of(matched);
+        (outcome.result, outcome.wakes.len(), outcome.again)
+    };
+    let job = |wakes: usize, deferred: bool| {
+        Ok(JobMatch {
+            wakes: (0..wakes).map(|_| wake()).collect(),
+            deferred,
+        })
+    };
+    assert_eq!(
+        [
+            outcome(job(0, false)),
+            outcome(job(0, true)),
+            outcome(job(1, true)),
+            outcome(job(1, false)),
+            outcome(Err(anyhow::anyhow!("boom"))),
+        ],
+        [
+            ("unmatched", 0, false),
+            ("deferred", 0, true),
+            ("matched", 1, true),
+            ("matched", 1, false),
+            ("error", 0, true),
+        ]
+    );
+    let last = buzz_db::push::MAX_MATCH_ATTEMPTS;
+    let settled = |attempt: i32, again: bool| {
+        let mut settled = Settled::default();
+        settled.settle(vec![1], attempt, again);
+        (settled.completed.len(), settled.retry.len())
+    };
+    assert_eq!(
+        [
+            settled(1, true),
+            settled(last - 1, true),
+            settled(last, true),
+            settled(1, false)
+        ],
+        [(0, 1), (0, 1), (1, 0), (1, 0)]
+    );
+}

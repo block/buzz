@@ -178,8 +178,8 @@ Read once at startup.
 | Env var | Default | Description |
 | --- | --- | --- |
 | `BUZZ_PUSH_ENABLED` | `false` | Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL. |
-| `BUZZ_PUSH_V1_MUTES_ENABLED` | `false` | Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true). |
-| `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` | `false` | Skip pushes for agents-only messages unless they tag the reader (exactly true). |
+| `BUZZ_PUSH_V1_MUTES_ENABLED` | `false` | Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true; needs BUZZ_V1_ENABLED). Turn on only once phones show just the message that woke them. |
+| `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` | `false` | Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Turn on only once phones show just the message that woke them. |
 | `BUZZ_PUSH_EXECUTOR_KEY_ID` | `relay-v1` | Key id the relay signs push deliveries with (1..=64 bytes). |
 | `BUZZ_PUSH_GATEWAY_DELIVERY_URL` | `not set` | Push gateway /v1/deliveries URL; validated against BUZZ_PUSH_ENABLED. |
 | `BUZZ_PUSH_GATEWAY_TIMEOUT_MS` | `2000` | Push gateway timeout in ms. |

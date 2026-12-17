@@ -140,6 +140,8 @@ Each subscription `filter` is a NIP-01 filter object under these restrictions �
 
 A subscription MAY carry `ignore` (≤ `max_ignore` NIP-01 filters) and `suppress` (`p_tags_max` ≥ 1). Suppression evaluates after a positive match: if the matched event matches any `ignore` filter or carries more than `p_tags_max` `p` tags (the hellthread gate), the wake is dropped. `ignore` filters obey the grammar above *except* the narrowing-selector rule — they only subtract from an already-narrowed stream and cannot amplify. Suppression is safe to skip: a minimal executor MAY ignore it and remain correct, since extra wakes are harmless. Consequently a client MUST NOT infer from any observed behavior that suppression was enforced; it is best-effort noise reduction, not policy.
 
+An executor MAY also drop a wake after a positive match from the lease author's own relay-local state, such as conversations and threads they muted elsewhere on the relay. This is the same kind of suppression: it runs after matching, it only subtracts, and it is not an input to filter matching, so it never makes a filter match more and a lease cannot name or query it. The same rule applies: a client MUST NOT infer from observed behavior that it was enforced. Buzz's relay settings for this, and the messages that always get through, are described in [`/buzz/v1` activity, Push](../buzz-v1-activity.md#push).
+
 ### Priority Classes
 
 Each subscription carries exactly one `class`:

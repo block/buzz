@@ -291,7 +291,8 @@ impl Room {
     }
 
     /// Which jobs in `batch` wake the reader, through the matcher's own
-    /// context load, with the mutes and agents-only settings as given.
+    /// context load and batch match, with the mutes and agents-only settings
+    /// as given.
     async fn wakes(
         &self,
         batch: &buzz_db::push::ClaimedMatchBatch,
@@ -302,13 +303,13 @@ impl Room {
         let config = Arc::make_mut(&mut state.config);
         config.push_v1_mutes_enabled = mutes;
         config.push_skip_agents_only_enabled = agents_only;
-        let context = load_match_context(&state, batch)
+        let mut context = load_match_context(&state, batch)
             .await
             .expect("match context");
-        batch
-            .jobs
-            .iter()
-            .map(|job| !match_job(job, &context).expect("match").is_empty())
+        match_batch(&state, batch, &mut context)
+            .await
+            .into_iter()
+            .map(|matched| !matched.expect("match").wakes.is_empty())
             .collect()
     }
 }
@@ -413,9 +414,11 @@ async fn v1_mutes_and_unfollows_stop_wakes_except_mentions() {
 
 /// A wake queued before the reader muted its scope is held back at send time:
 /// mute state bumps no lease generation, so only this check sees it. A
-/// mention still goes out, and with the flag off everything does.
+/// mention still goes out, in any letter case, and with the flag off
+/// everything does.
 /// Mutations: drop the send-time check → RED (the plain replies send); skip
-/// its mention exemption → RED (the tagged reply is held back); skip its flag
+/// its mention exemption → RED (the tagged reply is held back); compare the
+/// mention case-sensitively → RED (the uppercase one is held back); skip its flag
 /// check → RED (flag-off rows are held back).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
@@ -425,6 +428,8 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
     let thread = room.root(open).await;
     let in_muted = room.root(muted).await;
     let followed_in_muted = room.root(muted).await;
+    let upper = room.reader.public_key().to_hex().to_uppercase();
+    let shouted = room.message_with(muted, [Tag::parse(["p", &upper]).unwrap()]);
     // (label, message, its channel, sends with the flag on)
     let cases = [
         (
@@ -446,6 +451,7 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
             muted,
             false,
         ),
+        ("muted channel, tags me uppercase", shouted, muted, true),
         (
             "thread in muted channel",
             room.message(muted, Some(in_muted), false),
@@ -476,11 +482,12 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
 /// however recently they took part. Checked through the matcher's context
 /// load and the send-time check, on the part the activity writer recorded
 /// when the reader replied. A thread they took part in where they muted
-/// nothing adds no row to the read.
+/// nothing adds no row to the read, and a probe outside the read's scope
+/// reads nothing.
 /// Mutations: drop the taken-part rule → RED (just inside goes quiet); drop
 /// its window → RED (just past wakes); let a muted thread's part keep it awake
 /// → RED (the muted thread wakes); read taken-part rows in unmuted channels →
-/// RED (the open thread is read).
+/// RED (the open thread is read); drop the scope fence → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_thread_taken_part_in_lately_stays_awake_in_a_muted_channel() {
@@ -522,23 +529,39 @@ async fn a_thread_taken_part_in_lately_stays_awake_in_a_muted_channel() {
     room.assert_wakes(&matched, Setting::Mutes).await;
     room.assert_sends(&cases).await;
 
-    let mut ids: Vec<Vec<u8>> = cases
+    let reader = room.reader.public_key().to_bytes().to_vec();
+    let probes: Vec<buzz_db::push::ReadStateProbe> = cases
         .iter()
-        .map(|(_, event, _, _)| event.id.as_bytes().to_vec())
+        .map(|(_, event, channel, _)| (*channel, event))
+        .chain([(room.open, &open_reply)])
+        .map(|(channel_id, event)| buzz_db::push::ReadStateProbe {
+            channel_id,
+            event_id: event.id.as_bytes().to_vec(),
+            actor: reader.clone(),
+        })
         .collect();
-    ids.push(open_reply.id.as_bytes().to_vec());
     let read = room
         .state
         .db
         .push_read_state(
             Scope::Channels(room.community, vec![muted, room.open]),
-            &ids,
-            &[room.reader.public_key().to_bytes().to_vec()],
+            &probes,
         )
         .await
         .expect("read state");
     let awake: Vec<&[u8]> = read.awake.iter().map(|(_, _, root)| &root[..]).collect();
     assert_eq!(awake, [inside.as_bytes().as_slice()], "only where muted");
+    assert!(!read.muted.is_empty(), "the muted channel's rows are read");
+    let fenced = room
+        .state
+        .db
+        .push_read_state(Scope::Channels(room.community, vec![room.open]), &probes)
+        .await
+        .expect("fenced read state");
+    assert!(
+        fenced.muted.is_empty() && fenced.awake.is_empty(),
+        "a probe outside the scope's channels reads nothing"
+    );
 }
 
 /// In a muted channel, a reply to the reader's own message wakes them before
