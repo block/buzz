@@ -1776,6 +1776,7 @@ mod postgres_tests {
             ("idx_channels_listed_name", "0083"),
             ("idx_channels_group_name", "0122"),
             ("idx_channels_auto_join", "20261209192103"),
+            ("idx_channels_group_handle", "20261215152500"),
         ] {
             let named = |shapes: Vec<(String, String, String)>| {
                 shapes

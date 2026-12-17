@@ -543,6 +543,12 @@ pub static GROUPS_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_GROUPS_ENABLED", true),
     "Enable groups.",
 );
+pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
+    "BUZZ_MENTIONABLE_GROUPS",
+    ACCESS,
+    strict_bool!("BUZZ_MENTIONABLE_GROUPS", false),
+    "Let messages mention mentionable groups.",
+);
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
     ACCESS,
@@ -1793,6 +1799,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
+    &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,
     &MESH_ENABLED,

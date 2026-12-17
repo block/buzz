@@ -97,9 +97,26 @@ pub struct ChannelRecord {
     /// joins on their own, so `auto_join` has no effect. See
     /// [`buzz_core::channel::decide_member_put`].
     pub admin_adds: bool,
+    /// Groups only: whether a message may mention the group with a `g` tag.
+    /// A mentionable group always has a [`handle`](Self::handle).
+    pub mentionable: bool,
+    /// Groups only: the lowercase `[a-z0-9-]` name people type after `@` to
+    /// mention the group ([`buzz_core::channel::parse_group_handle`]), unique
+    /// among the community's groups. `None` until the group has one.
+    pub handle: Option<String>,
 }
 
 impl ChannelRecord {
+    /// This record as kind:39000 should publish it when the writer may (or may
+    /// not) advertise the group as mentionable: `mentionable` stays only where
+    /// `allowed`. The relay passes its `mentionable_groups` switch; a writer
+    /// that cannot read the switch passes whether the group's live kind:39000
+    /// already advertises it, so it never turns the flag on.
+    pub fn publishing_mentionable(mut self, allowed: bool) -> Self {
+        self.mentionable &= allowed;
+        self
+    }
+
     /// The facts every group-state event publishes about this channel.
     pub fn identity(&self) -> ChannelIdentity {
         ChannelIdentity {
@@ -149,11 +166,17 @@ pub async fn create_channel(
     )
     .await?;
 
+    // Every group gets a handle, as in `insert_channel_rows`.
+    let handle = if channel_type == ChannelType::Group {
+        Some(default_group_handle(tx.conn(), community_id, name).await?)
+    } else {
+        None
+    };
     sqlx::query(
         r#"
-        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted)
+        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, handle)
         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7, $8,
-                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10)
+                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11)
         "#,
     )
     .bind(id)
@@ -166,9 +189,10 @@ pub async fn create_channel(
     .bind(ttl_seconds)
     .bind(labels)
     .bind(unlisted)
+    .bind(handle.as_deref())
     .execute(tx.conn())
     .await
-    .map_err(|e| listed_name_taken(e, Some(name)))?;
+    .map_err(|e| name_or_handle_taken(e, Some(name), handle.as_deref()))?;
 
     sqlx::query(
         r#"
@@ -196,7 +220,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -247,6 +271,8 @@ pub async fn create_channel_with_id(
             labels,
             unlisted: false,
             admin_adds: false,
+            handle: Default::default(),
+            mentionable: false,
             members: &[],
         },
         CommunityPolicy::default(),
@@ -261,7 +287,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -295,6 +321,12 @@ pub struct NewChannel<'a> {
     pub unlisted: bool,
     /// Let only owners and admins add people from the start.
     pub admin_adds: bool,
+    /// Groups only: the handle the kind:9007 named, already parsed by
+    /// [`buzz_core::channel::parse_group_handle`]; a taken one refuses the
+    /// create. `None` gives a group its default ([`default_group_handle`]).
+    pub handle: Option<&'a str>,
+    /// Groups only: let messages mention the group from the start.
+    pub mentionable: bool,
     /// 32-byte pubkeys added as ordinary members invited by the creator.
     /// Event-based creation rechecks agent placement policy in the transaction.
     pub members: &'a [Vec<u8>],
@@ -363,6 +395,8 @@ async fn insert_channel_rows(
         labels,
         unlisted,
         admin_adds,
+        handle,
+        mentionable,
         members,
     } = channel;
     let community_id = tx.community();
@@ -392,12 +426,28 @@ async fn insert_channel_rows(
     ) {
         return Err(DbError::AccessDenied(refusal.into()));
     }
+    // Every group gets a handle: the one the event named, which
+    // GROUP_HANDLE_INDEX refuses when taken, or its default.
+    let handle = if channel_type == ChannelType::Group {
+        Some(match handle {
+            Some(handle) => {
+                lock_group_handles(tx.conn(), community_id).await?;
+                handle.to_owned()
+            }
+            None => default_group_handle(tx.conn(), community_id, name).await?,
+        })
+    } else if mentionable || handle.is_some() {
+        return Err(DbError::AccessDenied(GROUP_SETTINGS_ONLY.into()));
+    } else {
+        None
+    };
+    let handle = handle.as_deref();
 
     let rows_affected = sqlx::query(
         r#"
-        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds)
+        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds, mentionable, handle)
         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7, $8,
-                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11)
+                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11, $12, $13)
         ON CONFLICT (community_id, id) DO NOTHING
         "#,
     )
@@ -412,9 +462,11 @@ async fn insert_channel_rows(
     .bind(labels)
     .bind(unlisted)
     .bind(admin_adds)
+    .bind(mentionable)
+    .bind(handle)
     .execute(tx.conn())
     .await
-    .map_err(|e| listed_name_taken(e, Some(name)))?
+    .map_err(|e| name_or_handle_taken(e, Some(name), handle))?
     .rows_affected();
 
     if rows_affected == 0 {
@@ -499,6 +551,72 @@ const LISTED_NAME_INDEX: &str = "idx_channels_listed_name";
 /// `@` and a channel with `#`.
 const GROUP_NAME_INDEX: &str = "idx_channels_group_name";
 
+/// The unique index on a group's handle (migration 20261215152500). Handles
+/// are stored lowercase, so it ignores case.
+const GROUP_HANDLE_INDEX: &str = "idx_channels_group_handle";
+
+/// How many suffixed candidates [`default_group_handle`] checks per read.
+const GROUP_HANDLE_CANDIDATES: u32 = 100;
+
+/// Serializes every write of a group handle in a community, explicit or
+/// default, until the transaction ends: a default picked under it sees every
+/// handle another writer is about to commit, so it takes the next free one
+/// rather than failing on [`GROUP_HANDLE_INDEX`]. An explicit handle that
+/// another writer took first still fails there. Groups and handle edits are
+/// rare, so the community-wide lock costs nothing in practice.
+async fn lock_group_handles(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("buzz_group_handles:{}", community_id.as_uuid()))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The default handle of a group named `name`: the first of `base`,
+/// `base-2`, `base-3`, … that no group in the community holds, where `base`
+/// comes from the name ([`buzz_core::channel::group_handle_from_name`],
+/// [`buzz_core::channel::group_handle_candidate`]). Reads on the writer's
+/// transaction, a hundred candidates at a time; there are fewer groups than
+/// candidates it would ever need. It holds [`lock_group_handles`], so a
+/// default never loses to another writer's handle and refuses an event that
+/// named none.
+async fn default_group_handle(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    name: &str,
+) -> Result<String> {
+    lock_group_handles(conn, community_id).await?;
+    let base = buzz_core::channel::group_handle_from_name(name);
+    let mut first = 1u32;
+    loop {
+        let candidates: Vec<String> = (first..first.saturating_add(GROUP_HANDLE_CANDIDATES))
+            .map(|n| buzz_core::channel::group_handle_candidate(&base, n))
+            .collect();
+        let taken: std::collections::HashSet<String> = sqlx::query_scalar(
+            "SELECT handle FROM channels WHERE community_id = $1 AND channel_type = 'group' \
+             AND deleted_at IS NULL AND handle = ANY($2)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(&candidates)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        if let Some(free) = candidates.into_iter().find(|c| !taken.contains(c)) {
+            return Ok(free);
+        }
+        first = first
+            .checked_add(GROUP_HANDLE_CANDIDATES)
+            .ok_or_else(|| DbError::GroupHandleTaken(base.clone()))?;
+    }
+}
+
+/// The refusal for a handle or `mentionable` on a channel that is not a group.
+pub const GROUP_SETTINGS_ONLY: &str = "handle and mentionable are only available on groups";
+
 /// SQL that is true for a channel the channel directory lists: the predicate
 /// of [`LISTED_NAME_INDEX`]. An archived channel is still listed.
 pub(crate) const LISTED_CHANNEL_SQL: &str =
@@ -510,8 +628,7 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
 
 /// The channel types that may turn `admin_adds` on. Other types admit people
-/// on paths that never read it: a DM grows by kind:41011, for one. A group
-/// always has it on.
+/// on paths that never read it: a DM grows by kind:41011, for one.
 const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
     [ChannelType::Stream, ChannelType::Forum, ChannelType::Group];
 
@@ -576,15 +693,18 @@ fn admin_adds_strands_starter(
 /// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
 /// [`DbError::ChannelNameTaken`], and one that [`GROUP_NAME_INDEX`] refused
 /// as [`DbError::GroupNameTaken`], for `name`, the name the channel would
+/// have had; and one that [`GROUP_HANDLE_INDEX`] refused as
+/// [`DbError::GroupHandleTaken`] for `handle`, the handle the group would
 /// have had.
-fn listed_name_taken(error: sqlx::Error, name: Option<&str>) -> DbError {
+fn name_or_handle_taken(error: sqlx::Error, name: Option<&str>, handle: Option<&str>) -> DbError {
     let constraint = match &error {
         sqlx::Error::Database(db) => db.constraint(),
         _ => None,
     };
-    match (constraint, name) {
-        (Some(LISTED_NAME_INDEX), Some(name)) => DbError::ChannelNameTaken(name.to_owned()),
-        (Some(GROUP_NAME_INDEX), Some(name)) => DbError::GroupNameTaken(name.to_owned()),
+    match (constraint, name, handle) {
+        (Some(LISTED_NAME_INDEX), Some(name), _) => DbError::ChannelNameTaken(name.to_owned()),
+        (Some(GROUP_NAME_INDEX), Some(name), _) => DbError::GroupNameTaken(name.to_owned()),
+        (Some(GROUP_HANDLE_INDEX), _, Some(handle)) => DbError::GroupHandleTaken(handle.to_owned()),
         _ => error.into(),
     }
 }
@@ -642,7 +762,7 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -731,7 +851,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -751,7 +871,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -792,7 +912,7 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels
         WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
@@ -903,6 +1023,8 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
         admin_adds: row.try_get("admin_adds")?,
+        mentionable: row.try_get("mentionable")?,
+        handle: row.try_get("handle")?,
     })
 }
 
@@ -1030,7 +1152,8 @@ fn group_list_identity_tags(
 /// can tell what joining gives (show Join or Follow) without inferring it
 /// from the flags, a bare `["unlisted"]` flag when the channel is
 /// unlisted, a bare `admin_adds` flag while only owners and admins may add
-/// people, and a bare `auto_join` tag while the relay joins new
+/// people, a group's bare `mentionable` flag and `["handle", ...]`, and a
+/// bare `auto_join` tag while the relay joins new
 /// community members into the channel. The `unlisted` flag is published as
 /// stored, whatever the visibility, so clients see the setting; it only
 /// changes listings while the channel is open. `auto_join` is published only
@@ -1060,6 +1183,20 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.admin_adds {
         tags.push(tag(&["admin_adds"]));
     }
+    // A group's mention settings. Only a group created before handles existed
+    // and not edited since has no handle; it cannot be mentionable, since
+    // turning that on stores one. An archived group cannot be mentioned, so it
+    // is never published as mentionable; a writer that also knows the relay's
+    // switch masks the record first ([`ChannelRecord::publishing_mentionable`]).
+    let mentionable = channel.mentionable && channel.archived_at.is_none();
+    if channel.channel_type == ChannelType::Group.as_str() {
+        if mentionable {
+            tags.push(tag(&["mentionable"]));
+        }
+        if let Some(handle) = channel.handle.as_deref() {
+            tags.push(tag(&["handle", handle]));
+        }
+    }
     let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
     // `restricted`: a non-member cannot write here, because joining would
     // give a guest or, with `admin_adds`, is not possible at all.
@@ -1087,10 +1224,27 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     // inference, then one `t` per label, then the creator. The same tags lead
     // 39001 and 39002 (see `buzz_core::channel::group_state_identity_tags`).
     tags.push(tag(&["t", &channel.channel_type]));
-    for label in &channel.labels {
+    // A group's label stored as `mentionable` before that value was the
+    // discovery tag is not published: on a group, `["t","mentionable"]` means
+    // the bare flag is there too, so a read bound to it (a scoped token's)
+    // never sees a group that stopped being mentionable. Other channel types
+    // keep publishing such a label; clients need the bare flag anyway.
+    let is_group = channel.channel_type == ChannelType::Group.as_str();
+    for label in channel
+        .labels
+        .iter()
+        .filter(|label| !is_group || *label != buzz_core::channel::MENTIONABLE_GROUP_TAG)
+    {
         tags.push(tag(&["t", label]));
     }
     tags.push(tag(&["P", &hex::encode(&channel.created_by)]));
+    // A mentionable group is also findable by `#t:["mentionable"]`, so a
+    // client lists every one in one read. It follows `P`, so a reader that
+    // takes the `t`s before `P` as labels (NIP-CL identity tags) never sees
+    // it as one.
+    if mentionable && is_group {
+        tags.push(tag(&["t", buzz_core::channel::MENTIONABLE_GROUP_TAG]));
+    }
     // Creation time, so readers can pick the oldest of two channels. The
     // event's own created_at changes on every edit.
     tags.push(tag(&[
@@ -1284,6 +1438,14 @@ pub struct ChannelUpdate {
     /// Whether only owners and admins may add people, or `None` to leave
     /// unchanged. It decides admission, so it takes the membership lock.
     pub admin_adds: Option<bool>,
+    /// Groups only: whether messages may mention the group, or `None` to
+    /// leave unchanged. Turning it on for a group without a handle gives the
+    /// group its default handle, derived from its name.
+    pub mentionable: Option<bool>,
+    /// Groups only: a new handle, already parsed by
+    /// [`buzz_core::channel::parse_group_handle`], or `None` to leave
+    /// unchanged. A handle is never cleared.
+    pub handle: Option<String>,
 }
 
 impl ChannelUpdate {
@@ -1298,6 +1460,8 @@ impl ChannelUpdate {
             && self.unlisted.is_none()
             && self.auto_join.is_none()
             && self.admin_adds.is_none()
+            && self.mentionable.is_none()
+            && self.handle.is_none()
     }
 
     /// True when the update changes a setting that decides admission:
@@ -1386,6 +1550,7 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     admin_adds: bool,
     name: String,
     channel_type: String,
+    handle: Option<String>,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1509,16 +1674,17 @@ async fn lock_channel_row(
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
     #[allow(clippy::type_complexity)]
-    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+    let (previous_visibility, archived, listed, admin_adds, name, channel_type, handle): (
         String,
         bool,
         bool,
         bool,
         String,
         String,
+        Option<String>,
     ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
-             name, channel_type::text \
+             name, channel_type::text, handle \
              FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
     )))
@@ -1538,6 +1704,7 @@ async fn lock_channel_row(
         admin_adds,
         name,
         channel_type,
+        handle,
     })
 }
 
@@ -1576,6 +1743,24 @@ async fn update_channel_on(
             return Err(DbError::InvalidData("channel name is required".into()));
         }
     }
+    if w.channel_type != ChannelType::Group.as_str()
+        && (updates.mentionable.is_some() || updates.handle.is_some())
+    {
+        return Err(DbError::AccessDenied(GROUP_SETTINGS_ONLY.into()));
+    }
+    // A group created before handles existed gets its default on its first
+    // settings edit (any kind:9002 but an archive or unarchive alone), so a
+    // mentionable group always has a handle. A handle is never cleared.
+    if w.channel_type == ChannelType::Group.as_str() && updates.handle.is_some() {
+        lock_group_handles(tx.conn(), community_id).await?;
+    }
+    if w.channel_type == ChannelType::Group.as_str()
+        && updates.handle.is_none()
+        && w.handle.is_none()
+    {
+        let name = updates.name.as_deref().unwrap_or(&w.name);
+        updates.handle = Some(default_group_handle(tx.conn(), community_id, name).await?);
+    }
 
     // One static statement. A `None` field binds NULL and keeps the column
     // (`COALESCE`); no field can be set to NULL, except through the TTL flag,
@@ -1597,6 +1782,8 @@ async fn update_channel_on(
          ttl_deadline = CASE WHEN $8 THEN NOW() + $9::int * INTERVAL '1 second' \
                              ELSE ttl_deadline END, \
          labels = COALESCE($10::text[], labels), \
+         mentionable = COALESCE($13, mentionable), \
+         handle = COALESCE($14, handle), \
          artifact_access_modified_at = CASE \
              WHEN (COALESCE($3::channel_visibility, visibility) = 'open' \
                    AND (visibility <> 'open' OR (unlisted AND NOT COALESCE($5, unlisted)))) \
@@ -1629,14 +1816,19 @@ async fn update_channel_on(
     .bind(ttl_seconds)
     .bind(updates.labels.as_ref())
     .bind(community_id.as_uuid())
-    .bind(channel_id);
+    .bind(channel_id)
+    .bind(updates.mentionable)
+    .bind(updates.handle.as_deref());
 
     // The locked name is what a visibility or unlisted change that
     // [`LISTED_NAME_INDEX`] refuses would have listed.
-    let result = q
-        .execute(tx.conn())
-        .await
-        .map_err(|e| listed_name_taken(e, Some(updates.name.as_deref().unwrap_or(&w.name))))?;
+    let result = q.execute(tx.conn()).await.map_err(|e| {
+        name_or_handle_taken(
+            e,
+            Some(updates.name.as_deref().unwrap_or(&w.name)),
+            updates.handle.as_deref(),
+        )
+    })?;
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
     }
@@ -2716,6 +2908,8 @@ mod group_metadata_tag_tests {
             join_role: join_role.into(),
             unlisted: false,
             admin_adds: false,
+            mentionable: false,
+            handle: None,
             auto_join: false,
         }
     }
@@ -2861,6 +3055,83 @@ mod group_metadata_tag_tests {
         assert!(tags.contains(&flag("admin_adds")));
         assert_eq!(tags.iter().filter(|t| t[0] == "closed").count(), 1);
         assert_eq!(tags.iter().filter(|t| t[0] == "restricted").count(), 1);
+    }
+
+    /// A group publishes `mentionable` as a bare flag and its handle as
+    /// stored; other channel types publish neither, even with stray values.
+    #[test]
+    fn publishes_a_groups_mention_settings() {
+        let handle = vec!["handle".to_string(), "design".to_string()];
+        let mentionable = vec!["mentionable".to_string()];
+        let mut group = channel("open", "member");
+        group.channel_type = ChannelType::Group.as_str().to_owned();
+        let tags = group_metadata_tags(&group, &[]);
+        assert!(!tags.iter().any(|t| t[0] == "handle"));
+        assert!(!tags.contains(&mentionable));
+        group.handle = Some("design".into());
+        let tags = group_metadata_tags(&group, &[]);
+        assert!(tags.contains(&handle));
+        assert!(!tags.contains(&mentionable));
+        group.mentionable = true;
+        let tags = group_metadata_tags(&group, &[]);
+        assert!(tags.contains(&handle));
+        assert!(tags.contains(&mentionable));
+        // NIP-CL identity order: type, labels, `P`, and only then the
+        // discovery tag, so it is never read as a label.
+        let mut labelled = group.clone();
+        labelled.labels = vec!["design".into()];
+        let creator = "01".repeat(32);
+        let labelled_tags = group_metadata_tags(&labelled, &[]);
+        let order: Vec<Vec<&str>> = labelled_tags
+            .iter()
+            .filter(|t| t[0] == "t" || t[0] == "P")
+            .map(|t| t.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                vec!["t", "group"],
+                vec!["t", "design"],
+                vec!["P", creator.as_str()],
+                vec!["t", "mentionable"],
+            ]
+        );
+        // An archived group is not published as mentionable.
+        let mut archived = group.clone();
+        archived.archived_at = Some(chrono::Utc::now());
+        let tags = group_metadata_tags(&archived, &[]);
+        assert!(!tags.contains(&mentionable));
+        assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
+        // A legacy `mentionable` label is not published, so the discovery
+        // tag appears only with the flag; once mentionable, it appears once.
+        let mut legacy = group.clone();
+        legacy.labels = vec!["mentionable".into(), "design".into()];
+        legacy.mentionable = false;
+        let tags = group_metadata_tags(&legacy, &[]);
+        assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
+        assert!(tags.contains(&vec!["t".to_string(), "design".to_string()]));
+        legacy.mentionable = true;
+        let count = group_metadata_tags(&legacy, &[])
+            .iter()
+            .filter(|t| t[..] == ["t", "mentionable"])
+            .count();
+        assert_eq!(count, 1);
+        // A stream keeps publishing its legacy label.
+        let mut legacy_stream = legacy.clone();
+        legacy_stream.channel_type = ChannelType::Stream.as_str().to_owned();
+        legacy_stream.mentionable = false;
+        assert!(group_metadata_tags(&legacy_stream, &[])
+            .contains(&vec!["t".to_string(), "mentionable".to_string()]));
+        assert!(tags.contains(&handle));
+        // A writer that may not advertise it masks the record.
+        let tags = group_metadata_tags(&group.clone().publishing_mentionable(false), &[]);
+        assert!(!tags.contains(&mentionable));
+        let mut stream = group.clone();
+        stream.channel_type = ChannelType::Stream.as_str().to_owned();
+        let tags = group_metadata_tags(&stream, &[]);
+        assert!(!tags
+            .iter()
+            .any(|t| t[0] == "handle" || t[0] == "mentionable" || t[1..] == ["mentionable"]));
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.
@@ -3554,6 +3825,8 @@ mod postgres_tests {
             labels: &[],
             unlisted: false,
             admin_adds: false,
+            handle: Default::default(),
+            mentionable: false,
             members,
         }
     }
@@ -3718,6 +3991,84 @@ mod postgres_tests {
             drop(first);
         }
         second.await.expect("second create task")
+    }
+
+    /// A group created with its default handle beside an open create that
+    /// names that handle waits for it, then takes the next free one instead
+    /// of failing: explicit handles and defaults share one lock.
+    /// Mutation: drop `lock_group_handles` from the explicit-handle path →
+    /// the default create fails with `GroupHandleTaken`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_default_handle_beside_an_open_explicit_one_takes_the_next_free_handle() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let creator = Keys::generate();
+        let creator_bytes = creator.public_key().to_bytes().to_vec();
+        let group = |name: &'static str, handle: Option<&'static str>| NewChannel {
+            name,
+            channel_type: ChannelType::Group,
+            visibility: ChannelVisibility::Open,
+            admin_adds: true,
+            handle,
+            ..new_channel(&creator_bytes, &[])
+        };
+
+        let mut first = crate::begin_community_write_transaction(
+            &pool,
+            community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .expect("begin explicit create");
+        assert!(insert_channel_rows(
+            &mut first,
+            Uuid::new_v4(),
+            group("Ops", Some("design")),
+            CommunityPolicy::default()
+        )
+        .await
+        .expect("explicit create's rows"));
+
+        let second_id = Uuid::new_v4();
+        let second = tokio::spawn({
+            let (creator, creator_bytes) = (creator.clone(), creator_bytes.clone());
+            async move {
+                let pool = crate::test_support::named_pool("group-handle-race").await;
+                let db = Db::from_pool(pool);
+                create_channel_with_event(
+                    &db,
+                    community,
+                    second_id,
+                    NewChannel {
+                        name: "Design",
+                        channel_type: ChannelType::Group,
+                        visibility: ChannelVisibility::Open,
+                        admin_adds: true,
+                        ..new_channel(&creator_bytes, &[])
+                    },
+                    &create_event(&creator, second_id),
+                )
+                .await
+                .map(|_| ())?;
+                Ok::<_, DbError>(
+                    select_channel(&mut *db.pool().acquire().await?, community, second_id)
+                        .await?
+                        .handle,
+                )
+            }
+        });
+        crate::test_support::wait_for_lock_wait(&pool, "group-handle-race").await;
+        assert!(
+            !second.is_finished(),
+            "the default waits for the explicit handle"
+        );
+        first.commit().await.expect("commit explicit create");
+        let handle = second
+            .await
+            .expect("default create task")
+            .expect("default create");
+        assert_eq!(handle.as_deref(), Some("design-2"));
     }
 
     #[tokio::test]

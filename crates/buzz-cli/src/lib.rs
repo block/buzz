@@ -293,7 +293,7 @@ enum Cmd {
     #[command(subcommand)]
     Channels(ChannelsCmd),
     /// Create and manage groups: named lists of people (people only, never
-    /// agents) that only their owners and admins can add to
+    /// agents) that by default only their owners and admins can add to
     #[command(subcommand)]
     Groups(GroupsCmd),
     /// Get and set channel canvas documents
@@ -857,6 +857,10 @@ pub enum GroupsCmd {
         /// at most 32
         #[arg(long)]
         member: Vec<String>,
+        /// Only owners and admins add people (default). With `false`, people
+        /// join and add others under the channel rules (`join_role`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        admin_adds: bool,
     },
     /// List groups in the community
     List {
@@ -888,7 +892,7 @@ pub enum GroupsCmd {
         #[arg(long)]
         description: Option<String>,
     },
-    /// Add people to a group (owners and admins)
+    /// Add people to a group (owners and admins by default)
     Add {
         /// Group UUID
         #[arg(long)]
