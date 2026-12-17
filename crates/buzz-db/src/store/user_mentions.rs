@@ -183,7 +183,6 @@ pub async fn activate(pool: &PgPool) -> Result<()> {
 /// behind a removal; nothing is changed then.
 pub(crate) async fn try_activate(pool: &PgPool) -> Result<bool> {
     let mut tx = pool.begin().await?;
-    // scope-lint: manual: sets a timeout and reads no table
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{ACTIVATION_LOCK_TIMEOUT_MS}ms'"
     )))

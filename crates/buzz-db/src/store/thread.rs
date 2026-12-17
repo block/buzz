@@ -530,7 +530,6 @@ pub async fn get_thread_summary(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
     let row = sqlx::query(concat!(
         "SELECT root.reply_count, root.descendant_count, root.last_reply_at, ",
         recent_thread_participants_sql!(""),
@@ -775,7 +774,6 @@ pub(crate) async fn get_channel_window_on(
         .map(|r| r.stored_event.event.id.as_bytes().to_vec())
         .collect();
     if !roots.is_empty() {
-        // scope-lint: manual: macro subselects on thread_metadata and events bind community_id = $1
         let participant_rows = sqlx::query(concat!(
             "SELECT root.event_id, ",
             recent_thread_participants_sql!(""),
@@ -1050,7 +1048,6 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
         let rows = sqlx::query(concat!(
             "SELECT root.event_id, root.reply_count, root.descendant_count, root.last_reply_at, ",
             recent_thread_participants_sql!("AND tm.channel_id = root.channel_id"),

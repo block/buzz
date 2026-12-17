@@ -91,7 +91,6 @@ pub(super) async fn authored_reactions(
     targets: &[Vec<u8>],
     output: &mut Output<'_, impl Write>,
 ) -> Result<()> {
-    // scope-lint: manual: reactions selected WHERE community_id=$1
     rows(
         conn,
         output,

@@ -1658,7 +1658,6 @@ async fn lock_channel_row(
     admission: bool,
     ttl: TtlLock,
 ) -> Result<ChannelSettingsWriter<'_>> {
-    // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {} is a column predicate
     let community_id = tx.community();
     if admission {
         crate::channel_members::acquire_channel_membership_lock(

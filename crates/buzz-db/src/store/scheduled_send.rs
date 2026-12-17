@@ -702,7 +702,6 @@ pub(super) async fn is_admission_fenced(
             targets.push(owner.as_slice());
         }
     }
-    // scope-lint: manual: nip_fi_disconnects is operator-global (no community_id); macro builds predicate only
     let fenced: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS( \
              SELECT 1 FROM nip_fi_disconnects \
@@ -1044,7 +1043,6 @@ pub enum CancelTarget<'a> {
 
 macro_rules! bulk_cancel_sql {
     ($predicate:expr, $reason_param:literal, $now_param:literal) => {
-        // scope-lint: manual: locked CTE filters scheduled_sends by community_id = $1 and UPDATE joins on locked.community_id
         concat!(
             "WITH locked AS ( \
                  SELECT community_id, author, schedule_id FROM scheduled_sends \
@@ -1086,7 +1084,6 @@ pub async fn cancel_schedules_in_transaction(
     let community = *tx.community().as_uuid();
     let cancelled = match target {
         CancelTarget::Pubkey(pubkey) => {
-            // scope-lint: manual: bulk_cancel_sql! binds community_id = $1 from CommunityTx
             sqlx::query(bulk_cancel_sql!(
                 " AND (author = $2 OR owner = $2)",
                 "$3",
@@ -1100,7 +1097,6 @@ pub async fn cancel_schedules_in_transaction(
             .await?
         }
         CancelTarget::Channel(channel_id) => {
-            // scope-lint: manual: bulk_cancel_sql! binds community_id = $1 from CommunityTx
             sqlx::query(bulk_cancel_sql!(" AND channel_id = $2", "$3", "$4"))
                 .bind(community)
                 .bind(channel_id)

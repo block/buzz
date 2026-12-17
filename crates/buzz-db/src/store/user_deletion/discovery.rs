@@ -57,6 +57,7 @@ pub(super) async fn generate_inventory_on(
         .await?;
     // Operator-global discovery: deliberately do not apply the product's
     // active-community filters. One statement gives one membership snapshot.
+    // scope-lint: roster: the inventory counts every active member, writers included
     let rows = sqlx::query_as::<_, Membership>(concat!(
         "WITH owners AS (",
         include_str!("community_owners.sql"),
