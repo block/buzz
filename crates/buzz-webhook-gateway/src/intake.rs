@@ -527,7 +527,10 @@ mod tests {
             StatusCode::ACCEPTED
         );
         assert_eq!(
-            post(body, now, now, b"secret").await.unwrap().status(),
+            post(body, now + 1, now + 1, b"secret")
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
         let delivery_id = {
