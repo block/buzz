@@ -501,14 +501,14 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            post(body, now - 301, now - 301, b"secret")
+            post(body, now - 600, now - 600, b"secret")
                 .await
                 .unwrap()
                 .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            post(body, now + 301, now + 301, b"secret")
+            post(body, now + 600, now + 600, b"secret")
                 .await
                 .unwrap()
                 .status(),

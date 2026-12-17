@@ -120,4 +120,105 @@ mod tests {
             VerifyError::MalformedHeaders
         );
     }
+
+    fn signed_headers(body: &[u8], timestamp: i64) -> HeaderMap {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"example-token").unwrap();
+        mac.update(format!("{timestamp}.").as_bytes());
+        mac.update(body);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-buildkite-signature",
+            format!(
+                "timestamp={timestamp},signature={}",
+                hex::encode(mac.finalize().into_bytes())
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn malformed_and_missing_signatures_are_classified() {
+        let body = br#"{"event":"build.finished","build":{"id":"b"},"pipeline":{"id":"p"}}"#;
+        let secrets = test_secrets(&[b"example-token".to_vec()]);
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let verify = |headers: &HeaderMap| {
+            Buildkite.verify(headers, body, &secrets, now, Duration::seconds(300))
+        };
+        assert_eq!(
+            verify(&HeaderMap::new()).unwrap_err(),
+            VerifyError::MissingSignature
+        );
+        let valid_signature = "a".repeat(64);
+        let malformed = [
+            "".to_owned(),
+            "timestamp".to_owned(),
+            format!("signature={valid_signature}"),
+            "timestamp=1700000000".to_owned(),
+            format!("timestamp=1700000000,signature={valid_signature},signature={valid_signature}"),
+            format!("timestamp=1700000000,signature={valid_signature},unknown=x"),
+            format!("timestamp=invalid,signature={valid_signature}"),
+            format!("timestamp=9223372036854775807,signature={valid_signature}"),
+            "timestamp=1700000000,signature=ab".to_owned(),
+            format!("timestamp=1700000000,signature={}", "z".repeat(64)),
+        ];
+        for value in malformed {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-buildkite-signature", value.parse().unwrap());
+            assert_eq!(
+                verify(&headers).unwrap_err(),
+                VerifyError::MalformedHeaders,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_tolerance_has_inclusive_boundaries() {
+        let body = br#"{"event":"build.finished","build":{"id":"b"},"pipeline":{"id":"p"}}"#;
+        let secrets = test_secrets(&[b"example-token".to_vec()]);
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for delta in [-301, -300, 300, 301] {
+            let headers = signed_headers(body, now.timestamp() + delta);
+            let result = Buildkite.verify(&headers, body, &secrets, now, Duration::seconds(300));
+            if delta == -300 || delta == 300 {
+                assert!(result.is_ok(), "delta {delta}: {result:?}");
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    VerifyError::StaleTimestamp,
+                    "delta {delta}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_payload_requires_event_and_valid_ids() {
+        let secrets = test_secrets(&[b"example-token".to_vec()]);
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for body in [
+            &b"not json"[..],
+            br#"{"build":{"id":"b"},"pipeline":{"id":"p"}}"#,
+            br#"{"event":"build.running","build":{"id":"b"},"pipeline":{"id":"p"}}"#,
+            br#"{"event":"build.finished","pipeline":{"id":"p"}}"#,
+            br#"{"event":"build.finished","build":{"id":""},"pipeline":{"id":"p"}}"#,
+            br#"{"event":"build.finished","build":{"id":42},"pipeline":{"id":"p"}}"#,
+            br#"{"event":"build.finished","build":{"id":"b"}}"#,
+            br#"{"event":"build.finished","build":{"id":"b"},"pipeline":{"id":"bad id"}}"#,
+            br#"{"event":"build.finished","build":{"id":"b"},"pipeline":{"id":42}}"#,
+        ] {
+            let headers = signed_headers(body, now.timestamp());
+            assert_eq!(
+                Buildkite
+                    .verify(&headers, body, &secrets, now, Duration::seconds(300))
+                    .unwrap_err(),
+                VerifyError::UnsupportedEvent,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
 }

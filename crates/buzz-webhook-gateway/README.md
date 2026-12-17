@@ -94,7 +94,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -518,6 +518,13 @@ its record, including other community members in an open channel.
 
 ### Other providers
 
+Buildkite integrations use `"provider":"buildkite"` with the webhook token as
+the integration secret and HMAC signature mode enabled. Select `build.finished`
+on the Buildkite notification and limit its pipelines there. The gateway verifies
+`X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
+requests, and deduplicates identical signed bodies. Filters and message expressions
+can use `event.type`, `payload.pipeline`, and `payload.build`.
+
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
@@ -590,10 +597,3 @@ the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
 gateway pods to exit, then upgrade the image and restore the replica count.
 Apply the same sequence when rolling back across this change. Admission,
 rotation, and deletion coordinate only when every replica uses the same key.
-
-Buildkite integrations use `"provider":"buildkite"` with the webhook token as
-the integration secret and HMAC signature mode enabled. Select `build.finished`
-on the Buildkite notification and limit its pipelines there. The gateway verifies
-`X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
-requests, and deduplicates identical signed bodies. Filters and message expressions
-can use `event.type`, `payload.pipeline`, and `payload.build`.
