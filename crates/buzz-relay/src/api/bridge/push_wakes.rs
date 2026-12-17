@@ -1,0 +1,95 @@
+//! The push-wakes read: a woken client's own recent group-only wakes, as
+//! events. A push wake carries no event data (NIP-PL), so a client woken for
+//! a group mention, which its `#p` read cannot find, asks for it here instead.
+//!
+//! `[{"push_wakes": 1, "limit": <1..=50>, "since": <unix seconds>}]` names the
+//! caller's wakes the push gateway was asked to deliver and that are still
+//! useful, newest first. Each is read back as an ordinary `ids` filter, so
+//! every read gate applies to it as to any other read; a wake grants nothing.
+//! Only events whose `p` tags do not name the caller are returned: those its
+//! own `#p` read already finds.
+use crate::{api::api_error, state::AppState};
+use axum::{http::StatusCode, Json};
+use buzz_core::TenantContext;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+/// The kinds a wake can be for that mention groups (see
+/// `handlers::groups::mentions_groups`).
+const KINDS: [u16; 5] = [9, 40002, 40003, 45001, 45003];
+/// The most wakes one read returns.
+pub(super) const MAX_LIMIT: u32 = 50;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    push_wakes: u32,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+fn default_limit() -> u32 {
+    20
+}
+
+/// Whether the request asks for push wakes.
+pub(super) fn requested(filters: &[Value]) -> bool {
+    filters
+        .iter()
+        .any(|filter| filter.get("push_wakes").is_some())
+}
+
+/// The ordinary filter that reads the caller's recent wakes back, or `None`
+/// when they have none.
+pub(super) async fn resolve(
+    state: &AppState,
+    tenant: &TenantContext,
+    reader: &nostr::PublicKey,
+    filters: &[Value],
+) -> Result<Option<Vec<Value>>, (StatusCode, Json<Value>)> {
+    let invalid = || {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "push_wakes requires one version-1 filter, limit 1..50 and an optional since",
+        )
+    };
+    let [filter] = filters else {
+        return Err(invalid());
+    };
+    let request: Request = serde_json::from_value(filter.clone()).map_err(|_| invalid())?;
+    if request.push_wakes != 1 || !(1..=MAX_LIMIT).contains(&request.limit) {
+        return Err(invalid());
+    }
+    let ids = state
+        .db
+        .recent_push_wake_event_ids(
+            buzz_db::Scope::User(tenant.community(), *reader),
+            i64::from(request.limit),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "push wakes read failed");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "push wakes unavailable")
+        })?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<String> = ids.iter().map(hex::encode).collect();
+    let mut read = json!({"ids": ids, "kinds": KINDS, "limit": ids.len()});
+    if let Some(since) = request.since {
+        read["since"] = json!(since);
+    }
+    Ok(Some(vec![read]))
+}
+
+/// Whether `event`'s `p` tags name `reader_hex`, by the rule push matches
+/// mentions with (a workflow's owner attribution is no mention).
+pub(super) fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
+    event.tags.iter().any(|tag| {
+        tag.as_slice().first().map(String::as_str) == Some("p")
+            && tag.content() == Some(reader_hex)
+            && !buzz_core::filter::is_workflow_owner_attribution(event, tag)
+    })
+}

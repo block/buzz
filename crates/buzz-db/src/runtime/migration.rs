@@ -1598,6 +1598,7 @@ mod postgres_tests {
             "event_mentions",
             "user_mentions",
             "user_mentions_activation",
+            "push_wake_outbox",
             "workflow_runs",
             "workflow_approvals",
             "scheduled_workflow_fires",

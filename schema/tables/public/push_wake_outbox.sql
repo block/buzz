@@ -21,3 +21,6 @@ CREATE INDEX push_wake_outbox_due
     ON push_wake_outbox (community_id, next_attempt_at) WHERE state = 'pending';
 CREATE INDEX push_wake_outbox_recovery
     ON push_wake_outbox (community_id, lease_until) WHERE state = 'sending';
+CREATE INDEX push_wake_outbox_author_recent
+    ON push_wake_outbox (community_id, author, expires_at)
+    WHERE state IN ('sending', 'delivered');

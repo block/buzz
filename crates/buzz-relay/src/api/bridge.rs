@@ -9,6 +9,7 @@ mod git_grants;
 mod git_receipts;
 mod governance;
 mod membership_snapshot;
+mod push_wakes;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
 
@@ -1959,6 +1960,20 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // A push-wakes read becomes the ordinary `ids` read of the caller's recent
+    // wakes, so every gate below applies to it (see `push_wakes`).
+    let push_wakes = push_wakes::requested(&raw_filters);
+    let raw_filters = if push_wakes {
+        match push_wakes::resolve(state, tenant, &pubkey, &raw_filters).await? {
+            Some(read) => read,
+            None => {
+                caller.read_artifact(&raw_filters);
+                return Ok(Json(Value::Array(Vec::new())));
+            }
+        }
+    } else {
+        raw_filters
+    };
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -2565,6 +2580,11 @@ async fn query_member_events(
                     // shared-gate (kind:30175 without ["shared","true"]). Single call
                     // covers all three gated event classes.
                     if !crate::handlers::req::event_visible_to_reader(&se.event, &pubkey_bytes) {
+                        continue;
+                    }
+                    // Push wakes return only group-only wakes: the caller's
+                    // own `#p` read finds the rest.
+                    if push_wakes && push_wakes::mentions_reader(&se.event, &authed_pubkey_hex) {
                         continue;
                     }
                     if let Ok(v) = serde_json::to_value(&se.event) {
@@ -3853,6 +3873,10 @@ mod artifact_postgres_tests;
 #[cfg(test)]
 #[path = "typing_postgres_tests.rs"]
 mod typing_postgres_tests;
+
+#[cfg(test)]
+#[path = "bridge/push_wakes_postgres_tests.rs"]
+mod push_wakes_postgres_tests;
 
 #[cfg(test)]
 pub(crate) mod postgres_tests {

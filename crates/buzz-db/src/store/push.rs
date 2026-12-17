@@ -1409,6 +1409,38 @@ pub async fn disable_endpoint_generation(
     Ok(result.rows_affected() == 1)
 }
 
+/// [`recent_wake_event_ids`]: only live wakes (`expires_at` after now), which
+/// `push_wake_outbox_author_recent` range-scans, however many expired rows the
+/// author has.
+const RECENT_WAKE_EVENT_IDS_SQL: &str = "SELECT event_id FROM ( \
+         SELECT DISTINCT ON (event_id) event_id, created_at FROM push_wake_outbox \
+         WHERE community_id = $1 AND author = $2 \
+           AND state IN ('sending', 'delivered') \
+           AND expires_at > EXTRACT(EPOCH FROM now())::bigint \
+         ORDER BY event_id, created_at DESC \
+     ) w ORDER BY created_at DESC LIMIT $3";
+
+/// The source event ids of `author`'s most recent wakes that the push gateway
+/// was asked to deliver and that are still useful (not past `expires_at`),
+/// newest first, at most `limit`. A wake carries no event data, so a woken
+/// client reads these back (see the relay's push-wakes read).
+pub async fn recent_wake_event_ids(
+    pool: &PgPool,
+    community: CommunityId,
+    author: &[u8],
+    limit: i64,
+) -> Result<Vec<Vec<u8>>> {
+    let mut connection =
+        acquire_operation_connection(pool, crate::observability::WriterOperation::Authorization)
+            .await?;
+    Ok(sqlx::query_scalar(RECENT_WAKE_EVENT_IDS_SQL)
+        .bind(community.as_uuid())
+        .bind(author)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?)
+}
+
 /// Delete terminal/expired outbox rows older than a retention cutoff.
 ///
 /// NIP-RS hard purge only targets kind 30078, which is not push-eligible and
@@ -1628,6 +1660,20 @@ impl Db {
     ) -> Result<bool> {
         let (community, author) = scope.user_key()?;
         crate::push::author_admitted(&self.pool, community, author.as_bytes(), admission).await
+    }
+
+    /// The source event ids of the lease author's recent, still-useful wakes,
+    /// newest first, at most `limit` (see [`crate::push::recent_wake_event_ids`]).
+    ///
+    /// Scope: [`Scope::User`], the lease author.
+    #[datastore_span(name = "recent_push_wake_event_ids", system = "postgresql")]
+    pub async fn recent_push_wake_event_ids(
+        &self,
+        scope: Scope,
+        limit: i64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let (community, author) = scope.user_key()?;
+        crate::push::recent_wake_event_ids(&self.pool, community, author.as_bytes(), limit).await
     }
 
     /// Mark a fenced wake claim delivered.
@@ -2811,6 +2857,77 @@ mod postgres_tests {
             prune_wake_outbox(&pool, community, cutoff).await.unwrap(),
             1
         );
+    }
+
+    /// The push-wakes read is served by `push_wake_outbox_author_recent` with
+    /// `expires_at` in the index condition, so it reads only live wakes
+    /// however many expired ones the author has (the outbox is not pruned).
+    /// Mutation: key the index on `created_at`, or drop the expiry bound from
+    /// the read → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn recent_wakes_range_scan_only_live_wakes() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .expect("no seq scan");
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {RECENT_WAKE_EVENT_IDS_SQL}"
+        )))
+        .bind(community.as_uuid())
+        .bind([27u8; 32].as_slice())
+        .bind(20_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("explain");
+        fn index_cond(node: &serde_json::Value) -> Option<String> {
+            if node["Index Name"] == "push_wake_outbox_author_recent" {
+                return node["Index Cond"].as_str().map(str::to_owned);
+            }
+            node["Plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(index_cond)
+        }
+        let cond = index_cond(&plan[0]["Plan"]).unwrap_or_else(|| panic!("index not used: {plan}"));
+        assert!(
+            cond.contains("expires_at >"),
+            "expiry is not an index bound: {cond}"
+        );
+        // The rows it finds: live delivered and sending wakes, newest first.
+        drop(tx);
+        let author = [27u8; 32];
+        for (n, state, expires_in) in [
+            (1u8, "delivered", 3600),
+            (2, "sending", 3600),
+            (3, "delivered", -1),
+            (4, "pending", 3600),
+        ] {
+            sqlx::query(
+                "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
+                 lease_generation, endpoint_hash, event_id, class, expires_at, state, created_at) \
+                 VALUES ($1, $2, 'i', 1, $3, $4, 'default', \
+                         EXTRACT(EPOCH FROM now())::bigint + $5, $6, now() + make_interval(secs => $7))",
+            )
+            .bind(community.as_uuid())
+            .bind(author.as_slice())
+            .bind([n; 32].as_slice())
+            .bind([n; 32].as_slice())
+            .bind(i64::from(expires_in))
+            .bind(state)
+            .bind(f64::from(n))
+            .execute(&pool)
+            .await
+            .expect("insert wake");
+        }
+        let ids = recent_wake_event_ids(&pool, community, &author, 20)
+            .await
+            .expect("read");
+        assert_eq!(ids, vec![vec![2u8; 32], vec![1u8; 32]]);
     }
 
     #[tokio::test]

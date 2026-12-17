@@ -73,3 +73,26 @@ usually within seconds of it being stored, so someone who joins the group in
 that gap can be woken. A non-member's wake is delivered only while they are
 still in the group; a channel member's wake already queued is delivered even
 if they leave the group first, since they can read the channel either way.
+
+A wake carries no event, and a phone's own `#p` read cannot find a group
+mention, so a relay that advertises `buzz-push-wakes` (push on and
+`BUZZ_MENTIONABLE_GROUPS` on) answers a woken phone's read of its recent
+wakes on NIP-98 `POST /query`:
+
+```json
+[{"push_wakes": 1, "limit": 20, "since": 1760025600}]
+```
+
+The filter must be alone, with `push_wakes` 1, an optional `limit` from 1 to
+50 (20 when absent) and an optional `since` in unix seconds; anything else is
+`400`. The relay takes the caller's own wakes the gateway was asked to
+deliver that are still useful (at most an hour after their event), newest
+first, up to `limit`, and reads their events back as an ordinary `ids` read
+of kinds 9, 40002, 40003, 45001 and 45003, so every read gate applies: a
+wake grants nothing. It returns those events whose `p` tags do not name the
+caller (group mentions, and wakes from broader lease filters), as a plain
+array of signed events; the phone's `#p` read already finds the rest. A
+phone that holds several accounts reads with each account's NIP-98 signature,
+and gets only that account's wakes. A phone that gets a burst of wakes reads
+once for all of them, not once per wake, and retries a failed read with
+jittered backoff.
