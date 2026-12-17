@@ -578,6 +578,11 @@ pub(crate) async fn nip11_document(
                 max_intents: MAX_INTENTS,
                 eligible_kinds: ELIGIBLE_KINDS,
             });
+            if state.config.buzz_v1_read_state_signal_enabled {
+                info.supported_extensions
+                    .get_or_insert_default()
+                    .push(crate::api::buzz_v1::READ_STATE_SIGNAL_EXTENSION.to_string());
+            }
         }
         if state.config.membership_snapshot_enabled {
             info.membership_snapshot = Some(serde_json::json!({

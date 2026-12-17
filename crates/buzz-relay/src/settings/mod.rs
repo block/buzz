@@ -1149,6 +1149,12 @@ pub static V1_RETENTION_SECONDS: Startup<Result<String, std::env::VarError>> = s
     Parse::Custom(Ok),
     "Personal read retention in seconds; read only when v1 is enabled.",
 );
+pub static V1_READ_STATE_SIGNAL_ENABLED: Startup<bool> = startup(
+    "BUZZ_V1_READ_STATE_SIGNAL_ENABLED",
+    V1,
+    Parse::Lenient(false, exactly_true),
+    "Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled.",
+);
 pub static MEMBERSHIP_SNAPSHOT_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED",
     V1,
@@ -1866,6 +1872,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &KLIPY_API_KEY,
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
+    &V1_READ_STATE_SIGNAL_ENABLED,
     &MEMBERSHIP_SNAPSHOT_ENABLED,
     &MEMBERSHIP_PUBLIC_ENABLED,
     &LIVE_MENTIONS_ENABLED,
