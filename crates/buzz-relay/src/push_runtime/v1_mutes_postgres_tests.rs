@@ -9,6 +9,8 @@ use uuid::Uuid;
 /// A reader in two channels, `muted` (which the test mutes) and `open`, with a
 /// phone lease that matches every message in both, so only the reader's
 /// `/buzz/v1` read state decides what wakes. `sender` writes every message.
+/// The lease says it can take the skips (`skip_aware`) unless the test builds
+/// the room without it.
 struct Room {
     state: Arc<crate::state::AppState>,
     community: CommunityId,
@@ -17,10 +19,15 @@ struct Room {
     sender: Keys,
     muted: Uuid,
     open: Uuid,
+    skip_aware: bool,
 }
 
 impl Room {
     async fn new() -> Self {
+        Self::with_lease_capability(true).await
+    }
+
+    async fn with_lease_capability(skip_aware: bool) -> Self {
         let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
             .expect("local Postgres and Redis");
@@ -43,6 +50,7 @@ impl Room {
             sender,
             muted,
             open,
+            skip_aware,
         };
         room.join_and_lease().await;
         room
@@ -82,6 +90,7 @@ impl Room {
                 endpoint_grant: "opaque-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                skip_aware: self.skip_aware,
             },
         )
         .await
@@ -234,6 +243,7 @@ impl Room {
             lease_generation: 1,
             endpoint_grant: "opaque-grant".into(),
             class: "default".into(),
+            skip_aware: self.skip_aware,
             expires_at: i64::MAX / 2,
             queued_at: chrono::Utc::now(),
             attempt: 1,
@@ -625,4 +635,48 @@ async fn agents_only_messages_wake_only_whom_they_tag_when_enabled() {
         room.ingest(event.clone()).await;
     }
     room.assert_wakes(&cases, Setting::AgentsOnly).await;
+}
+
+/// Both skips apply only to a lease that says it can take them (NIP-PL
+/// `skip_aware`), at match time and at send time. With both settings on and
+/// the same mute, a skip-aware lease loses the muted message and the
+/// agents-only one, and its queued wake for the muted message is held back;
+/// a lease without the capability, as every phone sends today, keeps all of
+/// them. A queued wake whose message is gone sends nothing for the skip-aware
+/// lease. Mutations: read every lease as skip-aware at match time → RED
+/// (the older lease stops waking); read none as skip-aware → RED (the
+/// skip-aware lease wakes); drop the send gate → RED (the older lease's
+/// queued wake is held back); send a gone message → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn only_a_skip_aware_lease_loses_wakes_to_mutes_and_agents_only() {
+    for skip_aware in [true, false] {
+        let room = Room::with_lease_capability(skip_aware).await;
+        let (muted, open) = (room.muted, room.open);
+        let muted_message = room.message(muted, None, false);
+        let agents_only = room.agents_only(open, false);
+        let plain = room.message(open, None, false);
+        for event in [&muted_message, &agents_only, &plain] {
+            room.ingest(event.clone()).await;
+        }
+        room.mute(muted, None).await;
+
+        let batch = room.batch(&[&muted_message, &agents_only, &plain]).await;
+        let gone = room.message(open, None, false);
+        let sent = [
+            room.sends(&room.queued_wake(&muted_message, muted), true)
+                .await,
+            room.sends(&room.queued_wake(&plain, open), true).await,
+            room.sends(&room.queued_wake(&gone, open), true).await,
+        ];
+        assert_eq!(
+            (room.wakes(&batch, true, true).await, sent),
+            (
+                vec![!skip_aware, !skip_aware, true],
+                [!skip_aware, true, !skip_aware],
+            ),
+            "skip_aware={skip_aware}: matcher (muted, agents-only, plain), \
+             then send (muted, plain, gone)"
+        );
+    }
 }

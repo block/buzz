@@ -463,14 +463,18 @@ clock skew, and messages with the identical stamp are read together.
 
 A phone's push lease (NIP-PL) says what may wake it. Two relay settings, both
 off by default, hold back more. Both apply after a lease's filters match, from
-the lease author's own state, and never widen what a filter matches. A message
+the lease author's own state, and never widen what a filter matches. Both
+apply only to a lease that says it can take them (see [Older
+phones](#older-phones-and-deploy-order)); every other lease wakes as if both
+were off. A message
 that tags the lease's author with `p` (in any letter case, as the mention feed
 counts it) always gets through both, except an agents-only thread title.
 
 With `BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay skips a message where every
 scope it sits in is quiet for the lease's author through this API. It checks
 when it queues a wake and again just before it sends one, so a mute set in
-between still holds it back:
+between still holds it back. The check before sending reads the message first,
+so a message that tags the person goes out without reading their mutes:
 
 | The message | Skipped when |
 |---|---|
@@ -488,7 +492,9 @@ already wake. Messages outside a channel are unchanged. If the relay cannot
 read this state when it matches, a message that tags the person still wakes
 them and the rest waits for a retry. A match is tried a bounded number of
 times, so if the state stays unreadable past the last try, the untagged pushes
-it held back are dropped.
+it held back are dropped. A wake is tied to the lease generation it matched
+under, so a phone that renews its lease while such a match waits for its retry
+can get that message's push twice, or not at all.
 
 Push and the list differ here on purpose:
 
@@ -509,10 +515,23 @@ message (`["audience","agents"]`) for every lease except those of the people it
 tags. An agents-only thread title (NIP-TT) stays quiet even for the people it
 tags, as NIP-TT says it never notifies.
 
-Before turning either setting on, phones must show only the message that woke
-them. A wake carries no event id (NIP-PL), and a phone that answers one by
-showing the newest message its lease matches can show a newer skipped
-message and never show the one that woke it.
+#### Older phones and deploy order
+
+Both settings apply only to a lease that carries the NIP-PL member
+`skip_aware: true`, when the relay matches and again when it sends. A phone
+sets it only once it shows just the message that woke it. A wake carries no
+event id (NIP-PL), and a phone that answers one by showing the newest message
+its lease matches can show a newer skipped message and never show the one
+that woke it. A lease without it, as every older phone sends, gets every push
+it got before, with either setting on.
+
+A relay built before `skip_aware` rejects a lease that carries it as an
+unknown field, and that phone then gets no pushes from that relay. Upgrade
+every relay node for a community before releasing a phone build that sends
+it. A phone that stops sending it clears it with its next lease to an
+upgraded relay. A relay node on an older build leaves the stored value as it
+was when it renews a lease, so after a relay rollback, a phone that has since
+stopped sending it keeps it until it renews through an upgraded node.
 
 ## Moving over from NIP-RS
 

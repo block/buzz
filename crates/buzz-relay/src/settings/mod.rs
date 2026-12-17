@@ -1018,13 +1018,13 @@ pub static PUSH_V1_MUTES_ENABLED: Startup<bool> = startup(
     "BUZZ_PUSH_V1_MUTES_ENABLED",
     PUSH,
     Parse::Lenient(false, exactly_true),
-    "Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true; needs BUZZ_V1_ENABLED). Turn on only once phones show just the message that woke them.",
+    "Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true; needs BUZZ_V1_ENABLED). Applies only to leases that set NIP-PL skip_aware.",
 );
 pub static PUSH_SKIP_AGENTS_ONLY_ENABLED: Startup<bool> = startup(
     "BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED",
     PUSH,
     Parse::Lenient(false, exactly_true),
-    "Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Turn on only once phones show just the message that woke them.",
+    "Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Applies only to leases that set NIP-PL skip_aware.",
 );
 pub static PUSH_EXECUTOR_KEY_ID: Startup<Text> = startup(
     "BUZZ_PUSH_EXECUTOR_KEY_ID",

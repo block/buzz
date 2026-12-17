@@ -136,8 +136,11 @@ async fn matcher_loop(state: &AppState) {
 /// listed channels, where a mention reaches a non-member, the lease
 /// authors' `/buzz/v1` mutes and awake threads (empty unless
 /// `push_v1_mutes_enabled`; `None` until [`match_batch`] loads them for the
-/// leases whose filters matched, and when that load fails), and whether
-/// agents-only messages are skipped (`push_skip_agents_only_enabled`).
+/// leases whose filters matched, and when that load fails), whether
+/// agents-only messages are skipped (`push_skip_agents_only_enabled`), and
+/// the skip-aware leases' installations by author, the only leases either
+/// skip applies to.
+#[cfg_attr(test, derive(Default))]
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
@@ -145,6 +148,22 @@ struct MatchContext {
     listed: std::collections::HashSet<uuid::Uuid>,
     read_state: Option<buzz_db::push::PushReadState>,
     skip_agents_only: bool,
+    skip_aware: SkipAwareLeases,
+}
+
+/// The skip-aware leases' installation ids, by lease author.
+type SkipAwareLeases = std::collections::HashMap<Vec<u8>, std::collections::HashSet<String>>;
+
+/// The installations of `leases` that are skip-aware (NIP-PL `skip_aware`).
+fn skip_aware_leases(leases: &[buzz_db::push::MatchLease]) -> SkipAwareLeases {
+    let mut aware = SkipAwareLeases::new();
+    for lease in leases.iter().filter(|lease| lease.skip_aware) {
+        aware
+            .entry(lease.author.clone())
+            .or_default()
+            .insert(lease.installation_id.clone());
+    }
+    aware
 }
 
 /// What one job's match means for its batch: the metric result, the wakes to
@@ -221,6 +240,7 @@ async fn load_match_context(
         .into_iter()
         .collect();
     Ok(MatchContext {
+        skip_aware: skip_aware_leases(&leases),
         leases,
         memberships,
         named_only,
@@ -1065,6 +1085,7 @@ mod tests {
                 installation_id: "phone".into(),
                 generation: 1,
                 subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
+                skip_aware: false,
                 expires_at: Utc::now().timestamp() + 3600,
             }],
             memberships: [legacy, system, future]
@@ -1078,6 +1099,7 @@ mod tests {
             listed: Default::default(),
             read_state: Some(Default::default()),
             skip_agents_only: false,
+            skip_aware: Default::default(),
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1160,6 +1182,7 @@ mod tests {
                     "class": "default",
                     "ignore": [{"kinds": [9], "authors": [me]}],
                 }]),
+                skip_aware: false,
                 expires_at: Utc::now().timestamp() + 3600,
             }
         };
@@ -1173,6 +1196,7 @@ mod tests {
             listed: Default::default(),
             read_state: Some(Default::default()),
             skip_agents_only: false,
+            skip_aware: Default::default(),
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1217,6 +1241,7 @@ mod tests {
                         "class": "default",
                         "suppress": {"p_tags_max": 1},
                     }]),
+                    skip_aware: false,
                     ..lease(&agent)
                 }],
                 memberships: [(channel, author(&agent))].into_iter().collect(),
@@ -1224,6 +1249,7 @@ mod tests {
                 listed: Default::default(),
                 read_state: Some(Default::default()),
                 skip_agents_only: false,
+                skip_aware: Default::default(),
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1269,6 +1295,7 @@ mod tests {
                     installation_id: "phone".into(),
                     generation: 1,
                     subscriptions,
+                    skip_aware: false,
                     expires_at: Utc::now().timestamp() + 3600,
                 })
                 .collect(),
@@ -1277,6 +1304,7 @@ mod tests {
             listed: Default::default(),
             read_state: Some(Default::default()),
             skip_agents_only: false,
+            skip_aware: Default::default(),
         };
         let event = EventBuilder::new(Kind::Custom(9), "hi")
             .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
@@ -1315,13 +1343,13 @@ mod tests {
                 installation_id: "phone".into(),
                 generation: 1,
                 subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
+                skip_aware: false,
                 expires_at: Utc::now().timestamp() + 3600,
             }],
-            memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
             read_state: Some(Default::default()),
-            skip_agents_only: false,
+            ..Default::default()
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1593,6 +1621,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions: &subscriptions,
+                        skip_aware: false,
                     },
                 )
                 .await
@@ -1756,6 +1785,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions,
+                        skip_aware: false,
                     },
                 )
                 .await
@@ -1888,6 +1918,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    skip_aware: false,
                 },
             )
             .await
@@ -1963,6 +1994,7 @@ mod postgres_tests {
             lease_generation: 1,
             endpoint_grant: "opaque-grant".into(),
             class: "default".into(),
+            skip_aware: false,
             expires_at: i64::MAX / 2,
             queued_at: chrono::Utc::now(),
             attempt: 1,

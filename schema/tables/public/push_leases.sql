@@ -15,6 +15,7 @@ CREATE TABLE push_leases (
     subscriptions JSONB,
     expires_at BIGINT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    skip_aware BOOLEAN NOT NULL DEFAULT false,
     PRIMARY KEY (community_id, author, installation_id),
     UNIQUE (community_id, source_event_id),
     CHECK ((active AND endpoint_hash IS NOT NULL AND endpoint_grant IS NOT NULL AND max_class IS NOT NULL AND subscriptions IS NOT NULL)

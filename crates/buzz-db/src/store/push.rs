@@ -82,6 +82,10 @@ pub struct ActiveLease<'a> {
     pub max_class: &'a str,
     /// Validated subscription array stored for matching.
     pub subscriptions: &'a Value,
+    /// Whether the installation presents a wake only from what the relay
+    /// would wake it for (NIP-PL `skip_aware`), so relay-local skips may
+    /// apply to it.
+    pub skip_aware: bool,
 }
 
 /// Result of applying a lease replacement.
@@ -148,6 +152,9 @@ pub struct ClaimedWake {
     pub queued_at: DateTime<Utc>,
     /// Attempt number, starting at one for the first claim.
     pub attempt: i32,
+    /// Whether relay-local skips may apply to the lease that queued this wake
+    /// (NIP-PL `skip_aware`); the generation fence makes it the same lease.
+    pub skip_aware: bool,
 }
 
 /// Outcome when a worker performs the final, load-bearing send-time check.
@@ -172,6 +179,8 @@ pub struct MatchLease {
     pub subscriptions: Value,
     /// Lease expiry as a Unix timestamp.
     pub expires_at: i64,
+    /// Whether relay-local skips may apply to this lease (NIP-PL `skip_aware`).
+    pub skip_aware: bool,
 }
 
 /// Result of atomically accepting a signed push lease and its effective state.
@@ -375,6 +384,7 @@ pub async fn accept_lease_event(
     )
     .await?;
 
+    let skip_aware = active.is_some_and(|active| active.skip_aware);
     let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = active
         .map_or((false, None, None, None, None), |active| {
             (
@@ -388,18 +398,19 @@ pub async fn accept_lease_event(
     if let Err(error) = sqlx::query(
         r#"INSERT INTO push_leases (community_id,author,installation_id,source_event_id,
             source_created_at,generation,active,endpoint_hash,endpoint_grant,max_class,
-            subscriptions,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            subscriptions,expires_at,skip_aware) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         ON CONFLICT (community_id,author,installation_id) DO UPDATE SET
             source_event_id=EXCLUDED.source_event_id, source_created_at=EXCLUDED.source_created_at,
             generation=EXCLUDED.generation, active=EXCLUDED.active, endpoint_enabled=true,
             endpoint_hash=EXCLUDED.endpoint_hash,
             endpoint_grant=EXCLUDED.endpoint_grant, max_class=EXCLUDED.max_class,
-            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at, updated_at=now()"#,
+            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at,
+            skip_aware=EXCLUDED.skip_aware, updated_at=now()"#,
     )
     .bind(community.as_uuid()).bind(author).bind(installation_id)
     .bind(version.source_event_id).bind(version.source_created_at).bind(version.generation)
     .bind(is_active).bind(endpoint_hash).bind(endpoint_grant)
-    .bind(max_class).bind(subscriptions).bind(version.expires_at)
+    .bind(max_class).bind(subscriptions).bind(version.expires_at).bind(skip_aware)
     .execute(tx.conn()).await
     {
         if let Some(outcome) = constraint_acceptance_outcome(&error) {
@@ -483,6 +494,7 @@ async fn replace_lease(
         ),
         None => (false, None, None, None, None),
     };
+    let skip_aware = active.is_some_and(|active| active.skip_aware);
 
     // T1b: an activating replacement can flip the community from "no eligible
     // lease" to "eligible"; serialize it against the event producer's shared
@@ -506,8 +518,8 @@ async fn replace_lease(
         INSERT INTO push_leases (
             community_id, author, installation_id, source_event_id,
             source_created_at, generation, active, endpoint_hash,
-            endpoint_grant, max_class, subscriptions, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            endpoint_grant, max_class, subscriptions, expires_at, skip_aware
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT (community_id, author, installation_id) DO UPDATE SET
             source_event_id = EXCLUDED.source_event_id,
             source_created_at = EXCLUDED.source_created_at,
@@ -519,6 +531,7 @@ async fn replace_lease(
             max_class = EXCLUDED.max_class,
             subscriptions = EXCLUDED.subscriptions,
             expires_at = EXCLUDED.expires_at,
+            skip_aware = EXCLUDED.skip_aware,
             updated_at = now()
         WHERE (
                 EXCLUDED.source_created_at > push_leases.source_created_at
@@ -543,6 +556,7 @@ async fn replace_lease(
     .bind(max_class)
     .bind(subscriptions)
     .bind(version.expires_at)
+    .bind(skip_aware)
     .fetch_optional(tx.conn())
     .await?;
 
@@ -1041,7 +1055,7 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
     let rows = sqlx::query(
-        "SELECT author, installation_id, generation, subscriptions, expires_at \
+        "SELECT author, installation_id, generation, subscriptions, expires_at, skip_aware \
          FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
          AND expires_at > EXTRACT(EPOCH FROM now())::bigint",
     )
@@ -1056,6 +1070,7 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
                 generation: row.try_get("generation")?,
                 subscriptions: row.try_get("subscriptions")?,
                 expires_at: row.try_get("expires_at")?,
+                skip_aware: row.try_get("skip_aware")?,
             })
         })
         .collect()
@@ -1184,7 +1199,7 @@ pub async fn claim_due_wakes(
         RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
                   l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-                  o.attempts
+                  o.attempts, l.skip_aware
         "#,
     )
     .bind(community.as_uuid())
@@ -1217,7 +1232,7 @@ pub async fn revalidate_wake_for_send(
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
                l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-               o.attempts
+               o.attempts, l.skip_aware
         FROM push_wake_outbox o
         JOIN push_leases l
           ON l.community_id = o.community_id
@@ -1460,6 +1475,7 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
         attempt: row.try_get("attempts")?,
+        skip_aware: row.try_get("skip_aware")?,
     })
 }
 
@@ -1920,6 +1936,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    skip_aware: false,
                 },
             )
             .await
@@ -1950,6 +1967,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    skip_aware: false,
                 }),
             ),
             (&inactive, 2, None),
@@ -1999,6 +2017,79 @@ mod postgres_tests {
         assert!(events.iter().all(|e| e.channel_id.is_none()));
     }
 
+    /// Both lease writers store the lease's NIP-PL `skip_aware` capability,
+    /// and a renewal without it clears it, so the matcher reads what the
+    /// current lease says. Mutations: leave the column out of either writer's
+    /// update → RED (the stale true survives a renewal without it); bind
+    /// false → RED (the first lease reads false).
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn both_lease_writers_store_the_current_skip_aware_capability() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let keys = nostr::Keys::generate();
+        let endpoint = [43; 32];
+        let subscriptions = serde_json::json!([]);
+        let active = |skip_aware| ActiveLease {
+            endpoint_hash: &endpoint,
+            endpoint_grant: "opaque-grant",
+            max_class: "default",
+            subscriptions: &subscriptions,
+            skip_aware,
+        };
+        let read = || async {
+            active_match_leases(&pool, community)
+                .await
+                .expect("load leases")
+                .into_iter()
+                .map(|lease| (lease.generation, lease.skip_aware))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        for (generation, skip_aware) in [(1_i64, true), (2, false)] {
+            let created_at = 100 + generation as u64;
+            let event = lease_event(&keys, "install", created_at);
+            let outcome = accept_lease_event(
+                &pool,
+                community,
+                &event,
+                "install",
+                LeaseVersion {
+                    source_event_id: event.id.as_bytes(),
+                    source_created_at: created_at as i64,
+                    generation,
+                    expires_at: i64::MAX / 2,
+                },
+                Some(active(skip_aware)),
+                16,
+            )
+            .await
+            .expect("accept lease");
+            assert_eq!(outcome, AcceptLeaseOutcome::Accepted);
+            seen.extend(read().await);
+        }
+        for (generation, skip_aware) in [(3_i64, true), (4, false)] {
+            let outcome = replace_active_lease(
+                &pool,
+                community,
+                keys.public_key().as_bytes(),
+                "install",
+                LeaseVersion {
+                    source_event_id: &[generation as u8; 32],
+                    source_created_at: 100 + generation,
+                    generation,
+                    expires_at: i64::MAX / 2,
+                },
+                active(skip_aware),
+            )
+            .await
+            .expect("replace lease");
+            assert_eq!(outcome, ReplaceLeaseOutcome::Accepted);
+            seen.extend(read().await);
+        }
+        assert_eq!(seen, [(1, true), (2, false), (3, true), (4, false)]);
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn acceptance_constraint_failure_rolls_back_source_event() {
@@ -2025,6 +2116,7 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "not-a-class",
                 subscriptions: &subscriptions,
+                skip_aware: false,
             }),
             16,
         )
@@ -2078,6 +2170,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    skip_aware: false,
                 }),
                 16,
             )
@@ -2103,6 +2196,7 @@ mod postgres_tests {
                 endpoint_grant: "replacement-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                skip_aware: false,
             }),
             16,
         )
@@ -2151,6 +2245,7 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                skip_aware: false,
             },
         )
         .await
@@ -2212,6 +2307,7 @@ mod postgres_tests {
                     endpoint_grant: "grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    skip_aware: false,
                 },
             )
             .await
@@ -3204,6 +3300,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions: &serde_json::json!([]),
+                        skip_aware: false,
                     },
                 )
                 .await

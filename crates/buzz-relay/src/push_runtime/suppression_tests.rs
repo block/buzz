@@ -55,22 +55,25 @@ fn agents_only_messages_wake_only_whom_they_tag() {
     }
 }
 
-/// One member's lease in one channel, with `read_state` as loaded (None =
-/// the read-state query failed) and the agents-only rule as given.
+/// One member's skip-aware lease in one channel, with `read_state` as loaded
+/// (None = the read-state query failed) and the agents-only rule as given.
 fn member_context(
     author: &[u8],
     channel: uuid::Uuid,
     read_state: Option<buzz_db::push::PushReadState>,
     skip_agents_only: bool,
 ) -> MatchContext {
+    let leases = vec![buzz_db::push::MatchLease {
+        author: author.to_vec(),
+        installation_id: "phone".into(),
+        generation: 1,
+        subscriptions: serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
+        skip_aware: true,
+        expires_at: Utc::now().timestamp() + 3600,
+    }];
     MatchContext {
-        leases: vec![buzz_db::push::MatchLease {
-            author: author.to_vec(),
-            installation_id: "phone".into(),
-            generation: 1,
-            subscriptions: serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
-            expires_at: Utc::now().timestamp() + 3600,
-        }],
+        skip_aware: skip_aware_leases(&leases),
+        leases,
         memberships: [(channel, author.to_vec())].into_iter().collect(),
         named_only: NamedOnlyChannels::default(),
         listed: Default::default(),
@@ -100,6 +103,87 @@ fn channel_job(channel: uuid::Uuid, tags: &[&[&str]]) -> buzz_db::push::BatchedM
 fn outcome(context: &MatchContext, channel: uuid::Uuid, tags: &[&[&str]]) -> (bool, bool) {
     let matched = job_match(&channel_job(channel, tags), context).unwrap();
     (!matched.wakes.is_empty(), matched.deferred)
+}
+
+/// The skips apply only to a lease that says it can take them (NIP-PL
+/// `skip_aware`). One author's phone carries the capability and the same
+/// author's tablet does not: a muted message and an agents-only one wake only
+/// the tablet, a failed read-state load defers only the phone, and only the
+/// phone's match is probed. With no skip-aware lease at all, everything wakes
+/// and nothing defers, as with an older phone today.
+/// Mutations: drop the match gate → RED (the tablet stops waking); gate on the
+/// author alone → RED (the tablet follows the phone); drop the probe gate →
+/// RED (a match with no skip-aware lease is probed); drop the no-skip-aware
+/// bypass →
+/// still GREEN, as the per-wake gate gives the same verdicts.
+#[test]
+fn skips_apply_only_to_leases_that_say_they_can_take_them() {
+    let reader = nostr::Keys::generate();
+    let channel = uuid::Uuid::new_v4();
+    let author = reader.public_key().to_bytes().to_vec();
+    let muted = || buzz_db::push::PushReadState {
+        muted: [(channel, author.clone(), Vec::new())].into(),
+        ..Default::default()
+    };
+    let with_tablet = |read_state, phone_aware: bool| {
+        let mut context = member_context(&author, channel, read_state, true);
+        context.leases[0].skip_aware = phone_aware;
+        let mut tablet = context.leases[0].clone();
+        tablet.installation_id = "tablet".into();
+        tablet.skip_aware = false;
+        context.leases.push(tablet);
+        context.skip_aware = skip_aware_leases(&context.leases);
+        context
+    };
+    let woken = |context: &MatchContext, tags: &[&[&str]]| {
+        let matched = job_match(&channel_job(channel, tags), context).unwrap();
+        let mut installations: Vec<String> = matched
+            .wakes
+            .into_iter()
+            .map(|wake| wake.installation_id)
+            .collect();
+        installations.sort();
+        (installations, matched.deferred)
+    };
+    let agents: &[&str] = &["audience", "agents"];
+    let both = || vec!["phone".to_string(), "tablet".to_string()];
+    let tablet = || vec!["tablet".to_string()];
+    let mixed = with_tablet(Some(muted()), true);
+    let failed = with_tablet(None, true);
+    let older = with_tablet(Some(muted()), false);
+    assert_eq!(
+        [
+            woken(&mixed, &[]),
+            woken(&mixed, &[agents]),
+            woken(&failed, &[]),
+            woken(&older, &[]),
+            woken(&older, &[agents]),
+        ],
+        [
+            (tablet(), false),
+            (tablet(), false),
+            (tablet(), true),
+            (both(), false),
+            (both(), false),
+        ],
+        "muted, agents-only, read state failed, then muted and agents-only with no skip-aware lease"
+    );
+
+    let job = channel_job(channel, &[]);
+    let batch = buzz_db::push::ClaimedMatchBatch {
+        community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+        claim_id: uuid::Uuid::nil(),
+        jobs: vec![job.clone()],
+    };
+    let probes = |context: &MatchContext| {
+        let matches = vec![match_job(&job, context)];
+        context.read_state_probes(&batch, &matches).len()
+    };
+    assert_eq!(
+        [probes(&failed), probes(&with_tablet(None, false))],
+        [1, 0],
+        "one probe for the phone's match; none with no skip-aware lease"
+    );
 }
 
 /// A message that tags the reader gets through their mute in any letter
@@ -272,8 +356,10 @@ fn read_state_is_probed_only_for_matches_that_wait_on_it() {
         installation_id: "carol".into(),
         generation: 1,
         subscriptions: serde_json::json!([{"filter": {"kinds": [7]}, "class": "default"}]),
+        skip_aware: true,
         expires_at: Utc::now().timestamp() + 3600,
     });
+    context.skip_aware = skip_aware_leases(&context.leases);
     context.memberships.insert((channel, carol_key));
     let alice_hex = alice.public_key().to_hex();
     let plain = channel_job(channel, &[]);

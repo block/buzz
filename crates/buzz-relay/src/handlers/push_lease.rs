@@ -39,6 +39,13 @@ pub struct LeasePlaintext {
     pub transport: Option<String>,
     pub endpoint: Option<String>,
     pub subscriptions: Option<Vec<Subscription>>,
+    /// Optional on an active lease: the installation presents a wake only
+    /// from what the executor would itself wake it for, so the executor may
+    /// skip messages from the lease author's own relay-local state (muted or
+    /// unfollowed scopes, agents-only messages). Absent means false, and the
+    /// executor applies no such skip to this lease.
+    #[serde(default)]
+    pub skip_aware: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -170,7 +177,7 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
     } else {
         &["v", "origin", "generation", "active"]
     };
-    let optional: &[&str] = &[];
+    let optional: &[&str] = if active { &["skip_aware"] } else { &[] };
     if let Some(key) = required.iter().find(|key| !object.contains_key(**key)) {
         return Err(format!("missing {key}"));
     }
@@ -519,6 +526,7 @@ pub async fn accept(
             endpoint_grant: &capability,
             max_class,
             subscriptions: &subscriptions,
+            skip_aware: body.skip_aware,
         })
     } else {
         None
@@ -628,6 +636,40 @@ mod tests {
             )
             .unwrap_err(),
             "unknown field: endpoint"
+        );
+    }
+
+    /// An active lease may say it is skip-aware (NIP-PL `skip_aware`); a
+    /// lease without the member, as every older phone sends, parses as
+    /// before and is not skip-aware. An inactive lease keeps its minimal
+    /// schema, and the member must be a boolean. Mutations: drop the member
+    /// from the optional list → RED (the skip-aware lease is rejected); allow
+    /// it on an inactive lease → RED; default it to true → RED (the older
+    /// lease reads skip-aware).
+    #[test]
+    fn active_leases_may_say_they_are_skip_aware() {
+        let lease = |extra: &str| {
+            format!(
+                r##"{{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[]{extra}}}"##
+            )
+        };
+        let skip_aware = |body: &str| parse_plaintext(body, 4096).map(|lease| lease.skip_aware);
+        assert_eq!(skip_aware(&lease("")), Ok(false), "older lease");
+        assert_eq!(skip_aware(&lease(r#","skip_aware":true"#)), Ok(true));
+        assert_eq!(skip_aware(&lease(r#","skip_aware":false"#)), Ok(false));
+        assert!(
+            skip_aware(&lease(r#","skip_aware":"yes""#))
+                .unwrap_err()
+                .starts_with("invalid lease schema"),
+            "a non-boolean is rejected"
+        );
+        assert_eq!(
+            parse_plaintext(
+                r##"{"v":1,"origin":"o","generation":1,"active":false,"skip_aware":true}"##,
+                1024,
+            )
+            .unwrap_err(),
+            "unknown field: skip_aware"
         );
     }
 

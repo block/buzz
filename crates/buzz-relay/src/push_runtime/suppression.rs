@@ -70,6 +70,10 @@ impl MatchContext {
         }
         let mut kept = JobMatch::default();
         for wake in wakes {
+            if !self.lease_is_skip_aware(&wake) {
+                kept.wakes.push(wake);
+                continue;
+            }
             match self.verdict(event, &wake.author, &hex::encode(&wake.author)) {
                 Verdict::Wake => kept.wakes.push(wake),
                 Verdict::Quiet(reason) => {
@@ -82,15 +86,27 @@ impl MatchContext {
     }
 
     /// Whether no verdict can hold a wake back, so every filter match wakes
-    /// without a per-match look at the message's tags: the agents-only rule
-    /// is off and the read state holds no mutes, as when mutes are off. The
-    /// read state is loaded here, so nothing defers either.
+    /// without a per-match look at the message's tags: no lease in the batch
+    /// is skip-aware, or the agents-only rule is off and the read state holds
+    /// no mutes (as when both settings are off). The read state is loaded
+    /// here, so nothing defers either.
     fn suppresses_nothing(&self) -> bool {
-        !self.skip_agents_only
+        let no_rule_applies = !self.skip_agents_only
             && self
                 .read_state
                 .as_ref()
-                .is_some_and(|read_state| read_state.muted.is_empty())
+                .is_some_and(|read_state| read_state.muted.is_empty());
+        self.skip_aware.is_empty() || no_rule_applies
+    }
+
+    /// Whether the lease that matched `wake` is skip-aware (NIP-PL
+    /// `skip_aware`): its installation presents a wake only from what the
+    /// relay would wake it for. Only then may the lease author's own state
+    /// hold the wake back; an older phone's lease never carries it.
+    fn lease_is_skip_aware(&self, wake: &buzz_db::push::WakeRequest) -> bool {
+        self.skip_aware
+            .get(wake.author.as_slice())
+            .is_some_and(|installations| installations.contains(&wake.installation_id))
     }
 
     /// The read state to load before the verdicts, while none is loaded:
@@ -112,8 +128,9 @@ impl MatchContext {
                 wakes
                     .iter()
                     .filter(|wake| {
-                        self.verdict(event, &wake.author, &hex::encode(&wake.author))
-                            == Verdict::Defer
+                        self.lease_is_skip_aware(wake)
+                            && self.verdict(event, &wake.author, &hex::encode(&wake.author))
+                                == Verdict::Defer
                     })
                     .map(move |wake| buzz_db::push::ReadStateProbe {
                         channel_id,
@@ -226,15 +243,23 @@ pub(super) fn is_thread_title(event: &nostr::Event) -> bool {
 
 /// Send-time counterpart of the matcher's mute rule, so a mute or unfollow
 /// set after the wake was queued still holds it back. Mute state changes no
-/// lease generation, so lease revalidation cannot catch it. A mention still
-/// gets through; a message no longer stored sends nothing.
+/// lease generation, so lease revalidation cannot catch it. Like the matcher,
+/// it applies only to a skip-aware lease's wake (the generation fence makes
+/// it the lease that matched). The message is read first: a mention gets
+/// through with no read-state query, and a message no longer stored sends
+/// nothing. A failed read is an error, so the wake retries.
 pub(super) async fn wake_muted_since_match(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
     channel: uuid::Uuid,
 ) -> buzz_db::Result<bool> {
-    if !state.config.push_v1_mutes_enabled {
+    if !state.config.push_v1_mutes_enabled || !wake.skip_aware {
         return Ok(false);
+    }
+    match wake_tags_author(state, wake, channel).await? {
+        Some(true) => return Ok(false),
+        None => return Ok(true),
+        Some(false) => {}
     }
     let read_state = state
         .db
@@ -246,20 +271,8 @@ pub(super) async fn wake_muted_since_match(
                 actor: wake.author.clone(),
             }],
         )
-        .await;
-    match read_state {
-        Ok(read_state) if !read_state.quiet_for(Some(channel), &wake.event_id, &wake.author) => {
-            Ok(false)
-        }
-        Ok(_) => Ok(!wake_tags_author(state, wake, channel)
-            .await?
-            .unwrap_or(false)),
-        // A mention needs no read state: send it; retry anything else.
-        Err(e) => match wake_tags_author(state, wake, channel).await? {
-            Some(true) => Ok(false),
-            _ => Err(e),
-        },
-    }
+        .await?;
+    Ok(read_state.quiet_for(Some(channel), &wake.event_id, &wake.author))
 }
 
 /// Whether the wake's stored message tags its lease author, or `None` when the
