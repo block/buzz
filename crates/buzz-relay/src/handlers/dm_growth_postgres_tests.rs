@@ -13,11 +13,11 @@ use super::group_state_postgres_tests::{community, http_auth, state};
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
 
-fn hex(keys: &Keys) -> String {
+pub(super) fn hex(keys: &Keys) -> String {
     keys.public_key().to_hex()
 }
 
-async fn submit(
+pub(super) async fn submit(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     actor: &Keys,
@@ -55,7 +55,7 @@ fn response_channel(result: &IngestResult) -> (Uuid, bool) {
     )
 }
 
-async fn open(
+pub(super) async fn open(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     actor: &Keys,
@@ -108,7 +108,7 @@ async fn add(
         .map(|r| response_channel(&r))
 }
 
-async fn members(state: &AppState, tenant: &TenantContext, dm: Uuid) -> Vec<String> {
+pub(super) async fn members(state: &AppState, tenant: &TenantContext, dm: Uuid) -> Vec<String> {
     let mut members: Vec<String> = state
         .db
         .get_members(Scope::Channel(tenant.community(), dm))
@@ -121,14 +121,14 @@ async fn members(state: &AppState, tenant: &TenantContext, dm: Uuid) -> Vec<Stri
     members
 }
 
-fn set_of(keys: &[&Keys]) -> Vec<String> {
+pub(super) fn set_of(keys: &[&Keys]) -> Vec<String> {
     let mut set: Vec<String> = keys.iter().map(|k| hex(k)).collect();
     set.sort();
     set
 }
 
 /// Make `agent` an agent owned by `owner`, with `policy` for third-party adds.
-async fn make_agent(
+pub(super) async fn make_agent(
     state: &AppState,
     tenant: &TenantContext,
     agent: &Keys,
@@ -156,7 +156,7 @@ async fn make_agent(
         .expect("policy");
 }
 
-fn rejected(result: Result<impl std::fmt::Debug, IngestError>, needle: &str) {
+pub(super) fn rejected(result: Result<impl std::fmt::Debug, IngestError>, needle: &str) {
     match result {
         Err(IngestError::Rejected(message)) => {
             assert!(message.contains(needle), "{message:?} lacks {needle:?}")

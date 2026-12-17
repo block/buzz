@@ -702,6 +702,10 @@ async fn actor_owns_any_owner_agent(
 /// (for a person) any agent, are refused on a DM.
 const DM_MEMBERSHIP_REFUSAL: &str = "DM members change only through kind:41011";
 
+/// Why kind:9008 on a DM is refused to anyone but its creator, or to a creator
+/// who has left it.
+const DM_DELETE_REFUSAL: &str = "only the creator can delete a DM";
+
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
     tenant: &TenantContext,
@@ -1141,12 +1145,22 @@ pub async fn validate_admin_event(
             Ok(())
         }
         9008 => {
-            // DELETE_GROUP: owner only, or the owning human of the channel's agent-owner.
+            // DELETE_GROUP: owner only, or the owning human of the channel's agent-owner;
+            // a DM follows its own rule below.
             let members = state
                 .db
                 .get_members(Scope::Channel(tenant.community(), channel_id))
                 .await?;
             let actor_member = members.iter().find(|m| m.pubkey == actor_bytes);
+            // Everyone in a DM holds the role `member`, so ownership cannot
+            // decide: its creator may delete it while still in it.
+            if channel.channel_type == "dm" {
+                return if actor_member.is_some() && channel.created_by == actor_bytes {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(DM_DELETE_REFUSAL))
+                };
+            }
             match actor_member {
                 Some(m) if m.role == "owner" => Ok(()),
                 _ => {
