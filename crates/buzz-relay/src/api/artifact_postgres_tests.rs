@@ -65,6 +65,12 @@ impl Fixture {
             peer: Keys::generate(),
         }
     }
+    /// Simulate a restart in the other mode, keeping database and signing key.
+    fn set_ttl_sync(&mut self, enabled: bool) {
+        let state = Arc::get_mut(&mut self.state).expect("fixture owns its state");
+        state.db = state.db.clone().with_artifact_ttl_sync(enabled);
+    }
+
     fn revision(&self, id: Uuid, op: &str, prev: Option<&Event>) -> Event {
         self.revision_as(&self.owner, self.home, id, op, prev)
     }

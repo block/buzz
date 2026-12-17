@@ -72,13 +72,6 @@ the fields, then apply the index migration to verify it.
 
 ## Serving fleet
 
-Before deploying this relay change, roll out a Buzz client that accepts both
-Boolean values of `permanentChannelsOnly`.
-There is no separate TTL sync flag. Older clients require `true` and stop
-syncing durable artifacts, including tasks, with no fallback.
-Do not mix relays with different TTL scope rules during cutover.
-New relays reset old progress tokens so clients rediscover omitted artifacts.
-
 All instances must use the same configured relay signing key, because that key
 authenticates the progress tokens. NIP-11 advertises `artifacts.incremental`.
 Every serving writer must maintain the modification timestamps.
@@ -95,6 +88,29 @@ WHERE id = :'community_id'::uuid
   AND deletion_state = 'active'
   AND deleted_at IS NULL;
 ```
+
+### TTL-channel sync
+
+`BUZZ_ARTIFACT_TTL_SYNC_ENABLED` defaults to `false`. Deploying with it unset
+keeps permanent-only sync and leaves existing clients and tokens working.
+Before setting it to `true`, roll out clients that accept both Boolean values
+of `permanentChannelsOnly`. Older clients require `true` and stop syncing
+durable artifacts, including tasks, with no fallback when it changes.
+
+For enablement or rollback, drain incremental reads and channel settings
+writes, including in-flight writers. Switch all serving relays to the same
+mode, advance each affected active community's access-policy stamp using the
+SQL above, then resume traffic. This prevents old settings losses from
+replaying under new rules and invalidates saved tokens from an earlier use of
+the same mode. No relay with the previous mode should serve reads or writes
+once traffic resumes.
+
+Verify NIP-11 reports `permanentChannelsOnly: false` after enablement. To roll
+back, set the flag to `false` on the same relay build and verify NIP-11 reports
+`true`. The relay rejects checkpoints and cursors from the other mode with
+`409 policy_changed`; clients rediscover readable artifacts and revalidate
+known IDs. A version of the relay that predates the flag cannot reset version 2
+tokens cleanly, so prefer rolling back the flag rather than the binary.
 
 The 120-second stamp-to-visibility bound remains an operating assumption.
 Runtime measurements are tracked separately.

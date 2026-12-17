@@ -5564,8 +5564,7 @@ mod postgres_tests {
                             .sign_with_keys(&Keys::generate())
                             .expect("sign kind:9002");
                         let write = crate::channel::apply_channel_metadata_event(
-                            &pool,
-                            None,
+                            &crate::Db::from_pool(pool.clone()),
                             community,
                             channel_id,
                             &edit_event,

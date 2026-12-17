@@ -407,6 +407,8 @@ pub struct Config {
     /// Defaults to false. While it is off the relay refuses to turn a
     /// group's `mentionable` on.
     pub mentionable_groups: bool,
+    /// Include auto-archiving channels in incremental artifact sync.
+    pub artifact_ttl_sync_enabled: bool,
 
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
@@ -1173,6 +1175,9 @@ impl Config {
             audit_enabled,
             groups_enabled,
             mentionable_groups,
+            artifact_ttl_sync_enabled: env
+                .get(&settings::ARTIFACT_TTL_SYNC_ENABLED)
+                .map_err(get)?,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: env
                 .get(&settings::WORKFLOW_ALLOW_HTTP_WEBHOOKS)
@@ -2708,6 +2713,33 @@ mod tests {
         } else {
             std::env::remove_var("BUZZ_AUDIT_ENABLED");
         }
+    }
+
+    #[test]
+    fn artifact_ttl_sync_default_off_and_accept_explicit_on() {
+        const NAME: &str = "BUZZ_ARTIFACT_TTL_SYNC_ENABLED";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(
+                Config::from_env().unwrap().artifact_ttl_sync_enabled,
+                expected
+            );
+        }
+        std::env::set_var(NAME, "sometimes");
+        let invalid = Config::from_env();
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
+        }
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue(ref message)) if message.contains(NAME)
+        ));
     }
 
     #[test]

@@ -1485,6 +1485,17 @@ pub async fn update_channel(
     updates: ChannelUpdate,
     sender: &[u8],
 ) -> Result<ChannelRecord> {
+    update_channel_with_sync_scope(pool, community_id, channel_id, updates, sender, false).await
+}
+
+async fn update_channel_with_sync_scope(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    updates: ChannelUpdate,
+    sender: &[u8],
+    include_ttl: bool,
+) -> Result<ChannelRecord> {
     if updates.is_empty() {
         return Err(DbError::InvalidData(
             "at least one field must be provided for update".to_string(),
@@ -1498,7 +1509,7 @@ pub async fn update_channel(
     )
     .await?;
     let mut locked = lock_channel_for_settings_write(&mut tx, channel_id, &updates).await?;
-    update_channel_on(&mut locked, updates, sender).await?;
+    update_channel_on(&mut locked, updates, sender, include_ttl).await?;
     tx.commit().await?;
 
     get_channel_with_operation(
@@ -1721,6 +1732,7 @@ async fn update_channel_on(
     w: &mut ChannelSettingsWriter<'_>,
     mut updates: ChannelUpdate,
     sender: &[u8],
+    include_ttl: bool,
 ) -> Result<()> {
     if updates.is_empty() {
         return Err(DbError::InvalidData(
@@ -1767,6 +1779,7 @@ async fn update_channel_on(
     // which sets or clears the TTL and resets its deadline from now.
     // Keep each audience's last loss separately: unlisting can take a channel
     // out of broad reads before another edit takes it out of named reads.
+    // TTL changes are access changes only for permanent-only sync.
     let ttl_set = updates.ttl_seconds.is_some();
     let ttl_seconds = updates.ttl_seconds.flatten();
     let q = sqlx::query(
@@ -1787,16 +1800,21 @@ async fn update_channel_on(
          artifact_access_modified_at = CASE \
              WHEN (COALESCE($3::channel_visibility, visibility) = 'open' \
                    AND (visibility <> 'open' OR (unlisted AND NOT COALESCE($5, unlisted)))) \
+               OR (NOT $15 AND $8 AND $9::int IS NULL AND ttl_seconds IS NOT NULL) \
              THEN clock_timestamp() ELSE artifact_access_modified_at END, \
          artifact_listed_access_lost_at = CASE \
-             WHEN visibility = 'open' AND NOT unlisted \
+             WHEN ($15 OR ttl_seconds IS NULL) AND visibility = 'open' AND NOT unlisted \
                AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
-                    OR COALESCE($5, unlisted)) \
+                    OR COALESCE($5, unlisted) OR (NOT $15 AND $8 AND $9::int IS NOT NULL)) \
              THEN clock_timestamp() ELSE artifact_listed_access_lost_at END, \
          artifact_open_access_lost_at = CASE \
-             WHEN visibility = 'open' \
-               AND COALESCE($3::channel_visibility, visibility) <> 'open' \
+             WHEN ($15 OR ttl_seconds IS NULL) AND visibility = 'open' \
+               AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
+                    OR (NOT $15 AND $8 AND $9::int IS NOT NULL)) \
              THEN clock_timestamp() ELSE artifact_open_access_lost_at END, \
+         artifact_member_access_lost_at = CASE \
+             WHEN NOT $15 AND ttl_seconds IS NULL AND $8 AND $9::int IS NOT NULL \
+             THEN clock_timestamp() ELSE artifact_member_access_lost_at END, \
          updated_at = NOW() \
          WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
     )
@@ -1813,7 +1831,8 @@ async fn update_channel_on(
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(updates.mentionable)
-    .bind(updates.handle.as_deref());
+    .bind(updates.handle.as_deref())
+    .bind(include_ttl);
 
     // The locked name is what a visibility or unlisted change that
     // [`LISTED_NAME_INDEX`] refuses would have listed.
@@ -2069,8 +2088,7 @@ async fn has_member_besides_sender_and_agents(
 }
 
 pub(crate) async fn apply_channel_metadata_event(
-    pool: &PgPool,
-    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+    db: &Db,
     community_id: CommunityId,
     channel_id: Uuid,
     event: &nostr::Event,
@@ -2078,12 +2096,12 @@ pub(crate) async fn apply_channel_metadata_event(
     system_messages: &[nostr::Event],
 ) -> Result<ChannelMetadataWrite> {
     let mut tx = crate::begin_community_event_write_transaction(
-        pool,
+        &db.pool,
         crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    tx.set_push_enqueue(push_enqueue);
+    tx.set_push_enqueue(db.push_enqueue.clone());
 
     // The row lock also orders two copies of the same event: the second
     // waits, then sees the first stored.
@@ -2190,7 +2208,7 @@ pub(crate) async fn apply_channel_metadata_event(
     } = edit;
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
-        update_channel_on(&mut locked, columns, &actor).await?;
+        update_channel_on(&mut locked, columns, &actor, db.artifact_ttl_sync_enabled()).await?;
     }
     if let Some(topic) = topic {
         set_topic_on(&mut locked, &topic, &actor).await?;
@@ -2488,16 +2506,8 @@ impl Db {
         system_messages: &[nostr::Event],
     ) -> Result<ChannelMetadataWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
-        apply_channel_metadata_event(
-            &self.pool,
-            self.push_enqueue.clone(),
-            community_id,
-            channel_id,
-            event,
-            edit,
-            system_messages,
-        )
-        .await
+        apply_channel_metadata_event(self, community_id, channel_id, event, edit, system_messages)
+            .await
     }
 
     /// Creates a channel with a relay-chosen UUID, an initial label set and
@@ -2663,7 +2673,15 @@ impl Db {
         sender: &[u8],
     ) -> Result<ChannelRecord> {
         let (community_id, channel_id) = scope.channel_key()?;
-        update_channel(&self.pool, community_id, channel_id, updates, sender).await
+        update_channel_with_sync_scope(
+            &self.pool,
+            community_id,
+            channel_id,
+            updates,
+            sender,
+            self.artifact_ttl_sync_enabled(),
+        )
+        .await
     }
 
     /// Sets the topic for a channel.

@@ -131,7 +131,8 @@ async fn incremental_access_gain_replays_existing_heads() {
 #[ignore = "requires Postgres"]
 async fn incremental_checkpoint_survives_successive_channel_changes() {
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
+    f.set_ttl_sync(true);
     update(
         &f,
         f.private,
@@ -212,36 +213,89 @@ async fn incremental_checkpoint_survives_successive_channel_changes() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn incremental_ttl_edits_preserve_progress_without_replaying_heads() {
+async fn incremental_ttl_edits_replay_only_in_permanent_mode() {
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
-    let event = f.revision(Uuid::new_v4(), "create", None);
-    accept(&f, &event).await;
-    age_heads(&f).await;
-    // The peer reads via open visibility; a fresh membership grant would
-    // replay the head independently of the TTL edit.
-    let first = incremental(&f, &f.peer, query(), None).await;
-    assert_eq!(first["changes"][0]["event"]["id"], event.id.to_hex());
-    let mut checkpoint = first["checkpoint"].clone();
-    for ttl in [Some(3600), None] {
-        let channel = buzz_db::channel::update_channel(
-            &f.pool,
-            f.community,
-            f.home,
-            buzz_db::channel::ChannelUpdate {
-                ttl_seconds: Some(ttl),
-                ..Default::default()
-            },
-            &f.owner.public_key().to_bytes(),
-        )
+    for enabled in [false, true] {
+        let mut f = fixture().await;
+        f.set_ttl_sync(enabled);
+        let event = f.revision(Uuid::new_v4(), "create", None);
+        accept(&f, &event).await;
+        age_heads(&f).await;
+        // A non-member reads via open visibility without membership replay.
+        let first = incremental(&f, &f.peer, query(), None).await;
+        let change = first["changes"][0].clone();
+        assert_eq!(change["event"]["id"], event.id.to_hex());
+        let mut checkpoint = first["checkpoint"].clone();
+        for ttl in [Some(3600), None] {
+            let channel = f
+                .state
+                .db
+                .update_channel(
+                    Scope::Channel(f.community, f.home),
+                    buzz_db::channel::ChannelUpdate {
+                        ttl_seconds: Some(ttl),
+                        ..Default::default()
+                    },
+                    &f.owner.public_key().to_bytes(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(channel.ttl_seconds, ttl);
+            let delta = incremental(&f, &f.peer, query(), Some(&checkpoint)).await;
+            let expected = if enabled {
+                json!([])
+            } else if ttl.is_some() {
+                json!([{"type":"removeChannel","channelId":f.home}])
+            } else {
+                json!([change])
+            };
+            assert_eq!(delta["changes"], expected);
+            assert!(delta["checkpoint"].is_string());
+            checkpoint = delta["checkpoint"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn incremental_mode_cutover_does_not_replay_old_settings_losses() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    f.set_ttl_sync(true);
+    update(
+        &f,
+        f.home,
+        buzz_db::channel::ChannelUpdate {
+            ttl_seconds: Some(Some(3600)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let before = incremental(&f, &f.peer, query(), None).await;
+    update(
+        &f,
+        f.home,
+        buzz_db::channel::ChannelUpdate {
+            visibility: Some("private".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let after = incremental(&f, &f.peer, query(), Some(&before["checkpoint"])).await;
+    assert_eq!(
+        after["changes"],
+        json!([{"type":"removeChannel","channelId":f.home}])
+    );
+
+    sqlx::query("UPDATE communities SET artifact_policy_modified_at=clock_timestamp() WHERE id=$1")
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
         .await
         .unwrap();
-        assert_eq!(channel.ttl_seconds, ttl);
-        let delta = incremental(&f, &f.peer, query(), Some(&checkpoint)).await;
-        assert_eq!(delta["changes"], json!([]));
-        assert!(delta["checkpoint"].is_string());
-        checkpoint = delta["checkpoint"].clone();
-    }
+    f.set_ttl_sync(false);
+    let first = incremental(&f, &f.peer, query(), None).await;
+    let delta = incremental(&f, &f.peer, query(), Some(&first["checkpoint"])).await;
+    assert_eq!(delta["changes"], json!([]));
 }
 
 #[tokio::test]

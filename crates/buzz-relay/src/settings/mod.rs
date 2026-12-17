@@ -543,6 +543,12 @@ pub static GROUPS_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_GROUPS_ENABLED", true),
     "Enable groups.",
 );
+pub static ARTIFACT_TTL_SYNC_ENABLED: Startup<bool> = startup(
+    "BUZZ_ARTIFACT_TTL_SYNC_ENABLED",
+    ACCESS,
+    strict_bool!("BUZZ_ARTIFACT_TTL_SYNC_ENABLED", false),
+    "Include auto-archiving channels in incremental artifact sync.",
+);
 pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
     "BUZZ_MENTIONABLE_GROUPS",
     ACCESS,
@@ -1799,6 +1805,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
+    &ARTIFACT_TTL_SYNC_ENABLED,
     &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,

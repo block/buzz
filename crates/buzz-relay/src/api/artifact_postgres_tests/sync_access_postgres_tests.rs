@@ -128,7 +128,7 @@ async fn sync_rejoin_replays_old_heads_without_resetting_on_task_edits() {
 #[ignore = "requires Postgres"]
 async fn sync_discovers_ttl_artifacts_and_keeps_them_after_expiry() {
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
     update(
         &f,
         f.private,
@@ -141,19 +141,25 @@ async fn sync_discovers_ttl_artifacts_and_keeps_them_after_expiry() {
     let id = Uuid::new_v4();
     let event = f.revision_as(&f.owner, f.private, id, "create", None);
     accept(&f, &event).await;
+    let off = sync(&f, None).await;
+    assert_eq!(off["changes"], json!([]));
+    let current = json!([{
+        "artifact":"incremental","action":"current","query":query(),"artifactIds":[id]
+    }]);
+    let removed = json!([{"type":"remove","artifactId":id}]);
+    let (status, body) = f.request("/query", current.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["changes"], removed);
+
+    f.set_ttl_sync(true);
     let first = sync(&f, None).await;
     let change = first["changes"][0].clone();
     assert_eq!(change["event"]["id"], event.id.to_hex());
-    let old = crate::api::artifact_sync::permanent_only_token_for_test(
-        &f.state,
-        first["checkpoint"].as_str().unwrap(),
-    )
-    .unwrap();
     let (status, reset) = f
         .request(
             "/query",
             json!([{
-                "artifact":"incremental","query":query(),"checkpoint":old
+                "artifact":"incremental","query":query(),"checkpoint":off["checkpoint"]
             }]),
         )
         .await;
@@ -167,15 +173,28 @@ async fn sync_discovers_ttl_artifacts_and_keeps_them_after_expiry() {
         .unwrap();
     assert!(reaped.iter().any(|channel| channel.channel_id == f.private));
     assert_eq!(sync(&f, None).await["changes"], json!([change]));
-    let current = json!([{
-        "artifact":"incremental","action":"current","query":query(),"artifactIds":[id]
-    }]);
     let (status, body) = f.request("/query", current.clone()).await;
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(body["changes"], json!([change]));
-    let (status, body) = f.request_as(&f.peer, "/query", current).await;
+    let (status, body) = f.request_as(&f.peer, "/query", current.clone()).await;
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(body["changes"], json!([{"type":"remove","artifactId":id}]));
+    f.set_ttl_sync(false);
+    let (status, reset) = f
+        .request(
+            "/query",
+            json!([{
+                "artifact":"incremental","query":query(),"checkpoint":first["checkpoint"]
+            }]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reset["reason"], "policy_changed");
+    // The permanent-mode overlap still replays the loss when the TTL was set.
+    assert_eq!(
+        sync(&f, Some(&off["checkpoint"])).await["changes"],
+        json!([{"type":"removeChannel","channelId":f.private}])
+    );
 }
 
 #[tokio::test]
@@ -221,39 +240,42 @@ async fn sync_shrinks_large_pages_and_current_batches_fail_explicitly() {
 async fn sync_http_reads_and_capability_are_available() {
     use tower::ServiceExt;
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
-    let response = crate::router::build_router(f.state.clone())
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/info")
-                .header("host", &f.host)
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let info: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        info["artifacts"]["sync"],
-        json!({"version":1,"max_events":4096})
-    );
-    assert_eq!(
-        info["artifacts"]["incremental"],
-        json!({"version":1,"overlapSeconds":120,
+    let mut f = fixture().await;
+    for enabled in [false, true] {
+        f.set_ttl_sync(enabled);
+        let response = crate::router::build_router(f.state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/info")
+                    .header("host", &f.host)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let info: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            info["artifacts"]["sync"],
+            json!({"version":1,"max_events":4096})
+        );
+        assert_eq!(
+            info["artifacts"]["incremental"],
+            json!({"version":1,"overlapSeconds":120,
         "pageRows":100,"currentRows":100,"responseBytes":8388608,
-        "permanentChannelsOnly":false,"checkpointLifetimeSeconds":2592000})
-    );
-    let (status, _) = f
-        .request(
-            "/query",
-            json!([{"artifact":"incremental","query":query()}]),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+        "permanentChannelsOnly":!enabled,"checkpointLifetimeSeconds":2592000})
+        );
+        let (status, _) = f
+            .request(
+                "/query",
+                json!([{"artifact":"incremental","query":query()}]),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }
 
 #[tokio::test]

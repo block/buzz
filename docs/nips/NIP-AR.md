@@ -372,24 +372,29 @@ ended an eligible route into the query and the reader still lacks access.
 Making a listed open channel unlisted ends its availability in broad reads
 for non-members. A query that explicitly names it can still read it while it
 is open. Making an open channel private ends the public route, including for
-queries that name the channel. TTL edits and idle expiry do not change read
-access.
+queries that name the channel. In permanent-only mode, setting a TTL also
+ends all routes into incremental reads, and clearing it replays readable
+heads. In TTL-inclusive mode, TTL edits do not change read access. Idle expiry
+archives a channel but does not change read access in either mode.
 
 The relay keeps a timestamp for each of these prior access routes. The same
 tenant and named-channel bounds apply to a removal as to an upsert.
 Membership removals still use their own retained records. The
-120-second overlap replays settings losses like other changes.
+120-second overlap replays settings losses like other changes, but not losses
+before the community access-policy stamp.
 
 A checkpoint older than 30 days returns HTTP 409 `incremental_reset` with
 `reason: "checkpoint_expired"`. A checkpoint whose community access-policy
 stamp differs from the current one returns the same code with
-`reason: "policy_changed"`, without naming channels. Current relays never
-move that stamp. Older relays move it on each channel access change and
-record nothing else, so the check stays until no such relay writes channel
-settings. Clients treat every reason alike.
+`reason: "policy_changed"`, without naming channels. Current relays do not
+move that stamp on individual settings edits. Older relays move it on every
+access change instead of recording channel losses. Clients treat every reason
+alike.
 
-Progress tokens from relays that excluded TTL channels return HTTP 409 with
-`reason: "policy_changed"` so clients rediscover older artifacts.
+Permanent-only mode issues version 1 progress tokens. TTL-inclusive mode
+issues version 2 progress tokens. When the mode changes in either direction,
+a checkpoint or pagination cursor from the other mode returns HTTP 409 with
+`reason: "policy_changed"`. The response format remains version 1.
 
 During a mixed-version rollout, an older relay can advance a checkpoint past
 a settings change it does not understand.
@@ -413,13 +418,14 @@ and purges these rows through the existing deletion path.
 NIP-11 advertises:
 
 ```json
-{"version":1,"overlapSeconds":120,"pageRows":100,"currentRows":100,"responseBytes":8388608,"permanentChannelsOnly":false,"checkpointLifetimeSeconds":2592000}
+{"version":1,"overlapSeconds":120,"pageRows":100,"currentRows":100,"responseBytes":8388608,"permanentChannelsOnly":true,"checkpointLifetimeSeconds":2592000}
 ```
 
-Before deploying this relay change, roll out a Buzz client that accepts both
-Boolean values of `permanentChannelsOnly`.
-There is no separate TTL sync flag. Older clients require `true` and stop
-syncing durable artifacts, including tasks, with no fallback.
+`permanentChannelsOnly` is `true` by default. It is `false` when the operator
+sets `BUZZ_ARTIFACT_TTL_SYNC_ENABLED=true`. Before opting in, roll out clients
+that accept both Boolean values. Older clients require `true` and stop syncing
+durable artifacts, including tasks, with no fallback. Follow the
+[deployment and rollback steps](../artifact-sync-deployment.md#ttl-channel-sync).
 
 Pages shrink to the response byte bound. A single oversized result returns
 HTTP 413 `incremental_limit`. A current-ID batch can return that error; the client
@@ -428,8 +434,10 @@ server permits four concurrent operations per process, a two-second SQL
 statement budget, and an eight-second operation budget. There is no
 identity-wide membership count limit on this path.
 
-Incremental discovery and known-ID reads include matching readable artifacts
-in TTL channels, even after idle expiry archives the channel. An explicit `#h` scope limits candidates
+In TTL-inclusive mode, discovery and known-ID reads include matching readable
+artifacts in TTL channels even after idle expiry archives the channel. In
+permanent-only mode those channels do not contribute discovery candidates, and
+known-ID reads return `remove`. An explicit `#h` scope limits candidates
 to those channels, including retained move sources and membership removals.
 Initial reads omit deleted heads. Later reads retain deletion removals.
 HTTP 400 `incremental_invalid`
