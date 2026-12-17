@@ -1263,20 +1263,9 @@ pub async fn tighten_session_read_statement_timeout(
         .map(|_| ())
 }
 
-const TIGHTEN_STATEMENT_TIMEOUT_RETURNING_PREV_SQL: &str =
-    "WITH prev AS MATERIALIZED (SELECT current_setting('statement_timeout') AS val) \
-     SELECT prev.val, set_config('statement_timeout', \
-     CASE WHEN prev.val::interval = interval '0' \
-            OR prev.val::interval > $1::text::interval \
-          THEN $1::text ELSE prev.val END, true) \
-     FROM prev";
-
 enum ReadTxHandle<'c> {
     Owned(sqlx::Transaction<'c, sqlx::Postgres>),
-    Borrowed {
-        conn: &'c mut sqlx::PgConnection,
-        restore_timeout: Option<String>,
-    },
+    Borrowed(&'c mut sqlx::PgConnection),
 }
 
 pub(crate) struct ReadTransaction<'c> {
@@ -1295,10 +1284,7 @@ impl<'c> ReadTransaction<'c> {
         let per_read = deadline == ReadDeadline::PerRead;
         let handle = if conn.is_in_transaction() {
             match deadline {
-                ReadDeadline::SessionOneShot => ReadTxHandle::Borrowed {
-                    conn,
-                    restore_timeout: None,
-                },
+                ReadDeadline::SessionOneShot => ReadTxHandle::Borrowed(conn),
                 ReadDeadline::Session => ReadTxHandle::Owned(conn.begin().await?),
                 ReadDeadline::PerRead => {
                     let mut tx = conn.begin().await?;
@@ -1329,59 +1315,31 @@ impl<'c> ReadTransaction<'c> {
                 .max(std::time::Duration::from_millis(1));
             let timeout = format!("{}ms", left.as_millis());
             match &mut self.handle {
-                ReadTxHandle::Owned(tx) => {
-                    tighten_read_deadline(tx, &timeout).await?;
-                }
-                ReadTxHandle::Borrowed {
-                    conn,
-                    restore_timeout,
-                } => {
-                    let (prev, next): (String, String) =
-                        sqlx::query_as(TIGHTEN_STATEMENT_TIMEOUT_RETURNING_PREV_SQL)
-                            .bind(&timeout)
-                            .fetch_one(&mut **conn)
-                            .await?;
-                    if restore_timeout.is_none() && next != prev {
-                        *restore_timeout = Some(prev);
-                    }
-                }
+                ReadTxHandle::Owned(tx) => tighten_read_deadline(tx, &timeout).await?,
+                ReadTxHandle::Borrowed(conn) => tighten_read_deadline(conn, &timeout).await?,
             }
         }
         self.statements += 1;
         match &mut self.handle {
             ReadTxHandle::Owned(tx) => Ok(query.fetch_all(&mut **tx).await?),
-            ReadTxHandle::Borrowed { conn, .. } => Ok(query.fetch_all(&mut **conn).await?),
+            ReadTxHandle::Borrowed(conn) => Ok(query.fetch_all(&mut **conn).await?),
         }
     }
 
     pub(crate) async fn finish(self) -> Result<()> {
         match self.handle {
             ReadTxHandle::Owned(tx) => Ok(tx.rollback().await?),
-            ReadTxHandle::Borrowed {
-                conn,
-                restore_timeout,
-            } => {
-                if let Some(prev) = restore_timeout {
-                    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                        .bind(prev)
-                        .execute(&mut *conn)
-                        .await?;
-                }
-                Ok(())
-            }
+            ReadTxHandle::Borrowed(_) => Ok(()),
         }
     }
 }
 
 /// Lower the transaction-local `statement_timeout` to `timeout`.
-async fn tighten_read_deadline(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    timeout: &str,
-) -> Result<()> {
+async fn tighten_read_deadline(conn: &mut sqlx::PgConnection, timeout: &str) -> Result<()> {
     sqlx::query(TIGHTEN_STATEMENT_TIMEOUT_SQL)
         .bind(timeout)
         .bind(true)
-        .execute(&mut **tx)
+        .execute(conn)
         .await?;
     Ok(())
 }

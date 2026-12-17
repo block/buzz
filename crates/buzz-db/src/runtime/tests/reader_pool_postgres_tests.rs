@@ -1713,12 +1713,18 @@ async fn dirty_reader_session_is_caught_and_evicted_by_release_check() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Postgres"]
-async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() {
+async fn proved_reader_enforces_read_deadline_across_one_shot_split_passes() {
     use sqlx::Row as _;
     let (writer, scratch) = ScratchDb::migrated(&admin_url().await, "rr_deadline").await;
     let writer_options = writer.connect_options();
-    let read_pool = Db::read_pool_options(2)
-        .connect_lazy_with(Db::reader_connect_options((*writer_options).clone()));
+    let proxy = SqlCountingProxy::spawn(
+        writer_options.get_host().to_owned(),
+        writer_options.get_port(),
+    )
+    .await;
+    let read_pool = Db::read_pool_options(1).connect_lazy_with(Db::reader_connect_options(
+        (*writer_options).clone().host("127.0.0.1").port(proxy.port),
+    ));
     let mut db = Db::from_pools(writer.clone(), read_pool.clone());
     db.fence().force_open_for_tests(chrono::Utc::now());
     db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(60)));
@@ -1771,12 +1777,9 @@ async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() 
     )
     .await
     .expect("begin reader tx2");
-    let before: String = sqlx::query_scalar("SHOW statement_timeout")
-        .fetch_one(&mut *tx2)
-        .await
-        .expect("timeout before");
+    proxy.reset();
     let mut read =
-        crate::event::ReadTransaction::begin(&mut tx2, crate::event::ReadDeadline::Session)
+        crate::event::ReadTransaction::begin(&mut tx2, crate::event::ReadDeadline::SessionOneShot)
             .await
             .expect("begin borrowed read");
     let timeout_ms = || {
@@ -1789,22 +1792,38 @@ async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() 
     let first: f64 = read.fetch(timeout_ms()).await.expect("pass 1")[0].get(0);
     tokio::time::sleep(Duration::from_millis(20)).await;
     let second: f64 = read.fetch(timeout_ms()).await.expect("pass 2")[0].get(0);
+    let passes_wire = proxy.snapshot();
+    assert_eq!(
+        passes_wire.savepoint, 0,
+        "SessionOneShot must borrow outer tx without a savepoint"
+    );
+    proxy.reset();
     read.finish().await.expect("finish borrowed read");
+    let finish_wire = proxy.snapshot();
+    assert_eq!(
+        finish_wire.total_sql, 0,
+        "Borrowed::finish must be a no-op without a restore round-trip, got {finish_wire:?}"
+    );
     assert_eq!(first, full, "pass 1 runs under full session deadline");
     assert!(
         (1.0..full).contains(&second),
         "pass 2 must tighten to remaining budget, got {second} ms"
     );
-    let after: String = sqlx::query_scalar("SHOW statement_timeout")
-        .fetch_one(&mut *tx2)
-        .await
-        .expect("timeout after");
-    assert_eq!(
-        after, before,
-        "borrowed ReadTransaction::finish must restore outer statement_timeout"
-    );
     tx2.mark_clean();
     drop(tx2);
+    await_idle_floor(&read_pool, 1).await;
+
+    let mut conn3 = acquire_reader(&read_pool).await;
+    let after_rollback: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&mut *conn3)
+        .await
+        .expect("timeout on next checkout");
+    assert_eq!(
+        after_rollback,
+        crate::event::READ_STATEMENT_TIMEOUT,
+        "ROLLBACK must discard SET LOCAL statement_timeout before next checkout"
+    );
+    drop(conn3);
     await_idle_floor(&read_pool, 1).await;
 
     read_pool.close().await;
