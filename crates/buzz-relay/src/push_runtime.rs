@@ -131,7 +131,7 @@ async fn matcher_loop(state: &AppState) {
 /// exact (channel, lease author) membership pairs the jobs can consult, the
 /// batch's named-only channels (system channels and any type added later), its
 /// listed channels, where a mention reaches a non-member, the lease
-/// authors' `/buzz/v1` mutes and follows, empty unless
+/// authors' `/buzz/v1` mutes and awake threads, empty unless
 /// `push_v1_mutes_enabled`, and whether agents-only messages are skipped
 /// (`push_skip_agents_only_enabled`).
 struct MatchContext {

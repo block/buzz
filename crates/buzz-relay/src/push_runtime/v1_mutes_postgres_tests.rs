@@ -134,6 +134,39 @@ impl Room {
             .expect("ingest message");
     }
 
+    /// The reader posts in `channel`, replying to `root` when given, and the
+    /// id of what they posted. A reply makes them part of that thread.
+    async fn post_as_reader(&self, channel: Uuid, root: Option<EventId>) -> EventId {
+        let reply = root.map(|root| Tag::parse(["e", &root.to_hex(), "", "reply"]).unwrap());
+        let event = EventBuilder::new(Kind::Custom(9), Uuid::new_v4().to_string())
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tags(reply)
+            .sign_with_keys(&self.reader)
+            .unwrap();
+        let id = event.id;
+        ingest_event(&self.state, &self.tenant, event, http_auth(&self.reader))
+            .await
+            .expect("ingest reader's message");
+        id
+    }
+
+    /// Move the reader's last part in the thread at `root` to `seconds` ago.
+    /// Fails unless the activity writer already recorded that part.
+    async fn took_part(&self, root: EventId, seconds: i64) {
+        let moved = sqlx::query(
+            "UPDATE personal_read_frontiers SET engaged_at = now() - make_interval(secs => $4) \
+             WHERE community_id = $1 AND actor = $2 AND root_id = $3 AND engaged_at IS NOT NULL",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.reader.public_key().to_bytes().as_slice())
+        .bind(root.as_bytes().as_slice())
+        .bind(seconds as f64)
+        .execute(self.state.db.pool())
+        .await
+        .expect("age the reader's part in it");
+        assert_eq!(moved.rows_affected(), 1, "the reader took part in {root}");
+    }
+
     /// Mute `channel`'s timeline, or the thread at `root` in it.
     async fn mute(&self, channel: Uuid, root: Option<EventId>) {
         self.apply(ReadIntent::SetState {
@@ -213,6 +246,24 @@ impl Room {
         let mut state = (*self.state).clone();
         Arc::make_mut(&mut state.config).push_v1_mutes_enabled = enabled;
         wake_authorized(&state, wake).await.expect("revalidate")
+    }
+
+    /// Check which of `cases` (label, message, its channel, sends with the
+    /// flag on) the delivery worker's send-time check lets out, with the flag
+    /// on and then off; with it off every wake goes out.
+    async fn assert_sends(&self, cases: &[(&str, nostr::Event, Uuid, bool)]) {
+        for enabled in [true, false] {
+            let mut sent = Vec::new();
+            for (label, event, channel, _) in cases {
+                let wake = self.queued_wake(event, *channel);
+                sent.push((*label, self.sends(&wake, enabled).await));
+            }
+            let expected: Vec<(&str, bool)> = cases
+                .iter()
+                .map(|(label, _, _, sends)| (*label, *sends || !enabled))
+                .collect();
+            assert_eq!(sent, expected, "push_v1_mutes_enabled={enabled}");
+        }
     }
 
     /// Check which of `cases` (label, stored message, wakes with the setting
@@ -411,26 +462,124 @@ async fn a_mute_after_matching_holds_back_queued_wakes_except_mentions() {
     for (_, event, _, _) in &cases {
         room.ingest(event.clone()).await;
     }
-    let wakes: Vec<_> = cases
-        .iter()
-        .map(|(_, event, channel, _)| room.queued_wake(event, *channel))
-        .collect();
     room.mute(open, Some(thread)).await;
     room.mute(muted, None).await;
     room.follow(muted, followed_in_muted, Follow::Followed)
         .await;
 
-    for enabled in [true, false] {
-        let mut sent = Vec::new();
-        for ((label, _, _, _), wake) in cases.iter().zip(&wakes) {
-            sent.push((*label, room.sends(wake, enabled).await));
-        }
-        let expected: Vec<(&str, bool)> = cases
-            .iter()
-            .map(|(label, _, _, sends)| (*label, *sends || !enabled))
-            .collect();
-        assert_eq!(sent, expected, "push_v1_mutes_enabled={enabled}");
+    room.assert_sends(&cases).await;
+}
+
+/// In a muted channel, a thread the reader took part in within the activity
+/// list's 30-day horizon stays awake, as a followed one does; one they last
+/// took part in just past it goes quiet, and a muted thread stays muted
+/// however recently they took part. Checked through the matcher's context
+/// load and the send-time check, on the part the activity writer recorded
+/// when the reader replied. A thread they took part in where they muted
+/// nothing adds no row to the read.
+/// Mutations: drop the taken-part rule → RED (just inside goes quiet); drop
+/// its window → RED (just past wakes); let a muted thread's part keep it awake
+/// → RED (the muted thread wakes); read taken-part rows in unmuted channels →
+/// RED (the open thread is read).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_thread_taken_part_in_lately_stays_awake_in_a_muted_channel() {
+    buzz_db::activity::set_writer_enabled(true);
+    let room = Room::new().await;
+    let muted = room.muted;
+    let inside = room.root(muted).await;
+    let outside = room.root(muted).await;
+    let muted_thread = room.root(muted).await;
+    for root in [inside, outside, muted_thread] {
+        room.post_as_reader(muted, Some(root)).await;
     }
+    let open_thread = room.root(room.open).await;
+    room.post_as_reader(room.open, Some(open_thread)).await;
+    let open_reply = room.message(room.open, Some(open_thread), false);
+    room.ingest(open_reply.clone()).await;
+    // (label, message, its channel, wakes with the flag on)
+    let cases = [
+        ("took part just inside 30 days", inside, true),
+        ("took part just past 30 days", outside, false),
+        ("took part, thread muted", muted_thread, false),
+    ]
+    .map(|(label, root, wakes)| (label, room.message(muted, Some(root), false), muted, wakes));
+    for (_, event, _, _) in &cases {
+        room.ingest(event.clone()).await;
+    }
+    assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(10)).await);
+    let hour = 60 * 60;
+    room.took_part(inside, buzz_db::activity::HORIZON_SECONDS - hour)
+        .await;
+    room.took_part(outside, buzz_db::activity::HORIZON_SECONDS + hour)
+        .await;
+    room.mute(muted, None).await;
+    room.mute(muted, Some(muted_thread)).await;
+
+    let matched = cases
+        .clone()
+        .map(|(label, event, _, wakes)| (label, event, wakes));
+    room.assert_wakes(&matched, Setting::Mutes).await;
+    room.assert_sends(&cases).await;
+
+    let mut ids: Vec<Vec<u8>> = cases
+        .iter()
+        .map(|(_, event, _, _)| event.id.as_bytes().to_vec())
+        .collect();
+    ids.push(open_reply.id.as_bytes().to_vec());
+    let read = room
+        .state
+        .db
+        .push_read_state(
+            Scope::Channels(room.community, vec![muted, room.open]),
+            &ids,
+            &[room.reader.public_key().to_bytes().to_vec()],
+        )
+        .await
+        .expect("read state");
+    let awake: Vec<&[u8]> = read.awake.iter().map(|(_, _, root)| &root[..]).collect();
+    assert_eq!(awake, [inside.as_bytes().as_slice()], "only where muted");
+}
+
+/// In a muted channel, a reply to the reader's own message wakes them before
+/// the activity writer has recorded their part in the thread (here aged past
+/// the horizon, so only the reply itself can keep the thread awake). An
+/// agents-only reply makes no one part of a thread, so it stays quiet.
+/// Checked through the matcher's context load and the send-time check.
+/// Mutations: drop the answer rule → RED (the answer goes quiet); drop its
+/// agents-only check → RED (the agents-only answer wakes).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_reply_to_the_readers_message_wakes_them_in_a_muted_channel() {
+    buzz_db::activity::set_writer_enabled(true);
+    let room = Room::new().await;
+    let muted = room.muted;
+    let mine = room.post_as_reader(muted, None).await;
+    let answer = Tag::parse(["e", &mine.to_hex(), "", "reply"]).unwrap();
+    let agents = Tag::parse(["audience", "agents"]).unwrap();
+    // (label, message, its channel, wakes with the flag on)
+    let cases = [
+        ("answers me", room.message(muted, Some(mine), false), true),
+        (
+            "agents-only answer",
+            room.message_with(muted, [answer, agents]),
+            false,
+        ),
+    ]
+    .map(|(label, event, wakes)| (label, event, muted, wakes));
+    for (_, event, _, _) in &cases {
+        room.ingest(event.clone()).await;
+    }
+    assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(10)).await);
+    room.took_part(mine, buzz_db::activity::HORIZON_SECONDS + 60 * 60)
+        .await;
+    room.mute(muted, None).await;
+
+    let matched = cases
+        .clone()
+        .map(|(label, event, _, wakes)| (label, event, wakes));
+    room.assert_wakes(&matched, Setting::Mutes).await;
+    room.assert_sends(&cases).await;
 }
 
 /// With `push_skip_agents_only_enabled`, through the matcher's own context

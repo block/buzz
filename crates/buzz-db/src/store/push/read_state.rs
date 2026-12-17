@@ -1,7 +1,8 @@
 //! What push reads of `/buzz/v1` read state: where each matched message sits
 //! (its thread, its channel timeline, or both) and which of those scopes each
-//! lease author muted or followed. A thread unfollowed with `set_follow` is
-//! stored as `muted` too (see `docs/buzz-v1-activity.md`, Thread follows).
+//! lease author muted, followed or took part in lately. A thread unfollowed
+//! with `set_follow` is stored as `muted` too (see `docs/buzz-v1-activity.md`,
+//! Thread follows).
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +19,11 @@ pub struct ReplyPlace {
     pub root_id: Vec<u8>,
     /// A depth-1 reply also shown in the channel timeline.
     pub broadcast: bool,
+    /// The author of the message this reply answers, when the reply earns
+    /// attention: answering someone makes them part of the thread, as the
+    /// activity writer records it, but that record lands after the reply
+    /// commits, so push reads it from the reply itself.
+    pub answers: Option<Vec<u8>>,
 }
 
 /// One batch's read state for push.
@@ -29,15 +35,18 @@ pub struct PushReadState {
     /// Muted `(channel, actor, root_id)` scopes; an empty `root_id` is the
     /// channel timeline.
     pub muted: HashSet<(Uuid, Vec<u8>, Vec<u8>)>,
-    /// Followed `(channel, actor, root_id)` threads.
-    pub followed: HashSet<(Uuid, Vec<u8>, Vec<u8>)>,
+    /// `(channel, actor, root_id)` threads that stay awake in a muted
+    /// channel: followed, or not muted and taken part in within the activity
+    /// list's horizon ([`crate::store::activity::HORIZON_SECONDS`]).
+    pub awake: HashSet<(Uuid, Vec<u8>, Vec<u8>)>,
 }
 
 impl PushReadState {
     /// Whether every scope `event_id` sits in is quiet for `actor`. A channel
     /// timeline is quiet when muted. A thread is quiet when muted (or
-    /// unfollowed), or when its channel is muted and `actor` does not follow
-    /// it. A message outside any channel has no read state, so it is never
+    /// unfollowed), or when its channel is muted and the thread is not awake
+    /// for `actor` (followed, taken part in lately, or this reply answers
+    /// them). A message outside any channel has no read state, so it is never
     /// quiet.
     pub fn quiet_for(&self, channel: Option<Uuid>, event_id: &[u8], actor: &[u8]) -> bool {
         let Some(channel) = channel else {
@@ -49,14 +58,14 @@ impl PushReadState {
             return channel_muted;
         };
         let thread = key(&place.root_id);
-        let thread_quiet =
-            self.muted.contains(&thread) || (channel_muted && !self.followed.contains(&thread));
+        let awake = self.awake.contains(&thread) || place.answers.as_deref() == Some(actor);
+        let thread_quiet = self.muted.contains(&thread) || (channel_muted && !awake);
         thread_quiet && (!place.broadcast || channel_muted)
     }
 }
 
-/// Where each reply among `event_ids` in the scope's channels sits. Top-level
-/// messages have no row.
+/// Where each reply among `event_ids` in the scope's channels sits, and whom
+/// it answers. Top-level messages have no row.
 async fn reply_places(
     connection: &mut sqlx::PgConnection,
     scope: &Scope,
@@ -64,10 +73,17 @@ async fn reply_places(
 ) -> Result<HashMap<Vec<u8>, ReplyPlace>> {
     let (community, channels) = scope.channels_key()?;
     sqlx::query(
-        "SELECT event_id, channel_id, root_event_id, depth = 1 AND broadcast AS broadcast \
-         FROM thread_metadata \
-         WHERE community_id = $1 AND channel_id = ANY($2) AND event_id = ANY($3) \
-           AND depth >= 1 AND root_event_id IS NOT NULL AND root_event_id <> event_id",
+        "SELECT t.event_id, t.channel_id, t.root_event_id, \
+            t.depth = 1 AND t.broadcast AS broadcast, \
+            CASE WHEN NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) a \
+                WHERE a->>0 = 'audience' AND a->>1 = 'agents') THEN p.pubkey END AS answers \
+         FROM thread_metadata t \
+         LEFT JOIN events e ON e.community_id = $1 AND e.created_at = t.event_created_at \
+           AND e.id = t.event_id \
+         LEFT JOIN events p ON p.community_id = $1 AND p.created_at = t.parent_event_created_at \
+           AND p.id = t.parent_event_id \
+         WHERE t.community_id = $1 AND t.channel_id = ANY($2) AND t.event_id = ANY($3) \
+           AND t.depth >= 1 AND t.root_event_id IS NOT NULL AND t.root_event_id <> t.event_id",
     )
     .bind(community.as_uuid())
     .bind(channels)
@@ -82,6 +98,7 @@ async fn reply_places(
                 channel_id: row.try_get("channel_id")?,
                 root_id: row.try_get("root_event_id")?,
                 broadcast: row.try_get("broadcast")?,
+                answers: row.try_get("answers")?,
             },
         ))
     })
@@ -105,8 +122,14 @@ fn batch_scopes(channels: &[Uuid], replies: &HashMap<Vec<u8>, ReplyPlace>) -> Ve
     scopes
 }
 
-/// The `muted` and `followed` rows `actors` hold on exactly the given
-/// `(channel, root_id)` scopes, as `((channel, actor, root_id), followed)`.
+/// The rows `actors` hold on exactly the given `(channel, root_id)` scopes
+/// that are muted, or keep a thread awake (followed, or taken part in within
+/// the activity list's horizon), as `((channel, actor, root_id), awake)`. A
+/// taken-part row is read only where its actor muted the channel, the one
+/// place it matters, so busy unmuted threads add no rows. The activity writer
+/// records a person's own reply a moment after it commits, so another reply
+/// matched in that moment does not see it yet; a reply answering them does
+/// not wait on that (see [`ReplyPlace::answers`]).
 async fn scope_states(
     connection: &mut sqlx::PgConnection,
     community: CommunityId,
@@ -115,17 +138,24 @@ async fn scope_states(
 ) -> Result<Vec<((Uuid, Vec<u8>, Vec<u8>), bool)>> {
     let (channels, roots): (Vec<Uuid>, Vec<Vec<u8>>) = scopes.iter().cloned().unzip();
     sqlx::query(
-        "SELECT f.channel_id, f.actor, f.root_id, f.state = 'followed' AS followed \
+        "SELECT f.channel_id, f.actor, f.root_id, f.state <> 'muted' AS awake \
          FROM personal_read_frontiers f \
          JOIN UNNEST($3::uuid[], $4::bytea[]) AS s(channel_id, root_id) \
            ON f.channel_id = s.channel_id AND f.root_id = s.root_id \
          WHERE f.community_id = $1 AND f.actor = ANY($2) \
-           AND f.state IN ('muted', 'followed')",
+           AND (f.state IN ('muted', 'followed') \
+             OR (f.root_id <> ''::bytea \
+               AND f.engaged_at >= now() - make_interval(secs => $5) \
+               AND EXISTS (SELECT 1 FROM personal_read_frontiers m \
+                 WHERE m.community_id = $1 AND m.actor = f.actor \
+                   AND m.channel_id = f.channel_id AND m.root_id = ''::bytea \
+                   AND m.state = 'muted')))",
     )
     .bind(community.as_uuid())
     .bind(actors)
     .bind(&channels)
     .bind(&roots)
+    .bind(crate::store::activity::HORIZON_SECONDS as f64)
     .fetch_all(connection)
     .await?
     .into_iter()
@@ -136,7 +166,7 @@ async fn scope_states(
                 row.try_get("actor")?,
                 row.try_get("root_id")?,
             ),
-            row.try_get("followed")?,
+            row.try_get("awake")?,
         ))
     })
     .collect()
@@ -144,10 +174,10 @@ async fn scope_states(
 
 impl Db {
     /// Load the batch's `/buzz/v1` read state for push filtering: two
-    /// statements on one connection. Only `muted` and `followed` rows are read, and only on
-    /// the scopes the batch's messages sit in (each channel's timeline and
-    /// each reply's thread) for the given actors, so the result is bounded by
-    /// what those people muted or followed there. Callers pass only the lease authors a
+    /// statements on one connection. Only muted rows and the rows that keep a
+    /// thread awake are read, and only on the scopes the batch's messages sit
+    /// in (each channel's timeline and each reply's thread) for the given
+    /// actors, so the result is bounded by those people's rows there. Callers pass only the lease authors a
     /// mute can matter for: a non-member reaches a wake only by a mention,
     /// which a mute never holds back.
     ///
@@ -171,15 +201,15 @@ impl Db {
         .await?;
         let replies = reply_places(&mut connection, &scope, event_ids).await?;
         let scopes = batch_scopes(channels, &replies);
-        let (followed, muted) = scope_states(&mut connection, community, actors, &scopes)
+        let (awake, muted) = scope_states(&mut connection, community, actors, &scopes)
             .await?
             .into_iter()
-            .partition::<Vec<_>, _>(|(_, followed)| *followed);
+            .partition::<Vec<_>, _>(|(_, awake)| *awake);
         let keys = |rows: Vec<(_, bool)>| rows.into_iter().map(|(key, _)| key).collect();
         Ok(PushReadState {
             replies,
             muted: keys(muted),
-            followed: keys(followed),
+            awake: keys(awake),
         })
     }
 }
@@ -194,7 +224,7 @@ mod tests {
     const REPLY: &[u8] = &[3; 32];
     const BROADCAST: &[u8] = &[4; 32];
 
-    fn state(channel: Uuid, muted_roots: &[&[u8]], followed_roots: &[&[u8]]) -> PushReadState {
+    fn state(channel: Uuid, muted_roots: &[&[u8]], awake_roots: &[&[u8]]) -> PushReadState {
         let keys = |roots: &[&[u8]]| {
             roots
                 .iter()
@@ -209,6 +239,7 @@ mod tests {
                         channel_id: channel,
                         root_id: ROOT.to_vec(),
                         broadcast: false,
+                        answers: None,
                     },
                 ),
                 (
@@ -217,17 +248,18 @@ mod tests {
                         channel_id: channel,
                         root_id: ROOT.to_vec(),
                         broadcast: true,
+                        answers: None,
                     },
                 ),
             ]),
             muted: keys(muted_roots),
-            followed: keys(followed_roots),
+            awake: keys(awake_roots),
         }
     }
 
     /// Each message is quiet only when every scope it sits in is quiet, and
-    /// a channel mute quiets the threads in it that the actor does not follow.
-    /// Mutations: drop the follow override → RED (followed thread under a
+    /// a channel mute quiets the threads in it that are not awake for the
+    /// actor. Mutations: drop the awake override → RED (awake thread under a
     /// muted channel); keep channel mutes out of threads → RED (reply under a
     /// muted channel); let either scope quiet a broadcast reply → RED.
     #[test]
@@ -235,7 +267,7 @@ mod tests {
         let channel = Uuid::new_v4();
         let none: &[&[u8]] = &[];
         let timeline: &[u8] = &[];
-        // (muted, followed, [top-level, reply, broadcast reply])
+        // (muted, awake, [top-level, reply, broadcast reply])
         type Roots<'a> = &'a [&'a [u8]];
         let cases: [(Roots, Roots, [bool; 3]); 6] = [
             (none, none, [false, false, false]),
@@ -245,15 +277,38 @@ mod tests {
             (&[timeline], &[ROOT], [true, false, false]),
             (none, &[ROOT], [false, false, false]),
         ];
-        for (muted, followed, expected) in cases {
-            let state = state(channel, muted, followed);
+        for (muted, awake, expected) in cases {
+            let state = state(channel, muted, awake);
             let quiet = |event: &[u8]| state.quiet_for(Some(channel), event, ACTOR);
             assert_eq!(
                 [quiet(TOP), quiet(REPLY), quiet(BROADCAST)],
                 expected,
-                "muted {muted:?}, followed {followed:?}: top-level, reply, broadcast reply"
+                "muted {muted:?}, awake {awake:?}: top-level, reply, broadcast reply"
             );
         }
+    }
+
+    /// A reply that answers the actor keeps its thread awake in a muted
+    /// channel, though their part in it is not recorded yet, but not in a
+    /// thread they muted. Mutations: drop the answer rule → RED (the answer
+    /// goes quiet); let it beat a thread mute → RED.
+    #[test]
+    fn a_reply_answering_the_actor_keeps_its_thread_awake() {
+        let channel = Uuid::new_v4();
+        let timeline: &[u8] = &[];
+        let answered = |muted: &[&[u8]], whom: &[u8]| {
+            let mut state = state(channel, muted, &[]);
+            if let Some(place) = state.replies.get_mut(REPLY) {
+                place.answers = Some(whom.to_vec());
+            }
+            state.quiet_for(Some(channel), REPLY, ACTOR)
+        };
+        assert!(!answered(&[timeline], ACTOR), "answers me, channel muted");
+        assert!(answered(&[timeline], &[8; 32]), "answers someone else");
+        assert!(
+            answered(&[timeline, ROOT], ACTOR),
+            "answers me, thread muted"
+        );
     }
 
     #[test]

@@ -473,11 +473,16 @@ between still holds it back:
 | The message | Skipped when |
 |---|---|
 | top-level, in a conversation | the conversation is `muted` |
-| a reply | its thread is `muted` or unfollowed, or the conversation is `muted` and they do not follow the thread |
-| a reply broadcast to the channel | the conversation is `muted` and they do not follow the thread |
+| a reply | its thread is `muted` or unfollowed, or the conversation is `muted` and the thread is not awake for them |
+| a reply broadcast to the channel | the conversation is `muted` and the thread is not awake for them |
 
-A mute of a conversation reaches the threads in it, unlike in the list: only a
-thread the person follows still wakes them there. Following adds nothing a
+A mute of a conversation reaches the threads in it, unlike in the list. A
+thread there stays awake, and still wakes the person, if they follow it or
+were part of it within the last 30 days, by the list's own rule: they replied,
+or a reply that [earns attention](#what-earns-attention) answered their message
+or tagged them. A reply that answers them counts at once. Their own reply
+counts once the relay has recorded it, a moment after it is stored, so another
+reply in that moment can still go quiet. Following adds nothing a
 lease would not already wake. Messages outside a channel are unchanged. The
 setting reads only the state this API holds, so turn it on once phones keep
 their mutes and follows here; until then a phone's own lease filters keep

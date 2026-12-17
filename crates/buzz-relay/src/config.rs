@@ -461,7 +461,8 @@ pub struct Config {
     pub push_enabled: bool,
     /// Whether push skips a message in a conversation or thread the lease
     /// author muted (or unfollowed) through `/buzz/v1`, including a muted
-    /// conversation's threads they do not follow, unless it tags them. Dark by
+    /// conversation's threads they neither follow nor took part in within the
+    /// last 30 days, unless it tags them. Dark by
     /// default; it reads state only clients on `/buzz/v1` write.
     pub push_v1_mutes_enabled: bool,
     /// Whether the push matcher skips a message with the signed
