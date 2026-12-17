@@ -331,6 +331,7 @@ pub enum InsertOutcome {
     Duplicate,
     MissingIntegration,
     InvalidSecret,
+    RateLimited,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -531,7 +532,15 @@ pub trait Store: OutboxStore + Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError>;
     /// Record a delivery exactly once if the verifying secret is still valid at admission.
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError>;
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError>;
+    #[cfg(test)]
+    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+        self.admit_delivery(delivery, u32::MAX).await
+    }
     /// Delivery summaries for one integration, newest first, payloads omitted.
     async fn list_deliveries(
         &self,

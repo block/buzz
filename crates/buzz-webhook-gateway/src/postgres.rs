@@ -17,11 +17,12 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 8] = [
+const GATEWAY_TABLES: [&str; 9] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
     "webhook_gateway_deliveries",
+    "webhook_gateway_delivery_quotas",
     "webhook_gateway_messages",
     "webhook_gateway_message_groups",
     "webhook_gateway_user_proofs",
@@ -361,6 +362,10 @@ impl Store for PostgresStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM webhook_gateway_delivery_quotas WHERE integration_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM webhook_gateway_agent_bindings WHERE integration_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -620,29 +625,50 @@ impl Store for PostgresStore {
         Ok(ApplyOutcome::Applied(applied))
     }
 
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
         // Rotation and deletion take the exclusive lock on this same key.
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
             .bind(delivery.integration_id)
             .execute(&mut *tx)
             .await?;
-        let (exists, valid_secret, inserted): (bool, bool, bool) = sqlx::query_as(
+        // Serialize quota updates separately from the shared rotation lock. Read
+        // the database clock only after waiting, so a delayed request cannot
+        // move a minute window backwards.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))")
+            .bind(delivery.integration_id)
+            .execute(&mut *tx)
+            .await?;
+        let (exists, valid_secret, admitted, inserted): (bool, bool, bool, bool) = sqlx::query_as(
             "WITH integration AS (
                  SELECT id FROM webhook_gateway_integrations WHERE id = $1
              ), verifying_secret AS (
                  SELECT 1 FROM webhook_gateway_integration_secrets
                  WHERE integration_id = $1 AND id = $6
                    AND (expires_at IS NULL OR expires_at > clock_timestamp())
+             ), quota AS (
+                 INSERT INTO webhook_gateway_delivery_quotas AS q (integration_id, minute, attempts)
+                 SELECT id, floor(extract(epoch FROM clock_timestamp()) / 60)::bigint, 1
+                 FROM integration WHERE EXISTS (SELECT 1 FROM verifying_secret)
+                 ON CONFLICT (integration_id) DO UPDATE
+                 SET minute = EXCLUDED.minute,
+                     attempts = CASE WHEN q.minute = EXCLUDED.minute THEN q.attempts + 1 ELSE 1 END
+                 WHERE q.minute <> EXCLUDED.minute OR q.attempts < $7
+                 RETURNING 1
              ), inserted AS (
                  INSERT INTO webhook_gateway_deliveries
                      (integration_id, delivery_id, event_type, body,
                       state, next_attempt_at, received_at)
                  SELECT id, $2, $3, $4, 'queued', $5, $5 FROM integration
-                 WHERE EXISTS (SELECT 1 FROM verifying_secret)
+                 WHERE EXISTS (SELECT 1 FROM quota)
                  ON CONFLICT (integration_id, delivery_id) DO NOTHING RETURNING 1
              ) SELECT EXISTS (SELECT 1 FROM integration),
                       EXISTS (SELECT 1 FROM verifying_secret),
+                      EXISTS (SELECT 1 FROM quota),
                       EXISTS (SELECT 1 FROM inserted)",
         )
         .bind(delivery.integration_id)
@@ -651,14 +677,16 @@ impl Store for PostgresStore {
         .bind(&delivery.body)
         .bind(delivery.received_at)
         .bind(delivery.secret_id)
+        .bind(i64::from(per_minute))
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(match (exists, valid_secret, inserted) {
-            (false, _, _) => InsertOutcome::MissingIntegration,
-            (true, false, _) => InsertOutcome::InvalidSecret,
-            (true, true, false) => InsertOutcome::Duplicate,
-            (true, true, true) => InsertOutcome::Inserted,
+        Ok(match (exists, valid_secret, admitted, inserted) {
+            (false, _, _, _) => InsertOutcome::MissingIntegration,
+            (true, false, _, _) => InsertOutcome::InvalidSecret,
+            (true, true, false, _) => InsertOutcome::RateLimited,
+            (true, true, true, false) => InsertOutcome::Duplicate,
+            (true, true, true, true) => InsertOutcome::Inserted,
         })
     }
 
