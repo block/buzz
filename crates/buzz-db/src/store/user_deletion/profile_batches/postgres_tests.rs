@@ -1913,3 +1913,45 @@ async fn late_malformed_agent_signed_definition_keeps_the_agent() {
         "{retry}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn absent_agent_group_over_the_maximum_needs_operator_review() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), Keys::generate().public_key().to_hex()]],
+            "absent agent",
+        )
+        .await;
+    for _ in 0..100 {
+        sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) VALUES($1,$2,$3,now(),30177)")
+            .bind(f.community).bind(Keys::generate().public_key().to_hex()).bind(definition.id.to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    }
+    let before = export(&f.pool).await;
+    let preview = f
+        .store
+        .preview_profile_plan(&f.options(100), &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        preview
+            .prerequisites
+            .iter()
+            .any(|p| p.contains("needs 101 row mutations")
+                && p.contains("operator review required")
+                && !p.contains("rerun with")),
+        "{:?}",
+        preview.prerequisites
+    );
+    assert!(f
+        .store
+        .run_profile_batches(&f.options(100), true, None, &mut Vec::new())
+        .await
+        .is_err());
+    assert_eq!(export(&f.pool).await, before);
+}

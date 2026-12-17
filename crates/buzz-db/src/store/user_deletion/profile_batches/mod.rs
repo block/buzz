@@ -182,7 +182,9 @@ impl UserDeletionStore {
             .copied()
             .max()
             .unwrap_or(0);
-        if largest > usize::from(options.batch_size) {
+        if largest > 100 {
+            plan.blockers.push(format!("an agent definition selected because its agent has no user row here, with its dependents, needs {largest} row mutations in one batch, more than the maximum batch-size of 100; operator review required"));
+        } else if largest > usize::from(options.batch_size) {
             plan.blockers.push(format!("an agent definition selected because its agent has no user row here, with its dependents, needs one batch; rerun with batch-size of at least {largest}"));
         }
         line(
