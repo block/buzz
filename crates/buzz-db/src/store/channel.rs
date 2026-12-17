@@ -335,8 +335,10 @@ pub struct NewChannel<'a> {
 /// What [`Db::create_channel_with_event`] did.
 #[derive(Debug)]
 pub enum ChannelCreate {
-    /// The channel, its members and the create event committed together.
-    Created(Box<StoredEvent>),
+    /// The channel, its members and the create event committed together,
+    /// with the co-owner the create added beyond its explicit members (an
+    /// agent creator's verified owner).
+    Created(Box<StoredEvent>, Option<Vec<u8>>),
     /// The UUID was already taken and nothing was written. `resent` is true
     /// when the stored create that took it is this same event.
     Exists {
@@ -361,15 +363,25 @@ pub(crate) async fn create_channel_with_event(
     .await?;
     tx.set_push_enqueue(db.push_enqueue.clone());
 
-    let (channel_type, created_by) = (channel.channel_type, channel.created_by);
+    let (channel_type, created_by, members) =
+        (channel.channel_type, channel.created_by, channel.members);
     if !insert_channel_rows(&mut tx, channel_id, channel, db.nip_fi_community_policy).await? {
         let resent = crate::event::live_event_exists(tx.conn(), community_id, event).await?;
         return Ok(ChannelCreate::Exists { resent });
     }
     // A DM is identified by its people and a group refuses agents.
-    if matches!(channel_type, ChannelType::Stream | ChannelType::Forum) {
-        add_agent_owner_as_co_owner(&mut tx, channel_id, created_by).await?;
-    }
+    let co_owner = if matches!(channel_type, ChannelType::Stream | ChannelType::Forum) {
+        add_agent_owner_as_co_owner(
+            &mut tx,
+            channel_id,
+            created_by,
+            members,
+            db.nip_fi_community_policy,
+        )
+        .await?
+    } else {
+        None
+    };
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
     let (stored, inserted) =
@@ -379,30 +391,63 @@ pub(crate) async fn create_channel_with_event(
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
     }
     tx.commit().await?;
-    Ok(ChannelCreate::Created(Box::new(stored)))
+    Ok(ChannelCreate::Created(Box::new(stored), co_owner))
 }
 
 /// Makes the creator's verified NIP-OA owner, if it is an agent, a co-owner,
 /// so the owner can always remove the agent from the channel it created.
+/// An owner the create did not name passes the same placement check as an
+/// explicit member, and a refusal refuses the create. Returns that owner
+/// when it was not already one of `members`.
 async fn add_agent_owner_as_co_owner(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     created_by: &[u8],
-) -> Result<()> {
+    members: &[Vec<u8>],
+    nip_fi_policy: CommunityPolicy,
+) -> Result<Option<Vec<u8>>> {
+    let community_id = tx.community();
+    let owner: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NOT NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(created_by)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let named = members.contains(&owner);
+    if !named {
+        let owner_slice = std::slice::from_ref(&owner);
+        let refusals = crate::channel_members::channel_invite_refusals(
+            tx,
+            owner_slice,
+            created_by,
+            nip_fi_policy,
+        )
+        .await?;
+        if let Some(reason) = refusals.get(&owner) {
+            return Err(DbError::AccessDenied(format!(
+                "the agent's owner can't be added as a co-owner: {reason}"
+            )));
+        }
+    }
     sqlx::query(
         r#"
         INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-        SELECT community_id, $2, agent_owner_pubkey, 'owner', pubkey FROM users
-        WHERE community_id = $1 AND pubkey = $3 AND agent_owner_pubkey IS NOT NULL
+        VALUES ($1, $2, $3, 'owner', $4)
         ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET role = 'owner'
         "#,
     )
-    .bind(tx.community().as_uuid())
+    .bind(community_id.as_uuid())
     .bind(channel_id)
+    .bind(&owner)
     .bind(created_by)
     .execute(tx.conn())
     .await?;
-    Ok(())
+    Ok((!named).then_some(owner))
 }
 
 /// Inserts the channel row, its owner and its initial members on `tx`.
@@ -3956,7 +4001,7 @@ mod postgres_tests {
     #[ignore = "requires Postgres"]
     async fn a_resend_beside_a_failed_create_creates_the_channel() {
         let outcome = resend_beside_open_create(false).await;
-        assert!(matches!(outcome, ChannelCreate::Created(_)), "{outcome:?}");
+        assert!(matches!(outcome, ChannelCreate::Created(..)), "{outcome:?}");
     }
 
     /// Holds an open create of the listed channel `race` on its own
@@ -4114,7 +4159,7 @@ mod postgres_tests {
     async fn a_listed_create_beside_a_failed_create_of_its_name_succeeds() {
         let outcome = second_listed_create_beside_open_create(false).await;
         assert!(
-            matches!(outcome, Ok(ChannelCreate::Created(_))),
+            matches!(outcome, Ok(ChannelCreate::Created(..))),
             "{outcome:?}"
         );
     }
@@ -4154,7 +4199,7 @@ mod postgres_tests {
         )
         .await
         .expect("retry");
-        assert!(matches!(retry, ChannelCreate::Created(_)), "{retry:?}");
+        assert!(matches!(retry, ChannelCreate::Created(..)), "{retry:?}");
     }
 
     #[tokio::test]
@@ -4192,7 +4237,14 @@ mod postgres_tests {
             )
             .await
             .expect("create");
-            assert!(matches!(created, ChannelCreate::Created(_)), "{created:?}");
+            let ChannelCreate::Created(_, added) = created else {
+                panic!("{created:?}");
+            };
+            assert_eq!(
+                added.as_ref(),
+                co_owner.then_some(&owner),
+                "{channel_type:?}"
+            );
             let members = crate::channel_members::get_members(&pool, community, channel_id)
                 .await
                 .expect("members");
@@ -4213,6 +4265,39 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn an_owner_whose_policy_refuses_placement_refuses_the_agents_create() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let agent = Keys::generate();
+        let agent_bytes = agent.public_key().to_bytes().to_vec();
+        let owner = random_pubkey();
+        for pk in [&agent_bytes, &owner] {
+            ensure_user(&pool, community, pk).await.expect("user");
+        }
+        crate::user::set_agent_owner(&pool, community, &agent_bytes, &owner)
+            .await
+            .expect("record owner");
+        crate::user::set_channel_add_policy(&pool, community, &owner, "nobody")
+            .await
+            .expect("owner refuses every add");
+        for members in [vec![owner.clone()], vec![]] {
+            let channel_id = Uuid::new_v4();
+            let err = create_channel_with_event(
+                &Db::from_pool(pool.clone()),
+                community,
+                channel_id,
+                new_channel(&agent_bytes, &members),
+                &create_event(&agent, channel_id),
+            )
+            .await
+            .expect_err("the owner can't be placed");
+            assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+            assert!(get_channel(&pool, community, channel_id).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn another_create_for_a_taken_channel_writes_nothing() {
         let pool = setup_pool().await;
         let community = CommunityId::from_uuid(make_test_community(&pool).await);
@@ -4228,7 +4313,7 @@ mod postgres_tests {
         )
         .await
         .expect("first create");
-        assert!(matches!(first, ChannelCreate::Created(_)), "{first:?}");
+        assert!(matches!(first, ChannelCreate::Created(..)), "{first:?}");
 
         let other = Keys::generate();
         let other_bytes = other.public_key().to_bytes().to_vec();

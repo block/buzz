@@ -1287,9 +1287,10 @@ pub async fn remove_member(
     )
     .await?;
 
-    // First statement: serialize the actor-role check, the last-owner count and
-    // the UPDATE against concurrent membership writes on this channel (same key
-    // as `add_member`).
+    lock_owner_removal_admission(&mut tx, authority).await?;
+    // Serialize the actor-role check, the last-owner count and the UPDATE
+    // against concurrent membership writes on this channel (same key as
+    // `add_member`).
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
 
     remove_member_on(&mut tx, channel_id, pubkey, actor_pubkey, authority).await?;
@@ -1307,6 +1308,21 @@ struct RemovalAuthority {
     /// agent, hold an admin delegation for it, or are a person removing an
     /// agent from a DM.
     may_remove: bool,
+}
+
+/// An agent's owner may remove it even as a channel owner, so a ban on the
+/// owner must not commit while that removal decides. Take invitation
+/// admission shared, which bans take exclusively, before the membership lock
+/// (the order a moderation kick takes them in).
+async fn lock_owner_removal_admission(
+    tx: &mut CommunityTx,
+    authority: RemovalAuthority,
+) -> Result<()> {
+    if authority.owns_agent {
+        let community = tx.community();
+        crate::relay_invite::lock_admission_shared(tx.conn(), community).await?;
+    }
+    Ok(())
 }
 
 /// Read before the lock: a channel's type and a target's agent ownership
@@ -1389,6 +1405,18 @@ async fn remove_member_on(
         {
             return Err(DbError::AccessDenied(
                 "only owners may remove another owner".to_string(),
+            ));
+        }
+        // The owner exception: admission is held shared (see
+        // `lock_owner_removal_admission`), so this ban read is current.
+        if target_role.as_deref() == Some("owner")
+            && actor_role != MemberRole::Owner
+            && crate::moderation::restriction_state_on(tx.conn(), community_id, actor_pubkey)
+                .await?
+                .banned
+        {
+            return Err(DbError::AccessDenied(
+                "blocked: you are banned from this community".to_string(),
             ));
         }
         if !actor_role.is_elevated() && !authority.may_remove {
@@ -3073,6 +3101,7 @@ impl Db {
         )
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
+        lock_owner_removal_admission(&mut tx, authority).await?;
         acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
         let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
             &mut tx,

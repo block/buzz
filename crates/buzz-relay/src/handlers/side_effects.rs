@@ -399,6 +399,7 @@ pub async fn handle_side_effects(
     event: &Event,
     state: &Arc<AppState>,
     repo_reservation: Option<RepoReservation>,
+    co_owner: Option<Vec<u8>>,
 ) -> anyhow::Result<()> {
     match kind {
         0 => handle_kind0_profile(tenant, event, state).await,
@@ -411,7 +412,7 @@ pub async fn handle_side_effects(
         9002 => Err(anyhow::anyhow!("kind:9002 requires atomic persistence")),
         // kind:9005 belongs to the atomic deletion path in ingest.
         9005 => Err(anyhow::anyhow!("kind:9005 requires persist_deletion")),
-        9007 => handle_create_group(tenant, event, state).await,
+        9007 => handle_create_group(tenant, event, state, co_owner).await,
         9008 => handle_delete_group(tenant, event, state).await,
         9009 => {
             warn!(
@@ -2986,10 +2987,13 @@ async fn emit_group_deletion_tombstone(
     Ok(())
 }
 
+/// `co_owner` is the agent creator's owner that ingest's create added beyond
+/// the event's `p` tags.
 async fn handle_create_group(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    co_owner: Option<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let name =
         extract_tag_value(event, "name").ok_or_else(|| anyhow::anyhow!("missing name tag"))?;
@@ -3114,27 +3118,7 @@ async fn handle_create_group(
     } else {
         Vec::new()
     };
-    // An agent creator's verified owner was added as a co-owner in the same
-    // write; announce them too.
-    if members_added
-        && matches!(
-            channel_type,
-            buzz_core::channel::ChannelType::Stream | buzz_core::channel::ChannelType::Forum
-        )
-    {
-        for member in state
-            .db
-            .get_members(Scope::Channel(tenant.community(), channel.id))
-            .await?
-        {
-            if member.role == "owner"
-                && member.pubkey != actor_bytes
-                && !members.contains(&member.pubkey)
-            {
-                members.push(member.pubkey);
-            }
-        }
-    }
+    members.extend(co_owner);
     let group = channel_type == buzz_core::channel::ChannelType::Group;
     for member in members {
         state.invalidate_membership(tenant, channel.id, &member);

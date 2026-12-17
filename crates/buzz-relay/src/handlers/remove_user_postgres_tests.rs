@@ -213,6 +213,16 @@ async fn last_owner_agent_channel(
     human: &Keys,
 ) -> (buzz_core::TenantContext, uuid::Uuid, nostr::Event) {
     let tenant = community(state, label).await;
+    for keys in [agent, human] {
+        state
+            .db
+            .ensure_user(
+                Scope::Home(tenant.community()),
+                &keys.public_key().to_bytes(),
+            )
+            .await
+            .expect("ensure user");
+    }
     // Created before the owner is recorded, so the agent is the only owner.
     let channel = create_channel(
         state,
@@ -336,14 +346,16 @@ async fn an_agents_channel_has_its_owner_as_co_owner() {
         .expect("local Postgres and Redis");
     let (agent, human) = (Keys::generate(), Keys::generate());
     let tenant = community(&state, "agent-create-co-owner").await;
-    state
-        .db
-        .ensure_user(
-            Scope::Home(tenant.community()),
-            &agent.public_key().to_bytes(),
-        )
-        .await
-        .expect("ensure agent");
+    for keys in [&agent, &human] {
+        state
+            .db
+            .ensure_user(
+                Scope::Home(tenant.community()),
+                &keys.public_key().to_bytes(),
+            )
+            .await
+            .expect("ensure user");
+    }
     assert!(state
         .db
         .set_agent_owner(
@@ -366,4 +378,101 @@ async fn an_agents_channel_has_its_owner_as_co_owner() {
             Some("owner")
         );
     }
+}
+
+/// A ban that commits after ingest's ban check but before the removal's
+/// write still refuses it: the owner never becomes the channel's owner.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_ban_committed_while_the_owner_removal_waits_refuses_it() {
+    let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("local Postgres and Redis");
+    let (agent, human) = (Keys::generate(), Keys::generate());
+    let (tenant, channel, removal) =
+        last_owner_agent_channel(&state, "remove-ban-race", &agent, &human).await;
+    let community = tenant.community();
+    let published = event_publish_counter::register(community);
+    // A ban takes invitation admission exclusively; hold it as one would.
+    let lock_key = format!("invite-admission:{}", community.as_uuid());
+    let pool = state.db.pool();
+    let mut ban = pool.begin().await.expect("begin ban");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut *ban)
+        .await
+        .expect("hold admission");
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        let tenant = tenant.clone();
+        let event = removal.clone();
+        let auth = http_auth(&human);
+        async move { ingest_event(&state, &tenant, event, auth).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                 AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
+            )
+            .bind(&lock_key)
+            .fetch_one(pool)
+            .await
+            .expect("observe removal waiting after admission");
+            if waiting {
+                break;
+            }
+            assert!(!task.is_finished(), "removal never waited on admission");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("removal reaches the admission lock");
+    sqlx::query(
+        "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+         VALUES ($1, $2, true, $3)",
+    )
+    .bind(community.as_uuid())
+    .bind(human.public_key().to_bytes().as_slice())
+    .bind(agent.public_key().to_bytes().as_slice())
+    .execute(&mut *ban)
+    .await
+    .expect("ban the owner");
+    ban.commit().await.expect("commit ban");
+    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("removal returns")
+        .expect("removal task");
+    assert!(
+        matches!(result, Err(IngestError::Rejected(_))),
+        "the banned owner's removal must be refused"
+    );
+    let scope = Scope::Channel(community, channel);
+    assert_eq!(
+        state
+            .db
+            .get_member_role(scope.clone(), &agent.public_key().to_bytes())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    assert_ne!(
+        state
+            .db
+            .get_member_role(scope, &human.public_key().to_bytes())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    assert!(state
+        .db
+        .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(published.load(Ordering::Relaxed), 0);
+    event_publish_counter::deregister(community);
 }
