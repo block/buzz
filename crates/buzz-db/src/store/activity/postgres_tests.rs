@@ -6,7 +6,8 @@ use crate::{
     event::ThreadMetadataParams,
     migration,
     personal_read::{
-        IntentOutcome, IntentResult, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS,
+        Follow, IntentOutcome, IntentResult, ReadIntent, ReadState, ReadTarget,
+        DEFAULT_RETENTION_SECONDS,
     },
     Db,
 };
@@ -772,6 +773,392 @@ async fn activity_agents_only_replies_earn_no_attention() {
     let listed: Vec<String> = f.list().await.rows.into_iter().map(|row| row.id).collect();
     assert!(!listed.contains(&note.id.to_hex()), "answered quietly");
     assert!(!listed.contains(&other_topic.id.to_hex()), "tagged quietly");
+}
+
+impl Fixture {
+    async fn follow(&self, root: &Event, follow: Follow) -> IntentOutcome {
+        self.intent(ReadIntent::SetFollow {
+            target: self.target(Some(root)),
+            follow,
+        })
+        .await
+    }
+
+    /// Whether my list shows this thread.
+    async fn listed(&self, root: &Event) -> bool {
+        let id = root.id.to_hex();
+        self.list().await.rows.iter().any(|row| row.id == id)
+    }
+
+    /// Move my last part in a thread past the horizon.
+    async fn disengage(&self, root: &Event) {
+        sqlx::query(
+            "UPDATE personal_read_frontiers SET engaged_at = now() - make_interval(secs => $4) \
+             WHERE community_id = $1 AND actor = $2 AND root_id = $3",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.me.public_key().to_bytes().as_slice())
+        .bind(root.id.as_bytes().as_slice())
+        .bind((HORIZON_SECONDS + 60) as f64)
+        .execute(&self.pool)
+        .await
+        .expect("age my part in it");
+    }
+}
+
+/// `set_follow`: a followed thread is listed and unread from a newer reply,
+/// though the person never took part in it or last did so past the horizon. A
+/// channel has no follow.
+///
+/// Mutations: drop `f.state = 'followed'` from the thread's unread → RED (the
+/// followed thread's unread is false); report the stored
+/// state as is → RED (state `followed`); drop the channel-target guard → RED
+/// (applied).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_followed_threads_need_no_engagement() {
+    let f = fixture().await;
+    f.list().await;
+    // Someone else's thread I never took part in is not mine until I follow it.
+    let theirs = f.post(&f.other, "their topic", 10).await;
+    let aloud = f.reply(&f.other, &theirs, "thinking aloud", 20).await;
+    assert!(!f.listed(&theirs).await);
+    assert_eq!(
+        f.follow(&theirs, Follow::Followed).await,
+        IntentOutcome::Applied
+    );
+    let row = f.row(&theirs.id.to_hex()).await;
+    // An old client sees a thread in the default state; a new one sees the follow.
+    assert_eq!(
+        (row.unread, row.state, row.follow),
+        (true, "default", Some("followed"))
+    );
+    assert_eq!(f.list().await.totals.expect("totals").thread, 1);
+    f.mark_through(Some(&theirs), &aloud).await;
+    assert!(!f.row(&theirs.id.to_hex()).await.unread);
+    // Any newer reply from someone else makes it unread, as for every thread:
+    // thread unread follows the newest reply, an agents-only one included.
+    let agents = Tag::parse(["audience", "agents"]).expect("tag");
+    let quiet = f.event(&f.other, 9, "agent status", 30, vec![agents]);
+    f.store(&quiet, f.channel, Some((&theirs, false))).await;
+    assert!(f.row(&theirs.id.to_hex()).await.unread);
+    f.mark_through(Some(&theirs), &quiet).await;
+    f.reply(&f.other, &theirs, "more thoughts", 40).await;
+    assert!(f.row(&theirs.id.to_hex()).await.unread);
+
+    // A thread I was part of too long ago is off the list; followed, it is
+    // back and unread.
+    let mine = f.post(&f.me, "my question", 50).await;
+    f.reply(&f.other, &mine, "an answer", 60).await;
+    f.disengage(&mine).await;
+    assert!(!f.listed(&mine).await);
+    f.follow(&mine, Follow::Followed).await;
+    assert!(f.row(&mine.id.to_hex()).await.unread);
+
+    let channel = ReadIntent::SetFollow {
+        target: f.target(None),
+        follow: Follow::Followed,
+    };
+    assert_eq!(f.intent(channel).await, IntentOutcome::Invalid);
+
+    // A mention in a followed thread's replies says so. A mention on the
+    // root message itself does not: the list joins a mention to the thread's
+    // row by its `root_id`, which a root message has none of.
+    let ping = f.event(&f.other, 9, "you there?", 70, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&theirs, false))).await;
+    let rooted = f.event(&f.other, 9, "a topic for you", 80, vec![f.tag_me()]);
+    f.store(&rooted, f.channel, None).await;
+    f.follow(&rooted, Follow::Followed).await;
+    let mut mentions: Vec<(String, Option<&str>)> = f
+        .mentions(None, DEFAULT_LIMIT, false)
+        .await
+        .rows
+        .into_iter()
+        .map(|row| (row.id, row.follow))
+        .collect();
+    mentions.sort();
+    let mut expected = [
+        (ping.id.to_hex(), Some("followed")),
+        (rooted.id.to_hex(), None),
+    ];
+    expected.sort();
+    assert_eq!(mentions, expected);
+}
+
+/// Leaving the list is reported to a `since` read: `auto` on a followed
+/// thread the person never took part in removes it, and following or
+/// unfollowing, which keep it listed, remove nothing. Mutation: test only
+/// `muted` instead of `<> 'default'` in `removed_threads` → RED (following
+/// the thread reports it removed).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_reports_a_followed_thread_leaving_the_list() {
+    let f = fixture().await;
+    f.list().await;
+    let theirs = f.post(&f.other, "their topic", 10).await;
+    f.reply(&f.other, &theirs, "thinking aloud", 20).await;
+    let mut marker = f.list().await.marker.expect("marker");
+    let removed = [Removed {
+        kind: RowKind::Thread,
+        id: theirs.id.to_hex(),
+    }];
+    for (follow, gone) in [
+        (Follow::Followed, false),
+        (Follow::Unfollowed, false),
+        (Follow::Followed, false),
+        (Follow::Auto, true),
+    ] {
+        assert_eq!(f.follow(&theirs, follow).await, IntentOutcome::Applied);
+        let page = f
+            .read(&Query {
+                select: Select::Since(marker),
+                ..all()
+            })
+            .await;
+        let expected: &[Removed] = if gone { &removed } else { &[] };
+        assert_eq!(page.removed, expected, "{follow:?}");
+        marker = page.marker.expect("marker");
+    }
+    assert!(!f.listed(&theirs).await);
+}
+
+/// Unfollowed, a thread is listed and never unread, but a mention in it still
+/// counts; `auto` hands a thread back to the engagement rule.
+///
+/// Mutation: store an unfollow as `default` → RED (the thread I posted in
+/// turns unread on a reply).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_unfollowed_threads_wait_for_a_mention() {
+    let f = fixture().await;
+    f.list().await;
+    let asked = f.post(&f.me, "my question", 10).await;
+    f.reply(&f.other, &asked, "a reply", 20).await;
+    assert!(f.row(&asked.id.to_hex()).await.unread);
+    assert_eq!(
+        f.follow(&asked, Follow::Unfollowed).await,
+        IntentOutcome::Applied
+    );
+    let row = f.row(&asked.id.to_hex()).await;
+    assert_eq!((row.unread, row.state, row.follow), (false, "muted", None));
+    f.reply(&f.other, &asked, "another reply", 30).await;
+    assert!(!f.row(&asked.id.to_hex()).await.unread);
+    let ping = f.event(&f.other, 9, "ping", 40, vec![f.tag_me()]);
+    f.store(&ping, f.channel, Some((&asked, false))).await;
+    assert!(!f.row(&asked.id.to_hex()).await.unread);
+    assert_eq!(f.mention_ids(true).await, [(ping.id.to_hex(), true)]);
+
+    // `auto`: the thread I posted in recently is unread again; one I never
+    // took part in leaves the list.
+    f.follow(&asked, Follow::Auto).await;
+    let row = f.row(&asked.id.to_hex()).await;
+    assert_eq!((row.unread, row.state, row.follow), (true, "default", None));
+    let theirs = f.post(&f.other, "their topic", 50).await;
+    f.reply(&f.other, &theirs, "thinking aloud", 60).await;
+    f.follow(&theirs, Follow::Followed).await;
+    assert!(f.listed(&theirs).await);
+    f.follow(&theirs, Follow::Auto).await;
+    assert!(!f.listed(&theirs).await);
+}
+
+impl Fixture {
+    /// A thread's unread as a relay older than follows computes it: the
+    /// expression in `threads_sql` before follows, verbatim but for its
+    /// binds. NULL is what fails that relay's whole read.
+    async fn unread_before_follows(&self, root: &Event) -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT f.state <> 'muted' AND (f.marked_unread
+                OR (f.engaged_at >= now() - make_interval(secs => $4)
+                    AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
+                        GREATEST(COALESCE(f.through_timestamp, '-infinity'),
+                            COALESCE(a.started_at, 'infinity'))))
+             FROM personal_read_frontiers f
+             JOIN personal_read_accounts a ON a.community_id = f.community_id
+                AND a.actor = f.actor
+             JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
+             LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
+                AND e.id = h.activity_id AND e.deleted_at IS NULL
+             WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id = $3",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.me.public_key().to_bytes().as_slice())
+        .bind(root.id.as_bytes().as_slice())
+        .bind(HORIZON_SECONDS as f64)
+        .fetch_one(&self.pool)
+        .await
+        .expect("old unread")
+    }
+
+    async fn engaged_at(&self, root: &Event) -> Option<chrono::DateTime<chrono::Utc>> {
+        sqlx::query_scalar(
+            "SELECT engaged_at FROM personal_read_frontiers \
+             WHERE community_id = $1 AND actor = $2 AND root_id = $3",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.me.public_key().to_bytes().as_slice())
+        .bind(root.id.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await
+        .expect("engaged_at")
+    }
+
+    async fn carry(&self, root: &Event) -> IntentOutcome {
+        self.intent(ReadIntent::CarryUnread {
+            target: self.target(Some(root)),
+        })
+        .await
+    }
+
+    /// A DM between both people, as this fixture's channel.
+    async fn in_a_dm(mut self) -> Self {
+        let dm = self
+            .db
+            .create_channel(
+                crate::Scope::Home(self.community),
+                &format!("dm-{}", Uuid::new_v4().simple()),
+                ChannelType::Dm,
+                ChannelVisibility::Private,
+                None,
+                &self.other.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .expect("create dm")
+            .id;
+        for member in [&self.me, &self.other] {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(self.community.as_uuid())
+            .bind(dm)
+            .bind(member.public_key().to_bytes().as_slice())
+            .execute(&self.pool)
+            .await
+            .expect("join dm");
+        }
+        self.channel = dm;
+        self
+    }
+}
+
+/// A relay older than follows reads a followed row: its unread is false, not
+/// NULL, for a thread the person never took part in, so a rollback or a mixed
+/// fleet doesn't fail their list. A real engagement time is kept, and the
+/// older relay reads that thread as it did before the follow.
+///
+/// Mutations: drop the epoch fill → RED (NULL); let a follow overwrite a real
+/// engagement time → RED (the time changes).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_relay_older_than_follows_reads_a_followed_thread() {
+    let f = fixture().await;
+    f.list().await;
+    let theirs = f.post(&f.other, "their topic", 10).await;
+    f.follow(&theirs, Follow::Followed).await;
+    f.reply(&f.other, &theirs, "a reply after the follow", 20)
+        .await;
+    assert!(f.row(&theirs.id.to_hex()).await.unread, "this relay");
+    assert_eq!(f.unread_before_follows(&theirs).await, Some(false));
+
+    let mine = f.post(&f.me, "my question", 30).await;
+    f.reply(&f.other, &mine, "an answer", 40).await;
+    let engaged = f.engaged_at(&mine).await;
+    assert!(engaged.is_some());
+    f.follow(&mine, Follow::Followed).await;
+    assert_eq!(f.engaged_at(&mine).await, engaged);
+    assert_eq!(f.unread_before_follows(&mine).await, Some(true));
+}
+
+/// A follow leaves the NIP-RS carryover open, so a carried thread that is
+/// followed stays unread as long as marks come after the carries. A mark sent
+/// with the carried thread's follow clears the flag, and the first mark closes
+/// the carryover for every thread not yet carried. A follow import
+/// (follow-up 10430-6) has to keep this order.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_follow_keeps_carried_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let carried = f.post(&f.other, "unread under NIP-RS", 10).await;
+    f.reply(&f.other, &carried, "unseen", 20).await;
+    let seen = f.post(&f.other, "read under NIP-RS", 30).await;
+    let newest = f.reply(&f.other, &seen, "seen", 40).await;
+    let late = f.post(&f.other, "carried by a slower device", 50).await;
+    f.reply(&f.other, &late, "unseen too", 60).await;
+
+    assert_eq!(f.carry(&carried).await, IntentOutcome::Applied);
+    for root in [&carried, &seen] {
+        assert_eq!(
+            f.follow(root, Follow::Followed).await,
+            IntentOutcome::Applied
+        );
+    }
+    f.mark_through(Some(&seen), &newest).await;
+    let unread = (
+        f.row(&carried.id.to_hex()).await.unread,
+        f.row(&seen.id.to_hex()).await.unread,
+    );
+    assert_eq!(unread, (true, false), "(carried, seen)");
+    // The mark closed the carryover, which is why it waits for every carry:
+    // a carry after it is applied and flags nothing.
+    let late_carry = f.carry(&late).await;
+    assert_eq!(
+        (late_carry, f.listed(&late).await),
+        (IntentOutcome::Applied, false)
+    );
+
+    // A mark with the carried thread's follow clears it.
+    let g = fixture().await;
+    g.list().await;
+    let carried = g.post(&g.other, "unread under NIP-RS", 10).await;
+    let unseen = g.reply(&g.other, &carried, "unseen", 20).await;
+    g.carry(&carried).await;
+    g.follow(&carried, Follow::Followed).await;
+    g.mark_through(Some(&carried), &unseen).await;
+    assert!(
+        !g.row(&carried.id.to_hex()).await.unread,
+        "the flag is lost"
+    );
+}
+
+/// An unfollow of a thread in a DM is `invalid` and changes nothing: an
+/// unfollow is stored as a mute, and NIP-RS says it never silences a DM. A
+/// follow and `auto` stay valid there. Someone outside the DM is `blocked`
+/// first, so the answer never tells them the DM exists.
+///
+/// Mutations: drop the DM check → RED (applied, and the thread stops being
+/// unread); check for a DM before access → RED (the outsider gets `invalid`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_dm_thread_cannot_be_unfollowed() {
+    let f = fixture().await.in_a_dm().await;
+    f.list().await;
+    let asked = f.post(&f.me, "a question in our DM", 10).await;
+    f.reply(&f.other, &asked, "an answer", 20).await;
+    assert!(f.row(&asked.id.to_hex()).await.unread);
+    assert_eq!(
+        f.follow(&asked, Follow::Unfollowed).await,
+        IntentOutcome::Invalid
+    );
+    let row = f.row(&asked.id.to_hex()).await;
+    assert_eq!((row.unread, row.state), (true, "default"));
+    for follow in [Follow::Followed, Follow::Auto] {
+        assert_eq!(f.follow(&asked, follow).await, IntentOutcome::Applied);
+    }
+    let outsider = Keys::generate();
+    let unfollow = ReadIntent::SetFollow {
+        target: f.target(Some(&asked)),
+        follow: Follow::Unfollowed,
+    };
+    let result =
+        f.db.apply_personal_read_intent(
+            crate::Scope::User(f.community, outsider.public_key()),
+            &unfollow,
+        )
+        .await
+        .expect("apply intent");
+    assert_eq!(result.outcome, IntentOutcome::Blocked);
 }
 
 /// [`earns_attention_sql`](super::attention::earns_attention_sql) gives the
@@ -2787,8 +3174,8 @@ async fn carry_open_then_reopen(f: &Fixture) -> bool {
 }
 
 /// Every applied mark or unread closes the carryover, a `mark_read` of a
-/// message that does not tag me included; a `set_state` of any kind, a
-/// carryover and a blocked intent leave it open.
+/// message that does not tag me included; a `set_state` or `set_follow` of
+/// any kind, a carryover and a blocked intent leave it open.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
@@ -2820,6 +3207,13 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
         ),
         (
             ReadIntent::CarryUnread { target: here() },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::SetFollow {
+                target: f.target(Some(&ping)),
+                follow: Follow::Followed,
+            },
             IntentOutcome::Applied,
         ),
         (
