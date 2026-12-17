@@ -206,7 +206,8 @@ auto-join anyone into one (a default channel can't have a membership
 authority, and a 9002 that would make one a default is rejected), and
 moderation can't remove someone from the channel directly. The
 community's bans and admission rules decide who can connect to the relay at
-all, which is a different question from who's in the channel. Someone on the
+all (the authority's narrow access, below, skips the admission rules but not
+a ban), which is a different question from who's in the channel. Someone on the
 list whom the community has banned is still on the list; they just can't
 connect. A relay MUST refuse any moderation action that would remove a
 channel member directly (for example, a kick from report resolution) for
@@ -231,28 +232,40 @@ never be deleted, and a group would keep its name for good. Once the relay
 accepts a list, only its owners can delete the channel. An upgraded
 channel never needs this: the upgrade list names its owners.
 
-The authority doesn't need to be a channel member. It still has to be
-allowed on the relay (NIP-42 and the community's admission rules). It may
-publish lists and decisions for the channel and read its pending requests,
-and nothing else unless its own list makes it a member.
+The authority doesn't need to be a channel member, or a member of the
+channel's community. It still authenticates with NIP-42. The relay MUST let
+the key named in a channel's `membership_authority` publish that channel's
+kind:39002 lists and kind:9023 decisions. It MUST also let it read that
+channel's pending requests (kinds 9000, 9001, 9021 and 9022), its kind:39000
+and its kind:39002 (unless its own current list names it a `writer`), in open
+and private channels alike, whether or not the key is in the community. The
+authority needs the kind:39000 for the `t`, `P` and `community` it signs into
+a list, and it can read back the list it published. The grant follows the
+channel's current authority: a handoff or upgrade moves it to the next key
+and ends it for the outgoing one. It covers only that channel and those
+kinds. It gives no other community access, and the authority reads more of
+the channel only if its own list makes it a member. A community ban wins: if
+the community has banned the authority's key, the relay gives it none of this
+access. Its list, already published, stays in force, but it can't publish or
+read through the relay until it is unbanned.
 
 ### Who can read the list
 
-In an open channel, anyone in the community can read the list. In a private
-channel, members, the authority, anyone the current list names, and anyone
-the current list removed from the one before it can read it, except a key
-that's a `writer` on the current list, or that the current list removed
-while it was a `writer`. A `writer` can't read the channel at all, the
-list included; it learns its own membership from the relay's membership
-notices. A reader outside the relay can get it from anywhere: the
-signature is what matters, not where it came from.
+In an open channel, anyone in the community and the channel's authority can
+read the list. In a private channel, members, the authority, anyone the
+current list names, and anyone the current list removed from the one before
+it can read it, except a key that's a `writer` on the current list, or that
+the current list removed while it was a `writer`. A `writer` can't read the
+channel at all, the list included; it learns its own membership from the
+relay's membership notices. A reader outside the relay can get it from
+anywhere: the signature is what matters, not where it came from.
 
 In a private channel with an authority, the authority can also read its
-kind:39000, even when it isn't a member, because it needs the channel's
-`t`, `P` and `community` to sign a list. So can the channel's creator until
-the authority's first list, so it can check that the channel got its
-authority (see [Support](#support)). The kind:39000 carries the channel's
-name and description, but no messages.
+kind:39000, even when it isn't a member (see above), because it needs the
+channel's `t`, `P` and `community` to sign a list. So can the channel's
+creator until the authority's first list, so it can check that the channel
+got its authority (see [Support](#support)). The kind:39000 carries the
+channel's name and description, but no messages.
 
 ### Archive and deletion
 
