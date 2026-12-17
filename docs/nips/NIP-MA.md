@@ -186,8 +186,10 @@ A relay MUST accept a kind:39002 for a channel with a membership authority
 when the list is [well-formed](#reader-algorithm), is signed by the
 channel's authority, matches the channel's `d`, `t`, `P` and `community`,
 is newer than every list it has accepted for the channel (by NIP-01's
-ordering), and is no more than 10 minutes ahead of its clock. It MUST
-reject every other kind:39002 for the channel.
+ordering), is no more than 10 minutes ahead of its clock, and is no
+further behind its clock than it allows for any event. It MUST reject
+every other kind:39002 for the channel. An authority signs a list when it
+publishes it, so an online authority never meets the second limit.
 
 A list may also hand the channel to another authority, or back to the
 relay; see [Changing authorities](#changing-authorities).
@@ -458,8 +460,9 @@ authority, isn't a default channel and isn't archived, the list names a
 key (not `none`), matches the channel's `d`, `t`, `P` and `community`, is
 newer than every list the relay has accepted or signed for the channel
 (including its own lists and handoff lists from before the channel went
-back to the relay), and is no
-more than 10 minutes ahead of the relay's clock. It MUST reject an
+back to the relay), is no more than 10 minutes ahead of the relay's
+clock, and is no further behind it than the relay allows for any event.
+It MUST reject an
 upgrade list that fails any of these. When it accepts one, as one atomic
 step, the relay:
 
@@ -560,19 +563,19 @@ A reader that grants something outside the relay follows these rules:
    to an older one. This only protects a reader after first contact.
    Freshness covers the rest.
 
-A client that trusts the relay to say which channels have an authority
-still picks the list the same way. It takes `A` from the kind:39000 only
-while it holds no authority for the channel: the first time it sees the
-channel, when an ordinary channel's kind:39000 starts naming one after an
-upgrade, or after a handoff to `none` it holds. While it holds an
-authority, it follows changes through the lists themselves (steps 0–4),
-and a kind:39000 naming a different key doesn't move `A`. A kind:39000
-with no `membership_authority`, after a handoff to `none` the client holds,
-means the channel is ordinary again. While the channel has an authority,
-the client MUST ignore relay-signed kind:39002 for it.
-The relay can be serving several kind:39002 for one channel at once (the
-current list, a handoff or upgrade list, its own list after a handoff to
-`none`), so taking the newest one by `d` shows the wrong members.
+A client that trusts the relay, and so doesn't check lists against a pin,
+MAY instead take the newest kind:39002 for each channel by NIP-01's
+ordering, whoever signed it, and ignore `valid_until`. On an honest relay
+that's the current membership at every step (unless an operator took the
+current list down; see [Archive and deletion](#archive-and-deletion)): an upgrade list is newer than
+the relay's own list, the new authority's first list is newer than the
+handoff list before it, the relay signs a newer list of its own after a
+handoff to `none`, and it stops serving its own list once the channel has
+an authority. Until the new authority publishes, the handoff or upgrade
+list is the membership, on the relay too. A query filtered by `#p` can
+return an older list that names the reader while a newer one doesn't, so
+such a client reads by `d` to learn which list is newest. It gets none of
+the protections below: it's exactly as good as the relay.
 
 A signature proves the authority wrote a list. It doesn't prove the list is
 current, and it doesn't change who controls access on the relay.
