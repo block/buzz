@@ -532,7 +532,9 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   changes unless an owner or admin changes it.
 
 An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
-they are off by default. While they are off the relay refuses to turn
+they are off by default. Turn them on only after a Stable desktop with group
+mentions has shipped: an older Stable desktop's Retry can resend a group
+mention under a stale label. While they are off the relay refuses to turn
 `mentionable` on (`invalid: mentionable groups are turned off on this
 relay`) and publishes no group as mentionable; handles, and turning
 `mentionable` off, still work. The flag is evaluated when kind:39000 is
