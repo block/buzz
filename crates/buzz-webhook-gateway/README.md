@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -590,3 +590,10 @@ the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
 gateway pods to exit, then upgrade the image and restore the replica count.
 Apply the same sequence when rolling back across this change. Admission,
 rotation, and deletion coordinate only when every replica uses the same key.
+
+Buildkite integrations use `"provider":"buildkite"` with the webhook token as
+the integration secret and HMAC signature mode enabled. Select `build.finished`
+on the Buildkite notification and limit its pipelines there. The gateway verifies
+`X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
+requests, and deduplicates identical signed bodies. Filters and message expressions
+can use `event.type`, `payload.pipeline`, and `payload.build`.
