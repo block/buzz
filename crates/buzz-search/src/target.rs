@@ -392,7 +392,6 @@ mod tests {
             ..ready.clone()
         };
 
-        // Ready index is always Ok.
         assert_eq!(
             postgres_fts_startup_verdict(false, crate::BackendSetting::Postgres, &ready),
             PostgresFtsStartupVerdict::Ok { retired: false }
@@ -402,13 +401,11 @@ mod tests {
             PostgresFtsStartupVerdict::Ok { retired: false }
         );
 
-        // Retired index with OpenSearch active is Ok.
         assert_eq!(
             postgres_fts_startup_verdict(true, crate::BackendSetting::OpenSearch, &retired),
             PostgresFtsStartupVerdict::Ok { retired: true }
         );
 
-        // Retired index with OpenSearch configured but initial mode Postgres/Shadow warns.
         for mode in [
             crate::BackendSetting::Postgres,
             crate::BackendSetting::Shadow,
@@ -421,7 +418,6 @@ mod tests {
             }
         }
 
-        // Retired index without OpenSearch refuses startup clearly.
         match postgres_fts_startup_verdict(false, crate::BackendSetting::Postgres, &retired) {
             PostgresFtsStartupVerdict::Refuse(msg) => {
                 assert!(msg.contains("restore-postgres-fts"), "{msg}");

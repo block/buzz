@@ -40,7 +40,6 @@ async fn setup_active_backfilled_opensearch(db: &Db) -> i64 {
 async fn retire_refuses_without_active_backfilled_opensearch_generation() {
     let (db, _scratch) = migrated_db("fts_retire_guard").await;
 
-    // 1. Outbox not enabled -> refused.
     let err = db
         .retire_postgres_fts_index(RetirePostgresFtsOptions {
             dry_run: false,
@@ -53,7 +52,6 @@ async fn retire_refuses_without_active_backfilled_opensearch_generation() {
         "{err}"
     );
 
-    // 2. Outbox enabled, no active generation -> refused.
     db.enable_search_outbox().await.unwrap();
     let err = db
         .retire_postgres_fts_index(RetirePostgresFtsOptions {
@@ -68,7 +66,6 @@ async fn retire_refuses_without_active_backfilled_opensearch_generation() {
         "{err}"
     );
 
-    // 3. Active generation exists but index not yet created -> refused.
     let gen = db
         .search_index_store()
         .register_first(
@@ -93,7 +90,6 @@ async fn retire_refuses_without_active_backfilled_opensearch_generation() {
         "{err}"
     );
 
-    // 4. Index created, but a community exists whose backfill is incomplete -> refused.
     db.search_index_store()
         .mark_created(gen.generation)
         .await
@@ -116,7 +112,6 @@ async fn retire_refuses_without_active_backfilled_opensearch_generation() {
         "{err}"
     );
 
-    // Index must still be completely intact after all refusals.
     let status = db.postgres_fts_index_status().await.unwrap();
     assert!(status.is_ready(), "{status:?}");
 }
@@ -127,7 +122,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     let (db, _scratch) = migrated_db("fts_retire_lifecycle").await;
     let active_gen = setup_active_backfilled_opensearch(&db).await;
 
-    // Seed a community and mark its OpenSearch backfill complete.
     let community_id = uuid::Uuid::new_v4();
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, 'fts-life.example')")
         .bind(community_id)
@@ -144,7 +138,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     .await
     .unwrap();
 
-    // Dry run must report ready status and drop nothing.
     let dry = db
         .retire_postgres_fts_index(RetirePostgresFtsOptions {
             dry_run: true,
@@ -160,7 +153,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     assert!(dry.before.is_ready());
     assert!(dry.after.is_ready());
 
-    // Apply drops idx_events_search_tsv across parent and all leaves.
     let applied = db
         .retire_postgres_fts_index(RetirePostgresFtsOptions {
             dry_run: false,
@@ -174,7 +166,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     assert!(!applied.after.parent_present);
     assert_eq!(applied.after.leaf_count, 0);
 
-    // Second apply is idempotent.
     let repeat = db
         .retire_postgres_fts_index(RetirePostgresFtsOptions {
             dry_run: false,
@@ -185,8 +176,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     assert!(repeat.already_retired);
     assert!(!repeat.dropped);
 
-    // Partition maintenance creates new monthly partitions without recreating
-    // idx_events_search_tsv and still passes verify_inheritance + audit.
     let audit = db
         .maintain_partitions(
             PARTITION_MANAGER_MONTHS_AHEAD,
@@ -202,7 +191,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     assert!(!after_maint.parent_present);
     assert_eq!(after_maint.leaf_count, 0);
 
-    // Inserts into events succeed and #e tag containment still works via idx_events_tags_gin.
     let target_hex = "a".repeat(64);
     let event_id = vec![1_u8; 32];
     let pubkey = vec![2_u8; 32];
@@ -244,7 +232,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     .unwrap();
     assert!(tags_gin_valid);
 
-    // Restore dry-run plans every partition without mutating.
     let restore_dry = db
         .restore_postgres_fts_index(RestorePostgresFtsOptions {
             dry_run: true,
@@ -258,7 +245,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     assert!(restore_dry.leaves.iter().all(|l| l.action == "planned"));
     assert!(!db.postgres_fts_index_status().await.unwrap().parent_present);
 
-    // Restore apply rebuilds idx_events_search_tsv online across all partitions.
     let restored = db
         .restore_postgres_fts_index(RestorePostgresFtsOptions {
             dry_run: false,
@@ -271,7 +257,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     assert!(restored.after.is_ready(), "{:?}", restored.after);
     assert_eq!(restored.after.leaf_count, restored.leaves.len());
 
-    // Postgres FTS query now finds the event inserted while index was retired.
     let fts_hits: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events \
          WHERE community_id = $1 \
@@ -283,7 +268,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
     .unwrap();
     assert_eq!(fts_hits, 1);
 
-    // Idempotent second restore is a no-op.
     let restored_again = db
         .restore_postgres_fts_index(RestorePostgresFtsOptions {
             dry_run: false,
@@ -300,7 +284,6 @@ async fn retire_apply_preserves_writes_partition_maintenance_tags_gin_and_restor
 async fn restore_resumes_from_partial_on_only_parent_and_unattached_leaf() {
     let (db, _scratch) = migrated_db("fts_restore_resume").await;
 
-    // Retire via override.
     let retired = db
         .retire_postgres_fts_index(RetirePostgresFtsOptions {
             dry_run: false,
@@ -311,8 +294,6 @@ async fn restore_resumes_from_partial_on_only_parent_and_unattached_leaf() {
         .unwrap();
     assert!(retired.dropped);
 
-    // Simulate an interrupted restore: ON ONLY parent exists, one leaf is built
-    // and unattached, the rest are missing.
     sqlx::raw_sql(
         "CREATE INDEX idx_events_search_tsv ON ONLY events USING GIN (search_tsv); \
          CREATE INDEX events_p_past_search_tsv_idx ON events_p_past USING GIN (search_tsv);",

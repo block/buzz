@@ -14,7 +14,6 @@ async fn migrated_db(prefix: &str) -> (Db, ScratchDb) {
 async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
     let (db, _scratch) = migrated_db("gin_tune_basic").await;
 
-    // Seed rows into events_p_past so its GIN pending list is non-empty.
     let community_id = uuid::Uuid::new_v4();
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, 'gin-tune.example')")
         .bind(community_id)
@@ -34,7 +33,6 @@ async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
     .await
     .unwrap();
 
-    // Validation failures must not mutate anything.
     assert!(db
         .tune_gin_index(GinIndexTuneOptions {
             dry_run: false,
@@ -68,7 +66,6 @@ async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
         .await
         .is_err());
 
-    // Dry run inspects all existing leaves without changing reloptions or flushing.
     let dry = db
         .tune_gin_index(GinIndexTuneOptions {
             dry_run: true,
@@ -86,7 +83,6 @@ async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
         .iter()
         .all(|leaf| leaf.reloptions_before.is_empty() && leaf.reloptions_after.is_empty()));
 
-    // Apply sets gin_pending_list_limit=512 across every leaf and cleans pending lists.
     let applied = db
         .tune_gin_index(GinIndexTuneOptions {
             dry_run: false,
@@ -112,7 +108,6 @@ async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
         );
     }
 
-    // Targeted partition tune updates only events_p_past.
     let targeted = db
         .tune_gin_index(GinIndexTuneOptions {
             dry_run: false,
@@ -130,7 +125,6 @@ async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
         .iter()
         .any(|opt| opt == "fastupdate=off"));
 
-    // Reset restores defaults on every leaf.
     let reset = db
         .tune_gin_index(GinIndexTuneOptions {
             dry_run: false,
@@ -152,7 +146,6 @@ async fn tune_gin_index_dry_run_apply_targeted_reset_and_validation() {
 async fn partition_maintenance_inherits_and_applies_gin_tuning_to_new_partitions() {
     let (db, _scratch) = migrated_db("gin_tune_inherit").await;
 
-    // Tune all existing idx_events_tags_gin leaves to 512 KiB.
     let tuned = db
         .tune_gin_index(GinIndexTuneOptions {
             dry_run: false,
@@ -164,7 +157,6 @@ async fn partition_maintenance_inherits_and_applies_gin_tuning_to_new_partitions
     assert_eq!(tuned.indexes_updated, tuned.indexes_matched);
     let initial_leaf_count = tuned.indexes_matched;
 
-    // Advance partitions via standard maintain_partitions (no explicit override).
     db.maintain_partitions(
         PARTITION_MANAGER_MONTHS_AHEAD,
         PartitionMaintenancePolicy {
@@ -198,7 +190,6 @@ async fn partition_maintenance_inherits_and_applies_gin_tuning_to_new_partitions
         );
     }
 
-    // Now test explicit override on a fresh untuned DB via maintain_partitions_with_gin_tuning.
     let (db2, _scratch2) = migrated_db("gin_tune_explicit").await;
     let before_names: std::collections::HashSet<String> = db2
         .tune_gin_index(GinIndexTuneOptions {

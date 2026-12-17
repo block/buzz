@@ -1,5 +1,3 @@
-//! Bounded online GIN storage-parameter tuning through the sealed database API.
-
 use anyhow::Result;
 use buzz_db::partition::{
     GinIndexTuneOptions, GinIndexTuneReport, EVENTS_TAGS_GIN_INDEX_NAME,
@@ -131,7 +129,6 @@ mod tests {
         assert_eq!(opts.lock_timeout_secs, 5);
         assert_eq!(opts.statement_timeout_secs, 120);
 
-        // Mutually exclusive flags and out-of-range limits must be rejected.
         for bad in [
             vec!["buzz-admin", "tune-gin-index", "--dry-run", "--apply"],
             vec![

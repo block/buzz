@@ -67,7 +67,6 @@ impl GinIndexTuning {
         Ok(())
     }
 
-    /// Render the `SET (...)` parameter list for `ALTER INDEX`.
     pub(crate) fn to_set_clause(self) -> Result<String> {
         self.validate()?;
         let mut parts = Vec::with_capacity(2);
@@ -88,7 +87,6 @@ impl GinIndexTuning {
         Ok(parts.join(", "))
     }
 
-    /// Parse recognized GIN options out of PostgreSQL's `pg_class.reloptions`.
     pub(crate) fn from_reloptions(options: &[String]) -> Option<Self> {
         let mut tuning = Self::default();
         for entry in options {
@@ -408,17 +406,6 @@ impl Db {
     }
 }
 
-/// Snapshot GIN leaf storage options from existing children of `parent_oid`
-/// before partition maintenance drops a catch-all or creates new children.
-///
-/// For each partitioned GIN index on `parent_oid`:
-/// - if every existing valid leaf shares the same non-empty GIN tuning, that
-///   tuning is inherited by newly created children;
-/// - otherwise, when a catch-all partition is being replaced and its leaf had
-///   explicit GIN tuning, that tuning is preserved on the replacement children.
-///
-/// When `explicit_tags_tuning` is `Some`, it overrides the tuning applied to
-/// `idx_events_tags_gin`.
 pub(super) async fn collect_inherited_gin_tuning(
     conn: &mut PgConnection,
     parent_oid: i64,
@@ -515,8 +502,6 @@ pub(super) async fn collect_inherited_gin_tuning(
     Ok(inherited)
 }
 
-/// Apply inherited or explicit GIN storage options to the leaf indexes created
-/// for `new_children` inside the active partition-maintenance transaction.
 pub(super) async fn apply_gin_tuning_to_new_children(
     conn: &mut PgConnection,
     parent_oid: i64,

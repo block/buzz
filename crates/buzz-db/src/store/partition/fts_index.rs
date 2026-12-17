@@ -1,15 +1,3 @@
-//! Online inspection, retirement, and restoration of `idx_events_search_tsv`.
-//!
-//! Self-hosted deployments without OpenSearch rely on `idx_events_search_tsv`
-//! (GIN over the generated `events.search_tsv` column) for Postgres full-text
-//! search. Deployments where OpenSearch is the primary message search engine
-//! can retire `idx_events_search_tsv` to eliminate synchronous Postgres FTS GIN
-//! maintenance on every event insert, and restore it online later if needed.
-//!
-//! Retirement drops only the index — never the `events.search_tsv` generated
-//! column — so `events` is never rewritten under a write-blocking lock
-//! (`docs/database.md` Rule 6).
-
 use std::time::Instant;
 
 use buzz_datastore_tracing::datastore_span;
