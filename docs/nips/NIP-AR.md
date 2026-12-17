@@ -335,7 +335,7 @@ page and local commit succeeds. A failed read keeps the prior checkpoint.
 Neither an initial read nor delta completion establishes absence. The client
 must not remove unseen rows. A fresh membership grant replays older current
 heads from that channel. So does a channel change that can give readers
-access: opening the channel, listing it, or clearing its TTL. The change
+access: opening the channel or listing it. The change
 timestamp stays inside later windows for the 120-second overlap, so every
 pass that completes in that time replays the channel's current heads, with
 deleted heads as `remove`, to every current reader of the channel. Other
@@ -372,27 +372,32 @@ ended an eligible route into the query and the reader still lacks access.
 Making a listed open channel unlisted ends its availability in broad reads
 for non-members. A query that explicitly names it can still read it while it
 is open. Making an open channel private ends the public route, including for
-queries that name the channel. Adding a TTL excludes the channel immediately,
-including from member reads. The TTL deadline does not create another loss.
+queries that name the channel. In permanent-only mode, setting a TTL also
+ends all routes into incremental reads, and clearing it replays readable
+heads. In TTL-inclusive mode, TTL edits do not change read access. Idle expiry
+archives a channel but does not change read access in either mode.
 
 The relay keeps a timestamp for each of these prior access routes. The same
-tenant and named-channel bounds apply to a removal as to an upsert. For a
-channel that was already private when it became temporary, the relay sends a
-settings loss to current readers whose membership row predates the TTL change.
+tenant and named-channel bounds apply to a removal as to an upsert.
 Membership removals still use their own retained records. The
-120-second overlap replays settings losses like other changes.
+120-second overlap replays settings losses like other changes, but not losses
+before the community access-policy stamp.
 
 A checkpoint older than 30 days returns HTTP 409 `incremental_reset` with
 `reason: "checkpoint_expired"`. A checkpoint whose community access-policy
 stamp differs from the current one returns the same code with
-`reason: "policy_changed"`, without naming channels. Current relays never
-move that stamp. Older relays move it on each channel access change and
-record nothing else, so the check stays until no such relay writes channel
-settings. Clients treat every reason alike.
+`reason: "policy_changed"`, without naming channels. Current relays do not
+move that stamp on individual settings edits. Older relays move it on every
+access change instead of recording channel losses. Clients treat every reason
+alike.
 
-Relay versions share the checkpoint and change formats, but they can record
-and read different sets of changes. During a mixed-version rollout an older
-relay can advance a checkpoint past a settings change it does not understand.
+Permanent-only mode issues version 1 progress tokens. TTL-inclusive mode
+issues version 2 progress tokens. When the mode changes in either direction,
+a checkpoint or pagination cursor from the other mode returns HTTP 409 with
+`reason: "policy_changed"`. The response format remains version 1.
+
+During a mixed-version rollout, an older relay can advance a checkpoint past
+a settings change it does not understand.
 Route all affected writes and incremental reads to the new version at cutover.
 If versions served mixed traffic, or if the preceding version accepted losses
 without recording them, advance the access-policy stamp once per affected
@@ -416,6 +421,12 @@ NIP-11 advertises:
 {"version":1,"overlapSeconds":120,"pageRows":100,"currentRows":100,"responseBytes":8388608,"permanentChannelsOnly":true,"checkpointLifetimeSeconds":2592000}
 ```
 
+`permanentChannelsOnly` is `true` by default. It is `false` when the operator
+sets `BUZZ_ARTIFACT_TTL_SYNC_ENABLED=true`. Before opting in, roll out clients
+that accept both Boolean values. Older clients require `true` and stop syncing
+durable artifacts, including tasks, with no fallback. Follow the
+[deployment and rollback steps](../artifact-sync-deployment.md#ttl-channel-sync).
+
 Pages shrink to the response byte bound. A single oversized result returns
 HTTP 413 `incremental_limit`. A current-ID batch can return that error; the client
 can split the batch. No page or batch silently truncates its result. The
@@ -423,10 +434,10 @@ server permits four concurrent operations per process, a two-second SQL
 statement budget, and an eight-second operation budget. There is no
 identity-wide membership count limit on this path.
 
-Incremental reads include only matching readable artifacts in permanent channels.
-TTL channels do not contribute discovery candidates. A known-ID read returns
-`remove` for an artifact in a TTL channel. Moves into a TTL channel return
-removals for the permanent source. An explicit `#h` scope limits candidates
+In TTL-inclusive mode, discovery and known-ID reads include matching readable
+artifacts in TTL channels even after idle expiry archives the channel. In
+permanent-only mode those channels do not contribute discovery candidates, and
+known-ID reads return `remove`. An explicit `#h` scope limits candidates
 to those channels, including retained move sources and membership removals.
 Initial reads omit deleted heads. Later reads retain deletion removals.
 HTTP 400 `incremental_invalid`

@@ -286,6 +286,7 @@ pub struct Db {
     /// Active communities one owner may hold (from [`DbConfig::max_communities_per_owner`]).
     pub(crate) max_communities_per_owner: i64,
     pub(crate) nip_fi_community_policy: CommunityPolicy,
+    pub(crate) artifact_ttl_sync_enabled: bool,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -1009,6 +1010,7 @@ impl Db {
             max_connections: config.max_connections,
             max_communities_per_owner: config.max_communities_per_owner,
             nip_fi_community_policy: config.nip_fi_community_policy,
+            artifact_ttl_sync_enabled: false,
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1633,6 +1635,7 @@ impl Db {
             max_connections: pool.options().get_max_connections(),
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             nip_fi_community_policy: CommunityPolicy::default(),
+            artifact_ttl_sync_enabled: false,
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
             strong_reads: strong_reads_gate(&pool),
@@ -1661,6 +1664,7 @@ impl Db {
             max_connections: pool.options().get_max_connections(),
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             nip_fi_community_policy: CommunityPolicy::default(),
+            artifact_ttl_sync_enabled: false,
             read_max_connections: read_pool.options().get_max_connections(),
             strong_reads: strong_reads_gate(&pool),
             pool,

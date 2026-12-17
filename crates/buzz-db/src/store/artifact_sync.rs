@@ -33,6 +33,18 @@ pub struct Candidate {
 }
 
 impl Db {
+    /// Choose the incremental artifact scope for this serving handle. Set once
+    /// at startup, before sharing the handle with readers or settings writers.
+    pub fn with_artifact_ttl_sync(mut self, enabled: bool) -> Self {
+        self.artifact_ttl_sync_enabled = enabled;
+        self
+    }
+
+    /// Whether incremental artifact sync includes auto-archiving channels.
+    pub fn artifact_ttl_sync_enabled(&self) -> bool {
+        self.artifact_ttl_sync_enabled
+    }
+
     /// Read server time and the community's access-policy stamp.
     ///
     /// This relay's channel writes do not move the stamp; an older relay's
@@ -97,6 +109,7 @@ impl Db {
             .bind((PAGE_ROWS + 1) as i64)
             .bind(buzz_core::channel::LEGACY_CHANNEL_TYPES.to_vec())
             .bind(query.tags.iter().any(|(name, _)| name == "h"))
+            .bind(self.artifact_ttl_sync_enabled)
             .fetch_all(&mut *tx)
             .await?;
         let candidates = rows
@@ -153,7 +166,9 @@ impl Db {
         let mut qb = QueryBuilder::new("SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ");
         super::artifact_query::predicates(&mut qb, community, reader, query);
         qb.push(" AND a.artifact_id=ANY(").push_bind(ids).push(")");
-        qb.push(" AND EXISTS (SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id AND c.ttl_seconds IS NULL)");
+        if !self.artifact_ttl_sync_enabled {
+            qb.push(" AND EXISTS (SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id AND c.ttl_seconds IS NULL)");
+        }
         qb.push(" LIMIT ").push_bind(PAGE_ROWS as i64);
         let mut events = Vec::new();
         let mut bytes = 0;
@@ -183,7 +198,7 @@ impl Db {
 const CANDIDATES: &str = r#"
 WITH visible AS NOT MATERIALIZED (
     SELECT c.id,c.deleted_at,c.artifact_access_modified_at FROM channels c
-    WHERE c.community_id=$1 AND c.ttl_seconds IS NULL
+    WHERE c.community_id=$1 AND ($13::boolean OR c.ttl_seconds IS NULL)
       AND (NOT $12::boolean OR c.id=ANY($9))
       AND (c.channel_type::text=ANY($11) OR c.id=ANY($9))
       AND ((c.visibility='open' AND (NOT c.unlisted OR c.id=ANY($9))) OR EXISTS (
@@ -242,7 +257,7 @@ WITH visible AS NOT MATERIALIZED (
         SELECT max(at) AS at FROM (VALUES
             (c.artifact_listed_access_lost_at),
             (CASE WHEN c.id=ANY($9) THEN c.artifact_open_access_lost_at END),
-            (CASE WHEN EXISTS (
+            (CASE WHEN NOT $13::boolean AND EXISTS (
                 SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id
                 AND m.channel_id=c.id AND m.pubkey=$2 AND m.removed_at IS NULL
                 AND m.role::text <> 'writer' AND m.joined_at <= c.artifact_member_access_lost_at
@@ -254,7 +269,9 @@ WITH visible AS NOT MATERIALIZED (
                    c.artifact_member_access_lost_at) >= $3
       AND (NOT $12::boolean OR c.id=ANY($9))
       AND (c.channel_type::text=ANY($11) OR c.id=ANY($9))
-      AND loss.at IS NOT NULL
+      -- A drained mode cutover resets progress and supersedes losses stamped
+      -- under the previous scope. Do not replay those through the overlap.
+      AND loss.at >= (SELECT artifact_policy_modified_at FROM communities WHERE id=$1)
       -- If these settings still allowed the reader when the channel was
       -- deleted, the deletion branch owns its removal.
       AND NOT EXISTS (SELECT 1 FROM visible v WHERE v.id=c.id)

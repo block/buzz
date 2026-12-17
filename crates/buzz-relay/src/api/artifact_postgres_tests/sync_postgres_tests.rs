@@ -32,15 +32,15 @@ async fn incremental(f: &Fixture, key: &Keys, scope: Value, checkpoint: Option<&
     body
 }
 async fn update(f: &Fixture, channel: Uuid, update: buzz_db::channel::ChannelUpdate) {
-    buzz_db::channel::update_channel(
-        &f.pool,
-        f.community,
-        channel,
-        update,
-        &f.owner.public_key().to_bytes(),
-    )
-    .await
-    .unwrap();
+    f.state
+        .db
+        .update_channel(
+            Scope::Channel(f.community, channel),
+            update,
+            &f.owner.public_key().to_bytes(),
+        )
+        .await
+        .unwrap();
 }
 async fn accept(f: &Fixture, event: &Event) {
     let envelope = buzz_core::artifact::validate(event).unwrap();
@@ -103,7 +103,7 @@ async fn sync_recovers_late_commit_and_returns_explicit_deletion() {
 #[ignore = "requires Postgres"]
 async fn sync_pages_equal_timestamps_and_replays_the_same_cursor() {
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
     for _ in 0..103 {
         accept(&f, &f.revision(Uuid::new_v4(), "create", None)).await;
     }
@@ -115,7 +115,26 @@ async fn sync_pages_equal_timestamps_and_replays_the_same_cursor() {
     let first = sync(&f, None).await;
     assert_eq!(first["changes"].as_array().unwrap().len(), 100);
     assert!(first["checkpoint"].is_null());
-    let request = json!([{"artifact":"incremental","query":query(),"cursor":first["nextCursor"]}]);
+    let legacy = first["nextCursor"].clone();
+    f.set_ttl_sync(true);
+    let (status, reset) = f
+        .request(
+            "/query",
+            json!([{
+                "artifact":"incremental","query":query(),"cursor":legacy
+            }]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reset["reason"], "policy_changed");
+    let enabled = sync(&f, None).await;
+    f.set_ttl_sync(false);
+    let request =
+        json!([{"artifact":"incremental","query":query(),"cursor":enabled["nextCursor"]}]);
+    let (status, reset) = f.request("/query", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reset["reason"], "policy_changed");
+    let request = json!([{"artifact":"incremental","query":query(),"cursor":legacy}]);
     let (status, last) = f.request("/query", request.clone()).await;
     assert!(status.is_success(), "{status}: {last}");
     assert_eq!(last["changes"].as_array().unwrap().len(), 3);

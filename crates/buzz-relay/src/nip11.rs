@@ -558,7 +558,8 @@ pub(crate) async fn nip11_document(
     info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
-    info.artifacts["incremental"] = crate::api::artifact_sync::capability();
+    info.artifacts["incremental"] =
+        crate::api::artifact_sync::capability(state.db.artifact_ttl_sync_enabled());
     info.artifacts["summary"] = serde_json::json!({ "version": 1 });
     if let Some(tenant) = tenant.as_ref() {
         if let Some(profile) = crate::verified_profiles::discovery(state, tenant).await {
