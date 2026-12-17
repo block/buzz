@@ -263,6 +263,13 @@ test("a NOT NULL column with no default fails, though the scratch table is empty
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT NULL"), ["Rule 5: breaks the running release"]);
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT ( NULL )"), ["Rule 5: breaks the running release"]);
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT (0)"), []);
+  // Any NULL in the default fails closed, however it is spelled.
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT CAST(NULL AS int)"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int DEFAULT 0 NOT NULL CHECK (a IS NOT NULL OR a IS NULL)"), []);
+  // serial is a type only where the type goes; as a column name it fills nothing.
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN serial int NOT NULL"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN id bigserial NOT NULL"), []);
+  assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN "Id" serial NOT NULL'), []);
   assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN a text COLLATE "default" NOT NULL'), ["Rule 5: breaks the running release"]);
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a text DEFAULT 'NULL' NOT NULL"), []);
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL"), []);

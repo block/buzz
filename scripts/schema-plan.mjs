@@ -296,14 +296,11 @@ function renames(statement) {
 
 // addsNotNullWithoutDefault spots an ADD COLUMN that PostgreSQL refuses on a
 // table with rows. pg-sprite refuses it only when the live table has rows,
-// and the scratch tables it plans against have none. A generated, identity
-// or serial column fills every row, so it is left out; `DEFAULT NULL` and
-// `DEFAULT (NULL)` fill nothing, so they are not. Quoted names and strings
-// are blanked first, so `COLLATE "default"` is not read as a default. Known
-// gaps: a default expression that only evaluates to NULL, such as
-// `CAST(NULL AS int)`, and a column whose type is a NOT NULL domain, which
-// never spells NOT NULL, both pass. This reads
-// the SQL until a pg-sprite release carries `diff --assume-tables-hold-rows`
+// and the scratch tables it plans against have none. Quoted names and
+// strings are blanked first, so `COLLATE "default"` and a column named
+// "default" are not read as SQL. Known gap: a column whose type is a NOT
+// NULL domain never spells NOT NULL, so it passes. This reads the SQL until
+// a pg-sprite release carries `diff --assume-tables-hold-rows`
 // (block/pg-sprite#862), which refuses all of these from the catalog.
 function addsNotNullWithoutDefault(statement) {
   if (statement.kind !== "add-column") {
@@ -311,8 +308,30 @@ function addsNotNullWithoutDefault(statement) {
   }
   const sql = (statement.sql ?? "").replace(/"(?:[^"]|"")*"/g, '""').replace(/'(?:[^']|'')*'/g, "''");
   const notNull = /\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b/i.test(sql);
-  const fills = /\bDEFAULT\s+(?![(\s]*NULL\b)|\bGENERATED\b|\b(?:small|big)?serial\b/i.test(sql);
-  return notNull && !fills;
+  return notNull && !fillsEveryRow(sql);
+}
+
+// A serial type, read only where the column's type goes, so a column named
+// `serial` is not mistaken for one.
+const SERIAL_TYPE = /\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:""|\w+)\s+(?:small|big)?serial\b/i;
+
+// The constraint clauses that can follow a column's default.
+const AFTER_DEFAULT = /\b(?:CHECK|CONSTRAINT|REFERENCES|PRIMARY\s+KEY|UNIQUE|COLLATE)\b/i;
+
+// fillsEveryRow says whether an added column gets a value in every existing
+// row: a generated, identity or serial column, or a default. It fails
+// closed: a default whose expression names NULL anywhere, such as
+// `DEFAULT (NULL)` or `DEFAULT CAST(NULL AS int)`, counts as no default.
+function fillsEveryRow(sql) {
+  if (/\bGENERATED\b/i.test(sql) || SERIAL_TYPE.test(sql)) {
+    return true;
+  }
+  const expression = sql.match(/\bDEFAULT\b([\s\S]*)/i)?.[1];
+  if (expression === undefined) {
+    return false;
+  }
+  const value = expression.replace(/\bNOT\s+NULL\b/gi, " ").split(AFTER_DEFAULT)[0];
+  return value.trim() !== "" && !/\bNULL\b/i.test(value);
 }
 
 // Each advisory pg-sprite can attach to a file's plan, as the warning it
