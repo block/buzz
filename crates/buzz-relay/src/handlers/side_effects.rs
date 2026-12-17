@@ -3133,6 +3133,11 @@ async fn handle_create_group(
 
     // Creator becomes owner — evict any stale negative membership lookup.
     state.invalidate_membership(tenant, channel.id, &actor_bytes);
+    // The authority a channel names reads its kind:39000 without being a
+    // member (NIP-MA): drop what its cached metadata grants say.
+    if let Some(authority) = channel.membership_authority.as_deref() {
+        state.invalidate_metadata_grants(tenant, channel.id, authority);
+    }
     // Open channels appear in everyone's accessible set; a private channel only
     // affects its initial members, whose entries the invalidations here drop.
     if visibility == buzz_db::channel::ChannelVisibility::Open {

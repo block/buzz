@@ -881,7 +881,11 @@ pub(crate) async fn dispatch_persistent_event(
     let actor_pubkey_hex = actor_pubkey_hex.to_owned();
 
     metrics::counter!("buzz_post_commit_dispatch_scheduled_total").increment(1);
+    #[cfg(test)]
+    let in_flight = test_dispatch::InFlight::begin();
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _in_flight = in_flight;
         let recipients = dispatch_persistent_event_inner(
             &tenant,
             &state,
@@ -900,6 +904,45 @@ pub(crate) async fn dispatch_persistent_event(
     });
 
     0
+}
+
+/// Test-only: how many post-commit fan-outs are still running, so a test that
+/// reads a live connection waits for the fan-out of the events it caused
+/// instead of guessing a delay.
+#[cfg(test)]
+pub(crate) mod test_dispatch {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+    /// One running fan-out: counted from its scheduling until it is dropped
+    /// at the end of the spawned task.
+    pub(crate) struct InFlight;
+
+    impl InFlight {
+        pub(crate) fn begin() -> Self {
+            RUNNING.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Wait until every scheduled fan-out has finished.
+    pub(crate) async fn settled() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while RUNNING.load(Ordering::SeqCst) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a post-commit fan-out did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
 }
 
 /// Run post-commit delivery/side effects for a stored event.
