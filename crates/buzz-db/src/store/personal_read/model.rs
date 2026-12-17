@@ -161,7 +161,7 @@ impl ReadIntent {
 }
 
 /// Outcome for one independent transaction, never acknowledged before commit.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntentOutcome {
     /// The intent committed.
@@ -170,6 +170,41 @@ pub enum IntentOutcome {
     Blocked,
     /// Invalid operands; no changes committed for this intent.
     Invalid,
+}
+
+/// What one intent did: its wire outcome, and whether it changed read state
+/// another device can observe. The wire outcome says only `applied` for a
+/// repeat that left everything as it was, so a caller that tells the person's
+/// other devices uses `changed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntentResult {
+    /// What the wire reports.
+    pub outcome: IntentOutcome,
+    /// Whether the intent left read state different from before: a position,
+    /// state or unread flag, or a mention's read state. Always false unless
+    /// `outcome` is `Applied`.
+    pub changed: bool,
+}
+
+impl IntentResult {
+    /// A blocked intent, which changed nothing.
+    pub const BLOCKED: Self = Self {
+        outcome: IntentOutcome::Blocked,
+        changed: false,
+    };
+    /// An invalid intent, which changed nothing.
+    pub const INVALID: Self = Self {
+        outcome: IntentOutcome::Invalid,
+        changed: false,
+    };
+
+    /// A committed intent.
+    pub const fn applied(changed: bool) -> Self {
+        Self {
+            outcome: IntentOutcome::Applied,
+            changed,
+        }
+    }
 }
 
 #[cfg(test)]
