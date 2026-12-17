@@ -28,6 +28,7 @@
 //!
 //! [`channel_heads`]: self
 
+mod attention;
 mod fill;
 mod model;
 mod read;

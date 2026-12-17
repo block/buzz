@@ -509,6 +509,12 @@ pub static ALLOW_NIP_OA_AUTH: Startup<bool> = startup(
     Parse::Lenient(false, true_or_1),
     "Accept NIP-OA owner attestations for agent auth.",
 );
+pub static AGENT_BINDINGS: Startup<bool> = startup(
+    "BUZZ_AGENT_BINDINGS",
+    ACCESS,
+    strict_bool!("BUZZ_AGENT_BINDINGS", false),
+    "Accept new active agent role grants; retirements are always accepted.",
+);
 pub static WORKFLOW_ALLOW_HTTP_WEBHOOKS: Startup<bool> = startup(
     "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS",
     ACCESS,
@@ -536,6 +542,12 @@ pub static GROUPS_ENABLED: Startup<bool> = startup(
     ACCESS,
     strict_bool!("BUZZ_GROUPS_ENABLED", true),
     "Enable groups.",
+);
+pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
+    "BUZZ_MENTIONABLE_GROUPS",
+    ACCESS,
+    strict_bool!("BUZZ_MENTIONABLE_GROUPS", false),
+    "Let messages mention mentionable groups.",
 );
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
@@ -788,6 +800,23 @@ pub static SEARCH_INDEXER_WORKERS: Startup<usize> = startup(
         crate::config::parse_search_indexer_workers(raw)
     }),
     "OpenSearch indexer workers, 1 to 32, at most half the primary pool.",
+);
+pub static SEARCH_INDEXER_BATCH_SIZE: Startup<i64> = startup(
+    "BUZZ_SEARCH_INDEXER_BATCH_SIZE",
+    SEARCH,
+    Parse::Custom(|raw| {
+        let raw = match raw {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => {
+                return Err(format!(
+                    "BUZZ_SEARCH_INDEXER_BATCH_SIZE must be valid UTF-8: {error}"
+                ))
+            }
+        };
+        crate::config::parse_search_indexer_batch_size(raw)
+    }),
+    "Outbox rows claimed per OpenSearch indexer batch, 1 to 10000 (default 2000).",
 );
 
 // ── Media ──────────────────────────────────────────────────────────────────
@@ -1765,10 +1794,12 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &PUBKEY_ALLOWLIST,
     &REQUIRE_RELAY_MEMBERSHIP,
     &ALLOW_NIP_OA_AUTH,
+    &AGENT_BINDINGS,
     &WORKFLOW_ALLOW_HTTP_WEBHOOKS,
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
+    &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,
     &MESH_ENABLED,
@@ -1791,6 +1822,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AWS_REGION,
     &AWS_DEFAULT_REGION,
     &SEARCH_INDEXER_WORKERS,
+    &SEARCH_INDEXER_BATCH_SIZE,
     &S3_ENDPOINT,
     &S3_ACCESS_KEY,
     &S3_SECRET_KEY,

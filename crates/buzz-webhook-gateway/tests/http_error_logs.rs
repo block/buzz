@@ -54,6 +54,7 @@ fn memory_state() -> AppState {
         draining: CancellationToken::new(),
         public_scheme: RelayScheme::Https,
         public_host: None,
+        provider_hosts: Default::default(),
     }
 }
 

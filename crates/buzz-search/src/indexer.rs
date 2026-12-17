@@ -75,8 +75,11 @@ pub use visibility::{
 /// Deployment-global advisory lock electing the indexing instance.
 const INDEXER_LOCK_KEY: i64 = 0x4255_5A5A_5345_4152;
 
-/// Outbox rows per batch, and so documents per bulk request.
-const BATCH_SIZE: i64 = 500;
+/// Default outbox rows per batch, and so documents per bulk request.
+pub const DEFAULT_BATCH_SIZE: i64 = 2_000;
+
+/// Maximum outbox rows per batch accepted from configuration.
+pub const MAX_BATCH_SIZE: i64 = 10_000;
 
 /// Parked rows retried per rate-limited retry pass, smaller than a normal
 /// batch so parked retries never starve live writes.
@@ -84,9 +87,6 @@ const PARKED_BATCH_SIZE: i64 = 50;
 
 /// Minimum wait before retrying parked rows, and between parked retry passes.
 const PARKED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Backfill queues keys only while the outbox holds fewer rows than this.
-const BACKFILL_OUTBOX_BOUND: i64 = 4 * BATCH_SIZE;
 
 /// How often an idle leader checks the queue, and a follower the lease.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -116,6 +116,13 @@ pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 /// build is running). Surfaces backlog accumulating while a `building`
 /// generation is skipped (settling, backing off, or broken).
 pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
+
+/// Counter of documents the indexer wrote (`op="write"`) to or removed
+/// (`op="remove"`) from the `building` generation's index. It is apart from
+/// `buzz_search_indexed_documents_total`, which counts the `active` generation
+/// only, so summing that counter by `op` does not count a dual-written
+/// document twice. It shows a blue/green build's write throughput.
+pub const BUILDING_INDEXED_DOCUMENTS_COUNTER: &str = "buzz_search_building_indexed_documents_total";
 
 /// The indexer flags' values for one pass, as the relay reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,7 +390,7 @@ pub struct Indexer {
     batch_size: i64,
     parked_batch_size: i64,
     parked_retry_interval: Duration,
-    backfill_bound: i64,
+    backfill_bound: Option<i64>,
     workers: usize,
     new_index_settle: Duration,
     pass_drain_budget: Duration,
@@ -404,10 +411,10 @@ impl Indexer {
             generations: db.search_index_store(),
             db,
             index,
-            batch_size: BATCH_SIZE,
+            batch_size: DEFAULT_BATCH_SIZE,
             parked_batch_size: PARKED_BATCH_SIZE,
             parked_retry_interval: PARKED_RETRY_INTERVAL,
-            backfill_bound: BACKFILL_OUTBOX_BOUND,
+            backfill_bound: None,
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
             pass_drain_budget: PASS_DRAIN_BUDGET,
@@ -541,7 +548,7 @@ impl Indexer {
 
     /// Backfill only while the outbox holds fewer than `rows` rows.
     pub fn with_backfill_bound(mut self, rows: i64) -> Self {
-        self.backfill_bound = rows;
+        self.backfill_bound = Some(rows);
         self
     }
 
@@ -593,18 +600,25 @@ impl Indexer {
         self.backfill_into(generation, self.workers).await
     }
 
+    /// Queue ceiling below which backfill adds more rows for `workers`.
+    /// Defaults to four batches for one worker, or two batches per worker
+    /// (whichever is larger) when multiple workers drain concurrently.
+    fn effective_backfill_bound(&self, workers: usize) -> i64 {
+        let base = self.backfill_bound.unwrap_or(4 * self.batch_size);
+        if workers > 1 {
+            base.max(2 * workers as i64 * self.batch_size)
+        } else {
+            base
+        }
+    }
+
     /// Backfill for a drain of `workers` workers.
     async fn backfill_into(&self, generation: i64, workers: usize) -> Result<u64, IndexerError> {
         let outbox = &self.outbox;
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
-        let bound = if workers > 1 {
-            self.backfill_bound
-                .max(2 * workers as i64 * self.batch_size)
-        } else {
-            self.backfill_bound
-        };
+        let bound = self.effective_backfill_bound(workers);
         while outbox.backfill_outbox_below(bound).await? {
             let Some(step) = outbox
                 .backfill_step(self.batch_size, &[], generation)
@@ -1131,6 +1145,8 @@ impl Indexer {
         let mut total_removed = 0u64;
         let mut active_written = 0u64;
         let mut active_removed = 0u64;
+        let mut building_written = 0u64;
+        let mut building_removed = 0u64;
         let mut total_failed = 0u64;
         let mut total_parked = 0u64;
         let mut any_throttled = false;
@@ -1157,6 +1173,9 @@ impl Indexer {
                     if item.is_active {
                         active_written += written;
                         active_removed += removed;
+                    } else {
+                        building_written += written;
+                        building_removed += removed;
                     }
                     total_failed += outcome.failed.len() as u64;
                     total_parked += outcome.rejected.len() as u64;
@@ -1285,12 +1304,16 @@ impl Indexer {
         if let (Some(probe), Some((index, generation, message))) = (probe, sample) {
             probe.offer(index, generation, community, message);
         }
-        // Count the active generation only so throughput metrics do not double
-        // while a building generation is dual-written.
+        // Count each generation on its own counter so throughput metrics do not
+        // double while a building generation is dual-written.
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
             .increment(active_written);
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
             .increment(active_removed);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "write")
+            .increment(building_written);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "remove")
+            .increment(building_removed);
         report.batches += 1;
         report.written += total_written;
         report.removed += total_removed;
@@ -1731,6 +1754,38 @@ mod tests {
         .expect("indexer pool");
         let indexer = Indexer::new(db, index).with_workers(1).with_pool(&pool);
         assert_eq!((indexer.workers, pool.pool_stats().max), (5, 7));
+    }
+
+    #[tokio::test]
+    async fn backfill_bound_scales_with_batch_size_and_workers() {
+        let url = "postgres://u@127.0.0.1:1/db";
+        let db = Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(url)
+                .expect("lazy pool"),
+        );
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:1".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+        let default_indexer = Indexer::new(db.clone(), index.clone());
+        assert_eq!(default_indexer.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(default_indexer.effective_backfill_bound(1), 8_000);
+        assert_eq!(default_indexer.effective_backfill_bound(4), 16_000);
+
+        let smaller_batch = Indexer::new(db.clone(), index.clone()).with_batch_size(500);
+        assert_eq!(smaller_batch.effective_backfill_bound(1), 2_000);
+        assert_eq!(smaller_batch.effective_backfill_bound(4), 4_000);
+
+        let explicit = Indexer::new(db, index)
+            .with_batch_size(2_000)
+            .with_backfill_bound(500);
+        assert_eq!(explicit.effective_backfill_bound(1), 500);
+        assert_eq!(explicit.effective_backfill_bound(4), 16_000);
     }
 
     #[test]

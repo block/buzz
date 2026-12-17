@@ -14,6 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+metrics = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -38,5 +39,6 @@ futures-core = "0.3"
 quick-xml = { version = "0.38", features = ["serialize"] }
 
 [dev-dependencies]
+metrics-util = { workspace = true }
 png = "0.18"
 tokio = { workspace = true, features = ["test-util"] }

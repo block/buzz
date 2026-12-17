@@ -30,6 +30,7 @@ use sqlx::{PgPool, QueryBuilder};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use buzz_core::nip_fi::CommunityPolicy;
 use buzz_core::{CommunityId, StoredEvent};
 
 /// Extract p-tag mentions from an event and insert into the `event_mentions` table.
@@ -284,6 +285,7 @@ pub struct Db {
     pub(crate) max_connections: u32,
     /// Active communities one owner may hold (from [`DbConfig::max_communities_per_owner`]).
     pub(crate) max_communities_per_owner: i64,
+    pub(crate) nip_fi_community_policy: CommunityPolicy,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -775,6 +777,18 @@ pub struct DbConfig {
     /// Enable push producers on every writer connection. Defaults to false.
     /// Relay startup copies `BUZZ_PUSH_ENABLED`; auxiliary writers stay off.
     pub push_enabled: bool,
+    /// The relay's deployment-wide membership requirement. Defaults to false.
+    /// Relay startup copies `BUZZ_REQUIRE_RELAY_MEMBERSHIP`. Every writer
+    /// session carries it as `buzz.require_relay_membership`, which agent
+    /// placement reads.
+    pub require_relay_membership: bool,
+    /// Require the owner's allowlist entry when a group places its agent.
+    pub pubkey_allowlist_enabled: bool,
+    /// Also enforce shadow NIP-FI disconnects for deferred agent placement.
+    pub nip_fi_accept_shadow_disconnects: bool,
+    /// NIP-FI policy for delegated membership writes. Defaults to Off.
+    /// Relay startup copies its mode and rollout percentage here.
+    pub nip_fi_community_policy: CommunityPolicy,
     /// Postgres connection URL (usually sourced from `DATABASE_URL`).
     pub database_url: String,
     /// Optional read-replica connection URL (usually sourced from
@@ -862,6 +876,10 @@ impl Default for DbConfig {
         Self {
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             push_enabled: false,
+            require_relay_membership: false,
+            pubkey_allowlist_enabled: false,
+            nip_fi_accept_shadow_disconnects: false,
+            nip_fi_community_policy: CommunityPolicy::default(),
             database_url: "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string(), // sadscan:disable np.postgres.1
             read_database_url: None,
             max_connections: 20,
@@ -990,6 +1008,7 @@ impl Db {
             pool,
             max_connections: config.max_connections,
             max_communities_per_owner: config.max_communities_per_owner,
+            nip_fi_community_policy: config.nip_fi_community_policy,
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1064,6 +1083,9 @@ impl Db {
         };
 
         let push_enabled = config.push_enabled;
+        let require_relay_membership = config.require_relay_membership;
+        let pubkey_allowlist_enabled = config.pubkey_allowlist_enabled;
+        let nip_fi_accept_shadow_disconnects = config.nip_fi_accept_shadow_disconnects;
         let lock_timeout_ms = config.lock_timeout_ms;
         let idle_txn_timeout_ms = config.idle_txn_timeout_ms;
         let statement_timeout_ms = config.effective_statement_timeout_ms();
@@ -1115,7 +1137,10 @@ impl Db {
                                 set_config('statement_timeout', $3, false), \
                                 set_config('default_transaction_read_only', $4, false), \
                                 set_config('buzz.push_enabled', $5, false), \
-                                set_config('buzz.push_async_enqueue', 'on', false)",
+                                set_config('buzz.push_async_enqueue', 'on', false), \
+                                set_config('buzz.require_relay_membership', $6, false), \
+                                set_config('buzz.pubkey_allowlist_enabled', CASE WHEN $7 THEN 'on' ELSE 'off' END, false), \
+                                set_config('buzz.nip_fi_accept_shadow_disconnects', CASE WHEN $8 THEN 'on' ELSE 'off' END, false)",
                     )
                     .bind(lock_timeout_ms.to_string())
                     .bind(idle_txn_timeout_ms.to_string())
@@ -1126,6 +1151,9 @@ impl Db {
                         "off"
                     })
                     .bind(if push_enabled { "on" } else { "off" })
+                    .bind(if require_relay_membership { "on" } else { "off" })
+                    .bind(pubkey_allowlist_enabled)
+                    .bind(nip_fi_accept_shadow_disconnects)
                     .execute(&mut *conn)
                     .await
                     {
@@ -1604,6 +1632,7 @@ impl Db {
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
             strong_reads: strong_reads_gate(&pool),
@@ -1631,6 +1660,7 @@ impl Db {
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: read_pool.options().get_max_connections(),
             strong_reads: strong_reads_gate(&pool),
             pool,

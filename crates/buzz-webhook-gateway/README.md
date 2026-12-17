@@ -42,6 +42,11 @@ hostname, such as `hooks.example.org`, and route webhook POSTs there to the
 gateway. Intake requires that Host, and the owner API advertises it in
 `delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
 setting is absent, intake and delivery URLs use the integration's community host.
+Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
+`{"internal":"internal-hooks.example.org"}` to override the hostname for a
+provider (`github`, `pagerduty`, or `internal`). That provider's integrations
+accept deliveries only on its override; other providers continue to use the
+shared hostname or community host. Route each configured hostname to the gateway.
 
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying

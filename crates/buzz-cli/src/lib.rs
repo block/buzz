@@ -293,7 +293,7 @@ enum Cmd {
     #[command(subcommand)]
     Channels(ChannelsCmd),
     /// Create and manage groups: named lists of people (people only, never
-    /// agents) that only their owners and admins can add to
+    /// agents) that by default only their owners and admins can add to
     #[command(subcommand)]
     Groups(GroupsCmd),
     /// Get and set channel canvas documents
@@ -841,7 +841,8 @@ pub enum MessagesCmd {
 
 /// `buzz groups`. A group is a named list of people: always open, so anyone
 /// in the community can read its name, description and members; only its
-/// owners and admins add or remove people; and agents can never be members.
+/// owners and admins remove others, and by default (`admin_adds` on) only
+/// they add people; and agents can never be members.
 /// Refused if the relay does not advertise `buzz-groups`.
 #[derive(Subcommand)]
 pub enum GroupsCmd {
@@ -857,6 +858,10 @@ pub enum GroupsCmd {
         /// at most 32
         #[arg(long)]
         member: Vec<String>,
+        /// Only owners and admins add people (default). With `false`, people
+        /// join and add others under the channel rules (`join_role`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        admin_adds: bool,
     },
     /// List groups in the community
     List {
@@ -888,7 +893,7 @@ pub enum GroupsCmd {
         #[arg(long)]
         description: Option<String>,
     },
-    /// Add people to a group (owners and admins)
+    /// Add people to a group (owners and admins by default)
     Add {
         /// Group UUID
         #[arg(long)]

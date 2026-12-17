@@ -21,6 +21,7 @@ deploy.
 | `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `index.number_of_replicas` of each index the relay creates: a non-negative integer. Unset leaves the cluster's default. Refused with `aoss` signing. |
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `index.refresh_interval` of each index the relay creates: a positive OpenSearch time value such as `30s`, `1s` or `500ms`; `-1` and zero are refused. Default `30s`. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection, in an open transaction, for the length of a bulk request. The connections come from the indexer's own writer pool, not `BUZZ_DB_POOL_SIZE`, so a slow cluster never takes connections from serving writes. That pool allows the workers plus two (the lease holder's other queries and the outbox depth sampler) and opens connections only on the relay that holds the lease. A relay that loses the lease keeps its idle ones until the pool's reaper finds them older than `BUZZ_DB_MAX_LIFETIME_SECS` or idle for 10 minutes; the reaper runs every `BUZZ_DB_MAX_LIFETIME_SECS` or every 10 minutes, whichever is shorter, so with the default 300-second lifetime they close within about 10 minutes. Budget Postgres `max_connections` for up to that many writer connections beyond `BUZZ_DB_POOL_SIZE` on the lease holder, and on the previous one until its connections close. The `buzz.relay.search.indexer-workers` flag can lower the count while the relay runs, never raise it ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)). |
+| `BUZZ_SEARCH_INDEXER_BATCH_SIZE` | Outbox rows claimed per worker batch (and keys queued per backfill step): 1 to 10,000, default 2,000. Larger batches cut per-batch transaction and bulk round-trip overhead during backfills and scale the backfill outbox bound (`max(4 × batch_size, 2 × workers × batch_size)`). Batches larger than 8 MiB are automatically split into multiple HTTP bulk requests (staying under AWS's 10 MiB limit on small domains); bulk requests that do not finish within the write budget (60 seconds, or three quarters of `BUZZ_DB_IDLE_TXN_TIMEOUT_MS`) leave their rows queued for the next batch. |
 
 ## AWS request signing
 
@@ -456,7 +457,8 @@ values are read only at startup.
 sized from it. To ramp throughput without restarts, deploy with a high
 ceiling (up to 32, after budgeting the connections above) and
 `buzz.relay.search.indexer-workers` at `1`, then raise the flag step by step
-while you watch `buzz_search_indexed_documents_total`, the cluster's load and
+while you watch `buzz_search_indexed_documents_total` (and
+`buzz_search_building_indexed_documents_total` during a build), the cluster's load and
 throttling (`buzz_search_indexer_throttled_total`). Set it back to `0` to run
 at the ceiling.
 
@@ -503,7 +505,8 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 | `buzz_search_visibility_seconds` | Its p95 stays above 2 minutes: new messages take too long to show up in search. A sampled histogram of the time from when the relay began storing a message until a search returns it, refresh included ([below](#time-to-searchable)). It has no samples while the indexer is paused or stalled; watch `buzz_search_index_lag_seconds` then. |
 | `buzz_search_visibility_probes_total` | `outcome="timed_out"` rises: a sampled message was not searchable 5 minutes after it was written. `outcome="visible"` counts the probes that succeeded. |
 | `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000, including rows tagged for a `building` generation: while a build is skipped it grows with `buzz_search_building_outbox_depth` even though `active` indexing is healthy. |
-| `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing: unparked `search_outbox` rows tagged for the `building` generation accumulate while `building` is skipped (not created, settling, backing off, or broken). A steady non-zero value up to the 2,000-row backfill bound is normal during an active backfill because backfill rows carry the same tag. If it keeps growing while the build stalls, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
+| `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing. It counts the unparked `search_outbox` rows tagged for the `building` generation, live writes and backfill rows alike, and the indexer lease holder samples it after each drain (and while indexing is paused). A healthy build writes those rows in the same pass that queues them, so it reads `0` even while a backfill writes many documents; a value that clears on the next pass means that pass spent its drain budget. It does not show build progress: watch `buzz_search_building_indexed_documents_total` for that. It rises and stays up only while `building` is skipped (not created, settling, backing off, or broken) or its writes fail. If it keeps growing, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
+| `buzz_search_building_indexed_documents_total` | It stays flat during a blue/green build while `buzz_search_backfill_queued_total` or live traffic rises: `building` is not being written. Counts documents written (`op="write"`) to and removed (`op="remove"`) from the `building` generation's index; its rate is the build's write throughput. `buzz_search_indexed_documents_total` counts the `active` generation only, so a dual-written document is counted once in each and summing either by `op` never counts it twice. Sum it across relays. With no build running it does not move. |
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
@@ -620,12 +623,12 @@ document that is still too large on its own after splitting an HTTP 413 bulk
 request), the indexer sets `parked_at` on those `search_outbox` rows. Whole-
 request HTTP 400s are treated as cluster-wide failures and stay queued rather
 than parking the queue. Parked rows are left out of normal claims, out of the
-active lag and depth gauges, and out of the 2,000-row backfill threshold, so
+active lag and depth gauges, and out of the backfill outbox threshold, so
 they do not delay newer messages or pause backfill. A separate rate-limited
 pass probes up to 50 parked rows every 60 seconds, re-reading each message's
 current state from Postgres; once a retry clears rows, later passes continue
-draining parked rows in full batches (500) immediately without waiting a full
-interval. If `buzz_search_outbox_parked` or `buzz_search_index_rejected_total`
+draining parked rows in full batches (`BUZZ_SEARCH_INDEXER_BATCH_SIZE`,
+default 2,000) immediately without waiting a full interval. If `buzz_search_outbox_parked` or `buzz_search_index_rejected_total`
 rises, investigate the rejection and fix the cause: once fixed (or once the
 message is edited or deleted), the relay indexes the row on its own and
 `buzz_search_outbox_parked` returns to `0`.

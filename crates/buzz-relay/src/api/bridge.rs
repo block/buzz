@@ -117,7 +117,7 @@ pub(crate) struct ProvenCaller {
     /// The class the verified assertion states (Enforce only).
     pub(crate) issuer: Option<buzz_auth::ActorClass>,
     /// Verified NIP-FI assertion + admission timestamps moved from admission so
-    /// `DeferredNipFi` is built lazily only for `kind:30360`.
+    /// `DeferredNipFi` is built lazily for events that need deferred-action fences.
     deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
     /// Set on admission: whether the request proved an agent owner.
@@ -150,7 +150,7 @@ impl ProvenCaller {
         }
     }
 
-    /// Build `DeferredNipFi` lazily for `kind:30360` instructions only.
+    /// Build `DeferredNipFi` lazily for deferred-action acceptance.
     pub(crate) fn deferred_nip_fi(&self) -> Option<crate::handlers::ingest::DeferredNipFi> {
         self.deferred_nip_fi_inputs.as_ref().map(|inputs| {
             crate::handlers::ingest::DeferredNipFi::from_assertion(
@@ -158,6 +158,48 @@ impl ProvenCaller {
                 inputs.admitted_at_mono,
                 inputs.admitted_at_storage,
             )
+        })
+    }
+
+    fn deferred_event_admission(
+        &self,
+        kind: u32,
+        auth_tag: Option<&str>,
+    ) -> Option<crate::handlers::ingest::DeferredActionAdmission> {
+        use crate::handlers::ingest::DeferredActionAdmission;
+        use buzz_core::kind::{KIND_AGENT_ROLE_GRANT, KIND_SCHEDULE_INSTRUCTION};
+
+        if kind == KIND_AGENT_ROLE_GRANT {
+            return Some(DeferredActionAdmission {
+                nip_fi: self.deferred_nip_fi(),
+                ..Default::default()
+            });
+        }
+        if kind != KIND_SCHEDULE_INSTRUCTION {
+            return None;
+        }
+
+        // Only schedules need the deferred NIP-OA credential. NIP-FI proof takes
+        // precedence when it verified the admitting request's owner.
+        let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = self.token_owner {
+            (Some(owner.to_bytes()), None)
+        } else if let Some(tag) = auth_tag {
+            let owner = super::relay_members::extract_nip_oa_owner(
+                self.pubkey.as_bytes(),
+                Some(tag),
+                self.signed_at,
+            );
+            match owner {
+                Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Some(DeferredActionAdmission {
+            nip_fi: self.deferred_nip_fi(),
+            nip_oa_auth_tag,
+            admitted_owner,
         })
     }
 
@@ -1642,34 +1684,7 @@ async fn submit_event_authed(
             crate::handlers::event::publish_http_agent_observer(state, tenant, event, pubkey).await,
         )
     } else {
-        // Only `kind:30360` consumes `DeferredActionAdmission`; avoid parsing
-        // and running a redundant Schnorr verification on `x-auth-tag` for
-        // ordinary live events (`kind:9`, reactions, profiles, agent posts).
-        let deferred = (u32::from(event.kind.as_u16())
-            == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
-            .then(|| {
-                // Populate the deferred NIP-OA credential only when NIP-OA actually
-                // verified the admitted owner and no NIP-FI token owner superseded it.
-                let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
-                    (Some(owner.to_bytes()), None)
-                } else if let Some(tag) = auth_tag {
-                    match super::relay_members::extract_nip_oa_owner(
-                        &pubkey_bytes,
-                        Some(tag),
-                        signed_auth_created_at,
-                    ) {
-                        Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
-                        None => (None, None),
-                    }
-                } else {
-                    (None, None)
-                };
-                crate::handlers::ingest::DeferredActionAdmission {
-                    nip_fi: caller.deferred_nip_fi(),
-                    nip_oa_auth_tag,
-                    admitted_owner,
-                }
-            });
+        let deferred = caller.deferred_event_admission(kind_u32, auth_tag);
         crate::handlers::ingest::ingest_event_with_deferred_admission(
             state, tenant, event, auth, deferred,
         )
@@ -2810,6 +2825,22 @@ async fn count_member_events(
 
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
+        if let Some(channel) =
+            crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex)
+        {
+            let n = crate::handlers::count::self_membership_count(
+                state,
+                tenant.community(),
+                channel,
+                &pubkey_bytes,
+            )
+            .await
+            .map_err(|e| internal_error(&format!("self membership lookup: {e}")))?;
+            if n > 0 {
+                total += n;
+                continue;
+            }
+        }
         let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
             filter,
             &accessible_channels,
