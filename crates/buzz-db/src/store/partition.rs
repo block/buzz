@@ -11,16 +11,9 @@ use sqlx::{PgConnection, PgPool, Row};
 use crate::error::{DbError, Result};
 use crate::Db;
 
-mod fts_index;
 mod gin_pending_lists;
 mod gin_tuning;
 mod maintenance;
-
-pub use fts_index::{
-    PostgresFtsIndexLeaf, PostgresFtsIndexStatus, RestorePostgresFtsLeafReport,
-    RestorePostgresFtsOptions, RestorePostgresFtsReport, RetirePostgresFtsOptions,
-    RetirePostgresFtsReport, EVENTS_FTS_INDEX_NAME,
-};
 
 pub use gin_pending_lists::{
     GinPendingListCleanIndex, GinPendingListCleanOptions, GinPendingListCleanReport,

@@ -52,7 +52,7 @@ const MAINTENANCE_IDLE_IN_TRANSACTION_TIMEOUT: &str = "5s";
 const MAINTENANCE_TABLE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Namespace hashed with `current_schema()` into the maintenance advisory lock.
-pub(super) const MAINTENANCE_LOCK_NAMESPACE: &str = "buzz.partition_maintenance:";
+const MAINTENANCE_LOCK_NAMESPACE: &str = "buzz.partition_maintenance:";
 
 /// Which automatic partition DDL the manager may issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
