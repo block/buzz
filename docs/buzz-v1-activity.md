@@ -576,8 +576,10 @@ counts it) always gets through both, except an agents-only thread title.
 With `BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay skips a message where every
 scope it sits in is quiet for the lease's author through this API. It checks
 when it queues a wake and again just before it sends one, so a mute set in
-between still holds it back. The check before sending reads the message first,
-so a message that tags the person goes out without reading their mutes:
+between still holds it back. The check before sending uses the message the
+relay already loads to check the wake, so a message that tags the person goes
+out without reading their mutes; the rest read them in the relay's last check
+before sending:
 
 | The message | Skipped when |
 |---|---|
@@ -595,7 +597,9 @@ already wake. Messages outside a channel are unchanged. If the relay cannot
 read this state when it matches, a message that tags the person still wakes
 them and the rest waits for a retry. A match is tried a bounded number of
 times, and if the state is still unreadable on the last try, the pushes it
-held back go out as if nothing were muted. A wake is tied to the lease generation it matched
+held back go out as if nothing were muted. If the relay cannot read it just
+before sending, the push goes out as if nothing were muted, once every other
+check passes, and the failed read uses up none of the wake's retries. A wake is tied to the lease generation it matched
 under, so a phone that renews its lease while such a match waits for its retry
 can get that message's push twice, or not at all.
 

@@ -251,6 +251,53 @@ impl Room {
         }
     }
 
+    /// Queue a wake for the reader's lease for `event`, as the matcher does.
+    async fn queue_wake(&self, event: &nostr::Event) {
+        sqlx::query(
+            "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
+                 lease_generation, endpoint_hash, event_id, class, expires_at) \
+             VALUES ($1, $2, 'phone', 1, $3, $4, 'default', $5)",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.reader.public_key().to_bytes().as_slice())
+        .bind([42u8; 32].as_slice())
+        .bind(event.id.as_bytes().as_slice())
+        .bind(i64::MAX / 2)
+        .execute(self.state.db.pool())
+        .await
+        .expect("queue wake");
+    }
+
+    /// The reader's due wakes, claimed until `until`.
+    async fn claim(&self, until: chrono::DateTime<Utc>) -> Vec<buzz_db::push::ClaimedWake> {
+        self.state
+            .db
+            .claim_due_push_wakes(Scope::Community(self.community), 10, until)
+            .await
+            .expect("claim")
+    }
+
+    /// The one wake [`Self::queue_wake`] queued for `event`, claimed for a
+    /// minute.
+    async fn queue_and_claim(&self, event: &nostr::Event) -> buzz_db::push::ClaimedWake {
+        self.queue_wake(event).await;
+        let mut claimed = self.claim(Utc::now() + TimeDelta::seconds(60)).await;
+        assert_eq!(claimed.len(), 1, "one wake claimed");
+        claimed.remove(0)
+    }
+
+    /// Wake `id`'s state in the outbox and how many claims it has had.
+    async fn outbox_row(&self, id: Uuid) -> (String, i32) {
+        sqlx::query_as(
+            "SELECT state, attempts FROM push_wake_outbox WHERE community_id = $1 AND id = $2",
+        )
+        .bind(self.community.as_uuid())
+        .bind(id)
+        .fetch_one(self.state.db.pool())
+        .await
+        .expect("outbox row")
+    }
+
     /// Whether the delivery worker's send-time check still lets `wake` out,
     /// with the mutes flag set to `enabled`.
     async fn sends(&self, wake: &buzz_db::push::ClaimedWake, enabled: bool) -> bool {
@@ -269,7 +316,27 @@ impl Room {
         let config = Arc::make_mut(&mut state.config);
         config.push_v1_mutes_enabled = mutes;
         config.push_skip_agents_only_enabled = agents_only;
-        wake_authorized(&state, wake).await.expect("revalidate")
+        let message = state
+            .db
+            .get_event_by_id(Scope::Community(self.community), &wake.event_id)
+            .await
+            .expect("load message")
+            .expect("stored message")
+            .event;
+        let gate = wake_authorized(&state, wake, &message)
+            .await
+            .expect("revalidate");
+        let Some(probe) = gate.read_state_probe(wake) else {
+            return gate == SendGate::Send;
+        };
+        let read = state
+            .db
+            .push_read_state(
+                Scope::Channels(self.community, vec![probe.channel_id]),
+                std::slice::from_ref(&probe),
+            )
+            .await;
+        !quiet_by_read_state(read, wake, &probe)
     }
 
     /// Check which of `cases` (label, message, its channel, sends with the
@@ -745,11 +812,10 @@ async fn agents_only_turned_on_after_matching_holds_back_queued_wakes() {
 /// the same mute, a skip-aware lease loses the muted message and the
 /// agents-only one, and its queued wake for the muted message is held back;
 /// a lease without the capability, as every phone sends today, keeps all of
-/// them. A queued wake whose message is gone sends nothing for the skip-aware
-/// lease. Mutations: read every lease as skip-aware at match time → RED
+/// them. Mutations: read every lease as skip-aware at match time → RED
 /// (the older lease stops waking); read none as skip-aware → RED (the
 /// skip-aware lease wakes); drop the send gate → RED (the older lease's
-/// queued wake is held back); send a gone message → RED.
+/// queued wake is held back).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn only_a_skip_aware_lease_loses_wakes_to_mutes_and_agents_only() {
@@ -765,21 +831,16 @@ async fn only_a_skip_aware_lease_loses_wakes_to_mutes_and_agents_only() {
         room.mute(muted, None).await;
 
         let batch = room.batch(&[&muted_message, &agents_only, &plain]).await;
-        let gone = room.message(open, None, false);
         let sent = [
             room.sends(&room.queued_wake(&muted_message, muted), true)
                 .await,
             room.sends(&room.queued_wake(&plain, open), true).await,
-            room.sends(&room.queued_wake(&gone, open), true).await,
         ];
         assert_eq!(
             (room.wakes(&batch, true, true).await, sent),
-            (
-                vec![!skip_aware, !skip_aware, true],
-                [!skip_aware, true, !skip_aware],
-            ),
+            (vec![!skip_aware, !skip_aware, true], [!skip_aware, true],),
             "skip_aware={skip_aware}: matcher (muted, agents-only, plain), \
-             then send (muted, plain, gone)"
+             then send (muted, plain)"
         );
     }
 }
@@ -817,46 +878,112 @@ async fn an_older_relays_renewal_makes_the_lease_wake_for_everything_again() {
 
 /// A wake whose claim ran out while the worker held it (the send-time checks
 /// took too long) is still owed: the worker leaves it rather than failing it,
-/// and the next claim takes it under the same id. Mutation: fail the wake on
-/// an expired claim → RED (the next claim finds nothing).
+/// and the next claim takes it under the same id. Once its claims are used
+/// up, an expired claim fails it, so a wake whose checks always outlast the
+/// claim ends instead of being reclaimed until it expires. Mutations: fail
+/// the wake on an expired claim → RED (the next claim finds nothing); never
+/// fail it → RED (the last claim's wake stays in `sending`).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_wake_whose_claim_ran_out_is_left_for_the_next_claim() {
     let room = Room::new().await;
     let event = room.message(room.open, None, false);
     room.ingest(event.clone()).await;
-    sqlx::query(
-        "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
-             lease_generation, endpoint_hash, event_id, class, expires_at) \
-         VALUES ($1, $2, 'phone', 1, $3, $4, 'default', $5)",
-    )
-    .bind(room.community.as_uuid())
-    .bind(room.reader.public_key().to_bytes().as_slice())
-    .bind([42u8; 32].as_slice())
-    .bind(event.id.as_bytes().as_slice())
-    .bind(i64::MAX / 2)
-    .execute(room.state.db.pool())
-    .await
-    .expect("queue wake");
-    let claim = |until| {
-        room.state
-            .db
-            .claim_due_push_wakes(Scope::Community(room.community), 10, until)
-    };
-    let held = claim(chrono::Utc::now() - chrono::TimeDelta::seconds(1))
-        .await
-        .expect("claim");
+    room.queue_wake(&event).await;
+    let held = room.claim(Utc::now() - TimeDelta::seconds(1)).await;
     let ids: Vec<Uuid> = held.iter().map(|wake| wake.id).collect();
     for wake in held {
         deliver_one(&room.state, &reqwest::Client::new(), wake).await;
     }
-    let next = claim(chrono::Utc::now() + chrono::TimeDelta::seconds(60))
-        .await
-        .expect("claim");
+    let next = room.claim(Utc::now() + TimeDelta::seconds(60)).await;
     let next: Vec<Uuid> = next.iter().map(|wake| wake.id).collect();
     assert_eq!(
-        (ids.len(), next),
+        (ids.len(), next.clone()),
         (1, ids),
         "the next claim takes the same wake"
+    );
+    sqlx::query(
+        "UPDATE push_wake_outbox SET attempts = $2 - 1, state = 'pending' WHERE community_id = $1",
+    )
+    .bind(room.community.as_uuid())
+    .bind(MAX_ATTEMPTS)
+    .execute(room.state.db.pool())
+    .await
+    .expect("use up all but one claim");
+    let last = room.claim(Utc::now() - TimeDelta::seconds(1)).await;
+    assert_eq!(last.len(), 1, "the last claim takes it");
+    for wake in last {
+        deliver_one(&room.state, &reqwest::Client::new(), wake).await;
+    }
+    assert_eq!(
+        room.outbox_row(next[0]).await,
+        ("failed".to_owned(), MAX_ATTEMPTS),
+        "an expired last claim fails the wake"
+    );
+}
+
+/// When the read-state lookup a send waits on fails, the wake goes out as if
+/// nothing were muted, without spending a retry, but only once the final
+/// check's lease, wake and claim checks pass: a wake whose lease was revoked
+/// after it was claimed still fails. With the lookup working, a muted
+/// channel's wake is held back at the final check.
+/// Mutations: hold the wake back on a failed lookup → RED (it fails); retry
+/// it → RED (it goes back to pending); skip the final revalidation on a
+/// failed lookup → RED (the revoked lease's wake passes); skip the read
+/// state in the final check → RED (the muted wake goes out).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_failed_read_state_lookup_sends_only_wakes_every_other_check_lets_out() {
+    let room = Room::new().await;
+    let messages: [nostr::Event; 3] =
+        std::array::from_fn(|_| room.message(room.muted, None, false));
+    for event in &messages {
+        room.ingest(event.clone()).await;
+    }
+    room.mute(room.muted, None).await;
+    let mut state = (*room.state).clone();
+    Arc::make_mut(&mut state.config).push_v1_mutes_enabled = true;
+    let http = reqwest::Client::new();
+    let mut found = Vec::new();
+    for (index, event) in messages[..2].iter().enumerate() {
+        if index == 1 {
+            sqlx::query(
+                "ALTER TABLE personal_read_frontiers RENAME TO personal_read_frontiers_gone",
+            )
+            .execute(room.state.db.pool())
+            .await
+            .expect("break the read-state lookup");
+        }
+        let wake = room.queue_and_claim(event).await;
+        let id = wake.id;
+        deliver_one(&state, &http, wake).await;
+        found.push(room.outbox_row(id).await);
+    }
+    let wake = room.queue_and_claim(&messages[2]).await;
+    let revoked = buzz_db::push::revoke_lease(
+        room.state.db.pool(),
+        room.community,
+        &room.reader.public_key().to_bytes(),
+        "phone",
+        buzz_db::push::LeaseVersion {
+            source_event_id: &[2; 32],
+            source_created_at: 20,
+            generation: 2,
+            expires_at: i64::MAX / 2,
+        },
+    )
+    .await
+    .expect("revoke lease");
+    assert_eq!(revoked, buzz_db::push::ReplaceLeaseOutcome::Accepted);
+    let passed = final_check(&state, &wake, SendGate::ReadState)
+        .await
+        .is_some();
+    found.push(room.outbox_row(wake.id).await);
+    let row = |state: &str| (state.to_owned(), 1);
+    assert_eq!(
+        (found, passed),
+        (vec![row("failed"), row("sending"), row("failed")], false),
+        "(outbox state, claims): muted with the lookup working, muted with it \
+         failing (reaches transport; no gateway here), then revoked after the claim"
     );
 }

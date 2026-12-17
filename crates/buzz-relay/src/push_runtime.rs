@@ -25,7 +25,7 @@ use crate::{
 };
 
 mod suppression;
-use suppression::{match_batch, send_suppression_applies, wake_quiet_since_match, JobMatch};
+use suppression::{match_batch, quiet_by_read_state, send_gate, JobMatch, SendGate};
 
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
 // until expiry. Dropping HTTP cannot recall requests already accepted by the
@@ -546,11 +546,13 @@ fn push_filter_reads_channel(
 
 /// Send-time authorization for every wake class: the lease author still
 /// passes the connection gate, and a channel wake still passes the channel
-/// rule and the matcher's suppression.
+/// rule and the matcher's suppression. `message` is the stored event the
+/// revalidation joined.
 async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
-) -> buzz_db::Result<bool> {
+    message: &nostr::Event,
+) -> buzz_db::Result<SendGate> {
     let admission = buzz_db::operator_listener::DeliveryAdmission {
         require_membership: state.config.require_relay_membership,
         allow_owner_membership: state.config.allow_nip_oa_auth,
@@ -561,45 +563,36 @@ async fn wake_authorized(
         .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)
         .await?
     {
-        return Ok(false);
+        return Ok(SendGate::Hold);
     }
-    let Some(channel) = wake.channel_id else {
-        return Ok(true);
-    };
-    channel_wake_authorized(state, wake, channel).await
+    if wake.channel_id.is_none() {
+        return Ok(SendGate::Send);
+    }
+    if !channel_wake_authorized(state, wake, message).await? {
+        return Ok(SendGate::Hold);
+    }
+    Ok(send_gate(state, wake, message))
 }
 
-/// Send-time counterpart of the matcher's channel rule and suppression. The
-/// lease author is a member, or the event mentions them and the channel is
-/// still listed; and the suppression the matcher applied still lets the wake
-/// out ([`wake_quiet_since_match`]). Both read the message, loaded once and
-/// only when one of them needs it; a message no longer stored sends nothing.
+/// Send-time counterpart of the matcher's channel rule: the lease author is
+/// a member, or `message` mentions them and the channel is still listed.
 async fn channel_wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
-    channel: uuid::Uuid,
+    message: &nostr::Event,
 ) -> buzz_db::Result<bool> {
-    let member = state
+    let Some(channel) = wake.channel_id else {
+        return Ok(true);
+    };
+    if state
         .db
         .is_member(Scope::Channel(wake.community, channel), &wake.author)
-        .await?;
-    if !member && !channel_is_listed(state, wake.community, channel).await? {
-        return Ok(false);
-    }
-    if member && !send_suppression_applies(state, wake) {
+        .await?
+    {
         return Ok(true);
     }
-    let Some(stored) = state
-        .db
-        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
-        .await?
-    else {
-        return Ok(false);
-    };
-    if !member && !mentions_reader(&stored.event, &hex::encode(&wake.author)) {
-        return Ok(false);
-    }
-    Ok(!wake_quiet_since_match(state, wake, channel, &stored).await?)
+    Ok(mentions_reader(message, &hex::encode(&wake.author))
+        && channel_is_listed(state, wake.community, channel).await?)
 }
 
 /// Whether `channel` is still listed, so a mention there reaches a nonmember.
@@ -715,7 +708,8 @@ async fn deliver_one(
     http: &reqwest::Client,
     claimed: buzz_db::push::ClaimedWake,
 ) {
-    let Some(outcome) = revalidated(state, &claimed, "push revalidation failed").await else {
+    let Some((outcome, message)) = revalidated(state, &claimed, "push revalidation failed").await
+    else {
         return;
     };
     if outcome.attempt == 1 {
@@ -726,9 +720,8 @@ async fn deliver_one(
             / 1_000.0;
         metrics::histogram!("buzz_push_wake_queue_seconds").record(wake_queue_seconds);
     }
-    match wake_authorized(state, &outcome).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let gate = match wake_authorized(state, &outcome, &message).await {
+        Ok(SendGate::Hold) => {
             let _ = state
                 .db
                 .fail_push_wake(
@@ -754,10 +747,11 @@ async fn deliver_one(
             record_delivery("retry");
             return;
         }
-    }
+        Ok(gate) => gate,
+    };
     // Membership I/O above can race lease replacement. Re-run the generation
     // fence as the final database operation before transport.
-    let Some(outcome) = revalidated(state, &outcome, "final push revalidation failed").await else {
+    let Some(outcome) = final_check(state, &outcome, gate).await else {
         return;
     };
     let serving_write = match buzz_deletion::acquire_serving_write(
@@ -933,14 +927,71 @@ async fn revalidated(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
     failure: &'static str,
-) -> Option<Box<buzz_db::push::ClaimedWake>> {
+) -> Option<(Box<buzz_db::push::ClaimedWake>, Box<nostr::Event>)> {
     let checked = state
         .db
         .revalidate_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
         .await;
+    settle(state, wake, checked, failure).await
+}
+
+/// The last check before transport: [`revalidated`], after the lease
+/// author's read state when only it can say whether the wake goes out
+/// ([`SendGate::ReadState`]). That read is optional: when it fails the wake
+/// goes out as if nothing were muted, as the matcher's last try does, but
+/// only once the revalidation's every check passes; it never spends a retry.
+async fn final_check(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    gate: SendGate,
+) -> Option<Box<buzz_db::push::ClaimedWake>> {
+    const FAILURE: &str = "final push revalidation failed";
+    let Some(probe) = gate.read_state_probe(wake) else {
+        return revalidated(state, wake, FAILURE)
+            .await
+            .map(|(wake, _)| wake);
+    };
+    let checked = state
+        .db
+        .revalidate_push_wake_after_read_state(Scope::Community(wake.community), wake, &probe)
+        .await;
+    let (checked, read_state) = match checked {
+        Ok(found) => (Ok(found.outcome), Some(found.read_state)),
+        Err(e) => (Err(e), None),
+    };
+    let (wake, _) = settle(state, wake, checked, FAILURE).await?;
+    if !read_state.is_some_and(|read| quiet_by_read_state(read, &wake, &probe)) {
+        return Some(wake);
+    }
+    let _ = state
+        .db
+        .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+        .await;
+    record_delivery("suppressed");
+    None
+}
+
+/// What a revalidation outcome does to `wake`: see [`revalidated`].
+async fn settle(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    checked: buzz_db::Result<buzz_db::push::RevalidateWakeOutcome>,
+    failure: &'static str,
+) -> Option<(Box<buzz_db::push::ClaimedWake>, Box<nostr::Event>)> {
     match checked {
-        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => Some(wake),
+        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver { wake, message }) => {
+            Some((wake, message))
+        }
         Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired) => {
+            // Left for the next claim, but only while claims remain: a wake
+            // whose send-time checks keep outlasting its claim must end
+            // rather than be reclaimed until it expires.
+            if wake.attempt >= MAX_ATTEMPTS {
+                let _ = state
+                    .db
+                    .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+                    .await;
+            }
             record_delivery("claim_expired");
             None
         }
@@ -2006,10 +2057,14 @@ mod postgres_tests {
             attempt: 1,
         };
         let authorizes = |index: usize, channel: uuid::Uuid| {
-            let wake = wake(&batch.jobs[index]);
+            let job = &batch.jobs[index];
+            let wake = buzz_db::push::ClaimedWake {
+                channel_id: Some(channel),
+                ..wake(job)
+            };
             let state = &state;
             async move {
-                channel_wake_authorized(state, &wake, channel)
+                channel_wake_authorized(state, &wake, &job.event.event)
                     .await
                     .expect("revalidate")
             }

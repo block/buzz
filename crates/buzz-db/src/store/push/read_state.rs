@@ -222,23 +222,31 @@ impl Db {
             crate::observability::WriterOperation::Maintenance,
         )
         .await?;
-        let mut event_ids: Vec<Vec<u8>> =
-            probes.iter().map(|probe| probe.event_id.clone()).collect();
-        event_ids.sort_unstable();
-        event_ids.dedup();
-        let replies = reply_places(&mut connection, &scope, &event_ids).await?;
-        let scopes = probe_scopes(probes, &replies);
-        let (awake, muted) = scope_states(&mut connection, &scope, scopes)
-            .await?
-            .into_iter()
-            .partition::<Vec<_>, _>(|(_, awake)| *awake);
-        let keys = |rows: Vec<(_, bool)>| rows.into_iter().map(|(key, _)| key).collect();
-        Ok(PushReadState {
-            replies,
-            muted: keys(muted),
-            awake: keys(awake),
-        })
+        load(&mut connection, &scope, probes).await
     }
+}
+
+/// [`Db::push_read_state`]'s two statements, on `connection`.
+pub(super) async fn load(
+    connection: &mut sqlx::PgConnection,
+    scope: &Scope,
+    probes: &[ReadStateProbe],
+) -> Result<PushReadState> {
+    let mut event_ids: Vec<Vec<u8>> = probes.iter().map(|probe| probe.event_id.clone()).collect();
+    event_ids.sort_unstable();
+    event_ids.dedup();
+    let replies = reply_places(connection, scope, &event_ids).await?;
+    let scopes = probe_scopes(probes, &replies);
+    let (awake, muted) = scope_states(connection, scope, scopes)
+        .await?
+        .into_iter()
+        .partition::<Vec<_>, _>(|(_, awake)| *awake);
+    let keys = |rows: Vec<(_, bool)>| rows.into_iter().map(|(key, _)| key).collect();
+    Ok(PushReadState {
+        replies,
+        muted: keys(muted),
+        awake: keys(awake),
+    })
 }
 
 #[cfg(test)]

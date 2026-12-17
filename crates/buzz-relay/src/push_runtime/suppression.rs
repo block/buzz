@@ -306,47 +306,77 @@ pub(super) fn is_thread_title(event: &nostr::Event) -> bool {
     event.kind.as_u16() == 9 && one_claim && !replies
 }
 
+/// What the send-time counterpart of the matcher's suppression says about a
+/// wake that passed the channel rule ([`send_gate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendGate {
+    Send,
+    Hold,
+    /// Only the lease author's read state can say: the final check reads it.
+    ReadState,
+}
+
+impl SendGate {
+    /// The read-state lookup a [`SendGate::ReadState`] wake waits on.
+    pub(super) fn read_state_probe(
+        self,
+        wake: &buzz_db::push::ClaimedWake,
+    ) -> Option<buzz_db::push::ReadStateProbe> {
+        let channel_id = wake.channel_id.filter(|_| self == Self::ReadState)?;
+        Some(buzz_db::push::ReadStateProbe {
+            channel_id,
+            event_id: wake.event_id.clone(),
+            actor: wake.author.clone(),
+        })
+    }
+}
+
 /// Send-time counterpart of the matcher's suppression, so a mute, unfollow
 /// or setting turned on after the wake was queued still holds it back: mute
 /// state and settings change no lease generation, so lease revalidation
 /// cannot catch them. Like the matcher, it applies only to a skip-aware
-/// lease's wake (the generation fence makes it the lease that matched), and
-/// it reads `stored`, the message the channel rule already loaded. Its tags
-/// settle a mention, an agents-only message or title with no read-state
-/// query; only the rest reads the lease author's read state.
-pub(super) async fn wake_quiet_since_match(
+/// lease's wake (the generation fence makes it the lease that matched). It
+/// reads `message`, the event the revalidation joined: its tags settle a
+/// mention, an agents-only message or title with no query; only the rest
+/// waits on the lease author's read state ([`SendGate::ReadState`]).
+pub(super) fn send_gate(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
-    channel: uuid::Uuid,
-    stored: &buzz_core::StoredEvent,
-) -> buzz_db::Result<bool> {
+    message: &nostr::Event,
+) -> SendGate {
     if !send_suppression_applies(state, wake) {
-        return Ok(false);
+        return SendGate::Send;
     }
-    let mutes = state.config.push_v1_mutes_enabled;
-    let agents_only = state.config.push_skip_agents_only_enabled;
-    let facts = MessageFacts::of(&stored.event);
-    match facts.tag_verdict(agents_only, &hex::encode(&wake.author)) {
-        Some(Verdict::Quiet(_)) => return Ok(true),
-        Some(_) => return Ok(false),
-        None if !mutes => return Ok(false),
-        None => {}
+    let facts = MessageFacts::of(message);
+    match facts.tag_verdict(
+        state.config.push_skip_agents_only_enabled,
+        &hex::encode(&wake.author),
+    ) {
+        Some(Verdict::Quiet(_)) => SendGate::Hold,
+        Some(_) => SendGate::Send,
+        None if state.config.push_v1_mutes_enabled => SendGate::ReadState,
+        None => SendGate::Send,
     }
-    let read_state = state
-        .db
-        .push_read_state(
-            Scope::Channels(wake.community, vec![channel]),
-            &[buzz_db::push::ReadStateProbe {
-                channel_id: channel,
-                event_id: wake.event_id.clone(),
-                actor: wake.author.clone(),
-            }],
-        )
-        .await?;
-    Ok(read_state.quiet_for(Some(channel), &wake.event_id, &wake.author))
 }
 
-/// Whether [`wake_quiet_since_match`] can hold `wake` back: its lease is
+/// Whether `read`, the lease author's read state for `probe`, holds `wake`
+/// back. A read that failed holds nothing back: the lookup is optional.
+pub(super) fn quiet_by_read_state(
+    read: buzz_db::Result<buzz_db::push::PushReadState>,
+    wake: &buzz_db::push::ClaimedWake,
+    probe: &buzz_db::push::ReadStateProbe,
+) -> bool {
+    match read {
+        Ok(read) => read.quiet_for(Some(probe.channel_id), &probe.event_id, &probe.actor),
+        Err(e) => {
+            warn!(wake=%wake.id, "push read-state lookup failed, sending: {e}");
+            metrics::counter!("buzz_push_read_state_failures_total").increment(1);
+            false
+        }
+    }
+}
+
+/// Whether [`send_gate`] can hold `wake` back: its lease is
 /// skip-aware and either skip is on.
 pub(super) fn send_suppression_applies(
     state: &AppState,

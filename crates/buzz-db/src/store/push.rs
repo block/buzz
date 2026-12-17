@@ -161,13 +161,29 @@ pub struct ClaimedWake {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RevalidateWakeOutcome {
     /// The claim and current lease still authorize delivery.
-    Deliver(Box<ClaimedWake>),
+    Deliver {
+        /// The wake as it stands now.
+        wake: Box<ClaimedWake>,
+        /// The stored event the check joined, so send-time rules read it
+        /// without another query.
+        message: Box<nostr::Event>,
+    },
     /// The claim was lost, the wake expired, its message is gone, or the
     /// lease rotated, revoked, expired, or disabled: it can never be sent.
     Suppressed,
     /// Only the worker's claim ran out: the wake is still owed and the next
     /// claim takes it, so the worker leaves it as it is.
     ClaimExpired,
+}
+
+/// What [`revalidate_wake_after_read_state`] found: the revalidation, and the
+/// lease author's read state or the error that kept it from loading.
+#[derive(Debug)]
+pub struct FinalWakeCheck {
+    /// The revalidation, as [`revalidate_wake_for_send`] gives it.
+    pub outcome: RevalidateWakeOutcome,
+    /// The lease author's read state, or why it did not load.
+    pub read_state: Result<PushReadState>,
 }
 
 /// Current active lease candidate for matcher evaluation.
@@ -1214,7 +1230,7 @@ pub async fn claim_due_wakes(
           AND l.installation_id = o.installation_id
           AND l.generation = o.lease_generation
           AND l.endpoint_hash = o.endpoint_hash
-        RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
+        RETURNING o.community_id, o.id AS wake_id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
                   l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
                   o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
@@ -1228,7 +1244,7 @@ pub async fn claim_due_wakes(
     .await?;
     tx.commit().await?;
 
-    rows.into_iter().map(row_to_claimed_wake).collect()
+    rows.iter().map(row_to_claimed_wake).collect()
 }
 
 /// Revalidate a fenced claim immediately before sending it.
@@ -1247,9 +1263,43 @@ pub async fn revalidate_wake_for_send(
     let mut connection =
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
+    revalidate_on(&mut connection, community, id, claim_id).await
+}
+
+/// The final send-time check for a wake whose send also depends on its lease
+/// author's read state: that read, then [`revalidate_wake_for_send`]'s check,
+/// on one connection, so the lease fence stays the last read before
+/// transport. The read is optional: its error is kept in the result rather
+/// than returned, and the revalidation runs either way, so a failed read
+/// never skips a check that makes a wake unsendable.
+pub async fn revalidate_wake_after_read_state(
+    pool: &PgPool,
+    community: CommunityId,
+    wake: &ClaimedWake,
+    probe: &ReadStateProbe,
+) -> Result<FinalWakeCheck> {
+    let mut connection =
+        acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
+            .await?;
+    let scope = Scope::Channels(community, vec![probe.channel_id]);
+    let read_state = read_state::load(&mut connection, &scope, std::slice::from_ref(probe)).await;
+    let outcome = revalidate_on(&mut connection, community, wake.id, wake.claim_id).await?;
+    Ok(FinalWakeCheck {
+        outcome,
+        read_state,
+    })
+}
+
+async fn revalidate_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    id: Uuid,
+    claim_id: Uuid,
+) -> Result<RevalidateWakeOutcome> {
     let row = sqlx::query(
         r#"
-        SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
+        SELECT o.community_id, o.id AS wake_id, o.claim_id, o.event_id, e.channel_id,
+               e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at,
                o.author, o.installation_id, o.lease_generation,
                l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
                o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware,
@@ -1278,7 +1328,7 @@ pub async fn revalidate_wake_for_send(
     .bind(community.as_uuid())
     .bind(id)
     .bind(claim_id)
-    .fetch_optional(&mut *connection)
+    .fetch_optional(connection)
     .await?;
 
     let Some(row) = row else {
@@ -1287,9 +1337,15 @@ pub async fn revalidate_wake_for_send(
     if !row.try_get::<bool, _>("claim_live")? {
         return Ok(RevalidateWakeOutcome::ClaimExpired);
     }
-    Ok(RevalidateWakeOutcome::Deliver(Box::new(
-        row_to_claimed_wake(row)?,
-    )))
+    let wake = Box::new(row_to_claimed_wake(&row)?);
+    // A row that cannot be read back as a signed event is no message to send.
+    let Some(stored) = crate::event::row_to_stored_event(row)? else {
+        return Ok(RevalidateWakeOutcome::Suppressed);
+    };
+    Ok(RevalidateWakeOutcome::Deliver {
+        wake,
+        message: Box::new(stored.event),
+    })
 }
 
 /// Whether a lease author still passes the relay's connection gate: no active
@@ -1484,10 +1540,10 @@ pub async fn prune_wake_outbox(
     Ok(result.rows_affected())
 }
 
-fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
+fn row_to_claimed_wake(row: &sqlx::postgres::PgRow) -> Result<ClaimedWake> {
     Ok(ClaimedWake {
         community: CommunityId::from_uuid(row.try_get("community_id")?),
-        id: row.try_get("id")?,
+        id: row.try_get("wake_id")?,
         claim_id: row.try_get("claim_id")?,
         event_id: row.try_get("event_id")?,
         channel_id: crate::channel_from_db(row.try_get("channel_id")?),
@@ -1655,6 +1711,24 @@ impl Db {
     ) -> Result<crate::push::RevalidateWakeOutcome> {
         let community = scope.whole_community_key()?;
         crate::push::revalidate_wake_for_send(&self.pool, community, id, claim_id).await
+    }
+
+    /// The final send-time check for a wake that also waits on its lease
+    /// author's read state for `probe`: see
+    /// [`crate::push::revalidate_wake_after_read_state`].
+    ///
+    /// Scope: [`Scope::Community`], as [`Self::revalidate_push_wake`]. A
+    /// cross-actor read: it also reads the lease author's read state on the
+    /// probe's channel, as [`Self::push_read_state`].
+    #[datastore_span(name = "revalidate_push_wake_after_read_state", system = "postgresql")]
+    pub async fn revalidate_push_wake_after_read_state(
+        &self,
+        scope: Scope,
+        wake: &crate::push::ClaimedWake,
+        probe: &crate::push::ReadStateProbe,
+    ) -> Result<crate::push::FinalWakeCheck> {
+        let community = scope.whole_community_key()?;
+        crate::push::revalidate_wake_after_read_state(&self.pool, community, wake, probe).await
     }
 
     /// Whether a lease author still passes the relay's connection gate.
@@ -1931,7 +2005,7 @@ mod postgres_tests {
         CommunityId::from_uuid(id)
     }
 
-    fn version(event: u8, created_at: i64, generation: i64) -> LeaseVersion<'static> {
+    pub(super) fn version(event: u8, created_at: i64, generation: i64) -> LeaseVersion<'static> {
         LeaseVersion {
             source_event_id: Box::leak(Box::new([event; 32])),
             source_created_at: created_at,
@@ -2589,7 +2663,7 @@ mod postgres_tests {
         .expect("claim")
         .pop()
         .expect("claimed wake");
-        let RevalidateWakeOutcome::Deliver(sent) =
+        let RevalidateWakeOutcome::Deliver { wake: sent, .. } =
             revalidate_wake_for_send(pool, community, id, claim.claim_id)
                 .await
                 .expect("revalidate")
@@ -3533,7 +3607,7 @@ mod postgres_tests {
             .await
             .expect("revalidate")
         {
-            RevalidateWakeOutcome::Deliver(wake) => assert_eq!(wake.channel_id, None),
+            RevalidateWakeOutcome::Deliver { wake, .. } => assert_eq!(wake.channel_id, None),
             other => panic!("expected delivery, got {other:?}"),
         }
     }
