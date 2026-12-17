@@ -127,6 +127,11 @@ pub(crate) enum VirtualIssuer {
     On(VirtualCommunity),
 }
 
+pub(crate) type CandidateLookups = crate::shared_lookups::InFlight<
+    (buzz_core::CommunityId, String, Option<[u8; 32]>),
+    Option<Option<i64>>,
+>;
+
 impl VirtualIssuer {
     /// The Host's tenant binding, then [`VirtualIssuer::read`]. A failed
     /// lookup is `Unavailable`, never `Off`: it establishes no absence.
@@ -161,17 +166,25 @@ impl VirtualIssuer {
             Err(_) if presents_virtual_evidence(headers) => return Self::Off,
             _ => None,
         };
-        // Never queue unauthenticated work behind the writer pool. Hold
-        // the permit for the entire read, including connection acquisition.
-        let Ok(_permit) = state.nip_fi_candidate_reads.try_acquire() else {
-            return Self::Unavailable;
-        };
-        let scope = buzz_db::Scope::Home(tenant.community());
-        match state
-            .db
-            .nip_fi_virtual_candidate(scope, tenant.host(), candidate.as_ref())
-            .await
-        {
+        // Share only the pending SQL result, keyed by every query input.
+        // Both leaders and fallback reads must fit the writer budget.
+        let key = (tenant.community(), tenant.host().to_owned(), candidate);
+        let result = state
+            .nip_fi_candidate_lookups
+            .share(key, "buzz_nip_fi_candidate_lookups_total", || async {
+                let _permit = state.nip_fi_candidate_reads.try_acquire().map_err(|_| ())?;
+                state
+                    .db
+                    .nip_fi_virtual_candidate(
+                        buzz_db::Scope::Home(tenant.community()),
+                        tenant.host(),
+                        candidate.as_ref(),
+                    )
+                    .await
+                    .map_err(|_| ())
+            })
+            .await;
+        match result {
             Ok(Some(generation)) => Self::On(VirtualCommunity {
                 community: tenant.community(),
                 audience,
@@ -1864,6 +1877,43 @@ pub(crate) mod tests {
                     VirtualIssuer::Off
                 );
             }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_candidate_reads_share_the_last_permit_only_for_the_same_owner() {
+            let f = Fixture::new(pool().await).await;
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            f.edit(&f.owner, true).await;
+            let limit = &f.state.nip_fi_candidate_reads;
+            let _held = limit
+                .try_acquire_many(limit.available_permits() as u32 - 1)
+                .unwrap();
+            let first = f.carrier(&Keys::generate(), Some(&f.owner));
+            let second = f.carrier(&Keys::generate(), Some(&f.owner));
+            let other = f.carrier(&Keys::generate(), None);
+            // Poll once to hold the last permit without letting the SQL finish.
+            let mut leader = Box::pin(VirtualIssuer::read(&f.state, &tenant, &first));
+            assert!(futures_util::poll!(&mut leader).is_pending());
+            assert_eq!(limit.available_permits(), 0);
+            assert_eq!(
+                VirtualIssuer::read(&f.state, &tenant, &other).await,
+                VirtualIssuer::Unavailable
+            );
+            let mut follower = Box::pin(VirtualIssuer::read(&f.state, &tenant, &second));
+            assert!(futures_util::poll!(&mut follower).is_pending());
+            let result = leader.await;
+            assert!(matches!(
+                result,
+                VirtualIssuer::On(VirtualCommunity { grant: Some(_), .. })
+            ));
+            // No capacity for a second read, even after the leader completes.
+            let _last = limit.try_acquire().unwrap();
+            assert_eq!(follower.await, result);
+            assert_eq!(
+                VirtualIssuer::read(&f.state, &tenant, &first).await,
+                VirtualIssuer::Unavailable
+            );
         }
 
         #[tokio::test]

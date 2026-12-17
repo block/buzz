@@ -2039,6 +2039,7 @@ pub struct AppState {
     pub read_state_signal_tasks: tokio_util::task::TaskTracker,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+    pub(crate) nip_fi_candidate_lookups: Arc<crate::nip_fi_core::CandidateLookups>,
     /// Shared across all tenants and ingress adapters. Candidate lookups
     /// must leave writer capacity for authenticated traffic.
     pub(crate) nip_fi_candidate_reads: Arc<tokio::sync::Semaphore>,
@@ -2348,6 +2349,9 @@ impl AppState {
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             read_state_signal_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
+            nip_fi_candidate_lookups: Arc::new(crate::nip_fi_core::CandidateLookups::new(
+                shared_read_wait,
+            )),
             nip_fi_candidate_reads: Arc::new(tokio::sync::Semaphore::new(candidate_slots)),
             nip_fi_virtual_grant_batcher: Arc::default(),
             nip_fi_virtual_rescan: Arc::default(),
