@@ -26,7 +26,8 @@ enum Op {
     At(At),
     Unread,
     Carry,
-    State(ReadState),
+    /// The stored state: `set_state`'s, or `set_follow`'s.
+    State(&'static str),
 }
 
 /// An intent that names a message: what it does, and the message's id.
@@ -68,7 +69,10 @@ fn operands(intent: &ReadIntent) -> Option<Operands> {
             message_id: None, ..
         } => Op::Unread,
         ReadIntent::CarryUnread { .. } => Op::Carry,
-        ReadIntent::SetState { state, .. } => Op::State(*state),
+        ReadIntent::SetState { state, .. } => Op::State(state.as_str()),
+        // A follow is a thread's: a channel timeline has none.
+        ReadIntent::SetFollow { target, .. } if target.root_id.is_none() => return None,
+        ReadIntent::SetFollow { follow, .. } => Op::State(follow.stored()),
     };
     Some(Operands { root, op })
 }
@@ -86,9 +90,9 @@ pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
 /// Take the person's account row, starting the account if this is their
 /// first personal write. Returns the next value of their change counter and
 /// whether their NIP-RS carryover is still open: they have made no mark or
-/// unread here, and a `set_state` of any kind leaves it open. Holding the row
-/// serializes the person's own writes, never shared conversation rows, so
-/// counter order is commit order.
+/// unread here, and a `set_state` or `set_follow` of any kind leaves it open.
+/// Holding the row serializes the person's own writes, never shared
+/// conversation rows, so counter order is commit order.
 async fn lock_account(
     tx: &mut CommunityTx,
     community: CommunityId,
@@ -250,6 +254,32 @@ async fn valid_target(
     Ok(true)
 }
 
+/// Whether the intent unfollows a thread in a DM. An unfollow is stored as a
+/// mute, and a DM always gets through: NIP-RS says an unfollow does not
+/// suppress DMs. Checked after access, so it tells no one without access that
+/// a channel is a DM.
+async fn unfollows_a_dm(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    intent: &ReadIntent,
+) -> Result<bool> {
+    let ReadIntent::SetFollow {
+        target,
+        follow: Follow::Unfollowed,
+    } = intent
+    else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT channel_type::text = 'dm' FROM channels WHERE community_id=$1 AND id=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(target.channel_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or(false))
+}
+
 /// Wrap an upsert of a person's frontier row, keyed by `$1`..`$4`, so the
 /// statement returns whether the row's read state changed, not only its
 /// counter stamp. `prev` is the row as the statement found it; a new row
@@ -280,7 +310,7 @@ enum Change<'a> {
     /// Advance through a message and clear a manual unread.
     Through(&'a Message),
     Unread,
-    State(ReadState),
+    State(&'static str),
     /// Stamp the row with the counter only, so `since` reports a change
     /// made beside it (a mention read on its own).
     Touch,
@@ -290,6 +320,13 @@ enum Change<'a> {
 /// position only advances: the anchor follows the greatest arrival, and an
 /// equal arrival keeps the existing anchor. Whether the row's read state
 /// changed: the counter is stamped either way, so `since` repeats the row.
+///
+/// A follow fills a missing engagement time with the epoch and keeps a real
+/// one. A relay older than follows computes a thread's unread from
+/// `engaged_at` alone, and a NULL there makes that unread NULL, which fails its
+/// whole read; the epoch makes it false. This relay ignores `engaged_at` for a
+/// followed thread, and the epoch is past every horizon, so nothing else reads
+/// it differently from NULL.
 async fn write(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -299,15 +336,16 @@ async fn write(
     let (through, unread, state) = match change {
         Change::Through(msg) => (Some(msg), Some(false), None),
         Change::Unread => (None, Some(true), None),
-        Change::State(state) => (None, None, Some(state.as_str())),
+        Change::State(state) => (None, None, Some(state)),
         Change::Touch => (None, None, None),
     };
     // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
     sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
-            marked_unread, state, seq)
-         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9)
+            marked_unread, state, seq, engaged_at)
+         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9,
+            CASE WHEN $8 = 'followed' THEN 'epoch'::timestamptz END)
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
          SET through_message_id=CASE
                 WHEN EXCLUDED.through_timestamp > COALESCE(f.through_timestamp,'-infinity')
@@ -315,6 +353,7 @@ async fn write(
             through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
+            engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
             seq=EXCLUDED.seq"
     ))
     .bind(account.community.as_uuid())
@@ -465,8 +504,8 @@ async fn anchor(
     Ok(msg.filter(|msg| context.holds(msg)))
 }
 
-/// Close the carryover on the person's first mark or unread. A `set_state` of
-/// any kind leaves it open.
+/// Close the carryover on the person's first mark or unread. A `set_state` or
+/// `set_follow` of any kind leaves it open.
 async fn close_carry(tx: &mut CommunityTx, account: Account<'_>) -> Result<()> {
     sqlx::query(
         "UPDATE personal_read_accounts SET carry_closed_at=now()
@@ -487,13 +526,15 @@ async fn apply(
 ) -> Result<IntentResult> {
     let result = apply_one(tx, account, intent, operands).await?;
     // A state change leaves it open: moving mutes over is the client's other
-    // one-time startup step, and a later carry cannot undo a mute (a muted
-    // scope never shows unread).
+    // one-time startup step, a follow may come at any time, and a later carry
+    // cannot undo a mute (a muted scope never shows unread).
     let closes_carry = account.carry_open
         && result.outcome == IntentOutcome::Applied
         && !matches!(
             intent,
-            ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
+            ReadIntent::CarryUnread { .. }
+                | ReadIntent::SetState { .. }
+                | ReadIntent::SetFollow { .. }
         );
     if closes_carry {
         close_carry(tx, account).await?;
@@ -538,6 +579,9 @@ async fn apply_one(
     if !valid_target(tx.conn(), account, context).await? {
         return Ok(IntentResult::BLOCKED);
     }
+    if unfollows_a_dm(tx.conn(), account.community, intent).await? {
+        return Ok(IntentResult::INVALID);
+    }
     let change = match &operands.op {
         Op::At(at) => return at_message(tx, account, context, at).await,
         Op::Unread => Change::Unread,
@@ -547,7 +591,7 @@ async fn apply_one(
             return Ok(IntentResult::applied(false));
         }
         Op::Carry => Change::Unread,
-        Op::State(state) => Change::State(*state),
+        Op::State(state) => Change::State(state),
     };
     let changed = write(tx, account, context, change).await?;
     Ok(IntentResult::applied(changed))
