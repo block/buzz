@@ -1445,6 +1445,61 @@ async fn group_mentions_reach_current_members_live_and_in_history() {
     );
 }
 
+/// Membership alone authorizes a `#g` read: once a group stops being
+/// mentionable, its members still subscribe and read the mentions sent while
+/// it was. `mentionable` gates only new sends.
+/// Mutation: require the group to be mentionable at admission → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_member_reads_mentions_of_a_group_no_longer_mentionable() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = Uuid::new_v4();
+    publish(
+        &f,
+        &alice,
+        9007,
+        "",
+        &[
+            &["h", &team.to_string()],
+            &["name", &format!("team-{}", team.simple())],
+            &["channel_type", "group"],
+            &["mentionable", "true"],
+            &["p", &bob.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let (h, g) = (channel.to_string(), team.to_string());
+    let earlier = publish(
+        &f,
+        &alice,
+        9,
+        "while mentionable",
+        &[&["h", &h], &["g", &g]],
+    )
+    .await;
+    publish(
+        &f,
+        &alice,
+        9002,
+        "",
+        &[&["h", &g], &["mentionable", "false"]],
+    )
+    .await;
+    let mut reader = Reader::connect(&f, &bob, None);
+    let opened = reader
+        .req(
+            &f,
+            "g",
+            vec![json!({"kinds": [9], "#g": [g], "#t": [crate::addressed::MARKER]})],
+        )
+        .await;
+    assert_eq!(ids(&opened), vec![earlier], "{opened:?}");
+    assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+}
+
 /// A reader who is in the channel as well as the group stops receiving the
 /// group's mentions through a `#g` live mention subscription once removed
 /// from the group: the group selection holds only while they are in it,

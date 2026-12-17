@@ -54,10 +54,12 @@ REQ ends with `"restricted: buzz:mentions #g names a group you are not in"`,
 and each delivery checks that the reader is still in a group the event
 names. A reader who has left every group a mention names gets that `CLOSED`
 instead of the event, as the REQ would now be refused; the client reads its
-groups again and opens a REQ for the ones it is still in. History can
-include events that tag a group with `g` from before it became mentionable
-or while group mentions were off; those tags were never checked, but every
-event still comes from a channel the reader can read.
+groups again and opens a REQ for the ones it is still in. Membership alone
+admits a `#g` REQ: a group that is not mentionable now still has its earlier
+mentions read by its members, since `mentionable` gates only new sends.
+History can include events that tag a group with `g` from before it became
+mentionable or while group mentions were off; those tags were never checked,
+but every event still comes from a channel the reader can read.
 
 ```json
 ["REQ", "mentions", {"kinds": [9, 40003, 40007, 46010], "#p": ["<pubkey>"], "#t": ["buzz:mentions"], "since": 1760000000}]
