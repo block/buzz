@@ -250,6 +250,31 @@ async fn valid_target(
     Ok(true)
 }
 
+/// Wrap an upsert of a person's frontier row, keyed by `$1`..`$4`, so the
+/// statement returns whether the row's read state changed, not only its
+/// counter stamp. `prev` is the row as the statement found it; a new row
+/// counts as a change.
+macro_rules! frontier_upsert {
+    ($upsert:literal) => {
+        // scope-lint: manual: `prev` filters community_id = $1 and each upsert writes it
+        concat!(
+            "WITH prev AS (
+                SELECT through_timestamp, through_message_id, marked_unread, state
+                FROM personal_read_frontiers
+                WHERE community_id=$1 AND actor=$2 AND channel_id=$3 AND root_id=$4),
+             written AS (",
+            $upsert,
+            " RETURNING through_timestamp, through_message_id, marked_unread, state)
+             SELECT NOT EXISTS (SELECT 1 FROM prev) OR EXISTS (
+                SELECT 1 FROM prev, written
+                WHERE (prev.through_timestamp, prev.through_message_id,
+                       prev.marked_unread, prev.state)
+                   IS DISTINCT FROM (written.through_timestamp, written.through_message_id,
+                       written.marked_unread, written.state))"
+        )
+    };
+}
+
 /// What an applied intent does to the context's row.
 enum Change<'a> {
     /// Advance through a message and clear a manual unread.
@@ -263,20 +288,22 @@ enum Change<'a> {
 
 /// Write the person's row for a context, stamped with their counter. A read
 /// position only advances: the anchor follows the greatest arrival, and an
-/// equal arrival keeps the existing anchor.
+/// equal arrival keeps the existing anchor. Whether the row's read state
+/// changed: the counter is stamped either way, so `since` repeats the row.
 async fn write(
     tx: &mut CommunityTx,
     account: Account<'_>,
     context: Context<'_>,
     change: Change<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let (through, unread, state) = match change {
         Change::Through(msg) => (Some(msg), Some(false), None),
         Change::Unread => (None, Some(true), None),
         Change::State(state) => (None, None, Some(state.as_str())),
         Change::Touch => (None, None, None),
     };
-    sqlx::query(
+    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
+    sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
             marked_unread, state, seq)
@@ -288,8 +315,8 @@ async fn write(
             through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
-            seq=EXCLUDED.seq",
-    )
+            seq=EXCLUDED.seq"
+    ))
     .bind(account.community.as_uuid())
     .bind(account.actor)
     .bind(context.channel)
@@ -299,9 +326,9 @@ async fn write(
     .bind(unread)
     .bind(state)
     .bind(account.seq)
-    .execute(tx.conn())
-    .await?;
-    Ok(())
+    .fetch_one(tx.conn())
+    .await
+    .map_err(Into::into)
 }
 
 /// "Mark unread from here": the read position moves back to the instant
@@ -314,15 +341,17 @@ async fn write(
 /// `unread_from_at`): where every device draws the "New messages" line. They
 /// are not cleared: a read shows the message only while the position is still
 /// that one, with no anchor (`through_message_id`), so any later move, by any
-/// relay build, hides it.
+/// relay build, hides it. Whether the row or any mention changed: the line
+/// moves only with the position, which the row comparison sees.
 async fn before(
     tx: &mut CommunityTx,
     account: Account<'_>,
     context: Context<'_>,
     msg: &Message,
-) -> Result<()> {
+) -> Result<bool> {
     let position = msg.received_at - chrono::Duration::microseconds(1);
-    sqlx::query(
+    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
+    let row_changed: bool = sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
             marked_unread, seq)
@@ -336,8 +365,8 @@ async fn before(
                 THEN $5 ELSE f.unread_from_at END,
             through_timestamp=CASE WHEN f.through_timestamp > $5
                 THEN $5 ELSE f.through_timestamp END,
-            marked_unread=true, seq=EXCLUDED.seq",
-    )
+            marked_unread=true, seq=EXCLUDED.seq"
+    ))
     .bind(account.community.as_uuid())
     .bind(account.actor)
     .bind(context.channel)
@@ -345,12 +374,12 @@ async fn before(
     .bind(position)
     .bind(account.seq)
     .bind(msg.id.as_slice())
-    .execute(tx.conn())
+    .fetch_one(tx.conn())
     .await?;
     // The mentions of the messages `anchor` accepts for this context: a
     // channel's top-level messages and broadcast replies, or a thread's root
     // and its replies.
-    sqlx::query(
+    let mentions_changed = sqlx::query(
         "UPDATE event_mentions m SET read_at=NULL
          WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.received_at >= $3
             AND m.channel_id=$4 AND m.read_at IS NOT NULL
@@ -369,23 +398,36 @@ async fn before(
     .bind(context.channel)
     .bind(context.root)
     .execute(tx.conn())
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected()
+        > 0;
+    Ok(row_changed || mentions_changed)
 }
 
-/// Read one mention of the person on its own. Whether anything changed.
+/// Read one mention of the person on its own. Whether anything changed: the
+/// mention was unread by the activity feed's test, so it arrived after both
+/// the read position of its channel or thread and the account's start. One
+/// the position already covers is stamped read all the same, a change no
+/// read can see. So is one with no `received_at` (written before 0118 and
+/// never backfilled): the feed does not list it.
 async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message) -> Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE event_mentions SET read_at=now()
-         WHERE community_id=$1 AND pubkey_hex=$2 AND event_id=$3 AND read_at IS NULL",
+    let was_unread: Option<bool> = sqlx::query_scalar(
+        "UPDATE event_mentions m SET read_at=now()
+         WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.event_id=$3 AND m.read_at IS NULL
+         RETURNING m.received_at IS NOT NULL AND m.received_at > GREATEST(
+             COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f
+                 WHERE f.community_id=$1 AND f.actor=$4 AND f.channel_id=m.channel_id
+                   AND f.root_id=COALESCE(m.root_id, ''::bytea)), '-infinity'),
+             COALESCE((SELECT a.started_at FROM personal_read_accounts a
+                 WHERE a.community_id=$1 AND a.actor=$4), 'infinity'))",
     )
     .bind(account.community.as_uuid())
     .bind(hex::encode(account.actor))
     .bind(msg.id.as_slice())
-    .execute(tx.conn())
-    .await?
-    .rows_affected()
-        > 0)
+    .bind(account.actor)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(was_unread == Some(true))
 }
 
 /// Whether the person's list shows this thread: they muted, flagged or
@@ -442,13 +484,13 @@ async fn apply(
     account: Account<'_>,
     intent: &ReadIntent,
     operands: &Operands,
-) -> Result<IntentOutcome> {
-    let outcome = apply_one(tx, account, intent, operands).await?;
+) -> Result<IntentResult> {
+    let result = apply_one(tx, account, intent, operands).await?;
     // A state change leaves it open: moving mutes over is the client's other
     // one-time startup step, and a later carry cannot undo a mute (a muted
     // scope never shows unread).
     let closes_carry = account.carry_open
-        && outcome == IntentOutcome::Applied
+        && result.outcome == IntentOutcome::Applied
         && !matches!(
             intent,
             ReadIntent::CarryUnread { .. } | ReadIntent::SetState { .. }
@@ -456,7 +498,7 @@ async fn apply(
     if closes_carry {
         close_carry(tx, account).await?;
     }
-    Ok(outcome)
+    Ok(result)
 }
 
 /// Reads one mention on its own. A thread the person's list does not show
@@ -467,9 +509,9 @@ async fn mark_read(
     account: Account<'_>,
     context: Context<'_>,
     msg: &Message,
-) -> Result<IntentOutcome> {
+) -> Result<IntentResult> {
     if !read_mention(tx, account, msg).await? {
-        return Ok(IntentOutcome::Applied);
+        return Ok(IntentResult::applied(false));
     }
     let stamped = if context.root.is_empty() || thread_listed(tx, account, context).await? {
         context
@@ -480,7 +522,7 @@ async fn mark_read(
         }
     };
     write(tx, account, stamped, Change::Touch).await?;
-    Ok(IntentOutcome::Applied)
+    Ok(IntentResult::applied(true))
 }
 
 async fn apply_one(
@@ -488,13 +530,13 @@ async fn apply_one(
     account: Account<'_>,
     intent: &ReadIntent,
     operands: &Operands,
-) -> Result<IntentOutcome> {
+) -> Result<IntentResult> {
     let context = Context {
         channel: intent.target().channel_id,
         root: &operands.root,
     };
     if !valid_target(tx.conn(), account, context).await? {
-        return Ok(IntentOutcome::Blocked);
+        return Ok(IntentResult::BLOCKED);
     }
     let change = match &operands.op {
         Op::At(at) => return at_message(tx, account, context, at).await,
@@ -502,13 +544,13 @@ async fn apply_one(
         Op::Carry if !account.carry_open => {
             // Still applied, so the client stops retrying it.
             metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
-            return Ok(IntentOutcome::Applied);
+            return Ok(IntentResult::applied(false));
         }
         Op::Carry => Change::Unread,
         Op::State(state) => Change::State(*state),
     };
-    write(tx, account, context, change).await?;
-    Ok(IntentOutcome::Applied)
+    let changed = write(tx, account, context, change).await?;
+    Ok(IntentResult::applied(changed))
 }
 
 /// Apply an intent that names a message: blocked unless the message is in
@@ -518,16 +560,16 @@ async fn at_message(
     account: Account<'_>,
     context: Context<'_>,
     at: &At,
-) -> Result<IntentOutcome> {
+) -> Result<IntentResult> {
     let Some(msg) = anchor(tx.conn(), account.community, context, &at.id).await? else {
-        return Ok(IntentOutcome::Blocked);
+        return Ok(IntentResult::BLOCKED);
     };
-    match at.what {
+    let changed = match at.what {
         AtMessage::Through => write(tx, account, context, Change::Through(&msg)).await?,
         AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
         AtMessage::Read => return mark_read(tx, account, context, &msg).await,
-    }
-    Ok(IntentOutcome::Applied)
+    };
+    Ok(IntentResult::applied(changed))
 }
 
 impl Db {
@@ -544,10 +586,10 @@ impl Db {
         &self,
         scope: Scope,
         intent: &ReadIntent,
-    ) -> Result<IntentOutcome> {
+    ) -> Result<IntentResult> {
         let (community, actor) = scope.user_key()?;
         let Some(operands) = operands(intent) else {
-            return Ok(IntentOutcome::Invalid);
+            return Ok(IntentResult::INVALID);
         };
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
@@ -564,12 +606,12 @@ impl Db {
             seq,
             carry_open,
         };
-        let outcome = apply(&mut tx, account, intent, &operands).await?;
-        match outcome {
+        let result = apply(&mut tx, account, intent, &operands).await?;
+        match result.outcome {
             IntentOutcome::Applied => tx.commit().await?,
             IntentOutcome::Blocked | IntentOutcome::Invalid => tx.rollback().await?,
         }
-        Ok(outcome)
+        Ok(result)
     }
 }
 
@@ -733,7 +775,8 @@ mod lock_probe_postgres_tests {
         assert_eq!(
             apply(&mut held, account, &intent, &ops)
                 .await
-                .expect("apply"),
+                .expect("apply")
+                .outcome,
             IntentOutcome::Applied
         );
         assert_shared_rows_free(&probe).await;

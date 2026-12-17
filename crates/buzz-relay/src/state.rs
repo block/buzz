@@ -1971,6 +1971,10 @@ pub struct AppState {
     /// lets tests wait for every publish to finish; nothing waits on it in
     /// production.
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
+    /// Detached read-state signal sends (`api::buzz_v1::signal`). Spawning
+    /// through it lets tests wait for every send to finish and then count
+    /// what arrived; nothing waits on it in production.
+    pub read_state_signal_tasks: tokio_util::task::TaskTracker,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
 
@@ -2255,6 +2259,7 @@ impl AppState {
             nip_fi_command_verifier: None,
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
+            read_state_signal_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
             feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                 "static",
