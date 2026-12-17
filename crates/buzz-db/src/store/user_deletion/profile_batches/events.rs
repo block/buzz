@@ -297,6 +297,38 @@ pub(super) async fn select(
     }
     Ok(out)
 }
+/// Definitions of `agent` signed by anyone but the account. Selection always
+/// leaves these in place; this finds them before the agent's row goes.
+pub(super) async fn definitions_of(
+    conn: &mut PgConnection,
+    scope: &Scope,
+    agent: &str,
+) -> Result<Skipped> {
+    // scope-lint: manual: filters events by community_id = $1
+    let rows = sqlx::query("SELECT encode(id,'hex') AS id, kind, encode(pubkey,'hex') AS author FROM events e
+        WHERE community_id=$1 AND kind IN (30177,30179) AND pubkey<>decode($2,'hex')
+        AND EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
+          WHERE tag->>0='d' AND lower(tag->>1)=$3)
+        ORDER BY created_at,id LIMIT $4")
+        .bind(scope.community)
+        .bind(&scope.human)
+        .bind(agent)
+        .bind(SKIPPED_DETAILS as i64 + 1)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut skipped = Skipped::default();
+    for row in rows {
+        skipped.add(SkippedDefinition {
+            event: row.try_get("id")?,
+            kind: row.try_get("kind")?,
+            signer: row.try_get("author")?,
+            agent: agent.to_owned(),
+            reason: "is signed by another key".into(),
+        });
+    }
+    Ok(skipped)
+}
+
 fn trusted(scope: &Scope, author: &str) -> Result<()> {
     if !scope.relays.iter().any(|r| r == author) {
         return Err(invalid("subject profile/archive event has an untrusted relay signer; supply verified --relay-pubkey"));

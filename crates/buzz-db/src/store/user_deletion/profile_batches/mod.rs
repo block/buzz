@@ -184,8 +184,9 @@ impl UserDeletionStore {
             .iter()
             .map(|p| hex::decode(p).map_err(|_| invalid("invalid agent key")))
             .collect::<Result<_>>()?;
-        // Journal skips before the first write, so a retry that can no longer
-        // discover a removed agent still reports what was left in place.
+        // Journal skips before the first write, and again with each agent
+        // removal, so a retry that can no longer discover a removed agent
+        // still reports what was left in place.
         let mut skipped = plan.skipped.clone();
         if delete {
             if let Some(stage) = stage {
@@ -268,21 +269,27 @@ impl UserDeletionStore {
                 for op in *batch {
                     rows::apply(&mut tx, &plan.scope, op, &replacements).await?;
                 }
+                // Removing an agent's row hides its definitions from later
+                // plans, so record the ones left in place in the same commit.
+                let mut found = Skipped::default();
+                for op in *batch {
+                    if let Some(agent) = removed_agent(op, &plan.scope)? {
+                        found.merge(events::definitions_of(tx.conn(), &plan.scope, agent).await?);
+                    }
+                }
+                if !found.is_empty() {
+                    match stage {
+                        Some((_, id)) => skipped = journal_skipped(tx.conn(), id, &found).await?,
+                        None => skipped.merge(found),
+                    }
+                }
                 if let Some((lease, _)) = stage {
                     crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
                 }
                 tx.commit().await?;
                 for op in *batch {
-                    if op.table.name == "users" {
-                        let key = op.key["pubkey"]
-                            .as_str()
-                            .ok_or_else(|| invalid("invalid identity key"))?;
-                        let key = key
-                            .strip_prefix("\\x")
-                            .ok_or_else(|| invalid("invalid identity key"))?;
-                        if key != plan.scope.human {
-                            remaining_targets.retain(|p| p != key);
-                        }
+                    if let Some(agent) = removed_agent(op, &plan.scope)? {
+                        remaining_targets.retain(|p| p != agent);
                     }
                 }
                 line(
@@ -314,6 +321,29 @@ impl UserDeletionStore {
             if let Some(stage) = stage {
                 skipped = self.record_skipped(stage, &plan.scope, &skipped).await?;
             }
+            // The journal keeps history; the result lists what still exists.
+            // A later attempt may have deleted a definition an earlier one kept.
+            skipped = surviving(&mut conn, plan.scope.community, skipped).await?;
+            if let Some((lease, id)) = stage {
+                let mut tx = self.pool.begin().await?;
+                super::validate_cleanup_stage(
+                    &mut tx,
+                    lease,
+                    id,
+                    "purge_profile",
+                    Some(plan.scope.community),
+                    &plan.scope.human,
+                )
+                .await?;
+                sqlx::query(
+                    "UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{skipped}', $2), updated_at = clock_timestamp() WHERE id = $1",
+                )
+                .bind(id)
+                .bind(serde_json::to_value(&skipped)?)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
         }
         let summary = ProfileBatchSummary {
             record: if delete {
@@ -336,7 +366,7 @@ impl UserDeletionStore {
 }
 
 impl UserDeletionStore {
-    /// Merge `skipped` into the stage's journal and return the merged list.
+    /// Merge `skipped` into the stage's journal, validating the stage first.
     async fn record_skipped(
         &self,
         (lease, stage_id): (&EntityLease, Uuid),
@@ -353,29 +383,75 @@ impl UserDeletionStore {
             &scope.human,
         )
         .await?;
-        let stored: Option<Value> = sqlx::query_scalar(
-            "SELECT metadata_json->'skipped' FROM entity_deletion_stage_history WHERE id=$1",
-        )
-        .bind(stage_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let mut merged: Skipped = match stored {
-            Some(stored) => serde_json::from_value(stored)?,
-            None => Skipped::default(),
-        };
-        merged.merge(skipped.clone());
-        if !merged.is_empty() {
-            sqlx::query(
-                "UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{skipped}', $2), updated_at = clock_timestamp() WHERE id = $1",
-            )
-            .bind(stage_id)
-            .bind(serde_json::to_value(&merged)?)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let merged = journal_skipped(&mut tx, stage_id, skipped).await?;
         tx.commit().await?;
         Ok(merged)
     }
+}
+
+/// Merge `skipped` into the stage's `skipped_journal`, the history of every
+/// definition any attempt left in place, and return the merged journal. The
+/// caller holds the stage's parent lock.
+async fn journal_skipped(
+    conn: &mut PgConnection,
+    stage_id: Uuid,
+    skipped: &Skipped,
+) -> Result<Skipped> {
+    let stored: Option<Value> = sqlx::query_scalar(
+        "SELECT metadata_json->'skipped_journal' FROM entity_deletion_stage_history WHERE id=$1",
+    )
+    .bind(stage_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut merged: Skipped = match stored {
+        Some(stored) => serde_json::from_value(stored)?,
+        None => Skipped::default(),
+    };
+    merged.merge(skipped.clone());
+    if !merged.is_empty() {
+        sqlx::query(
+            "UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{skipped_journal}', $2), updated_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(stage_id)
+        .bind(serde_json::to_value(&merged)?)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(merged)
+}
+
+/// Keep only the definitions whose events still exist here.
+async fn surviving(
+    conn: &mut PgConnection,
+    community: Uuid,
+    mut skipped: Skipped,
+) -> Result<Skipped> {
+    let ids: Vec<Vec<u8>> = skipped
+        .definitions
+        .iter()
+        .map(|d| hex::decode(&d.event).map_err(|_| invalid("invalid skipped event id")))
+        .collect::<Result<_>>()?;
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(id,'hex') FROM events WHERE community_id=$1 AND id=ANY($2::bytea[])",
+    )
+    .bind(community)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    skipped.definitions.retain(|d| kept.contains(&d.event));
+    Ok(skipped)
+}
+
+/// The agent whose identity row `op` removes, if any.
+fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'a str>> {
+    if op.table.name != "users" {
+        return Ok(None);
+    }
+    let key = op.key["pubkey"]
+        .as_str()
+        .and_then(|key| key.strip_prefix("\\x"))
+        .ok_or_else(|| invalid("invalid identity key"))?;
+    Ok((key != scope.human).then_some(key))
 }
 
 async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
