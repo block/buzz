@@ -1058,10 +1058,10 @@ async fn activity_a_relay_older_than_follows_reads_a_followed_thread() {
     assert_eq!(f.unread_before_follows(&mine).await, Some(true));
 }
 
-/// The documented follow move keeps the NIP-RS carryover: carries and follows
-/// first, then a mark only for a followed thread that was not carried. Sent
-/// as the earlier doc had it, a mark with each follow, the carried flag is
-/// cleared, and the carryover closes for every thread not yet carried.
+/// Follows keep the NIP-RS carryover: carries and follows first, then a mark
+/// only for a followed thread that was not carried. A mark sent with each
+/// follow clears the carried flag, and the carryover closes for every thread
+/// not yet carried.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_the_follow_move_keeps_carried_unread() {

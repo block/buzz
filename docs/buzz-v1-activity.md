@@ -302,33 +302,33 @@ client that reads it.
   where it is written, on every device. A client that still keeps mutes in its
   own synced preferences moves them here once: one `set_state` per muted
   conversation (100 per request), then stops writing them there.
-- **Follow through this API**, where the relay lists `buzz-v1-thread-follow`
-  in NIP-11 `supported_extensions`. The same move, once, alongside the
-  carryover ([Moving over from NIP-RS](#moving-over-from-nip-rs)), in this
-  order:
-  1. When the client takes its NIP-RS state for the carryover, note for each
-     followed thread the newest eligible message of it the client has at
-     that moment, by id. Step 4 marks through that message and no later one.
-  2. One `set_follow` per followed or unfollowed thread, 100 to a request,
-     then stop writing the moved follows to the client's own synced follows.
-     These may go before, between or after the `carry_unread` requests: a
-     `set_follow` leaves the carryover open. Leave an unfollowed thread in a
-     DM out of the move, and in the synced follows as it was: `unfollowed`
-     is `invalid` there, and `auto` would drop the unfollow and clear a mute
-     set with `set_state`.
-  3. Wait until every `carry_unread` request has a known outcome for every
-     intent in it. The carryover's hold (its step 4) already holds every mark
-     until then.
-  4. Then one `mark_through` for each followed thread that was not carried,
-     to the message noted for it in step 1; send none for a thread with no
-     noted message. Following a thread makes its earlier replies unread
-     ([Thread follows](#thread-follows)), and NIP-RS showed this one read, so
-     the mark puts back what the person saw; without it, moving every follow
-     at once lights up every thread. A reply that arrived after step 1, live
-     or in a `set_follow` response, stays unread: the person has not seen it.
-     Never send one for a carried thread: it would clear the carried flag.
-     The first of these marks closes the carryover, which is why they wait
-     for step 3.
+- **Keep follows in the client's own synced follows for now.** A client
+  still reads and writes a person's follows there, as before. Where the relay
+  lists `buzz-v1-thread-follow` in NIP-11 `supported_extensions`, it also
+  sends `set_follow` when the person follows, unfollows or resets a thread,
+  so the list and its unread follow that choice
+  ([Thread follows](#thread-follows)). It does not move existing follows over
+  in one go yet, and sends no `mark_through` on their behalf. Two things are
+  missing first:
+  - **A read of a follow by thread root** (follow-up 10430-5). The list shows
+    a thread only once it has a reply, so a follow on a message with no reply
+    yet cannot be read back from the relay (see [Limits](#limits)). Until
+    that read exists, a second device or a reinstall learns such a follow only
+    from the client's own synced follows.
+  - **An import that cannot overwrite a newer choice** (follow-up 10430-6):
+    a `set_follow`, and a mark that puts back what NIP-RS showed as read, each
+    applied only while the thread's state on the relay is still what it was
+    when the client took its NIP-RS state, retries included.
+
+  Leaving the one-time import out removes three races it had:
+  - On first use, a reply that arrived after the client took its NIP-RS
+    state but before the account started is already below the account's
+    start, so it could not stay unread as promised.
+  - A stale or retried `set_follow` from the import re-followed a thread the
+    person had since unfollowed on another device, because a write replaces
+    the stored state.
+  - The restoring `mark_through` cleared a manual unread the person had since
+    set on another device, even when the read position did not move.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -422,7 +422,8 @@ horizon, so this relay reads it as it reads no engagement.
 A follow does not move your read position. Following a thread you have never
 read makes its earlier replies unread, back to the start of your account;
 send a `mark_through` after it if that is not what you want. While the NIP-RS
-carryover is open, that mark waits for it, as in the follow move above.
+carryover is open, that mark waits for it (step 4 of
+[Moving over from NIP-RS](#moving-over-from-nip-rs)).
 
 Two choices here are defaults that wait on product answers (Open
 questions, below): that unfollowing is muting, not leaving the list; and that
@@ -479,8 +480,8 @@ The client carries that unread state over once, with `carry_unread`:
    client already lists are carried.
 3. The person's first applied mark or unread (any intent but `carry_unread`,
    `set_state` and `set_follow`) closes the carryover for the account. A
-   `set_state` or `set_follow` leaves it open, so moving mutes and follows over
-   first is safe: a carried flag on a muted
+   `set_state` or `set_follow` leaves it open, so moving mutes over first is
+   safe, and so is a follow sent meanwhile: a carried flag on a muted
    scope shows only once it is unmuted. From then on `carry_unread`
    is applied and changes nothing, so a retry that lands late, or a second
    device that upgrades later, cannot undo what the person did since.
@@ -637,6 +638,10 @@ These are accepted. Each is rare, and the counters above watch the first two.
   once that time has passed.
 - Threads you neither followed, muted nor flagged leave the list 30 days
   after you were last part of them.
+- A follow on a thread with no reply yet cannot be read back: the list shows
+  a thread only once it has a reply, and no other read returns a follow. A
+  client keeps its own synced follows until a read by thread root exists
+  (follow-up 10430-5).
 - Mention rows written before this migration have no arrival time and are not
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
