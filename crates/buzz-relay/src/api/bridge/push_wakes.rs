@@ -41,14 +41,28 @@ pub(super) fn requested(filters: &[Value]) -> bool {
         .any(|filter| filter.get("push_wakes").is_some())
 }
 
-/// The ordinary filter that reads the caller's recent wakes back, or `None`
-/// when they have none.
-pub(super) async fn resolve(
-    state: &AppState,
+/// Candidates one page of the outbox read holds; small under test, so the
+/// tests' few dozen wakes span several pages.
+const PAGE: i64 = if cfg!(test) { 10 } else { 100 };
+/// The most pages one read takes. Wakes stay live for an hour, so this bounds
+/// a reader who was woken for thousands of events in that hour.
+const MAX_PAGES: usize = 20;
+
+/// Answer a push-wakes read: the events of the caller's newest live wakes
+/// that the ordinary read returns them and that do not mention them, at most
+/// `limit`. The outbox supplies candidates newest first, a page at a time;
+/// each page goes through the whole ordinary read (`read_member_filters`:
+/// every route and gate), and only what comes out of it and passes
+/// [`mentions_reader`] counts toward the limit. So no filter after
+/// selection can starve it: candidates it drops make room for older ones.
+/// Pages until `limit` events or the candidates run out. Each page is
+/// recorded and counted as the read it is.
+pub(super) async fn query(
+    state: &std::sync::Arc<AppState>,
     tenant: &TenantContext,
-    reader: &nostr::PublicKey,
+    caller: &super::ProvenCaller,
     filters: &[Value],
-) -> Result<Option<Vec<Value>>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let invalid = || {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -62,68 +76,51 @@ pub(super) async fn resolve(
     if request.push_wakes != 1 || !(1..=MAX_LIMIT).contains(&request.limit) {
         return Err(invalid());
     }
-    let ids = group_only_wakes(state, tenant, reader, request.limit as usize)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "push wakes read failed");
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "push wakes unavailable")
-        })?;
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(vec![read_filter(&ids, request.since)]))
-}
-
-/// Candidates one page of the outbox read holds; small under test, so the
-/// tests' few dozen wakes span several pages.
-const PAGE: i64 = if cfg!(test) { 10 } else { 100 };
-/// The most pages one read takes. Wakes stay live for an hour, so this bounds
-/// a reader who was woken for thousands of direct mentions in that hour.
-const MAX_PAGES: usize = 20;
-
-/// The event ids of `reader`'s newest live wakes that do not mention them,
-/// at most `limit`. The outbox supplies candidates newest first; one counts
-/// only when its stored event is found, is a mention kind, and does not
-/// mention the reader by [`mentions_reader`]'s rule alone, so no number of
-/// newer direct mentions crowds out an older group mention. Pages until
-/// `limit` are found or the candidates run out.
-async fn group_only_wakes(
-    state: &AppState,
-    tenant: &TenantContext,
-    reader: &nostr::PublicKey,
-    limit: usize,
-) -> buzz_db::Result<Vec<Vec<u8>>> {
-    let reader_hex = reader.to_hex();
-    let scope = buzz_db::Scope::User(tenant.community(), *reader);
-    let mut found = Vec::new();
+    let limit = request.limit as usize;
+    let reader_hex = caller.pubkey.to_hex();
+    let scope = buzz_db::Scope::User(tenant.community(), caller.pubkey);
+    let unavailable = |error: buzz_db::DbError| {
+        tracing::error!(%error, "push wakes read failed");
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "push wakes unavailable")
+    };
+    let mut found: Vec<Value> = Vec::new();
     let mut after = None;
     for _ in 0..MAX_PAGES {
         let page = state
             .db
             .recent_push_wake_event_ids(scope.clone(), after.as_ref(), PAGE)
-            .await?;
-        let ids: Vec<&[u8]> = page.iter().map(|(_, id)| id.as_slice()).collect();
-        let events = state
-            .db
-            .get_events_by_ids(buzz_db::Scope::Community(tenant.community()), &ids)
-            .await?;
-        // A candidate counts only when its event is found (not deleted), is
-        // a kind a group can be mentioned in, and does not mention the
-        // reader: anything else the read-back would drop, so it must not
-        // take a place in the limit.
-        let keep: std::collections::HashSet<&[u8]> = events
-            .iter()
-            .filter(|stored| {
-                KINDS.contains(&stored.event.kind.as_u16())
-                    && !mentions_reader(&stored.event, &reader_hex)
+            .await
+            .map_err(unavailable)?;
+        if page.is_empty() {
+            if after.is_none() {
+                // No page is read, so record the request itself.
+                caller.read_artifact(filters);
+            }
+            break;
+        }
+        let ids: Vec<Vec<u8>> = page.iter().map(|(_, id)| id.clone()).collect();
+        let Json(read) = super::read_member_filters(
+            state,
+            tenant,
+            vec![read_filter(&ids, request.since)],
+            caller,
+        )
+        .await?;
+        let mut events: std::collections::HashMap<String, Value> = read
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| {
+                let event: nostr::Event = serde_json::from_value(value.clone()).ok()?;
+                (!mentions_reader(&event, &reader_hex)).then(|| (event.id.to_hex(), value.clone()))
             })
-            .map(|stored| stored.event.id.as_bytes().as_slice())
             .collect();
-        for (_, id) in &page {
-            if keep.contains(id.as_slice()) {
-                found.push(id.clone());
+        // In candidate order: newest wake first.
+        for id in &ids {
+            if let Some(event) = events.remove(&hex::encode(id)) {
+                found.push(event);
                 if found.len() == limit {
-                    return Ok(found);
+                    return Ok(Json(Value::Array(found)));
                 }
             }
         }
@@ -132,7 +129,7 @@ async fn group_only_wakes(
         }
         after = page.last().cloned();
     }
-    Ok(found)
+    Ok(Json(Value::Array(found)))
 }
 
 /// The ordinary filter that reads the events of wakes `ids` back. The ids

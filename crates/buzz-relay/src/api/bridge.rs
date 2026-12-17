@@ -1954,26 +1954,28 @@ async fn query_member_events(
     body: &[u8],
     caller: &ProvenCaller,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let pubkey = caller.pubkey;
-    let pubkey_bytes = pubkey.to_bytes().to_vec();
     // Two-pass parse: preserve raw JSON for custom extension fields (before_id,
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
-    // A push-wakes read becomes the ordinary `ids` read of the caller's recent
-    // wakes, so every gate below applies to it (see `push_wakes`).
-    let push_wakes = push_wakes::requested(&raw_filters);
-    let raw_filters = if push_wakes {
-        match push_wakes::resolve(state, tenant, &pubkey, &raw_filters).await? {
-            Some(read) => read,
-            None => {
-                caller.read_artifact(&raw_filters);
-                return Ok(Json(Value::Array(Vec::new())));
-            }
-        }
-    } else {
-        raw_filters
-    };
+    // A push-wakes read runs pages of the caller's wakes through this same
+    // read, so every gate applies to each (see `push_wakes`).
+    if push_wakes::requested(&raw_filters) {
+        return push_wakes::query(state, tenant, caller, &raw_filters).await;
+    }
+    read_member_filters(state, tenant, raw_filters, caller).await
+}
+
+/// The ordinary read of `raw_filters` for an admitted member: every
+/// extension route and read gate of [`query_member_events`] after its parse.
+async fn read_member_filters(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    raw_filters: Vec<Value>,
+    caller: &ProvenCaller,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pubkey = caller.pubkey;
+    let pubkey_bytes = pubkey.to_bytes().to_vec();
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;

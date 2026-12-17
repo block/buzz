@@ -269,3 +269,38 @@ async fn push_wakes_return_a_readers_own_group_only_wakes() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
 }
+
+/// Wakes the ordinary read gates drop take no place in the limit: a reader
+/// who left a channel after twenty newer group-only wakes in it still gets
+/// an older one they can read. Mutation: count a wake before the ordinary
+/// read (or page only once) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn wakes_the_read_gates_drop_do_not_crowd_out_readable_ones() {
+    let f = Fixture::new().await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let open = f.channel("open", &[&alice, &bob]).await;
+    let left = f.channel("private", &[&alice, &bob]).await;
+
+    let readable = f.message(&alice, open, &[]).await;
+    f.wake(&bob, &readable, "delivered", 3600).await;
+    for n in 0..20 {
+        let hidden = f.message(&alice, left, &[&["t", &n.to_string()]]).await;
+        f.wake(&bob, &hidden, "delivered", 3600).await;
+    }
+    sqlx::query(
+        "DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(left)
+    .bind(bob.public_key().as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = f
+        .request(&bob, "/query", json!([{"push_wakes": 1, "limit": 20}]))
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(ids(&body), vec![readable.id.to_hex()]);
+}
