@@ -220,6 +220,7 @@ async fn dual_write_fans_out_null_rows_to_active_and_building_and_drops_retired(
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix,
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let community = search_suite::mk_community(db.pool(), "dualwrite.example").await;
@@ -387,6 +388,7 @@ async fn fan_out_divergence_cases_split_and_recover_through_indexer() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix,
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let community = search_suite::mk_community(db.pool(), "diverge.example").await;
@@ -582,6 +584,7 @@ async fn generation_becoming_writable_mid_batch_receives_the_row_through_indexer
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix,
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let community = search_suite::mk_community(db.pool(), "midflight.example").await;
@@ -743,6 +746,7 @@ async fn gone_building_index_does_not_stop_active_indexing() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let (idx2, community, msg) = seed_active_and_building(&db, &base, true).await;
@@ -790,6 +794,7 @@ async fn building_settle_does_not_pause_active_indexing() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;
@@ -847,6 +852,7 @@ async fn building_transient_failures_do_not_starve_active_indexing() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix,
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let community = search_suite::mk_community(db.pool(), "starve.example").await;
@@ -1011,6 +1017,7 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix,
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let community = search_suite::mk_community(db.pool(), "mixedwhole.example").await;
@@ -1110,6 +1117,7 @@ async fn an_unsupported_building_generation_does_not_stop_active_indexing() {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+        index_settings: Default::default(),
     })
     .expect("OpenSearch client");
     let (idx2, community, msg) = seed_active_and_building(&db, &base, false).await;

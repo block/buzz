@@ -15,6 +15,19 @@ mod plan;
 mod postgres_tests;
 mod rows;
 
+/// Every table profile cleanup changes, from its row tables, for the table
+/// registry's check. `CHILDREN` is the list the cleanup runs; the four
+/// top-level tables are listed by hand, so a new top-level `Table` must be
+/// added here too.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    [&rows::EVENTS, &rows::HEADS, &rows::ARCHIVES, &rows::USERS]
+        .into_iter()
+        .chain(rows::CHILDREN)
+        .map(|table| table.name)
+        .collect()
+}
+
 /// Explicit scope for standalone profile preview and deletion.
 pub struct ProfileBatchOptions {
     /// Surviving community whose profiles are selected.

@@ -4,6 +4,8 @@
 pub mod activity;
 /// Explicit deployment-global admin report reads.
 pub mod admin_moderation;
+/// Agent roles an owner delegates to groups (NIP-OA).
+pub mod agent_grant;
 /// Community-scoped authentication allowlist persistence.
 pub mod allowlist;
 /// API token storage and lookup.
@@ -12,6 +14,8 @@ pub mod api_token;
 pub mod archived_identities;
 /// Per-community hash-chain audit log storage.
 pub mod audit_log;
+/// Durable data backfills: lifecycle, claims, fenced batches and validation.
+pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.
@@ -47,12 +51,28 @@ pub(crate) mod reference_check;
 pub mod user_deletion;
 /// Operator-global user restrictions and identity-lock primitives.
 pub mod user_deletion_fences;
+/// The per-user mentions index, written by an outbox worker.
+pub mod user_mentions;
+#[cfg(test)]
+mod user_mentions_postgres_tests;
 
 #[cfg(test)]
 mod event_follow_up_postgres_tests;
 
 #[cfg(test)]
 mod event_floor_postgres_tests;
+
+#[cfg(test)]
+mod home_channel_postgres_tests;
+
+#[cfg(test)]
+mod home_channel_writers_postgres_tests;
+
+#[cfg(test)]
+mod moderation_home_backfill_postgres_tests;
+
+/// Backfill: the home channel id on old moderation rows.
+pub mod moderation_home_backfill;
 
 /// Home feed queries.
 pub mod feed;
@@ -71,6 +91,10 @@ pub mod membership_snapshot;
 pub mod moderation;
 /// Deployment-global operator-listener mention registrations and delivery queues.
 pub mod operator_listener;
+/// The generic transactional outbox.
+pub mod outbox;
+#[cfg(test)]
+mod outbox_postgres_tests;
 /// Monthly table partition management.
 pub mod partition;
 /// Private signer-owned accessory read progress.
@@ -141,6 +165,9 @@ mod unlisted_channels_postgres_tests;
 mod admin_adds_postgres_tests;
 
 #[cfg(test)]
+mod row_id_postgres_tests;
+
+#[cfg(test)]
 mod named_only_channels_postgres_tests;
 
 #[cfg(test)]
@@ -148,6 +175,9 @@ mod channel_name_postgres_tests;
 
 #[cfg(test)]
 mod admission_postgres_tests;
+
+#[cfg(test)]
+mod agent_grant_postgres_tests;
 
 #[cfg(test)]
 mod reference_check_postgres_tests;

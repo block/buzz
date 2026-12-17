@@ -308,10 +308,10 @@ async fn plan(
             let scrub = needed.contains(&id)
                 || crate::pins::keeps_replay_record(event.kind, event.created_at, now);
             scrubbed_events += usize::from(scrub);
-            output
-                .repairs
-                .push(json!({"event_id": id, "channel_id": event.channel_id,
-                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}));
+            output.repairs.push(
+                json!({"event_id": id, "channel_id": crate::channel_from_db(event.channel_id),
+                "metadata": metadata.get(&id), "action": "preserve ancestry and update counts"}),
+            );
             output.add(
                 "events",
                 json!({"id": id, "created_at": event.created_at}),
@@ -355,6 +355,28 @@ async fn plan(
     })
 }
 
+/// Tables content cleanup repairs or queues work in when it deletes or erases
+/// messages, beyond the rows it selects in [`execute::SELECTIONS`]. Written by
+/// hand: keep it in sync with the repair SQL, since a new repair of another
+/// table would not fail the registry check.
+#[cfg(test)]
+const REPAIRED_TABLES: &[&str] = &[
+    "thread_metadata",
+    "channel_heads",
+    "thread_heads",
+    "search_outbox",
+];
+
+/// Every table content cleanup changes, for the table registry's check.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    execute::SELECTIONS
+        .iter()
+        .map(|(table, _)| *table)
+        .chain(REPAIRED_TABLES.iter().copied())
+        .collect()
+}
+
 #[cfg(test)]
 mod postgres_tests;
 
@@ -386,3 +408,9 @@ mod search_postgres_tests;
 
 #[cfg(test)]
 mod activity_postgres_tests;
+
+#[cfg(test)]
+mod user_mentions_postgres_tests;
+
+#[cfg(test)]
+mod parent_locks_postgres_tests;

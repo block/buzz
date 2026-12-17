@@ -1,6 +1,7 @@
 //! User CRUD operations.
 
 use crate::error::Result;
+use crate::CommunityTx;
 use crate::Db;
 use crate::Scope;
 use buzz_core::CommunityId;
@@ -145,28 +146,7 @@ pub async fn update_user_profile(
     about: Option<&str>,
     nip05_handle: Option<&str>,
 ) -> Result<()> {
-    // scope-lint: manual: UPDATE users WHERE community_id = $n; SET list is columns only
-    let mut set_parts: Vec<String> = Vec::new();
-    let mut param_idx = 1u32;
-
-    if display_name.is_some() {
-        set_parts.push(format!("display_name = ${param_idx}"));
-        param_idx += 1;
-    }
-    if avatar_url.is_some() {
-        set_parts.push(format!("avatar_url = ${param_idx}"));
-        param_idx += 1;
-    }
-    if about.is_some() {
-        set_parts.push(format!("about = ${param_idx}"));
-        param_idx += 1;
-    }
-    if nip05_handle.is_some() {
-        set_parts.push(format!("nip05_handle = ${param_idx}"));
-        param_idx += 1;
-    }
-
-    if set_parts.is_empty() {
+    if display_name.is_none() && avatar_url.is_none() && about.is_none() && nip05_handle.is_none() {
         return Ok(());
     }
 
@@ -177,26 +157,26 @@ pub async fn update_user_profile(
         val.filter(|s| !s.is_empty())
     }
 
-    let sql = format!(
-        "UPDATE users SET {} WHERE community_id = ${param_idx} AND pubkey = ${}",
-        set_parts.join(", "),
-        param_idx + 1
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    if display_name.is_some() {
-        query = query.bind(empty_to_none(display_name));
-    }
-    if avatar_url.is_some() {
-        query = query.bind(empty_to_none(avatar_url));
-    }
-    if about.is_some() {
-        query = query.bind(empty_to_none(about));
-    }
-    if nip05_handle.is_some() {
-        query = query.bind(empty_to_none(nip05_handle));
-    }
-    query = query.bind(community_id.as_uuid());
-    query = query.bind(pubkey);
+    // One static statement: each flag says whether its column changes, so a
+    // `NULL` value (an empty string) can clear the column.
+    let query = sqlx::query(
+        "UPDATE users SET \
+         display_name = CASE WHEN $1 THEN $2::text ELSE display_name END, \
+         avatar_url = CASE WHEN $3 THEN $4::text ELSE avatar_url END, \
+         about = CASE WHEN $5 THEN $6::text ELSE about END, \
+         nip05_handle = CASE WHEN $7 THEN $8::text ELSE nip05_handle END \
+         WHERE community_id = $9 AND pubkey = $10",
+    )
+    .bind(display_name.is_some())
+    .bind(empty_to_none(display_name))
+    .bind(avatar_url.is_some())
+    .bind(empty_to_none(avatar_url))
+    .bind(about.is_some())
+    .bind(empty_to_none(about))
+    .bind(nip05_handle.is_some())
+    .bind(empty_to_none(nip05_handle))
+    .bind(community_id.as_uuid())
+    .bind(pubkey);
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community_id,
@@ -414,26 +394,40 @@ async fn set_agent_owner_with_operation(
         "agent owner user",
     )
     .await?;
-    // First mint wins: the locked read above saw no owner, and the lock keeps
-    // it that way until this transaction ends.
-    sqlx::query(
-        r#"UPDATE users SET agent_owner_pubkey = $1 WHERE community_id = $2 AND pubkey = $3 AND agent_owner_pubkey IS NULL"#,
+    let linked = write_agent_owner_in_transaction(&mut tx, agent_pubkey, owner_pubkey).await?;
+    tx.commit().await?;
+    Ok(linked)
+}
+
+/// Record an agent's first owner and its side effects under the admission lock.
+/// Callers validate the claim and ensure both users exist before writing.
+pub(super) async fn write_agent_owner_in_transaction(
+    tx: &mut CommunityTx,
+    agent_pubkey: &[u8],
+    owner_pubkey: &[u8],
+) -> Result<bool> {
+    let community = tx.community();
+    let updated = sqlx::query(
+        "UPDATE users SET agent_owner_pubkey = $3 \
+         WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NULL",
     )
-    .bind(owner_pubkey)
-    .bind(community_id.as_uuid())
+    .bind(community.as_uuid())
     .bind(agent_pubkey)
+    .bind(owner_pubkey)
     .execute(tx.conn())
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(false);
+    }
     crate::relay_invite::revoke_restricted_agent_invites(
         tx.conn(),
-        community_id,
+        community,
         agent_pubkey,
         owner_pubkey,
     )
     .await?;
-    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community_id, agent_pubkey)
-        .await?;
-    tx.commit().await?;
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community, agent_pubkey).await?;
     Ok(true)
 }
 
@@ -1141,5 +1135,81 @@ mod postgres_tests {
 
         assert_eq!(result.0, "owner_only");
         assert!(result.1.is_none(), "owner should be None when never set");
+    }
+    /// `update_user_profile` changes only the fields it is given, clears a
+    /// field given as an empty string, and stays inside its community.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn test_update_user_profile_sets_clears_and_keeps_fields() {
+        let db = setup_db().await;
+        let community = make_community(&db.pool).await;
+        let other = make_community(&db.pool).await;
+        let pk = random_pubkey();
+        for community in [community, other] {
+            ensure_user(&db.pool, community, &pk)
+                .await
+                .expect("ensure user");
+        }
+
+        update_user_profile(
+            &db.pool,
+            community,
+            &pk,
+            Some("Ada"),
+            Some("https://example.org/a.png"),
+            Some("about ada"),
+            Some("ada@example.org"),
+        )
+        .await
+        .expect("set every field");
+        let profile = get_user(&db.pool, community, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(profile.display_name.as_deref(), Some("Ada"));
+        assert_eq!(
+            profile.avatar_url.as_deref(),
+            Some("https://example.org/a.png")
+        );
+        assert_eq!(profile.about.as_deref(), Some("about ada"));
+        assert_eq!(profile.nip05_handle.as_deref(), Some("ada@example.org"));
+
+        // One field alone: the others keep their values.
+        update_user_profile(&db.pool, community, &pk, Some("Ada L"), None, None, None)
+            .await
+            .expect("set one field");
+        let profile = get_user(&db.pool, community, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(profile.display_name.as_deref(), Some("Ada L"));
+        assert_eq!(profile.about.as_deref(), Some("about ada"));
+        assert_eq!(profile.nip05_handle.as_deref(), Some("ada@example.org"));
+
+        // An empty string clears its column to NULL and only that column.
+        update_user_profile(&db.pool, community, &pk, None, Some(""), None, Some(""))
+            .await
+            .expect("clear two fields");
+        let profile = get_user(&db.pool, community, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(profile.display_name.as_deref(), Some("Ada L"));
+        assert_eq!(profile.avatar_url, None);
+        assert_eq!(profile.about.as_deref(), Some("about ada"));
+        assert_eq!(profile.nip05_handle, None);
+
+        // No field is a no-op.
+        update_user_profile(&db.pool, community, &pk, None, None, None, None)
+            .await
+            .expect("empty update");
+
+        // The same pubkey in another community is not touched.
+        let untouched = get_user(&db.pool, other, &pk)
+            .await
+            .expect("get user")
+            .expect("user exists");
+        assert_eq!(untouched.display_name, None);
+        assert_eq!(untouched.about, None);
     }
 }

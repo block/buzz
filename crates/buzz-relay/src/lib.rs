@@ -36,6 +36,8 @@ pub(crate) mod nip_fi_upgrade;
 pub mod api;
 /// WebSocket audio relay for huddle voice channels.
 pub mod audio;
+/// Data backfill registration, automatic start, execution, and readiness.
+pub mod backfill;
 /// Operator-tunable concurrency caps, re-read from feature flags at runtime.
 pub mod concurrency_limits;
 /// Relay configuration from environment variables.
@@ -49,8 +51,6 @@ pub mod conformance;
 pub mod connection;
 /// Relay error types.
 pub mod error;
-/// The feature-flag provider, chosen once at startup.
-pub mod feature_flags;
 /// WebSocket message handlers for NIP-01 client commands.
 pub mod handlers;
 /// Stateless HMAC-signed relay invite tokens (mint/verify).
@@ -79,6 +79,8 @@ pub mod nip_fi_resolver;
 pub mod nip_fi_store;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
+/// Parsers for env vars read outside `Config`.
+pub mod process_env;
 /// NIP-01 client/relay message parsing.
 pub mod protocol;
 /// Durable NIP-PL matcher and delivery worker.
@@ -87,6 +89,7 @@ pub mod push_runtime;
 pub mod readiness;
 /// Axum router construction.
 pub mod router;
+pub mod settings;
 /// Lets concurrent identical author lookups on `/query` share one read.
 mod shared_lookups;
 /// Per-key gates that let concurrent cache misses share one database read.
@@ -108,6 +111,8 @@ pub mod tenant;
 mod test_support;
 /// Relay-side tunnel session directory and routing.
 pub mod tunnel;
+/// The worker that fills the per-user mentions index from the outbox.
+pub mod user_mentions_index;
 /// Webhook secret generation and constant-time comparison.
 pub mod webhook_secret;
 /// Workflow action sink — relay-side implementation of [`buzz_workflow::ActionSink`].

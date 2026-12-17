@@ -81,6 +81,23 @@ pub fn build_test_attestation_with_auth_data(
     app_id: &str,
     change: impl FnOnce(&mut Vec<u8>),
 ) -> TestAttestation {
+    build(app_id, change, |_| challenge.as_bytes().to_vec())
+}
+
+/// Build a valid attestation over client data that names its own key, as an
+/// enrollment transcript does. `client_data` receives the base64 key ID.
+pub fn build_test_attestation_over(
+    app_id: &str,
+    client_data: impl FnOnce(&str) -> Vec<u8>,
+) -> TestAttestation {
+    build(app_id, |_| {}, client_data)
+}
+
+fn build(
+    app_id: &str,
+    change: impl FnOnce(&mut Vec<u8>),
+    client_data: impl FnOnce(&str) -> Vec<u8>,
+) -> TestAttestation {
     // Generate a P-256 device keypair via openssl, then import the scalar into
     // p256 for signing.
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
@@ -144,8 +161,8 @@ pub fn build_test_attestation_with_auth_data(
     ciborium::into_writer(&cose, &mut auth_data).unwrap();
     change(&mut auth_data);
 
-    // nonce = SHA256(authData || SHA256(challenge))
-    let client_data_hash: [u8; 32] = digest(&SHA256, challenge.as_bytes())
+    // nonce = SHA256(authData || SHA256(client data))
+    let client_data_hash: [u8; 32] = digest(&SHA256, &client_data(&key_id))
         .as_ref()
         .try_into()
         .unwrap();
@@ -400,6 +417,14 @@ pub fn test_root_der() -> Vec<u8> {
         .unwrap()
         .to_der()
         .unwrap()
+}
+
+/// The current Unix time, which generated leaves are valid at.
+pub fn now() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(elapsed.as_secs()).unwrap()
 }
 
 /// Run the same signed-certificate corpus against an alternative adapter.

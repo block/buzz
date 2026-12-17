@@ -12,14 +12,14 @@ use uuid::Uuid;
 use buzz_auth::Scope;
 use buzz_core::kind::{
     event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
-    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
-    KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
-    KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET,
-    KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE,
-    KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT,
-    KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED,
-    KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
+    is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_ROLE_GRANT,
+    KIND_AGENT_TURN_METRIC, KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST,
+    KIND_BOOKMARK_SET, KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER,
+    KIND_DM_HIDE, KIND_DM_OPEN, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET,
+    KIND_EVENT_REMINDER, KIND_FOLLOW_SET, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE,
+    KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST,
+    KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT,
+    KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
     KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED,
     KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT,
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
@@ -35,7 +35,7 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEAM_CATALOG, KIND_TEXT_NOTE,
     KIND_UNPIN_MESSAGE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -623,6 +623,9 @@ fn map_relay_admin_error(error: super::relay_admin::RelayAdminError) -> IngestEr
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ),
         RelayAdminError::Rejected(reason) => IngestError::Rejected(format!("invalid: {reason}")),
+        RelayAdminError::GrantWriteFailed => {
+            IngestError::Internal("error: failed to set grant".to_string())
+        }
         // Only the restriction lookup produces this arm.
         RelayAdminError::Internal(reason) => IngestError::ban(
             BanRefusal::Unavailable,
@@ -653,6 +656,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
+        | KIND_AGENT_ROLE_GRANT
         | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION => Ok(Scope::UsersWrite),
         // NIP-AM: agent turn metrics are agent-authored global events (encrypted to owner).
         KIND_AGENT_TURN_METRIC => Ok(Scope::MessagesWrite),
@@ -702,14 +706,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
             Ok(Scope::AdminChannels)
         }
         // NIP-43: relay membership admin commands (9030–9032) + Buzz
-        // workspace-profile command (9033).
-        k if k == RELAY_ADMIN_ADD_MEMBER
-            || k == RELAY_ADMIN_REMOVE_MEMBER
-            || k == RELAY_ADMIN_CHANGE_ROLE
-            || k == RELAY_ADMIN_SET_WORKSPACE_PROFILE =>
-        {
-            Ok(Scope::AdminUsers)
-        }
+        // community admin commands (9033, 9034).
+        k if is_relay_admin_kind(k) => Ok(Scope::AdminUsers),
         // NIP-IA: identity archive/unarchive requests (9035/9036).
         // Scope is intentionally UsersWrite, not AdminUsers: NIP-IA's self and
         // owner-of-agent paths are open to ordinary users (a user retiring their
@@ -761,6 +759,28 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_APPROVAL_GRANT | KIND_APPROVAL_DENY => Ok(Scope::MessagesWrite),
         _ => Err("restricted: unknown event kind"),
     }
+}
+
+/// Refuse an event whose `h` tag names the all-zero UUID.
+///
+/// The all-zero UUID is the relay's home id: the value stored for rows that
+/// belong to no channel. It is never a channel a client can name, so an `h`
+/// tag carrying it must not reach the store, where it would read back as a
+/// channel-less row.
+fn reject_home_id_h_tag(event: &Event) -> Result<(), IngestError> {
+    let names_home_id = event.tags.iter().any(|tag| {
+        tag.kind().to_string() == "h"
+            && tag
+                .content()
+                .and_then(|val| val.parse::<Uuid>().ok())
+                .is_some_and(|id| id.is_nil())
+    });
+    if names_home_id {
+        return Err(IngestError::Rejected(
+            "invalid: channel ID is reserved".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Extract a channel UUID from the `"h"` NIP-29 group tag.
@@ -888,6 +908,8 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | KIND_MANAGED_AGENT
             | KIND_PRIVATE_MANAGED_AGENT
             | KIND_TEAM_CATALOG
+            // NIP-OA role grants (30181): owner-signed, keyed by (owner, kind, d_tag).
+            | KIND_AGENT_ROLE_GRANT
             // NIP-34: git events use `a` tags (repo reference), not `h` tags (channel scope).
             // Parameterized replaceable kinds are keyed by (pubkey, kind, d_tag).
             | KIND_GIT_REPO_ANNOUNCEMENT
@@ -922,6 +944,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | RELAY_ADMIN_REMOVE_MEMBER
             | RELAY_ADMIN_CHANGE_ROLE
             | RELAY_ADMIN_SET_WORKSPACE_PROFILE
+            | RELAY_ADMIN_SET_GRANT
             | KIND_NIP43_LEAVE_REQUEST
             // NIP-IA: identity archive/unarchive requests drive relay-global
             // archive state (8002/8003/13535) and are audited as global request
@@ -976,28 +999,61 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
 /// Which channel-write rule an event must pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChannelWrite {
-    /// Content or channel state (messages, reactions, artifacts, canvas,
-    /// forum, pins, huddles, topic, edits, deletes). Members whose role may
-    /// post ([`buzz_db::channel::MemberRole::can_post`]), never guests; and
-    /// non-members only in an open channel with `join_role = member` and
-    /// `admin_adds` off.
+    /// What a [`buzz_db::channel::MemberRole::Writer`] may do: post a chat
+    /// message or a thread reply, react, and edit or delete its own events.
+    /// Members whose role may post ([`buzz_db::channel::MemberRole::can_post`]),
+    /// never guests; and non-members only in an open channel with
+    /// `join_role = member` and `admin_adds` off.
+    Chat,
+    /// Every other content or channel-state write (artifacts, canvas, forum,
+    /// pins, huddles, topic, typing, diffs and so on). Members whose role may
+    /// write in the channel
+    /// ([`buzz_db::channel::MemberRole::can_write_channel`]), never guests or
+    /// writers; and non-members only in an open channel with
+    /// `join_role = member` and `admin_adds` off.
     Post,
     /// Membership changes (put-user, remove-user, leave, Solo member role).
-    /// Members, or anyone in an open channel. The role table does not apply
-    /// here: a guest must still be able to leave, and `decide_put_user` owns
-    /// who may add whom.
+    /// Any active member, writer included, or anyone in an open channel. The
+    /// role table does not apply here: a guest or writer must still be able to
+    /// leave, and `decide_put_user` owns who may add whom.
     Membership,
 }
 
 impl ChannelWrite {
     /// The rule for an event kind that passes the generic channel gate.
+    ///
+    /// Only the kinds below are open to a writer. Every other kind needs a
+    /// poster with full channel authority, so a kind added later is denied to
+    /// writers until someone decides otherwise here. Deliberately not open to
+    /// writers: forum posts, comments and votes, message diffs, pins,
+    /// bookmarks, scheduled messages and reminders, typing indicators,
+    /// artifacts, canvas, and huddle events.
     pub(crate) fn for_kind(kind: u32) -> Self {
         match kind {
             KIND_NIP29_PUT_USER
             | KIND_NIP29_REMOVE_USER
             | KIND_NIP29_LEAVE_REQUEST
             | KIND_SOLO_MEMBER_ROLE => Self::Membership,
+            // Chat messages, thread replies (the same kinds), reactions, and
+            // edits and deletions (each validated as the author's own).
+            KIND_STREAM_MESSAGE
+            | KIND_STREAM_MESSAGE_V2
+            | KIND_STREAM_MESSAGE_EDIT
+            | KIND_REACTION
+            | KIND_DELETION
+            | KIND_NIP29_DELETE_EVENT => Self::Chat,
             _ => Self::Post,
+        }
+    }
+
+    /// The rule for an author editing or deleting its own event of `kind`.
+    /// A chat target needs a [`Self::Chat`] write; any other target needs the
+    /// authority to post it again ([`Self::Post`]), so a writer cannot edit a
+    /// forum post or delete an artifact revision it wrote as a member.
+    pub(crate) fn for_own_target_kind(kind: u32) -> Self {
+        match Self::for_kind(kind) {
+            Self::Chat => Self::Chat,
+            Self::Post | Self::Membership => Self::Post,
         }
     }
 }
@@ -1006,7 +1062,13 @@ const NOT_A_CHANNEL_MEMBER: &str = "restricted: not a channel member";
 const MEMBERS_ONLY_POSTING: &str = "restricted: only members can post in this channel";
 
 /// The channel write gate: member OR open-visibility channel, plus, for
-/// [`ChannelWrite::Post`], the role-table write rule ([`may_post`]).
+/// [`ChannelWrite::Chat`] and [`ChannelWrite::Post`], the role-table write rule
+/// ([`may_post`]).
+///
+/// Read and write authority differ here. `is_member_cached` is **read**
+/// authority and is false for a writer; a writer's write authority comes from
+/// its role row ([`may_post`]). `ChannelWrite::Membership` accepts any active
+/// member, so a writer can leave.
 ///
 /// `channel` is the request's already-fetched channel row, when the caller has
 /// one (E1 within-request threading; correctness ruling §4.8). Callers without
@@ -1051,27 +1113,79 @@ pub(crate) async fn check_channel_membership(
             Err(e) => return Err(IngestError::Internal(format!("error: database error: {e}"))),
         },
     };
-    if !is_member && channel.visibility != "open" {
-        return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
+    if write == ChannelWrite::Membership {
+        // Not a reader. An active writer is still a member for leaving.
+        if !is_member
+            && channel.visibility != "open"
+            && !is_active_writer(state, community_id, ch_id, pubkey_bytes)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+        {
+            return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
+        }
+        return Ok(());
     }
-    if write == ChannelWrite::Post
-        && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+    if !is_member && channel.visibility != "open" {
+        // A private channel admits a non-reader only as a writer, and only for
+        // what a writer may do.
+        if write != ChannelWrite::Chat
+            || !is_active_writer(state, community_id, ch_id, pubkey_bytes)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+        {
+            return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
+        }
+        return Ok(());
+    }
+    if !may_post(
+        state,
+        community_id,
+        ch_id,
+        pubkey_bytes,
+        channel,
+        is_member,
+        write,
+    )
+    .await
+    .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
     {
         return Err(IngestError::Rejected(MEMBERS_ONLY_POSTING.to_string()));
     }
     Ok(())
 }
 
+/// Whether `pubkey` holds an active `writer` row in the channel. This is the
+/// only way a non-reader gets write authority; a point read on the writer, so
+/// callers reach it only when the membership snapshot already said "not a
+/// reader" and the answer can change the outcome.
+async fn is_active_writer(
+    state: &AppState,
+    community_id: CommunityId,
+    ch_id: Uuid,
+    pubkey_bytes: &[u8],
+) -> Result<bool, buzz_db::DbError> {
+    let role = state
+        .db
+        .get_member_role(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
+        .await?;
+    Ok(role.as_deref() == Some(buzz_db::channel::MemberRole::Writer.as_str()))
+}
+
 /// The role-table write rule, for an actor that already passed the
-/// read/membership gate of `channel`.
+/// read/membership gate of `channel`. `write` is [`ChannelWrite::Chat`] or
+/// [`ChannelWrite::Post`].
 ///
 /// Roles mean the same thing in every channel: an active member may write
-/// when its role may post ([`buzz_db::channel::MemberRole::can_post`]), so a
-/// guest never may. A non-member may write only where joining would give a
-/// role that can write: an open channel with `join_role = member` and
-/// `admin_adds` off. An unknown stored `join_role` fails closed to `guest`.
+/// when its role may do so ([`buzz_db::channel::MemberRole::can_post`] for
+/// `Chat`, [`buzz_db::channel::MemberRole::can_write_channel`] for `Post`), so
+/// a guest never may, and a writer only for `Chat`. A non-member may write only
+/// where joining would give a role that can write: an open channel with
+/// `join_role = member` and `admin_adds` off, unless it holds a writer row,
+/// which keeps the writer rule even there. An unknown stored `join_role` fails
+/// closed to `guest`.
+///
+/// `is_member` is read authority (the membership snapshot), so it is false for
+/// a writer; a non-member that is not a writer takes the open-channel rule.
 pub(crate) async fn may_post(
     state: &AppState,
     community_id: CommunityId,
@@ -1079,26 +1193,39 @@ pub(crate) async fn may_post(
     pubkey_bytes: &[u8],
     channel: &buzz_db::channel::ChannelRecord,
     is_member: bool,
+    write: ChannelWrite,
 ) -> Result<bool, buzz_db::DbError> {
     if !is_member {
-        return Ok(non_member_may_post(
-            &channel.visibility,
-            &channel.join_role,
-            channel.admin_adds,
-        ));
+        let open_for_all =
+            non_member_may_post(&channel.visibility, &channel.join_role, channel.admin_adds);
+        if open_for_all && write == ChannelWrite::Chat {
+            // Allowed whether or not the actor is a writer: skip the read.
+            return Ok(true);
+        }
+        // A writer keeps the writer rule in an open channel. Only open
+        // channels reach here without a writer row being the sole way in.
+        if is_active_writer(state, community_id, ch_id, pubkey_bytes).await? {
+            return Ok(write == ChannelWrite::Chat);
+        }
+        return Ok(open_for_all);
     }
     let role = state
         .db
         .get_member_role(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
         .await?;
-    Ok(role_may_post(role.as_deref()))
+    Ok(role_may_post(role.as_deref(), write))
 }
 
 /// [`may_post`] for an active member whose stored role is `role`. A missing
 /// or unknown role cannot post.
-pub(crate) fn role_may_post(role: Option<&str>) -> bool {
+pub(crate) fn role_may_post(role: Option<&str>, write: ChannelWrite) -> bool {
     role.and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
-        .is_some_and(|r| r.can_post())
+        .is_some_and(|r| match write {
+            ChannelWrite::Chat => r.can_post(),
+            ChannelWrite::Post => r.can_write_channel(),
+            // Not a role-table rule: any active role may leave.
+            ChannelWrite::Membership => true,
+        })
 }
 
 /// [`may_post`] for a non-member: only an open channel whose `join_role`
@@ -1615,11 +1742,13 @@ async fn validate_edit_ownership(
     if author == actor {
         // Author editing their own message: re-gate on the channel write gate so that
         // a removed private-channel member cannot mutate old messages after access is revoked.
-        // A guest may not edit what they wrote before they became a guest.
+        // A guest may not edit what they wrote before they became a guest, nor
+        // a writer a non-chat event it wrote before it became a writer.
         if let Some(ch_id) = target_event.channel_id {
             // A refused write is denied exactly like a missing target;
             // database errors keep their own message.
-            check_channel_membership(community_id, state, ch_id, &actor, None, ChannelWrite::Post)
+            let write = ChannelWrite::for_own_target_kind(target_event.event.kind.as_u16().into());
+            check_channel_membership(community_id, state, ch_id, &actor, None, write)
                 .await
                 .map_err(|error| match error {
                     IngestError::Internal(msg) => msg,
@@ -2403,7 +2532,7 @@ pub(crate) fn validate_not_before(tag_value: &str) -> Result<u64, &'static str> 
 /// are present — `expiration` MUST be strictly after `not_before` (an
 /// `expiration <= not_before` window would expire the reminder before it ever
 /// became due).
-fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
+fn validate_event_reminder(event: &Event, max_delta: u64) -> Result<(), &'static str> {
     let mut not_before: Option<u64> = None;
     let mut expiration: Option<&str> = None;
     let mut d_count = 0u8;
@@ -2450,10 +2579,6 @@ fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
     if let Some(nb) = not_before {
         // Reject reminders scheduled beyond the configured horizon. The same
         // SPROUT_MAX_NOT_BEFORE_DELTA env var is advertised in NIP-11.
-        let max_delta: u64 = std::env::var("SPROUT_MAX_NOT_BEFORE_DELTA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(31_536_000); // 1 year default
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2472,6 +2597,20 @@ fn validate_event_reminder(event: &Event) -> Result<(), &'static str> {
     }
 
     Ok(())
+}
+
+/// The bytes an author chose for an event: its content plus every tag
+/// string. The fixed-size envelope (id, pubkey, signature, kind and
+/// timestamp) is left out, so the value tracks what a client or integration
+/// can grow.
+fn event_payload_bytes(event: &Event) -> usize {
+    event.content.len()
+        + event
+            .tags
+            .iter()
+            .flat_map(|tag| tag.as_slice())
+            .map(String::len)
+            .sum::<usize>()
 }
 
 /// Resolve the `author_type` metric label (`"agent"` / `"human"`) for an
@@ -2508,6 +2647,7 @@ async fn author_type_label(
 /// signalled during a write-block), the moderation commands that lift a
 /// restriction, and schedule instructions (a timeout must not stop a cancel;
 /// the message inside an active instruction meets this gate as a message).
+/// Kind 30181 retirements are exempted by the event-specific ingest check.
 /// Bans exempt nothing.
 fn allowed_while_timed_out(kind: u32) -> bool {
     matches!(
@@ -2521,7 +2661,7 @@ fn allowed_while_timed_out(kind: u32) -> bool {
 
 /// The write-path verdict for a restriction snapshot, or `None` to admit.
 fn write_restriction_denial(
-    kind: u32,
+    allowed_during_timeout: bool,
     restriction: &buzz_db::moderation::RestrictionState,
     now: chrono::DateTime<Utc>,
 ) -> Option<IngestError> {
@@ -2532,12 +2672,9 @@ fn write_restriction_denial(
         ));
     }
     match restriction.muted_until {
-        Some(until) if until > now && !allowed_while_timed_out(kind) => {
-            Some(IngestError::AuthFailed(format!(
-                "restricted: you are timed out until {}",
-                until.timestamp()
-            )))
-        }
+        Some(until) if until > now && !allowed_during_timeout => Some(IngestError::AuthFailed(
+            format!("restricted: you are timed out until {}", until.timestamp()),
+        )),
         _ => None,
     }
 }
@@ -2563,6 +2700,15 @@ pub(crate) async fn enforce_write_restriction(
     kind: u32,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), IngestError> {
+    enforce_write_restriction_for_action(state, tenant, pubkey, allowed_while_timed_out(kind)).await
+}
+
+async fn enforce_write_restriction_for_action(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &nostr::PublicKey,
+    allowed_during_timeout: bool,
+) -> Result<(), IngestError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_write_ban_check(tenant.community()).await;
     let restriction = state
@@ -2576,11 +2722,11 @@ pub(crate) async fn enforce_write_restriction(
                 )),
             )
         })?;
-    write_restriction_denial(kind, &restriction, Utc::now()).map_or(Ok(()), Err)
+    write_restriction_denial(allowed_during_timeout, &restriction, Utc::now()).map_or(Ok(()), Err)
 }
 
-/// Admission metadata carried from the WS session or HTTP request into NIP-SL
-/// deferred-action acceptance (NIP-SL §Acceptance checks, NIP-FI §Deferred actions).
+/// Admission metadata carried from the WS session or HTTP request into
+/// deferred-action acceptance (NIP-FI §Deferred actions).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeferredActionAdmission {
     /// Verified NIP-FI assertion and durable-storage admission instant, if
@@ -2627,6 +2773,30 @@ impl DeferredNipFi {
             owner: assertion.owner().map(|pk| pk.to_bytes()),
         }
     }
+
+    pub(super) fn admission_context(
+        &self,
+        fallback_owner: Option<[u8; 32]>,
+    ) -> Result<buzz_db::scheduled_send::NipFiAdmissionContext<'_>, IngestError> {
+        use buzz_db::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let admission = if let Some((secs, nanos)) = self.admitted_at_storage {
+            NipFiAdmissionTime::Exact(secs, nanos)
+        } else if let Some(admitted_at_mono) = self.admitted_at_mono {
+            NipFiAdmissionTime::Monotonic(admitted_at_mono)
+        } else {
+            return Err(IngestError::Internal(
+                "error: missing NIP-FI admission instant".into(),
+            ));
+        };
+        Ok(NipFiAdmissionContext {
+            issuer: &self.issuer,
+            iat_secs: self.iat_secs,
+            iat_nanos: self.iat_nanos,
+            admission,
+            admission_owner: self.owner.or(fallback_owner),
+        })
+    }
 }
 
 /// Ingest a signed Nostr event through the full validation pipeline.
@@ -2665,6 +2835,7 @@ pub(crate) async fn ingest_event_with_deferred_admission(
     // counter below is emitted at this shared seam so WebSocket and HTTP
     // transports are counted identically.
     let kind_label = super::event::bounded_kind_label(event_kind_u32(&event));
+    let payload_bytes = event_payload_bytes(&event);
     // Classify the authenticated principal, not the event envelope signer:
     // NIP-59 gift wraps deliberately use an unrelated ephemeral pubkey.
     let author_pubkey_bytes = auth.principal_pubkey_bytes();
@@ -2694,6 +2865,12 @@ pub(crate) async fn ingest_event_with_deferred_admission(
     if let Ok(r) = &result {
         if r.accepted {
             let author_type = author_type_label(state, tenant, author_pubkey_bytes).await;
+            metrics::histogram!(
+                "buzz_event_payload_bytes",
+                "kind" => kind_label.clone(),
+                "author_type" => author_type
+            )
+            .record(payload_bytes as f64);
             metrics::counter!(
                 "buzz_events_stored_total",
                 "kind" => kind_label,
@@ -2843,6 +3020,9 @@ struct ChannelCreateRequest {
     labels: Vec<String>,
     unlisted: bool,
     admin_adds: bool,
+    /// The handle the kind:9007 named; a group without one gets its default.
+    handle: Option<String>,
+    mentionable: bool,
     members: Vec<Vec<u8>>,
 }
 
@@ -2936,6 +3116,10 @@ async fn ingest_event_in_mode(
     if buzz_core::kind::is_relay_only_kind(kind_u32) {
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
+
+    // Before any store read or write: the all-zero id marks channel-less rows,
+    // so a client may not name it as a channel.
+    reject_home_id_h_tag(&event)?;
 
     // Scheduled inner messages were already verified by `open_scheduled_message`;
     // skip a second Schnorr verification on the check and release paths.
@@ -3067,7 +3251,10 @@ async fn ingest_event_in_mode(
 
     // Ban / timeout write-block. Runs before every kind-specific branch below
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
-    enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
+    let allowed_during_timeout = allowed_while_timed_out(kind_u32)
+        || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
+    enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
+        .await?;
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
@@ -3672,8 +3859,13 @@ async fn ingest_event_in_mode(
     }
 
     if kind_u32 == KIND_EVENT_REMINDER {
-        validate_event_reminder(&event)
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        validate_event_reminder(
+            &event,
+            state
+                .feature_flags
+                .startup(&crate::settings::MAX_NOT_BEFORE_DELTA),
+        )
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     if kind_u32 == KIND_PERSONA {
@@ -3740,6 +3932,12 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let mention = super::groups::mention_settings(
+            channel_type.as_str(),
+            &event,
+            state.config.mentionable_groups,
+        )
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         // Checked after the shape checks above, so each of those keeps its
         // own reason. Only creation is gated; existing groups keep every rule.
         if channel_type == buzz_db::channel::ChannelType::Group && !state.config.groups_enabled {
@@ -3750,11 +3948,6 @@ async fn ingest_event_in_mode(
         }
 
         if let Some(client_uuid) = channel_id {
-            if migration_write && client_uuid.is_nil() {
-                return Err(IngestError::Rejected(
-                    "invalid: channel ID is reserved".into(),
-                ));
-            }
             let members = super::side_effects::initial_members(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
             channel_create = Some(ChannelCreateRequest {
@@ -3773,6 +3966,8 @@ async fn ingest_event_in_mode(
                 labels,
                 unlisted,
                 admin_adds,
+                handle: mention.handle,
+                mentionable: mention.mentionable.unwrap_or(false),
                 members,
             });
         } else {
@@ -3805,9 +4000,10 @@ async fn ingest_event_in_mode(
             }
         }
         // With `admin_adds` on, only a non-member's join is refused: an
-        // active member's join changes nothing and succeeds. A group refuses
-        // every join: a member's would change nothing but still be stored in
-        // the open group, where anyone who names it reads it.
+        // active member's join changes nothing and succeeds. A group with
+        // `admin_adds` on refuses every join: a member's would change nothing
+        // but still be stored in the open group, where anyone who names it
+        // reads it. With it off, a group follows the channel rules.
         if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
             if ch.admin_adds
                 && (super::groups::is_group(&ch.channel_type)
@@ -3819,6 +4015,23 @@ async fn ingest_event_in_mode(
                 return Err(IngestError::Rejected(
                     "restricted: only owners and admins can add people to this channel".into(),
                 ));
+            }
+            // A group's members are people, so its join gets the same check
+            // as a kind:9000 (`put_error`).
+            if super::groups::is_group(&ch.channel_type) {
+                let refusal = super::groups::require_person_joining(
+                    state,
+                    tenant.community(),
+                    &event.pubkey.to_bytes(),
+                )
+                .await
+                .map_err(|e| {
+                    warn!(error = %e, "group join people check failed");
+                    IngestError::Internal("error: membership lookup failed".into())
+                })?;
+                if let Some(error) = refusal {
+                    return Err(IngestError::Rejected(format!("invalid: {error}")));
+                }
             }
         }
     }
@@ -4145,6 +4358,8 @@ async fn ingest_event_in_mode(
             labels: &create.labels,
             unlisted: create.unlisted,
             admin_adds: create.admin_adds,
+            handle: create.handle.as_deref(),
+            mentionable: create.mentionable,
             members: &create.members,
         };
         match state
@@ -4156,7 +4371,9 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_)
+                | buzz_db::DbError::GroupNameTaken(_)
+                | buzz_db::DbError::GroupHandleTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 // A setting the create may not have (for example
@@ -4233,6 +4450,9 @@ async fn ingest_event_in_mode(
         })?;
         message = ok_message;
         (stored, inserted)
+    } else if kind_u32 == KIND_AGENT_ROLE_GRANT {
+        let nip_fi = deferred.and_then(|admission| admission.nip_fi.as_ref());
+        super::agent_grant::persist(tenant, state, &event, nip_fi).await?
     } else if kind_u32 == KIND_SOLO_MEMBER_ROLE {
         super::solo_member_role::persist(tenant, state, &event).await?
     } else if pin_command {
@@ -4263,7 +4483,8 @@ async fn ingest_event_in_mode(
                 }
                 Some(
                     taken @ (buzz_db::DbError::ChannelNameTaken(_)
-                    | buzz_db::DbError::GroupNameTaken(_)),
+                    | buzz_db::DbError::GroupNameTaken(_)
+                    | buzz_db::DbError::GroupHandleTaken(_)),
                 ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
@@ -4553,6 +4774,118 @@ async fn ingest_event_in_mode(
         accepted: true,
         message,
     })
+}
+
+#[cfg(test)]
+mod writer_write_rule_tests {
+    use super::*;
+    use buzz_core::kind::{
+        KIND_CANVAS, KIND_CHANNEL_PINS, KIND_FORUM_COMMENT, KIND_FORUM_POST,
+        KIND_NIP29_DELETE_EVENT, KIND_NIP29_EDIT_METADATA, KIND_NIP29_PUT_USER, KIND_REACTION,
+        KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF, KIND_STREAM_MESSAGE_EDIT,
+        KIND_STREAM_MESSAGE_PINNED, KIND_STREAM_MESSAGE_V2, KIND_TYPING_INDICATOR,
+        KIND_WORKFLOW_DEF,
+    };
+
+    /// A writer may write chat only. A kind that is not listed needs full
+    /// channel authority, so a kind added later is denied to writers until
+    /// someone lists it here.
+    ///
+    /// Mutation: add a kind to the `Chat` arm of `ChannelWrite::for_kind`
+    /// that is not chat (or default the `_` arm to `Chat`) and this fails.
+    #[test]
+    fn only_chat_kinds_are_open_to_a_writer() {
+        let writer = Some("writer");
+        for kind in [
+            KIND_STREAM_MESSAGE,
+            KIND_STREAM_MESSAGE_V2,
+            KIND_STREAM_MESSAGE_EDIT,
+            KIND_REACTION,
+            KIND_DELETION,
+            KIND_NIP29_DELETE_EVENT,
+        ] {
+            assert_eq!(ChannelWrite::for_kind(kind), ChannelWrite::Chat, "{kind}");
+            assert!(
+                role_may_post(writer, ChannelWrite::for_kind(kind)),
+                "{kind}"
+            );
+        }
+        for kind in [
+            KIND_FORUM_POST,
+            KIND_FORUM_COMMENT,
+            KIND_STREAM_MESSAGE_DIFF,
+            KIND_STREAM_MESSAGE_PINNED,
+            KIND_CHANNEL_PINS,
+            KIND_CANVAS,
+            KIND_WORKFLOW_DEF,
+            KIND_TYPING_INDICATOR,
+            KIND_NIP29_EDIT_METADATA,
+            45010,
+            48101,
+            9999,
+        ] {
+            assert_eq!(ChannelWrite::for_kind(kind), ChannelWrite::Post, "{kind}");
+            assert!(
+                !role_may_post(writer, ChannelWrite::for_kind(kind)),
+                "a writer must not write kind {kind}"
+            );
+        }
+        // Membership commands are decided by their own rules; any active role
+        // may leave.
+        assert_eq!(
+            ChannelWrite::for_kind(KIND_NIP29_PUT_USER),
+            ChannelWrite::Membership
+        );
+        assert!(role_may_post(writer, ChannelWrite::Membership));
+        // Editing or deleting its own event: chat targets only.
+        for kind in [KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_V2, KIND_REACTION] {
+            assert_eq!(ChannelWrite::for_own_target_kind(kind), ChannelWrite::Chat);
+        }
+        for kind in [
+            KIND_FORUM_POST,
+            KIND_FORUM_COMMENT,
+            45010,
+            KIND_NIP29_PUT_USER,
+        ] {
+            assert_eq!(
+                ChannelWrite::for_own_target_kind(kind),
+                ChannelWrite::Post,
+                "{kind}"
+            );
+            assert!(!role_may_post(
+                writer,
+                ChannelWrite::for_own_target_kind(kind)
+            ));
+        }
+    }
+
+    /// Every other role keeps what it had: a guest never writes, and a member,
+    /// bot, admin or owner writes everything.
+    #[test]
+    fn role_table_for_each_write_class() {
+        for (role, chat, post) in [
+            ("owner", true, true),
+            ("admin", true, true),
+            ("member", true, true),
+            ("bot", true, true),
+            ("guest", false, false),
+            ("writer", true, false),
+            ("superuser", false, false),
+        ] {
+            assert_eq!(
+                role_may_post(Some(role), ChannelWrite::Chat),
+                chat,
+                "{role} chat"
+            );
+            assert_eq!(
+                role_may_post(Some(role), ChannelWrite::Post),
+                post,
+                "{role} post"
+            );
+        }
+        assert!(!role_may_post(None, ChannelWrite::Chat));
+        assert!(!role_may_post(None, ChannelWrite::Post));
+    }
 }
 
 #[cfg(test)]
@@ -5076,6 +5409,7 @@ mod postgres_tests {
                 mode: buzz_search::SearchMode::Prefix,
                 sort: buzz_search::SearchSort::Relevance,
                 from: None,
+                has: Vec::new(),
             };
             async move { service.search(&query).await.expect("search").hits.len() }
         };
@@ -6238,7 +6572,9 @@ mod postgres_tests {
     #[test]
     fn reminder_accepts_single_valid_not_before() {
         let ev = make_reminder(&[&["d", "abc"], &["not_before", "1717000000"]]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6248,14 +6584,18 @@ mod postgres_tests {
             &["not_before", "1717000000"],
             &["expiration", "1717000001"],
         ]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
     fn reminder_accepts_missing_not_before() {
         // Terminal states (done/cancelled) and bookmarks omit not_before
         let ev = make_reminder(&[&["d", "abc"]]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6264,7 +6604,7 @@ mod postgres_tests {
         let far_future = (chrono::Utc::now().timestamp() as u64) + 63_072_000; // ~2 years
         let ev = make_reminder(&[&["d", "abc"], &["not_before", &far_future.to_string()]]);
         assert_eq!(
-            validate_event_reminder(&ev),
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
             Err("not_before too far in future")
         );
     }
@@ -6276,13 +6616,19 @@ mod postgres_tests {
             &["not_before", "1717000000"],
             &["not_before", "1717000005"],
         ]);
-        assert_eq!(validate_event_reminder(&ev), Err("malformed not_before"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("malformed not_before")
+        );
     }
 
     #[test]
     fn reminder_rejects_malformed_not_before() {
         let ev = make_reminder(&[&["d", "abc"], &["not_before", "007"]]);
-        assert_eq!(validate_event_reminder(&ev), Err("malformed not_before"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("malformed not_before")
+        );
     }
 
     #[test]
@@ -6293,7 +6639,7 @@ mod postgres_tests {
             &["expiration", "1717000000"],
         ]);
         assert_eq!(
-            validate_event_reminder(&ev),
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
             Err("expiration before not_before")
         );
     }
@@ -6306,7 +6652,7 @@ mod postgres_tests {
             &["expiration", "1716000000"],
         ]);
         assert_eq!(
-            validate_event_reminder(&ev),
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
             Err("expiration before not_before")
         );
     }
@@ -6321,7 +6667,9 @@ mod postgres_tests {
             &["not_before", "1717000000"],
             &["expiration", "notanumber"],
         ]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6336,7 +6684,9 @@ mod postgres_tests {
         // A terminal/bookmark with expiration but no not_before is valid —
         // no ordering check applies when not_before is absent.
         let ev = make_reminder(&[&["d", "abc"], &["expiration", "1777542730"]]);
-        assert!(validate_event_reminder(&ev).is_ok());
+        assert!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)).is_ok()
+        );
     }
 
     #[test]
@@ -6346,7 +6696,10 @@ mod postgres_tests {
             "ciphertext",
             &[&["not_before", "1717000000"]],
         );
-        assert_eq!(validate_event_reminder(&ev), Err("missing d tag"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("missing d tag")
+        );
     }
 
     #[test]
@@ -6356,7 +6709,10 @@ mod postgres_tests {
             "ciphertext",
             &[&["d", ""], &["not_before", "1717000000"]],
         );
-        assert_eq!(validate_event_reminder(&ev), Err("empty d tag"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("empty d tag")
+        );
     }
 
     #[test]
@@ -6366,7 +6722,10 @@ mod postgres_tests {
             "ciphertext",
             &[&["d", "abc"], &["d", "def"], &["not_before", "1717000000"]],
         );
-        assert_eq!(validate_event_reminder(&ev), Err("duplicate d tag"));
+        assert_eq!(
+            validate_event_reminder(&ev, crate::process_env::max_not_before_delta(None)),
+            Err("duplicate d tag")
+        );
     }
 
     fn make_persona(tags: &[&[&str]]) -> Event {
@@ -7421,7 +7780,7 @@ mod postgres_tests {
         config.require_relay_membership = false;
 
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth_svc = buzz_auth::AuthService::new(config.auth.clone());
+        let auth_svc = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -7704,7 +8063,7 @@ mod postgres_tests {
         config.require_relay_membership = false;
 
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth_svc = buzz_auth::AuthService::new(config.auth.clone());
+        let auth_svc = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),

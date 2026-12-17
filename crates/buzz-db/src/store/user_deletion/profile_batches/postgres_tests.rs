@@ -195,6 +195,8 @@ async fn preview_delete_retry_preserve_other_identities_and_communities() {
             "nip_fi_profile_heads",
             "archived_identities",
             "event_mentions",
+            // Removing a mention row queues the cleanup of its index row.
+            "outbox",
         ]
         .contains(&table.as_str())
             && !table.starts_with("events_")
@@ -254,6 +256,73 @@ async fn preview_delete_retry_preserve_other_identities_and_communities() {
         .unwrap();
     assert_eq!(second.items, 0);
     assert_eq!(after, export(&f.pool).await);
+}
+
+/// Profile cleanup deletes the subject's `event_mentions` rows in a
+/// community-keyed transaction. The subject's `user_mentions` row is not
+/// deleted there: the transaction queues an item that names the subject, and
+/// the indexer removes the row in the subject's own transaction.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_cleanup_queues_removal_of_the_subjects_index_row() {
+    let f = Fixture::new().await;
+    crate::user_mentions::activate(&f.pool).await.unwrap();
+    f.profiles().await;
+    let subject = f.human.public_key().to_hex();
+    let event: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id=$1 AND kind=30382")
+            .bind(f.community)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO user_mentions(community_id,pubkey_hex,event_id,event_created_at,channel_id,event_kind) VALUES($1,$2,$3,now(),$4,30382)")
+        .bind(f.community).bind(&subject).bind(&event).bind(crate::HOME_CHANNEL_ID)
+        .execute(&f.pool).await.unwrap();
+    let rows = |pool: PgPool| {
+        let subject = subject.clone();
+        let community = f.community;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM user_mentions WHERE community_id=$1 AND pubkey_hex=$2",
+            )
+            .bind(community)
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    f.store
+        .run_profile_batches(
+            &f.options(2),
+            true,
+            Some(&f.relay.secret_key().to_secret_hex()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(f.pool.clone()).await,
+        1,
+        "the community-keyed transaction deletes no user row"
+    );
+    let db = crate::Db::from_pool(f.pool.clone());
+    let items = db
+        .outbox_store()
+        .claim_due(
+            &crate::Scope::Home(buzz_core::CommunityId::from_uuid(f.community)),
+            &[crate::user_mentions::OUTBOX_KIND],
+            100,
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].payload["recipients"], json!([subject]));
+    db.user_mention_indexer().apply(&items[0]).await.unwrap();
+    assert_eq!(rows(f.pool.clone()).await, 0);
 }
 
 #[tokio::test]
@@ -523,6 +592,8 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
                 labels: &[],
                 unlisted: false,
                 admin_adds: false,
+                handle: Default::default(),
+                mentionable: false,
                 members: std::slice::from_ref(&other_bytes),
             },
             &create,
@@ -1222,4 +1293,173 @@ async fn historical_archive_request_replacement_blocks_after_unarchive() {
 #[ignore = "requires Postgres"]
 async fn historical_archive_delta_replacement_blocks_after_unarchive() {
     historical_replacement_blocks_cleanup_after_unarchive(8002).await;
+}
+
+/// A profile row that stores the home id is channel-less, so profile
+/// cleanup runs instead of asking for content cleanup first.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn home_id_profiles_are_channel_less() {
+    let f = Fixture::new().await;
+    f.profiles().await;
+    sqlx::query("UPDATE events SET channel_id = $2 WHERE community_id = $1 AND channel_id IS NULL")
+        .bind(f.community)
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let summary = f
+        .store
+        .run_profile_batches(&f.options(2), false, None, &mut Vec::new())
+        .await
+        .expect("home-id profiles are channel-less");
+    assert!(summary.items > 2);
+}
+
+/// The account phase clears a survivor's replacement without republishing the
+/// snapshot, which can still name the target as that replacement (`p[2]`)
+/// while the target itself is not archived. Cleanup must rebuild it rather
+/// than report completion. RED-on-revert: drop the `p[2]` selector, and the
+/// old snapshot survives.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn snapshot_naming_a_target_only_as_replacement_is_rebuilt() {
+    use crate::user_deletion::{account_batches::AccountBatchOptions, ExecutionMode};
+    let f = Fixture::new().await;
+    f.profiles().await;
+    let target = f.human.public_key().to_hex();
+    let survivor = f.other.public_key().to_hex();
+    sqlx::query("DELETE FROM archived_identities WHERE community_id=$1 AND pubkey=$2")
+        .bind(f.community)
+        .bind(&target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE archived_identities SET replaced_by=$3 WHERE community_id=$1 AND pubkey=$2",
+    )
+    .bind(f.community)
+    .bind(&survivor)
+    .bind(&target)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM events WHERE community_id=$1 AND kind=13535")
+        .bind(f.community)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.event(
+        f.community,
+        &f.relay,
+        13535,
+        vec![
+            vec!["-".into()],
+            vec!["p".into(), survivor.clone(), target.clone()],
+        ],
+        "",
+    )
+    .await;
+    // The documented order: the account phase runs first and clears the
+    // survivor's replacement.
+    f.store
+        .run_account_batches(
+            &AccountBatchOptions {
+                community: f.community,
+                pubkey: target.clone(),
+                batch_size: 2,
+                max_items: 1000,
+            },
+            ExecutionMode::Delete,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let cleared: Option<String> = sqlx::query_scalar(
+        "SELECT replaced_by FROM archived_identities WHERE community_id=$1 AND pubkey=$2",
+    )
+    .bind(f.community)
+    .bind(&survivor)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(cleared, None);
+    let summary = f
+        .store
+        .run_profile_batches(
+            &f.options(2),
+            true,
+            Some(&f.relay.secret_key().to_secret_hex()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.record, "delete_complete");
+    let tags: Value =
+        sqlx::query_scalar("SELECT tags FROM events WHERE community_id=$1 AND kind=13535")
+            .bind(f.community)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(tags, json!([["-"], ["p", survivor]]));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn rebuilt_snapshot_keeps_a_survivor_replacement_and_never_names_a_target() {
+    let f = Fixture::new().await;
+    f.profiles().await;
+    let replacement = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "UPDATE archived_identities SET replaced_by=$3 WHERE community_id=$1 AND pubkey=$2",
+    )
+    .bind(f.community)
+    .bind(f.other.public_key().to_hex())
+    .bind(&replacement)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.store
+        .run_profile_batches(
+            &f.options(2),
+            true,
+            Some(&f.relay.secret_key().to_secret_hex()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    let tags: Value =
+        sqlx::query_scalar("SELECT tags FROM events WHERE community_id=$1 AND kind=13535")
+            .bind(f.community)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        tags,
+        json!([["-"], ["p", f.other.public_key().to_hex(), replacement]])
+    );
+
+    let f = Fixture::new().await;
+    f.profiles().await;
+    sqlx::query(
+        "UPDATE archived_identities SET replaced_by=$3 WHERE community_id=$1 AND pubkey=$2",
+    )
+    .bind(f.community)
+    .bind(f.other.public_key().to_hex())
+    .bind(f.human.public_key().to_hex())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let before = export(&f.pool).await;
+    let error = f
+        .store
+        .run_profile_batches(&f.options(2), false, None, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("names a target"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(before, export(&f.pool).await);
 }

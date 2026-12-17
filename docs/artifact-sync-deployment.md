@@ -9,9 +9,9 @@ incremental reads.
 Migration `0077` adds columns with constant defaults, then changes the defaults
 for future inserts. It does not rewrite existing rows or run a backfill.
 Old rows remain at the epoch timestamp. An initial read includes them.
-New application writers stamp every head change, grant, rejoin, removal,
-redaction, and move source. Changes to channel listing also require recovery. Old application updates do not maintain all these
-stamps, so mixed-version serving cannot advertise incremental correctness.
+New relay writers stamp head changes, grants, rejoins, removals, redactions,
+move sources, and channel access changes. Older relays do not record all
+these changes.
 
 Relay startup migration and `buzz-admin migrate` build the indexes below
 themselves within the migrations' budgets. A deployment too large for those
@@ -61,11 +61,33 @@ After all index builds succeed, run `buzz-admin migrate` with the target
 then verifies and records `0078`. Direct SQL application does not record the
 migration ledger.
 
+### Channel access loss
+
+Apply `20261212165831_channel_artifact_access_loss.sql` before the new relay
+starts. It adds nullable fields and leaves existing rows as they are.
+Migration `20261212165857_index_channel_artifact_access_loss.sql` builds and
+verifies the index. For an out-of-band deployment with a large channel table,
+run the migration's `CREATE INDEX` statement with `CONCURRENTLY` after adding
+the fields, then apply the index migration to verify it.
+
 ## Serving fleet
 
 All instances must use the same configured relay signing key, because that key
 authenticates the progress tokens. NIP-11 advertises `artifacts.incremental`.
 Every serving writer must maintain the modification timestamps.
+
+Follow the [NIP-AR cutover rules](nips/NIP-AR.md#access-recovery-and-bounds).
+If a community might have missed settings losses, advance its
+`artifact_policy_modified_at` once after cutover. This makes its clients
+revalidate saved IDs. Use the verified community UUID as `community_id`:
+
+```sql
+UPDATE communities
+SET artifact_policy_modified_at = clock_timestamp()
+WHERE id = :'community_id'::uuid
+  AND deletion_state = 'active'
+  AND deleted_at IS NULL;
+```
 
 The 120-second stamp-to-visibility bound remains an operating assumption.
 Runtime measurements are tracked separately.

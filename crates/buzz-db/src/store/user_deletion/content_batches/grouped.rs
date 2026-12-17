@@ -97,6 +97,12 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
     for table in tables(batch)? {
         let pred = predicate(table)?;
         let active = active(table);
+        // `FOR UPDATE`, never a weaker lock: it must conflict with the
+        // `FOR KEY SHARE` that reply and reaction writers take on the event
+        // they name (`reference_check::lock_event`), so a writer in flight
+        // finishes before this batch rechecks for references, and a later one
+        // finds the event gone. The lock order matches theirs: side rows,
+        // reactions among them, sort before events (`tables`).
         let query = format!(
             "SELECT w.fingerprint=md5(to_jsonb(t)::text) AND NOT({active})
             FROM {table} t JOIN content_batch_work w ON w.table_name=$2 AND {pred}
@@ -120,19 +126,46 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
         } else if matches!(table, "workflow_runs" | "workflow_approvals") {
             workflows::scrub(tx, number, table, expected).await?;
         } else {
+            let mentions = table == "event_mentions";
+            let returning = if mentions {
+                " RETURNING t.event_id, t.event_created_at, t.channel_id, t.pubkey_hex"
+            } else {
+                ""
+            };
             let query = format!(
                 "DELETE FROM {table} t USING content_batch_work w
                 WHERE t.community_id=$1 AND w.table_name=$2 AND w.batch=$3 AND {pred}
-                  AND w.action='would_delete'"
+                  AND w.action='would_delete'{returning}"
             );
-            // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
-            let affected = sqlx::query(sqlx::AssertSqlSafe(query))
-                .bind(community)
-                .bind(table)
-                .bind(number)
-                .execute(tx.conn())
-                .await?
-                .rows_affected();
+            let affected = if mentions {
+                // The mentioned users' index rows are not deleted here: that
+                // is another key. Queue the cleanup, carrying who each event
+                // mentioned, in this transaction.
+                // scope-lint: manual: deletes from event_mentions WHERE t.community_id=$1; content_batch_work is not a tenant table
+                let rows: Vec<crate::user_mentions::MentionRow> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(query))
+                        .bind(community)
+                        .bind(table)
+                        .bind(number)
+                        .fetch_all(tx.conn())
+                        .await?;
+                let affected = rows.len() as u64;
+                crate::user_mentions::stage_removed(
+                    tx,
+                    &crate::user_mentions::removed_from_rows(rows),
+                )
+                .await?;
+                affected
+            } else {
+                // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
+                sqlx::query(sqlx::AssertSqlSafe(query))
+                    .bind(community)
+                    .bind(table)
+                    .bind(number)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected()
+            };
             if affected as usize != expected {
                 return Err(invalid(
                     "planned rows missing or unsupported action; current batch rolled back",
@@ -182,6 +215,9 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
+    // The events are locked `FOR UPDATE` (see `execute`), and this is a later
+    // statement under READ COMMITTED: it sees every reply or reaction that
+    // committed while that lock waited for its writer.
     let referenced: bool = sqlx::query_scalar(include_str!("recheck.sql"))
         .bind(community)
         .bind(number)
@@ -231,6 +267,22 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
         // A pin command's `e` tag names its target, not an ancestor to keep.
         .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
         .execute(tx.conn()).await?;
+    erase_event_metadata(tx, number).await?;
+    sqlx::query(
+        "DELETE FROM events e USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
+          AND e.community_id=$1 AND e.id=decode(w.row_key->>'id','hex')
+          AND e.created_at=(w.row_key->>'created_at')::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
+    let community = *tx.community().as_uuid();
     sqlx::query(
         "DELETE FROM thread_metadata tm USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
@@ -242,10 +294,9 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     .execute(tx.conn())
     .await?;
     sqlx::query(
-        "DELETE FROM events e USING content_batch_work w
-        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
-          AND e.community_id=$1 AND e.id=decode(w.row_key->>'id','hex')
-          AND e.created_at=(w.row_key->>'created_at')::timestamptz",
+        "DELETE FROM agent_grant_admissions a USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND a.community_id=$1 AND a.event_id=decode(w.row_key->>'id','hex')",
     )
     .bind(community)
     .bind(number)
@@ -275,7 +326,8 @@ async fn forget_activity_previews(
                 AND e.created_at = (w.row_key->>'created_at')::timestamptz
             WHERE w.table_name = 'events' AND w.batch = $2
                 AND w.action IN ('would_delete','would_scrub')
-                AND e.channel_id IS NOT NULL) gone
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
         WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
             AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
     )

@@ -16,9 +16,13 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 "max_rows":500,"max_intents":100,"eligible_kinds":[9,40002,45001,45003]}}
 ```
 
-Version 2 is the contract below. Version 1 (`/me/sidebar`) was never used by a
-released client and is gone; a client that finds another version shows no read
-state. Use the requesting origin plus this relative prefix. Discovery is a configured
+Version 2 is the contract below, and it stays 2: the relay adds to it and
+never changes or removes what it defines, so a client built for version 2
+keeps working against every later relay. The relay names each addition in
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). Version 1
+(`/me/sidebar`) was never used by a released client and is gone; a client that
+finds a version other than 2 shows no read state. Use the requesting origin
+plus this relative prefix. Discovery is a configured
 capability, not a promise that the next request cannot fail. Unknown hosts and
 disabled deployments omit it, and a disabled deployment does not mount
 `/buzz/v1` at all. Absence means read state is unavailable, not that everything
@@ -69,7 +73,8 @@ those views draw; filter and re-sort the rows on the client.
    "at":1731550000,
    "preview":{"id":"<64-hex>","pubkey":"<64-hex>","created_at":1731549990,
      "text":"first 256 characters"},
-   "unread":true,"state":"default"}],
+   "unread":true,"state":"default",
+   "read_through":{"id":"<64-hex>|null","at":1731549000},"unread_from":"<64-hex>|null"}],
  "removed":[{"kind":"channel","id":"<uuid>"}],
  "totals":{"channel":2,"dm":0,"solo":0,"thread":1,"mention":1},
  "next":"<cursor>|null","marker":"<opaque>|null","reset":false}
@@ -80,8 +85,8 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, someone replied to your message, a reply tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
-| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted and is not yours | the message itself |
+| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
+| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
 types, membership lists and archived state come from Nostr channel metadata,
@@ -107,14 +112,46 @@ not this API.
     makes a conversation unread.
   - thread: its newest reply is someone else's and arrived after your read
     position, and you were last part of it (posted, were replied to, were
-    tagged) within 30 days. Or you
-    flagged it unread.
+    tagged, by a reply that [earns attention](#what-earns-attention)) within
+    30 days. Or you flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
 - **`state`** is `default` or `muted`.
+- **`read_through`** is where you left off: `at` is your read position in
+  the scope, in Unix seconds of relay arrival like the row's `at` (rounded
+  down, so a message of that same second may be read or not), floored at
+  the moment your account started; `id` is the message the position was read
+  through. Everything in the scope that arrived after the position is unread.
+  `id` is null when the relay does not know that message: the scope was never
+  marked, the position is the floor, or "mark unread from here" moved it back.
+- **`unread_from`** is the message "mark unread from here" named, while the
+  read position still sits just before it; otherwise null.
+- Neither id is checked against deletion: either can name a message that has
+  since been deleted. Mention rows have neither field.
+
+### What earns attention
+
+A message earns attention unless it is tagged `["audience","agents"]`: a
+message meant only for agents, such as coordination between them. One that
+earns none is stored, delivered and shown like any other, and a thread's row
+still moves to it and previews it. It never makes a conversation unread, is
+never a mention row or counted in `totals.mention`, and does not bring back a
+hidden DM (NIP-DV). That holds even when it tags you: agents use this tag
+exactly when people need not look. Any other `audience` value, or none, is for
+everyone. A reply for agents only does not make anyone but its author part of
+its thread: tagging you, or answering your message, puts no thread on your
+list.
+
+The relay decides this in one place (`buzz_core::attention::earns_attention`,
+with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
+the conversation preview, mentions, thread membership and DM resurfacing
+cannot disagree, and a later signal is added there. A client applying live
+events to its rows uses the same rule (below). A thread's unread and push do
+not use it yet: a thread you are part of still goes unread on a reply for
+agents only, and push still wakes for one.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -201,7 +238,8 @@ It does not report a deletion that changes only a count, or a row whose only
 change is that it aged out. `reset: true` means the marker is older than 30
 days, more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
-would not fit in a 1 MiB response: discard the list and read page one.
+would not fit in a 1 MiB response plus room for 1,000 rows' read anchors
+(about 0.19 MiB more): discard the list and read page one.
 
 `kinds` filters `rows` and the threads in `removed`. `removed` names the
 conversations you left whatever `kinds` asks for, so a view of threads alone
@@ -233,7 +271,8 @@ client that reads it.
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience.
+  thread's row, whatever its audience. A message that tags you is a mention
+  only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -243,6 +282,16 @@ client that reads it.
 - **When you mark a row read, mark its mention rows read locally**: those in
   the same channel timeline, or the same thread, that arrived at or before the
   message you marked through.
+- **Place the "New messages" line from the row**, and take it when the
+  conversation or thread opens, before sending any mark, so it stays put for
+  the visit. On an unread row: above `unread_from` when it is set; otherwise
+  below `read_through.id`, before the first later message that is not yours;
+  otherwise, or when the message either one names is deleted or not loaded,
+  above the first message whose `created_at` is at or after `read_through.at`.
+  That last one is approximate: `created_at` is the author's time. A row that
+  is not unread has no line, and neither has a row flagged unread with no
+  message after its anchor. Load history around the anchor to open there; the
+  line does not need the whole history loaded.
 - **Mute through this API.** `state` is where a mute is read and `set_state`
   where it is written, on every device. A client that still keeps mutes in its
   own synced preferences moves them here once: one `set_state` per muted
@@ -296,7 +345,9 @@ The two keep independent read positions.
   back, so it never reads a message before the one named: a position that is
   already earlier, or was never set, stays where it is. It is the one intent
   that moves a position backward. Messages from before the account started
-  stay read (the floor below); only the flag shows.
+  stay read (the floor below); only the flag shows. A position it moves back
+  records the message, which rows return as `unread_from` until the position
+  moves again.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
@@ -374,15 +425,16 @@ The client carries that unread state over once, with `carry_unread`:
    request: intents apply in request order, and the first mark closes the
    carryover for the rest.
 
-What does not carry over, by design: the old unread mention counts, where the
-"new messages" line sat, and reads made on a device that has not upgraded
-yet, which reach the relay only once that device upgrades. The counts and the
-line come back with the next new message. A carryover cut short by another
-device's intent leaves the scopes it had not reached read. A "mark unread"
-made on a device that has not upgraded yet, after another device has
-upgraded, does not carry over once the person has marked or flagged unread
-on the upgraded device: the carryover is closed by the time the older device
-upgrades and sends it.
+What does not carry over, by design: the old unread mention counts, where
+the "new messages" line sat (a carried scope's `read_through` is the
+account's start with no id, or the person's own later post), and reads made
+on a device that has not upgraded yet, which reach the relay only once that
+device upgrades. The counts and the line come back with the next new
+message. A carryover cut short by another device's intent leaves the scopes
+it had not reached read. A "mark unread" made on a device that has not
+upgraded yet, after another device has upgraded, does not carry over once
+the person has marked or flagged unread on the upgraded device: the
+carryover is closed by the time the older device upgrades and sends it.
 
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
 sending the `carry_unread` intents is client code: in buzz-app for the desktop
@@ -399,7 +451,7 @@ relay and agree on every device.
 |---|---|---|
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
 | `thread_heads` | thread with a reply | newest reply with its arrival and text |
-| `personal_read_frontiers` | person and scope | read position, state, manual unread, when the person was last part of the thread, their change counter at their last write |
+| `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
 
@@ -420,8 +472,9 @@ rebuildable from the log in every case (Limits).
   per channel and writes the shared rows about 25 ms later, in its own
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
-  moves the author's read position and marks the thread as one the parent's
-  author and the people tagged are part of. Only a relay with
+  moves the author's read position and, for a reply that earns attention,
+  marks the thread as one the parent's author and the people tagged are part
+  of. Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -512,7 +565,12 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - Mention rows written before this migration have no arrival time and are not
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
-  most 2,000 of the person's mentions.
+  most 2,000 of the person's mentions, including ones for agents only, which
+  are then left out.
+- A thread a person was already listed in because a reply for agents only
+  tagged or answered them stays listed until its 30 days pass, or the
+  operator backfill rebuilds the person's rows; the rule applies to new
+  writes.
 - A read looks for a missing thread row in every thread on the person's
   list, but checks only the 512 most recently engaged threads for a stale
   one. For a person on more than 512 threads, an older thread whose row is
@@ -530,20 +588,29 @@ These are accepted. Each is rare, and the counters above watch the first two.
   write interval, are marked part of a thread.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
-- 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
-  eight-second request deadline bound the work.
+- 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
+  anchors (about 0.19 MiB) on a `since` read. DB statement and lock
+  deadlines and an eight-second request deadline bound the work.
 
-Apply migrations 0118 to 0124 (or the equivalent desired schema).
-0123 adds two nullable columns, `event_mentions.read_at` and
-`personal_read_accounts.carry_closed_at`, with no default and no index. 0118 creates
-`channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
-the three existing tables and makes `personal_read_frontiers.through_timestamp`
-nullable. The two shared tables have no index beyond their primary key: every
-read reaches them by key from the person's own rows. 0119 builds the one new index, on
-`event_mentions` by person and arrival, inline and verifies it. 0124 does the
-same for a partial index on the mentions read on their own, which "mark unread
-from here" scans; it holds only rows with `read_at` set, so it starts empty
-and ingest never writes it.
+Apply every migration this build ships (or the equivalent desired schema),
+including 20261209170110. They include search's 0125 and 0126, described in
+[the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
+`event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
+default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
+adds nullable or defaulted columns to the three existing tables and makes
+`personal_read_frontiers.through_timestamp` nullable. The two shared tables
+have no index beyond their primary key: every read reaches them by key from
+the person's own rows. 0119 builds the one new index, on `event_mentions` by
+person and arrival, inline and verifies it. 0124 does the same for a partial
+index on the mentions read on their own, which "mark unread from here" scans;
+it holds only rows with `read_at` set, so it starts empty and ingest never
+writes it. 20261209170110 adds two nullable columns,
+`personal_read_frontiers.unread_from_message_id` and `unread_from_at`, with no
+default, no CHECK and no index; only "mark unread from here" writes them, with
+the position it moved back to. A relay built before 20261209170110 never reads
+or writes them. A read returns the message only while the position is still
+that one, so a value left behind once a relay of either build moves the
+position is never returned.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -587,17 +654,33 @@ time.
 ## Compatibility
 
 Clients must ignore unknown response fields and unknown row kinds. Requests
-are strict: unknown parameters and intent types are rejected, so send a new one
-only after the relay advertises a version that has it. The relay sends no new
-WebSocket frames.
+are strict: unknown parameters and intent types are rejected, so send a new
+one only when the relay lists its name in NIP-11 `supported_extensions`, and
+ignore names you do not know. A name is `buzz-v1-<name>` and is listed only
+where `buzz_v1` itself is served. A relay that lacks a name does not have the
+addition, so a client that does not know one keeps using version 2 as it is.
+The relay sends no new WebSocket frames. A frame added later gets a name in
+`supported_extensions` and its own section here, which defines how a
+connection opts in.
+
+The relay keeps `version` at 2 and keeps every version-2 request and response
+working. A new request parameter, intent type or WebSocket frame gets a name
+in `supported_extensions`, its section here, and code that serves it. A new
+response field or row kind needs no name, since clients ignore what they don't
+know. No addition changes what a version-2 request does. A change that cannot
+keep version 2 working is not made under this path: it needs a new base path,
+served alongside this one until clients that know only version 2 are gone.
+Phone builds stay installed for weeks, so a relay that blanked them for a new
+version would break read state for everyone who has not updated.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
-`message_id`, and `carry_unread`.
+`message_id`, and `carry_unread`. Rows carry `read_through` and `unread_from`
+from relays with migration 20261209170110; the version is unchanged, so a client looks
+for the keys, and a row without them leaves the line to the client.
 
 Not in this version: a window of rows around a given message, search cursors,
-reading NIP-RS on the relay, per-row mention counts, reply counts, the message
-a scope was last read through, following a thread you are not part of, and
-a server-side unread filter for
+reading NIP-RS on the relay, per-row mention counts, reply counts, following
+a thread you are not part of, and a server-side unread filter for
 conversations and threads (the client holds that whole list and filters it).
 Each was left out because no view draws it yet; add it when one does.
 
