@@ -1203,3 +1203,644 @@ async fn live_history_reads_the_replica_on_the_next_real_beat() {
         "the next beat after the confirm proves the replica complete"
     );
 }
+
+/// Counts PostgreSQL v3 frontend SQL statements and wire round-trips passing
+/// through a local TCP proxy to Postgres.
+struct SqlCountingProxy {
+    port: u16,
+    counts: std::sync::Arc<std::sync::Mutex<SqlWireCounts>>,
+}
+
+#[derive(Default, Debug, Clone)]
+struct SqlWireCounts {
+    total_sql: u64,
+    begin: u64,
+    heartbeat: u64,
+    savepoint: u64,
+    rollback_savepoint: u64,
+    release_savepoint: u64,
+    rollback: u64,
+    release_check: u64,
+    events_select: u64,
+    other_sql: u64,
+    /// Number of client TCP write batches carrying at least one Simple Query
+    /// (`Q`) or Extended Query Sync (`S`) — i.e., actual sequential wire RTTs.
+    wire_rtts: u64,
+    /// Number of standalone `Sync` (`S`) messages without an accompanying `Q`/`E`.
+    bare_syncs: u64,
+}
+
+impl SqlWireCounts {
+    fn record_sql(&mut self, sql: &str) {
+        self.total_sql += 1;
+        let trimmed = sql.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("BEGIN") {
+            self.begin += 1;
+        } else if upper.starts_with("SAVEPOINT") {
+            self.savepoint += 1;
+        } else if upper.starts_with("ROLLBACK TO SAVEPOINT") {
+            self.rollback_savepoint += 1;
+        } else if upper.starts_with("RELEASE SAVEPOINT") {
+            self.release_savepoint += 1;
+        } else if upper == "ROLLBACK" || upper.starts_with("ROLLBACK;") {
+            self.rollback += 1;
+        } else if trimmed.contains("replica_heartbeat") {
+            self.heartbeat += 1;
+        } else if trimmed.contains("transaction_isolation")
+            && trimmed.contains("default_transaction_isolation")
+        {
+            self.release_check += 1;
+        } else if trimmed.contains("FROM events") {
+            self.events_select += 1;
+        } else {
+            self.other_sql += 1;
+        }
+    }
+}
+
+impl SqlCountingProxy {
+    async fn spawn(upstream_host: String, upstream_port: u16) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let counts = std::sync::Arc::new(std::sync::Mutex::new(SqlWireCounts::default()));
+        let task_counts = counts.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let host = upstream_host.clone();
+                let counts = task_counts.clone();
+                tokio::spawn(async move {
+                    let Ok(upstream) = tokio::net::TcpStream::connect((host, upstream_port)).await
+                    else {
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = upstream.set_nodelay(true);
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut ur, mut uw) = upstream.into_split();
+                    let s2c = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut ur, &mut cw).await;
+                    });
+                    let mut buf = Vec::<u8>::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut startup_done = false;
+                    let mut stmts = std::collections::HashMap::<String, String>::new();
+                    let mut portals = std::collections::HashMap::<String, String>::new();
+                    while let Ok(n) = cr.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if uw.write_all(&chunk[..n]).await.is_err() {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut saw_roundtrip_trigger = false;
+                        let mut saw_query_or_exec = false;
+                        let mut saw_sync = false;
+                        loop {
+                            if !startup_done {
+                                if buf.len() < 8 {
+                                    break;
+                                }
+                                let len =
+                                    u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                                if buf.len() < len {
+                                    break;
+                                }
+                                let code = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                                buf.drain(..len);
+                                // 80877103 = SSLRequest, 80877104 = GSSENCRequest;
+                                // real StartupMessage has protocol 196608 (3.0).
+                                if code == 196_608 {
+                                    startup_done = true;
+                                }
+                                continue;
+                            }
+                            if buf.len() < 5 {
+                                break;
+                            }
+                            let tag = buf[0];
+                            let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                            let total = 1 + len;
+                            if buf.len() < total {
+                                break;
+                            }
+                            let payload = &buf[5..total];
+                            match tag {
+                                b'Q' => {
+                                    if let Some(end) = payload.iter().position(|&b| b == 0) {
+                                        if let Ok(sql) = std::str::from_utf8(&payload[..end]) {
+                                            counts.lock().unwrap().record_sql(sql);
+                                        }
+                                    }
+                                    saw_roundtrip_trigger = true;
+                                    saw_query_or_exec = true;
+                                }
+                                b'P' => {
+                                    if let Some(n1) = payload.iter().position(|&b| b == 0) {
+                                        let name =
+                                            String::from_utf8_lossy(&payload[..n1]).into_owned();
+                                        let rest = &payload[n1 + 1..];
+                                        if let Some(n2) = rest.iter().position(|&b| b == 0) {
+                                            let sql =
+                                                String::from_utf8_lossy(&rest[..n2]).into_owned();
+                                            stmts.insert(name, sql);
+                                        }
+                                    }
+                                }
+                                b'B' => {
+                                    if let Some(n1) = payload.iter().position(|&b| b == 0) {
+                                        let portal =
+                                            String::from_utf8_lossy(&payload[..n1]).into_owned();
+                                        let rest = &payload[n1 + 1..];
+                                        if let Some(n2) = rest.iter().position(|&b| b == 0) {
+                                            let stmt =
+                                                String::from_utf8_lossy(&rest[..n2]).into_owned();
+                                            portals.insert(portal, stmt);
+                                        }
+                                    }
+                                }
+                                b'E' => {
+                                    if let Some(n1) = payload.iter().position(|&b| b == 0) {
+                                        let portal =
+                                            String::from_utf8_lossy(&payload[..n1]).into_owned();
+                                        if let Some(stmt) = portals.get(&portal) {
+                                            if let Some(sql) = stmts.get(stmt) {
+                                                counts.lock().unwrap().record_sql(sql);
+                                            }
+                                        }
+                                    }
+                                    saw_query_or_exec = true;
+                                }
+                                b'S' => {
+                                    saw_roundtrip_trigger = true;
+                                    saw_sync = true;
+                                }
+                                _ => {}
+                            }
+                            buf.drain(..total);
+                        }
+                        if saw_roundtrip_trigger {
+                            let mut c = counts.lock().unwrap();
+                            c.wire_rtts += 1;
+                            if saw_sync && !saw_query_or_exec {
+                                c.bare_syncs += 1;
+                            }
+                        }
+                    }
+                    s2c.abort();
+                });
+            }
+        });
+        Self { port, counts }
+    }
+
+    fn reset(&self) {
+        *self.counts.lock().unwrap() = SqlWireCounts::default();
+    }
+
+    fn snapshot(&self) -> SqlWireCounts {
+        self.counts.lock().unwrap().clone()
+    }
+}
+
+/// Reproducible benchmark: 500 routed replica event queries against local
+/// Postgres, reporting exact SQL statements per read, wire RTTs per read,
+/// `pg_stat_database` transaction deltas, wall-clock latency, and queries/sec.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres"]
+async fn bench_proved_reader_500_queries() {
+    const QUERIES: usize = 500;
+    let (writer, scratch) = ScratchDb::migrated(&admin_url().await, "bench_rr").await;
+    let community_uuid = Uuid::new_v4();
+    let community = CommunityId::from_uuid(community_uuid);
+    let channel = Uuid::new_v4();
+    let keys = nostr::Keys::generate();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community_uuid)
+        .bind(format!("bench-{}.example", community_uuid.simple()))
+        .execute(&writer)
+        .await
+        .expect("insert community");
+    crate::channel::create_channel_with_id(
+        &writer,
+        community,
+        channel,
+        "bench-ch",
+        crate::channel::ChannelType::Stream,
+        crate::channel::ChannelVisibility::Open,
+        None,
+        keys.public_key().to_bytes().as_slice(),
+        None,
+        &[],
+    )
+    .await
+    .expect("insert channel");
+
+    // Seed 50 events in the channel so each query returns a realistic page.
+    let now = nostr::Timestamp::now().as_secs();
+    for i in 0..50u64 {
+        let ev = nostr::EventBuilder::new(nostr::Kind::Custom(9), format!("bench msg {i}"))
+            .custom_created_at(nostr::Timestamp::from(now - (60 - i)))
+            .tag(nostr::Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H)),
+                vec![channel.to_string()],
+            ))
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let id = ev.id.to_bytes().to_vec();
+        let pubkey = ev.pubkey.to_bytes().to_vec();
+        let sig = ev.sig.as_ref().to_vec();
+        let tags = serde_json::to_value(&ev.tags).expect("tags");
+        let created_at =
+            chrono::DateTime::<chrono::Utc>::from_timestamp(ev.created_at.as_secs() as i64, 0)
+                .expect("ts");
+        sqlx::query(
+            "INSERT INTO events (id, community_id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&id)
+        .bind(community_uuid)
+        .bind(&pubkey)
+        .bind(created_at)
+        .bind(i32::from(ev.kind.as_u16()))
+        .bind(&tags)
+        .bind(&ev.content)
+        .bind(&sig)
+        .bind(channel)
+        .execute(&writer)
+        .await
+        .expect("insert event");
+    }
+
+    let writer_options = writer.connect_options();
+    let proxy = SqlCountingProxy::spawn(
+        writer_options.get_host().to_owned(),
+        writer_options.get_port(),
+    )
+    .await;
+    // 1-connection proxied pool guarantees every query completes its release
+    // cycle before the next acquire, giving exact per-query SQL & RTT counts.
+    let proxied_read_pool = Db::read_pool_options(1).connect_lazy_with(Db::reader_connect_options(
+        (*writer_options).clone().host("127.0.0.1").port(proxy.port),
+    ));
+    let mut proxied_db = Db::from_pools(writer.clone(), proxied_read_pool.clone());
+    proxied_db.fence().force_open_for_tests(chrono::Utc::now());
+    proxied_db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(60)));
+    proxied_db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&proxied_read_pool, 1).await;
+
+    let mut q = EventQuery::for_community(community);
+    q.channel_id = Some(channel);
+    q.kinds = Some(vec![9]);
+    q.limit = Some(20);
+
+    // Warm prepared statements on the single proxied connection.
+    for _ in 0..5 {
+        let rows = proxied_db
+            .query_events_routed(q.scope(), "bench_warm", &q)
+            .await
+            .expect("warm query");
+        assert_eq!(rows.len(), 20);
+    }
+    await_idle_floor(&proxied_read_pool, 1).await;
+    proxy.reset();
+
+    // Exact wire-counted run: 100 queries on the single-connection proxied pool.
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let guard = metrics::set_default_local_recorder(&recorder);
+    for _ in 0..100 {
+        let rows = proxied_db
+            .query_events_routed(q.scope(), "bench_wire", &q)
+            .await
+            .expect("proxied query");
+        assert_eq!(rows.len(), 20);
+    }
+    await_idle_floor(&proxied_read_pool, 1).await;
+    drop(guard);
+    let routes = route_reasons(&snapshotter);
+    assert_eq!(
+        routes.get(&("replica".to_owned(), "fresh".to_owned())),
+        Some(&100),
+        "all 100 proxied queries must route to replica: {routes:?}"
+    );
+    let wire = proxy.snapshot();
+    proxied_read_pool.close().await;
+
+    // Direct (non-proxied) 500-query wall-clock & pg_stat_database benchmark.
+    let direct_read_pool = Db::read_pool_options(4)
+        .connect_lazy_with(Db::reader_connect_options((*writer_options).clone()));
+    let mut direct_db = Db::from_pools(writer.clone(), direct_read_pool.clone());
+    direct_db.fence().force_open_for_tests(chrono::Utc::now());
+    direct_db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(60)));
+    direct_db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&direct_read_pool, 1).await;
+    for _ in 0..10 {
+        let rows = direct_db
+            .query_events_routed(q.scope(), "bench_direct_warm", &q)
+            .await
+            .expect("direct warm");
+        assert_eq!(rows.len(), 20);
+    }
+    await_idle_floor(&direct_read_pool, direct_read_pool.size()).await;
+
+    let _ = sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&writer)
+        .await;
+    let stat_before: (i64, i64) = sqlx::query_as(
+        "SELECT xact_commit, xact_rollback FROM pg_stat_database WHERE datname = $1",
+    )
+    .bind(scratch.name())
+    .fetch_one(&writer)
+    .await
+    .expect("pg_stat_database before");
+
+    let mut latencies_us = Vec::with_capacity(QUERIES);
+    let started = Instant::now();
+    for _ in 0..QUERIES {
+        let t0 = Instant::now();
+        let rows = direct_db
+            .query_events_routed(q.scope(), "bench_direct", &q)
+            .await
+            .expect("direct query");
+        latencies_us.push(t0.elapsed().as_micros() as u64);
+        assert_eq!(rows.len(), 20);
+    }
+    let total_elapsed = started.elapsed();
+    await_idle_floor(&direct_read_pool, direct_read_pool.size()).await;
+    // Closing the reader pool forces Postgres backends to flush their
+    // pg_stat_database transaction counters before we sample stat_after.
+    direct_read_pool.close().await;
+
+    let _ = sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&writer)
+        .await;
+    let stat_after: (i64, i64) = sqlx::query_as(
+        "SELECT xact_commit, xact_rollback FROM pg_stat_database WHERE datname = $1",
+    )
+    .bind(scratch.name())
+    .fetch_one(&writer)
+    .await
+    .expect("pg_stat_database after");
+
+    latencies_us.sort_unstable();
+    let p50 = latencies_us[QUERIES / 2];
+    let p95 = latencies_us[(QUERIES * 95) / 100];
+    let p99 = latencies_us[(QUERIES * 99) / 100];
+    let mean_us = latencies_us.iter().sum::<u64>() as f64 / QUERIES as f64;
+    let qps = QUERIES as f64 / total_elapsed.as_secs_f64();
+
+    eprintln!(
+        "\n=== REPLICA READ BENCHMARK ({QUERIES} direct queries + 100 wire-counted queries) ===\n\
+         Wire counts per read (over 100 reads):\n\
+           total_sql/read          = {:.2} (total={})\n\
+           wire_rtts/read          = {:.2} (total={}, bare_syncs={})\n\
+           begin/read              = {:.2}\n\
+           heartbeat/read          = {:.2}\n\
+           savepoint/read          = {:.2}\n\
+           events_select/read      = {:.2}\n\
+           rollback_savepoint/read = {:.2}\n\
+           release_savepoint/read  = {:.2}\n\
+           rollback/read           = {:.2}\n\
+           release_check/read      = {:.2}\n\
+           other_sql/read          = {:.2}\n\
+         pg_stat_database delta over {QUERIES} direct reads:\n\
+           xact_commit_delta       = {}\n\
+           xact_rollback_delta     = {}\n\
+         Direct latency ({QUERIES} reads):\n\
+           total_ms = {:.2} ms | qps = {:.1} | mean = {:.1} us | p50 = {} us | p95 = {} us | p99 = {} us\n",
+        wire.total_sql as f64 / 100.0,
+        wire.total_sql,
+        wire.wire_rtts as f64 / 100.0,
+        wire.wire_rtts,
+        wire.bare_syncs,
+        wire.begin as f64 / 100.0,
+        wire.heartbeat as f64 / 100.0,
+        wire.savepoint as f64 / 100.0,
+        wire.events_select as f64 / 100.0,
+        wire.rollback_savepoint as f64 / 100.0,
+        wire.release_savepoint as f64 / 100.0,
+        wire.rollback as f64 / 100.0,
+        wire.release_check as f64 / 100.0,
+        wire.other_sql as f64 / 100.0,
+        stat_after.0 - stat_before.0,
+        stat_after.1 - stat_before.1,
+        total_elapsed.as_secs_f64() * 1000.0,
+        qps,
+        mean_us,
+        p50,
+        p95,
+        p99,
+    );
+
+    // Pin the exact post-simplification wire counts:
+    // 4 SQL statements (BEGIN, observe_heartbeat, SELECT events, ROLLBACK) and
+    // 4 wire RTTs (ROLLBACK pipelined with sqlx's release Sync), with ZERO
+    // savepoints and ZERO release checks on clean returns.
+    assert_eq!(wire.savepoint, 0, "must emit zero SAVEPOINT statements");
+    assert_eq!(
+        wire.rollback_savepoint, 0,
+        "must emit zero ROLLBACK TO SAVEPOINT statements"
+    );
+    assert_eq!(
+        wire.release_savepoint, 0,
+        "must emit zero RELEASE SAVEPOINT statements"
+    );
+    assert_eq!(
+        wire.release_check, 0,
+        "clean proved_reader returns must skip reader_release_check"
+    );
+    assert_eq!(
+        wire.total_sql, 400,
+        "100 reads must execute exactly 400 SQL statements (4/read), got {wire:?}"
+    );
+    assert_eq!(
+        wire.wire_rtts, 400,
+        "100 reads must execute exactly 400 wire RTTs (4/read), got {wire:?}"
+    );
+
+    writer.close().await;
+}
+
+/// A deliberately dirtied reader session (either a leaked `BEGIN ISOLATION
+/// LEVEL REPEATABLE READ` or a mutated `SET SESSION CHARACTERISTICS`) returned
+/// without clean teardown is still caught and evicted by `reader_release_check`.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn dirty_reader_session_is_caught_and_evicted_by_release_check() {
+    let scratch = ScratchDb::create(&crate::test_support::database_url(), "dirty_reader_chk").await;
+    let config = DbConfig {
+        max_lifetime_secs: 300,
+        max_lifetime_jitter_secs: 0,
+        read_min_connections: Some(1),
+        ..DbConfig::default()
+    };
+    let read_pool = Db::connect_read_pool(&config, scratch.url(), 2).expect("reader pool");
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    for (label, dirty_sql) in [
+        ("leaked open tx", "BEGIN ISOLATION LEVEL REPEATABLE READ"),
+        (
+            "leaked session characteristics",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        ),
+    ] {
+        let mut conn = acquire_reader(&read_pool).await;
+        let dirty_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("dirty pid");
+        sqlx::query(dirty_sql)
+            .execute(&mut *conn)
+            .await
+            .expect(label);
+        drop(conn);
+
+        wait_for_backends_gone(scratch.url(), &[dirty_pid]).await;
+        let closes = release_closes(&snapshotter);
+        assert_eq!(
+            closes.get("open_transaction"),
+            Some(&1),
+            "{label}: reader_release_check must evict dirty session; got {closes:?}"
+        );
+
+        // Next checkout must get a fresh backend with default read committed.
+        let mut fresh = acquire_reader(&read_pool).await;
+        let fresh_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *fresh)
+            .await
+            .expect("fresh pid");
+        assert_ne!(
+            fresh_pid, dirty_pid,
+            "{label}: dirty backend must not be reused"
+        );
+        let iso: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+            .fetch_one(&mut *fresh)
+            .await
+            .expect("fresh isolation");
+        assert_eq!(iso, "read committed", "{label}: fresh session isolation");
+        drop(fresh);
+        await_idle_floor(&read_pool, 1).await;
+    }
+
+    read_pool.close().await;
+}
+
+/// Statement timeout (`read_deadline`) still fires and cancels slow queries
+/// inside `proved_reader` / `ReadSession` without nested savepoints, and a
+/// multi-pass borrowed `ReadTransaction` restores `statement_timeout` after a
+/// second pass tightens it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres"]
+async fn proved_reader_enforces_read_deadline_and_restores_split_pass_timeout() {
+    use sqlx::Row as _;
+    let (writer, scratch) = ScratchDb::migrated(&admin_url().await, "rr_deadline").await;
+    let writer_options = writer.connect_options();
+    let read_pool = Db::read_pool_options(2)
+        .connect_lazy_with(Db::reader_connect_options((*writer_options).clone()));
+    let mut db = Db::from_pools(writer.clone(), read_pool.clone());
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(60)));
+    db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&read_pool, 1).await;
+
+    // 1. Reader pool session carries READ_STATEMENT_TIMEOUT from after_connect,
+    //    and a slow query under a tightened read deadline is cancelled (57014).
+    let mut conn = acquire_reader(&read_pool).await;
+    let session_timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("show reader statement_timeout");
+    assert_eq!(
+        session_timeout,
+        crate::event::READ_STATEMENT_TIMEOUT,
+        "reader pool must install READ_STATEMENT_TIMEOUT at connect"
+    );
+
+    // Inside a proved-reader style transaction, a slow query is cancelled by
+    // statement_timeout (57014).
+    let mut tx = crate::runtime::history_reads::ReaderTx::begin(
+        conn,
+        Some(sqlx::SqlStr::from_static(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )),
+    )
+    .await
+    .expect("begin reader tx");
+    sqlx::query("SET LOCAL statement_timeout = '50ms'")
+        .execute(&mut *tx)
+        .await
+        .expect("set tight timeout");
+    let err = crate::event::fetch_with_read_deadline(
+        &mut tx,
+        sqlx::query("SELECT pg_sleep(2)"),
+        crate::event::ReadDeadline::SessionOneShot,
+    )
+    .await
+    .expect_err("slow query must be cancelled by statement_timeout");
+    assert!(
+        err.is_statement_cancelled(),
+        "expected SQLSTATE 57014 query_canceled, got {err}"
+    );
+    // Drop without mark_clean -> fails closed to reader_release_check.
+    drop(tx);
+    await_idle_floor(&read_pool, 1).await;
+
+    // 2. Borrowed multi-pass ReadTransaction tightens statement_timeout on pass 2
+    //    and restores the outer transaction's statement_timeout on finish().
+    let conn2 = acquire_reader(&read_pool).await;
+    let mut tx2 = crate::runtime::history_reads::ReaderTx::begin(
+        conn2,
+        Some(sqlx::SqlStr::from_static(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        )),
+    )
+    .await
+    .expect("begin reader tx2");
+    let before: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&mut *tx2)
+        .await
+        .expect("timeout before");
+    let mut read =
+        crate::event::ReadTransaction::begin(&mut tx2, crate::event::ReadDeadline::Session)
+            .await
+            .expect("begin borrowed read");
+    let timeout_ms = || {
+        sqlx::query(
+            "SELECT (EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) \
+             * 1000)::float8",
+        )
+    };
+    let full = crate::event::READ_DEADLINE.as_millis() as f64;
+    let first: f64 = read.fetch(timeout_ms()).await.expect("pass 1")[0].get(0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let second: f64 = read.fetch(timeout_ms()).await.expect("pass 2")[0].get(0);
+    read.finish().await.expect("finish borrowed read");
+    assert_eq!(first, full, "pass 1 runs under full session deadline");
+    assert!(
+        (1.0..full).contains(&second),
+        "pass 2 must tighten to remaining budget, got {second} ms"
+    );
+    let after: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&mut *tx2)
+        .await
+        .expect("timeout after");
+    assert_eq!(
+        after, before,
+        "borrowed ReadTransaction::finish must restore outer statement_timeout"
+    );
+    tx2.mark_clean();
+    drop(tx2);
+    await_idle_floor(&read_pool, 1).await;
+
+    read_pool.close().await;
+    writer.close().await;
+    drop(scratch);
+}

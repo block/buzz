@@ -1526,6 +1526,7 @@ impl Db {
             RouteDecision::Replica(mut tx, _entry, reason) => {
                 match pending_default_channel_join_on(&mut tx, community, pubkey).await {
                     Ok(pending) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         Ok(pending)
                     }
@@ -1601,6 +1602,7 @@ impl Db {
             RouteDecision::Replica(mut tx, _entry, reason) => {
                 match is_relay_member_on(&mut tx, community, pubkey).await {
                     Ok(is_member) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         Ok(is_member)
                     }

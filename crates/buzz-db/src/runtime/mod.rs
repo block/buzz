@@ -333,6 +333,23 @@ pub struct Db {
     pub(crate) strong_reads: crate::concurrency_gate::ConcurrencyGate,
 }
 
+tokio::task_local! {
+    /// Scoped strictly to one clean [`history_reads::ReaderTx`] pool-return
+    /// future so the reader pool's `after_release` hook can skip
+    /// `reader_release_check` without risking races with concurrent dirty or
+    /// unchecked releases.
+    static SKIP_READER_RELEASE_CHECK: bool;
+}
+
+pub(crate) fn with_skip_reader_release_check<F>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> + Send
+where
+    F: std::future::Future + Send,
+{
+    SKIP_READER_RELEASE_CHECK.scope(true, future)
+}
+
 /// The session that served (or will serve) a routed read, so follow-up
 /// queries in the same request (the channel-window aux closure) run on the
 /// **same proved snapshot** — a different pooled reader session may sit at a
@@ -381,8 +398,12 @@ impl ReadSession {
         let degraded = match &mut self.inner {
             ReadSessionInner::Replica { tx, writer } => {
                 crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "session");
+                tx.clear_clean();
                 match event::query_events_on(tx, q, event::ReadDeadline::Session).await {
-                    Ok(rows) => return Ok(rows),
+                    Ok(rows) => {
+                        tx.mark_clean();
+                        return Ok(rows);
+                    }
                     // Surface a cancel instead of re-running it on the writer; see
                     // `DbError::is_statement_cancelled` for the trade-off.
                     Err(e) if e.is_statement_cancelled() => {
@@ -1329,13 +1350,25 @@ impl Db {
             })
             .after_release(move |conn, meta| {
                 let retire = lifetime.retire_on_release(meta.age, DbPoolRole::Reader);
+                let skip_check = Self::should_skip_reader_release_check();
                 Box::pin(async move {
                     if retire {
                         return Ok(false);
                     }
+                    if skip_check && !sqlx::Connection::is_in_transaction(conn) {
+                        return Ok(true);
+                    }
                     Self::reader_release_check(conn).await
                 })
             })
+    }
+
+    /// Whether the current pool-return task was spawned by a clean [`history_reads::ReaderTx`]
+    /// teardown and may skip `reader_release_check`.
+    fn should_skip_reader_release_check() -> bool {
+        SKIP_READER_RELEASE_CHECK
+            .try_with(|skip| *skip)
+            .unwrap_or(false)
     }
 
     /// [`Db::read_pool_options_with`] with the production floor and lifetime
@@ -1357,8 +1390,8 @@ impl Db {
         conn: &mut sqlx::PgConnection,
     ) -> std::result::Result<bool, sqlx::Error> {
         let outside_transaction = sqlx::query_scalar::<_, bool>(
-            "SELECT pg_catalog.current_setting('transaction_isolation') \
-             = pg_catalog.current_setting('default_transaction_isolation')",
+            "SELECT pg_catalog.current_setting('transaction_isolation') = 'read committed' \
+             AND pg_catalog.current_setting('default_transaction_isolation') = 'read committed'",
         )
         .fetch_one(conn);
         let (reason, closed) =
@@ -1770,13 +1803,8 @@ impl Db {
         &self,
         read_pool: &PgPool,
         operation: observability::ReaderOperation,
-    ) -> std::result::Result<
-        (
-            sqlx::Transaction<'static, sqlx::Postgres>,
-            replica_fence::TokenEntry,
-        ),
-        &'static str,
-    > {
+    ) -> std::result::Result<(history_reads::ReaderTx, replica_fence::TokenEntry), &'static str>
+    {
         // One checkout per routed read. The Aurora capability probe and the
         // read-only transaction share a single `acquire()` so the request path
         // spends exactly one READER_ACQUIRE_TIMEOUT budget. Probing through
@@ -1802,7 +1830,7 @@ impl Db {
         // long its connection holds a slot and closes it if `BEGIN` landed.
         let proof = async move {
             let aurora = self.reader_aurora_capability_on(&mut conn).await;
-            let mut tx = match sqlx::Transaction::begin(
+            let mut tx = match history_reads::ReaderTx::begin(
                 conn,
                 Some(sqlx::SqlStr::from_static(
                     "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
@@ -1853,7 +1881,7 @@ impl Db {
             };
             Ok((tx, obs))
         };
-        let (tx, obs) = match tokio::time::timeout(Self::READER_PROOF_TIMEOUT, proof).await {
+        let (mut tx, obs) = match tokio::time::timeout(Self::READER_PROOF_TIMEOUT, proof).await {
             Ok(proved) => proved?,
             Err(_) => {
                 tracing::warn!("reader fence proof timed out");
@@ -1871,7 +1899,10 @@ impl Db {
                 Ok((tx, entry))
             }
             replica_fence::ResolveOutcome::EpochMismatch => Err("reader_validation_error"),
-            replica_fence::ResolveOutcome::TokenBehind => Err("reader_token_behind"),
+            replica_fence::ResolveOutcome::TokenBehind => {
+                tx.mark_clean();
+                Err("reader_token_behind")
+            }
         }
     }
 
@@ -2320,7 +2351,7 @@ impl Db {
             None
         };
         match self.proved_reader(read_pool, operation).await {
-            Ok((tx, entry)) => {
+            Ok((mut tx, entry)) => {
                 // Re-evaluate against the entry the session actually proved
                 // (it may be older than the shared newest).
                 let bounded_holds = || {
@@ -2350,7 +2381,7 @@ impl Db {
                         // replica work is still attributed to the reader.
                         crate::datastore_span::set_route(DbPoolRole::Reader, "replica", reason);
                         Ok(RouteDecision::Replica(
-                            history_reads::ReaderTx::new(tx, permit),
+                            tx.with_permit(permit),
                             entry,
                             reason,
                         ))
@@ -2358,6 +2389,7 @@ impl Db {
                     None => {
                         // The session proves an older entry than the
                         // predicate needs (replication lag) — fail closed.
+                        tx.mark_clean();
                         Self::record_route(path, "writer", "stale");
                         Self::record_spill(path, "replica_lag");
                         Ok(RouteDecision::Writer)
@@ -2426,14 +2458,14 @@ impl Db {
             match proof {
                 Ok(Ok((tx, entry))) if entry.committed_at >= since => {
                     crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "sent_since");
-                    return Ok(LiveHistoryRoute::Replica(history_reads::ReaderTx::new(
-                        tx,
-                        Some(permit),
-                    )));
+                    return Ok(LiveHistoryRoute::Replica(tx.with_permit(Some(permit))));
                 }
                 // The session proves only an older beat, or none it retains:
                 // it has not replayed the beat yet.
-                Ok(Ok(_)) | Ok(Err("reader_token_behind")) => {}
+                Ok(Ok((mut tx, _))) => {
+                    tx.mark_clean();
+                }
+                Ok(Err("reader_token_behind")) => {}
                 Ok(Err(reason)) => return Err(reject(reason)),
                 Err(_) => return Err(reject("replica_lag")),
             }

@@ -46,37 +46,90 @@ pub(crate) fn gate_for_read_pool(read_max_connections: u32) -> ConcurrencyGate {
 /// A proved reader transaction plus the history permit it was admitted
 /// under, if any. The permit is released when the transaction is dropped,
 /// wherever the transaction travels: a per-call routed read, or a
-/// [`super::ReadSession`] the relay keeps for follow-up queries. The reader
-/// connection itself returns to the pool asynchronously after that (see the
-/// module docs).
+/// [`super::ReadSession`] the relay keeps for follow-up queries.
+///
+/// Owns the underlying [`sqlx::pool::PoolConnection`] directly so that
+/// checkouts marked clean (`mark_clean`) queue their `ROLLBACK` and skip
+/// `reader_release_check` (letting sqlx pipeline `ROLLBACK` + `Sync` in a
+/// single round trip), while errored, cancelled, or unchecked checkouts still
+/// run the full release check.
 pub(crate) struct ReaderTx {
-    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    clean_release: bool,
     _permit: Option<GatePermit>,
 }
 
 impl ReaderTx {
-    pub(crate) fn new(
-        tx: sqlx::Transaction<'static, sqlx::Postgres>,
-        permit: Option<GatePermit>,
-    ) -> Self {
-        Self {
-            tx,
-            _permit: permit,
+    /// Open a reader transaction on `conn` using `PgTransactionManager::begin`
+    /// (preserving sqlx's in-flight `BEGIN` cancellation rollback guard).
+    pub(crate) async fn begin(
+        mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        statement: Option<sqlx::SqlStr>,
+    ) -> sqlx::Result<Self> {
+        use sqlx_core::transaction::TransactionManager as _;
+        <sqlx::Postgres as sqlx::Database>::TransactionManager::begin(&mut conn, statement).await?;
+        Ok(Self {
+            conn,
+            clean_release: false,
+            _permit: None,
+        })
+    }
+
+    /// Attach a history-read admission permit to this transaction.
+    pub(crate) fn with_permit(mut self, permit: Option<GatePermit>) -> Self {
+        self._permit = permit;
+        self
+    }
+
+    /// Mark this checkout clean so dropping it skips `reader_release_check`
+    /// once its `ROLLBACK` is queued. Call only after all queries complete `Ok`.
+    pub(crate) fn mark_clean(&mut self) {
+        self.clean_release = true;
+    }
+
+    /// Clear the clean-release marker before starting a follow-up query on a
+    /// long-lived session (`ReadSession`), so a cancellation or error mid-query
+    /// fails closed to `reader_release_check`.
+    pub(crate) fn clear_clean(&mut self) {
+        self.clean_release = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn begin_on_pool_for_tests(pool: &sqlx::PgPool) -> sqlx::Result<Self> {
+        let conn = pool.acquire().await?;
+        Self::begin(conn, None).await
+    }
+}
+
+impl Drop for ReaderTx {
+    fn drop(&mut self) {
+        use sqlx_core::transaction::TransactionManager as _;
+        let depth = <sqlx::Postgres as sqlx::Database>::TransactionManager::get_transaction_depth(
+            &self.conn,
+        );
+        let can_skip =
+            self.clean_release && depth == 1 && !sqlx::Connection::should_flush(&*self.conn);
+        <sqlx::Postgres as sqlx::Database>::TransactionManager::start_rollback(&mut self.conn);
+        if can_skip {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let return_fut = self.conn.return_to_pool();
+                handle.spawn(super::with_skip_reader_release_check(return_fut));
+            }
         }
     }
 }
 
 impl std::ops::Deref for ReaderTx {
-    type Target = sqlx::Transaction<'static, sqlx::Postgres>;
+    type Target = sqlx::PgConnection;
 
     fn deref(&self) -> &Self::Target {
-        &self.tx
+        &self.conn
     }
 }
 
 impl std::ops::DerefMut for ReaderTx {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.tx
+        &mut self.conn
     }
 }
 

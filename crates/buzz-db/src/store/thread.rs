@@ -972,6 +972,7 @@ impl Db {
             .await
             {
                 Ok(replies) => {
+                    tx.mark_clean();
                     if cursor.is_none() {
                         // Predicate A: bounded-stale head page, served as proved.
                         Self::record_route(path, "replica", reason);
@@ -1168,6 +1169,7 @@ impl Db {
                 .await
                 {
                     Ok(window) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         return Ok((
                             window,

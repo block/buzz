@@ -1241,10 +1241,16 @@ const BEGIN_WITH_READ_DEADLINE_SQL: &str = concat!(
 /// How an event read runs under [`READ_STATEMENT_TIMEOUT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadDeadline {
-    /// The session already runs under it: every reader-pool connection
-    /// tightens its session `statement_timeout` once, at connect (see
-    /// `Db::read_pool_options_with`), so the read skips the tighten.
+    /// The session already runs under it (reader-pool `after_connect`), inside
+    /// a long-lived `ReadSession` transaction that stays open across follow-up
+    /// reads: skips the per-read tighten, keeps a savepoint so relation locks
+    /// end with the read and a cancelled follow-up leaves the session usable.
     Session,
+    /// The session already runs under it (reader-pool `after_connect`), inside
+    /// a one-shot `Db::proved_reader` transaction that unconditionally rolls
+    /// back as soon as this read finishes or errors: skips both the tighten
+    /// and the redundant nested savepoint.
+    SessionOneShot,
     /// Tighten it for this read only, as writer sessions run under a longer
     /// timeout of their own.
     PerRead,
@@ -1265,6 +1271,34 @@ pub async fn tighten_session_read_statement_timeout(
         .map(|_| ())
 }
 
+/// Lower `statement_timeout` to `$1` unless it is already tighter, returning
+/// both the previous value and the resulting value in one round trip. Used when
+/// a multi-pass `ReadTransaction` borrows an already-open outer transaction so
+/// `finish()` can restore the outer transaction's `statement_timeout`.
+const TIGHTEN_STATEMENT_TIMEOUT_RETURNING_PREV_SQL: &str =
+    "WITH prev AS MATERIALIZED (SELECT current_setting('statement_timeout') AS val) \
+     SELECT prev.val, set_config('statement_timeout', \
+     CASE WHEN prev.val::interval = interval '0' \
+            OR prev.val::interval > $1::text::interval \
+          THEN $1::text ELSE prev.val END, true) \
+     FROM prev";
+
+/// How a [`ReadTransaction`] holds its connection.
+enum ReadTxHandle<'c> {
+    /// Owns a transaction or savepoint and rolls it back on `finish()` / drop.
+    Owned(sqlx::Transaction<'c, sqlx::Postgres>),
+    /// Borrows an already-open `REPEATABLE READ, READ ONLY` transaction (from
+    /// `Db::proved_reader`) whose session already enforces
+    /// [`READ_STATEMENT_TIMEOUT`]. Avoids nested `SAVEPOINT` and
+    /// `ROLLBACK TO SAVEPOINT` round trips; if a later split pass tightens
+    /// `statement_timeout`, `restore_timeout` records the previous value to
+    /// restore on `finish()`.
+    Borrowed {
+        conn: &'c mut sqlx::PgConnection,
+        restore_timeout: Option<String>,
+    },
+}
+
 /// The statements of one event read, in one transaction that reads one
 /// snapshot under one deadline.
 ///
@@ -1274,19 +1308,20 @@ pub async fn tighten_session_read_statement_timeout(
 /// event, an artifact head) can move a live row from below the floor to
 /// above it, out of both passes. Outside a transaction this opens
 /// `REPEATABLE READ, READ ONLY`, whose snapshot every statement reads. Inside
-/// one it takes a savepoint, so a failed or cancelled statement leaves the
-/// transaction usable and its locks are released when the read ends; the
-/// callers that read inside a transaction are routed replica reads, already
-/// `REPEATABLE READ`.
+/// a proved replica transaction with [`ReadDeadline::Session`], it borrows the
+/// already-open `REPEATABLE READ, READ ONLY` transaction directly without a
+/// nested savepoint; inside an arbitrary transaction with
+/// [`ReadDeadline::PerRead`], it takes a savepoint so a tighten or failed
+/// statement leaves the outer transaction usable and restored.
 ///
 /// The read runs under [`READ_STATEMENT_TIMEOUT`] without changing the
 /// deadline for anything else on the connection, and its statements share
 /// it: each after the first runs under what the earlier ones left.
 /// [`ReadDeadline::PerRead`] tightens the deadline in the transaction or
-/// savepoint. Rolling it back (the read has no writes to keep) reverts every
-/// tighten.
+/// savepoint. Rolling it back (or restoring a tightened timeout on a borrowed
+/// transaction) reverts every tighten.
 pub(crate) struct ReadTransaction<'c> {
-    tx: sqlx::Transaction<'c, sqlx::Postgres>,
+    handle: ReadTxHandle<'c>,
     started: std::time::Instant,
     statements: usize,
 }
@@ -1299,19 +1334,26 @@ impl<'c> ReadTransaction<'c> {
     ) -> Result<Self> {
         use sqlx::Connection as _;
         let per_read = deadline == ReadDeadline::PerRead;
-        let tx = if conn.is_in_transaction() {
-            let mut tx = conn.begin().await?;
-            if per_read {
-                tighten_read_deadline(&mut tx, READ_STATEMENT_TIMEOUT).await?;
+        let handle = if conn.is_in_transaction() {
+            match deadline {
+                ReadDeadline::SessionOneShot => ReadTxHandle::Borrowed {
+                    conn,
+                    restore_timeout: None,
+                },
+                ReadDeadline::Session => ReadTxHandle::Owned(conn.begin().await?),
+                ReadDeadline::PerRead => {
+                    let mut tx = conn.begin().await?;
+                    tighten_read_deadline(&mut tx, READ_STATEMENT_TIMEOUT).await?;
+                    ReadTxHandle::Owned(tx)
+                }
             }
-            tx
         } else if per_read {
-            conn.begin_with(BEGIN_WITH_READ_DEADLINE_SQL).await?
+            ReadTxHandle::Owned(conn.begin_with(BEGIN_WITH_READ_DEADLINE_SQL).await?)
         } else {
-            conn.begin_with(BEGIN_READ_SQL).await?
+            ReadTxHandle::Owned(conn.begin_with(BEGIN_READ_SQL).await?)
         };
         Ok(Self {
-            tx,
+            handle,
             started: std::time::Instant::now(),
             statements: 0,
         })
@@ -1326,15 +1368,50 @@ impl<'c> ReadTransaction<'c> {
             let left = READ_DEADLINE
                 .saturating_sub(self.started.elapsed())
                 .max(std::time::Duration::from_millis(1));
-            tighten_read_deadline(&mut self.tx, &format!("{}ms", left.as_millis())).await?;
+            let timeout = format!("{}ms", left.as_millis());
+            match &mut self.handle {
+                ReadTxHandle::Owned(tx) => {
+                    tighten_read_deadline(tx, &timeout).await?;
+                }
+                ReadTxHandle::Borrowed {
+                    conn,
+                    restore_timeout,
+                } => {
+                    let (prev, next): (String, String) =
+                        sqlx::query_as(TIGHTEN_STATEMENT_TIMEOUT_RETURNING_PREV_SQL)
+                            .bind(&timeout)
+                            .fetch_one(&mut **conn)
+                            .await?;
+                    if restore_timeout.is_none() && next != prev {
+                        *restore_timeout = Some(prev);
+                    }
+                }
+            }
         }
         self.statements += 1;
-        Ok(query.fetch_all(&mut *self.tx).await?)
+        match &mut self.handle {
+            ReadTxHandle::Owned(tx) => Ok(query.fetch_all(&mut **tx).await?),
+            ReadTxHandle::Borrowed { conn, .. } => Ok(query.fetch_all(&mut **conn).await?),
+        }
     }
 
-    /// End the read, rolling back everything it set.
+    /// End the read, rolling back or restoring everything it set.
     pub(crate) async fn finish(self) -> Result<()> {
-        Ok(self.tx.rollback().await?)
+        match self.handle {
+            ReadTxHandle::Owned(tx) => Ok(tx.rollback().await?),
+            ReadTxHandle::Borrowed {
+                conn,
+                restore_timeout,
+            } => {
+                if let Some(prev) = restore_timeout {
+                    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                        .bind(prev)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1351,16 +1428,18 @@ async fn tighten_read_deadline(
     Ok(())
 }
 
-/// Run a single-statement event read as a [`ReadTransaction`], except on an
-/// autocommit session already under the deadline, where the statement alone
-/// is the read.
+/// Run a single-statement event read as a [`ReadTransaction`], except when
+/// `deadline` is [`ReadDeadline::Session`], where the session (and any outer
+/// proved-reader transaction) already carries the deadline and snapshot.
 pub(crate) async fn fetch_with_read_deadline(
     conn: &mut sqlx::PgConnection,
     query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
     deadline: ReadDeadline,
 ) -> Result<Vec<sqlx::postgres::PgRow>> {
     use sqlx::Connection as _;
-    if !conn.is_in_transaction() && deadline == ReadDeadline::Session {
+    if deadline == ReadDeadline::SessionOneShot
+        || (!conn.is_in_transaction() && deadline == ReadDeadline::Session)
+    {
         return Ok(query.fetch_all(conn).await?);
     }
     let mut read = ReadTransaction::begin(conn, deadline).await?;
@@ -2952,10 +3031,15 @@ impl Db {
                 .await
             }
             crate::LiveHistoryRoute::Replica(mut tx) => {
-                match crate::event::query_events_on(&mut tx, q, crate::event::ReadDeadline::Session)
-                    .await
+                match crate::event::query_events_on(
+                    &mut tx,
+                    q,
+                    crate::event::ReadDeadline::SessionOneShot,
+                )
+                .await
                 {
                     Ok(events) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", "sent_since");
                         Ok(events)
                     }
@@ -3030,7 +3114,7 @@ impl Db {
                 match crate::event::query_events_on(
                     &mut tx,
                     probe.as_ref().unwrap_or(q),
-                    crate::event::ReadDeadline::Session,
+                    crate::event::ReadDeadline::SessionOneShot,
                 )
                 .await
                 {
@@ -3044,11 +3128,13 @@ impl Db {
                         // None of the replica's Git candidates can cross the
                         // authorization boundary. Re-run the full page so
                         // visibility is applied before the limit on primary.
+                        tx.mark_clean();
                         drop(tx);
                         Self::record_route(path, "writer", "git_visibility");
                         self.query_events(scope, q).await
                     }
                     Ok(events) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         Ok(events)
                     }
@@ -3138,17 +3224,19 @@ impl Db {
                 match count_events_with_probe(
                     &mut tx,
                     probe.as_ref().unwrap_or(q),
-                    crate::event::ReadDeadline::Session,
+                    crate::event::ReadDeadline::SessionOneShot,
                     probe.is_some(),
                 )
                 .await
                 {
                     Ok((_, true)) => {
+                        tx.mark_clean();
                         drop(tx);
                         Self::record_route(path, "writer", "git_visibility");
                         self.count_events(scope, q).await
                     }
                     Ok((count, false)) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         Ok(count)
                     }
@@ -5743,10 +5831,8 @@ mod postgres_tests {
 
     /// Inside a replica read session's transaction, `ReadDeadline::Session`
     /// skips the tighten (the reader pool installs the deadline at connect)
-    /// but still reads under a savepoint, so the read's locks end with it and
-    /// a later DDL on the replica is not blocked by an idle session.
-    /// `PerRead` in the same transaction still tightens.
-    /// Mutation: tighten for `Session`, or drop its savepoint → RED.
+    /// and keeps its savepoint so locks end with the read; `SessionOneShot`
+    /// skips both the tighten and the savepoint; `PerRead` still tightens.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn session_deadline_reads_skip_the_tighten_and_release_locks() {
@@ -5773,6 +5859,30 @@ mod postgres_tests {
         .await
         .expect("count locks");
         assert_eq!(held, 0, "a Session read must release its locks");
+
+        let mut qb = QueryBuilder::new(
+            "SELECT current_setting('statement_timeout'), (SELECT count(*) FROM events)",
+        );
+        let rows = fetch_with_read_deadline(
+            &mut tx,
+            qb.build().persistent(true),
+            ReadDeadline::SessionOneShot,
+        )
+        .await
+        .expect("one-shot session read");
+        let inside: String = rows[0].get(0);
+        assert_eq!(inside, "1min", "SessionOneShot must not tighten");
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+             WHERE pid = pg_backend_pid() AND relation = 'events'::regclass",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count locks");
+        assert!(
+            held > 0,
+            "SessionOneShot runs directly in the outer tx without a savepoint"
+        );
 
         let mut qb = QueryBuilder::new("SELECT current_setting('statement_timeout')");
         let rows =

@@ -4047,16 +4047,14 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
 async fn read_session_statement_cancel_propagates_without_writer_rerun() {
     let fx = e_tag_fixture("scxl").await;
     let db = fx.routed_db().await;
-    let reader_tx = db
-        .read_pool
-        .as_ref()
-        .expect("reader pool")
-        .begin()
-        .await
-        .expect("begin reader tx");
+    let reader_tx = super::history_reads::ReaderTx::begin_on_pool_for_tests(
+        db.read_pool.as_ref().expect("reader pool"),
+    )
+    .await
+    .expect("begin reader tx");
     let mut session = ReadSession {
         inner: ReadSessionInner::Replica {
-            tx: super::history_reads::ReaderTx::new(reader_tx, None),
+            tx: reader_tx,
             writer: fx.writer.clone(),
         },
     };
@@ -4071,7 +4069,7 @@ async fn read_session_statement_cancel_propagates_without_writer_rerun() {
         unreachable!()
     };
     sqlx::query("SET LOCAL statement_timeout = '50ms'")
-        .execute(&mut ***tx)
+        .execute(&mut **tx)
         .await
         .expect("cap session");
     let mut locker = fx.replica.begin().await.expect("begin locker");
@@ -4169,16 +4167,14 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
 
     // Auxiliary scan on a proved replica session: a cancel neither re-runs on
     // the writer nor degrades the session for the rest of the request.
-    let reader_tx = db
-        .read_pool
-        .as_ref()
-        .expect("reader pool")
-        .begin()
-        .await
-        .expect("begin reader tx");
+    let reader_tx = super::history_reads::ReaderTx::begin_on_pool_for_tests(
+        db.read_pool.as_ref().expect("reader pool"),
+    )
+    .await
+    .expect("begin reader tx");
     let mut session = ReadSession {
         inner: ReadSessionInner::Replica {
-            tx: super::history_reads::ReaderTx::new(reader_tx, None),
+            tx: reader_tx,
             writer: fx.writer.clone(),
         },
     };
@@ -4186,7 +4182,7 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
         unreachable!()
     };
     sqlx::query("SET LOCAL statement_timeout = '50ms'")
-        .execute(&mut ***tx)
+        .execute(&mut **tx)
         .await
         .expect("cap session");
     let targets = [fx.root_hex.clone()];
@@ -4226,16 +4222,14 @@ async fn cancelled_thread_window_aux_names_the_replica_session() {
     use crate::thread_window::{AuxQuery, ScanBudget};
     let fx = e_tag_fixture("twaxd").await;
     let db = fx.routed_db().await;
-    let reader_tx = db
-        .read_pool
-        .as_ref()
-        .expect("reader pool")
-        .begin()
-        .await
-        .expect("begin reader tx");
+    let reader_tx = super::history_reads::ReaderTx::begin_on_pool_for_tests(
+        db.read_pool.as_ref().expect("reader pool"),
+    )
+    .await
+    .expect("begin reader tx");
     let mut session = ReadSession {
         inner: ReadSessionInner::Replica {
-            tx: super::history_reads::ReaderTx::new(reader_tx, None),
+            tx: reader_tx,
             writer: fx.writer.clone(),
         },
     };
