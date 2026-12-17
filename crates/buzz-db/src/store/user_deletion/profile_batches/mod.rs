@@ -56,6 +56,10 @@ pub struct ProfileBatchSummary {
     /// Outstanding prerequisites observed before preceding stages have applied changes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prerequisites: Vec<String>,
+    /// Records left in place because this community cannot confirm they are
+    /// the target's to delete. They never block cleanup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -71,6 +75,7 @@ struct Plan {
     scope: Scope,
     ops: Vec<rows::Operation>,
     blockers: Vec<String>,
+    skipped: Vec<String>,
 }
 
 impl UserDeletionStore {
@@ -150,7 +155,7 @@ impl UserDeletionStore {
             writer,
             &json!({"record":"profile_batches_start", "community":options.community,
             "target_pubkeys":plan.scope.targets, "read_only":!delete,
-            "blockers":plan.blockers,
+            "blockers":plan.blockers, "skipped":plan.skipped,
             "retained":["deletion records", "replay protection", "repositories"],
             "external_work":["media objects", "client caches", "online admission and writer fencing"]}),
         )?;
@@ -293,6 +298,7 @@ impl UserDeletionStore {
             batches,
             target_pubkeys: plan.scope.targets,
             prerequisites: plan.blockers,
+            skipped: plan.skipped,
         };
         line(writer, &summary)?;
         conn.close().await?;

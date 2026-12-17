@@ -42,8 +42,9 @@ pub(super) async fn inspect(conn: &mut PgConnection, scope: Scope, max_items: u3
         scope,
         ops: Vec::new(),
         blockers,
+        skipped: Vec::new(),
     };
-    let selected = events::select(conn, &plan.scope, max_items).await?;
+    let selected = events::select(conn, &plan.scope, max_items, &mut plan.skipped).await?;
     let ids: Vec<Vec<u8>> = selected.iter().map(|e| e.id.clone()).collect();
     // Threaded/channel-bearing data belongs to content cleanup; never break a surviving discussion.
     let threaded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thread_metadata WHERE community_id=$1 AND (event_id=ANY($2::bytea[]) OR parent_event_id=ANY($2::bytea[]) OR root_event_id=ANY($2::bytea[])))")

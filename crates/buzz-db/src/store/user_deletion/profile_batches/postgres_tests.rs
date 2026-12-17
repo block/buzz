@@ -1463,3 +1463,92 @@ async fn rebuilt_snapshot_keeps_a_survivor_replacement_and_never_names_a_target(
     );
     assert_eq!(before, export(&f.pool).await);
 }
+
+/// An agent definition is only its signer's claim. The departing account's
+/// own definition goes even when this community has no row for the agent;
+/// one this community cannot confirm is the account's to delete stays, is
+/// reported as skipped, and does not stop the cleanup. RED-on-revert: restore
+/// either hard stop and the deletion fails.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unconfirmed_agent_definitions_are_skipped_not_blocking() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let definition = |agent: &Keys| vec![vec!["d".into(), agent.public_key().to_hex()]];
+    // An agent never seen in this community.
+    let absent = Keys::generate();
+    let own = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            definition(&absent),
+            "absent agent",
+        )
+        .await;
+    // An agent this community records under another owner.
+    let foreign = Keys::generate();
+    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'foreign agent',$3)")
+        .bind(f.community).bind(foreign.public_key().to_bytes().as_slice())
+        .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    let claimed = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            definition(&foreign),
+            "foreign agent",
+        )
+        .await;
+    // Another key's definition of the departing account's agent.
+    let others = f
+        .event(
+            f.community,
+            &f.other,
+            30179,
+            definition(&f.agent),
+            "other's definition",
+        )
+        .await;
+    let preview = f
+        .store
+        .preview_profile_plan(&f.options(1), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(preview.record, "preview_complete");
+    assert_eq!(preview.skipped.len(), 2, "{:?}", preview.skipped);
+    for kept in [&claimed, &others] {
+        assert!(
+            preview
+                .skipped
+                .iter()
+                .any(|s| s.contains(&kept.id.to_hex())),
+            "{:?}",
+            preview.skipped
+        );
+    }
+    let deleted = f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(deleted.record, "delete_complete");
+    let remaining: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id=$1 AND kind IN (30177,30179)")
+            .bind(f.community)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert!(!remaining.contains(&own.id.to_bytes().to_vec()));
+    assert!(remaining.contains(&claimed.id.to_bytes().to_vec()));
+    assert!(remaining.contains(&others.id.to_bytes().to_vec()));
+    let foreign_kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(foreign.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(foreign_kept);
+}

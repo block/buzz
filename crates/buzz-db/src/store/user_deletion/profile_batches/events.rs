@@ -41,10 +41,17 @@ fn subject(tags: &Value, name: &str) -> Result<String> {
     normalize_user_deletion_pubkey(value)
 }
 
+/// Details reported per run; the rest are counted, keeping output bounded.
+const SKIPPED_DETAILS: usize = 100;
+
+/// Selects the target's profile events. Agent definitions whose ownership this
+/// community cannot confirm are left in place and described in `skipped`
+/// instead of stopping the cleanup.
 pub(super) async fn select(
     conn: &mut PgConnection,
     scope: &Scope,
     max: u32,
+    skipped: &mut Vec<String>,
 ) -> Result<Vec<Selected>> {
     // Scope before payload inspection. Case-insensitive subject comparison covers historical hex.
     // Historical replacement references survive unarchive removing the canonical row.
@@ -110,6 +117,8 @@ pub(super) async fn select(
     // Every replacement is strictly newer than every current snapshot from that signer.
     let mut next_time: HashMap<String, u64> = HashMap::new();
     let mut snapshot_index: HashMap<String, usize> = HashMap::new();
+    let mut has_local_row: HashMap<String, bool> = HashMap::new();
+    let mut skips = 0usize;
     for row in candidates {
         let kind: i32 = row.try_get("kind")?;
         let author: String = row.try_get("author")?;
@@ -122,15 +131,40 @@ pub(super) async fn select(
             0 | 10100 => authored,
             30177 | 30179 => {
                 let agent = subject(&tags, "d")?;
-                if authored && !scope.targets.contains(&agent) {
-                    return Err(invalid(
-                        "managed definition names an agent not currently owned in this community",
-                    ));
+                // The d tag is only the signer's claim: it removes the
+                // signer's own definition, never adds the agent to the targets.
+                let reason = if scope.targets.contains(&agent) {
+                    (author != scope.human).then_some("is signed by another key")
+                } else if !authored {
+                    None
+                } else if author != scope.human {
+                    Some("is signed by a target agent and names an agent this account does not own here")
+                } else {
+                    let exists = match has_local_row.get(&agent) {
+                        Some(exists) => *exists,
+                        None => {
+                            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=decode($2,'hex'))")
+                                .bind(scope.community).bind(&agent).fetch_one(&mut *conn).await?;
+                            has_local_row.insert(agent.clone(), exists);
+                            exists
+                        }
+                    };
+                    // With no local row the agent has nothing here to protect.
+                    exists.then_some(
+                        "names an agent whose user row here is not owned by this account",
+                    )
+                };
+                if let Some(reason) = reason {
+                    skips += 1;
+                    if skipped.len() < SKIPPED_DETAILS {
+                        let id: Vec<u8> = row.try_get("id")?;
+                        skipped.push(format!(
+                            "kind {kind} event {} signed by {author} for agent {agent} {reason}; left in place",
+                            hex::encode(id)
+                        ));
+                    }
                 }
-                if scope.targets.contains(&agent) && author != scope.human {
-                    return Err(invalid("managed agent definition belongs to another owner"));
-                }
-                authored && scope.targets.contains(&agent)
+                reason.is_none() && authored
             }
             30382 => {
                 let target = subject(&tags, "p")?;
@@ -207,6 +241,12 @@ pub(super) async fn select(
                 snapshot,
             });
         }
+    }
+    if skips > SKIPPED_DETAILS {
+        skipped.push(format!(
+            "{} more agent definitions skipped",
+            skips - SKIPPED_DETAILS
+        ));
     }
     Ok(out)
 }
