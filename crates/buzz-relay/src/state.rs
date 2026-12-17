@@ -2035,6 +2035,9 @@ pub struct AppState {
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+    /// Shared across all tenants and ingress adapters. Candidate lookups
+    /// must leave writer capacity for authenticated traffic.
+    pub(crate) nip_fi_candidate_reads: Arc<tokio::sync::Semaphore>,
     /// Zero-TTL per-community batcher coalescing concurrent live virtual-grant
     /// checks across audio frames and participants into one fresh DB query.
     pub(crate) nip_fi_virtual_grant_batcher: Arc<crate::nip_fi_virtual_trust::VirtualGrantBatcher>,
@@ -2172,6 +2175,9 @@ impl AppState {
         let audit_enabled = audit_arc.is_some();
         // Build NIP-FI components before moving config into the state Arc.
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
+        // At most a quarter of the writer pool for pre-admission lookups,
+        // with one slot even on a single-connection development relay.
+        let candidate_slots = (db.pool_stats().max / 4).max(1) as usize;
         let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
@@ -2337,6 +2343,7 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
+            nip_fi_candidate_reads: Arc::new(tokio::sync::Semaphore::new(candidate_slots)),
             nip_fi_virtual_grant_batcher: Arc::default(),
             nip_fi_virtual_rescan: Arc::default(),
             feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(

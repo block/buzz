@@ -360,6 +360,14 @@ pub(crate) struct NipFiAdmission<X = ()> {
     signed: bool,
 }
 
+/// Membership must retain the grant through the first durable owner link.
+/// Only an admitted request can supply this proof in production.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TokenOwner {
+    pub(crate) key: PublicKey,
+    pub(crate) grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
+}
+
 impl<X> fmt::Debug for NipFiAdmission<X> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NipFiAdmission")
@@ -405,8 +413,13 @@ impl<X> NipFiAdmission<X> {
 
     /// The owner named by a verified agent assertion (Enforce only). It
     /// takes the place of a NIP-OA owner in the relay-membership step.
-    pub(crate) fn token_owner(&self) -> Option<PublicKey> {
-        self.assertion.as_ref().and_then(VerifiedAssertion::owner)
+    pub(crate) fn token_owner(&self) -> Option<TokenOwner> {
+        let assertion = self.assertion()?;
+        // virtual_http_denial already refused virtual assertions without a grant.
+        Some(TokenOwner {
+            key: assertion.owner()?,
+            grant: crate::nip_fi_core::captured_grant(assertion),
+        })
     }
 
     /// Caller-supplied side-data from the NIP-98 extraction closure.
@@ -571,7 +584,7 @@ where
         };
         // Verifier success owes one terminal admission: the trace records
         // the allow below, or the denial when dropped on any other exit.
-        let (proof, assertion, now_mono, trace) = evaluate_enforce_steps(
+        evaluate_enforce_steps(
             headers,
             community.as_ref(),
             verifier,
@@ -606,24 +619,7 @@ where
                     http_denial(deny.class)
                 }
             },
-        )?;
-        // The handler may have awaited (tenant lookup) since the guard resolved
-        // the community; a snapshot that went stale meanwhile admits nothing.
-        if let Ok(community) = &community {
-            community.deadline().check().map_err(|class| {
-                record(WouldDeny::new(
-                    Stage::Deadline,
-                    class,
-                    crate::nip_fi_shadow::STALE,
-                ));
-                slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
-                slot.finish(AuthResult::Denied(
-                    crate::access::AuthReason::AuthorizationUnavailable,
-                ));
-                http_denial(class)
-            })?;
-        }
-        (proof, assertion, now_mono, trace)
+        )?
     };
 
     // The virtual issuer's last checks: agent-key exclusivity and a grant
@@ -635,17 +631,43 @@ where
     {
         crate::nip_fi_test_hooks::after_virtual_verify(virtual_community.community).await;
     }
-    if let Some(class) =
-        virtual_http_denial(owner_state, &community, &assertion, &proof, headers).await
-    {
-        let deny = WouldDeny::new(Stage::Owner, class, "virtual_grant");
-        crate::nip_fi_shadow::record_denial("http", label, deny.by(Some(proof.pubkey)));
-        slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
-        slot.finish(AuthResult::Denied(match class {
+    let owner_denial =
+        virtual_http_denial(owner_state, &community, &assertion, &proof, headers).await;
+    // The last storage read can outlive either the resolver snapshot or
+    // the delegation. No awaits between these checks and admission.
+    let now = Utc::now();
+    #[cfg(test)]
+    let now = FINAL_HTTP_TIME.try_with(|at| *at).unwrap_or(now);
+    let refusal = if let Some(class) = owner_denial {
+        let reason = match class {
             DenialClass::AuthorizationDenied => crate::access::AuthReason::Restricted,
             _ => crate::access::AuthReason::AuthorizationUnavailable,
-        }));
-        return Err(http_denial(class));
+        };
+        Some((
+            WouldDeny::new(Stage::Owner, class, "virtual_grant"),
+            AuthResult::Denied(reason),
+        ))
+    } else if let Some(class) = community
+        .as_ref()
+        .ok()
+        .and_then(|c| c.deadline().check().err())
+    {
+        Some((
+            WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE),
+            AuthResult::Denied(crate::access::AuthReason::AuthorizationUnavailable),
+        ))
+    } else if now >= assertion.upstream_authority_deadline() {
+        let expired =
+            crate::nip_fi_core::AssertionRejection::Verifier(buzz_auth::VerifierError::Expired);
+        Some((WouldDeny::assertion(expired), expired.auth_result()))
+    } else {
+        None
+    };
+    if let Some((deny, result)) = refusal {
+        crate::nip_fi_shadow::record_denial("http", label, deny.by(Some(proof.pubkey)));
+        slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
+        slot.finish(result);
+        return Err(http_denial(deny.class));
     }
 
     // Step 8: admit. An agent token's admission ends at its owner step, so
@@ -1035,6 +1057,11 @@ where
     }?;
     admission.record(slot, AuthMethod::Nip98);
     Ok(admission)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static FINAL_HTTP_TIME: DateTime<Utc>;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -2282,6 +2309,130 @@ mod tests {
                 assert_eq!(records, [expected], "{case:?}");
             }
         }
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_final_check_expires_at_delegation_equality_with_live_grant() {
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            let f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let agent = nostr::Keys::generate();
+            let owner = nostr::Keys::generate();
+            f.edit(&owner, true).await;
+            let now = Utc::now().timestamp() as u64;
+            let end = now + 30;
+            let event = buzz_auth::build_delegated_virtual_assertion_event(
+                &agent,
+                &owner,
+                &format!("https://{}", f.host()),
+                now,
+                now + 60,
+                &buzz_auth::default_delegation_conditions(end),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                buzz_auth::CLIENT_ATTACHED_HEADER,
+                buzz_auth::encode_virtual_assertion_header(&event)
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            );
+            let deadline = DateTime::from_timestamp(end as i64, 0).unwrap();
+            for (at, expected) in [
+                (deadline - chrono::Duration::milliseconds(1), Ok(())),
+                (deadline, Err(StatusCode::FORBIDDEN)),
+            ] {
+                let slot = AccessSlot::default();
+                let admission = admit_nip_fi_http(
+                    &slot,
+                    &headers,
+                    || Ok(Nip98Proof::new(agent.public_key(), ())),
+                    Communities::Relay(&f.state),
+                    None,
+                    NipFiMode::Enforce,
+                    &NoDenyMapConfigured,
+                    Some(&f.state),
+                );
+                let result = FINAL_HTTP_TIME
+                    .scope(
+                        at,
+                        with_resolved_community(Ok(f.resolved(&headers).await), admission),
+                    )
+                    .await;
+                assert_eq!(result.map(drop).map_err(|r| r.status()), expected);
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_first_owner_link_requires_the_admitted_generation() {
+            use crate::api::relay_members::{
+                enforce_relay_membership, stored_owner_link, OwnerLink,
+            };
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            let f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            let agent = nostr::Keys::generate();
+            let key = agent.public_key();
+            let owner = f.owner.public_key();
+            f.edit(&f.owner, true).await;
+            for stale in [true, false] {
+                let headers = f.carrier(&agent, Some(&f.owner));
+                let slot = AccessSlot::default();
+                let admission = with_resolved_community(
+                    Ok(f.resolved(&headers).await),
+                    admit_nip_fi_http(
+                        &slot,
+                        &headers,
+                        || Ok(Nip98Proof::new(key, ())),
+                        Communities::Relay(&f.state),
+                        None,
+                        NipFiMode::Enforce,
+                        &NoDenyMapConfigured,
+                        Some(&f.state),
+                    ),
+                )
+                .await
+                .map_err(|r| r.status())
+                .unwrap();
+                if stale {
+                    f.edit(&f.owner, false).await;
+                    f.edit(&f.owner, true).await;
+                }
+                let result = enforce_relay_membership(
+                    &f.state,
+                    &tenant,
+                    key.as_bytes(),
+                    None,
+                    None,
+                    admission.token_owner(),
+                )
+                .await;
+                let stored = stored_owner_link(&f.state, f.community, &key, &owner).await;
+                if stale {
+                    assert_eq!(stored, None);
+                    let refusal = result.unwrap_err();
+                    assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+                    assert_eq!(
+                        refusal.auth_result(),
+                        AuthResult::Denied(crate::access::AuthReason::Restricted)
+                    );
+                } else {
+                    assert_eq!(result.ok(), Some(Some(owner)));
+                    assert_eq!(stored, Some(OwnerLink::Linked));
+                }
+            }
+        }
+
         /// HTTP admission replays: verifier success opens a session that ends
         /// in exactly one admission, and a grant removed after verification
         /// but before the shared-storage recheck ends it in a denial.

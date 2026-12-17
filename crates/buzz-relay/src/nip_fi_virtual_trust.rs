@@ -42,20 +42,58 @@ const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RESCAN_SPREAD: Duration = Duration::from_secs(5);
 
 /// Whether the virtual grant connection `conn_id` was admitted under still
-/// carries its generation. `Ok(true)` for a JWT session or one not yet
-/// authenticated, which this does not govern.
-pub(crate) async fn live_grant_current(
-    state: &AppState,
-    conn_id: uuid::Uuid,
-) -> Result<bool, buzz_db::DbError> {
+/// carries its generation, coalesced per community through the pod's zero-TTL
+/// batcher. `Ok(true)` for a JWT session or one not yet authenticated, which
+/// this does not govern.
+pub(crate) async fn live_grant_current(state: &AppState, conn_id: uuid::Uuid) -> Result<bool, ()> {
     let Some((community, grant)) = state.conn_manager.virtual_grant(conn_id) else {
         return Ok(true);
     };
-    let rows = state
-        .db
-        .nip_fi_virtual_grants_batch(buzz_db::Scope::Home(community), &[grant.principal])
-        .await?;
-    Ok(rows.first().is_some_and(|(_, row)| grant.matches(row)))
+    state
+        .nip_fi_virtual_grant_batcher
+        .check(&state.db, community, grant)
+        .await
+}
+
+/// Batch-check live virtual grants for a set of connection IDs, grouped by
+/// community and deduplicated by principal through the pod's zero-TTL batcher.
+///
+/// Non-virtual connections return `Some(true)` with zero database I/O; revoked
+/// virtual connections return `Some(false)`; database read errors return `None`
+/// (fail closed).
+pub(crate) async fn check_virtual_conns(
+    state: &AppState,
+    conn_ids: &[uuid::Uuid],
+) -> std::collections::HashMap<uuid::Uuid, Option<bool>> {
+    use std::collections::HashMap;
+
+    let mut verdicts = HashMap::with_capacity(conn_ids.len());
+    let mut by_community: HashMap<buzz_core::CommunityId, Vec<(uuid::Uuid, Grant)>> =
+        HashMap::new();
+    for &conn_id in conn_ids {
+        match state.conn_manager.virtual_grant(conn_id) {
+            Some((community, grant)) => {
+                by_community
+                    .entry(community)
+                    .or_default()
+                    .push((conn_id, grant));
+            }
+            None => {
+                verdicts.insert(conn_id, Some(true));
+            }
+        }
+    }
+    for (community, entries) in by_community {
+        let grants: Vec<Grant> = entries.iter().map(|(_, grant)| *grant).collect();
+        let outcomes = state
+            .nip_fi_virtual_grant_batcher
+            .check_batch(&state.db, community, grants)
+            .await;
+        for ((conn_id, _), outcome) in entries.into_iter().zip(outcomes) {
+            verdicts.insert(conn_id, outcome.ok());
+        }
+    }
+    verdicts
 }
 
 /// A Client must remain unowned. A delegated session uses the owner's grant

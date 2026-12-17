@@ -9418,7 +9418,7 @@ mod postgres_tests {
             agent.public_key().as_bytes(),
             None,
             None,
-            token_owner,
+            token_owner.map(|key| crate::nip_fi_http::TokenOwner { key, grant: None }),
         )
         .await
         .map_err(|refusal| {

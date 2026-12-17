@@ -380,7 +380,8 @@ fn nip_fi_guard_steps(
 /// Paths the assertion guard never checks.
 fn nip_fi_guard_exempts(state: &AppState, request: &Request<Body>) -> bool {
     let path = request.uri().path();
-    // An empty virtual-issuer allowlist still needs a signed bootstrap path.
+    // The handler checks the tenant's JWT binding after NIP-98 and enforces
+    // JWT admission itself. Only an unbound tenant can bootstrap without it.
     if path == api::nip_fi_allowlist::PATH
         && matches!(
             *request.method(),

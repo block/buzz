@@ -70,6 +70,14 @@ mod tests {
 
         state.nip_fi_policy = Arc::new(HostMiss);
         assert!(resolve_bound(&state, &headers).await.unwrap().is_none());
+        headers.insert(
+            buzz_auth::CLIENT_ATTACHED_HEADER,
+            "Nostr assertion".parse().unwrap(),
+        );
+        assert!(matches!(
+            state.nip_fi_communities().resolve(&headers).await,
+            Err(DenialClass::AuthorizationUnavailable)
+        ));
         state.nip_fi_policy = Arc::new(LookupUnavailable);
         assert!(matches!(
             resolve_bound(&state, &headers).await,

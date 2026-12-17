@@ -22,7 +22,7 @@ use buzz_core::nip_fi::MAX_COMMAND_AGE_SECONDS;
 
 use super::{api_error, bridge};
 
-/// Bootstrap surface, authenticated independently of an ordinary FI session.
+/// Signed bootstrap for unbound communities. JWT-bound communities also require FI.
 pub(crate) const PATH: &str = "/api/nip-fi/allowlist";
 
 type Error = (StatusCode, Json<Value>);
@@ -73,6 +73,7 @@ fn parse_command(event: &Event, expected_audience: &str, now: u64) -> Option<Com
     })
 }
 
+#[allow(clippy::result_large_err)] // Preserve Axum responses, including NIP-FI challenge headers.
 async fn authenticate(
     state: &AppState,
     slot: &AccessSlot,
@@ -80,7 +81,7 @@ async fn authenticate(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
-) -> Result<(TenantContext, PublicKey), Error> {
+) -> axum::response::Result<(TenantContext, PublicKey)> {
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -96,7 +97,7 @@ async fn authenticate(
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "community_not_found"))?;
     if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
         slot.finish(AuthResult::Failed("invalid_authorization"));
-        return Err(api_error(StatusCode::UNAUTHORIZED, "invalid_authorization"));
+        return Err(api_error(StatusCode::UNAUTHORIZED, "invalid_authorization").into());
     }
     let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
     let proof = bridge::verify_bridge_auth_with_options(
@@ -109,6 +110,55 @@ async fn authenticate(
         body.is_some(),
     )?;
     slot.attempt(AuthMethod::Nip98, Some(proof.pubkey), true);
+    // Bootstrap only when there is no JWT binding. Off deployments can
+    // have bindings even though they do not build a resolver snapshot.
+    use crate::nip_fi_config::CommunitySource;
+    let config = &state.config.nip_fi;
+    let bound = match config.source {
+        CommunitySource::Env => config
+            .env_management_bound(tenant.host())
+            .map_err(|class| {
+                slot.finish(AuthResult::Denied(AuthReason::AuthorizationUnavailable));
+                crate::nip_fi_core::http_denial(class)
+            })?,
+        CommunitySource::Database => !state
+            .db
+            .lookup_nip_fi_binding_by_host(Scope::Fleet, tenant.host())
+            .await
+            .map_err(|error| unavailable(slot, error))?
+            .filter(|binding| binding.active)
+            .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable"))?
+            .issuers
+            .is_empty(),
+    };
+    let token_owner = if bound {
+        use crate::nip_fi_http::{admit_nip_fi_http, Nip98Proof};
+        let mode = config.mode.with_requirement(true);
+        let deny_map = state
+            .nip_fi_deny_map
+            .as_deref()
+            .filter(|_| mode.enforces())
+            .ok_or_else(|| {
+                slot.finish(AuthResult::Denied(AuthReason::AuthorizationUnavailable));
+                crate::nip_fi_core::http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
+            })?;
+        // Only the external issuer can authorize management of its fallback.
+        let admission = admit_nip_fi_http(
+            slot,
+            headers,
+            || Ok(Nip98Proof::new(proof.pubkey, ())),
+            state.nip_fi_jwt_communities(),
+            state.nip_fi_verifier.as_deref(),
+            mode,
+            deny_map,
+            Some(state),
+        )
+        .await?;
+        admission.record(slot, AuthMethod::Nip98);
+        admission.token_owner()
+    } else {
+        None
+    };
     bridge::enforce_http_admission(state, &tenant, &proof.pubkey).await?;
     bridge::check_nip98_replay(state, &tenant, proof.event_id_bytes)
         .await
@@ -116,14 +166,29 @@ async fn authenticate(
             slot.finish(error.auth_result());
             Error::from(error)
         })?;
-    let restriction = state
-        .db
-        .moderation_restriction_state(Scope::Home(tenant.community()), proof.pubkey.as_bytes())
+    if token_owner.is_some() {
+        // A direct admin still has to satisfy the agent owner's ban and
+        // association checks. The roster role below remains the signer's.
+        super::relay_members::enforce_relay_membership(
+            state,
+            &tenant,
+            proof.pubkey.as_bytes(),
+            None,
+            None,
+            token_owner,
+        )
         .await
-        .map_err(|error| unavailable(slot, error))?;
-    if restriction.banned {
-        slot.finish(AuthResult::Denied(AuthReason::Banned));
-        return Err(api_error(StatusCode::FORBIDDEN, "authorization_denied"));
+        .inspect_err(|refusal| slot.finish(refusal.auth_result()))?;
+    } else {
+        let restriction = state
+            .db
+            .moderation_restriction_state(Scope::Home(tenant.community()), proof.pubkey.as_bytes())
+            .await
+            .map_err(|error| unavailable(slot, error))?;
+        if restriction.banned {
+            slot.finish(AuthResult::Denied(AuthReason::Banned));
+            return Err(api_error(StatusCode::FORBIDDEN, "authorization_denied").into());
+        }
     }
     Ok((tenant, proof.pubkey))
 }
@@ -144,21 +209,19 @@ fn denied(slot: &AccessSlot) -> Error {
     api_error(StatusCode::FORBIDDEN, "authorization_denied")
 }
 
+#[allow(clippy::result_large_err)] // Preserve Axum responses, including NIP-FI challenge headers.
 pub(crate) async fn read(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     method: Method,
-) -> Result<Json<Value>, Error> {
+) -> axum::response::Result<Json<Value>> {
     if method != Method::GET {
-        return Err(api_error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-        ));
+        return Err(api_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed").into());
     }
     if query.is_some() {
-        return Err(bad_request(&slot, "invalid_request"));
+        return Err(bad_request(&slot, "invalid_request").into());
     }
     let (tenant, actor) = authenticate(&state, &slot, &headers, "GET", PATH, None).await?;
     let (enabled, keys) = state
@@ -172,22 +235,23 @@ pub(crate) async fn read(
     Ok(Json(json!({ "enabled": enabled, "keys": keys })))
 }
 
+#[allow(clippy::result_large_err)] // Preserve Axum responses, including NIP-FI challenge headers.
 pub(crate) async fn write(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Result<Json<Value>, Error> {
+) -> axum::response::Result<Json<Value>> {
     if query.is_some() {
-        return Err(bad_request(&slot, "invalid_request"));
+        return Err(bad_request(&slot, "invalid_request").into());
     }
     let (tenant, actor) = authenticate(&state, &slot, &headers, "POST", PATH, Some(&body)).await?;
     let event: Event =
         serde_json::from_slice(&body).map_err(|_| bad_request(&slot, "invalid_event"))?;
     if event.pubkey != actor {
         slot.finish(AuthResult::Denied(AuthReason::KeyMismatch));
-        return Err(api_error(StatusCode::FORBIDDEN, "authorization_denied"));
+        return Err(api_error(StatusCode::FORBIDDEN, "authorization_denied").into());
     }
     let audience = crate::nip_fi_nostr_policy::audience(&tenant)
         .ok_or_else(|| bad_request(&slot, "invalid_community_audience"))?;
@@ -222,22 +286,22 @@ pub(crate) async fn write(
             slot.finish(AuthResult::Success);
             Ok(Json(json!({ "accepted": true })))
         }
-        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Denied => Err(denied(&slot)),
+        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Denied => Err(denied(&slot).into()),
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Disabled => {
             slot.finish(AuthResult::Denied(AuthReason::AllowlistDenied));
-            Err(api_error(StatusCode::FORBIDDEN, "allowlist_disabled"))
+            Err(api_error(StatusCode::FORBIDDEN, "allowlist_disabled").into())
         }
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Replayed => {
             slot.finish(AuthResult::Failed("allowlist_command_replay"));
-            Err(api_error(StatusCode::CONFLICT, "event_replayed"))
+            Err(api_error(StatusCode::CONFLICT, "event_replayed").into())
         }
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Expired => {
             slot.finish(AuthResult::Failed("allowlist_command_expired"));
-            Err(api_error(StatusCode::BAD_REQUEST, "invalid_event"))
+            Err(api_error(StatusCode::BAD_REQUEST, "invalid_event").into())
         }
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Full => {
             slot.finish(AuthResult::Failed("allowlist_full"));
-            Err(api_error(StatusCode::CONFLICT, "allowlist_full"))
+            Err(api_error(StatusCode::CONFLICT, "allowlist_full").into())
         }
     }
 }

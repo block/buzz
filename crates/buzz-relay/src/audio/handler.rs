@@ -1129,7 +1129,14 @@ async fn run_active_audio_connection(
                     return;
                 }
             };
-            crate::api::relay_members::link_agent_owner(&state, &tenant, &pubkey, &owner).await
+            crate::api::relay_members::link_admission_owner(
+                &state,
+                &tenant,
+                &pubkey,
+                &owner,
+                nip_fi_assertion.as_ref(),
+            )
+            .await
         };
         if let Some(denial) = crate::handlers::auth::owner_link_denial(link, token_owner.is_some())
         {

@@ -304,10 +304,23 @@ impl LiveRelay {
         path: &str,
         body: String,
     ) -> (StatusCode, String) {
+        self.http_signed(Method::POST, host, keys, evidence, path, body)
+            .await
+    }
+
+    async fn http_signed(
+        &self,
+        method: Method,
+        host: &str,
+        keys: &Keys,
+        evidence: Option<&str>,
+        path: &str,
+        body: String,
+    ) -> (StatusCode, String) {
         let proof = EventBuilder::new(Kind::HttpAuth, "")
             .tags([
                 Tag::parse(["u", &format!("http://{host}{path}")]).unwrap(),
-                Tag::parse(["method", "POST"]).unwrap(),
+                Tag::parse(["method", method.as_str()]).unwrap(),
                 Tag::parse(["nonce", &uuid::Uuid::new_v4().to_string()]).unwrap(),
                 Tag::parse(["payload", &hex::encode(Sha256::digest(&body))]).unwrap(),
             ])
@@ -316,7 +329,7 @@ impl LiveRelay {
         let proof_b64 = STANDARD.encode(serde_json::to_vec(&proof).unwrap());
         let mut req = self
             .http
-            .request(Method::POST, format!("http://{}{path}", self.addr))
+            .request(method, format!("http://{}{path}", self.addr))
             .header("host", host)
             .header("authorization", format!("Nostr {proof_b64}"))
             .header("content-type", "application/json")
@@ -362,7 +375,13 @@ impl LiveRelay {
         );
     }
 
-    async fn edit_allowlist_key(&self, community: &Community, kind: u16, target: &Keys) {
+    async fn edit_allowlist_key(
+        &self,
+        community: &Community,
+        kind: u16,
+        target: &Keys,
+        bearer: &str,
+    ) {
         let event = EventBuilder::new(Kind::Custom(kind), "")
             .tags([
                 Tag::public_key(target.public_key()),
@@ -370,15 +389,23 @@ impl LiveRelay {
             ])
             .sign_with_keys(&community.owner)
             .expect("sign allowlist edit event");
-        let (status, body) = self
-            .http_post(
+        let body = serde_json::to_string(&event).expect("serialize allowlist edit");
+        let edit = |evidence| {
+            self.http_post(
                 community.host,
                 &community.owner,
-                None,
+                evidence,
                 COMMUNITY_PATH,
-                serde_json::to_string(&event).expect("serialize allowlist edit"),
+                body.clone(),
             )
-            .await;
+        };
+        let (status, refusal) = edit(None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "mixed community needs JWT: {refusal}"
+        );
+        let (status, body) = edit(Some(bearer)).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -667,6 +694,83 @@ async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn mixed_allowlist_checks_the_agent_owner_even_for_a_direct_admin() {
+    let mixed = seed(MIXED, false).await;
+    let mixed_aud = format!("https://{MIXED}");
+
+    let issuer = LocalJwksIssuer::start().await;
+    let communities_env = json!([{
+        "canonical_uri": mixed_aud,
+        "authorized_issuers": [ISSUER],
+    }])
+    .to_string();
+    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env);
+    assert!(
+        issuer.fetches.load(Ordering::SeqCst) >= 1,
+        "relay must warm JWKS from the local loopback mesh server"
+    );
+
+    relay.set_allowlist_enabled(&mixed, true).await;
+    let db = buzz_db::Db::from_pool(
+        sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap(),
+    );
+    let banned = Keys::generate();
+    db.ban_community_member(
+        buzz_db::Scope::Home(mixed.id),
+        banned.public_key().as_bytes(),
+        mixed.owner.public_key().as_bytes(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let owner = Keys::generate();
+    let conflicting = Keys::generate();
+    let agent_token = |key| {
+        format!(
+            "Bearer {}",
+            issuer.mint_agent_jwt(&mixed_aud, "admin-agent", &mixed.owner, key)
+        )
+    };
+    let banned_token = agent_token(&banned);
+    let valid_token = agent_token(&owner);
+    let conflicting_token = agent_token(&conflicting);
+    let admin = format!(
+        "Bearer {}",
+        issuer.mint_person_jwt(&mixed_aud, "mixed-owner", &mixed.owner)
+    );
+    let mut statuses = Vec::new();
+    for (evidence, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(admin.as_str()), StatusCode::OK),
+        (Some(banned_token.as_str()), StatusCode::FORBIDDEN),
+        (Some(valid_token.as_str()), StatusCode::OK),
+        (Some(conflicting_token.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = relay
+            .http_signed(
+                Method::GET,
+                MIXED,
+                &mixed.owner,
+                evidence,
+                COMMUNITY_PATH,
+                String::new(),
+            )
+            .await;
+        statuses.push((status, expected, body));
+    }
+    assert!(
+        statuses
+            .iter()
+            .all(|(actual, expected, _)| actual == expected),
+        "mixed list reads: {statuses:?}"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person_and_agent_sockets_survive(
 ) {
@@ -690,7 +794,13 @@ async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person
 
     // 1. Operator enables virtual allowlist on MIXED and community owner grants `principal`.
     relay.set_allowlist_enabled(&mixed, true).await;
-    relay.edit_allowlist_key(&mixed, ADD, &principal).await;
+    let admin = format!(
+        "Bearer {}",
+        issuer.mint_person_jwt(&mixed_aud, "mixed-owner", &mixed.owner)
+    );
+    relay
+        .edit_allowlist_key(&mixed, ADD, &principal, &admin)
+        .await;
 
     // 2. Open external JWT Person and Agent sockets (both reach EOSE).
     let person_bearer = format!(
@@ -756,7 +866,9 @@ async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person
     assert_ws_eose(&mut virtual_agent_ws, "virtual-agent-initial").await;
 
     // 4. Community owner removes `principal` from the virtual allowlist.
-    relay.edit_allowlist_key(&mixed, REMOVE, &principal).await;
+    relay
+        .edit_allowlist_key(&mixed, REMOVE, &principal, &admin)
+        .await;
 
     // 5. Both virtual sessions are fenced and subsequent virtual HTTP requests deny 403.
     assert_ws_fenced_after_virtual_removal(

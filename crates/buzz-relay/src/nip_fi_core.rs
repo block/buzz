@@ -132,19 +132,19 @@ impl VirtualIssuer {
     /// lookup is `Unavailable`, never `Off`: it establishes no absence.
     async fn lookup(state: &crate::state::AppState, headers: &HeaderMap) -> Self {
         match crate::nip_fi_nostr_policy::resolve_bound(state, headers).await {
-            Ok(Some(tenant)) => Self::read(&state.db, &tenant, headers).await,
-            Ok(None) => Self::Off,
-            Err(_) => Self::Unavailable,
+            Ok(Some(tenant)) => Self::read(state, &tenant, headers).await,
+            Ok(None) | Err(_) => Self::Unavailable,
         }
     }
 
     /// One read for `tenant`: its operator switch and the grant of the one
     /// key that could admit the presented event, its NIP-OA owner else its
-    /// signer. The verifier still proves that key; this only chooses the row.
+    /// signer. Validate before lookup, then verify again against the returned
+    /// grant at admission so neither trust nor freshness is inferred here.
     /// Without a candidate, an empty list behaves like an off switch so
     /// ordinary traffic keeps the JWT resolver's denial class.
     pub(crate) async fn read(
-        db: &buzz_db::Db,
+        state: &crate::state::AppState,
         tenant: &buzz_core::TenantContext,
         headers: &HeaderMap,
     ) -> Self {
@@ -153,12 +153,22 @@ impl VirtualIssuer {
         };
         let candidate = match extract_evidence(headers) {
             Ok(AttachedEvidence::Event(event)) => {
-                buzz_auth::virtual_assertion_principal(event).map(|key| key.to_bytes())
+                let Some(key) = buzz_auth::virtual_assertion_principal(event, &audience) else {
+                    return Self::Off;
+                };
+                Some(key.to_bytes())
             }
+            Err(_) if presents_virtual_evidence(headers) => return Self::Off,
             _ => None,
         };
+        // Never queue unauthenticated work behind the writer pool. Hold
+        // the permit for the entire read, including connection acquisition.
+        let Ok(_permit) = state.nip_fi_candidate_reads.try_acquire() else {
+            return Self::Unavailable;
+        };
         let scope = buzz_db::Scope::Home(tenant.community());
-        match db
+        match state
+            .db
             .nip_fi_virtual_candidate(scope, tenant.host(), candidate.as_ref())
             .await
         {
@@ -1594,7 +1604,9 @@ pub(crate) mod tests {
         fn the_candidate_is_the_owner_else_the_signer() {
             let (client, agent, owner) = (Keys::generate(), Keys::generate(), Keys::generate());
             let carrier = |h: HeaderMap| match extract_evidence(&h) {
-                Ok(AttachedEvidence::Event(event)) => buzz_auth::virtual_assertion_principal(event),
+                Ok(AttachedEvidence::Event(event)) => {
+                    buzz_auth::virtual_assertion_principal(event, AUD)
+                }
                 other => panic!("event evidence: {other:?}"),
             };
             assert_eq!(carrier(self_header(&client)), Some(client.public_key()));
@@ -1602,7 +1614,7 @@ pub(crate) mod tests {
                 carrier(delegated_header(&agent, &owner)),
                 Some(owner.public_key())
             );
-            assert_eq!(buzz_auth::virtual_assertion_principal("eyJ9"), None);
+            assert_eq!(buzz_auth::virtual_assertion_principal("eyJ9", AUD), None);
         }
 
         // An enabled community with no grants admits nobody, and a JWT
@@ -1795,7 +1807,7 @@ pub(crate) mod tests {
             /// through the production read.
             pub(crate) async fn resolved(&self, headers: &HeaderMap) -> ResolvedCommunity {
                 let tenant = buzz_core::TenantContext::resolved(self.community, self.host());
-                match VirtualIssuer::read(&self.state.db, &tenant, headers).await {
+                match VirtualIssuer::read(&self.state, &tenant, headers).await {
                     VirtualIssuer::On(community) => ResolvedCommunity::virtual_only(community),
                     other => panic!("allowlist must be on: {other:?}"),
                 }
@@ -1806,6 +1818,77 @@ pub(crate) mod tests {
             sqlx::PgPool::connect(&crate::test_support::database_url())
                 .await
                 .expect("connect test database")
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn invalid_virtual_evidence_never_needs_the_grant_store() {
+            let pool = pool().await;
+            let f = Fixture::new(pool.clone()).await;
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            let keys = Keys::generate();
+            let valid = f.carrier(&keys, None);
+            let mut duplicate = valid.clone();
+            duplicate.append(
+                CLIENT_ATTACHED_HEADER,
+                valid[CLIENT_ATTACHED_HEADER].clone(),
+            );
+            let now = chrono::Utc::now().timestamp() as u64;
+            let mut event =
+                buzz_auth::build_self_virtual_assertion_event(&keys, &f.audience, now, now + 60)
+                    .unwrap();
+            event.sig = buzz_auth::build_self_virtual_assertion_event(
+                &Keys::generate(),
+                &f.audience,
+                now,
+                now + 60,
+            )
+            .unwrap()
+            .sig;
+            let mut bad_signature = HeaderMap::new();
+            bad_signature.insert(
+                CLIENT_ATTACHED_HEADER,
+                buzz_auth::encode_virtual_assertion_header(&event)
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            );
+            pool.close().await;
+            assert_eq!(
+                VirtualIssuer::read(&f.state, &tenant, &valid).await,
+                VirtualIssuer::Unavailable
+            );
+            for invalid in [headers("Nostr eyJ9"), duplicate, bad_signature] {
+                assert_eq!(
+                    VirtualIssuer::read(&f.state, &tenant, &invalid).await,
+                    VirtualIssuer::Off
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn saturated_virtual_candidate_reads_refuse_without_waiting() {
+            let f = Fixture::new(pool().await).await;
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            f.edit(&f.owner, true).await;
+            let headers = f.carrier(&Keys::generate(), Some(&f.owner));
+            let limit = &f.state.nip_fi_candidate_reads;
+            let held = limit
+                .try_acquire_many(limit.available_permits() as u32)
+                .unwrap();
+            let read = || VirtualIssuer::read(&f.state, &tenant, &headers);
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), read())
+                    .await
+                    .unwrap(),
+                VirtualIssuer::Unavailable
+            );
+            drop(held);
+            assert!(matches!(
+                read().await,
+                VirtualIssuer::On(VirtualCommunity { grant: Some(_), .. })
+            ));
         }
 
         /// The captured generation must still be current, and self evidence

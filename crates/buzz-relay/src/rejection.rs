@@ -135,10 +135,7 @@ async fn enforce_live_grant(
         match crate::nip_fi_virtual_trust::live_grant_current(state, conn.conn_id).await {
             Ok(true) => return Ok(()),
             Ok(false) => ("restricted: authorization denied", true),
-            Err(error) => {
-                tracing::warn!(%error, "nip-fi virtual grant read failed");
-                ("restricted: authorization unavailable", false)
-            }
+            Err(()) => ("restricted: authorization unavailable", false),
         };
     match msg {
         ClientMessage::Req { sub_id, .. } | ClientMessage::ArtifactSync { sub_id, .. } => {

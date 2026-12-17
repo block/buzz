@@ -245,19 +245,12 @@ pub fn verify_virtual_issuer_event(
     verify_virtual_issuer_event_at(encoded_b64, policy, Utc::now())
 }
 
-/// The key whose grant could admit this event: the `auth` tag's owner, else
-/// the signer. Read before any signature check, so the relay can fetch that
-/// one grant and then verify against it; never a proof of either key. `None`
-/// for a carrier the verifier rejects before trust is consulted.
-pub fn virtual_assertion_principal(encoded_b64: &str) -> Option<PublicKey> {
-    let decoded = decode_carrier(encoded_b64).ok()?;
-    let raw_obj = parse_unique_object(&decoded).ok()?;
-    validate_raw_event_object(&raw_obj).ok()?;
-    let key = match parse_raw_tags(&raw_obj).ok()?.auth {
-        Some((owner, _, _)) => owner,
-        None => raw_obj.get("pubkey")?.as_str()?,
-    };
-    parse_lowercase_hex_pubkey(key).ok()
+/// Validate the carrier, audience, times and signatures before asking
+/// storage about the principal. This checks no grant and confers no trust.
+pub fn virtual_assertion_principal(encoded_b64: &str, audience: &str) -> Option<PublicKey> {
+    let policy = VirtualIssuerPolicy::new(audience.to_owned(), []).ok()?;
+    let checked = check_event(encoded_b64, &policy, Utc::now()).ok()?;
+    Some(checked.owner.unwrap_or(checked.signer))
 }
 
 /// Bounded standard-base64 decode of a carrier to UTF-8 JSON bytes, before
@@ -281,16 +274,19 @@ fn decode_carrier(encoded_b64: &str) -> Result<Vec<u8>, VerifierError> {
     Ok(decoded)
 }
 
-/// Verify a base64-encoded NIP-FI virtual-issuer event against `policy` at an
-/// explicit wall-clock instant `now`.
-///
-/// Every failure returns a [`VerifierError`] whose [`VerifierError::denial_class`]
-/// is [`super::denial::DenialClass::EvidenceRejected`] (`403`).
-fn verify_virtual_issuer_event_at(
+/// Cryptographically valid, still awaiting a trust decision.
+struct CheckedEvent {
+    signer: PublicKey,
+    owner: Option<PublicKey>,
+    deadlines: Vec<DateTime<Utc>>,
+    iat: DateTime<Utc>,
+}
+
+fn check_event(
     encoded_b64: &str,
     policy: &VirtualIssuerPolicy,
     now: DateTime<Utc>,
-) -> Result<VerifiedAssertion, VerifierError> {
+) -> Result<CheckedEvent, VerifierError> {
     // 1. Bounded base64 decode before any JSON parsing.
     let decoded = decode_carrier(encoded_b64)?;
 
@@ -368,22 +364,8 @@ fn verify_virtual_issuer_event_at(
     // 7. Mode dispatch: self Client (0 `auth` tags) vs delegated Agent (1 `auth` tag).
     //    Presence of an `auth` tag commits to the Agent path; an invalid `auth`
     //    tag never falls back to self Client even when the signer is listed.
-    let (actor_class, owner, subject, verification_key_id) = match parsed_tags.auth {
-        None => {
-            if !policy.trusts(&event.pubkey) {
-                return Err(VerifierError::UnknownIssuer);
-            }
-            event
-                .verify()
-                .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
-            let pk_hex = event.pubkey.to_hex();
-            (
-                ActorClass::Client,
-                None,
-                format!("client:{pk_hex}"),
-                format!("self:{pk_hex}"),
-            )
-        }
+    let owner = match parsed_tags.auth {
+        None => None,
         Some((owner_hex, conditions, sig_hex)) => {
             let owner = parse_lowercase_hex_pubkey(owner_hex)?;
             if owner == event.pubkey {
@@ -394,26 +376,59 @@ fn verify_virtual_issuer_event_at(
             let delegation_deadline = validate_delegation_conditions(conditions, iat_u64, now)?;
             deadlines.push(delegation_deadline);
 
-            if !policy.trusts(&owner) {
-                return Err(VerifierError::UnknownIssuer);
-            }
-
             verify_nip_oa_signature(&owner, &event.pubkey, conditions, &sig)?;
-            event
-                .verify()
-                .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
+            Some(owner)
+        }
+    };
+    event
+        .verify()
+        .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
+    Ok(CheckedEvent {
+        signer: event.pubkey,
+        owner,
+        deadlines,
+        iat,
+    })
+}
 
-            let owner_canon = owner.to_hex();
-            let agent_canon = event.pubkey.to_hex();
+/// Verify a base64-encoded NIP-FI virtual-issuer event against `policy` at an
+/// explicit wall-clock instant `now`.
+///
+/// Every failure returns a [`VerifierError`] whose [`VerifierError::denial_class`]
+/// is [`super::denial::DenialClass::EvidenceRejected`] (`403`).
+fn verify_virtual_issuer_event_at(
+    encoded_b64: &str,
+    policy: &VirtualIssuerPolicy,
+    now: DateTime<Utc>,
+) -> Result<VerifiedAssertion, VerifierError> {
+    let CheckedEvent {
+        signer,
+        owner,
+        deadlines,
+        iat,
+    } = check_event(encoded_b64, policy, now)?;
+    if !policy.trusts(&owner.unwrap_or(signer)) {
+        return Err(VerifierError::UnknownIssuer);
+    }
+    let (actor_class, subject, verification_key_id) = match owner {
+        None => {
+            let pk = signer.to_hex();
+            (
+                ActorClass::Client,
+                format!("client:{pk}"),
+                format!("self:{pk}"),
+            )
+        }
+        Some(owner) => {
+            let owner = owner.to_hex();
+            let agent = signer.to_hex();
             (
                 ActorClass::Agent,
-                Some(owner),
-                format!("agent:{owner_canon}:{agent_canon}"),
-                format!("delegated:{owner_canon}:{agent_canon}"),
+                format!("agent:{owner}:{agent}"),
+                format!("delegated:{owner}:{agent}"),
             )
         }
     };
-
     let hard_deadline = deadlines
         .iter()
         .copied()
@@ -423,7 +438,7 @@ fn verify_virtual_issuer_event_at(
     Ok(VerifiedAssertion::seal_virtual(
         policy.issuer_id(),
         subject,
-        event.pubkey,
+        signer,
         owner,
         actor_class,
         deadlines,

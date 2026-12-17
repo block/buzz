@@ -438,6 +438,7 @@ pub(crate) fn owner_link_denial(
     use crate::api::relay_members::OwnerLink;
     match link {
         OwnerLink::Linked => None,
+        OwnerLink::Revoked => Some(virtual_denial(buzz_auth::DenialClass::AuthorizationDenied)),
         OwnerLink::Conflict if token_owner => Some(AdmissionDenial {
             metric: "agent_owner_mismatch",
             reason: crate::api::relay_members::OWNER_MISMATCH,
@@ -897,11 +898,12 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // A token owner that differs from the stored owner is refused
             // (NIP-FI agent keys); an unset stored owner is recorded.
             if let Some(owner) = nip_oa_owner {
-                let link = crate::api::relay_members::link_agent_owner(
+                let link = crate::api::relay_members::link_admission_owner(
                     &state,
                     &conn.tenant,
                     &pubkey,
                     &owner,
+                    conn.nip_fi_assertion.as_ref(),
                 )
                 .await;
                 if let Some(denial) = owner_link_denial(link, token_owner.is_some()) {

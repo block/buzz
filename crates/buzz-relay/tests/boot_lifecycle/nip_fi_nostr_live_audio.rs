@@ -15,8 +15,11 @@ use super::*;
 
 const AUDIO_DENIAL: &str = r#"{"message":"restricted: authorization denied","type":"restricted"}"#;
 
-/// Joins `channel`'s huddle as `keys` with `evidence` and waits for `joined`.
-async fn join(relay: &Relay, channel: uuid::Uuid, keys: &Keys, evidence: &[String]) -> Socket {
+async fn audio_upgrade(
+    relay: &Relay,
+    channel: uuid::Uuid,
+    evidence: &[String],
+) -> (Socket, String) {
     let mut request = format!("ws://{}/huddle/{channel}/audio", relay.addr)
         .into_client_request()
         .unwrap();
@@ -34,13 +37,99 @@ async fn join(relay: &Relay, channel: uuid::Uuid, keys: &Keys, evidence: &[Strin
         .as_str()
         .unwrap()
         .to_owned();
+    (socket, challenge)
+}
+
+async fn answer_audio(socket: &mut Socket, challenge: String, keys: &Keys) {
     let auth = EventBuilder::auth(challenge, format!("ws://{A}").parse().unwrap())
         .sign_with_keys(keys)
         .unwrap();
     let auth = json!({"type": "auth", "event": auth, "protocol_version": 1});
-    send(&mut socket, auth).await;
+    send(socket, auth).await;
+}
+
+/// Joins `channel`'s huddle as `keys` with `evidence` and waits for `joined`.
+async fn join(relay: &Relay, channel: uuid::Uuid, keys: &Keys, evidence: &[String]) -> Socket {
+    let (mut socket, challenge) = audio_upgrade(relay, channel, evidence).await;
+    answer_audio(&mut socket, challenge, keys).await;
     audio_text(&mut socket, "joined").await;
     socket
+}
+
+// A failed first AUTH must neither persist the delegated owner nor evict
+// an existing ownerless session of the same key. Exercise both transports.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn revoked_before_root_auth_leaves_agent_ownerless() {
+    revoked_before_auth(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn revoked_before_audio_auth_leaves_agent_ownerless() {
+    revoked_before_auth(true).await;
+}
+
+async fn revoked_before_auth(audio: bool) {
+    let relay = Relay::start(VIRTUAL_ONLY);
+    let community = seed(A, false).await;
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    relay.set_enabled(&community, true).await;
+    relay.edit_key(&community, ADD, &agent).await;
+    relay.edit_key(&community, ADD, &owner).await;
+    let mut existing = relay
+        .assert_admitted(A, &agent, &self_evidence(&agent, A))
+        .await;
+    assert_read_served(&mut existing).await;
+    let database_url = std::env::var("DATABASE_URL").unwrap();
+    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
+    let channel = db
+        .create_channel(
+            buzz_db::Scope::Home(community.id),
+            "huddle",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Open,
+            None,
+            community.owner.public_key().as_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+
+    let evidence = agent_evidence(&agent, &owner);
+    let (mut pending, challenge) = if audio {
+        audio_upgrade(&relay, channel, &evidence).await
+    } else {
+        relay.ws_upgrade(A, &evidence).await.unwrap()
+    };
+    relay.edit_key(&community, REMOVE, &owner).await;
+    if audio {
+        answer_audio(&mut pending, challenge, &agent).await;
+        assert_eq!(
+            audio_text(&mut pending, "restricted").await["message"],
+            DENIED_NOTICE
+        );
+    } else {
+        assert_eq!(
+            ws_answer(&mut pending, &challenge, A, &agent).await,
+            json!(["NOTICE", DENIED_NOTICE])
+        );
+    }
+    let stored = db
+        .get_agent_channel_policy(
+            buzz_db::Scope::Home(community.id),
+            agent.public_key().as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.and_then(|(_, owner)| owner),
+        None,
+        "revoked grant linked an owner"
+    );
+    assert_read_served(&mut existing).await;
 }
 
 async fn audio_text(socket: &mut Socket, kind: &str) -> Value {

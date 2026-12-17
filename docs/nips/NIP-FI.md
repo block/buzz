@@ -220,15 +220,6 @@ virtual issuer rejects Bearer evidence. An unavailable JWT resolver cannot
 establish that a JWT binding is absent.
 [FI-TRACE-VIRTUAL-COMMUNITY]
 
-For a Buzz deployment enforcing only the virtual issuer, set
-`BUZZ_NIP_FI_MODE=enforce`, `BUZZ_NIP_FI_COMMUNITY_SOURCE=database`,
-`BUZZ_NIP_FI_ISSUERS=[]`, and a positive finite
-`BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS`. An empty issuer array is an
-explicit startup choice and authorizes no JWT issuer. Missing, blank, or
-malformed issuer settings remain configuration errors. Access still
-requires the community's enablement and allowlist. For Buzz rollout order and
-rollback, see the [deployment guide](../nip-fi-virtual-issuer-deployment.md).
-
 ### Allowlist management
 
 The operator submits a NIP-98 signed
@@ -256,14 +247,19 @@ with the authorized mutation so delivery of the same command cannot reapply
 a stale change. The relay processes the command directly, outside the event
 store.
 
-A relay MAY bound the number of entries per community. Buzz allows 4,096.
-A command adding a new key to a full list MUST fail with `409` and error
-`allowlist_full` without consuming its event ID. Adding a key already on the
-list and removing a key are unaffected.
+A relay MAY bound the number of entries per community. A command adding a
+new key to a full list MUST fail with `409` and error `allowlist_full`
+without consuming its event ID. Adding a key already on the list and
+removing a key are unaffected.
 
 A community owner or admin can read the bound community's list with a
 NIP-98 signed `GET /api/nip-fi/allowlist`, which returns an object with a
 boolean `enabled` and a `keys` array of lowercase hex pubkeys.
+
+When the community has a JWT issuer binding, both management operations
+MUST also require a current JWT assertion paired with the NIP-98 signer.
+A virtual assertion cannot authorize changes to its own trust list.
+Only a community without a JWT binding can bootstrap with NIP-98 alone.
 
 ### Signed assertion
 
@@ -361,14 +357,8 @@ shadow-only one. A disablement is one notification for the whole community:
 grant generations increase across all communities, so it closes the
 issuer's sessions at or below the highest retired generation. Peers MUST poll
 shared state to cover missed notifications, and MUST rescan promptly after
-reconnecting to the notification channel or falling behind it. Buzz schedules
-regular polls with 24 to 30 seconds of jittered delay. After a reconnect or
-lag, Buzz schedules a rescan with up to five seconds of jitter. Failed reads
-retry with jitter on a base delay that doubles from one to 30 seconds. At
-startup, a process whose first subscription attempt fails rescans once it
-subscribes. When the first attempt succeeds, a notification published
-before it was confirmed reaches that process only through its regular poll.
-Peer socket closure may follow asynchronously. Generation matching preserves
+reconnecting to the notification channel or falling behind it. Peer socket
+closure may follow asynchronously. Generation matching preserves
 sessions established under a fresh grant when a close arrives late.
 [FI-TRACE-VIRTUAL-LIVE-TRUST]
 

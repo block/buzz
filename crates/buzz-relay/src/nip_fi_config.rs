@@ -188,10 +188,13 @@ pub(super) struct CommunityEnvConfig {
 }
 
 /// The deployment's Host → community map (NIP-FI.md:193-197), resolved with
-/// no database access. Empty unless the mode is `enforce`.
+/// no database access. Only evaluating modes load usable JWT bindings.
 #[derive(Debug, Clone, Default)]
 pub struct NipFiCommunities {
     by_host: BTreeMap<String, Arc<CommunityBinding>>,
+    /// Off and repair retain host presence only. None means unreadable
+    /// in those modes, so no host can be proven safe to bootstrap.
+    inactive_hosts: Option<BTreeSet<String>>,
     /// Test-only: one community served at every Host, for fixtures that
     /// exercise enforce-mode handlers on per-test unique Hosts.
     #[cfg(test)]
@@ -207,6 +210,21 @@ impl NipFiCommunities {
             return Some(binding);
         }
         self.by_host.get(&normalize_host(raw_host))
+    }
+
+    fn inactive_hosts(env: &EnvSnapshot) -> Option<BTreeSet<String>> {
+        let raw = match env.var("BUZZ_NIP_FI_COMMUNITIES") {
+            Err(std::env::VarError::NotPresent) => return Some(BTreeSet::new()),
+            other => other.ok()?,
+        };
+        if raw.trim().is_empty() {
+            return Some(BTreeSet::new());
+        }
+        serde_json::from_str::<Vec<CommunityEnvConfig>>(&raw)
+            .ok()?
+            .into_iter()
+            .map(|entry| canonical_authority(&entry.canonical_uri).map(str::to_owned))
+            .collect()
     }
 
     /// Validate the community entries against the configured issuers. Errors
@@ -252,8 +270,7 @@ impl NipFiCommunities {
         }
         Ok(Self {
             by_host,
-            #[cfg(test)]
-            any_host: None,
+            ..Self::default()
         })
     }
 
@@ -362,7 +379,10 @@ impl NipFiRelayConfig {
                 mode,
                 source,
                 registry: IssuerRegistry::new(),
-                communities: NipFiCommunities::default(),
+                communities: NipFiCommunities {
+                    inactive_hosts: NipFiCommunities::inactive_hosts(env),
+                    ..Default::default()
+                },
                 jwks_configs: Vec::new(),
                 max_connection_lifetime_secs: 0,
                 command_configs: Vec::new(),
@@ -857,6 +877,18 @@ fn build_issuer(entry: &IssuerEnvConfig) -> Result<(IssuerPolicy, IssuerJwksConf
 // ── Duration helpers ──────────────────────────────────────────────────────────
 
 impl NipFiRelayConfig {
+    /// Env management may bootstrap only on a confirmed host miss.
+    /// Off and repair cannot verify a JWT for a configured host.
+    pub(crate) fn env_management_bound(&self, host: &str) -> Result<bool, buzz_auth::DenialClass> {
+        if self.mode.evaluates() {
+            return Ok(self.communities.resolve(host).is_some());
+        }
+        match &self.communities.inactive_hosts {
+            Some(hosts) if !hosts.contains(&normalize_host(host)) => Ok(false),
+            _ => Err(buzz_auth::DenialClass::AuthorizationUnavailable),
+        }
+    }
+
     /// Returns `true` when this deployment explicitly opted into a virtual-only
     /// database-sourced NIP-FI configuration (`BUZZ_NIP_FI_COMMUNITY_SOURCE=database`
     /// with explicit `BUZZ_NIP_FI_ISSUERS=[]`). An empty JWT issuer registry
@@ -2192,6 +2224,35 @@ mod tests {
             booted.contains(&"https://a.relay.test"),
             "the valid row must boot so resolve() is exercised"
         );
+    }
+
+    #[test]
+    fn inactive_env_management_bootstraps_only_confirmed_unbound_hosts() {
+        let communities = serde_json::json!([community_entry(
+            "https://a.relay.test",
+            &["https://issuer.test"]
+        )])
+        .to_string();
+        for mode in ["off", "deny_protected"] {
+            let load = |raw: &str| {
+                let env = EnvSnapshot::from_pairs(
+                    &crate::settings::RELAY_SETTINGS,
+                    [("BUZZ_NIP_FI_MODE", mode), ("BUZZ_NIP_FI_COMMUNITIES", raw)],
+                )
+                .unwrap();
+                NipFiRelayConfig::from_snapshot(&env).expect("boot without issuer configuration")
+            };
+            let cfg = load(&communities);
+            assert!(cfg.communities.resolve("a.relay.test").is_none());
+            let unavailable = Err(buzz_auth::DenialClass::AuthorizationUnavailable);
+            assert_eq!(cfg.env_management_bound("A.relay.test.:443"), unavailable);
+            assert_eq!(cfg.env_management_bound("b.relay.test"), Ok(false));
+            assert_eq!(load("").env_management_bound("a.relay.test"), Ok(false));
+            assert_eq!(
+                load("not json").env_management_bound("a.relay.test"),
+                unavailable
+            );
+        }
     }
 
     #[test]

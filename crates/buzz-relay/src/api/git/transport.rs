@@ -210,22 +210,22 @@ impl GitAuth {
         // Git reuses one signed token per session, so there is no replay
         // step: the membership and ban gates below make the final decision.
         slot.in_community(tenant.community());
-        let token_owner = admission.token_owner();
+        let token_owner = admission.token_owner().map(|proof| proof.key);
         let virtual_grant = admission
             .assertion()
             .and_then(crate::nip_fi_core::captured_grant);
         let issuer_until = admission
             .assertion()
             .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
-        let (event, signed_auth_created_at) = admission.into_extra();
+        let (event, signed_auth_created_at) = admission.extra();
 
         // Relay membership gate (NIP-43). Git cannot carry a standalone
         // x-auth-tag header through the credential-helper protocol, so agents
         // attach their NIP-OA attestation to the signed NIP-98 event, matching
         // the WebSocket NIP-42 flow. An event with any auth tag decides alone:
         // the header is read only when the event has none.
-        let event_auth_tag = crate::handlers::auth::extract_auth_tag_json(&event);
-        let auth_tag = match event_has_auth_tag(&event) {
+        let event_auth_tag = crate::handlers::auth::extract_auth_tag_json(event);
+        let auth_tag = match event_has_auth_tag(event) {
             true => event_auth_tag.as_deref(),
             false => crate::api::relay_members::extract_auth_tag_header(&parts.headers),
         };
@@ -251,7 +251,7 @@ impl GitAuth {
             crate::api::relay_members::extract_nip_oa_owner(
                 pubkey.as_bytes(),
                 auth_tag,
-                Some(signed_auth_created_at),
+                Some(*signed_auth_created_at),
             )
         });
         #[cfg(test)]
@@ -261,7 +261,7 @@ impl GitAuth {
             &tenant,
             pubkey.as_bytes(),
             auth_tag,
-            Some(signed_auth_created_at),
+            Some(*signed_auth_created_at),
             token_owner,
         )
         .await
@@ -311,9 +311,16 @@ impl GitAuth {
         // owner other than the stored one is refused; an unset one is
         // recorded.
         if let Some(owner) = owner {
-            use crate::api::relay_members::{link_agent_owner, OwnerLink};
-            match link_agent_owner(state, &tenant, &pubkey, &owner).await {
+            use crate::api::relay_members::{link_admission_owner, OwnerLink};
+            match link_admission_owner(state, &tenant, &pubkey, &owner, admission.assertion()).await
+            {
                 OwnerLink::Linked => {}
+                OwnerLink::Revoked => {
+                    let class = buzz_auth::DenialClass::AuthorizationDenied;
+                    crate::nip_fi_http::owner_refused(class, "virtual_grant");
+                    slot.finish(AuthResult::Denied(crate::access::AuthReason::Restricted));
+                    return Err(crate::nip_fi_core::http_denial(class));
+                }
                 OwnerLink::Conflict => {
                     if token_owner.is_some() {
                         crate::nip_fi_http::owner_refused(

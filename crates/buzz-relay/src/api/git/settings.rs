@@ -353,8 +353,14 @@ async fn authenticate(
         .or_else(|| relay_members::extract_nip_oa_owner(pubkey.as_bytes(), tag, signed_created_at));
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(tenant.community()).await;
-    let ban =
-        deny_banned_git_principal(&state.db, tenant.community(), &pubkey, owner, token_owner).await;
+    let ban = deny_banned_git_principal(
+        &state.db,
+        tenant.community(),
+        &pubkey,
+        owner,
+        token_owner.map(|proof| proof.key),
+    )
+    .await;
     caller
         .admit(ban, |refused| {
             crate::access::AuthResult::Denied(match refused.status() {

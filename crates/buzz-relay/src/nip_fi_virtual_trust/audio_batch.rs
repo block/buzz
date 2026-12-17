@@ -65,6 +65,27 @@ impl VirtualGrantBatcher {
         .await
     }
 
+    /// Verify a batch of grants for `community` together so all callers enter
+    /// one deduplicated primary-database read starting strictly after this call.
+    pub(crate) async fn check_batch(
+        self: &Arc<Self>,
+        db: &buzz_db::Db,
+        community: buzz_core::CommunityId,
+        grants: Vec<Grant>,
+    ) -> Vec<Result<bool, ()>> {
+        let db = db.clone();
+        self.check_batch_with(community, grants, move |community, keys| {
+            let db = db.clone();
+            async move {
+                db.nip_fi_virtual_grants_batch(buzz_db::Scope::Home(community), &keys)
+                    .await
+                    .map(|rows| rows.into_iter().collect())
+                    .map_err(|error| error.to_string())
+            }
+        })
+        .await
+    }
+
     /// Coalescing core parameterized over the authoritative batch reader so
     /// unit tests and the local performance harness drive the exact production
     /// state machine.
@@ -78,20 +99,45 @@ impl VirtualGrantBatcher {
         F: Fn(buzz_core::CommunityId, Vec<[u8; 32]>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = BatchResult> + Send,
     {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.check_batch_with(community, vec![grant], fetch)
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(Err(()))
+    }
+
+    async fn check_batch_with<F, Fut>(
+        self: &Arc<Self>,
+        community: buzz_core::CommunityId,
+        grants: Vec<Grant>,
+        fetch: F,
+    ) -> Vec<Result<bool, ()>>
+    where
+        F: Fn(buzz_core::CommunityId, Vec<[u8; 32]>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = BatchResult> + Send,
+    {
+        if grants.is_empty() {
+            return Vec::new();
+        }
+        let mut waiters = Vec::with_capacity(grants.len());
+        let mut receivers = Vec::with_capacity(grants.len());
+        for grant in grants {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            waiters.push(GrantWaiter { grant, tx });
+            receivers.push(rx);
+        }
         let should_spawn = {
             let mut map = self
                 .communities
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let waiter = GrantWaiter { grant, tx };
             match map.entry(community) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().push(waiter);
+                    entry.get_mut().extend(waiters);
                     false
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(vec![waiter]);
+                    entry.insert(waiters);
                     true
                 }
             }
@@ -104,7 +150,11 @@ impl VirtualGrantBatcher {
             });
         }
 
-        rx.await.unwrap_or(Err(()))
+        let mut results = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            results.push(rx.await.unwrap_or(Err(())));
+        }
+        results
     }
 
     async fn drive_community<F, Fut>(&self, community: buzz_core::CommunityId, fetch: F)
@@ -703,5 +753,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `check_batch_with` enqueues all sockets for one community atomically so
+    /// many sockets sharing a few principals execute one deduplicated SQL read
+    /// while still evaluating Client vs Agent ownership per socket.
+    #[tokio::test]
+    async fn check_batch_coalesces_many_sockets_sharing_principals_into_one_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(0xDD));
+        let (owner_owned, owner_free, revoked) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let batcher = Arc::new(VirtualGrantBatcher::default());
+        let queries = Arc::new(AtomicUsize::new(0));
+        let key_counts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+
+        let grants = vec![
+            Grant {
+                principal: owner_owned,
+                generation: 10,
+                client: true,
+            },
+            Grant {
+                principal: owner_owned,
+                generation: 10,
+                client: false,
+            },
+            Grant {
+                principal: owner_owned,
+                generation: 10,
+                client: false,
+            },
+            Grant {
+                principal: owner_free,
+                generation: 20,
+                client: true,
+            },
+            Grant {
+                principal: owner_free,
+                generation: 20,
+                client: false,
+            },
+            Grant {
+                principal: revoked,
+                generation: 30,
+                client: true,
+            },
+            Grant {
+                principal: revoked,
+                generation: 30,
+                client: false,
+            },
+        ];
+
+        let q = Arc::clone(&queries);
+        let kc = Arc::clone(&key_counts);
+        let results = batcher
+            .check_batch_with(community, grants, move |_c, keys| {
+                let q = Arc::clone(&q);
+                let kc = Arc::clone(&kc);
+                async move {
+                    q.fetch_add(1, Ordering::SeqCst);
+                    kc.lock().unwrap().push(keys.len());
+                    Ok(HashMap::from([
+                        (
+                            owner_owned,
+                            LiveGrant {
+                                generation: 10,
+                                has_owner: true,
+                            },
+                        ),
+                        (
+                            owner_free,
+                            LiveGrant {
+                                generation: 20,
+                                has_owner: false,
+                            },
+                        ),
+                    ]))
+                }
+            })
+            .await;
+
+        assert_eq!(
+            results,
+            vec![
+                Ok(false),
+                Ok(true),
+                Ok(true),
+                Ok(true),
+                Ok(true),
+                Ok(false),
+                Ok(false),
+            ]
+        );
+        assert_eq!(
+            queries.load(Ordering::SeqCst),
+            1,
+            "one batched query for all 7 sockets"
+        );
+        assert_eq!(
+            *key_counts.lock().unwrap(),
+            vec![3],
+            "deduplicated to 3 principals"
+        );
     }
 }
