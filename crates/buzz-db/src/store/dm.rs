@@ -1167,6 +1167,7 @@ pub(crate) async fn convert_dm_in_transaction(
     .bind(&agents)
     .execute(&mut *conn)
     .await?;
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         "UPDATE channel_members SET hidden_at = NULL \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
