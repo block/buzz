@@ -193,7 +193,11 @@ export function RepoDetailPage() {
   } = useRepo(repoId, {
     preview: showMockRepo,
   });
-  const { data: refs, isLoading: refsLoading } = useRepoRefs(repoId, {
+  const {
+    data: refs,
+    isLoading: refsLoading,
+    error: refsError,
+  } = useRepoRefs(repoId, {
     ownerPubkey: repo?.owner,
     preview: showMockRepo,
   });
@@ -301,7 +305,11 @@ export function RepoDetailPage() {
         </div>
 
         {/* Refs & HEAD */}
-        <RepoRefsSection refs={refs} isLoading={refsLoading} />
+        <RepoRefsSection
+          refs={refs}
+          isLoading={refsLoading}
+          error={refsError}
+        />
 
         {/* Clone/browse error banner */}
         {browseError && (
