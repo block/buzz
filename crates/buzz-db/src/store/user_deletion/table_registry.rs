@@ -99,6 +99,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Backfill job state."),
     t("channel_heads", Handled, &[PurgeContent],
         "Content clears latest-message previews that point at deleted messages."),
+    t("channel_import_jobs", Keep, &[],
+        "Channel import job history and deduplication records survive the requester, \
+         matching channels; requester_pubkey records who opted the channel into import."),
     t("channel_members", Handled, &[PurgeAccount],
         "Delete the user's memberships; clear invited_by and removed_by on others."),
     t("channels", Keep, &[],

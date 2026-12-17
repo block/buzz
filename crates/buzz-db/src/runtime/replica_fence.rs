@@ -113,6 +113,40 @@ pub(crate) async fn guard_event_created_at_floor(
     Ok(())
 }
 
+/// Replica-fence gate for historical per-channel import batch transactions.
+///
+/// Backdated channel events are admitted ONLY when `job_id` is currently
+/// `running` for `(tx.community(), channel_id)` and its `warm_until` barrier
+/// has elapsed on the database clock, guaranteeing that every replica snapshot
+/// capable of proving a valid fence entry observes the running import job and
+/// routes covered reads for `channel_id` to the writer.
+pub(crate) async fn guard_event_created_at_floor_for_channel_import(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    job_id: Uuid,
+) -> crate::Result<()> {
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM channel_import_jobs \
+             WHERE community_id = $1 \
+               AND id = $2 \
+               AND target_channel_id = $3 \
+               AND status = 'running' \
+               AND warm_until IS NOT NULL \
+               AND warm_until <= clock_timestamp() \
+         )",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(job_id)
+    .bind(channel_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if !admitted {
+        return Err(crate::DbError::CreatedAtFloorRejected);
+    }
+    Ok(())
+}
+
 /// Deployment-global advisory-lock key ordering compliant channel-event write
 /// transactions against the writer probe handshake.
 ///

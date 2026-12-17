@@ -451,6 +451,7 @@ pub(crate) enum RouteDecision {
 /// every descendant module — tuple-struct field privacy is module-scoped —
 /// so the token lives in its own module and E0423 enforces the invariant.
 pub(crate) mod route_proof {
+    use buzz_core::CommunityId;
     use uuid::Uuid;
 
     /// Proof that a query/page can only return rows with a real channel —
@@ -467,7 +468,10 @@ pub(crate) mod route_proof {
     /// `EventQuery` purely to mint a token — the proof must be the SQL's
     /// shape, not "someone assembled a struct".
     #[derive(Clone, Copy)]
-    pub(crate) struct ChannelScoped(());
+    pub(crate) struct ChannelScoped {
+        community_id: CommunityId,
+        channel_id: Option<Uuid>,
+    }
 
     impl ChannelScoped {
         /// Constructor 1: the query pins a single channel
@@ -484,7 +488,10 @@ pub(crate) mod route_proof {
         pub(crate) fn from_pinned_channel(q: &crate::event::EventQuery) -> Option<Self> {
             q.channel_id
                 .filter(|channel| *channel != crate::HOME_CHANNEL_ID)
-                .map(|_| ChannelScoped(()))
+                .map(|channel_id| ChannelScoped {
+                    community_id: q.community_id,
+                    channel_id: Some(channel_id),
+                })
         }
 
         /// Constructor 2 (thread pages): the page is an inner JOIN from
@@ -493,16 +500,32 @@ pub(crate) mod route_proof {
         /// concrete channel (`ThreadMetadataParams.channel_id: Uuid`,
         /// non-Option). Channel-bearing by construction of the join, not by
         /// query predicate.
-        pub(crate) fn from_thread_metadata_join() -> Self {
-            ChannelScoped(())
+        pub(crate) fn from_thread_metadata_join(community_id: CommunityId) -> Self {
+            ChannelScoped {
+                community_id,
+                channel_id: None,
+            }
         }
 
         /// Constructor 3 (channel windows): the channel arrives as a bare
         /// `Uuid` argument and the SQL binds it unconditionally
         /// (`e.channel_id = $2` in `get_channel_window_on`); every served
         /// row is channel-bearing. No `EventQuery` exists on this path.
-        pub(crate) fn from_channel_id(channel_id: Uuid) -> Option<Self> {
-            (channel_id != crate::HOME_CHANNEL_ID).then_some(ChannelScoped(()))
+        pub(crate) fn from_channel_id(community_id: CommunityId, channel_id: Uuid) -> Option<Self> {
+            (channel_id != crate::HOME_CHANNEL_ID).then_some(ChannelScoped {
+                community_id,
+                channel_id: Some(channel_id),
+            })
+        }
+
+        /// The community this covered read belongs to.
+        pub(crate) fn community_id(self) -> CommunityId {
+            self.community_id
+        }
+
+        /// The specific channel pinned by this proof, if known ahead of the query.
+        pub(crate) fn channel_id(self) -> Option<Uuid> {
+            self.channel_id
         }
     }
 }
@@ -590,10 +613,14 @@ impl RoutePredicate {
     /// replayed?" — and a head fetch is bounded. The channel id is the
     /// bare-`Uuid` proof that the window SQL pins a channel.
     pub(crate) fn from_channel_cursor(
+        community_id: CommunityId,
         channel_id: Uuid,
         cursor: &Option<(DateTime<Utc>, Vec<u8>)>,
     ) -> Self {
-        match (cursor, ChannelScoped::from_channel_id(channel_id)) {
+        match (
+            cursor,
+            ChannelScoped::from_channel_id(community_id, channel_id),
+        ) {
             (Some((ts, _)), Some(proof)) => RoutePredicate::Covered { upper: *ts, proof },
             _ => RoutePredicate::Bounded,
         }
@@ -2320,31 +2347,55 @@ impl Db {
             None
         };
         match self.proved_reader(read_pool, operation).await {
-            Ok((tx, entry)) => {
+            Ok((mut tx, entry)) => {
                 // Re-evaluate against the entry the session actually proved
                 // (it may be older than the shared newest).
                 let bounded_holds = || {
                     self.replica_read_max_age
                         .is_some_and(|budget| entry.committed_at.elapsed() <= budget)
                 };
-                let verdict: Option<&'static str> = match &predicate {
-                    RoutePredicate::Bounded => bounded_holds().then_some("fresh"),
-                    RoutePredicate::Covered { upper, .. } => {
-                        (*upper <= entry.fence_wall).then_some("covered")
-                    }
-                    // No upper bound: the caller post-verifies the served
-                    // rows against the proved wall.
-                    RoutePredicate::CoveredPostVerified { .. } => Some("covered"),
-                    RoutePredicate::BoundedOrCovered { upper, .. } => {
-                        if *upper <= entry.fence_wall {
-                            Some("covered")
-                        } else {
-                            bounded_holds().then_some("fresh")
+                let (verdict, covered_proof): (Option<&'static str>, Option<ChannelScoped>) =
+                    match &predicate {
+                        RoutePredicate::Bounded => (bounded_holds().then_some("fresh"), None),
+                        RoutePredicate::Covered { upper, proof } => (
+                            (*upper <= entry.fence_wall).then_some("covered"),
+                            Some(*proof),
+                        ),
+                        // No upper bound: the caller post-verifies the served
+                        // rows against the proved wall.
+                        RoutePredicate::CoveredPostVerified { proof } => {
+                            (Some("covered"), Some(*proof))
                         }
-                    }
-                };
+                        RoutePredicate::BoundedOrCovered { upper, proof } => {
+                            if *upper <= entry.fence_wall {
+                                (Some("covered"), Some(*proof))
+                            } else {
+                                (bounded_holds().then_some("fresh"), None)
+                            }
+                        }
+                    };
                 match verdict {
                     Some(reason) => {
+                        // Covered reads depend on the channel-event floor; any
+                        // channel with a running or recently-finished backfill
+                        // job stays pinned to the writer on the exact same
+                        // REPEATABLE READ reader snapshot (fail closed on error).
+                        if let Some(proof) = covered_proof {
+                            match crate::channel_import::is_channel_writer_pinned_on(
+                                &mut tx,
+                                proof.community_id(),
+                                proof.channel_id(),
+                            )
+                            .await
+                            {
+                                Ok(false) => {}
+                                Ok(true) | Err(_) => {
+                                    Self::record_route(path, "writer", "channel_import_active");
+                                    Self::record_spill(path, "channel_import_active");
+                                    return Ok(RouteDecision::Writer);
+                                }
+                            }
+                        }
                         // Span only: the caller records the metric once the
                         // page is served. Until then, an early return from
                         // replica work is still attributed to the reader.

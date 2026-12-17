@@ -948,7 +948,7 @@ impl Db {
             Some(_) => (
                 "thread_cursor",
                 RoutePredicate::CoveredPostVerified {
-                    proof: ChannelScoped::from_thread_metadata_join(),
+                    proof: ChannelScoped::from_thread_metadata_join(community_id),
                 },
             ),
             None => ("thread_head", RoutePredicate::Bounded),
@@ -1150,7 +1150,7 @@ impl Db {
         match self
             .route_read(
                 path,
-                RoutePredicate::from_channel_cursor(channel_id, &cursor),
+                RoutePredicate::from_channel_cursor(community_id, channel_id, &cursor),
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
             .await?
