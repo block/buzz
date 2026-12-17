@@ -23,12 +23,12 @@ workflows:
         - 'actions/upload-artifact@v7.0.1'
         - 'mozilla-actions/sccache-action@v0.0.11'
         - 'rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3'
-        - 'rui314/setup-mold@v1'
         - 'swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32'
         - 'taiki-e/install-action@v2.79.15'
     '.github/workflows/_ci-rust.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@v6.0.3'
+        - 'mozilla-actions/sccache-action@v0.0.11'
         - 'rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3'
         - 'swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32'
         - 'taiki-e/install-action@v2.79.15'
@@ -79,6 +79,7 @@ workflows:
         - 'docker/login-action@v4.2.0'
         - 'docker/metadata-action@v6.1.0'
         - 'docker/setup-buildx-action@v4.1.0'
+    '.github/workflows/merge-queue-dco.yml': []
     '.github/workflows/mesh-lifecycle.yml':
         - 'actions/cache@v5.1.0'
         - 'actions/checkout@v6.0.3'

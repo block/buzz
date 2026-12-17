@@ -98,7 +98,7 @@ jobs:
         if: github.event_name == 'push' || inputs.git_gate
         run: just verify-git-gate
       - name: Set up sccache
-        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        uses: Mozilla-Actions/sccache-action@v0.0.11
         with:
           version: v0.16.0
       - name: Start sccache
