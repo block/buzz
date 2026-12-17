@@ -110,12 +110,6 @@ pub(crate) async fn guard_event_created_at_floor(
     check_event_created_at_floor(channel_id, below_floor)
 }
 
-/// Evaluate the boolean floor predicate computed inline on an `INSERT INTO
-/// events ... RETURNING` statement.
-///
-/// Matches [`guard_event_created_at_floor`]: NULL-channel rows never enter
-/// covered channel windows and pass unconditionally; channel-scoped rows with
-/// `below_floor == true` fail with [`crate::DbError::CreatedAtFloorRejected`].
 pub(crate) fn check_event_created_at_floor(
     channel_id: Option<Uuid>,
     below_floor: bool,

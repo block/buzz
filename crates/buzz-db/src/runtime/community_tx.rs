@@ -111,12 +111,7 @@ pub struct CommunityTx {
     scope: WriteScope,
     /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
-    /// Channels explicitly known to have no TTL (`ttl_seconds IS NULL`), whose
-    /// TTL refresh [`CommunityTx::commit`] skips to avoid unnecessary
-    /// savepoints and zero-row updates on permanent channels.
     skip_ttl_refresh_channels: BTreeSet<Uuid>,
-    /// Searchable event IDs whose `search_outbox` row was already inserted in
-    /// the same statement as the `events` insert on this transaction.
     search_outbox_enqueued: Vec<[u8; 32]>,
     /// Activity rows [`CommunityTx::commit`] hands off once committed.
     activity: BTreeMap<Uuid, crate::store::activity::Staged>,
@@ -264,14 +259,10 @@ impl CommunityTx {
         self.ttl_refresh_channels.remove(&channel);
     }
 
-    /// Record that `event_id` already inserted its `search_outbox` row inside
-    /// the event insert statement on this transaction.
     pub(crate) fn mark_search_outbox_enqueued(&mut self, event_id: [u8; 32]) {
         self.search_outbox_enqueued.push(event_id);
     }
 
-    /// Consume the marker indicating `event_id` was already enqueued into
-    /// `search_outbox` on this transaction.
     pub(crate) fn take_search_outbox_enqueued(&mut self, event_id: &[u8]) -> bool {
         if let Some(pos) = self
             .search_outbox_enqueued

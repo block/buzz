@@ -1257,10 +1257,6 @@ pub(crate) async fn check_channel_write(
     Ok(())
 }
 
-/// Load lightweight channel write-gate metadata (from the fenced write-meta
-/// cache). A missing row is `Ok(None)`, and callers keep their missing-row
-/// behavior. Any other lookup error is returned as an internal error, so the
-/// write is denied instead of silently skipping the archive check.
 pub(crate) async fn load_channel_for_write(
     tenant: &TenantContext,
     state: &AppState,
@@ -1276,9 +1272,6 @@ pub(crate) async fn load_channel_for_write(
     }
 }
 
-/// Uncached variant of [`load_channel_for_write`] for scheduled checks and
-/// releases, which always observe fresh archive/delete state directly from the
-/// writer pool.
 async fn load_channel_for_write_fresh(
     tenant: &TenantContext,
     state: &AppState,

@@ -175,9 +175,6 @@ pub async fn next_index_version(pool: &PgPool) -> Result<i64> {
         .await?)
 }
 
-/// Whether `search_outbox` is enabled and `kind` inserts directly into
-/// `search_outbox` on event creation (eligible to be folded into the event
-/// insert CTE).
 pub(crate) fn is_enabled_for_kind(kind: i32) -> bool {
     ENABLED.load(Ordering::Relaxed) && SEARCHABLE_KINDS.contains(&kind)
 }

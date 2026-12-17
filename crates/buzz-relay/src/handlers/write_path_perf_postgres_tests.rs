@@ -1,16 +1,3 @@
-//! Postgres-backed correctness tests and reproducible before-vs-after
-//! wire-level benchmark for the channel event write-path optimizations:
-//!
-//! 1. Immediate cache invalidation on channel edit (including TTL enablement,
-//!    archive, and unarchive), member role change/removal, and cross-pod
-//!    `CacheInvalidation` application.
-//! 2. 500 `kind:9` writes on a permanent channel comparing baseline (uncached
-//!    pre-tx lookups including full `ChannelRecord` with 16 KiB `canvas TEXT`,
-//!    separate created_at floor SELECT, and unconditional `SAVEPOINT` TTL
-//!    refresh) against the optimized `ingest_event` write path through a
-//!    loopback Postgres wire-protocol proxy that counts exact SQL executions,
-//!    wire round-trips, and `SAVEPOINT` statements.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,11 +19,8 @@ use crate::handlers::ingest::{ingest_event, HttpAuthMethod, IngestAuth, IngestEr
 use crate::state::AppState;
 
 struct WireCounters {
-    /// Total SQL statements executed (`'Q'` SimpleQuery + `'E'` ExtendedQuery Execute).
     statements: AtomicUsize,
-    /// Total client->server query round-trips (`'Q'` SimpleQuery + `'S'` Sync).
     round_trips: AtomicUsize,
-    /// Total `SAVEPOINT` statements observed on the wire.
     savepoints: AtomicUsize,
     trace_enabled: AtomicBool,
     traced_sql: Mutex<Vec<String>>,
@@ -93,8 +77,6 @@ impl WireCounters {
     }
 }
 
-/// Transparent loopback TCP proxy for PostgreSQL v3 protocol that counts every
-/// SQL statement, wire round-trip, and `SAVEPOINT` sent from client to server.
 async fn start_pg_wire_proxy(
     upstream_addr: String,
     counters: Arc<WireCounters>,
@@ -120,7 +102,6 @@ async fn start_pg_wire_proxy(
                     let _ = tokio::io::copy(&mut s_read, &mut c_write).await;
                 });
 
-                // Parse PostgreSQL v3 startup packet(s) before entering message framing.
                 loop {
                     let mut header = [0u8; 8];
                     if c_read.read_exact(&mut header).await.is_err() {
@@ -150,7 +131,6 @@ async fn start_pg_wire_proxy(
                     }
                 }
 
-                // Message mode: 1-byte tag + 4-byte length (including self).
                 let mut prepared_stmts: HashMap<String, String> = HashMap::new();
                 let mut portals: HashMap<String, String> = HashMap::new();
                 let mut hdr = [0u8; 5];
@@ -341,9 +321,6 @@ async fn build_bench_state(database_url: &str) -> Arc<AppState> {
         buzz_workflow::WorkflowConfig::default(),
     ));
     let media_storage = buzz_media::MediaStorage::new(&config.media).expect("media storage");
-    // Pass `None` for the background audit worker so the loopback wire proxy
-    // isolates pure `ingest_event` write-path SQL queries apples-to-apples
-    // against the pre-optimization write-path baseline.
     let (state, _audit_shutdown) = AppState::new(
         config,
         db,
@@ -380,14 +357,6 @@ fn kind9_event(keys: &Keys, channel_id: Uuid, body: &str) -> nostr::Event {
         .expect("sign kind:9")
 }
 
-/// Mutation-testable verification that `channel_write_meta_cache` and
-/// `member_role_cache` invalidate immediately on:
-/// 1. `kind:9002` TTL enablement (next `kind:9` refreshes `ttl_deadline`),
-/// 2. `kind:9002` archive (next `kind:9` is immediately rejected),
-/// 3. `kind:9002` unarchive (next `kind:9` is immediately accepted),
-/// 4. `kind:9000` role demotion to `guest` and `kind:9001` member removal
-///    (next `kind:9` is immediately rejected),
-/// 5. Cross-pod `CacheInvalidation::ChannelWriteMeta` and `Membership`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
@@ -410,7 +379,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
     let owner_bytes = owner.public_key().to_bytes();
     let member_bytes = member.public_key().to_bytes();
 
-    // Private permanent channel so member_role_cache is always exercised.
     let channel = state
         .db
         .create_channel(
@@ -435,7 +403,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .await
         .expect("add member");
 
-    // Warm both caches with an initial kind:9 write by `member`.
     let warmup = kind9_event(&member, channel.id, "warm caches");
     let res = ingest_event(&state, &tenant, warmup, auth_for(&member))
         .await
@@ -457,8 +424,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         "member_role_cache must be populated after live write"
     );
 
-    // 1. Enable TTL via kind:9002 edit -> channel_write_meta_cache must drop
-    //    immediately so the next kind:9 refreshes ttl_deadline.
     let enable_ttl = EventBuilder::new(Kind::Custom(9002), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["ttl", "3600"]).expect("ttl"))
@@ -503,7 +468,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         "write after TTL enablement must refresh ttl_deadline immediately; rewound={rewound}, got={refreshed:?}"
     );
 
-    // 2. Archive via kind:9002 -> next kind:9 must be rejected immediately.
     let archive_ev = EventBuilder::new(Kind::Custom(9002), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["archived", "true"]).expect("archived"))
@@ -527,7 +491,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         "expected archived rejection, got {err:?}"
     );
 
-    // 3. Unarchive via kind:9002 -> next kind:9 must be accepted immediately.
     let unarchive_ev = EventBuilder::new(Kind::Custom(9002), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["archived", "false"]).expect("unarchived"))
@@ -544,8 +507,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .expect("write after unarchive must succeed immediately");
     assert!(res.accepted);
 
-    // 4. Demote member role to guest via kind:9000 put-user -> member_role_cache
-    //    must invalidate immediately so the next kind:9 is rejected.
     let demote = EventBuilder::new(Kind::Custom(9000), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["p", &member.public_key().to_hex(), "guest"]).expect("p guest"))
@@ -576,7 +537,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         "expected guest rejection, got {err:?}"
     );
 
-    // Re-promote to member, warm cache, then remove member via kind:9001.
     let promote = EventBuilder::new(Kind::Custom(9000), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["p", &member.public_key().to_hex(), "member"]).expect("p member"))
@@ -621,7 +581,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         "removed member must be rejected immediately"
     );
 
-    // 5. Cross-pod invalidation drops both caches immediately.
     let _ = state
         .channel_write_meta_cached(community, channel.id)
         .await
@@ -665,10 +624,6 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
     tmp.drop_db().await;
 }
 
-/// Reproducible before-vs-after Postgres benchmark of 500 `kind:9` message
-/// writes to a permanent private channel (carrying a realistic 16 KiB canvas
-/// document), measuring exact wire-level SQL statement count, round-trip count,
-/// `SAVEPOINT` count, wall-clock latency, and throughput (writes/sec).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
@@ -696,7 +651,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     let author = Keys::generate();
     let author_bytes = author.public_key().to_bytes();
 
-    // Permanent private channel with a realistic 16 KiB canvas column.
     let channel = state
         .db
         .create_channel(
@@ -717,7 +671,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         .await
         .expect("set canvas");
 
-    // Pre-sign 500 events for each leg so signing CPU time does not skew DB latency.
     let baseline_events: Vec<nostr::Event> = (0..N)
         .map(|i| kind9_event(&author, channel.id, &format!("baseline message {i}")))
         .collect();
@@ -734,23 +687,12 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         })
         .collect();
 
-    // Warm connection pool & caches with one throwaway write.
     let warmup = kind9_event(&author, channel.id, "warmup");
     ingest_event(&state, &tenant, warmup, auth_for(&author))
         .await
         .expect("warmup");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // --- BASELINE (BEFORE) ---
-    // Exact pre-optimization sequence per warm kind:9 write in a permanent
-    // private channel:
-    //   1. is_serving_active
-    //   2. get_channel_for_event_write (all 29 cols incl. 16 KiB canvas)
-    //   3. get_member_role (uncached)
-    //   4. separate SELECT created_at floor check (pre-optimization RTT)
-    //   5. BEGIN + community admission + INSERT INTO events
-    //      + SAVEPOINT channel_ttl_refresh + advisory lock + 0-row UPDATE channels + RELEASE SAVEPOINT
-    //      + COMMIT
     let deletion_store = buzz_deletion::store(&state.db);
     counters.reset();
     let t0 = Instant::now();
@@ -798,14 +740,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     // Drain any background channel-activity flush before measuring optimized path.
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // --- OPTIMIZED DB WRITE PATH (AFTER, apples-to-apples) ---
-    // Exact post-optimization sequence for a warm kind:9 write in a permanent
-    // private channel:
-    //   1. is_serving_active
-    //   2. channel_write_meta_cached (FencedCache hit — 0 SQL)
-    //   3. member_role_cached (FencedCache hit — 0 SQL)
-    //   4. BEGIN + community admission + INSERT INTO events RETURNING floor check + COMMIT
-    //      (0 SAVEPOINTs, 0 TTL advisory lock, 0 0-row UPDATE channels)
     let _ = state
         .channel_write_meta_cached(community, channel.id)
         .await
@@ -856,7 +790,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     let opt_db_elapsed = t_opt_db.elapsed();
     let (opt_db_stmts, opt_db_rtts, opt_db_savepoints) = counters.snapshot();
 
-    // Verify exact SQL statements executed by 1 warm `ingest_event` call.
     counters.reset();
     counters.set_trace(true);
     let probe = kind9_event(&author, channel.id, "sql trace probe");
@@ -876,7 +809,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         println!("  {:02}. {}", idx + 1, compact);
     }
 
-    // --- FULL END-TO-END `ingest_event` (AFTER, 500 writes) ---
     counters.reset();
     let t_ingest = Instant::now();
     for ev in ingest_events {
@@ -939,8 +871,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         opt_db_savepoints,
     );
 
-    // Close pool & drop temp DB before asserting so even a failed assertion
-    // leaves zero temporary databases behind.
     state.db.pool().close().await;
     proxy_task.abort();
     tmp.drop_db().await;

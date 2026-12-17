@@ -299,9 +299,6 @@ mod tests {
             .expect("create expiring channel");
         assert_eq!(expiring.ttl_seconds, Some(3600));
 
-        // Hold the EXCLUSIVE channel TTL advisory lock for the permanent channel
-        // on a separate connection. If the write path attempted `refresh_channel_ttls`
-        // (SAVEPOINT + shared advisory lock + UPDATE channels), it would block here.
         let mut locker = db.pool().begin().await.expect("begin locker tx");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(crate::channel::channel_ttl_lock_key(
@@ -342,8 +339,6 @@ mod tests {
         .expect("read permanent deadline");
         assert!(perm_deadline.is_none());
 
-        // Set the expiring channel's deadline back and verify a write with
-        // `refresh_channel_ttl = true` pushes it forward.
         let old_deadline = Utc::now() + chrono::Duration::seconds(600);
         sqlx::query("UPDATE channels SET ttl_deadline = $3 WHERE community_id = $1 AND id = $2")
             .bind(community.as_uuid())
@@ -381,8 +376,6 @@ mod tests {
             "expiring channel ttl_deadline must refresh forward: old={old_deadline}, new={new_deadline:?}"
         );
 
-        // Verify direct reply to root combines reply_count and descendant_count
-        // updates into a single UPDATE and increments both counters.
         let root_ts =
             DateTime::from_timestamp(perm_event.created_at.as_secs() as i64, 0).expect("ts");
         let reply_event = EventBuilder::new(Kind::Custom(9), "direct reply")
@@ -424,8 +417,6 @@ mod tests {
         assert_eq!(reply_count, 1);
         assert_eq!(descendant_count, 1);
 
-        // Verify inline created_at floor rejects stale events and rolls back
-        // both events and search_outbox atomically.
         db.enable_search_outbox()
             .await
             .expect("enable search outbox");
@@ -456,7 +447,6 @@ mod tests {
             "CTE must enqueue exactly one search_outbox row"
         );
 
-        // Replaying the same event must be a duplicate and enqueue zero extra rows.
         let (_stored, dup_inserted) = db
             .insert_event_with_thread_metadata_with_ttl_refresh(
                 Scope::Channel(community, permanent.id),
@@ -477,7 +467,6 @@ mod tests {
         .expect("count search outbox after dup");
         assert_eq!(outbox_count_after_dup, 1);
 
-        // Stale event below CREATED_AT_FLOOR_SECS must be rejected and leave zero rows.
         let stale_ts = (Utc::now() - chrono::Duration::seconds(3600)).timestamp() as u64;
         let stale_event = EventBuilder::new(Kind::Custom(9), "stale below floor")
             .custom_created_at(Timestamp::from_secs(stale_ts))

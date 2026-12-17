@@ -1600,11 +1600,9 @@ pub const CHANNEL_WRITE_META_CACHE_MAX_AGE: std::time::Duration =
 /// [`AppState::invalidate_membership`].
 pub const MEMBER_ROLE_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Fenced cache of trimmed channel write metadata keyed by `(community_id, channel_id)`.
 pub(crate) type ChannelWriteMetaCache =
     crate::fenced_cache::FencedCache<(CommunityId, Uuid), buzz_db::channel::ChannelWriteMeta>;
 
-/// Fenced cache of per-channel active member roles keyed by `(community_id, channel_id, pubkey)`.
 pub(crate) type MemberRoleCache =
     crate::fenced_cache::FencedCache<(CommunityId, Uuid, Vec<u8>), Option<String>>;
 
@@ -1911,19 +1909,7 @@ pub struct AppState {
             buzz_db::moderation::RestrictionState,
         >,
     >,
-    /// Fenced cache of lightweight channel write-gate metadata (omitting heavy
-    /// columns such as `canvas`). Key: `(community_id, channel_id)`. Entries
-    /// are stamped at DB connection checkout and served for at most
-    /// [`CHANNEL_WRITE_META_CACHE_MAX_AGE`]. Missing channels (`ChannelNotFound`)
-    /// are not cached. Invalidated locally and cross-pod on every channel edit,
-    /// visibility flip, archive, unarchive, reap, or deletion.
     pub(crate) channel_write_meta_cache: Arc<ChannelWriteMetaCache>,
-    /// Fenced cache of active member role (`Option<String>`, including
-    /// `writer`) for per-channel write authorization. Key:
-    /// `(community_id, channel_id, pubkey)`. Entries are stamped at DB
-    /// connection checkout and served for at most
-    /// [`MEMBER_ROLE_CACHE_MAX_AGE`]. Invalidated locally and cross-pod via
-    /// [`Self::invalidate_membership`] and [`Self::invalidate_channel_deleted`].
     pub(crate) member_role_cache: Arc<MemberRoleCache>,
     /// Normalized request host → community, from the row-zero host binding
     /// ([`crate::tenant::bind_community`]). Only mapped hosts are cached, and
@@ -2542,8 +2528,6 @@ impl AppState {
         self.spawn_cache_invalidation(tenant, CacheInvalidation::ChannelWriteMeta { channel_id });
     }
 
-    /// Local-only channel write-gate metadata drop. Fences every read in
-    /// flight so none refills a pre-write row.
     pub(crate) fn invalidate_channel_write_meta_local(
         &self,
         community_id: CommunityId,
