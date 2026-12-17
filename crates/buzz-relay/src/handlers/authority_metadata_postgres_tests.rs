@@ -261,6 +261,54 @@ async fn the_authority_and_the_creator_read_the_metadata_of_a_private_authority_
     }
 }
 
+/// `#h` values that normalize to one channel (the same UUID in two spellings, or
+/// a channel and a malformed value) are one requested channel in a filter the
+/// query builder sees as several values. The reader of a channel's metadata
+/// only, who has a second private channel it must not read, counts and reads
+/// that one channel's kind:39000 and nothing of the other, over WS COUNT, REQ,
+/// `/query` and `/count`. (COUNT took its single-channel shortcut from the
+/// normalized set while the query it built had no channel, and counted every
+/// channel's kind:39000.)
+/// Mutation: take COUNT's `ch_id` from the normalized set again
+/// (`(requested_channels.len() == 1).then_some(authorized_requested[0])`) → the
+/// WS COUNT rows count the other channel too (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn h_values_that_normalize_to_one_channel_keep_the_count_in_that_channel() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-metadata-normalized-h").await;
+    let sealed = sealed(&state, &tenant, "private").await;
+    let other = self::sealed(&state, &tenant, "private").await;
+    let meta = metadata_id(&state, &tenant, sealed.channel).await;
+    let other_meta = metadata_id(&state, &tenant, other.channel).await;
+    assert_ne!(meta, other_meta);
+    let lower = sealed.channel.to_string();
+    let upper = lower.to_uppercase();
+    let filters = [
+        serde_json::json!({"kinds": [39000], "#h": [lower]}),
+        serde_json::json!({"kinds": [39000], "#h": [lower, upper]}),
+        serde_json::json!({"kinds": [39000], "#h": [lower, "not-a-channel"]}),
+        serde_json::json!({"kinds": [39000, 9], "#h": [lower, upper]}),
+    ];
+    for filter in &filters {
+        assert_eq!(
+            count(&state, &tenant, &sealed.authority, filter.clone()).await,
+            1,
+            "WS COUNT {filter}"
+        );
+        assert_eq!(
+            req_event_ids(&state, &tenant, &sealed.authority, filter.clone()).await,
+            vec![meta.clone()],
+            "REQ {filter}"
+        );
+        assert_eq!(
+            http_read(&state, &tenant, &sealed.authority, filter.clone()).await,
+            (vec![meta.clone()], 1),
+            "/query and /count {filter}"
+        );
+    }
+}
+
 /// The metadata-only grants come with the reader's member channels, in the
 /// one read and the one cache entry, and are dropped when a grant changes: a
 /// reader's later metadata reads cost a cache lookup (a community with no
