@@ -38,6 +38,8 @@ pub mod api;
 pub mod audio;
 /// Data backfill registration, automatic start, execution, and readiness.
 pub mod backfill;
+/// Opt-in server-side per-channel historical import from pre-staged S3 archives.
+pub mod channel_import;
 /// Operator-tunable concurrency caps, re-read from feature flags at runtime.
 pub mod concurrency_limits;
 /// Relay configuration from environment variables.

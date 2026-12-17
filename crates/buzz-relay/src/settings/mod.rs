@@ -1133,6 +1133,53 @@ pub static KLIPY_API_KEY: Startup<Option<Text>> = secret(
     "Klipy GIF search API key; unset turns GIF search off.",
 );
 
+// ── Channel Import (S3 pre-staged archives) ────────────────────────────────
+
+const CHANNEL_IMPORT: &str = "Channel import";
+
+pub static CHANNEL_IMPORT_S3_BUCKET: Startup<Option<Text>> = startup(
+    "BUZZ_CHANNEL_IMPORT_S3_BUCKET",
+    CHANNEL_IMPORT,
+    Parse::Lenient(None, nonblank),
+    "S3 bucket holding pre-staged per-channel export archives; unset disables channel import.",
+);
+pub static CHANNEL_IMPORT_S3_PREFIX: Startup<Option<Text>> = startup(
+    "BUZZ_CHANNEL_IMPORT_S3_PREFIX",
+    CHANNEL_IMPORT,
+    Parse::Lenient(None, nonblank),
+    "Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET.",
+);
+pub static CHANNEL_IMPORT_S3_ENDPOINT: Startup<Option<Text>> = startup(
+    "BUZZ_CHANNEL_IMPORT_S3_ENDPOINT",
+    CHANNEL_IMPORT,
+    Parse::Lenient(None, nonblank),
+    "Optional custom S3 endpoint URL (e.g. MinIO/LocalStack) for channel import archives.",
+);
+pub static CHANNEL_IMPORT_S3_REGION: Startup<Option<Text>> = startup(
+    "BUZZ_CHANNEL_IMPORT_S3_REGION",
+    CHANNEL_IMPORT,
+    Parse::Lenient(None, nonblank),
+    "AWS region for BUZZ_CHANNEL_IMPORT_S3_BUCKET (defaults to us-east-1).",
+);
+pub static CHANNEL_IMPORT_S3_ACCESS_KEY: Startup<Option<Text>> = secret(
+    "BUZZ_CHANNEL_IMPORT_S3_ACCESS_KEY",
+    CHANNEL_IMPORT,
+    Parse::Lenient(None, nonblank),
+    "Optional static S3 access key for channel import; unset uses the default AWS credential chain.",
+);
+pub static CHANNEL_IMPORT_S3_SECRET_KEY: Startup<Option<Text>> = secret(
+    "BUZZ_CHANNEL_IMPORT_S3_SECRET_KEY",
+    CHANNEL_IMPORT,
+    Parse::Lenient(None, nonblank),
+    "Optional static S3 secret key for channel import; unset uses the default AWS credential chain.",
+);
+pub static CHANNEL_IMPORT_S3_PATH_STYLE: Startup<bool> = startup(
+    "BUZZ_CHANNEL_IMPORT_S3_PATH_STYLE",
+    CHANNEL_IMPORT,
+    Parse::Lenient(false, exactly_true),
+    "Use path-style S3 addressing for channel import archives (exactly true).",
+);
+
 // ── Buzz v1 ────────────────────────────────────────────────────────────────
 
 const V1: &str = "Buzz v1";
@@ -1870,6 +1917,13 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &ADMIN_WEB_DIR,
     &WEB_DIR,
     &KLIPY_API_KEY,
+    &CHANNEL_IMPORT_S3_BUCKET,
+    &CHANNEL_IMPORT_S3_PREFIX,
+    &CHANNEL_IMPORT_S3_ENDPOINT,
+    &CHANNEL_IMPORT_S3_REGION,
+    &CHANNEL_IMPORT_S3_ACCESS_KEY,
+    &CHANNEL_IMPORT_S3_SECRET_KEY,
+    &CHANNEL_IMPORT_S3_PATH_STYLE,
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
     &V1_READ_STATE_SIGNAL_ENABLED,

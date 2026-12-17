@@ -201,6 +201,18 @@ Read once at startup.
 | `BUZZ_WEB_DIR` | `not set` | Serve the web UI from this directory (must hold index.html). |
 | `BUZZ_KLIPY_API_KEY` | secret | Klipy GIF search API key; unset turns GIF search off. |
 
+### Channel import
+
+| Env var | Default | Description |
+| --- | --- | --- |
+| `BUZZ_CHANNEL_IMPORT_S3_BUCKET` | `not set` | S3 bucket holding pre-staged per-channel export archives; unset disables channel import. |
+| `BUZZ_CHANNEL_IMPORT_S3_PREFIX` | `not set` | Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET. |
+| `BUZZ_CHANNEL_IMPORT_S3_ENDPOINT` | `not set` | Optional custom S3 endpoint URL (e.g. MinIO/LocalStack) for channel import archives. |
+| `BUZZ_CHANNEL_IMPORT_S3_REGION` | `not set` | AWS region for BUZZ_CHANNEL_IMPORT_S3_BUCKET (defaults to us-east-1). |
+| `BUZZ_CHANNEL_IMPORT_S3_ACCESS_KEY` | secret | Optional static S3 access key for channel import; unset uses the default AWS credential chain. |
+| `BUZZ_CHANNEL_IMPORT_S3_SECRET_KEY` | secret | Optional static S3 secret key for channel import; unset uses the default AWS credential chain. |
+| `BUZZ_CHANNEL_IMPORT_S3_PATH_STYLE` | `false` | Use path-style S3 addressing for channel import archives (exactly true). |
+
 ### Buzz v1
 
 | Env var | Default | Description |
