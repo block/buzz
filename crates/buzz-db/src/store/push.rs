@@ -16,6 +16,7 @@ use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 
 mod delivery;
+pub use crate::store::event_follow_up::PUSH_MATCH_KINDS;
 pub use delivery::due_wake_communities;
 
 async fn acquire_operation_connection(

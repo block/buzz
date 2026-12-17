@@ -299,7 +299,7 @@ async fn assert_contract(migration_schema: bool, arm: Arm) {
     assert_rollback(&db, community, channel, &keys).await;
     assert_async_isolation(&db, community, &keys).await;
 
-    for kind in [9, 40002, 45001, 45003] {
+    for kind in [9, 40002, 40003, 45001, 45003] {
         let deadline_before_first_insert = reset_deadline(pool, community, channel).await;
         let message = signed_event(&keys, kind, &format!("allowlisted-{kind}"));
         assert!(
