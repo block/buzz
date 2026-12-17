@@ -21,12 +21,6 @@ fn log_timestamp() -> DateTime<Utc> {
     to_storage_precision(Utc::now())
 }
 
-/// Build a contiguous hash-chained sequence of [`AuditEntry`] values for
-/// `community` extending `head`.
-///
-/// Pure chain construction shared by [`AuditService::log`] and
-/// [`AuditService::log_batch`] so single-row and batched appends produce
-/// byte-identical hashes and chain links.
 fn build_chain_entries(
     community: CommunityId,
     head: Option<AuditLogHead>,
@@ -40,7 +34,7 @@ fn build_chain_entries(
     }
     let (mut prev_seq, mut prev_hash) = match head {
         Some(head) => (head.seq, Some(head.hash)),
-        None => (0, None), // community's first entry
+        None => (0, None),
     };
     let mut built = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -50,8 +44,6 @@ fn build_chain_entries(
             ))
         })?;
         let mut audit_entry = AuditEntry {
-            // The stored row keys on the raw UUID; the typed
-            // `CommunityId` on the input is the provenance fence.
             community_id: *community.as_uuid(),
             seq,
             hash_version: CURRENT_HASH_VERSION,
@@ -917,11 +909,9 @@ mod postgres_tests {
             },
         ];
 
-        // Build all 3 in one batch from genesis.
         let batched = build_chain_entries(community, None, &inputs, ts).unwrap();
         assert_eq!(batched.len(), 3);
 
-        // Build the same 3 one at a time, feeding each head into the next.
         let mut sequential = Vec::new();
         let mut head: Option<AuditLogHead> = None;
         for input in &inputs {
@@ -938,7 +928,6 @@ mod postgres_tests {
 
         assert_eq!(batched, sequential);
 
-        // Build a follow-up batch continuing from seq 3.
         let next_inputs = vec![
             new_entry(id, AuditAction::MemberAdded),
             new_entry(id, AuditAction::EventDeleted),
@@ -1016,10 +1005,8 @@ mod postgres_tests {
         let c = make_community(&pool).await;
         let community = CommunityId::from_uuid(c);
 
-        // Empty batch writes nothing.
         assert!(svc.log_batch(community, &[]).await.unwrap().is_empty());
 
-        // Singleton batch from genesis.
         let b0 = svc
             .log_batch(community, &[new_entry(c, AuditAction::EventCreated)])
             .await
@@ -1028,7 +1015,6 @@ mod postgres_tests {
         assert_eq!(b0[0].seq, 1);
         assert!(b0[0].prev_hash.is_none());
 
-        // Single-row append after singleton batch.
         let s1 = svc
             .log(new_entry(c, AuditAction::ChannelCreated))
             .await
@@ -1036,7 +1022,6 @@ mod postgres_tests {
         assert_eq!(s1.seq, 2);
         assert_eq!(s1.prev_hash.as_deref(), Some(b0[0].hash.as_slice()));
 
-        // Multi-row batch with varied nullable fields and actions.
         let batch_1_inputs: Vec<NewAuditEntry> = (0..25)
             .map(|i| NewAuditEntry {
                 community_id: community,
@@ -1058,7 +1043,6 @@ mod postgres_tests {
         assert_eq!(b1[0].prev_hash.as_deref(), Some(s1.hash.as_slice()));
         assert_eq!(b1[24].seq, 27);
 
-        // Consecutive multi-row batch.
         let batch_2_inputs: Vec<NewAuditEntry> = (0..15)
             .map(|i| NewAuditEntry {
                 community_id: community,
@@ -1074,7 +1058,6 @@ mod postgres_tests {
         assert_eq!(b2[0].prev_hash.as_deref(), Some(b1[24].hash.as_slice()));
         assert_eq!(b2[14].seq, 42);
 
-        // Trailing single-row append.
         let s2 = svc
             .log(new_entry(c, AuditAction::EventDeleted))
             .await
@@ -1098,7 +1081,6 @@ mod postgres_tests {
         let active = make_community(&pool).await;
         let other = make_community(&pool).await;
 
-        // Cross-community entry in slice is rejected without writing any row.
         let mismatch = svc
             .log_batch(
                 CommunityId::from_uuid(active),
@@ -1119,7 +1101,6 @@ mod postgres_tests {
             .unwrap()
             .is_empty());
 
-        // Quiescing and fenced communities refuse batched appends.
         for state in ["quiescing", "fenced"] {
             let id = make_community(&pool).await;
             let mut tx = pool.begin().await.expect("begin lifecycle transition");
@@ -1161,9 +1142,6 @@ mod postgres_tests {
         }
     }
 
-    /// Reproducible before-vs-after benchmark comparing N=500 single-row
-    /// `AuditService::log()` calls against batched `AuditService::log_batch()`
-    /// across batch sizes 32, 64, and 128, verifying every chain afterwards.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn benchmark_single_vs_batched_audit_append() {
@@ -1188,7 +1166,6 @@ mod postgres_tests {
                 .collect()
         };
 
-        // Baseline: single-row append (1 tx = 7 SQL RTTs per entry).
         let single_c = make_community(&pool).await;
         let single_entries = make_entries(single_c);
         let single_start = std::time::Instant::now();

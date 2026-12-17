@@ -457,21 +457,18 @@ mod tests {
         let r1 = row(id, 1, None);
         let r2 = row(id, 2, Some(r1.hash.clone()));
 
-        // Wrong community on second row.
         let bad_community = row(other, 2, Some(r1.hash.clone()));
         assert!(matches!(
             validate_contiguous_chain(community, None, &[r1.clone(), bad_community]),
             Err(DbError::InvalidData(_))
         ));
 
-        // Skipped seq inside batch.
         let skipped = row(id, 3, Some(r1.hash.clone()));
         assert!(matches!(
             validate_contiguous_chain(community, None, &[r1.clone(), skipped]),
             Err(DbError::InvalidData(_))
         ));
 
-        // Wrong prev_hash on third row.
         let broken_link = row(id, 3, Some(vec![0xff; 32]));
         assert!(matches!(
             validate_contiguous_chain(community, None, &[r1, r2, broken_link]),
@@ -640,7 +637,6 @@ mod postgres_tests {
         let community = CommunityId::from_uuid(id);
         let log = AuditLog::from_pool(pool);
 
-        // Empty batch writes nothing.
         let empty = log
             .append_batch(community, |head| {
                 assert_eq!(head, None);
@@ -651,7 +647,6 @@ mod postgres_tests {
         assert!(empty.is_empty());
         assert!(log.range(community, 1, i64::MAX).await.unwrap().is_empty());
 
-        // Multi-row batch from genesis with mixed nullable fields.
         let mut r1 = row(id, 1, None);
         r1.actor_pubkey = Some(vec![0x11; 32]);
         r1.object_id = Some("obj-1".into());
@@ -677,7 +672,6 @@ mod postgres_tests {
             .expect("genesis batch appends");
         assert_eq!(written.len(), 3);
 
-        // Batch with a broken link in the middle rolls back completely.
         let err = log
             .append_batch(community, |head| {
                 let head = head.expect("head after genesis batch");
@@ -690,7 +684,6 @@ mod postgres_tests {
             .expect_err("broken batch must fail");
         assert!(matches!(err, AuditAppendError::Db(DbError::InvalidData(_))));
 
-        // Verify none of the rejected batch's rows were persisted.
         let stored = log.range(community, 1, i64::MAX).await.expect("read chain");
         assert_eq!(stored.len(), 3);
         assert_eq!(stored[0].actor_pubkey.as_deref(), Some(&[0x11; 32][..]));

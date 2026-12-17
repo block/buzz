@@ -1,13 +1,3 @@
-//! Batched background audit-log worker.
-//!
-//! Drains ready [`NewAuditEntry`] values from the relay's bounded audit channel,
-//! groups each drained batch by [`CommunityId`] while preserving per-community
-//! FIFO order, and flushes each community in a single bulk transaction via
-//! [`AuditService::log_batch`]. Distinct communities within a batch are flushed
-//! concurrently up to [`AUDIT_WORKER_MAX_CONCURRENT_COMMUNITIES`], staying below
-//! the 5-connection audit pool limit while avoiding cross-tenant head-of-line
-//! blocking.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,10 +7,6 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Maximum audit entries drained into a single flush cycle.
-///
-/// Bounds in-memory batch size, transaction duration, and per-community advisory
-/// lock hold time while amortizing the 7 SQL round-trips per append transaction.
 pub(crate) const AUDIT_WORKER_MAX_BATCH: usize = 128;
 
 /// Maximum distinct communities flushed concurrently within one drained batch.
@@ -29,8 +15,6 @@ pub(crate) const AUDIT_WORKER_MAX_BATCH: usize = 128;
 /// verification/read queries retain connection headroom.
 pub(crate) const AUDIT_WORKER_MAX_CONCURRENT_COMMUNITIES: usize = 4;
 
-/// Run the background audit worker until the channel closes or cancellation
-/// completes and all buffered entries have been drained.
 pub(crate) async fn run_audit_worker(
     audit: Option<Arc<AuditService>>,
     mut audit_rx: mpsc::Receiver<NewAuditEntry>,
@@ -41,8 +25,6 @@ pub(crate) async fn run_audit_worker(
         return;
     };
 
-    // Normal operation: await the first entry, immediately drain any additional
-    // ready entries up to `AUDIT_WORKER_MAX_BATCH`, and flush per community.
     loop {
         tokio::select! {
             entry = audit_rx.recv() => {
@@ -55,19 +37,16 @@ pub(crate) async fn run_audit_worker(
                         );
                         flush_audit_batch(&audit, batch).await;
                     }
-                    None => break, // channel closed
+                    None => break,
                 }
             }
             _ = cancel.cancelled() => {
-                // Close the receiver: rejects future sends and lets us
-                // drain everything already buffered without a race.
                 audit_rx.close();
                 break;
             }
         }
     }
 
-    // Drain: recv() returns buffered entries, then None once empty.
     let mut drained = 0usize;
     while let Some(first) = audit_rx.recv().await {
         let batch = drain_ready_audit_entries(&mut audit_rx, first, AUDIT_WORKER_MAX_BATCH);
@@ -80,8 +59,6 @@ pub(crate) async fn run_audit_worker(
     tracing::warn!("audit log worker exited (expected on shutdown)");
 }
 
-/// Drain up to `max_batch` ready entries starting with `first` without waiting
-/// for future arrivals.
 pub(crate) fn drain_ready_audit_entries(
     rx: &mut mpsc::Receiver<NewAuditEntry>,
     first: NewAuditEntry,
@@ -101,8 +78,6 @@ pub(crate) fn drain_ready_audit_entries(
     batch
 }
 
-/// Group a drained batch by `community_id`, preserving first-seen community
-/// order and strict per-community FIFO order.
 pub(crate) fn group_audit_entries_by_community(
     entries: Vec<NewAuditEntry>,
 ) -> Vec<(CommunityId, Vec<NewAuditEntry>)> {
@@ -120,9 +95,6 @@ pub(crate) fn group_audit_entries_by_community(
     groups
 }
 
-/// Group `entries` by community and flush each community's contiguous batch.
-/// Distinct communities flush concurrently up to
-/// [`AUDIT_WORKER_MAX_CONCURRENT_COMMUNITIES`].
 pub(crate) async fn flush_audit_batch(audit: &AuditService, entries: Vec<NewAuditEntry>) {
     let groups = group_audit_entries_by_community(entries);
     match groups.len() {
@@ -145,9 +117,6 @@ pub(crate) async fn flush_audit_batch(audit: &AuditService, entries: Vec<NewAudi
     }
 }
 
-/// Append one community's batch with retry-on-timeout and metrics.
-///
-/// Shared by the normal worker loop and the post-cancel shutdown drain.
 pub(crate) async fn log_audit_batch(
     audit: &AuditService,
     community: CommunityId,
@@ -188,23 +157,12 @@ pub(crate) async fn log_audit_batch(
     }
 }
 
-/// Single-entry helper for lock-timeout retry tests in `state.rs`.
 #[cfg(test)]
 pub(crate) async fn log_audit_entry(audit: &AuditService, entry: NewAuditEntry) {
     let community = entry.community_id;
     log_audit_batch(audit, community, &[entry]).await;
 }
 
-/// Whether an audit append was rolled back by a timeout: `lock_timeout`
-/// (`55P03`) while waiting on the audit-chain lock or the community admission
-/// lock taken before it, or `statement_timeout` (`57014`) on any statement of
-/// the append transaction — a lock wait when the lock timeout is disabled or
-/// longer than the writer cap, or a slow head read or insert. The whole
-/// append is one transaction, so either code means nothing was written; the
-/// batch is kept and retried. `buzz_audit_log_lock_retries_total` keeps its
-/// name for dashboard continuity and counts both codes.
-/// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
-/// community refuses for good.
 fn is_retryable_append_failure(error: &AuditError) -> bool {
     match error {
         AuditError::Database(e) | AuditError::Admission(e) => {
@@ -370,8 +328,6 @@ mod tests {
                 cancel.clone(),
             ));
 
-            // Request shutdown immediately; the worker must drain all buffered
-            // entries before exiting.
             cancel.cancel();
             tokio::time::timeout(std::time::Duration::from_secs(10), worker)
                 .await
