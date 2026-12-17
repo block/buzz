@@ -71,9 +71,6 @@ fn reject_artifact_query_filters(filters: &[serde_json::Value]) -> Result<()> {
 impl ClientMessage {
     /// Parse a raw JSON WebSocket frame into a [`ClientMessage`].
     pub fn parse(raw: &str) -> Result<Self> {
-        // Parse the outer array into borrowed raw JSON slices so EVENT, AUTH,
-        // and CLOSE frames deserialize straight into typed values without
-        // constructing an intermediate `serde_json::Value` DOM or cloning.
         let elems: Vec<&RawValue> = serde_json::from_str(raw)
             .map_err(|e| RelayError::InvalidMessage(format!("JSON parse error: {e}")))?;
 
@@ -666,7 +663,6 @@ mod tests {
         let legacy =
             serde_json::json!(["EVENT", sub_id, serde_json::to_value(&event).unwrap()]).to_string();
 
-        // Exact same JSON structure and exact same byte length; event uses canonical NIP-01 field order.
         let direct_val: Value = serde_json::from_str(&direct).unwrap();
         let legacy_val: Value = serde_json::from_str(&legacy).unwrap();
         assert_eq!(direct_val, legacy_val);
@@ -678,7 +674,6 @@ mod tests {
         );
         assert_eq!(direct, expected_canonical);
 
-        // Non-object frames are byte-for-byte identical.
         assert_eq!(
             RelayMessage::auth_challenge("c\"1"),
             serde_json::json!(["AUTH", "c\"1"]).to_string()
@@ -751,7 +746,6 @@ mod tests {
             })
             .collect();
 
-        // BEFORE: hex encode -> Value DOM -> from_value -> to_value -> json!(["EVENT", ...]).to_string()
         let start_old = Instant::now();
         let mut old_bytes = 0usize;
         for _ in 0..ITERS {
@@ -774,7 +768,6 @@ mod tests {
         }
         let old_elapsed = start_old.elapsed();
 
-        // AFTER: direct tags deser + reconstruct_event + RelayMessage::event
         let start_new = Instant::now();
         let mut new_bytes = 0usize;
         for _ in 0..ITERS {

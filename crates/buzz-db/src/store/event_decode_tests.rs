@@ -1,5 +1,3 @@
-//! Unit tests and benchmarks for direct DB-row-to-`nostr::Event` reconstruction.
-
 use std::time::Instant;
 
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -128,7 +126,6 @@ fn direct_reconstruct_event_rejects_malformed_fields() {
     let ts = event.created_at.as_secs() as i64;
     let kind = event.kind.as_u16();
 
-    // Truncated / oversized id
     assert!(direct_reconstruct_from_wire(
         &id[..16],
         &pubkey,
@@ -150,7 +147,6 @@ fn direct_reconstruct_event_rejects_malformed_fields() {
     )
     .is_none());
 
-    // Empty, truncated, and oversized pubkey
     assert!(
         direct_reconstruct_from_wire(id, &[], ts, kind, &tags_bytes, "x".into(), sig).is_none()
     );
@@ -169,7 +165,6 @@ fn direct_reconstruct_event_rejects_malformed_fields() {
             .is_none()
     );
 
-    // Truncated signature (32 bytes instead of 64)
     assert!(direct_reconstruct_from_wire(
         id,
         &pubkey,
@@ -181,12 +176,10 @@ fn direct_reconstruct_event_rejects_malformed_fields() {
     )
     .is_none());
 
-    // Negative created_at timestamp
     assert!(
         direct_reconstruct_from_wire(id, &pubkey, -1, kind, &tags_bytes, "x".into(), sig).is_none()
     );
 
-    // Malformed tags JSON (matches legacy rejection on non-array / empty tag / non-string)
     for bad_tags in [
         b"42".as_slice(),
         b"{}".as_slice(),

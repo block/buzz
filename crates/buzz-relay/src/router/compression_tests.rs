@@ -1,5 +1,3 @@
-//! Unit tests and payload benchmarks for selective JSON HTTP gzip compression.
-
 use std::io::Read;
 use std::time::Instant;
 
@@ -47,7 +45,6 @@ fn predicate_accepts_large_json_and_rejects_ws_sse_media_and_small_bodies() {
         );
     }
 
-    // Small JSON stays uncompressed to avoid gzip overhead.
     let small_resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
@@ -55,7 +52,6 @@ fn predicate_accepts_large_json_and_rejects_ws_sse_media_and_small_bodies() {
         .unwrap();
     assert!(!predicate.should_compress(&small_resp));
 
-    // WebSocket upgrade (101 Switching Protocols / Upgrade header) must never be compressed.
     let ws_resp = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::UPGRADE, "websocket")
@@ -72,7 +68,6 @@ fn predicate_accepts_large_json_and_rejects_ws_sse_media_and_small_bodies() {
         .unwrap();
     assert!(!predicate.should_compress(&upgrade_resp));
 
-    // SSE, binary media, HTML, and git smart HTTP content types must never be compressed.
     for ct in [
         "text/event-stream",
         "image/png",
@@ -136,7 +131,6 @@ async fn compression_layer_compresses_json_only_when_accept_encoding_gzip() {
         )
         .layer(json_compression_layer());
 
-    // With Accept-Encoding: gzip -> compressed JSON response.
     let gzip_res = app
         .clone()
         .oneshot(
@@ -166,7 +160,6 @@ async fn compression_layer_compresses_json_only_when_accept_encoding_gzip() {
     );
     assert_eq!(gunzip(&compressed), expected);
 
-    // Without Accept-Encoding -> raw uncompressed JSON response.
     let plain_res = app
         .clone()
         .oneshot(Request::builder().uri("/json").body(Body::empty()).unwrap())
@@ -177,7 +170,6 @@ async fn compression_layer_compresses_json_only_when_accept_encoding_gzip() {
     let plain_bytes = to_bytes(plain_res.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(plain_bytes.as_ref(), expected.as_slice());
 
-    // SSE stream with Accept-Encoding: gzip -> untouched.
     let sse_res = app
         .clone()
         .oneshot(
@@ -191,7 +183,6 @@ async fn compression_layer_compresses_json_only_when_accept_encoding_gzip() {
         .unwrap();
     assert!(sse_res.headers().get(header::CONTENT_ENCODING).is_none());
 
-    // Binary blob with Accept-Encoding: gzip -> untouched.
     let blob_res = app
         .oneshot(
             Request::builder()
@@ -259,7 +250,6 @@ async fn bench_http_gzip_snapshot_payload_before_vs_after() {
         )
         .layer(json_compression_layer());
 
-    // BEFORE (no Accept-Encoding / uncompressed)
     let start_raw = Instant::now();
     let mut raw_len = 0usize;
     for _ in 0..ITERS {
@@ -278,7 +268,6 @@ async fn bench_http_gzip_snapshot_payload_before_vs_after() {
     }
     let raw_ms = start_raw.elapsed().as_secs_f64() * 1000.0 / ITERS as f64;
 
-    // AFTER (Accept-Encoding: gzip)
     let start_gz = Instant::now();
     let mut gz_len = 0usize;
     let mut last_gz = Vec::new();

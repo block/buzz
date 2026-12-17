@@ -332,8 +332,6 @@ mod postgres_tests {
         assert_eq!(status, StatusCode::OK);
         assert!(ordinary_body.is_array());
 
-        // Real production router compresses JSON snapshots when Accept-Encoding: gzip
-        // is advertised, and returns uncompressed JSON when omitted.
         let gzip_req = Request::builder()
             .method("POST")
             .uri("/query")

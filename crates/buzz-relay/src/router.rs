@@ -1329,18 +1329,8 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
         .allow_headers(tower_http::cors::Any)
 }
 
-/// Minimum response body size in bytes before gzip compression is applied.
-///
-/// Avoids gzip header overhead and CPU cost on tiny JSON responses while
-/// compressing NIP-11 documents, event queries, and multi-megabyte snapshots.
 const GZIP_MIN_RESPONSE_BYTES: u16 = 256;
 
-/// Compression predicate that allows gzip only on JSON HTTP responses above
-/// [`GZIP_MIN_RESPONSE_BYTES`].
-///
-/// Explicitly excludes informational responses (`101 Switching Protocols`),
-/// protocol upgrades (`Upgrade` header / WebSockets), streaming SSE
-/// (`text/event-stream`), and binary/non-JSON payloads.
 #[derive(Clone, Copy, Debug)]
 struct JsonCompressionPredicate;
 

@@ -40,14 +40,6 @@ impl io::Write for Sha256Writer {
     }
 }
 
-/// Verify NIP-01 event id integrity (`id == sha256([0, pubkey, created_at, kind, tags, content])`)
-/// without allocating a `serde_json::Value` DOM or intermediate JSON string.
-///
-/// Events in the `events` table are already Schnorr-signature-verified on ingest.
-/// Checking the canonical content-id hash on read catches in-place storage
-/// corruption across all event fields (`id`, `pubkey`, `created_at`, `kind`,
-/// `tags`, `content`) without re-running secp256k1 curve verification on up to
-/// [`MAX_SNAPSHOT_EVENTS`] stored rows per reconnect.
 pub(crate) fn verify_event_id(event: &nostr::Event) -> bool {
     let mut writer = Sha256Writer(Sha256::new());
     let payload = (
@@ -442,25 +434,21 @@ mod unit_tests {
         assert!(event.verify_id());
         assert!(verify_event_id(&event));
 
-        // Mutating content breaks content-id verification.
         let mut bad_content = event.clone();
         bad_content.content = "corrupt".to_string();
         assert!(!bad_content.verify_id());
         assert!(!verify_event_id(&bad_content));
 
-        // Mutating tags breaks content-id verification.
         let mut bad_tags = event.clone();
         bad_tags.tags = nostr::Tags::from_list(vec![Tag::identifier("tampered")]);
         assert!(!bad_tags.verify_id());
         assert!(!verify_event_id(&bad_tags));
 
-        // Mutating kind breaks content-id verification.
         let mut bad_kind = event.clone();
         bad_kind.kind = Kind::Custom(1);
         assert!(!bad_kind.verify_id());
         assert!(!verify_event_id(&bad_kind));
 
-        // Mutating id breaks content-id verification.
         let mut bad_id = event.clone();
         bad_id.id = nostr::EventId::from_byte_array([0xab; 32]);
         assert!(!bad_id.verify_id());
@@ -544,8 +532,6 @@ mod unit_tests {
 
         let max_gap = probe.await.unwrap();
         assert_eq!(snap.events.len(), 512);
-        // The single Tokio worker remains responsive while the blocking pool
-        // processes the snapshot.
         assert!(
             max_gap < Duration::from_millis(100),
             "Tokio worker stalled for {max_gap:?}"
@@ -577,7 +563,6 @@ mod unit_tests {
             })
             .collect();
 
-        // Measure BEFORE: sync event.verify() + to_value + to_vec on the single Tokio worker.
         let done_before = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_flag = done_before.clone();
         let probe_before = tokio::spawn(async move {
@@ -607,7 +592,6 @@ mod unit_tests {
         done_before.store(true, std::sync::atomic::Ordering::Relaxed);
         let before_stall = probe_before.await.unwrap();
 
-        // Measure AFTER: verify_event_id + to_raw_value offloaded to spawn_blocking.
         let done_after = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_flag = done_after.clone();
         let probe_after = tokio::spawn(async move {
