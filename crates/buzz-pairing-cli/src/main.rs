@@ -608,17 +608,25 @@ fn parse_relay_event(text: &str, sub_id: &str) -> Option<Event> {
 /// The literal `-` means "read the nsec from the first line of stdin", so the
 /// key never appears in argv.
 fn resolve_payload(nsec: Option<String>) -> Result<(Zeroizing<String>, PayloadType), CliError> {
+    resolve_payload_from(nsec, &mut io::stdin().lock())
+}
+
+/// [`resolve_payload`] with stdin as a parameter, so `--nsec -` is testable.
+///
+/// `--nsec -` takes the key from the first line of `stdin`. An argv element is
+/// world-readable in /proc/<pid>/cmdline for the whole life of the process, and
+/// a `source` session waits up to 120s for the target, so passing the key
+/// literally exposes it for that whole window. Only the first line is
+/// consumed, so the SAS y/n answer is simply the next line of the same buffered
+/// stdin.
+fn resolve_payload_from<R: BufRead>(
+    nsec: Option<String>,
+    stdin: &mut R,
+) -> Result<(Zeroizing<String>, PayloadType), CliError> {
     match nsec {
         Some(s) => {
-            // `--nsec -` takes the key from the first line of stdin. An argv
-            // element is world-readable in /proc/<pid>/cmdline for the whole
-            // life of the process, and a `source` session waits up to 120s for
-            // the target, so passing the key literally exposes it for that
-            // whole window. The read goes through the same buffered
-            // `io::stdin()` handle the SAS prompt uses, a line at a time, so
-            // the y/n answer is simply the next line.
             let s = if s == "-" {
-                Zeroizing::new(read_line()?)
+                read_secret_line(stdin)?
             } else {
                 Zeroizing::new(s)
             };
@@ -637,6 +645,37 @@ fn resolve_payload(nsec: Option<String>) -> Result<(Zeroizing<String>, PayloadTy
             Ok((Zeroizing::new(nsec_str), PayloadType::Nsec))
         }
     }
+}
+
+/// Longest first stdin line `--nsec -` accepts, terminator included. A bech32
+/// nsec is 63 bytes; the cap only stops a misdirected stream from growing the
+/// buffer without bound.
+const MAX_NSEC_LINE_BYTES: usize = 1024;
+
+/// Read one secret line from `reader`, trimming the trailing `\n` / `\r\n`.
+///
+/// The buffer is a [`Zeroizing`] string allocated once at its full bound, so
+/// the read never reallocates and leaves no unwiped copy of the key behind; the
+/// terminator is trimmed in place and the whole buffer is wiped on drop. The
+/// read stops at the first newline or the bound, whichever comes first, so the
+/// rest of `reader` is left for the next prompt.
+fn read_secret_line<R: BufRead>(reader: &mut R) -> Result<Zeroizing<String>, CliError> {
+    let mut line = Zeroizing::new(String::with_capacity(MAX_NSEC_LINE_BYTES + 1));
+    let read =
+        io::Read::take(&mut *reader, (MAX_NSEC_LINE_BYTES + 1) as u64).read_line(&mut line)?;
+    if read == 0 {
+        return Err(CliError::Other(
+            "--nsec -: stdin closed before a key was read".into(),
+        ));
+    }
+    if line.len() > MAX_NSEC_LINE_BYTES {
+        return Err(CliError::InvalidNsec(format!(
+            "first stdin line is longer than {MAX_NSEC_LINE_BYTES} bytes"
+        )));
+    }
+    let end = line.trim_end_matches(['\n', '\r']).len();
+    line.truncate(end);
+    Ok(line)
 }
 
 /// Read a single line from stdin (trims trailing newline).
@@ -685,5 +724,97 @@ mod tests {
         let request = relay_request("wss://relay.example.com").unwrap();
         assert_eq!(request.headers()[USER_AGENT], RELAY_USER_AGENT);
         assert!(RELAY_USER_AGENT.starts_with("buzz-pairing-cli/"));
+    }
+
+    fn test_nsec() -> String {
+        Keys::generate().secret_key().to_bech32().unwrap()
+    }
+
+    fn rest(reader: &mut impl BufRead) -> String {
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        rest
+    }
+
+    #[test]
+    fn nsec_dash_parses_as_the_stdin_marker() {
+        let cli = Cli::try_parse_from(["buzz-pair", "source", "--nsec", "-"]).unwrap();
+        match cli.command {
+            Cmd::Source { nsec, .. } => assert_eq!(nsec.as_deref(), Some("-")),
+            _ => panic!("expected the source subcommand"),
+        }
+    }
+
+    #[test]
+    fn nsec_dash_reads_only_the_first_line_of_stdin() {
+        for terminator in ["\n", "\r\n"] {
+            let nsec = test_nsec();
+            let mut stdin = io::Cursor::new(format!("{nsec}{terminator}y\n"));
+            let (payload, kind) = resolve_payload_from(Some("-".into()), &mut stdin).unwrap();
+            assert_eq!(payload.as_str(), nsec);
+            assert!(matches!(kind, PayloadType::Nsec));
+            // The SAS answer is still there for read_yes_no.
+            assert_eq!(rest(&mut stdin), "y\n");
+        }
+    }
+
+    #[test]
+    fn nsec_dash_accepts_a_last_line_without_newline() {
+        let nsec = test_nsec();
+        let mut stdin = io::Cursor::new(nsec.clone());
+        let (payload, _) = resolve_payload_from(Some("-".into()), &mut stdin).unwrap();
+        assert_eq!(payload.as_str(), nsec);
+    }
+
+    #[test]
+    fn nsec_dash_on_empty_stdin_says_nothing_arrived() {
+        let err = resolve_payload_from(Some("-".into()), &mut io::Cursor::new("")).unwrap_err();
+        assert!(
+            matches!(&err, CliError::Other(msg) if msg.contains("stdin closed")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn nsec_dash_rejects_an_over_long_line_without_reading_past_the_bound() {
+        let line = "a".repeat(MAX_NSEC_LINE_BYTES * 4);
+        let mut stdin = io::Cursor::new(format!("{line}\ny\n"));
+        let err = resolve_payload_from(Some("-".into()), &mut stdin).unwrap_err();
+        assert!(matches!(err, CliError::InvalidNsec(_)), "{err}");
+        assert_eq!(stdin.position(), (MAX_NSEC_LINE_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn nsec_dash_accepts_a_line_at_the_bound() {
+        let mut stdin = io::Cursor::new(format!("{}\n", "a".repeat(MAX_NSEC_LINE_BYTES - 1)));
+        let line = read_secret_line(&mut stdin).unwrap();
+        assert_eq!(line.len(), MAX_NSEC_LINE_BYTES - 1);
+    }
+
+    #[test]
+    fn nsec_dash_with_an_invalid_key_is_invalid_nsec() {
+        let mut stdin = io::Cursor::new("not-an-nsec\ny\n");
+        let err = resolve_payload_from(Some("-".into()), &mut stdin).unwrap_err();
+        assert!(matches!(err, CliError::InvalidNsec(_)), "{err}");
+    }
+
+    #[test]
+    fn literal_nsec_does_not_touch_stdin() {
+        let nsec = test_nsec();
+        let mut stdin = io::Cursor::new("y\n");
+        let (payload, _) = resolve_payload_from(Some(nsec.clone()), &mut stdin).unwrap();
+        assert_eq!(payload.as_str(), nsec);
+        assert_eq!(rest(&mut stdin), "y\n");
+
+        let err = resolve_payload_from(Some("nsec1bogus".into()), &mut stdin).unwrap_err();
+        assert!(matches!(err, CliError::InvalidNsec(_)), "{err}");
+    }
+
+    #[test]
+    fn no_nsec_generates_a_valid_key_without_touching_stdin() {
+        let mut stdin = io::Cursor::new("y\n");
+        let (payload, _) = resolve_payload_from(None, &mut stdin).unwrap();
+        SecretKey::parse(payload.as_str()).unwrap();
+        assert_eq!(rest(&mut stdin), "y\n");
     }
 }
