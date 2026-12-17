@@ -13,12 +13,12 @@
 // file that needs attention:
 //
 //   error    the change breaks docs/database.md, or the run itself failed.
-//            Rule 5: a rename the running release still reads. Rule 6: a
-//            change that rewrites a table (pg-sprite's background copy
-//            route, or a refusal for a rewrite, whether or not pg-sprite can
-//            run it yet), a change that blocks writes as written and has no
-//            online form pg-sprite can run, a NOT NULL column added with no
-//            default, and a refusal pg-sprite will never lift.
+//            Rule 5: a rename the running release still reads, and a NOT
+//            NULL column added with no default. Rule 6: a change that
+//            rewrites a table (pg-sprite's background copy route, or a
+//            refusal for a rewrite, whether or not pg-sprite can run it
+//            yet), a change that blocks writes as written and has no online
+//            form pg-sprite can run, and a refusal pg-sprite will never lift.
 //   warning  the change is allowed but needs a reviewed step of its own:
 //            a drop (a contract step under Rule 5), a table removed from
 //            schema/ (the plan drops nothing for it), a change pg-sprite
@@ -29,7 +29,7 @@
 //
 // pg-sprite plans against the base schema in an empty scratch database, so
 // it cannot see a refusal that depends on a table's rows. The NOT NULL
-// check below stands in for the one Rule 6 names.
+// check below stands in for that one.
 //
 // Rules 1, 2 and 4 (no triggers, functions or foreign keys, and the schema/
 // layout) are `just migration-lint`'s job, so this script does not repeat
@@ -147,7 +147,7 @@ export function reviewReport(report, { exitCode, root }) {
       // refused, and planned none of the file's other changes.
       if (entry.outcome === "refused") {
         refusal(result, "this file", findings);
-        findings.warn("Rest of the file not planned", "pg-sprite planned none of this file's other changes. Check each against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.");
+        findings.warn("Rest of the file not planned", "pg-sprite stops at the first change it refuses, so if this file changes anything else, none of it was planned. Check those changes against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.");
       }
       continue;
     }
@@ -233,7 +233,7 @@ function reviewRunnable(statement, what, target, findings) {
     findings.fail("Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`. Use the expand and contract steps in docs/database.md instead.`);
   }
   if (addsNotNullWithoutDefault(statement)) {
-    findings.fail("Rule 6: fails on a table with rows", `${operations(statement)} adds a NOT NULL column with no default to \`${target}\`, which PostgreSQL refuses once the table holds a row. pg-sprite planned it against an empty table, so it could not see that. Add the column with a default, or add it nullable and backfill it (Rule 3).`);
+    findings.fail("Rule 5: breaks the running release", `${operations(statement)} adds a NOT NULL column with no default to \`${target}\`. The running release's \`INSERT\`s omit it and fail, even on an empty table. PostgreSQL also refuses the add once the table holds a row, which pg-sprite could not see because it planned against an empty table. Add the column nullable, deploy writers, backfill, then add the constraint (docs/database.md).`);
   }
   if (statement.destructive) {
     findings.warn("Drop needs a contract step", `${operations(statement)} deletes data from \`${target}\`. Ship it only after no running release reads it (Rule 5).`);
@@ -253,14 +253,19 @@ function renames(statement) {
 // addsNotNullWithoutDefault spots an ADD COLUMN that PostgreSQL refuses on a
 // table with rows. pg-sprite refuses it only when the live table has rows,
 // and the scratch tables it plans against have none. A generated, identity
-// or serial column fills every row, so it is left out.
+// or serial column fills every row, so it is left out; `DEFAULT NULL` fills
+// nothing, so it is not. Quoted names and strings are blanked first, so
+// `COLLATE "default"` is not read as a default. Known gap: a column whose
+// type is a NOT NULL domain never spells NOT NULL, so it passes. This reads
+// the SQL until a pg-sprite release carries `diff --assume-tables-hold-rows`
+// (block/pg-sprite#862), which refuses all of these from the catalog.
 function addsNotNullWithoutDefault(statement) {
   if (statement.kind !== "add-column") {
     return false;
   }
-  const sql = statement.sql ?? "";
+  const sql = (statement.sql ?? "").replace(/"(?:[^"]|"")*"/g, '""').replace(/'(?:[^']|'')*'/g, "''");
   const notNull = /\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b/i.test(sql);
-  const fills = /\bDEFAULT\b|\bGENERATED\b|\b(?:small|big)?serial\b/i.test(sql);
+  const fills = /\bDEFAULT\s+(?!NULL\b)|\bGENERATED\b|\b(?:small|big)?serial\b/i.test(sql);
   return notNull && !fills;
 }
 

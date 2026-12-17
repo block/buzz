@@ -223,7 +223,7 @@ test("a statement pg-sprite leaves to an operator passes with a warning", () => 
     [
       "schema/tables/public/channel_pins.sql",
       "Rest of the file not planned",
-      "pg-sprite planned none of this file's other changes. Check each against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.",
+      "pg-sprite stops at the first change it refuses, so if this file changes anything else, none of it was planned. Check those changes against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.",
     ],
   ]);
   assert.deepEqual(got.rows, []);
@@ -254,9 +254,13 @@ test("a NOT NULL column with no default fails, though the scratch table is empty
   };
   notNull.exec_sql = [notNull.sql];
   const got = review(report([tableFile("channels", [notNull])]));
-  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 6: fails on a table with rows"]);
-  const generated = { ...notNull, sql: "ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL" };
-  assert.deepEqual(review(report([tableFile("channels", [generated])])).errors, []);
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 5: breaks the running release"]);
+  const errorsFor = (sql) => review(report([tableFile("channels", [{ ...notNull, sql }])])).errors.map((e) => e.title);
+  // Neither fills existing rows, though each spells DEFAULT.
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT NULL"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN a text COLLATE "default" NOT NULL'), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a text DEFAULT 'NULL' NOT NULL"), []);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL"), []);
   assert.deepEqual(review(report([tableFile("channels", [addColumn])])).errors, []);
 });
 
