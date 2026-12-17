@@ -933,8 +933,7 @@ async fn write_instruction(
         }
         None => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, state = 'author_cancelled', \
-                 instruction_id = $6, instruction_created_at = $7, channel_id = NULL, \
-                 ended_at = $8 \
+                 instruction_id = $6, instruction_created_at = $7, ended_at = $8 \
              WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                AND state = 'pending' AND generation = $4",
         )
@@ -984,8 +983,8 @@ async fn end_pending(
     release_window: Option<i64>,
 ) -> Result<bool> {
     let ended = sqlx::query(
-        "UPDATE scheduled_sends SET state = $5, reason = $6, channel_id = NULL, \
-             ended_at = $7, status_id = $8, status_created_at = $9, \
+        "UPDATE scheduled_sends SET state = $5, reason = $6, ended_at = $7, \
+             status_id = $8, status_created_at = $9, \
              instruction_stored = $10 \
          WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
            AND state = 'pending' AND generation = $4 \
@@ -1055,7 +1054,7 @@ macro_rules! bulk_cancel_sql {
              UPDATE scheduled_sends s \
              SET state = 'cancelled', reason = ",
             $reason_param,
-            ", channel_id = NULL, claimed_until = NULL, ended_at = ",
+            ", claimed_until = NULL, ended_at = ",
             $now_param,
             ", instruction_stored = false \
              FROM locked \
@@ -1116,8 +1115,8 @@ pub async fn cancel_schedules_in_transaction(
         } => {
             sqlx::query(
                 "UPDATE scheduled_sends \
-                 SET state = 'cancelled', reason = $5, channel_id = NULL, \
-                     claimed_until = NULL, ended_at = $6, instruction_stored = false \
+                 SET state = 'cancelled', reason = $5, claimed_until = NULL, \
+                     ended_at = $6, instruction_stored = false \
                  WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                    AND state = 'pending' AND generation = $4 \
                  RETURNING instruction_id, instruction_created_at",
@@ -1817,7 +1816,7 @@ impl Db {
                              ) \
                              UPDATE scheduled_sends s \
                              SET state = 'cancelled', reason = 'disconnected', \
-                                 channel_id = NULL, claimed_until = NULL, \
+                                 claimed_until = NULL, \
                                  ended_at = $5, instruction_stored = false \
                              FROM locked \
                              WHERE s.community_id = locked.community_id \
