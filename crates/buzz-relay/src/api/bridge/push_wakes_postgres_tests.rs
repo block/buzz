@@ -183,6 +183,17 @@ async fn push_wakes_return_a_readers_own_group_only_wakes() {
     assert!(status.is_success(), "{status}: {body}");
     assert_eq!(ids(&body), vec![group_only.id.to_hex()]);
 
+    // Only a tag named `p` whose first value is the reader mentions them: an
+    // event that carries their key under another tag (or after `p` in one)
+    // is still a group-only wake and is returned.
+    let odd = f.message(&alice, open, &[&["x", "p", &me]]).await;
+    f.wake(&bob, &odd, "delivered", 3600).await;
+    let (status, body) = f
+        .request(&bob, "/query", json!([{"push_wakes": 1, "limit": 20}]))
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(ids(&body), vec![odd.id.to_hex(), group_only.id.to_hex()]);
+
     // Nobody's wakes are an empty answer.
     let (status, body) = f
         .request(&Keys::generate(), "/query", json!([{"push_wakes": 1}]))

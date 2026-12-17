@@ -1413,10 +1413,11 @@ pub async fn disable_endpoint_generation(
 /// `push_wake_outbox_author_recent` range-scans, however many expired rows the
 /// author has.
 ///
-/// A wake whose event `p`-tags the author is left out before `LIMIT`, so
-/// many newer direct mentions cannot crowd out an older group mention. A
-/// workflow's event is kept for the caller's own check: its owner's `p` is
-/// attribution, not a mention.
+/// A wake whose event `p`-tags the author (a tag whose name is `p` and whose
+/// first value is the author, the rule push mentions by) is left out before
+/// `LIMIT`, so many newer direct mentions cannot crowd out an older group
+/// mention. A workflow's event is kept for the caller's own check: its
+/// owner's `p` is attribution, not a mention.
 const RECENT_WAKE_EVENT_IDS_SQL: &str = "SELECT event_id FROM ( \
          SELECT DISTINCT ON (o.event_id) o.event_id, o.created_at FROM push_wake_outbox o \
          WHERE o.community_id = $1 AND o.author = $2 \
@@ -1425,7 +1426,8 @@ const RECENT_WAKE_EVENT_IDS_SQL: &str = "SELECT event_id FROM ( \
            AND NOT EXISTS ( \
                SELECT 1 FROM events e \
                WHERE e.community_id = o.community_id AND e.id = o.event_id \
-                 AND e.tags @> jsonb_build_array(jsonb_build_array('p', $4::text)) \
+                 AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) t \
+                             WHERE t->>0 = 'p' AND t->>1 = $4::text) \
                  AND NOT e.tags @> '[[\"buzz:workflow\", \"true\"]]'::jsonb) \
          ORDER BY o.event_id, o.created_at DESC \
      ) w ORDER BY created_at DESC LIMIT $3";
