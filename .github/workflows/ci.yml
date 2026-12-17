@@ -359,26 +359,11 @@ jobs:
       - name: Test the plan review
         run: ./bin/node --test scripts/schema-plan.test.mjs
       # pg-sprite downloads its scratch PostgreSQL build on first use, once,
-      # with no retry, and checks it against the SHA-256 it pins. The build
-      # follows the pg-sprite pin, so the cache key is the pin's name. As in
-      # the setup action, only pushes save the cache.
-      - name: Name the scratch PostgreSQL cache
-        id: scratch
-        run: echo "key=pg-sprite-scratch-$RUNNER_OS-$RUNNER_ARCH-$SCRATCH_POSTGRES-$(cd bin && ls .pg-sprite-*.pkg)" >> "$GITHUB_OUTPUT"
-      - name: Cache the scratch PostgreSQL build
-        if: github.event_name == 'push'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pg-sprite/embedded-postgres
-          key: ${{ steps.scratch.outputs.key }}
-      - name: Restore the scratch PostgreSQL build
-        if: github.event_name != 'push'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pg-sprite/embedded-postgres
-          key: ${{ steps.scratch.outputs.key }}
-      # On a cache miss, a one-table plan downloads the build under the same
-      # retry as the tools, so a dropped download does not fail the plan.
+      # with no retry, and checks it against the SHA-256 it pins. A one-table
+      # plan fetches it under the same retry as the tools, so a dropped
+      # download does not fail the plan. The build is not cached: this
+      # workflow also runs on release pushes, where a saved cache could be
+      # poisoned.
       - name: Fetch the scratch PostgreSQL build
         run: |
           warm="$RUNNER_TEMP/warm"
