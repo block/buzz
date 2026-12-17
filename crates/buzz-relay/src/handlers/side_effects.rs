@@ -3113,12 +3113,13 @@ async fn handle_create_group(
     // Ingest added these in the create's transaction; announce them as a
     // kind:9000 would. A failed announcement for one member must not cost the
     // rest theirs: a resend writes nothing, so nothing would retry them.
-    let mut members = if members_added {
-        initial_members(event)?
+    let members = if members_added {
+        let mut members = initial_members(event)?;
+        members.extend(co_owner);
+        members
     } else {
         Vec::new()
     };
-    members.extend(co_owner);
     let group = channel_type == buzz_core::channel::ChannelType::Group;
     for member in members {
         state.invalidate_membership(tenant, channel.id, &member);
