@@ -81,6 +81,9 @@ struct Plan {
     /// Agents whose definitions are deleted only because they have no user
     /// row here; every write rechecks that none has appeared.
     absent: Vec<String>,
+    /// Leading operations that must commit together: those definitions and
+    /// their dependents.
+    atomic: usize,
 }
 
 impl UserDeletionStore {
@@ -154,8 +157,15 @@ impl UserDeletionStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *snapshot)
             .await?;
-        let plan = plan::build(&mut snapshot, options).await?;
+        let mut plan = plan::build(&mut snapshot, options).await?;
         snapshot.rollback().await?;
+        let atomic_cost: usize = plan.ops[..plan.atomic]
+            .iter()
+            .map(rows::Operation::cost)
+            .sum();
+        if atomic_cost > usize::from(options.batch_size) {
+            plan.blockers.push(format!("agent definitions selected because their agent has no user row here, with their dependents, need one batch; rerun with batch-size of at least {atomic_cost}"));
+        }
         line(
             writer,
             &json!({"record":"profile_batches_start", "community":options.community,
@@ -197,8 +207,8 @@ impl UserDeletionStore {
         let replacements = events::sign_snapshots(&plan, signer.as_ref())?;
         let mut groups = Vec::new();
         let mut start = 0;
-        let mut count = 0;
-        for (index, op) in plan.ops.iter().enumerate() {
+        let mut count = atomic_cost;
+        for (index, op) in plan.ops.iter().enumerate().skip(plan.atomic) {
             if op.cost() > usize::from(options.batch_size) {
                 return Err(invalid(
                     "archive replacement needs batch-size of at least 2",

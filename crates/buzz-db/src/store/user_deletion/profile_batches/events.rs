@@ -16,6 +16,8 @@ pub(super) struct Selected {
     pub key: Value,
     pub fingerprint: String,
     pub snapshot: Option<Snapshot>,
+    /// Selected only because its agent has no user row here.
+    pub conditional: bool,
 }
 
 fn subject(tags: &Value, name: &str) -> Result<String> {
@@ -176,6 +178,7 @@ pub(super) async fn select(
             .ok_or_else(|| invalid("profile tags exceed 64 KiB"))?;
         let authored = scope.targets.contains(&author);
         let mut snapshot = None;
+        let mut conditional = false;
         let selected = match kind {
             0 | 10100 => authored,
             30177 | 30179 => {
@@ -200,8 +203,11 @@ pub(super) async fn select(
                     };
                     // With no local row the agent has nothing here to protect;
                     // each write rechecks that no row has appeared since.
-                    if !exists && !absent.contains(&agent) {
-                        absent.push(agent.clone());
+                    if !exists {
+                        conditional = true;
+                        if !absent.contains(&agent) {
+                            absent.push(agent.clone());
+                        }
                     }
                     exists.then_some(
                         "names an agent whose user row here is not owned by this account",
@@ -292,23 +298,28 @@ pub(super) async fn select(
                 key: row.try_get("key")?,
                 fingerprint: row.try_get("fingerprint")?,
                 snapshot,
+                conditional,
             });
         }
     }
     Ok(out)
 }
-/// Definitions of `agent` signed by anyone but the account. Selection always
-/// leaves these in place; this finds them before the agent's row goes.
+/// Definitions signed by anyone but the account that name `agent` or are
+/// signed by it. Selection always leaves these in place; this finds them
+/// before the agent's row goes and later plans can no longer see them.
 pub(super) async fn definitions_of(
     conn: &mut PgConnection,
     scope: &Scope,
     agent: &str,
 ) -> Result<Skipped> {
     // scope-lint: manual: filters events by community_id = $1
-    let rows = sqlx::query("SELECT encode(id,'hex') AS id, kind, encode(pubkey,'hex') AS author FROM events e
+    let rows = sqlx::query("SELECT encode(id,'hex') AS id, kind, encode(pubkey,'hex') AS author,
+          COALESCE((SELECT lower(tag->>1) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
+            WHERE tag->>0='d' LIMIT 1),'') AS named
+        FROM events e
         WHERE community_id=$1 AND kind IN (30177,30179) AND pubkey<>decode($2,'hex')
-        AND EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
-          WHERE tag->>0='d' AND lower(tag->>1)=$3)
+        AND (pubkey=decode($3,'hex') OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
+          WHERE tag->>0='d' AND lower(tag->>1)=$3))
         ORDER BY created_at,id LIMIT $4")
         .bind(scope.community)
         .bind(&scope.human)
@@ -318,12 +329,18 @@ pub(super) async fn definitions_of(
         .await?;
     let mut skipped = Skipped::default();
     for row in rows {
+        let signer: String = row.try_get("author")?;
+        let reason = if signer == agent {
+            "is signed by a target agent"
+        } else {
+            "is signed by another key"
+        };
         skipped.add(SkippedDefinition {
             event: row.try_get("id")?,
             kind: row.try_get("kind")?,
-            signer: row.try_get("author")?,
-            agent: agent.to_owned(),
-            reason: "is signed by another key".into(),
+            signer,
+            agent: row.try_get("named")?,
+            reason: reason.into(),
         });
     }
     Ok(skipped)
@@ -416,4 +433,39 @@ pub(super) async fn replace_snapshot(
         return Err(invalid("archive replacement already exists; re-preview"));
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition(n: usize) -> SkippedDefinition {
+        SkippedDefinition {
+            event: format!("{n:064x}"),
+            kind: 30177,
+            signer: "a".repeat(64),
+            agent: "b".repeat(64),
+            reason: "test".into(),
+        }
+    }
+
+    #[test]
+    fn skipped_dedupes_before_capping_and_merge_keeps_truncation() {
+        let mut skipped = Skipped::default();
+        for n in 0..SKIPPED_DETAILS {
+            skipped.add(definition(n));
+        }
+        skipped.add(definition(0));
+        assert_eq!(skipped.definitions.len(), SKIPPED_DETAILS);
+        assert!(
+            !skipped.truncated,
+            "a duplicate at the cap is not an overflow"
+        );
+        skipped.add(definition(SKIPPED_DETAILS));
+        assert!(skipped.truncated);
+        let mut fresh = Skipped::default();
+        fresh.merge(skipped);
+        assert!(fresh.truncated);
+        assert_eq!(fresh.definitions.len(), SKIPPED_DETAILS);
+    }
 }

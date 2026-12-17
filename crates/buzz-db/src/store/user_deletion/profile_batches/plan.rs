@@ -44,6 +44,7 @@ pub(super) async fn inspect(conn: &mut PgConnection, scope: Scope, max_items: u3
         blockers,
         skipped: events::Skipped::default(),
         absent: Vec::new(),
+        atomic: 0,
     };
     let selected = events::select(
         conn,
@@ -61,8 +62,40 @@ pub(super) async fn inspect(conn: &mut PgConnection, scope: Scope, max_items: u3
         plan.blockers
             .push("selected profiles have thread dependencies; content cleanup required".into());
     }
+    // A definition selected only because its agent has no row here must go in
+    // one commit with its dependents: if the agent gains a row first, the
+    // batch rolls back and neither is touched. So they lead the plan.
+    let (conditional, selected): (Vec<_>, Vec<_>) =
+        selected.into_iter().partition(|e| e.conditional);
+    let conditional_ids: Vec<Vec<u8>> = conditional.iter().map(|e| e.id.clone()).collect();
+    let other_ids: Vec<Vec<u8>> = selected.iter().map(|e| e.id.clone()).collect();
+    if !conditional_ids.is_empty() {
+        for table in rows::CHILDREN {
+            rows::collect(conn, &mut plan, table, &conditional_ids, max_items).await?;
+        }
+        for event in conditional {
+            let op = rows::Operation {
+                table: &rows::EVENTS,
+                key: event.key,
+                fingerprint: event.fingerprint,
+                snapshot: None,
+            };
+            rows::push(&mut plan, op, max_items)?;
+        }
+    }
+    plan.atomic = plan.ops.len();
     for table in rows::CHILDREN {
-        rows::collect(conn, &mut plan, table, &ids, max_items).await?;
+        rows::collect(conn, &mut plan, table, &other_ids, max_items).await?;
+    }
+    // A row tied to both groups (a reaction's two event ids) stays in the first.
+    let rest = plan.ops.split_off(plan.atomic);
+    for op in rest {
+        let duplicate = plan.ops[..plan.atomic]
+            .iter()
+            .any(|o| o.table.name == op.table.name && o.key == op.key);
+        if !duplicate {
+            plan.ops.push(op);
+        }
     }
     let mut snapshots = Vec::new();
     for event in selected {

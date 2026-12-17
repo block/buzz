@@ -710,6 +710,7 @@ async fn insert_definition(
 /// the agent removal's own commit, which also catches a definition written
 /// after planning. The final list keeps only events that still exist, so a
 /// definition an earlier attempt kept and a later one deleted is not reported.
+/// Late definitions both naming the removed agent and signed by it count.
 /// RED-on-revert: drop any of the three journal or reconcile steps and an
 /// assertion below fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -717,14 +718,16 @@ async fn insert_definition(
 async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
     use buzz_db::user_deletion::profile_batches::ProfileBatchOptions;
     use std::io::Write;
-    /// Writes a late definition of the agent once the first batch is
-    /// proposed, then loses output after the agent's row is removed.
+    /// Once the first batch is proposed, writes a late definition of the
+    /// agent and a late definition the agent signs for an unrelated agent,
+    /// then loses output after the agent's row is removed.
     struct Interrupt<'a> {
         pool: &'a PgPool,
         community: Uuid,
         late: &'a nostr::Keys,
         agent: &'a nostr::Keys,
-        late_id: Option<String>,
+        unrelated: &'a nostr::Keys,
+        late_ids: Option<(String, String)>,
         removing_agent: bool,
     }
     impl Write for Interrupt<'_> {
@@ -732,15 +735,28 @@ async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
             for line in buf.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                 let record: Value = serde_json::from_slice(line).unwrap();
                 if record["record"] == "proposed_batch" {
-                    if self.late_id.is_none() {
-                        self.late_id = Some(tokio::task::block_in_place(|| {
-                            tokio::runtime::Handle::current().block_on(insert_definition(
-                                self.pool,
-                                self.community,
-                                self.late,
-                                30177,
-                                self.agent,
-                            ))
+                    if self.late_ids.is_none() {
+                        self.late_ids = Some(tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async {
+                                (
+                                    insert_definition(
+                                        self.pool,
+                                        self.community,
+                                        self.late,
+                                        30177,
+                                        self.agent,
+                                    )
+                                    .await,
+                                    insert_definition(
+                                        self.pool,
+                                        self.community,
+                                        self.agent,
+                                        30177,
+                                        self.unrelated,
+                                    )
+                                    .await,
+                                )
+                            })
                         }));
                     }
                     self.removing_agent = record["items"][0]["table"] == "users"
@@ -762,6 +778,7 @@ async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
     let agent = nostr::Keys::generate();
     let other = nostr::Keys::generate();
     let late = nostr::Keys::generate();
+    let unrelated = nostr::Keys::generate();
     // An agent this community records under another owner until the retry.
     let foreign = nostr::Keys::generate();
     let target = human.public_key().to_hex();
@@ -866,14 +883,15 @@ async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
         community,
         late: &late,
         agent: &agent,
-        late_id: None,
+        unrelated: &unrelated,
+        late_ids: None,
         removing_agent: false,
     };
     assert!(profiles
         .delete_profile_stage(&batch, None, (&lease, profile.id), &mut interrupt)
         .await
         .is_err());
-    let late_id = interrupt.late_id.unwrap();
+    let (late_id, signed_by_agent) = interrupt.late_ids.unwrap();
     store
         .fail_stage(&lease, profile.id, "lost output", Duration::from_millis(1))
         .await
@@ -903,9 +921,9 @@ async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
         events.sort();
         events
     };
-    let mut kept = vec![others.clone(), late_id.clone()];
+    let mut kept = vec![others.clone(), late_id.clone(), signed_by_agent.clone()];
     kept.sort();
-    let mut journaled = vec![others, late_id, claimed.clone()];
+    let mut journaled = vec![others, late_id, signed_by_agent.clone(), claimed.clone()];
     journaled.sort();
     assert_eq!(
         events(&serde_json::to_value(&summary.skipped).unwrap()),
@@ -919,6 +937,15 @@ async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
         .unwrap();
     assert_eq!(events(&stage.metadata_json["skipped"]), kept);
     assert_eq!(events(&stage.metadata_json["skipped_journal"]), journaled);
+    // The agent's own definition keeps the agent it names.
+    let named = summary
+        .skipped
+        .definitions
+        .iter()
+        .find(|d| d.event == signed_by_agent)
+        .unwrap();
+    assert_eq!(named.signer, agent.public_key().to_hex());
+    assert_eq!(named.agent, unrelated.public_key().to_hex());
     let remaining: Vec<String> = sqlx::query_scalar(
         "SELECT encode(id,'hex') FROM events WHERE community_id=$1 AND kind IN (30177,30179) ORDER BY 1",
     )

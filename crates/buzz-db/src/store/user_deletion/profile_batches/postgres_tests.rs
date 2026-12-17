@@ -1616,3 +1616,114 @@ async fn agent_row_appearing_after_planning_keeps_the_definition() {
             .unwrap();
     assert!(kept);
 }
+
+/// A definition selected only because its agent has no user row goes in one
+/// batch with its dependents, so an agent row appearing between batches can
+/// never leave a kept definition without its mention row. RED-on-revert:
+/// with the dependents in an earlier batch, the mention is deleted and the
+/// definition kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn absent_agent_definition_commits_with_its_dependents() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let survivor = f.other.public_key().to_hex();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![
+                vec!["d".into(), late.public_key().to_hex()],
+                vec!["p".into(), survivor.clone()],
+            ],
+            "absent agent",
+        )
+        .await;
+    sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) VALUES($1,$2,$3,now(),30177)")
+        .bind(f.community).bind(&survivor).bind(definition.id.to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    // Order the human's profile first, so without the grouping the mention
+    // and the definition land in different batches.
+    sqlx::query("UPDATE events SET created_at=created_at-interval '1 hour' WHERE community_id=$1 AND kind=0")
+        .bind(f.community)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let narrow = f
+        .store
+        .preview_profile_plan(&f.options(1), &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        narrow
+            .prerequisites
+            .iter()
+            .any(|p| p.contains("batch-size of at least 2")),
+        "{:?}",
+        narrow.prerequisites
+    );
+    let before = export(&f.pool).await;
+    assert!(f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut Vec::new())
+        .await
+        .is_err());
+    assert_eq!(before, export(&f.pool).await, "narrow batch changed data");
+    // The agent gains another owner's row right after the batch that
+    // removes the mention commits.
+    let mut mentions_batch = false;
+    let mut inserted = false;
+    let mut output = RecordHook(|record: Value| {
+        if record["record"] == "proposed_batch" {
+            mentions_batch = record["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["table"] == "event_mentions");
+        }
+        if record["record"] == "batch_committed" && mentions_batch && !inserted {
+            inserted = true;
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+                        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+                        .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+                })
+            });
+        }
+        Ok(())
+    });
+    let first = f
+        .store
+        .run_profile_batches(&f.options(2), true, None, &mut output)
+        .await;
+    assert!(inserted);
+    if first.is_err() {
+        f.store
+            .run_profile_batches(&f.options(2), true, None, &mut Vec::new())
+            .await
+            .unwrap();
+    }
+    let exists = |sql: &'static str| {
+        let pool = f.pool.clone();
+        let community = f.community;
+        let id = definition.id.to_bytes().to_vec();
+        async move {
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(community)
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let kept = exists("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)").await;
+    let mentioned =
+        exists("SELECT EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=$2)")
+            .await;
+    assert_eq!(
+        kept, mentioned,
+        "definition kept={kept} but mention kept={mentioned}"
+    );
+}
