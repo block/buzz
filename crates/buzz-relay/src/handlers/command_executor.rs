@@ -286,7 +286,8 @@ async fn persist_command_event_traced(
 
 /// `["expected-revision", "none"]` on a workflow definition asks for a
 /// create-only write: it is accepted only if this owner's coordinate has never
-/// held a definition, so a delayed create can't replace or revive one.
+/// held a definition under any spelling of its UUID, so a delayed create can't
+/// replace or revive one.
 const WORKFLOW_CREATE_ONLY_REVISION: &str = "none";
 
 fn is_workflow_create_only(kind: i32, expected_revision: Option<&str>) -> bool {
@@ -2399,6 +2400,206 @@ mod postgres_tests {
             persist_and_commit(&db, &tenant, &plain_create_only).await,
             Err(ALREADY_EXISTS.into())
         );
+    }
+
+    /// Every spelling of a UUID that the `d` tag parser accepts.
+    fn spellings(id: Uuid) -> [String; 5] {
+        [
+            id.to_string(),
+            id.simple().to_string(),
+            id.to_string().to_uppercase(),
+            id.braced().to_string(),
+            format!("URN:UUID:{id}"),
+        ]
+    }
+
+    fn definition(
+        keys: &Keys,
+        channel: Uuid,
+        d_tag: &str,
+        created_at: u64,
+        expected_revision: Option<&str>,
+        name: &str,
+    ) -> Event {
+        let channel = channel.to_string();
+        let mut tags = vec![
+            Tag::parse(["d", d_tag]).expect("d tag"),
+            Tag::parse(["h", channel.as_str()]).expect("h tag"),
+            Tag::parse(["name", name]).expect("name tag"),
+        ];
+        if let Some(revision) = expected_revision {
+            tags.push(Tag::parse(["expected-revision", revision]).expect("revision tag"));
+        }
+        EventBuilder::new(
+            Kind::Custom(KIND_WORKFLOW_DEF as u16),
+            format!(
+                "name: {name}\ntrigger:\n  on: message_posted\nsteps:\n  - id: send\n    action: send_message\n    text: hello\n"
+            ),
+        )
+        .tags(tags)
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(keys)
+        .expect("definition event")
+    }
+
+    /// A create-only write through `handle_workflow_def` is refused when the
+    /// workflow exists, or was deleted, under any spelling of its UUID, and
+    /// leaves the executable workflow as it was.
+    /// Mutation: compare only the exact `d_tag` in the `CreateOnly` check
+    /// → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn workflow_create_only_covers_every_spelling_of_the_id() {
+        use crate::handlers::group_state_postgres_tests::{
+            community, create_channel, http_auth, state,
+        };
+        let state = state().await;
+        let tenant = community(&state, "workflow-spellings").await;
+        let keys = Keys::generate();
+        let channel = create_channel(&state, &tenant, &keys, &[]).await;
+        let save = |event: Event| {
+            let (state, tenant, auth) = (&state, &tenant, http_auth(&keys));
+            async move {
+                match handle_command(tenant, state, event, auth).await {
+                    Ok(result) => Ok(result.accepted),
+                    Err(IngestError::Rejected(message)) => Err(message),
+                    Err(error) => panic!("unexpected failure: {error:?}"),
+                }
+            }
+        };
+        let now = Timestamp::now().as_secs();
+
+        for index in 0..5 {
+            // A fresh workflow per round, first stored under a new spelling.
+            let workflow_id = Uuid::new_v4();
+            let first = spellings(workflow_id)[index].clone();
+            let name = format!("first-{index}");
+            let create = definition(&keys, channel, &first, now, Some("none"), &name);
+            assert_eq!(save(create.clone()).await, Ok(true), "{first}");
+            let original = state
+                .db
+                .get_workflow(Scope::Community(tenant.community()), workflow_id)
+                .await
+                .expect("saved workflow");
+            assert_eq!(original.name, name);
+
+            for (offset, spelling) in spellings(workflow_id).iter().enumerate() {
+                let at = now + 1 + offset as u64;
+                let second = definition(&keys, channel, spelling, at, Some("none"), "second");
+                assert_eq!(
+                    save(second).await,
+                    Err(ALREADY_EXISTS.into()),
+                    "{spelling} after {first}"
+                );
+            }
+            let unchanged = state
+                .db
+                .get_workflow(Scope::Community(tenant.community()), workflow_id)
+                .await
+                .expect("workflow survives");
+            assert_eq!(unchanged.name, name);
+            assert_eq!(unchanged.definition, original.definition);
+            assert_eq!(unchanged.definition_hash, original.definition_hash);
+
+            // Delete under a different spelling than the one that created it.
+            let deleted_as = spellings(workflow_id)[(index + 1) % 5].clone();
+            let deleted = state
+                .db
+                .delete_workflow_by_coordinate(
+                    Scope::Community(tenant.community()),
+                    &keys.public_key().to_bytes(),
+                    &deleted_as,
+                    (now + 10) as i64,
+                )
+                .await
+                .expect("delete workflow");
+            assert!(deleted.changed);
+            assert_eq!(
+                save(create).await,
+                Err(ALREADY_EXISTS.into()),
+                "a replay of {first} after deleting {deleted_as}"
+            );
+            for (offset, spelling) in spellings(workflow_id).iter().enumerate() {
+                let at = now + 20 + offset as u64;
+                let revive = definition(&keys, channel, spelling, at, Some("none"), "revive");
+                assert_eq!(
+                    save(revive).await,
+                    Err(ALREADY_EXISTS.into()),
+                    "{spelling} after deletion"
+                );
+            }
+            assert!(
+                state
+                    .db
+                    .get_workflow(Scope::Community(tenant.community()), workflow_id)
+                    .await
+                    .is_err(),
+                "the workflow stays deleted"
+            );
+        }
+    }
+
+    /// A create-only write that arrives while another spelling of the same ID
+    /// is being saved waits for that save, then reports the conflict.
+    /// Mutation: hash the raw `d_tag` in `event_replacement_lock_key` → the
+    /// second write never waits → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn workflow_create_only_waits_for_a_competing_spelling() {
+        let (db, tenant) = persistence_test_context().await;
+        let keys = Keys::generate();
+        let channel = Uuid::new_v4();
+        let workflow_id = Uuid::new_v4();
+        let now = Timestamp::now().as_secs();
+        let first = definition(
+            &keys,
+            channel,
+            &workflow_id.to_string(),
+            now,
+            Some("none"),
+            "first",
+        );
+        let Ok(PersistResult::Inserted(holder)) =
+            persist_command_event(&db, &tenant, &first, CommandChannel::FromHTag).await
+        else {
+            panic!("the first create-only write must insert");
+        };
+
+        // `holder` is uncommitted and keeps the coordinate lock.
+        let second = definition(
+            &keys,
+            channel,
+            &workflow_id.simple().to_string(),
+            now + 1,
+            Some("none"),
+            "second",
+        );
+        let waiter = tokio::spawn({
+            let (db, tenant) = (db.clone(), tenant.clone());
+            async move { persist_and_commit(&db, &tenant, &second).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                assert!(!waiter.is_finished(), "the second write did not wait");
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' AND wait_event = 'advisory')",
+                )
+                .fetch_one(db.pool())
+                .await
+                .expect("inspect lock waits");
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the second write reached the coordinate lock");
+
+        holder.commit().await.expect("commit the first write");
+        assert_eq!(waiter.await.expect("join"), Err(ALREADY_EXISTS.into()));
     }
 
     #[tokio::test]

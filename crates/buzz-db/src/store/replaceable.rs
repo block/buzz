@@ -40,9 +40,11 @@ pub enum ParameterizedReplacePrecondition<'a> {
     ExactReplayOnly,
     /// Insert only when the coordinate has never held an event. An exact
     /// replay of the live head is a duplicate; any other stored version, live
-    /// or deleted, is [`ParameterizedReplaceStatus::AlreadyExists`]. Checked
-    /// under the coordinate replacement lock, which deletion also takes, so a
-    /// delete committed before this write always wins.
+    /// or deleted, is [`ParameterizedReplaceStatus::AlreadyExists`]. For a
+    /// workflow definition, a version stored under any spelling of the same
+    /// UUID counts. Checked under the coordinate replacement lock, which
+    /// deletion also takes, so a delete committed before this write always
+    /// wins.
     CreateOnly,
 }
 
@@ -74,7 +76,32 @@ impl ParameterizedReplaceResult {
     }
 }
 
+/// The workflow a kind:30620 `d` tag names, as 32 lowercase hex digits, or
+/// `None` for a legacy name-based tag.
+///
+/// The executable workflow is keyed by the parsed UUID, while stored events
+/// keep the tag's text, and the parser takes several spellings of one UUID
+/// (upper case, no hyphens, braces, `urn:uuid:`). A check that must cover the
+/// whole workflow compares this with [`workflow_d_tag_matches!`].
+pub(crate) fn workflow_uuid_hex(d_tag: &str) -> Option<String> {
+    Uuid::parse_str(d_tag)
+        .ok()
+        .map(|id| id.simple().to_string())
+}
+
+/// SQL predicate: the row's `d_tag` is the text in `$4`, or another spelling
+/// of the workflow UUID whose [`workflow_uuid_hex`] (nullable) is in `$5`.
+macro_rules! workflow_d_tag_matches {
+    () => {
+        "(d_tag = $4 OR translate(replace(lower(d_tag), 'urn:uuid:', ''), '{}-', '') = $5)"
+    };
+}
+pub(crate) use workflow_d_tag_matches;
+
 /// Derive the transaction-scoped advisory-lock key for an event coordinate.
+///
+/// Every spelling of one workflow UUID shares the key of its canonical
+/// spelling, because they all write the same executable workflow.
 ///
 /// Hash collisions only add serialization; the SQL predicates still determine
 /// which rows are read or changed.
@@ -96,7 +123,15 @@ pub(crate) fn event_replacement_lock_key(
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
-    if let Some(coordinate) = coordinate {
+    let canonical_workflow = coordinate
+        .filter(|_| kind == buzz_core::kind::KIND_WORKFLOW_DEF as i32)
+        .and_then(|d_tag| Uuid::try_parse_ascii(d_tag).ok())
+        .map(|id| id.to_string());
+    if let Some(coordinate) = canonical_workflow
+        .as_deref()
+        .map(str::as_bytes)
+        .or(coordinate)
+    {
         for byte in coordinate {
             hash ^= *byte as u64;
             hash = hash.wrapping_mul(0x100000001b3);
@@ -189,14 +224,20 @@ async fn replace_parameterized_event_in_transaction_impl(
     if precondition == ParameterizedReplacePrecondition::CreateOnly {
         // Deleted versions count: a create-only write must not bring back a
         // coordinate its owner deleted, even by replaying the original event.
-        let used: bool = sqlx::query_scalar(
+        let workflow_uuid = (kind_i32 == buzz_core::kind::KIND_WORKFLOW_DEF as i32)
+            .then(|| workflow_uuid_hex(d_tag))
+            .flatten();
+        let used: bool = sqlx::query_scalar(concat!(
             "SELECT EXISTS (SELECT 1 FROM events \
-             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4)",
-        )
+             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND ",
+            workflow_d_tag_matches!(),
+            ")"
+        ))
         .bind(community_id.as_uuid())
         .bind(kind_i32)
         .bind(pubkey_bytes.as_slice())
         .bind(d_tag)
+        .bind(workflow_uuid)
         .fetch_one(tx.conn())
         .await?;
         if used {
@@ -840,7 +881,8 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::hard_deletes_superseded;
+    use super::*;
+    use buzz_core::kind::KIND_WORKFLOW_DEF;
 
     #[test]
     fn only_relay_owned_lists_hard_delete_their_superseded_heads() {
@@ -850,6 +892,34 @@ mod tests {
         for kind in [-1, 0, 3, 10002, 13533, 13536, 30078, 38999, 39003] {
             assert!(!hard_deletes_superseded(kind), "kind {kind}");
         }
+    }
+
+    #[test]
+    fn workflow_uuid_spellings_share_one_lock_key() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let id = Uuid::new_v4();
+        let key = |kind: u32, d_tag: &str| {
+            event_replacement_lock_key(community, kind as i32, &[7; 32], Some(d_tag.as_bytes()))
+        };
+        let canonical = id.to_string();
+        for spelling in [
+            id.simple().to_string(),
+            canonical.to_uppercase(),
+            id.braced().to_string(),
+            id.urn().to_string(),
+        ] {
+            assert_eq!(
+                key(KIND_WORKFLOW_DEF, &spelling),
+                key(KIND_WORKFLOW_DEF, &canonical),
+                "{spelling}"
+            );
+            // Other kinds key on the tag's exact text.
+            assert_ne!(key(30023, &spelling), key(30023, &canonical), "{spelling}");
+        }
+        assert_ne!(
+            key(KIND_WORKFLOW_DEF, "Legacy"),
+            key(KIND_WORKFLOW_DEF, "legacy")
+        );
     }
 }
 
