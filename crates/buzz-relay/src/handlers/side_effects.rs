@@ -1833,39 +1833,6 @@ async fn emit_addressable_discovery_event(
         &[MemberRecord],
     ) -> anyhow::Result<Vec<Tag>>,
 ) -> anyhow::Result<bool> {
-    emit_addressable_discovery_event_if(
-        tenant,
-        state,
-        channel_id,
-        kind,
-        relay_pubkey_hex,
-        awaited,
-        |_| true,
-        build_tags,
-    )
-    .await
-    // Nothing written means nothing is owed to Redis.
-    .map(|published| published.unwrap_or(true))
-}
-
-/// [`emit_addressable_discovery_event`], writing only when `proceed` says so
-/// of the snapshot read behind the replacement lock. `None` when nothing was
-/// written (a refusal releases the lock having stored nothing); else whether
-/// Redis accepted the event, as [`dispatch_discovery_event`] reports it.
-#[allow(clippy::too_many_arguments)]
-async fn emit_addressable_discovery_event_if(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    channel_id: Uuid,
-    kind: u32,
-    relay_pubkey_hex: &str,
-    awaited: bool,
-    proceed: impl FnOnce(&buzz_db::channel::LockedGroupStateSnapshot) -> bool,
-    build_tags: impl FnOnce(
-        &buzz_db::channel::ChannelRecord,
-        &[MemberRecord],
-    ) -> anyhow::Result<Vec<Tag>>,
-) -> anyhow::Result<Option<bool>> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_group_state_lock(tenant.community()).await;
     let snapshot = state
@@ -1878,9 +1845,6 @@ async fn emit_addressable_discovery_event_if(
         .await?;
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_group_state_read(tenant.community()).await;
-    if !proceed(&snapshot) {
-        return Ok(None);
-    }
     let tags = build_tags(&snapshot.channel, &snapshot.members)?;
     // One second past the live event, so the replacement never loses a
     // same-second tiebreak (NIP-16: lower event ID wins, which is random).
@@ -1905,12 +1869,10 @@ async fn emit_addressable_discovery_event_if(
         .await
         .map_err(|e| anyhow::anyhow!("channel state write failed: {}", e.kind()))?;
     if !was_inserted {
-        return Ok(None);
+        return Ok(true);
     }
     let kind_u32 = event_kind_u32(&stored.event);
-    Ok(Some(
-        dispatch_discovery_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, awaited).await,
-    ))
+    Ok(dispatch_discovery_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, awaited).await)
 }
 
 /// Dispatch a stored discovery event; awaited, whether Redis accepted it.
@@ -1937,35 +1899,6 @@ async fn dispatch_discovery_event(
         dispatch_persistent_event(tenant, state, stored, kind_u32, relay_pubkey_hex, None).await;
         true
     }
-}
-
-/// Re-sign `channel_id`'s kind:39000 alone, when its live event lacks the
-/// `community` tag (NIP-MA), and fan it out. The check is made behind the
-/// kind:39000 replacement lock, so replicas that race on one channel re-sign
-/// it once between them, and the channel's kind:39001 and relay-signed
-/// kind:39002 are left as they are. Returns whether it re-signed.
-pub async fn republish_untagged_group_metadata(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    channel_id: Uuid,
-) -> anyhow::Result<bool> {
-    emit_addressable_discovery_event_if(
-        tenant,
-        state,
-        channel_id,
-        KIND_NIP29_GROUP_METADATA,
-        &hex::encode(state.relay_keypair.public_key().to_bytes()),
-        false,
-        |snapshot| !snapshot.latest_has_community_tag,
-        |channel, members| {
-            Ok(buzz_db::channel::group_metadata_tags(channel, members)
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()?)
-        },
-    )
-    .await
-    .map(|written| written.is_some())
 }
 
 async fn store_group_members_event(
