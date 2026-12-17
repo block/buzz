@@ -124,6 +124,7 @@ fn count(outcome: &'static str) {
 /// transaction. Returns [`StoreOutcome::AlreadyEnded`] or
 /// [`StoreOutcome::Disconnected`] when the transaction rolls back and nothing
 /// is stored.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -132,6 +133,7 @@ pub(crate) async fn store(
     dm: Option<Uuid>,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
     release: &Release<'_>,
+    group_refusal: Option<IngestError>,
 ) -> Result<StoreOutcome, IngestError> {
     let internal =
         |error: DbError| IngestError::Internal(format!("error: database error: {}", error.kind()));
@@ -148,7 +150,26 @@ pub(crate) async fn store(
     // `channels` row lock) BEFORE locking `scheduled_sends`. That matches
     // `soft_delete_channel_capturing_members`'s lock order (`channels` row
     // before `scheduled_sends`) and prevents deadlocks on TTL channels.
+    // A group the message mentions refused it at release. It is sent only
+    // if it is already stored (its full key, a soft-deleted row included),
+    // decided here, under this transaction: then nothing is inserted or
+    // delivered, and the schedule ends as sent below. Otherwise the refusal
+    // stands and the transaction rolls back.
+    let already_stored = group_refusal.is_some();
+    if let Some(refusal) = group_refusal {
+        if !buzz_db::event::event_key_stored_in_transaction(&mut tx, message)
+            .await
+            .map_err(internal)?
+        {
+            return Err(refusal);
+        }
+    }
     let (stored, inserted, snapshots) = match dm {
+        _ if already_stored => (
+            StoredEvent::new(message.clone(), channel.or(dm)),
+            false,
+            Vec::new(),
+        ),
         Some(dm) => super::side_effects::persist_dm_message_in_transaction(
             &mut tx,
             state,
