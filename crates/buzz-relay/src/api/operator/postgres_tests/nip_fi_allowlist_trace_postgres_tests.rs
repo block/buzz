@@ -16,6 +16,10 @@ mod postgres_tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::in_mode(buzz_core::nip_fi::NipFiMode::Off).await
+        }
+
+        async fn in_mode(mode: buzz_core::nip_fi::NipFiMode) -> Self {
             let operator = Keys::generate();
             let redis_url =
                 std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
@@ -27,7 +31,11 @@ mod postgres_tests {
             .await
             .expect("allowlist trace tests require Postgres and Redis");
             let trace = Arc::new(VecFiTracer::default());
-            Arc::get_mut(&mut state).expect("exclusive state").fi_tracer = trace.clone();
+            let exclusive = Arc::get_mut(&mut state).expect("exclusive state");
+            exclusive.fi_tracer = trace.clone();
+            let mut config = (*exclusive.config).clone();
+            config.nip_fi.mode = mode;
+            exclusive.config = Arc::new(config);
             let owner = Keys::generate();
             let host = format!("fi-trace-{}.example.org", Uuid::new_v4().simple());
             assert_eq!(
@@ -87,8 +95,12 @@ mod postgres_tests {
 
         /// POST a signed command; the answer's status and error code.
         async fn send(&self, editor: &Keys, event: &nostr::Event) -> (StatusCode, Value) {
+            self.send_body(editor, serde_json::to_string(event).unwrap())
+                .await
+        }
+
+        async fn send_body(&self, editor: &Keys, body: String) -> (StatusCode, Value) {
             let path = "/api/nip-fi/allowlist";
-            let body = serde_json::to_string(event).unwrap();
             let auth = nip98_auth_header(
                 editor,
                 &format!("https://{}{path}", self.host),
@@ -154,6 +166,29 @@ mod postgres_tests {
                 (step.action.kind(), *role, *verdict)
             }
             other => panic!("expected an edit step, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres and Redis"]
+    async fn invalid_commands_finish_the_access_log_before_mutation() {
+        let f = Fixture::new().await;
+        let wrong_kind = EventBuilder::new(Kind::TextNote, "")
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        for body in ["{".to_owned(), serde_json::to_string(&wrong_kind).unwrap()] {
+            let (guard, out) = crate::access::tests::capture_scoped();
+            let answer = f.send_body(&f.owner, body).await;
+            drop(guard);
+            assert_eq!(code(&answer), (StatusCode::BAD_REQUEST, "invalid_event"));
+            let lines = out.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["outcome"], "failed");
+            assert_eq!(lines[0]["reason"], "invalid_event");
+            assert!(
+                f.take().is_empty(),
+                "parse errors precede the store decision"
+            );
         }
     }
 
@@ -282,5 +317,100 @@ mod postgres_tests {
             .collect();
         assert_eq!(recorded, trace);
         check_fi_trace(&recorded, &required).expect("relay management trace replays");
+    }
+
+    /// Revocations reach peers in every mode: a shadow pod publishes an
+    /// edit's removal and a community disable on the main disconnect
+    /// channel, which enforce and off pods subscribe to, never the shadow
+    /// one. The disable is one message, `virtual_through` covering the
+    /// newest retired generation, however many keys are listed.
+    /// Mutations: publishing on the mode's channel sends both to the shadow
+    /// channel; one message per key publishes three for the disable.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn shadow_pod_publishes_virtual_revocations_on_the_main_channel() {
+        use buzz_pubsub::conn_control::{
+            NIP_FI_DISCONNECT_CHANNEL, NIP_FI_SHADOW_DISCONNECT_CHANNEL,
+        };
+        use futures::StreamExt;
+
+        let f = Fixture::in_mode(buzz_core::nip_fi::NipFiMode::Shadow).await;
+        let issuer = format!(
+            "{}https://{}",
+            buzz_core::nip_fi::VIRTUAL_ISSUER_PREFIX,
+            f.host
+        );
+        let client = redis::Client::open(f.state.config.redis_url.as_str()).expect("redis url");
+        let mut pubsub = client.get_async_pubsub().await.expect("redis pubsub");
+        for channel in [NIP_FI_DISCONNECT_CHANNEL, NIP_FI_SHADOW_DISCONNECT_CHANNEL] {
+            pubsub.subscribe(channel).await.expect("subscribe");
+        }
+        let mut heard = pubsub.into_on_message();
+        // The next revocation for this community; other tests share Redis.
+        macro_rules! next {
+            () => {
+                loop {
+                    let message =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), heard.next())
+                            .await
+                            .expect("a revocation is published")
+                            .expect("subscription open");
+                    let payload: String = message.get_payload().expect("payload");
+                    let decoded = buzz_pubsub::decode_nip_fi_disconnect(&payload).expect("decode");
+                    if decoded.issuer == issuer {
+                        break (message.get_channel_name().to_owned(), decoded);
+                    }
+                }
+            };
+        }
+
+        assert_eq!(f.switch(&f.host, true).await, StatusCode::OK);
+        let keys: [Keys; 4] = std::array::from_fn(|_| Keys::generate());
+        for key in &keys {
+            assert_eq!(
+                code(&f.edit(&f.owner, key, true).await),
+                (StatusCode::OK, "accepted")
+            );
+        }
+        let scope = Scope::Home(f.community);
+        let removed = f
+            .state
+            .db
+            .nip_fi_virtual_grant(scope.clone(), keys[0].public_key().as_bytes())
+            .await
+            .unwrap()
+            .expect("listed");
+        let newest = f
+            .state
+            .db
+            .nip_fi_virtual_grant(scope, keys[3].public_key().as_bytes())
+            .await
+            .unwrap()
+            .expect("listed");
+        assert_eq!(
+            code(&f.edit(&f.owner, &keys[0], false).await),
+            (StatusCode::OK, "accepted")
+        );
+        let (channel, edit) = next!();
+        assert_eq!(channel, NIP_FI_DISCONNECT_CHANNEL);
+        assert_eq!(edit.pubkey_bytes, keys[0].public_key().to_bytes());
+        assert_eq!(edit.virtual_generation, Some(removed));
+
+        assert_eq!(f.switch(&f.host, false).await, StatusCode::OK);
+        let (channel, disable) = next!();
+        assert_eq!(channel, NIP_FI_DISCONNECT_CHANNEL);
+        assert!(disable.pubkey_bytes.is_empty());
+        assert_eq!(disable.virtual_generation, None);
+        assert_eq!(disable.virtual_through, Some(newest));
+
+        // A sentinel published after the disable is the next message heard,
+        // so the disable sent exactly one.
+        assert_eq!(f.switch(&f.host, true).await, StatusCode::OK);
+        assert_eq!(
+            code(&f.edit(&f.owner, &keys[1], false).await),
+            (StatusCode::OK, "accepted")
+        );
+        let (_, sentinel) = next!();
+        assert_eq!(sentinel.pubkey_bytes, keys[1].public_key().to_bytes());
     }
 }

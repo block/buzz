@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use super::*;
 
-/// Allowance for the withheld pod's boot and the rescan itself.
-const RESCAN_SLACK: Duration = Duration::from_secs(10);
+/// Allowance for the first rescan's 6 s jitter window, the withheld pod's
+/// boot and the rescan itself.
+const RESCAN_SLACK: Duration = Duration::from_secs(16);
 
 /// Sockets on the withheld pod admitted under the grant about to be retired:
 /// one per refusal, since a refused use may close its socket, and one idle
@@ -444,6 +445,7 @@ async fn publish_revocation(client: &Keys, generation: i64) {
         until_unix_nanos: 0,
         revoke_through: None,
         virtual_generation: Some(generation),
+        virtual_through: None,
     };
     let redis_url = std::env::var("REDIS_URL").unwrap();
     let mut conn = redis::Client::open(redis_url)

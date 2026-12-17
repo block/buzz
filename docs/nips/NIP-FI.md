@@ -226,7 +226,8 @@ For a Buzz deployment enforcing only the virtual issuer, set
 `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS`. An empty issuer array is an
 explicit startup choice and authorizes no JWT issuer. Missing, blank, or
 malformed issuer settings remain configuration errors. Access still
-requires the community's enablement and allowlist.
+requires the community's enablement and allowlist. For Buzz rollout order and
+rollback, see the [deployment guide](../nip-fi-virtual-issuer-deployment.md).
 
 ### Allowlist management
 
@@ -254,6 +255,11 @@ audience against the bound community. It MUST consume the event ID atomically
 with the authorized mutation so delivery of the same command cannot reapply
 a stale change. The relay processes the command directly, outside the event
 store.
+
+A relay MAY bound the number of entries per community. Buzz allows 4,096.
+A command adding a new key to a full list MUST fail with `409` and error
+`allowlist_full` without consuming its event ID. Adding a key already on the
+list and removing a key are unaffected.
 
 A community owner or admin can read the bound community's list with a
 NIP-98 signed `GET /api/nip-fi/allowlist`, which returns an object with a
@@ -350,8 +356,19 @@ On commit, the relay MUST reuse the local NIP-FI disconnect path for both
 root and audio sockets. It uses the [issuer and key-or-owner match](#deny-scope)
 with the community's virtual issuer and the removed key, and additionally
 matches the revoked grant generation. The relay MUST notify peers of the
-commit. Peers MUST poll shared state to cover missed notifications. Peer
-socket closure may follow asynchronously. Generation matching preserves
+commit on a channel that every serving process hears in every mode, never a
+shadow-only one. A disablement is one notification for the whole community:
+grant generations increase across all communities, so it closes the
+issuer's sessions at or below the highest retired generation. Peers MUST poll
+shared state to cover missed notifications, and MUST rescan promptly after
+reconnecting to the notification channel or falling behind it. Buzz schedules
+regular polls with 24 to 30 seconds of jittered delay. After a reconnect or
+lag, Buzz schedules a rescan with up to five seconds of jitter. Failed reads
+retry with jitter on a base delay that doubles from one to 30 seconds. At
+startup, a process whose first subscription attempt fails rescans once it
+subscribes. When the first attempt succeeds, a notification published
+before it was confirmed reaches that process only through its regular poll.
+Peer socket closure may follow asynchronously. Generation matching preserves
 sessions established under a fresh grant when a close arrives late.
 [FI-TRACE-VIRTUAL-LIVE-TRUST]
 
@@ -1340,8 +1357,9 @@ host-bound community. It varies the list in a second community independently.
 It abstracts signature, pairing, and time checks into evidence and freshness.
 It tracks one representative add command across removal and redelivery.
 The [disconnect model](../spec/NipFiDisconnect.tla) follows two pods, root
-and audio sockets, and two generations of a grant. It checks safety before
-and after a peer scan without imposing a delivery or polling deadline.
+and audio sockets, and two generations of a grant, retired either by one
+removal or by switching the whole list off. It checks safety before and after
+a peer scan without imposing a delivery or polling deadline.
 
 | Model decision | [Replay action](../../crates/buzz-conformance/src/nip_fi.rs) | [Relay observation](../../crates/buzz-relay/src/conformance/nip_fi.rs) when tracing is enabled |
 |---|---|---|

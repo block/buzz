@@ -1032,6 +1032,13 @@ async fn run_active_audio_connection(
             Some(buzz_auth::DenialClass::AuthorizationUnavailable)
         }
     };
+    let relay_refusal = relay_refusal.or_else(|| {
+        crate::nip_fi_core::virtual_owner_conflict(
+            nip_fi_assertion.as_ref(),
+            nip_oa_owner.is_some(),
+        )
+        .then_some(buzz_auth::DenialClass::AuthorizationDenied)
+    });
     if let Some(class) = relay_refusal {
         auth_line.finish(AuthResult::Denied(match class {
             buzz_auth::DenialClass::AuthorizationUnavailable => {
@@ -1837,7 +1844,13 @@ async fn run_active_audio_connection(
         // Same-pod joins pass None — room.roster_snapshot() is authoritative there.
         guard.remote_session.as_ref().map(|s| s.roster()),
         control.nip_fi_shadow().map(Arc::as_ref),
-        control.nip_fi_enforce().map(|session| (session, pubkey)),
+        control.nip_fi_enforce().map(|session| EnforcedJoin {
+            session,
+            pubkey,
+            grant: nip_fi_assertion
+                .as_ref()
+                .and_then(crate::nip_fi_core::captured_grant),
+        }),
     )
     .await;
     if committed.is_err() {
@@ -2099,7 +2112,11 @@ async fn run_active_audio_connection(
             .await;
             return;
         }
-        Err(refusal @ (JoinCommitError::MembershipLost | JoinCommitError::WriteRoleLost)) => {
+        Err(
+            refusal @ (JoinCommitError::MembershipLost
+            | JoinCommitError::WriteRoleLost
+            | JoinCommitError::GrantRetired),
+        ) => {
             // Membership revoked (IMPORTANT 4), or the channel's write rule no
             // longer lets the joiner write, between pre-join check and commit.
             // No `joined` frame was sent — commit-won invariant holds.
@@ -2108,6 +2125,7 @@ async fn run_active_audio_connection(
                 JoinCommitError::WriteRoleLost => {
                     "error: only members can join huddles in this channel"
                 }
+                JoinCommitError::GrantRetired => "error: authorization denied",
                 _ => "error: not a member",
             };
             // IMPORTANT 3: cancel + await expiry task before peer/room teardown.
@@ -2309,6 +2327,7 @@ async fn run_active_audio_connection(
             .roster()
             .revision;
         let roster_ctrl_tx = ctrl_tx.clone();
+        let owner_live_grant = live_grant.clone();
         tokio::spawn(async move {
             tokio::select! {
                 cause = crate::audio::join::read_owner_control(
@@ -2316,6 +2335,7 @@ async fn run_active_audio_connection(
                     fenced,
                     roster_revision,
                     &roster_ctrl_tx,
+                    owner_live_grant.as_ref(),
                 ) => {
                     // The owner only says goodbye with Draining or
                     // StaleGeneration, so SessionEnded here means the local
@@ -2734,8 +2754,10 @@ async fn recv_loop(
                             }
                         }
 
-                        if !crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant).await {
-                            continue;
+                        match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant).await {
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {}
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => break,
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => continue,
                         }
 
                         // Non-owner path forwards the client's Opus to the
@@ -2950,6 +2972,18 @@ async fn audio_forward_loop(
             msg = peer_ctrl_rx.recv() => {
                 match msg {
                     Some(PeerCtrl::Json(json)) => {
+                        match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant.as_ref())
+                            .await
+                        {
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {}
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => break,
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => {
+                                // State-bearing roster control may neither bypass trust
+                                // verification nor be silently dropped (desyncing peer_index).
+                                connection_cancel.cancel();
+                                break;
+                            }
+                        }
                         if ctrl_tx.try_send(WsMessage::Text(json.into())).is_err() {
                             // State-bearing roster control may not be dropped.
                             // Closing the connection forces admission to replay
@@ -2966,11 +3000,29 @@ async fn audio_forward_loop(
             }
             frame = audio_rx.recv() => {
                 match frame {
-                    Some(bytes) => {
-                        if !crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant.as_ref()).await {
-                            continue;
+                    Some(first) if live_grant.is_none() => {
+                        let _ = data_tx.try_send(WsMessage::Binary(first));
+                    }
+                    Some(first) => {
+                        // Drain every frame already queued for this listener before
+                        // issuing one fresh authoritative grant check, sharing that
+                        // read across the drained batch with zero TTL.
+                        let batch = crate::nip_fi_virtual_trust::drain_audio_batch(
+                            first,
+                            &mut audio_rx,
+                            crate::audio::room::AUDIO_CHANNEL_CAPACITY,
+                        );
+                        match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant.as_ref())
+                            .await
+                        {
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {
+                                for bytes in batch {
+                                    let _ = data_tx.try_send(WsMessage::Binary(bytes));
+                                }
+                            }
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => break,
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => continue,
                         }
-                        let _ = data_tx.try_send(WsMessage::Binary(bytes));
                     }
                     None => break,
                 }
@@ -3467,6 +3519,8 @@ pub(crate) enum JoinCommitError {
     /// huddle or its lifecycle parent, between pre-join check and commit
     /// (IMPORTANT 4).
     MembershipLost,
+    /// The grant captured on upgrade was retired before commit.
+    GrantRetired,
     /// The joiner's role in the huddle or its lifecycle parent no longer
     /// allows writing (for example, they were made a guest) between the
     /// pre-join check and commit.
@@ -3480,6 +3534,7 @@ impl std::fmt::Display for JoinCommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             JoinCommitError::Db(e) => write!(f, "db error: {e}"),
+            JoinCommitError::GrantRetired => write!(f, "virtual grant retired before commit"),
             JoinCommitError::Expired => write!(f, "session expired before commit"),
             JoinCommitError::Archived => write!(f, "channel archived before commit"),
             JoinCommitError::MembershipLost => {
@@ -3499,6 +3554,13 @@ impl From<buzz_db::DbError> for JoinCommitError {
     fn from(e: buzz_db::DbError) -> Self {
         JoinCommitError::Db(e)
     }
+}
+
+#[derive(Clone, Copy)]
+struct EnforcedJoin<'a> {
+    session: &'a crate::nip_fi_shadow::EnforceSession,
+    pubkey: nostr::PublicKey,
+    grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
 }
 
 /// Atomically commit the participant join: auto-add membership (if needed) +
@@ -3522,7 +3584,7 @@ impl From<buzz_db::DbError> for JoinCommitError {
 ///    d. (ALL paths) Apply the pre-join write rule again in the huddle and
 ///    its parent — fail `WriteRoleLost` or `MembershipLost`.
 /// 5. Insert kind `48101` in the same transaction (uncommitted).
-/// 6. Acquire a session effect permit (or rollback + return `Err(Expired)`).
+/// 6. Lock the virtual grant if present, then acquire a session effect permit.
 /// 7. Commit the transaction while holding the permit.
 /// 8. While the same permit is held: mark the event locally, fan out to local
 ///    subscribers, publish to Redis, and broadcast `joined` to all peers
@@ -3560,13 +3622,13 @@ async fn commit_participant_join(
     // Admitted the instant the join commits, before publication awaits;
     // retired at each refusal below, before its rollback awaits.
     shadow: Option<&crate::nip_fi_shadow_session::ShadowSession>,
-    enforce: Option<(&crate::nip_fi_shadow::EnforceSession, nostr::PublicKey)>,
+    enforce: Option<EnforcedJoin<'_>>,
 ) -> Result<CommitJoinOutcome, JoinCommitError> {
     let retire_shadow = || {
         if let Some(shadow) = shadow {
             shadow.retire_pending();
         }
-        if let Some((session, _)) = enforce {
+        if let Some(EnforcedJoin { session, .. }) = enforce {
             session.retire();
         }
     };
@@ -3833,12 +3895,20 @@ async fn commit_participant_join(
     // [nip_fi_test_hooks::audio_participant_commit_hook]
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_participant_commit(tenant.community()).await;
+    // Lock before taking the deadline permit so time spent waiting counts.
+    if let Some(grant) = enforce.and_then(|join| join.grant) {
+        if !grant.lock_current(&mut tx).await? {
+            retire_shadow();
+            let _ = tx.rollback().await;
+            return Err(JoinCommitError::GrantRetired);
+        }
+    }
     let _permit = match gate.acquire_effect().await {
         Ok(permit) => permit,
         Err(crate::nip_fi_gate::SessionExpired) => {
             // A deadline the gate saw first is claimed before the caller's
             // refusal retirement; cancellation alone stays quiet.
-            if let Some((session, _)) = enforce.filter(|_| gate.deadline_passed()) {
+            if let Some(EnforcedJoin { session, .. }) = enforce.filter(|_| gate.deadline_passed()) {
                 session.expire();
             }
             // Rollback explicitly — no 48101 or membership write committed.
@@ -3854,7 +3924,10 @@ async fn commit_participant_join(
     if let Some(shadow) = shadow {
         shadow.admit();
     }
-    if let Some((session, pubkey)) = enforce {
+    if let Some(EnforcedJoin {
+        session, pubkey, ..
+    }) = enforce
+    {
         session.admit(pubkey);
     }
 
@@ -4320,8 +4393,9 @@ mod tests {
         let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(7));
         let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &control)
             .expect("virtual session is gated");
-        assert!(
-            !gate.admits().await,
+        assert_eq!(
+            gate.check().await,
+            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable,
             "an unreadable grant must drop the frame"
         );
         assert!(
@@ -4340,6 +4414,61 @@ mod tests {
         assert!(
             crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &jwt).is_none(),
             "a JWT session is not gated"
+        );
+    }
+
+    /// A failed grant read before a state-bearing `PeerCtrl::Json` roster
+    /// update withholds the roster frame and closes the socket so admission
+    /// resyncs rather than silently desyncing peer indices.
+    #[tokio::test]
+    async fn audio_roster_update_fails_closed_on_db_error() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let control = CommunityConnectionControl::new(cancel.clone());
+        control.set_proven_identity(
+            vec![2; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                "urn:buzz:nip-fi:allowlist:https://a.example.org",
+                None,
+                7,
+            )),
+        );
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(7));
+        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &control)
+            .expect("virtual session is gated");
+        let (_audio_tx, audio_rx) = mpsc::channel(4);
+        let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(4);
+        let (data_tx, _data_rx) = mpsc::channel(4);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let forward = tokio::spawn(audio_forward_loop(
+            audio_rx,
+            peer_ctrl_rx,
+            data_tx,
+            ctrl_tx,
+            CancellationToken::new(),
+            cancel.clone(),
+            Some(gate),
+        ));
+        peer_ctrl_tx
+            .send(crate::audio::room::PeerCtrl::Json(
+                r#"{"type":"joined","pubkey":"alice"}"#.to_owned(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("forward loop exits on unreadable roster grant")
+            .unwrap();
+        assert!(
+            ctrl_rx.try_recv().is_err(),
+            "roster update must not be delivered when grant read fails"
+        );
+        assert!(
+            cancel.is_cancelled(),
+            "connection must close so state-bearing roster does not desync"
         );
     }
 
@@ -8496,17 +8625,21 @@ mod tests {
             assert!(matches!(delivered, Some(WsMessage::Binary(b)) if b == "before"));
             edit(listener, 3, false).await;
             audio_tx.send(Bytes::from_static(b"after")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), forward)
+                .await
+                .expect("a removed listener's forward loop ends")
+                .unwrap();
             assert!(
-                tokio::time::timeout(Duration::from_millis(500), data_rx.recv())
-                    .await
-                    .is_err(),
-                "a removed listener must receive no further media"
+                matches!(
+                    data_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ),
+                "the forwarder must close without queuing more media"
             );
             assert!(
                 denied(&listener_control),
                 "a removed listener closes as denied"
             );
-            forward.abort();
 
             // Sender: the receive loop forwards until the grant goes.
             let (sender_control, sender_gate) = gate(sender).await;
@@ -8576,6 +8709,132 @@ mod tests {
             );
             assert!(denied(&sender_control), "a removed sender closes as denied");
             server.abort();
+        }
+
+        /// A virtual audio socket whose grant is removed in shared storage
+        /// without notification receives no further `PeerCtrl::Json` huddle
+        /// roster updates and closes as `AuthorizationDenied`.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn removed_virtual_grant_stops_audio_roster_updates_before_any_notification() {
+            use buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied;
+            use buzz_db::CreateCommunityWithOwnerResult::Created;
+
+            let state = audio_test_state_real_db_with(|_| {})
+                .await
+                .expect("PostgreSQL must be available");
+            let (owner, listener) = (
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+            );
+            let host = format!("fi-roster-{}.example.org", Uuid::new_v4().simple());
+            let issuer = format!("urn:buzz:nip-fi:allowlist:https://{host}");
+            let Created(community) = state
+                .db
+                .create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &owner.to_hex(),
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .expect("create community")
+                .outcome
+            else {
+                panic!("community created");
+            };
+            let scope = Scope::Home(community.id);
+            state
+                .db
+                .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+                .await
+                .expect("enable allowlist");
+            let now = chrono::Utc::now().timestamp() as u64;
+            let edit = |id: u8, add: bool| {
+                let (state, scope) = (Arc::clone(&state), scope.clone());
+                async move {
+                    let (_, outcome) = state
+                        .db
+                        .mutate_nip_fi_allowlist(
+                            scope,
+                            owner.as_bytes(),
+                            listener.as_bytes(),
+                            &[id; 32],
+                            now,
+                            add,
+                        )
+                        .await
+                        .expect("allowlist edit");
+                    assert!(matches!(outcome, Applied { .. }));
+                }
+            };
+            edit(1, true).await;
+            let generation = state
+                .db
+                .nip_fi_virtual_grant(scope.clone(), listener.as_bytes())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let control = CommunityConnectionControl::new(CancellationToken::new());
+            control.set_proven_identity(
+                listener.to_bytes().to_vec(),
+                Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                    issuer, None, generation,
+                )),
+            );
+            let gate =
+                crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community.id, &control)
+                    .expect("virtual session is gated");
+            let (_audio_tx, audio_rx) = mpsc::channel(4);
+            let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(4);
+            let (data_tx, _data_rx) = mpsc::channel(4);
+            let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+            let forward = tokio::spawn(audio_forward_loop(
+                audio_rx,
+                peer_ctrl_rx,
+                data_tx,
+                ctrl_tx,
+                CancellationToken::new(),
+                control.cancellation_token(),
+                Some(gate),
+            ));
+
+            peer_ctrl_tx
+                .send(crate::audio::room::PeerCtrl::Json(
+                    r#"{"type":"joined","pubkey":"before"}"#.to_owned(),
+                ))
+                .await
+                .unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(5), ctrl_rx.recv())
+                .await
+                .expect("granted roster frame arrives");
+            assert!(matches!(first, Some(WsMessage::Text(t)) if t.contains("before")));
+
+            // Remove listener grant in Postgres with no disconnect signal.
+            edit(2, false).await;
+            peer_ctrl_tx
+                .send(crate::audio::room::PeerCtrl::Json(
+                    r#"{"type":"joined","pubkey":"after"}"#.to_owned(),
+                ))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), forward)
+                .await
+                .expect("forward loop exits after roster revocation")
+                .unwrap();
+            assert!(
+                matches!(
+                    ctrl_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ),
+                "removed listener must receive no further roster updates"
+            );
+            assert_eq!(
+                *control.disconnect_reason().borrow(),
+                Some(crate::state::CommunityDisconnectReason::AuthorizationDenied)
+            );
+            assert!(control.cancellation_token().is_cancelled());
         }
 
         /// iat > C straddling a cutoff at the deny check: the scan skips it, the
@@ -9802,6 +10061,7 @@ mod tests {
                 Committed,
                 Archived,
                 GateFirst,
+                Revoked,
             }
             for (case, expected) in [
                 (
@@ -9809,10 +10069,12 @@ mod tests {
                     &["audio admit/admit", "audio end/expired"][..],
                 ),
                 (Case::Archived, &[][..]),
+                (Case::Revoked, &[][..]),
                 (Case::GateFirst, &["audio deadline/rejected"][..]),
             ] {
-                let (records, lines, _, ()) =
-                    crate::nip_fi_shadow::tests::enforce_observed(async {}, |()| async move {
+                let (records, lines, _, ()) = crate::nip_fi_shadow::tests::enforce_observed(
+                    async {},
+                    |()| async move {
                         let state = audio_test_state_real_db()
                             .await
                             .expect("postgres-ci provides a database");
@@ -9885,18 +10147,34 @@ mod tests {
                                 )),
                                 None,
                                 None,
-                                Some((&session, key)),
+                                Some(EnforcedJoin {
+                                    session: &session,
+                                    pubkey: key,
+                                    grant: (case == Case::Revoked).then_some(
+                                        buzz_db::nip_fi_virtual::VirtualGrant {
+                                            principal: key.to_bytes(),
+                                            generation: 7,
+                                        },
+                                    ),
+                                }),
                             )
                             .await
                         };
                         let (committed, ()) = tokio::join!(commit, held);
                         assert_eq!(committed.is_ok(), case == Case::Committed, "{committed:?}");
+                        if case == Case::Revoked {
+                            assert!(matches!(committed, Err(JoinCommitError::GrantRetired)));
+                            let joined: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48101)")
+                                .bind(tenant.community().as_uuid()).bind(channel_id).fetch_one(&pool).await.unwrap();
+                            assert!(!joined);
+                        }
                         // The caller's refusal retirement, then a later expiry.
                         if committed.is_err() {
                             session.retire();
                         }
                         session.expire();
-                    });
+                    },
+                );
                 assert_eq!(records, expected, "{case:?}: {lines:?}");
             }
         }
@@ -16964,6 +17242,47 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_client_audio_refuses_separate_owner_before_link() {
+            let f = crate::nip_fi_core::tests::postgres_tests::Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let client = nostr::Keys::generate();
+            f.edit(&client, true).await;
+            let key = client.public_key();
+            let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &key, "").unwrap();
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            let channel = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) VALUES ($1,$2,'client','stream','open',$3)")
+                .bind(channel).bind(f.community.as_uuid()).bind(key.as_bytes().as_slice()).execute(f.state.db.pool()).await.unwrap();
+            add_channel_member(f.state.db.pool(), &tenant, channel, &client).await;
+            let (frames, _) = run_audio_auth_tagged(
+                f.state.clone(),
+                tenant,
+                channel,
+                Some(f.assertion(&client, None).await),
+                &client,
+                true,
+                Some(serde_json::from_str(&tag).unwrap()),
+            )
+            .await;
+            assert_eq!(
+                frames,
+                vec![audio_denial(buzz_auth::DenialClass::AuthorizationDenied)]
+            );
+            assert!(
+                crate::handlers::auth::admitted_owner(&f.state, f.community, key, None)
+                    .await
+                    .unwrap_or_else(|_| panic!("read owner"))
+                    .is_none(),
+                "refused proof must not link an owner"
+            );
         }
 
         /// Audio refuses an agent whose owner link cannot be recorded (the

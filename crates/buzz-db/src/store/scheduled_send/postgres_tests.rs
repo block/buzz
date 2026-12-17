@@ -164,6 +164,7 @@ fn fi_ctx<'a>(
         admission: NipFiAdmissionTime::Exact(adm.0, adm.1),
         admission_owner: owner,
         grant_generation: None,
+        authority_deadline: None,
     }
 }
 
@@ -1005,6 +1006,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         ),
         admission_owner: None,
         grant_generation: None,
+        authority_deadline: None,
     });
     let (_, fresh_outcome) =
         store_gen1(&f.db, fenced, &author, &s_fresh, ACTIVE, fresh_fi, T).await;
@@ -1036,6 +1038,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         admission: NipFiAdmissionTime::Exact(frozen_reconnect.0, frozen_reconnect.1),
         admission_owner: None,
         grant_generation: None,
+        authority_deadline: None,
     });
     let (_, aged_outcome) = store_gen1(&f.db, fenced, &author, &s_aged, ACTIVE, aged_fi, T).await;
     assert_eq!(
@@ -1263,6 +1266,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             admission: NipFiAdmissionTime::Monotonic(admitted_mono),
             admission_owner: None,
             grant_generation: None,
+            authority_deadline: None,
         });
         let (_, delayed_outcome) =
             store_gen1(&f.db, f.community, &delayed_author, &sched, ACTIVE, fi, T).await;
@@ -1290,6 +1294,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             admission: NipFiAdmissionTime::Exact(t_adm.0, t_adm.1),
             admission_owner: None,
             grant_generation: None,
+            authority_deadline: None,
         });
         let (instr_event, outcome) =
             store_gen1(&f.db, f.community, &ser_author, &sched, ACTIVE, fi, T).await;
@@ -1689,6 +1694,61 @@ async fn removed_virtual_grant_fences_queued_sends_and_regrant_revives_nothing()
     ));
     assert!(matches!(
         release_outcome(&f.db, a.0, &a.2, &client, None, &s_client, adm, c1).await,
+        MarkSentOutcome::Sent(_)
+    ));
+}
+
+/// `write_instruction` rechecks `authority_deadline` against the post-lock
+/// storage clock (`now >= deadline` refuses as `Disconnected`), while an
+/// already-accepted send remains eligible to execute after its deadline.
+/// Mutation: removing `is_authority_expired` from `write_instruction` stores
+/// the expired-deadline instruction → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn write_instruction_rejects_expired_authority_deadline_while_release_still_executes() {
+    let f = fixture().await;
+    let a = allowlisted_community(&f.db).await;
+    let client = Keys::generate();
+    let g1 = edit_grant(&f.db, &a, &client.public_key().to_bytes(), true)
+        .await
+        .expect("granted");
+    let now = f.db.storage_clock_now().await.expect("storage clock");
+
+    let mk_fi = |deadline| NipFiAdmissionContext {
+        grant_generation: Some(g1),
+        authority_deadline: Some(deadline),
+        ..fi_ctx(&a.2, (now.0 - 10, 0), now, None)
+    };
+
+    // Future deadline accepts.
+    let s_ok = schedule_id();
+    let (_, outcome) = store_gen1(
+        &f.db,
+        a.0,
+        &client,
+        &s_ok,
+        ACTIVE,
+        Some(mk_fi((now.0 + 300, 0))),
+        T,
+    )
+    .await;
+    assert_eq!(outcome, InstructionOutcome::Stored);
+
+    // At or past storage clock refuses as Disconnected.
+    for expired in [(now.0, 0), (now.0 - 1, 0)] {
+        let s_bad = schedule_id();
+        let (_, outcome) =
+            store_gen1(&f.db, a.0, &client, &s_bad, ACTIVE, Some(mk_fi(expired)), T).await;
+        assert_eq!(
+            outcome,
+            InstructionOutcome::Disconnected,
+            "expired authority_deadline {expired:?} must refuse"
+        );
+    }
+
+    // Already-accepted schedule still releases (independent of assertion expiry).
+    assert!(matches!(
+        release_outcome(&f.db, a.0, &a.2, &client, None, &s_ok, now, g1).await,
         MarkSentOutcome::Sent(_)
     ));
 }

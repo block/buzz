@@ -599,6 +599,7 @@ pub(crate) mod tests {
             until_unix_nanos: 0,
             revoke_through: None,
             virtual_generation: None,
+            virtual_through: None,
         };
         match crate::api::nip_fi::apply_nip_fi_disconnect(state, &msg, Utc::now) {
             crate::api::nip_fi::NipFiDisconnectApplyResult::Applied(merged) => merged,

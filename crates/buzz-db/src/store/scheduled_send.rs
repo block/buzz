@@ -125,6 +125,11 @@ pub struct NipFiAdmissionContext<'a> {
     /// Grant generation a virtual-issuer admission captured; `None` for a
     /// JWT issuer. Acceptance requires the principal's grant to still carry it.
     pub grant_generation: Option<i64>,
+    /// Earliest upstream authority deadline `(secs, nanos)` from the verified
+    /// assertion (`exp`, `iat + max_age`, and any NIP-OA `created_at < T`).
+    /// Acceptance checks `clock_timestamp() < deadline` after lock acquisition;
+    /// already-accepted releases remain independent of expiry.
+    pub authority_deadline: Option<(i64, i32)>,
 }
 
 /// Outcome of [`mark_schedule_sent_in_transaction`].
@@ -752,6 +757,20 @@ async fn is_grant_withdrawn(
     Ok(!virtual_grant_is_current(tx.conn(), community, principal, generation).await?)
 }
 
+/// Whether the verified assertion's earliest upstream authority deadline has
+/// been reached on the shared storage clock (`now >= deadline`). Equality is
+/// expired per NIP-FI.
+pub(super) async fn is_authority_expired(
+    conn: &mut sqlx::PgConnection,
+    deadline: Option<(i64, i32)>,
+) -> Result<bool> {
+    let Some((deadline_secs, deadline_nanos)) = deadline else {
+        return Ok(false);
+    };
+    let (_, now_secs, now_nanos) = storage_clock_now_on(conn).await?;
+    Ok((now_secs, now_nanos) >= (deadline_secs, deadline_nanos))
+}
+
 /// Write `instruction` over the locked head of its address.
 ///
 /// Returns `(outcome, should_commit)`: `should_commit` is true when the
@@ -820,6 +839,7 @@ async fn write_instruction(
             )
             .await?
                 || is_grant_withdrawn(tx, fi.grant_generation, &author, owner).await?
+                || is_authority_expired(tx.conn(), fi.authority_deadline).await?
             {
                 return Ok((InstructionOutcome::Disconnected, false));
             }

@@ -534,11 +534,9 @@ fn delegated_agent_rejects_unconditional_wrong_kind_and_expired_nip_oa_tags() {
         VerifierError::ClaimContractRejected
     );
 
-    // 4. Wall-clock delegation expiry: agent backdates `created_at` slightly
-    //    (still within max_age and < T), while wall-clock `now >= T`.
-    //    MUST reject as Expired!
+    // 4. Hold the signed payload fixed. Only the delegation expires at T.
     let backdated_iat = NOW_SECS - 30;
-    let wall_expired_t = NOW_SECS; // event.created_at < T holds, but now >= T!
+    let wall_expired_t = NOW_SECS;
     let cond = default_delegation_conditions(wall_expired_t);
     let ev = build_delegated_virtual_assertion_event(
         &agent,
@@ -549,13 +547,13 @@ fn delegated_agent_rejects_unconditional_wrong_kind_and_expired_nip_oa_tags() {
         &cond,
     )
     .unwrap();
+    let payload = encode_virtual_assertion_payload(&ev).unwrap();
+    let before = now() - chrono::Duration::milliseconds(1);
+    let verified = verify_virtual_issuer_event_at(&payload, &policy, before)
+        .expect("delegation remains valid immediately before T");
+    assert_eq!(verified.upstream_authority_deadline(), now());
     assert_eq!(
-        verify_virtual_issuer_event_at(
-            &encode_virtual_assertion_payload(&ev).unwrap(),
-            &policy,
-            now()
-        )
-        .unwrap_err(),
+        verify_virtual_issuer_event_at(&payload, &policy, now()).unwrap_err(),
         VerifierError::Expired
     );
 

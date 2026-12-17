@@ -24,3 +24,13 @@ CREATE TABLE nip_fi_virtual_replays (
 
 CREATE INDEX idx_nip_fi_virtual_replays_expiry
     ON nip_fi_virtual_replays (community_id, expires_at);
+
+ALTER TABLE agent_grant_admissions ADD COLUMN virtual_grant_generation BIGINT;
+
+CREATE INDEX idx_scheduled_sends_pending_virtual_grant
+    ON scheduled_sends (community_id, author, schedule_id)
+    WHERE state = 'pending' AND virtual_grant_generation IS NOT NULL;
+
+CREATE INDEX idx_agent_grant_admissions_active_virtual_grant
+    ON agent_grant_admissions (community_id, event_id)
+    WHERE NOT disabled AND virtual_grant_generation IS NOT NULL;

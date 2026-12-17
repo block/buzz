@@ -4,11 +4,6 @@
 
 use super::*;
 
-const SCHEDULING: &[(&str, &str)] = &[
-    ("BUZZ_SCHEDULED_SENDS_ACCEPTING", "true"),
-    ("BUZZ_SCHEDULED_SENDS_ENABLED", "true"),
-];
-
 async fn nip11(relay: &Relay, host: &str) -> Value {
     let response = relay
         .http

@@ -483,6 +483,8 @@ fcheck fi-close-owner ScopedDisconnect owner NipFiDisconnect
 fcheck fi-close-audio ScopedDisconnect audio NipFiDisconnect
 fcheck fi-close-issuer ScopedDisconnect issuer NipFiDisconnect
 fcheck fi-close-generation ScopedDisconnect generation NipFiDisconnect
+fcheck fi-close-through ScopedDisconnect through NipFiDisconnect
+fcheck fi-close-exact ScopedDisconnect exact NipFiDisconnect
 fcheck fi-open-socket ImmediateRevocation open NipFiDisconnect
 fcheck fi-peer-cache ImmediateRevocation cache NipFiDisconnect
 fcheck fi-old-schedule ImmediateRevocation schedule NipFiDisconnect

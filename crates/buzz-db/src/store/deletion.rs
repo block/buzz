@@ -10921,6 +10921,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 admission: NipFiAdmissionTime::Exact(1, 0),
                 admission_owner: None,
                 grant_generation: None,
+                authority_deadline: None,
             }),
         };
         let event = |created_at| {

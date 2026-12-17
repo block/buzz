@@ -380,61 +380,6 @@ async fn schedule(
     (schedule_id, message)
 }
 
-fn schedule_instruction(
-    author: &Keys,
-    channel: &str,
-    due: u64,
-    text: &str,
-) -> (String, Event, Event) {
-    let message = EventBuilder::new(Kind::Custom(9), text)
-        .tag(tag(["h", channel]))
-        .custom_created_at(Timestamp::from_secs(due))
-        .sign_with_keys(author)
-        .unwrap();
-    let schedule_id = uuid::Uuid::new_v4().simple().to_string();
-    let instruction = EventBuilder::new(
-        Kind::Custom(30360),
-        serde_json::to_string(&message).unwrap(),
-    )
-    .tags([
-        tag(["d", &schedule_id]),
-        tag(["not_before", &due.to_string()]),
-        tag(["generation", "1"]),
-    ])
-    .sign_with_keys(author)
-    .unwrap();
-    (schedule_id, message, instruction)
-}
-
-async fn assert_scheduled_owner_grant(
-    pool: &sqlx::PgPool,
-    community: &Community,
-    signer: &Keys,
-    schedule_id: &str,
-) -> i64 {
-    let (stored, active): (Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT s.virtual_grant_generation, g.generation
-         FROM scheduled_sends s
-         LEFT JOIN nip_fi_virtual_grants g ON g.community_id = s.community_id AND g.pubkey = $4
-         WHERE s.community_id = $1 AND s.author = $2 AND s.schedule_id = $3",
-    )
-    .bind(community.id.as_uuid())
-    .bind(signer.public_key().as_bytes().as_slice())
-    .bind(schedule_id)
-    .bind(community.owner.public_key().as_bytes().as_slice())
-    .fetch_one(pool)
-    .await
-    .unwrap_or_else(|error| panic!("read accepted schedule {schedule_id}: {error}"));
-    let active =
-        active.unwrap_or_else(|| panic!("schedule {schedule_id}: owner has no active grant"));
-    assert_eq!(
-        stored,
-        Some(active),
-        "schedule {schedule_id}: accepted schedule must capture the owner's active grant generation"
-    );
-    active
-}
-
 // FI-TRACE-VIRTUAL-DEFERRED-TRUST
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
@@ -452,11 +397,6 @@ async fn queued_messages_follow_grant_changes_committed_on_another_pod() {
     let manager = Relay::start(&[]);
     queued_sends_follow_grant_changes(&relay, Some(manager)).await;
 }
-
-const SCHEDULING: &[(&str, &str)] = &[
-    ("BUZZ_SCHEDULED_SENDS_ACCEPTING", "true"),
-    ("BUZZ_SCHEDULED_SENDS_ENABLED", "true"),
-];
 
 /// `relay` accepts every send; `manager` commits every grant change. Default
 /// Off runs no grant sweep, so each retired send is cancelled by release alone.
@@ -627,38 +567,12 @@ async fn queued_sends_follow_grant_changes(relay: &Relay, peer: Option<Relay>) {
     );
 }
 
-fn wall_ms() -> u64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    u64::try_from(since.unwrap().as_millis()).unwrap()
-}
-
-async fn sleep_until_ms(at: u64) {
-    tokio::time::sleep(Duration::from_millis(at.saturating_sub(wall_ms()))).await;
-}
-
-/// The relay's own `now`, read on this host, lies between `before` and
-/// `after`; a bracket inside `[T−1 s, T)` proves admission saw `now < T`, one
-/// inside `[T, T+1 s)` pins the first expired second.
-async fn bracketed_enqueue(
-    relay: &Relay,
-    agent: &Keys,
-    evidence: &[String],
-    instruction: &Event,
-) -> (u64, (StatusCode, String), u64) {
-    let before = wall_ms();
-    let body = serde_json::to_string(instruction).unwrap();
-    let response = relay.http_post(A, agent, evidence, "/events", body).await;
-    (before, response, wall_ms())
-}
-
-// FI-TRACE-VIRTUAL-DEFERRED-TRUST, at the NIP-OA deadline T itself: a
-// delegated enqueue whose admission reads `now` in `[T−1, T)` is accepted, a
-// new enqueue under the same delegation at `now >= T` is refused while a
-// fresh delegation is not, and the accepted send executes after T. The grant
-// and the agent's channel membership stay unchanged throughout.
+// FI-TRACE-VIRTUAL-DEFERRED-TRUST. The verifier tests the exact boundary
+// with a fixed clock. Here the release timestamp proves the deadline passed
+// before retrying the same delegation, independent of HTTP round-trip time.
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
-async fn a_delegated_send_accepted_just_before_its_deadline_executes_after_it() {
+async fn a_delegated_send_accepted_before_its_deadline_executes_after_it() {
     let relay = Relay::start(SCHEDULING);
     let community = seed(A, false).await;
     let owner = &community.owner;
@@ -717,61 +631,12 @@ async fn a_delegated_send_accepted_just_before_its_deadline_executes_after_it() 
     );
 
     let issued = Timestamp::now().as_secs();
-    let deadline = issued + 3;
+    let deadline = issued + 10;
     let due = deadline + 5;
     let short = agent_evidence_until(&agent, owner, issued, deadline);
-    let (accepted_id, accepted_message, accepted) =
-        schedule_instruction(&agent, &channel, due, "accepted at T-1");
-    sleep_until_ms((deadline - 1) * 1000 + 50).await;
-    let (before, response, after) = bracketed_enqueue(&relay, &agent, &short, &accepted).await;
-    println!("T={deadline} enqueue@T-1 before_ms={before} after_ms={after} response={response:?}");
-    assert!(
-        before >= (deadline - 1) * 1000 && after < deadline * 1000,
-        "the T-1 enqueue must start and end inside [T-1, T): {before}..{after}"
-    );
-    assert_eq!(response.0, StatusCode::OK, "enqueue at T-1: {}", response.1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&response.1).unwrap()["accepted"],
-        true,
-        "{}",
-        response.1
-    );
+    let (accepted_id, accepted_message) =
+        schedule(&relay, &agent, &short, &channel, due, "accepted before T").await;
     assert_scheduled_owner_grant(&pool, &community, &agent, &accepted_id).await;
-
-    sleep_until_ms(deadline * 1000).await;
-    let (refused_id, _, refused) = schedule_instruction(&agent, &channel, due, "refused at T");
-    let (before, response, after) = bracketed_enqueue(&relay, &agent, &short, &refused).await;
-    println!("T={deadline} enqueue@T before_ms={before} after_ms={after} response={response:?}");
-    assert!(
-        before >= deadline * 1000 && after < (deadline + 1) * 1000,
-        "the T enqueue must start and end inside [T, T+1): {before}..{after}"
-    );
-    assert_eq!(
-        (response.0, response.1.as_str()),
-        (StatusCode::FORBIDDEN, "evidence rejected\n"),
-        "an enqueue at T under the expired delegation"
-    );
-    let stored: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM scheduled_sends WHERE community_id = $1 AND schedule_id = $2",
-    )
-    .bind(community.id.as_uuid())
-    .bind(&refused_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(stored, 0, "refused enqueue must not persist {refused_id}");
-    // Control: the same instruction at the same moment under a fresh
-    // delegation is accepted, so the refusal is the deadline's.
-    let now = Timestamp::now().as_secs();
-    let fresh = agent_evidence_until(&agent, owner, now, now + 120);
-    let (before, response, after) = bracketed_enqueue(&relay, &agent, &fresh, &refused).await;
-    println!("T={deadline} control@T before_ms={before} after_ms={after} response={response:?}");
-    assert_eq!(
-        response.0,
-        StatusCode::OK,
-        "fresh delegation at T: {}",
-        response.1
-    );
 
     let (state, ended_at): (String, Option<i64>) =
         tokio::time::timeout(Duration::from_secs(45), async {
@@ -795,12 +660,42 @@ async fn a_delegated_send_accepted_just_before_its_deadline_executes_after_it() 
         .await
         .expect("release must settle the accepted send");
     println!("T={deadline} due={due} release state={state} ended_at={ended_at:?}");
-    assert_eq!(state, "sent", "a send accepted at T-1 executes after T");
+    assert_eq!(state, "sent", "a send accepted before T executes after T");
     let ended_at = u64::try_from(ended_at.expect("sent timestamp")).unwrap();
     assert!(
         ended_at >= due && due > deadline,
         "{ended_at} {due} {deadline}"
     );
+
+    // Use a new future due time so a past schedule cannot explain refusal.
+    let retry_due = Timestamp::now().as_secs() + 30;
+    let (refused_id, _, refused) = schedule_instruction(&agent, &channel, retry_due, "after T");
+    let response = relay
+        .http_post(
+            A,
+            &agent,
+            &short,
+            "/events",
+            serde_json::to_string(&refused).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (response.0, response.1.as_str()),
+        (StatusCode::FORBIDDEN, "evidence rejected\n"),
+        "an enqueue under the expired delegation"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scheduled_sends WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community.id.as_uuid())
+    .bind(&refused_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0, "refused enqueue must not persist {refused_id}");
+    // The identical instruction succeeds under a fresh delegation.
+    publish(&relay, &agent, &agent_evidence(&agent, owner), &refused).await;
+
     let (status, body) = relay
         .http_post(
             A,
@@ -816,4 +711,90 @@ async fn a_delegated_send_accepted_just_before_its_deadline_executes_after_it() 
         json!([accepted_message])
     );
     assert_eq!(unchanged().await, decided_by, "grant or membership changed");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn required_virtual_only_http_accepts_listed_client() {
+    let community = seed(A, false).await;
+    let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
+    )
+    .bind(community.id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let relay = Relay::start(VIRTUAL_ONLY);
+    relay.set_enabled(&community, true).await;
+    relay.edit_key(&community, ADD, &community.owner).await;
+    let (status, body) = relay
+        .query(A, &community.owner, &self_evidence(&community.owner, A))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn off_database_with_external_issuers_accepts_virtual_evidence() {
+    // Off must not need a live JWKS service for a community-managed grant.
+    let issuers = super::super::nip_fi_jwt_baseline_postgres_tests::issuer_env_json(&format!(
+        "http://localhost:{}/.well-known/jwks.json",
+        reserve_closed_port()
+    ));
+    let relay = Relay::start(&[
+        ("BUZZ_NIP_FI_MODE", "off"),
+        ("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database"),
+        ("BUZZ_NIP_FI_ISSUERS", &issuers),
+        (
+            "BUZZ_NIP_FI_PROVISION_BINDING",
+            r#"{"host_suffix":"communities.example.org","authorized_issuers":["https://idp.example.org"]}"#,
+        ),
+    ]);
+    let community = seed(A, false).await;
+    relay.set_enabled(&community, true).await;
+    relay.edit_key(&community, ADD, &community.owner).await;
+    relay
+        .assert_admitted(A, &community.owner, &self_evidence(&community.owner, A))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn assertion_kind_is_refused_on_websocket_event() {
+    let relay = Relay::start(&[]);
+    let community = seed(A, false).await;
+    let mut socket = relay.assert_admitted(A, &community.owner, &[]).await;
+    let now = Timestamp::now().as_secs();
+    let event = assertion(&community.owner, A, now, now + 120, None);
+    let id = event.id.to_hex();
+    send(&mut socket, json!(["EVENT", event])).await;
+    let ok = ws_frame(&mut socket, |frame| frame[0] == "OK" && frame[1] == id).await;
+    assert_eq!(ok[2], false, "{ok}");
+    assert_eq!(ok[3], "invalid: NIP-FI assertions cannot be published");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn assertion_kind_is_refused_on_http_event() {
+    let relay = Relay::start(&[]);
+    let community = seed(A, false).await;
+    let now = Timestamp::now().as_secs();
+    let event = assertion(&community.owner, A, now, now + 120, None);
+    let response = relay
+        .http_post(
+            A,
+            &community.owner,
+            &[],
+            "/events",
+            serde_json::to_string(&event).unwrap(),
+        )
+        .await;
+    assert_error(
+        response,
+        StatusCode::BAD_REQUEST,
+        "invalid: NIP-FI assertions cannot be published",
+    );
 }

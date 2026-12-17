@@ -210,8 +210,67 @@ async fn check_fanout_access(
         gate_addressed_recipients(state, community_id, stored_event, matches).await;
     let mut access =
         check_channel_fanout_access(state, community_id, stored_event, matches, threaded).await;
+    let (allowed, unverified_virtual) = gate_virtual_fanout_recipients(state, access.allowed).await;
+    access.allowed = allowed;
     access.unverified.extend(unverified_addressed);
+    access.unverified.extend(unverified_virtual);
     access
+}
+
+/// Verify that every matched virtual-issuer subscriber still holds current
+/// live trust before outbound WebSocket delivery, using the shared
+/// [`crate::nip_fi_virtual_trust::live_grant_current`] gate.
+///
+/// Non-virtual subscribers return `Ok(true)` without touching the database.
+/// Revoked virtual subscribers are dropped and disconnected through the NIP-FI
+/// denial transition; on a database read failure, virtual subscribers fail
+/// closed (returned in `unverified` so NIP-AR syncs resync) without closing
+/// their sockets, while non-virtual subscribers still receive the event.
+async fn gate_virtual_fanout_recipients(
+    state: &AppState,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    use futures_util::StreamExt as _;
+
+    if matches.is_empty() {
+        return (matches, Vec::new());
+    }
+    let distinct: std::collections::HashSet<uuid::Uuid> =
+        matches.iter().map(FanoutMatch::conn_id).collect();
+    let checks = distinct.into_iter().map(|conn_id| async move {
+        let verdict = match crate::nip_fi_virtual_trust::live_grant_current(state, conn_id).await {
+            Ok(current) => Some(current),
+            Err(error) => {
+                warn!(
+                    %conn_id,
+                    error_kind = %error.kind(),
+                    "fan-out virtual grant lookup failed"
+                );
+                None
+            }
+        };
+        (conn_id, verdict)
+    });
+    let verdicts: HashMap<uuid::Uuid, Option<bool>> = futures_util::stream::iter(checks)
+        .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
+        .collect()
+        .await;
+
+    let mut allowed = Vec::with_capacity(matches.len());
+    let mut unverified = Vec::new();
+    let mut disconnected = std::collections::HashSet::new();
+    for found in matches {
+        match verdicts.get(&found.conn_id()).copied().flatten() {
+            Some(true) => allowed.push(found),
+            Some(false) => {
+                if disconnected.insert(found.conn_id()) {
+                    state.conn_manager.disconnect_nip_fi_conn(found.conn_id());
+                }
+            }
+            None => unverified.push(found),
+        }
+    }
+    (allowed, unverified)
 }
 
 /// Access lookups [`gate_addressed_recipients`] runs at once.
@@ -972,6 +1031,17 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
             &event_id_hex,
             false,
             "invalid: event pubkey does not match authenticated identity",
+        );
+        return;
+    }
+
+    if kind_u32 == buzz_core::kind::KIND_NIP_FI_ASSERTION {
+        reject("invalid");
+        write.ok(
+            &conn,
+            &event_id_hex,
+            false,
+            "invalid: NIP-FI assertions cannot be published",
         );
         return;
     }

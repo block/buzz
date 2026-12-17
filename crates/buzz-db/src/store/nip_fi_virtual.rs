@@ -12,6 +12,23 @@ fn issuer_for_host(host: &str) -> String {
     format!("{VIRTUAL_ISSUER_PREFIX}https://{host}")
 }
 
+/// The signer or delegating owner and generation captured at admission.
+#[derive(Clone, Copy, Debug)]
+pub struct VirtualGrant {
+    /// Key on the community allowlist.
+    pub principal: [u8; 32],
+    /// Grant incarnation, never reused after removal.
+    pub generation: i64,
+}
+
+impl VirtualGrant {
+    /// Hold the grant through the caller's commit, or refuse a stale admission.
+    pub async fn lock_current(self, tx: &mut crate::CommunityTx) -> Result<bool> {
+        let community = tx.community();
+        virtual_grant_is_current(tx.conn(), community, &self.principal, self.generation).await
+    }
+}
+
 /// A grant retired by a committed list change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetiredGrant {
@@ -23,12 +40,23 @@ pub struct RetiredGrant {
     pub generation: i64,
 }
 
-/// The committed operator switch and any grants it retired.
+/// Every grant of one virtual issuer retired by an operator disable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredIssuer {
+    /// The virtual issuer of the disabled community.
+    pub issuer: String,
+    /// The highest generation retired. Generations come from one global
+    /// sequence and re-enable allocates a fresh one, so every socket of this
+    /// issuer at or below it is stale.
+    pub through: i64,
+}
+
+/// The committed operator switch and the grants it retired.
 pub struct AllowlistSwitch {
     /// The new value of the switch.
     pub enabled: bool,
-    /// Grants retired by this operation.
-    pub retired: Vec<RetiredGrant>,
+    /// Set when a disable retired at least one active grant.
+    pub retired: Option<RetiredIssuer>,
 }
 
 /// The actor's roster role observed in the allowlist mutation transaction.
@@ -59,7 +87,14 @@ pub enum NipFiAllowlistMutation {
     Replayed,
     /// The signed command fell outside its freshness window.
     Expired,
+    /// Adding a new key would exceed [`MAX_NIP_FI_ALLOWLIST_ENTRIES`]. The
+    /// command is not consumed.
+    Full,
 }
+
+/// Most keys one community allowlist may hold. Bounds the list read, the
+/// management response and a disable's single transaction.
+pub const MAX_NIP_FI_ALLOWLIST_ENTRIES: i64 = 4096;
 
 fn key_bytes(key: Vec<u8>) -> Result<[u8; 32]> {
     key.try_into()
@@ -97,6 +132,15 @@ pub async fn virtual_grant_is_current(
     Ok(current == Some(generation))
 }
 
+/// One primary snapshot of a virtual principal and its Client eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveGrant {
+    /// Current generation of the allowlisted principal.
+    pub generation: i64,
+    /// Whether that principal has a recorded owner in this community.
+    pub has_owner: bool,
+}
+
 impl Db {
     /// The active generation of a virtual signer's or delegating owner's
     /// grant in the scope's community.
@@ -130,6 +174,48 @@ impl Db {
         Ok(self.nip_fi_virtual_grant(scope, pubkey).await? == Some(generation))
     }
 
+    /// Active grant generations for a batch of principals in the scope's
+    /// community, returned with ownership from the same statement. Used by the relay's
+    /// zero-TTL virtual-grant batcher to coalesce concurrent live checks into
+    /// one primary-database read per community.
+    #[datastore_span(name = "nip_fi_virtual_grants_batch", system = "postgresql")]
+    pub async fn nip_fi_virtual_grants_batch(
+        &self,
+        scope: Scope,
+        pubkeys: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], LiveGrant)>> {
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let community_id = *scope.home_key()?.as_uuid();
+        let keys: Vec<Vec<u8>> = pubkeys.iter().map(|key| key.to_vec()).collect();
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        let rows: Vec<(Vec<u8>, i64, bool)> = sqlx::query_as(
+            "SELECT g.pubkey, g.generation, EXISTS (
+                 SELECT 1 FROM users u WHERE u.community_id = g.community_id
+                   AND u.pubkey = g.pubkey AND u.agent_owner_pubkey IS NOT NULL
+             ) FROM nip_fi_virtual_grants g
+             WHERE g.community_id = $1 AND g.pubkey = ANY($2) AND g.generation IS NOT NULL
+               AND EXISTS (SELECT 1 FROM communities c WHERE c.id = $1
+                   AND c.archived_at IS NULL AND c.deleted_at IS NULL AND c.deletion_state = 'active')",
+        )
+        .bind(community_id)
+        .bind(&keys)
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.into_iter()
+            .map(|(key, generation, has_owner)| {
+                Ok((
+                    key_bytes(key)?,
+                    LiveGrant {
+                        generation,
+                        has_owner,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// A virtual sign-in's one read: `None` unless the switch is on for the
     /// caller's exact community/host pair, else the active generation of
     /// `candidate`'s grant (`None` for an unlisted candidate). Without a
@@ -160,6 +246,31 @@ impl Db {
         Ok(row)
     }
 
+    /// Delete up to `limit` expired allowlist command receipts in any
+    /// community, including ones whose list never changes again.
+    #[datastore_span(name = "prune_expired_nip_fi_virtual_replays", system = "postgresql")]
+    pub async fn prune_expired_nip_fi_virtual_replays(&self, limit: i64) -> Result<u64> {
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let mut conn = acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        // scope-lint: fleet: the single-leader pruner removes expired receipts across communities; each row lives minutes.
+        let deleted = sqlx::query(
+            "DELETE FROM nip_fi_virtual_replays
+             WHERE ctid IN (
+                 SELECT ctid FROM nip_fi_virtual_replays
+                 WHERE expires_at < floor(extract(epoch FROM clock_timestamp()))::bigint
+                 LIMIT $1
+                 FOR UPDATE SKIP LOCKED
+             )",
+        )
+        .bind(limit)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        Ok(deleted)
+    }
+
     /// Count active communities with the virtual allowlist switch enabled and
     /// rows in `nip_fi_virtual_grants`. Used by conformance-only breakpoint
     /// startup to refuse an armed run against pre-existing history.
@@ -177,21 +288,49 @@ impl Db {
         Ok((enabled, grants))
     }
 
-    /// Snapshot of the active grants for the local socket close scan.
-    pub async fn nip_fi_virtual_grants(&self) -> Result<Vec<(String, [u8; 32], i64)>> {
+    /// Reconcile the pod's distinct local grants in one indexed batch.
+    pub async fn withdrawn_virtual_grants(
+        &self,
+        local: &std::collections::HashSet<(String, [u8; 32], i64)>,
+    ) -> Result<Vec<RetiredGrant>> {
+        let mut hosts = Vec::with_capacity(local.len());
+        let mut keys = Vec::with_capacity(local.len());
+        let mut generations = Vec::with_capacity(local.len());
+        let prefix = format!("{VIRTUAL_ISSUER_PREFIX}https://");
+        for (issuer, key, generation) in local {
+            hosts.push(
+                issuer
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| DbError::InvalidData("invalid virtual issuer".into()))?,
+            );
+            keys.push(key.as_slice());
+            generations.push(*generation);
+        }
         let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
-        // scope-lint: fleet: the pod reconciles virtual sockets across every serving community.
+        // scope-lint: fleet: only exact host, key and generation triples held on this pod.
         let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT c.host, g.pubkey, g.generation FROM nip_fi_virtual_grants g
-             JOIN communities c ON c.id = g.community_id
-             WHERE g.generation IS NOT NULL AND c.archived_at IS NULL
-               AND c.deleted_at IS NULL AND c.deletion_state = 'active'",
+            "SELECT s.host, s.pubkey, s.generation
+             FROM unnest($1::text[], $2::bytea[], $3::bigint[]) s(host, pubkey, generation)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM communities c
+                 JOIN nip_fi_virtual_grants g ON g.community_id = c.id
+                 WHERE lower(c.host) = lower(s.host) AND c.host = s.host
+                   AND g.pubkey = s.pubkey AND g.generation = s.generation
+                   AND c.archived_at IS NULL AND c.deleted_at IS NULL AND c.deletion_state = 'active'
+             )",
         )
+        .bind(hosts)
+        .bind(keys)
+        .bind(generations)
         .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
-            .map(|(host, pubkey, generation)| {
-                Ok((issuer_for_host(&host), key_bytes(pubkey)?, generation))
+            .map(|(host, key, generation)| {
+                Ok(RetiredGrant {
+                    issuer: issuer_for_host(&host),
+                    pubkey: key_bytes(key)?,
+                    generation,
+                })
             })
             .collect()
     }
@@ -247,28 +386,24 @@ impl Db {
         if previous == enabled {
             return Ok(Some(AllowlistSwitch {
                 enabled,
-                retired: Vec::new(),
+                retired: None,
             }));
         }
-        let mut retired = Vec::new();
+        let mut retired = None;
         let generation = if enabled {
             Some(next_generation(tx.conn()).await?)
         } else {
-            let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-                "SELECT pubkey, generation FROM nip_fi_virtual_grants
+            let generations: Vec<i64> = sqlx::query_scalar(
+                "SELECT generation FROM nip_fi_virtual_grants
                  WHERE community_id = $1 AND generation IS NOT NULL FOR UPDATE",
             )
             .bind(community_id)
             .fetch_all(tx.conn())
             .await?;
-            let issuer = issuer_for_host(expected_host);
-            for (key, generation) in rows {
-                retired.push(RetiredGrant {
-                    issuer: issuer.clone(),
-                    pubkey: key_bytes(key)?,
-                    generation,
-                });
-            }
+            retired = generations.into_iter().max().map(|through| RetiredIssuer {
+                issuer: issuer_for_host(expected_host),
+                through,
+            });
             None
         };
 
@@ -410,6 +545,20 @@ impl Db {
         }
 
         let retired = if add {
+            // The community row lock serializes list changes, so the count
+            // holds through commit. Re-adding a listed key stays a no-op.
+            let (entries, listed): (i64, bool) = sqlx::query_as(
+                "SELECT count(*), coalesce(bool_or(pubkey = $2), false)
+                 FROM nip_fi_virtual_grants WHERE community_id = $1",
+            )
+            .bind(community_id)
+            .bind(target.as_slice())
+            .fetch_one(tx.conn())
+            .await?;
+            if !listed && entries >= MAX_NIP_FI_ALLOWLIST_ENTRIES {
+                // Dropping the transaction also returns the replay receipt.
+                return Ok((role, NipFiAllowlistMutation::Full));
+            }
             let generation = next_generation(tx.conn()).await?;
             sqlx::query(
                 "INSERT INTO nip_fi_virtual_grants (community_id, pubkey, generation)
@@ -468,6 +617,85 @@ mod postgres_tests {
         let db = connect().await;
         db.migrate().await.unwrap();
         check_grant_lifecycle(&db).await;
+    }
+
+    /// A full list refuses a new key without consuming the command, still
+    /// accepts a listed key and a removal, and takes the new key once a
+    /// slot frees.
+    /// Mutation: dropping the cap check applies the add past the limit.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn full_allowlist_refuses_new_keys_without_consuming_the_command() {
+        use crate::CreateCommunityWithOwnerResult::Created;
+        use NipFiAllowlistMutation::{Applied, Full};
+
+        let db = connect().await;
+        let owner = Keys::generate().public_key();
+        let relay_keys = Keys::generate();
+        let host = format!("fi-full-{}.example.org", Uuid::new_v4());
+        let Created(community) = db
+            .create_community_with_owner(Scope::Fleet, &host, &owner.to_hex(), &relay_keys)
+            .await
+            .unwrap()
+            .outcome
+        else {
+            panic!("new community should be created");
+        };
+        let scope = Scope::Home(community.id);
+        db.set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO nip_fi_virtual_grants (community_id, pubkey, generation)
+             SELECT $1, sha256(int8send(i)), nextval('nip_fi_virtual_grant_generation')
+             FROM generate_series(1, $2) AS i",
+        )
+        .bind(community.id.as_uuid())
+        .bind(MAX_NIP_FI_ALLOWLIST_ENTRIES)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let listed: Vec<u8> = sqlx::query_scalar("SELECT sha256(int8send(1::bigint))")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let listed = key_bytes(listed).unwrap();
+        let fresh = [0xf5u8; 32];
+        let now = Utc::now().timestamp() as u64;
+        let apply = |target: [u8; 32], id: [u8; 32], add| {
+            let scope = scope.clone();
+            let db = &db;
+            async move {
+                db.mutate_nip_fi_allowlist(scope, owner.as_bytes(), &target, &id, now, add)
+                    .await
+                    .unwrap()
+                    .1
+            }
+        };
+
+        assert!(matches!(apply(fresh, [1; 32], true).await, Full));
+        assert!(matches!(
+            apply(listed, [2; 32], true).await,
+            Applied { retired: None }
+        ));
+        assert!(matches!(
+            apply(listed, [3; 32], false).await,
+            Applied { retired: Some(_) }
+        ));
+        // The refused command was not consumed, so it now applies.
+        assert!(matches!(
+            apply(fresh, [1; 32], true).await,
+            Applied { retired: None }
+        ));
+        assert!(matches!(apply(listed, [4; 32], true).await, Full));
+        let (_, keys) = db
+            .read_nip_fi_allowlist(scope, owner.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(keys.len() as i64, MAX_NIP_FI_ALLOWLIST_ENTRIES);
+        assert!(keys.contains(&fresh));
     }
 
     async fn check_grant_lifecycle(db: &Db) {
@@ -547,6 +775,19 @@ mod postgres_tests {
             .await
             .unwrap()
             .unwrap();
+        // Multiple sockets can hold different generations of the same key.
+        let local = std::collections::HashSet::from([
+            (issuer.clone(), listed.to_bytes(), first),
+            (issuer.clone(), listed.to_bytes(), first + 1),
+        ]);
+        assert_eq!(
+            db.withdrawn_virtual_grants(&local).await.unwrap(),
+            vec![RetiredGrant {
+                issuer: issuer.clone(),
+                pubkey: listed.to_bytes(),
+                generation: first + 1,
+            }]
+        );
         // The admission read: the switch for this exact host, then only the
         // candidate's own grant.
         let candidate = |host: &str, key: Option<nostr::PublicKey>| {
@@ -569,11 +810,10 @@ mod postgres_tests {
             .unwrap();
         assert_eq!(
             disabled.retired,
-            vec![RetiredGrant {
+            Some(RetiredIssuer {
                 issuer: issuer.clone(),
-                pubkey: listed.to_bytes(),
-                generation: first,
-            }]
+                through: first,
+            })
         );
         assert_eq!(
             db.nip_fi_virtual_grant(scope.clone(), listed.as_bytes())
@@ -653,6 +893,27 @@ mod postgres_tests {
             virtual_grant_is_current(&mut conn, community.id, listed.as_bytes(), third)
                 .await
                 .unwrap()
+        );
+        assert_eq!(
+            db.nip_fi_virtual_grants_batch(scope.clone(), &[])
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            db.nip_fi_virtual_grants_batch(
+                scope.clone(),
+                &[listed.to_bytes(), outsider.to_bytes()],
+            )
+            .await
+            .unwrap(),
+            vec![(
+                listed.to_bytes(),
+                LiveGrant {
+                    generation: third,
+                    has_owner: false
+                }
+            )]
         );
     }
 }

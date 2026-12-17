@@ -134,6 +134,11 @@ fn unavailable(slot: &AccessSlot, error: buzz_db::DbError) -> Error {
     api_error(StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable")
 }
 
+fn bad_request(slot: &AccessSlot, reason: &'static str) -> Error {
+    slot.finish(AuthResult::Failed(reason));
+    api_error(StatusCode::BAD_REQUEST, reason)
+}
+
 fn denied(slot: &AccessSlot) -> Error {
     slot.finish(AuthResult::Denied(AuthReason::NotRelayAdmin));
     api_error(StatusCode::FORBIDDEN, "authorization_denied")
@@ -153,7 +158,7 @@ pub(crate) async fn read(
         ));
     }
     if query.is_some() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "invalid_request"));
+        return Err(bad_request(&slot, "invalid_request"));
     }
     let (tenant, actor) = authenticate(&state, &slot, &headers, "GET", PATH, None).await?;
     let (enabled, keys) = state
@@ -175,19 +180,19 @@ pub(crate) async fn write(
     body: Bytes,
 ) -> Result<Json<Value>, Error> {
     if query.is_some() {
-        return Err(api_error(StatusCode::BAD_REQUEST, "invalid_request"));
+        return Err(bad_request(&slot, "invalid_request"));
     }
     let (tenant, actor) = authenticate(&state, &slot, &headers, "POST", PATH, Some(&body)).await?;
-    let event: Event = serde_json::from_slice(&body)
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_event"))?;
+    let event: Event =
+        serde_json::from_slice(&body).map_err(|_| bad_request(&slot, "invalid_event"))?;
     if event.pubkey != actor {
         slot.finish(AuthResult::Denied(AuthReason::KeyMismatch));
         return Err(api_error(StatusCode::FORBIDDEN, "authorization_denied"));
     }
     let audience = crate::nip_fi_nostr_policy::audience(&tenant)
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_community_audience"))?;
+        .ok_or_else(|| bad_request(&slot, "invalid_community_audience"))?;
     let command = parse_command(&event, &audience, Timestamp::now().as_secs())
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_event"))?;
+        .ok_or_else(|| bad_request(&slot, "invalid_event"))?;
     let (role, outcome) = state
         .db
         .mutate_nip_fi_allowlist(
@@ -212,11 +217,7 @@ pub(crate) async fn write(
     match outcome {
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { retired } => {
             if let Some(retired) = retired {
-                crate::nip_fi_virtual_trust::revoke_virtual_grants(
-                    &state,
-                    std::slice::from_ref(&retired),
-                )
-                .await;
+                crate::nip_fi_virtual_trust::revoke_virtual_grant(&state, &retired);
             }
             slot.finish(AuthResult::Success);
             Ok(Json(json!({ "accepted": true })))
@@ -233,6 +234,10 @@ pub(crate) async fn write(
         buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Expired => {
             slot.finish(AuthResult::Failed("allowlist_command_expired"));
             Err(api_error(StatusCode::BAD_REQUEST, "invalid_event"))
+        }
+        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Full => {
+            slot.finish(AuthResult::Failed("allowlist_full"));
+            Err(api_error(StatusCode::CONFLICT, "allowlist_full"))
         }
     }
 }

@@ -65,3 +65,5 @@ CREATE INDEX idx_scheduled_sends_issuer_author
     ON scheduled_sends (issuer, author) WHERE state = 'pending' AND issuer IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_owner
     ON scheduled_sends (issuer, owner) WHERE state = 'pending' AND issuer IS NOT NULL AND owner IS NOT NULL;
+CREATE INDEX idx_scheduled_sends_pending_virtual_grant
+    ON scheduled_sends (community_id, author, schedule_id) WHERE state = 'pending' AND virtual_grant_generation IS NOT NULL;

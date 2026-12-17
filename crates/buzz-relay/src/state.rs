@@ -133,14 +133,10 @@ pub(crate) struct CommunityConnectionControl {
 }
 
 impl CommunityConnectionControl {
-    fn matches_nip_fi(&self, matches: impl Fn(&NipFiSession, &[u8]) -> bool) -> bool {
-        self.proven_identity.read().is_ok_and(|identity| {
-            identity.as_ref().is_some_and(|id| {
-                id.nip_fi
-                    .as_ref()
-                    .is_some_and(|session| matches(session, &id.pubkey))
-            })
-        })
+    fn with_nip_fi<T>(&self, visit: impl FnOnce(&NipFiSession, &[u8]) -> T) -> Option<T> {
+        let identity = self.proven_identity.read().ok()?;
+        let id = identity.as_ref()?;
+        Some(visit(id.nip_fi.as_ref()?, &id.pubkey))
     }
 
     pub(crate) fn new(cancel: CancellationToken) -> Self {
@@ -270,14 +266,14 @@ impl CommunityConnectionControl {
         }
     }
 
-    /// The virtual grant this socket was admitted under, as `(principal,
-    /// generation)`; `None` for a JWT session or before auth.
-    pub(crate) fn virtual_grant(&self) -> Option<([u8; 32], i64)> {
+    /// The live grant for a virtual audio session, including its role.
+    pub(crate) fn virtual_grant(&self) -> Option<crate::nip_fi_virtual_trust::Grant> {
         let identity = self.proven_identity.read().ok()?;
         let identity = identity.as_ref()?;
-        let (_, principal, generation) =
-            identity.nip_fi.as_ref()?.virtual_grant(&identity.pubkey)?;
-        Some((principal, generation))
+        crate::nip_fi_virtual_trust::Grant::from_session(
+            identity.nip_fi.as_ref()?,
+            &identity.pubkey,
+        )
     }
 
     /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
@@ -591,15 +587,11 @@ impl CommunityConnectionRegistry {
         })
     }
 
-    /// Whether any connected socket matches a predicate over its NIP-FI session
-    /// and proven key, without closing any socket.
-    pub(crate) fn any_nip_fi_session(
-        &self,
-        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
-    ) -> bool {
-        self.connections
-            .iter()
-            .any(|entry| entry.value().1.matches_nip_fi(&matches))
+    /// Visit proven sessions synchronously, releasing registry guards before I/O.
+    pub(crate) fn visit_nip_fi_sessions(&self, mut visit: impl FnMut(&NipFiSession, &[u8])) {
+        for entry in self.connections.iter() {
+            let _ = entry.value().1.with_nip_fi(&mut visit);
+        }
     }
 
     /// The `disconnect_nip_fi` scan for any predicate over a socket's NIP-FI
@@ -610,7 +602,7 @@ impl CommunityConnectionRegistry {
     ) -> usize {
         let mut closed = 0;
         for entry in self.connections.iter() {
-            if entry.value().1.matches_nip_fi(&matches) {
+            if entry.value().1.with_nip_fi(&matches).unwrap_or(false) {
                 let control = &entry.value().1;
                 control.disconnect_nip_fi();
                 closed += 1;
@@ -947,14 +939,11 @@ pub struct ConnectionManager {
 }
 
 impl ConnEntry {
-    fn matches_nip_fi(&self, matches: impl Fn(&NipFiSession, &[u8]) -> bool) -> bool {
-        self.authenticated_pubkey.read().is_ok_and(|stored| {
-            stored.as_deref().is_some_and(|proven| {
-                self.nip_fi
-                    .read()
-                    .is_ok_and(|session| session.as_ref().is_some_and(|s| matches(s, proven)))
-            })
-        })
+    fn with_nip_fi<T>(&self, visit: impl FnOnce(&NipFiSession, &[u8]) -> T) -> Option<T> {
+        let stored = self.authenticated_pubkey.read().ok()?;
+        let proven = stored.as_deref()?;
+        let session = self.nip_fi.read().ok()?;
+        Some(visit(session.as_ref()?, proven))
     }
 }
 
@@ -1103,15 +1092,19 @@ impl ConnectionManager {
             .then(|| entry.admitted_owner.get().is_some())
     }
 
-    /// The virtual grant `conn_id` was admitted under, as `(community,
-    /// principal, generation)`: the community its Host resolved to at the
-    /// handshake, which admitted it. `None` for a JWT session or before AUTH.
-    pub(crate) fn virtual_grant(&self, conn_id: Uuid) -> Option<(CommunityId, [u8; 32], i64)> {
+    /// The live grant and handshake community for a virtual root session.
+    pub(crate) fn virtual_grant(
+        &self,
+        conn_id: Uuid,
+    ) -> Option<(CommunityId, crate::nip_fi_virtual_trust::Grant)> {
         let entry = self.connections.get(&conn_id)?;
         let proven = entry.authenticated_pubkey.read().ok()?;
         let session = entry.nip_fi.read().ok()?;
-        let (_, principal, generation) = session.as_ref()?.virtual_grant(proven.as_deref()?)?;
-        Some((entry.community_id, principal, generation))
+        let grant = crate::nip_fi_virtual_trust::Grant::from_session(
+            session.as_ref()?,
+            proven.as_deref()?,
+        )?;
+        Some((entry.community_id, grant))
     }
 
     /// Mark `conn_id` admitted, once AUTH has succeeded.
@@ -1339,15 +1332,24 @@ impl ConnectionManager {
         })
     }
 
-    /// Whether any connected socket matches a predicate over its NIP-FI session
-    /// and proven key, without closing any socket.
-    pub(crate) fn any_nip_fi_session(
-        &self,
-        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
-    ) -> bool {
-        self.connections
-            .iter()
-            .any(|entry| entry.matches_nip_fi(&matches))
+    /// Visit proven sessions synchronously, releasing registry guards before I/O.
+    pub(crate) fn visit_nip_fi_sessions(&self, mut visit: impl FnMut(&NipFiSession, &[u8])) {
+        for entry in self.connections.iter() {
+            let _ = entry.with_nip_fi(&mut visit);
+        }
+    }
+
+    /// Disconnects a single connection `conn_id` through the NIP-FI denial
+    /// transition (enqueuing the denial NOTICE and Policy close, then
+    /// cancelling the socket).
+    pub(crate) fn disconnect_nip_fi_conn(&self, conn_id: Uuid) -> bool {
+        let Some(entry) = self.connections.get(&conn_id) else {
+            return false;
+        };
+        entry
+            .community_control
+            .manager_disconnect_nip_fi(&entry.terminal_ctrl_tx);
+        true
     }
 
     /// The `disconnect_nip_fi` scan for any predicate over a connection's
@@ -1359,7 +1361,7 @@ impl ConnectionManager {
     ) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
-            if entry.matches_nip_fi(&matches) {
+            if entry.with_nip_fi(&matches).unwrap_or(false) {
                 // Winner-only enqueue on the terminal channel, then cancel.
                 entry
                     .community_control
@@ -2033,6 +2035,12 @@ pub struct AppState {
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+    /// Zero-TTL per-community batcher coalescing concurrent live virtual-grant
+    /// checks across audio frames and participants into one fresh DB query.
+    pub(crate) nip_fi_virtual_grant_batcher: Arc<crate::nip_fi_virtual_trust::VirtualGrantBatcher>,
+    /// Wakes the virtual trust poller for a prompt rescan after a missed
+    /// revocation notification (subscription reconnect or broadcast lag).
+    pub(crate) nip_fi_virtual_rescan: Arc<tokio::sync::Notify>,
 
     /// The process feature flags. Declared defaults until `main.rs` installs
     /// the provider chosen at startup.
@@ -2056,7 +2064,9 @@ impl AppState {
     pub(crate) fn nip_fi_jwt_communities(&self) -> crate::nip_fi_core::Communities<'_> {
         use crate::nip_fi_config::CommunitySource;
         use crate::nip_fi_core::Communities;
-        if self.config.nip_fi.is_virtual_only() {
+        if self.config.nip_fi.is_virtual_only() || self.config.nip_fi.mode.is_off() {
+            // Off also deliberately skips the database resolver, even with
+            // issuers configured. Explicit virtual evidence still resolves.
             // Empty static map: every JWT lookup is a confirmed unmapped miss
             // (never grants JWT access, never masquerades as a resolver outage).
             return Communities::Env(&self.config.nip_fi.communities);
@@ -2327,6 +2337,8 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
+            nip_fi_virtual_grant_batcher: Arc::default(),
+            nip_fi_virtual_rescan: Arc::default(),
             feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                 "static",
                 Arc::new(crate::settings::flags::StaticEvaluator),

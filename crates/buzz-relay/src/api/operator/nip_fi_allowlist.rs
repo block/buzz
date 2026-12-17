@@ -103,8 +103,12 @@ pub async fn set_community_nip_fi_allowlist(
             stored.is_some(),
         );
     }
-    if let Ok(Some(committed)) = &result {
-        crate::nip_fi_virtual_trust::revoke_virtual_grants(&state, &committed.retired).await;
+    if let Ok(Some(buzz_db::nip_fi_virtual::AllowlistSwitch {
+        retired: Some(retired),
+        ..
+    })) = &result
+    {
+        crate::nip_fi_virtual_trust::revoke_virtual_issuer(&state, retired);
     }
     response(
         Target {

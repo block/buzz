@@ -243,7 +243,7 @@ async fn nip_fi_assertion_guard(
             return response;
         }
     };
-    if policy.policy_required && state.nip_fi_deny_map.is_none() {
+    if policy.policy_required && !crate::nip_fi_policy::required_dependencies_ready(&state) {
         return nip_fi_unavailable(&slot);
     }
     crate::nip_fi_policy::with_policy(

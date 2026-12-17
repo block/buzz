@@ -84,6 +84,8 @@ pub struct GitAuth {
     pub tenant: TenantContext,
     /// When the verified NIP-FI assertion lapses; `Some` only in Enforce.
     pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Grant captured at admission for revalidation during the Git swap.
+    pub virtual_grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
 }
 
 impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
@@ -209,6 +211,9 @@ impl GitAuth {
         // step: the membership and ban gates below make the final decision.
         slot.in_community(tenant.community());
         let token_owner = admission.token_owner();
+        let virtual_grant = admission
+            .assertion()
+            .and_then(crate::nip_fi_core::captured_grant);
         let issuer_until = admission
             .assertion()
             .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
@@ -219,12 +224,8 @@ impl GitAuth {
         // attach their NIP-OA attestation to the signed NIP-98 event, matching
         // the WebSocket NIP-42 flow. An event with any auth tag decides alone:
         // the header is read only when the event has none.
-        let event_has_tag = event
-            .tags
-            .iter()
-            .any(|t| t.as_slice().first().map(String::as_str) == Some("auth"));
         let event_auth_tag = crate::handlers::auth::extract_auth_tag_json(&event);
-        let auth_tag = match event_has_tag {
+        let auth_tag = match event_has_auth_tag(&event) {
             true => event_auth_tag.as_deref(),
             false => crate::api::relay_members::extract_auth_tag_header(&parts.headers),
         };
@@ -355,6 +356,7 @@ impl GitAuth {
             pubkey,
             tenant,
             issuer_until,
+            virtual_grant,
         })
     }
 }
@@ -513,10 +515,17 @@ fn verify_git_proof(
     })?;
     let signed_auth_created_at = event.created_at.as_secs();
 
-    Ok(crate::nip_fi_http::Nip98Proof::new(
-        pubkey,
-        (event, signed_auth_created_at),
-    ))
+    let has_tag = event_has_auth_tag(&event);
+    let mut proof = crate::nip_fi_http::Nip98Proof::new(pubkey, (event, signed_auth_created_at));
+    proof.event_has_auth_tag = has_tag;
+    Ok(proof)
+}
+
+fn event_has_auth_tag(event: &nostr::Event) -> bool {
+    event
+        .tags
+        .iter()
+        .any(|t| t.as_slice().first().map(String::as_str) == Some("auth"))
 }
 
 /// The access-log code for a git `Authorization` header that failed to parse.
@@ -1640,6 +1649,7 @@ pub async fn receive_pack(
         pusher: auth.pubkey,
         tenant: auth.tenant,
         issuer_until: auth.issuer_until,
+        virtual_grant: auth.virtual_grant,
         repo_handle: repo,
     };
     Ok(finalize_push(&state, ctx).await)
@@ -2225,6 +2235,7 @@ pub(crate) struct PushContext {
     pub tenant: TenantContext,
     /// When the pusher's NIP-FI assertion lapses; `Some` only in Enforce.
     pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub virtual_grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
     /// The hydrated workspace handle. Held until response construction
     /// (which happens *after* `cas_publish` returns) so the tempdir
     /// outlives the receive-pack subprocess and the CAS publish.
@@ -2509,6 +2520,7 @@ async fn finalize_push_inner(
             updates: &updates,
             brought: attribution.brought.as_deref(),
             issuer_until: ctx.issuer_until,
+            virtual_grant: ctx.virtual_grant,
             notice: Some(super::land::Notice {
                 tenant: &ctx.tenant,
                 manifest: prepared.manifest(),
@@ -3208,6 +3220,7 @@ mod track_c_tests {
                 pusher: Keys::generate().public_key(),
                 tenant,
                 issuer_until: None,
+                virtual_grant: None,
                 repo_handle: hydrated,
             },
         )
@@ -3530,6 +3543,7 @@ mod track_c_tests {
             pusher,
             tenant,
             issuer_until: None,
+            virtual_grant: None,
             repo_handle: hydrated,
         }
     }

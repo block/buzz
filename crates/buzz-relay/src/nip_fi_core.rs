@@ -419,6 +419,25 @@ fn virtual_principal(assertion: &VerifiedAssertion) -> Option<[u8; 32]> {
         .map(|key| key.to_bytes())
 }
 
+/// Carry the exact grant from verification to a later committing transaction.
+pub(crate) fn captured_grant(
+    assertion: &VerifiedAssertion,
+) -> Option<buzz_db::nip_fi_virtual::VirtualGrant> {
+    Some(buzz_db::nip_fi_virtual::VirtualGrant {
+        generation: assertion.grant_generation()?,
+        principal: virtual_principal(assertion)?,
+    })
+}
+
+/// Check before materializing a separately proven NIP-OA link. Client
+/// evidence never authorizes an agent, even on its first connection.
+pub(crate) fn virtual_owner_conflict(
+    assertion: Option<&VerifiedAssertion>,
+    has_owner: bool,
+) -> bool {
+    has_owner && assertion.is_some_and(|a| a.is_virtual_issuer() && a.owner().is_none())
+}
+
 /// The admission checks a virtual-issuer assertion owes once its key is
 /// paired and bound, the last step before admitting on any transport.
 /// `admitted_owner` is the owner the site read for the proven key
@@ -438,17 +457,19 @@ pub(crate) async fn virtual_admission_denial(
     if !assertion.is_virtual_issuer() {
         return None;
     }
-    let (Some(generation), Some(principal)) =
-        (assertion.grant_generation(), virtual_principal(assertion))
-    else {
+    let Some(grant) = captured_grant(assertion) else {
         return Some(DenialClass::AuthorizationUnavailable);
     };
-    if assertion.owner().is_none() && admitted_owner.is_some() {
+    if virtual_owner_conflict(Some(assertion), admitted_owner.is_some()) {
         return Some(DenialClass::AuthorizationDenied);
     }
     match state
         .db
-        .nip_fi_virtual_grant_current(buzz_db::Scope::Home(community), &principal, generation)
+        .nip_fi_virtual_grant_current(
+            buzz_db::Scope::Home(community),
+            &grant.principal,
+            grant.generation,
+        )
         .await
     {
         Ok(true) => None,
@@ -479,6 +500,10 @@ pub(crate) fn assertion_denied(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<crate::nip_fi_shadow::WouldDeny> {
     use buzz_auth::DenyStatus;
+    // Virtual issuers revoke through grant generations, independently of JWT restore.
+    if assertion.is_virtual_issuer() {
+        return None;
+    }
     let issuer = assertion.identity().issuer();
     // Each key's verdict is one read; an unavailable one wins over a
     // revoked one, so a restore never reports as a revocation.
@@ -1502,6 +1527,16 @@ pub(crate) mod tests {
             h
         }
 
+        #[test]
+        fn virtual_grants_do_not_depend_on_jwt_restore() {
+            let client = Keys::generate();
+            let c = community(Some((&client, 41)));
+            let assertion = evaluate_attached_assertion(&self_header(&client), &c, None).unwrap();
+            let map = super::deny_map_denying(&client.public_key());
+            map.begin_restore();
+            assert!(assertion_denied(&map, &assertion, chrono::Utc::now()).is_none());
+        }
+
         // A listed signer is admitted as itself and captures its own grant's
         // generation; a signer presented with another key's grant is an
         // unknown issuer. Mutations: stamping a constant generation, or
@@ -1541,6 +1576,9 @@ pub(crate) mod tests {
             assert_eq!(assertion.owner(), Some(owner.public_key()));
             assert_eq!(assertion.asserted_key(), Some(agent.public_key()));
             assert_eq!(assertion.grant_generation(), Some(7));
+            let grant = captured_grant(&assertion).unwrap();
+            assert_eq!(grant.principal, owner.public_key().to_bytes());
+            assert_eq!(grant.generation, 7);
 
             let c = community(Some((&agent, 9)));
             assert!(

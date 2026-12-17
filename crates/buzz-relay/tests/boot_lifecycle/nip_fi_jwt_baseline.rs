@@ -41,6 +41,26 @@ const ISSUER: &str = "https://idp.example.org";
 const CMD_PRINCIPAL: &str = "disconnect-admin@idp.example.org";
 const KID: &str = "local-es256-1";
 
+pub(super) fn issuer_env_json(jwks_uri: &str) -> String {
+    json!([{
+        "issuer": ISSUER,
+        "command_audiences": [CMD_AUD],
+        "token_class": "nip-fi+jwt",
+        "freshness": "offline-jwt",
+        "algorithms": ["ES256"],
+        "jwks_uri": jwks_uri,
+        "jwks_transport": "mesh",
+        "jwks_refresh_interval_seconds": 300,
+        "jwks_hard_deadline_seconds": 3600,
+        "skew_seconds": 30,
+        "maximum_assertion_age_seconds": 600,
+        "maximum_command_age_seconds": 30,
+        "authorized_principals": [CMD_PRINCIPAL],
+        "deny_set_capacity": 1000,
+    }])
+    .to_string()
+}
+
 struct LocalJwksIssuer {
     encoding_key: EncodingKey,
     jwks_uri: String,
@@ -137,26 +157,6 @@ impl LocalJwksIssuer {
             addr,
             server: Some(server),
         }
-    }
-
-    fn issuer_env_json(&self) -> String {
-        json!([{
-            "issuer": ISSUER,
-            "command_audiences": [CMD_AUD],
-            "token_class": "nip-fi+jwt",
-            "freshness": "offline-jwt",
-            "algorithms": ["ES256"],
-            "jwks_uri": self.jwks_uri,
-            "jwks_transport": "mesh",
-            "jwks_refresh_interval_seconds": 300,
-            "jwks_hard_deadline_seconds": 3600,
-            "skew_seconds": 30,
-            "maximum_assertion_age_seconds": 600,
-            "maximum_command_age_seconds": 30,
-            "authorized_principals": [CMD_PRINCIPAL],
-            "deny_set_capacity": 1000,
-        }])
-        .to_string()
     }
 
     fn mint_person_jwt(&self, aud: &str, subject: &str, pubkey: &Keys) -> String {
@@ -520,7 +520,7 @@ async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing
         "authorized_issuers": [ISSUER],
     }])
     .to_string();
-    let relay = LiveRelay::start(&issuer.issuer_env_json(), &communities_env);
+    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env);
 
     assert!(
         issuer.fetches.load(Ordering::SeqCst) >= 1,
@@ -679,7 +679,7 @@ async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person
         "authorized_issuers": [ISSUER],
     }])
     .to_string();
-    let relay = LiveRelay::start(&issuer.issuer_env_json(), &communities_env);
+    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env);
     assert!(
         issuer.fetches.load(Ordering::SeqCst) >= 1,
         "relay must warm JWKS from the local loopback mesh server"
