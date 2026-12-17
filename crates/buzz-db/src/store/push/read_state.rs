@@ -75,7 +75,7 @@ async fn reply_places(
     sqlx::query(
         "SELECT t.event_id, t.channel_id, t.root_event_id, \
             t.depth = 1 AND t.broadcast AS broadcast, \
-            CASE WHEN NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) a \
+            CASE WHEN NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.tags) = 'array' THEN e.tags ELSE '[]'::jsonb END) a \
                 WHERE a->>0 = 'audience' AND a->>1 = 'agents') THEN p.pubkey END AS answers \
          FROM thread_metadata t \
          LEFT JOIN events e ON e.community_id = $1 AND e.created_at = t.event_created_at \

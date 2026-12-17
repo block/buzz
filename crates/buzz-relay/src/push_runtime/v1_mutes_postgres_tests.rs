@@ -202,7 +202,8 @@ impl Room {
                 &intent,
             )
             .await
-            .expect("apply intent");
+            .expect("apply intent")
+            .outcome;
         assert_eq!(outcome, IntentOutcome::Applied, "{intent:?}");
     }
 
@@ -578,9 +579,11 @@ async fn a_thread_taken_part_in_lately_stays_awake_in_a_muted_channel() {
 /// the activity writer has recorded their part in the thread (here aged past
 /// the horizon, so only the reply itself can keep the thread awake). An
 /// agents-only reply makes no one part of a thread, so it stays quiet.
-/// Checked through the matcher's context load and the send-time check.
-/// Mutations: drop the answer rule → RED (the answer goes quiet); drop its
-/// agents-only check → RED (the agents-only answer wakes).
+/// Checked through the matcher's context load and the send-time check. A
+/// stored reply whose tags are not an array still reads, as the activity
+/// code reads them. Mutations: drop the answer rule → RED (the answer goes
+/// quiet); drop its agents-only check → RED (the agents-only answer wakes);
+/// drop the tags array guard → RED (the read fails).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_reply_to_the_readers_message_wakes_them_in_a_muted_channel() {
@@ -613,6 +616,31 @@ async fn a_reply_to_the_readers_message_wakes_them_in_a_muted_channel() {
         .map(|(label, event, _, wakes)| (label, event, wakes));
     room.assert_wakes(&matched, Setting::Mutes).await;
     room.assert_sends(&cases).await;
+
+    let odd = room.message(muted, Some(mine), false);
+    room.ingest(odd.clone()).await;
+    sqlx::query("UPDATE events SET tags = '{}'::jsonb WHERE community_id = $1 AND id = $2")
+        .bind(room.community.as_uuid())
+        .bind(odd.id.as_bytes().as_slice())
+        .execute(room.state.db.pool())
+        .await
+        .expect("store tags that are not an array");
+    let probe = buzz_db::push::ReadStateProbe {
+        channel_id: muted,
+        event_id: odd.id.as_bytes().to_vec(),
+        actor: room.reader.public_key().to_bytes().to_vec(),
+    };
+    let read = room
+        .state
+        .db
+        .push_read_state(Scope::Channels(room.community, vec![muted]), &[probe])
+        .await
+        .expect("read state with tags that are not an array");
+    assert_eq!(
+        read.replies[odd.id.as_bytes().as_slice()].answers,
+        Some(room.reader.public_key().to_bytes().to_vec()),
+        "the reply still answers the reader"
+    );
 }
 
 /// With `push_skip_agents_only_enabled`, through the matcher's own context
