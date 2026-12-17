@@ -1278,6 +1278,7 @@ async fn check_wake(
         ),
         WakeCheck::Mutes => (read_state::MUTE_COLUMNS, read_state::MUTE_JOINS),
     };
+    // scope-lint: manual: $1 binds o.community_id and every join, including MUTE_JOINS, matches it.
     let sql = format!(
         r#"
         SELECT o.community_id, o.id AS wake_id, o.claim_id, o.event_id, e.channel_id,
