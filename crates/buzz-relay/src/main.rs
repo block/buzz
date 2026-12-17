@@ -1424,6 +1424,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("User mentions index worker not started (BUZZ_USER_MENTIONS_INDEX is off)");
     }
 
+    // The per-user channel index: applies the outbox items that membership
+    // changes queue. No reader uses the table yet, so it always runs.
+    outbox_workers.push((
+        "user channels worker",
+        buzz_relay::user_channels_index::spawn(&state.db, outbox_shutdown.clone()),
+    ));
+
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
         &state,

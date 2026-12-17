@@ -23,14 +23,14 @@ pub use scope::{AccountCommunityScope, AccountScope};
 mod postgres_tests;
 
 /// Every table community account cleanup changes, from [`OPERATIONS`], for
-/// the table registry's check. `user_mentions` is deleted outside
-/// `OPERATIONS`, by `mentions::delete_user_mentions`; keep it listed by hand.
+/// the table registry's check. `user_mentions` and `user_channels` are deleted outside
+/// `OPERATIONS`, by `mentions::delete_user_index`; keep them listed by hand.
 #[cfg(test)]
 pub(super) fn cleaned_tables() -> Vec<&'static str> {
     OPERATIONS
         .iter()
         .map(|op| op.table)
-        .chain(["user_mentions"])
+        .chain(["user_mentions", "user_channels"])
         .collect()
 }
 
@@ -213,15 +213,19 @@ impl UserDeletionStore {
             }
             // The user's own index rows go last, in transactions of that
             // user's own.
-            if summary.supported_scope_exhausted {
-                self.delete_user_mentions(options, writer, stage, &mut summary)
-                    .await?;
+            for index in mentions::UserIndex::ALL {
+                if summary.supported_scope_exhausted {
+                    self.delete_user_index(index, options, writer, stage, &mut summary)
+                        .await?;
+                }
             }
             // Independent absence checks; never infer completion from counters.
             if summary.supported_scope_exhausted {
                 let mut verify_tx = self.pool.begin().await?;
                 timeouts(&mut verify_tx).await?;
-                Self::verify_user_mentions(&mut verify_tx, options).await?;
+                for index in mentions::UserIndex::ALL {
+                    Self::verify_user_index(index, &mut verify_tx, options).await?;
+                }
                 for op in operations {
                     if !select(&mut verify_tx, options, op, None, false, &summary)
                         .await?
@@ -261,8 +265,10 @@ impl UserDeletionStore {
                     break;
                 }
             }
-            if summary.supported_scope_exhausted {
-                Self::preview_user_mentions(&mut tx, options, writer, &mut summary).await?;
+            for index in mentions::UserIndex::ALL {
+                if summary.supported_scope_exhausted {
+                    Self::preview_user_index(index, &mut tx, options, writer, &mut summary).await?;
+                }
             }
             tx.commit().await?;
         }

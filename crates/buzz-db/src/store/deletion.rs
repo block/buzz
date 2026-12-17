@@ -118,6 +118,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "community_bans",
     "community_nip_fi_issuers",
     "event_mentions",
+    "user_channels",
     "user_mentions",
     "events",
     "git_grants",
@@ -237,6 +238,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "thread_metadata",
     "moderation_actions",
     "workflows",
+    "user_channels",
     "user_mentions",
     "event_mentions",
     "reactions",
@@ -11288,6 +11290,112 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("user_mentions"), Some(&1));
+        assert_eq!(rows(community).await, 0);
+        assert_eq!(rows(bystander).await, 1);
+    }
+
+    /// Once a community's deletion starts, the per-user channel index takes
+    /// no new row from its worker, and the purge removes the community's rows
+    /// and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn user_channels_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let ann = nostr::Keys::generate().public_key().to_bytes();
+        let bob = nostr::Keys::generate().public_key().to_bytes();
+        // The rows are written the way production writes them: a channel with
+        // its creator queues an item, and the worker applies it.
+        let mut channels = Vec::new();
+        for owner in [community, bystander] {
+            channels.push(
+                crate::channel::create_channel(
+                    &db.pool,
+                    owner,
+                    &format!("c-{}", Uuid::new_v4().simple()),
+                    crate::channel::ChannelType::Stream,
+                    crate::channel::ChannelVisibility::Open,
+                    None,
+                    &ann,
+                    None,
+                    &[],
+                    false,
+                )
+                .await
+                .expect("channel")
+                .id,
+            );
+        }
+        let claim = |owner: CommunityId, channel: Uuid| {
+            let db = db.clone();
+            async move {
+                db.outbox_store()
+                    .claim_due(
+                        &Scope::Channel(owner, channel),
+                        &[crate::user_channels::OUTBOX_KIND],
+                        10,
+                        std::time::Duration::from_secs(300),
+                    )
+                    .await
+                    .expect("claim")
+                    .items
+            }
+        };
+        let rows = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM user_channels WHERE community_id = $1",
+                )
+                .bind(owner.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count user channels")
+            }
+        };
+        let indexer = db.user_channel_indexer();
+        for (owner, channel) in [(community, channels[0]), (bystander, channels[1])] {
+            for item in claim(owner, channel).await {
+                indexer.apply(&item).await.expect("index");
+            }
+        }
+        // A join that commits before the fence, whose item is still waiting.
+        crate::channel_members::add_member(
+            &db.pool,
+            community,
+            channels[0],
+            &bob,
+            crate::channel::MemberRole::Member,
+            Some(&ann),
+        )
+        .await
+        .expect("late join");
+        let late = claim(community, channels[0]).await;
+        assert_eq!(late.len(), 1);
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let refused = indexer
+            .apply(&late[0])
+            .await
+            .expect_err("the user's transaction is not admitted");
+        assert!(
+            matches!(refused, crate::DbError::AccessDenied(_)),
+            "{refused:?}"
+        );
+        assert_eq!(rows(community).await, 1, "a refused write changes nothing");
+        assert_eq!(rows(bystander).await, 1);
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("user_channels"), Some(&1));
         assert_eq!(rows(community).await, 0);
         assert_eq!(rows(bystander).await, 1);
     }

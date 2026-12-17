@@ -909,7 +909,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A raw `&mut Transaction` or `&mut PgConnection` parameter is not a route:
 /// nothing about its type says the transaction was admitted.
-const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
+const GUARDED_TABLE_WRITE_MARKERS: [&str; 15] = [
     "INSERT INTO events",
     "UPDATE events",
     "DELETE FROM events",
@@ -922,6 +922,9 @@ const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
     "INSERT INTO user_mentions",
     "UPDATE user_mentions",
     "DELETE FROM user_mentions",
+    "INSERT INTO user_channels",
+    "UPDATE user_channels",
+    "DELETE FROM user_channels",
 ];
 
 const COMMUNITY_CHOKEPOINT_MARKER: &str = "begin_community_event_write_transaction(";

@@ -117,8 +117,8 @@ pub use store::{
     operator_listener, outbox, partition, personal_read, pins, product_feedback, push, reaction,
     read_state, relay_admin_actions, relay_invite, relay_members, relay_operators, reminder,
     replaceable, scheduled_send, search, search_backfill, search_index, search_outbox,
-    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences,
-    user_mentions, workflow,
+    storage_accounting, thread, thread_window, user, user_channels, user_deletion,
+    user_deletion_fences, user_mentions, workflow,
 };
 
 pub use allowlist::AllowlistEntry;

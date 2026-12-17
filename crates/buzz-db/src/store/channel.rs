@@ -211,6 +211,7 @@ pub async fn create_channel(
     .bind(created_by)
     .execute(tx.conn())
     .await?;
+    crate::user_channels::stage(&mut tx, id, &[created_by]).await?;
 
     let row = sqlx::query(
         r#"
@@ -533,6 +534,10 @@ async fn insert_initial_channel_members(
         .execute(tx.conn())
         .await?;
     }
+    let everyone: Vec<&[u8]> = std::iter::once(created_by)
+        .chain(members.iter().map(Vec::as_slice))
+        .collect();
+    crate::user_channels::stage(tx, channel_id, &everyone).await?;
     Ok(())
 }
 
