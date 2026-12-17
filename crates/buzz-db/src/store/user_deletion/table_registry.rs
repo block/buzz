@@ -97,6 +97,10 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Operator audit of data backfills."),
     t("backfills", NotUserData, &[],
         "Backfill job state."),
+    t("channel_directory", Keep, &[],
+        "A copy of the channels row: name, type, listing state and DM identity. Channels \
+         survive the user, so their directory rows do too. It holds no user key; \
+         participant_hash is the same participant digest `channels` keeps."),
     t("channel_heads", Handled, &[PurgeContent],
         "Content clears latest-message previews that point at deleted messages."),
     t("channel_members", Handled, &[PurgeAccount],

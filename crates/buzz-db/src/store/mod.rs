@@ -18,6 +18,8 @@ pub mod audit_log;
 pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
+/// The channel directory: names, listing state and DM identity per channel.
+pub(crate) mod channel_directory;
 /// Channel membership and roster persistence.
 pub mod channel_members;
 /// Community lifecycle and host-map persistence.
@@ -55,6 +57,9 @@ pub mod user_deletion_fences;
 pub mod user_mentions;
 #[cfg(test)]
 mod user_mentions_postgres_tests;
+
+#[cfg(test)]
+mod channel_directory_postgres_tests;
 
 #[cfg(test)]
 mod event_follow_up_postgres_tests;
