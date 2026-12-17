@@ -215,17 +215,19 @@ async fn incremental_checkpoint_survives_successive_channel_changes() {
 async fn incremental_ttl_edits_preserve_progress_without_replaying_heads() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
-    let event = f.revision_as(&f.owner, f.private, Uuid::new_v4(), "create", None);
+    let event = f.revision(Uuid::new_v4(), "create", None);
     accept(&f, &event).await;
     age_heads(&f).await;
-    let first = sync(&f, None).await;
+    // The peer reads via open visibility; a fresh membership grant would
+    // replay the head independently of the TTL edit.
+    let first = incremental(&f, &f.peer, query(), None).await;
     assert_eq!(first["changes"][0]["event"]["id"], event.id.to_hex());
     let mut checkpoint = first["checkpoint"].clone();
     for ttl in [Some(3600), None] {
         let channel = buzz_db::channel::update_channel(
             &f.pool,
             f.community,
-            f.private,
+            f.home,
             buzz_db::channel::ChannelUpdate {
                 ttl_seconds: Some(ttl),
                 ..Default::default()
@@ -235,7 +237,7 @@ async fn incremental_ttl_edits_preserve_progress_without_replaying_heads() {
         .await
         .unwrap();
         assert_eq!(channel.ttl_seconds, ttl);
-        let delta = sync(&f, Some(&checkpoint)).await;
+        let delta = incremental(&f, &f.peer, query(), Some(&checkpoint)).await;
         assert_eq!(delta["changes"], json!([]));
         assert!(delta["checkpoint"].is_string());
         checkpoint = delta["checkpoint"].clone();
