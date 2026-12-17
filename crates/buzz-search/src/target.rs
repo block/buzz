@@ -206,6 +206,116 @@ fn startup_verdict(active: Option<&IndexGeneration>) -> Result<Option<String>, S
     )))
 }
 
+/// Why a relay startup check on `idx_events_search_tsv` failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PostgresFtsStartupError {
+    /// Querying the catalog for `idx_events_search_tsv` failed.
+    #[error("Postgres FTS index status check: {0}")]
+    Read(#[from] buzz_db::DbError),
+    /// Querying the catalog took longer than the startup bound.
+    #[error(
+        "Postgres FTS index status check timed out after {}s",
+        STARTUP_READ_TIMEOUT.as_secs()
+    )]
+    ReadTimedOut,
+    /// Postgres is the only configured search backend and `idx_events_search_tsv`
+    /// is missing or invalid.
+    #[error("{0}")]
+    MissingIndex(String),
+}
+
+/// Outcome of checking `idx_events_search_tsv` against the configured search backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresFtsStartupVerdict {
+    /// Startup may proceed quietly (`retired` is true when OpenSearch serves without the FTS index).
+    Ok {
+        /// Whether `idx_events_search_tsv` is currently retired/absent.
+        retired: bool,
+    },
+    /// OpenSearch is configured, but the initial backend mode reads Postgres FTS
+    /// while `idx_events_search_tsv` is missing or invalid.
+    Warn(String),
+    /// No external search backend is configured and `idx_events_search_tsv` is
+    /// missing or invalid; refuse startup so Postgres FTS does not degrade to
+    /// unindexed sequential scans.
+    Refuse(String),
+}
+
+/// Decide whether a relay may start given OpenSearch configuration, the initial
+/// backend mode, and the live catalog status of `idx_events_search_tsv`.
+pub fn postgres_fts_startup_verdict(
+    opensearch_configured: bool,
+    startup_mode: crate::BackendSetting,
+    status: &buzz_db::partition::PostgresFtsIndexStatus,
+) -> PostgresFtsStartupVerdict {
+    if status.is_ready() {
+        return PostgresFtsStartupVerdict::Ok { retired: false };
+    }
+    let state = if status.parent_present {
+        "present but invalid or missing valid partition leaves"
+    } else {
+        "absent (retired)"
+    };
+    if !opensearch_configured {
+        return PostgresFtsStartupVerdict::Refuse(format!(
+            "Postgres FTS index {} is {state}, and no OpenSearch backend is configured. \
+             Restore it with `buzz-admin search-index restore-postgres-fts --apply` \
+             or configure BUZZ_OPENSEARCH_URL before starting the relay.",
+            buzz_db::partition::EVENTS_FTS_INDEX_NAME
+        ));
+    }
+    match startup_mode {
+        crate::BackendSetting::OpenSearch => PostgresFtsStartupVerdict::Ok { retired: true },
+        crate::BackendSetting::Postgres | crate::BackendSetting::Shadow => {
+            PostgresFtsStartupVerdict::Warn(format!(
+                "Postgres FTS index {} is {state} while BUZZ_SEARCH_BACKEND starts in {:?} mode; \
+                 Postgres message searches will fall back to sequential scans until \
+                 BUZZ_SEARCH_BACKEND=opensearch is active or `buzz-admin search-index \
+                 restore-postgres-fts --apply` is run.",
+                buzz_db::partition::EVENTS_FTS_INDEX_NAME,
+                startup_mode
+            ))
+        }
+    }
+}
+
+/// Verify at relay startup that `idx_events_search_tsv` is compatible with the
+/// configured search backend.
+///
+/// - When OpenSearch is not configured (`opensearch_configured == false`), a
+///   missing or invalid `idx_events_search_tsv` fails startup cleanly.
+/// - When OpenSearch is configured and `startup_mode == OpenSearch`, a retired
+///   `idx_events_search_tsv` is expected and starts smoothly.
+/// - When OpenSearch is configured and `startup_mode` is `Postgres` or `Shadow`,
+///   a retired `idx_events_search_tsv` logs a warning without blocking boot
+///   (e.g. while live feature flags finish delivering `opensearch`).
+pub async fn check_postgres_fts_at_startup(
+    db: &buzz_db::Db,
+    opensearch_configured: bool,
+    startup_mode: crate::BackendSetting,
+) -> Result<(), PostgresFtsStartupError> {
+    let status = tokio::time::timeout(STARTUP_READ_TIMEOUT, db.postgres_fts_index_status())
+        .await
+        .map_err(|_| PostgresFtsStartupError::ReadTimedOut)??;
+    match postgres_fts_startup_verdict(opensearch_configured, startup_mode, &status) {
+        PostgresFtsStartupVerdict::Ok { retired: true } => {
+            tracing::info!(
+                index = buzz_db::partition::EVENTS_FTS_INDEX_NAME,
+                "Postgres FTS index is retired; OpenSearch serves message search"
+            );
+            Ok(())
+        }
+        PostgresFtsStartupVerdict::Ok { retired: false } => Ok(()),
+        PostgresFtsStartupVerdict::Warn(warning) => {
+            tracing::warn!("{warning}");
+            Ok(())
+        }
+        PostgresFtsStartupVerdict::Refuse(reason) => {
+            Err(PostgresFtsStartupError::MissingIndex(reason))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use buzz_db::search_index::IndexState;
@@ -258,5 +368,66 @@ mod tests {
             .expect("and warns");
         assert!(warning.contains(&newer.index_name), "{warning}");
         assert!(warning.contains("indexing fail"), "{warning}");
+    }
+
+    #[test]
+    fn postgres_fts_startup_verdict_enforces_index_only_when_postgres_is_primary() {
+        use buzz_db::partition::PostgresFtsIndexStatus;
+
+        let ready = PostgresFtsIndexStatus {
+            schema_name: "public".into(),
+            parent_present: true,
+            parent_valid: true,
+            parent_kind: Some("partitioned".into()),
+            leaf_count: 1,
+            total_size_bytes: 16384,
+            leaves: Vec::new(),
+        };
+        let retired = PostgresFtsIndexStatus {
+            parent_present: false,
+            parent_valid: false,
+            parent_kind: None,
+            leaf_count: 0,
+            total_size_bytes: 0,
+            ..ready.clone()
+        };
+
+        // Ready index is always Ok.
+        assert_eq!(
+            postgres_fts_startup_verdict(false, crate::BackendSetting::Postgres, &ready),
+            PostgresFtsStartupVerdict::Ok { retired: false }
+        );
+        assert_eq!(
+            postgres_fts_startup_verdict(true, crate::BackendSetting::OpenSearch, &ready),
+            PostgresFtsStartupVerdict::Ok { retired: false }
+        );
+
+        // Retired index with OpenSearch active is Ok.
+        assert_eq!(
+            postgres_fts_startup_verdict(true, crate::BackendSetting::OpenSearch, &retired),
+            PostgresFtsStartupVerdict::Ok { retired: true }
+        );
+
+        // Retired index with OpenSearch configured but initial mode Postgres/Shadow warns.
+        for mode in [
+            crate::BackendSetting::Postgres,
+            crate::BackendSetting::Shadow,
+        ] {
+            match postgres_fts_startup_verdict(true, mode, &retired) {
+                PostgresFtsStartupVerdict::Warn(msg) => {
+                    assert!(msg.contains("restore-postgres-fts"), "{msg}");
+                }
+                other => panic!("expected Warn for {mode:?}, got {other:?}"),
+            }
+        }
+
+        // Retired index without OpenSearch refuses startup clearly.
+        match postgres_fts_startup_verdict(false, crate::BackendSetting::Postgres, &retired) {
+            PostgresFtsStartupVerdict::Refuse(msg) => {
+                assert!(msg.contains("restore-postgres-fts"), "{msg}");
+                assert!(msg.contains("BUZZ_OPENSEARCH_URL"), "{msg}");
+            }
+            other => panic!("expected Refuse without OpenSearch, got {other:?}"),
+        }
     }
 }

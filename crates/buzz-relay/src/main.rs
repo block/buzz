@@ -711,6 +711,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let startup_search_mode = if search_index.is_some() {
+        search_backend_getter(&feature_flags)().0
+    } else {
+        buzz_search::BackendSetting::Postgres
+    };
+    buzz_search::target::check_postgres_fts_at_startup(
+        &db,
+        search_index.is_some(),
+        startup_search_mode,
+    )
+    .await
+    .map_err(|e| {
+        error!("Postgres FTS index startup check failed: {e}");
+        anyhow::anyhow!("Postgres FTS index startup check: {e}")
+    })?;
     let search = match &search_index {
         Some(index) => SearchService::with_opensearch_switch(
             search_store,

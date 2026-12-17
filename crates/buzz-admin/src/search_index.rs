@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use buzz_db::partition::{RestorePostgresFtsOptions, RetirePostgresFtsOptions};
 use buzz_db::search_index::{IndexGeneration, IndexState};
 use buzz_search::generations::{
     self, GenerationError, PromoteOptions, RetireOptions, Retired, DEFAULT_PROMOTE_MAX_LAG,
@@ -83,6 +84,44 @@ pub enum SearchIndexCommand {
         /// retiring index.
         #[arg(long)]
         skip_drain_window: bool,
+    },
+    /// Inspect the live catalog status of `idx_events_search_tsv` on `events`.
+    PostgresFtsStatus,
+    /// Safely drop `idx_events_search_tsv` when OpenSearch is the primary
+    /// message search backend. Keeps the `events.search_tsv` column intact so
+    /// `events` is never rewritten under a write-blocking lock.
+    RetirePostgresFts {
+        /// Inspect preconditions and index sizes without dropping anything (default unless `--apply`).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Execute the bounded-lock drop of `idx_events_search_tsv`.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Bypass the OpenSearch active-generation and backfill-complete precondition.
+        #[arg(long)]
+        skip_opensearch_check: bool,
+        /// Bounded `lock_timeout` in seconds (1..=30).
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=30))]
+        lock_timeout_secs: u64,
+        /// Bounded `statement_timeout` in seconds (1..=300).
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
+        statement_timeout_secs: u64,
+    },
+    /// Rebuild `idx_events_search_tsv` online across `events` partitions using
+    /// `ON ONLY` + per-partition `CREATE INDEX CONCURRENTLY` + `ATTACH PARTITION`.
+    RestorePostgresFts {
+        /// Inspect missing partition indexes without building anything (default unless `--apply`).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Build missing leaf indexes concurrently and attach them to `idx_events_search_tsv`.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Bounded `lock_timeout` in seconds (1..=30) for `ON ONLY` and `ATTACH PARTITION`.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=30))]
+        lock_timeout_secs: u64,
+        /// Bounded `statement_timeout` in seconds (1..=3600) for per-partition concurrent builds.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        statement_timeout_secs: u64,
     },
 }
 
@@ -210,6 +249,62 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
                         })
                     }),
             )
+        }
+        SearchIndexCommand::PostgresFtsStatus => {
+            let status = db.postgres_fts_index_status().await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "ready": status.is_ready(),
+                    "status": status,
+                }))?
+            );
+            Ok(0)
+        }
+        SearchIndexCommand::RetirePostgresFts {
+            dry_run: _,
+            apply,
+            skip_opensearch_check,
+            lock_timeout_secs,
+            statement_timeout_secs,
+        } => {
+            let opts = RetirePostgresFtsOptions {
+                dry_run: !apply,
+                skip_opensearch_check,
+                lock_timeout_secs,
+                statement_timeout_secs,
+            };
+            let report = db.retire_postgres_fts_index(opts).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "report": report,
+                }))?
+            );
+            Ok(0)
+        }
+        SearchIndexCommand::RestorePostgresFts {
+            dry_run: _,
+            apply,
+            lock_timeout_secs,
+            statement_timeout_secs,
+        } => {
+            let opts = RestorePostgresFtsOptions {
+                dry_run: !apply,
+                lock_timeout_secs,
+                statement_timeout_secs,
+            };
+            let report = db.restore_postgres_fts_index(opts).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "report": report,
+                }))?
+            );
+            Ok(0)
         }
     }
 }
@@ -345,5 +440,83 @@ mod tests {
         .expect_err("error must propagate");
 
         assert!(err.to_string().contains("db unavailable"));
+    }
+
+    #[test]
+    fn parses_postgres_fts_lifecycle_subcommands() {
+        use clap::Parser;
+
+        let cli = crate::Cli::try_parse_from([
+            "buzz-admin",
+            "search-index",
+            "retire-postgres-fts",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Command::SearchIndex {
+                command: SearchIndexCommand::RetirePostgresFts {
+                    dry_run: true,
+                    apply: false,
+                    skip_opensearch_check: false,
+                    lock_timeout_secs: 2,
+                    statement_timeout_secs: 30,
+                }
+            }
+        ));
+
+        let cli = crate::Cli::try_parse_from([
+            "buzz-admin",
+            "search-index",
+            "retire-postgres-fts",
+            "--apply",
+            "--skip-opensearch-check",
+            "--lock-timeout-secs",
+            "5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Command::SearchIndex {
+                command: SearchIndexCommand::RetirePostgresFts {
+                    apply: true,
+                    skip_opensearch_check: true,
+                    lock_timeout_secs: 5,
+                    ..
+                }
+            }
+        ));
+
+        let cli = crate::Cli::try_parse_from([
+            "buzz-admin",
+            "search-index",
+            "restore-postgres-fts",
+            "--apply",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Command::SearchIndex {
+                command: SearchIndexCommand::RestorePostgresFts { apply: true, .. }
+            }
+        ));
+
+        assert!(crate::Cli::try_parse_from([
+            "buzz-admin",
+            "search-index",
+            "retire-postgres-fts",
+            "--dry-run",
+            "--apply",
+        ])
+        .is_err());
+        assert!(crate::Cli::try_parse_from([
+            "buzz-admin",
+            "search-index",
+            "restore-postgres-fts",
+            "--dry-run",
+            "--apply",
+        ])
+        .is_err());
     }
 }

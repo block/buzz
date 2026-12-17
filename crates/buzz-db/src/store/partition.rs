@@ -11,16 +11,30 @@ use sqlx::{PgConnection, PgPool, Row};
 use crate::error::{DbError, Result};
 use crate::Db;
 
+mod fts_index;
 mod gin_pending_lists;
+mod gin_tuning;
 mod maintenance;
+
+pub use fts_index::{
+    PostgresFtsIndexLeaf, PostgresFtsIndexStatus, RestorePostgresFtsLeafReport,
+    RestorePostgresFtsOptions, RestorePostgresFtsReport, RetirePostgresFtsOptions,
+    RetirePostgresFtsReport, EVENTS_FTS_INDEX_NAME,
+};
 
 pub use gin_pending_lists::{
     GinPendingListCleanIndex, GinPendingListCleanOptions, GinPendingListCleanReport,
 };
 
+pub use gin_tuning::{
+    GinIndexTuneLeaf, GinIndexTuneOptions, GinIndexTuneReport, GinIndexTuning,
+    DEFAULT_RECOMMENDED_GIN_PENDING_LIST_LIMIT_KB, EVENTS_TAGS_GIN_INDEX_NAME,
+    MAX_GIN_PENDING_LIST_LIMIT_KB, MIN_GIN_PENDING_LIST_LIMIT_KB,
+};
+
 pub use maintenance::{
-    maintain_partitions, PartitionMaintenanceOutcome, PartitionMaintenancePolicy,
-    PARTITION_MANAGER_MONTHS_AHEAD,
+    maintain_partitions, maintain_partitions_with_gin_tuning, PartitionMaintenanceOutcome,
+    PartitionMaintenancePolicy, PARTITION_MANAGER_MONTHS_AHEAD,
 };
 
 /// Tables that may be partition-managed. The allowlist prevents DDL injection.
@@ -619,6 +633,18 @@ impl Db {
         policy: PartitionMaintenancePolicy,
     ) -> Result<PartitionAudit> {
         maintain_partitions(&self.pool, months_ahead, policy).await
+    }
+
+    /// Issues bounded partition DDL and applies explicit GIN storage-parameter
+    /// tuning to newly created `idx_events_tags_gin` partition leaves.
+    #[datastore_span(name = "maintain_partitions_with_gin_tuning", system = "postgresql")]
+    pub async fn maintain_partitions_with_gin_tuning(
+        &self,
+        months_ahead: u32,
+        policy: PartitionMaintenancePolicy,
+        gin_tags_tuning: Option<GinIndexTuning>,
+    ) -> Result<PartitionAudit> {
+        maintain_partitions_with_gin_tuning(&self.pool, months_ahead, policy, gin_tags_tuning).await
     }
 }
 
