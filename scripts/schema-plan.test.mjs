@@ -256,8 +256,10 @@ test("a NOT NULL column with no default fails, though the scratch table is empty
   const got = review(report([tableFile("channels", [notNull])]));
   assert.deepEqual(got.errors.map((e) => e.title), ["Rule 5: breaks the running release"]);
   const errorsFor = (sql) => review(report([tableFile("channels", [{ ...notNull, sql }])])).errors.map((e) => e.title);
-  // Neither fills existing rows, though each spells DEFAULT.
+  // Spelling DEFAULT, or "default" as a collation, does not fill rows; only a non-NULL default does.
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT NULL"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT ( NULL )"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT (0)"), []);
   assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN a text COLLATE "default" NOT NULL'), ["Rule 5: breaks the running release"]);
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a text DEFAULT 'NULL' NOT NULL"), []);
   assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL"), []);

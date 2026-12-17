@@ -253,10 +253,12 @@ function renames(statement) {
 // addsNotNullWithoutDefault spots an ADD COLUMN that PostgreSQL refuses on a
 // table with rows. pg-sprite refuses it only when the live table has rows,
 // and the scratch tables it plans against have none. A generated, identity
-// or serial column fills every row, so it is left out; `DEFAULT NULL` fills
-// nothing, so it is not. Quoted names and strings are blanked first, so
-// `COLLATE "default"` is not read as a default. Known gap: a column whose
-// type is a NOT NULL domain never spells NOT NULL, so it passes. This reads
+// or serial column fills every row, so it is left out; `DEFAULT NULL` and
+// `DEFAULT (NULL)` fill nothing, so they are not. Quoted names and strings
+// are blanked first, so `COLLATE "default"` is not read as a default. Known
+// gaps: a default expression that only evaluates to NULL, such as
+// `CAST(NULL AS int)`, and a column whose type is a NOT NULL domain, which
+// never spells NOT NULL, both pass. This reads
 // the SQL until a pg-sprite release carries `diff --assume-tables-hold-rows`
 // (block/pg-sprite#862), which refuses all of these from the catalog.
 function addsNotNullWithoutDefault(statement) {
@@ -265,7 +267,7 @@ function addsNotNullWithoutDefault(statement) {
   }
   const sql = (statement.sql ?? "").replace(/"(?:[^"]|"")*"/g, '""').replace(/'(?:[^']|'')*'/g, "''");
   const notNull = /\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b/i.test(sql);
-  const fills = /\bDEFAULT\s+(?!NULL\b)|\bGENERATED\b|\b(?:small|big)?serial\b/i.test(sql);
+  const fills = /\bDEFAULT\s+(?![(\s]*NULL\b)|\bGENERATED\b|\b(?:small|big)?serial\b/i.test(sql);
   return notNull && !fills;
 }
 
