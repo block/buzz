@@ -257,11 +257,6 @@ pub async fn handle_count(
             if authorized_requested.is_empty() {
                 continue;
             }
-            // Preserve the original explicit multi-channel shape even when
-            // authorization narrows it to one channel. The helper must write
-            // that intersection into `channel_ids`; synthesizing `Some(A)` here
-            // would leave a query built from multi-#h completely unscoped.
-            let ch_id = (requested_channels.len() == 1).then_some(authorized_requested[0]);
             // Channel is accessible — count with pushability check.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
@@ -271,6 +266,17 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
+            // Preserve the original explicit multi-channel shape even when
+            // authorization narrows it to one channel. The helper must write
+            // that intersection into `channel_ids`; synthesizing `Some(A)` here
+            // would leave a query built from multi-#h completely unscoped. The
+            // single-channel shortcut is the query's own: the builder names a
+            // channel only for a filter with exactly one `#h` value. The
+            // normalized request set is not that: `#h` values that parse to the
+            // same channel, or one channel and a malformed value, are one
+            // requested channel in a query the builder saw as several values,
+            // and a shortcut taken from the set leaves such a query unscoped.
+            let ch_id = query.channel_id;
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
