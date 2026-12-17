@@ -465,6 +465,22 @@ pub struct Config {
     /// Whether NIP-PL push discovery, lease acceptance, enqueueing, matching, and delivery
     /// are enabled for this deployment. Defaults to false.
     pub push_enabled: bool,
+    /// Whether push skips a message in a conversation or thread the lease
+    /// author muted (or unfollowed) through `/buzz/v1`, including a muted
+    /// conversation's threads they neither follow nor took part in within the
+    /// last 30 days, unless it tags them. Dark by default, and on only while
+    /// `buzz_v1_enabled` too: it reads state only `/buzz/v1` writes, including
+    /// the took-part times only its activity writer records.
+    pub push_v1_mutes_enabled: bool,
+    /// Whether the push matcher skips a message with the signed
+    /// `["audience","agents"]` tag, unless it tags the lease author. Off by
+    /// default.
+    pub push_skip_agents_only_enabled: bool,
+    /// Whether NIP-11 lists `buzz-push-lease-v2`, offering lease plaintext
+    /// v2 (`skip_aware`). Every relay of this build accepts v2; the operator
+    /// turns this on once every relay node behind the origin does. Off by
+    /// default.
+    pub push_lease_v2_advertised: bool,
     /// Descriptor key identifier accepted in kind:30350 `exec` tags.
     pub push_executor_key_id: String,
     /// Exact HTTP(S) gateway endpoint used to sign and submit APNs delivery capabilities.
@@ -725,6 +741,16 @@ pub fn load_env() -> Result<std::sync::Arc<crate::settings::registry::EnvSnapsho
         warn!("{warning}");
     }
     Ok(std::sync::Arc::new(env))
+}
+
+/// `BUZZ_PUSH_V1_MUTES_ENABLED` takes effect only with `BUZZ_V1_ENABLED`:
+/// without it the activity writer records no took-part times, so the threads
+/// a person replies in inside a muted conversation would go quiet.
+fn v1_mutes_enabled(requested: bool, buzz_v1_enabled: bool) -> bool {
+    if requested && !buzz_v1_enabled {
+        tracing::warn!("BUZZ_PUSH_V1_MUTES_ENABLED is ignored while BUZZ_V1_ENABLED is off");
+    }
+    requested && buzz_v1_enabled
 }
 
 impl Config {
@@ -1200,6 +1226,14 @@ impl Config {
             git_max_concurrent_ops,
             git_hook_hmac_secret,
             push_enabled,
+            push_v1_mutes_enabled: v1_mutes_enabled(
+                env.get(&settings::PUSH_V1_MUTES_ENABLED).map_err(get)?,
+                buzz_v1_enabled,
+            ),
+            push_skip_agents_only_enabled: env
+                .get(&settings::PUSH_SKIP_AGENTS_ONLY_ENABLED)
+                .map_err(get)?,
+            push_lease_v2_advertised: env.get(&settings::PUSH_LEASE_V2_ADVERTISED).map_err(get)?,
             push_executor_key_id,
             push_gateway_delivery_url,
             push_gateway_timeout,
@@ -2220,6 +2254,29 @@ mod tests {
         .admin
         .expect("admin surface is configured");
         assert!(matches!(admin.auth, crate::config::AdminAuth::Nip98));
+    }
+
+    /// Push mutes need `/buzz/v1` on as well. Mutation: read the mutes
+    /// setting alone → RED.
+    #[test]
+    fn push_v1_mutes_take_effect_only_with_buzz_v1() {
+        let _guards = env_guards();
+        const KEYS: [&str; 2] = ["BUZZ_V1_ENABLED", "BUZZ_PUSH_V1_MUTES_ENABLED"];
+        let previous = KEYS.map(std::env::var_os);
+        let mut effective = Vec::new();
+        for (v1, mutes) in [(false, true), (true, true), (true, false)] {
+            std::env::set_var("BUZZ_V1_ENABLED", v1.to_string());
+            std::env::set_var("BUZZ_PUSH_V1_MUTES_ENABLED", mutes.to_string());
+            effective.push(Config::from_env().map(|config| config.push_v1_mutes_enabled));
+        }
+        for (key, value) in KEYS.into_iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let effective: Vec<bool> = effective.into_iter().map(|r| r.expect("config")).collect();
+        assert_eq!(effective, [false, true, false]);
     }
 
     #[test]

@@ -100,7 +100,8 @@ async fn discovery_preserves_claim_eligibility_and_recovers_expired_workers() {
                 community,
                 id,
                 wake.claim_id,
-                Utc::now() - chrono::Duration::seconds(1)
+                Utc::now() - chrono::Duration::seconds(1),
+                WakeRetry::Transport
             )
             .await
             .unwrap());
@@ -281,11 +282,16 @@ async fn concurrent_discovery_preserves_exclusive_claims_and_recovery_fencing() 
     assert!(!complete_wake(&pool, community, old.id, old.claim_id)
         .await
         .unwrap());
-    assert!(
-        !retry_wake(&pool, community, old.id, old.claim_id, Utc::now())
-            .await
-            .unwrap()
-    );
+    assert!(!retry_wake(
+        &pool,
+        community,
+        old.id,
+        old.claim_id,
+        Utc::now(),
+        WakeRetry::Transport
+    )
+    .await
+    .unwrap());
     assert!(!fail_wake(&pool, community, old.id, old.claim_id)
         .await
         .unwrap());
@@ -294,6 +300,98 @@ async fn concurrent_discovery_preserves_exclusive_claims_and_recovery_fencing() 
             .await
             .unwrap()
     );
+}
+
+/// A wake whose worker's claim alone ran out (the worker took too long) is
+/// still owed: send-time revalidation says so instead of suppressing it, the
+/// worker leaves it, and the next claim takes it under the same id. The
+/// checks that make a wake unsendable still fail it for good once its claim
+/// has run out too: a replaced lease generation, an expired wake and a
+/// revoked lease. Mutations: put the claim check back in the query's filter
+/// → RED (the expired claim is suppressed); report a claim that ran out
+/// before the other checks → RED (the dead wakes read as reclaimable).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn migration_schema_expired_claim_stays_reclaimable_but_dead_wakes_still_fail() {
+    let pool = PgPool::connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    crate::migration::run_migrations(&pool).await.unwrap();
+    let cases = [
+        ("claim ran out", None),
+        (
+            "lease replaced",
+            Some("UPDATE push_leases SET generation = generation + 1 WHERE community_id = $1"),
+        ),
+        (
+            "wake expired",
+            Some(
+                "UPDATE push_wake_outbox SET expires_at = EXTRACT(EPOCH FROM now())::bigint \
+                 WHERE community_id = $1",
+            ),
+        ),
+        ("lease revoked", None),
+    ];
+    let mut outcomes = Vec::new();
+    for (label, breaks) in cases {
+        let (outcome, reclaimable) =
+            expired_claim_outcome(&pool, breaks, label == "lease revoked").await;
+        outcomes.push((label, outcome, reclaimable));
+    }
+    use RevalidateWakeOutcome::{ClaimExpired, Suppressed};
+    assert_eq!(
+        outcomes,
+        [
+            ("claim ran out", ClaimExpired, true),
+            ("lease replaced", Suppressed, false),
+            ("wake expired", Suppressed, false),
+            ("lease revoked", Suppressed, false),
+        ],
+        "(case, send-time outcome, whether the next claim takes it)"
+    );
+}
+
+/// A claimed wake whose claim has run out, after `breaks` (if any) runs on
+/// its community: what send-time revalidation says, and whether the next
+/// claim takes it.
+async fn expired_claim_outcome(
+    pool: &PgPool,
+    breaks: Option<&'static str>,
+    revoke: bool,
+) -> (RevalidateWakeOutcome, bool) {
+    let community = make_community(pool).await;
+    activate(pool, community, &[51; 32], "install", &[52; 32], 1).await;
+    let id = enqueue_one(pool, community, &[51; 32], &[53; 32], 1).await;
+    let until = Utc::now() + chrono::Duration::seconds(30);
+    let claim = claim_due_wakes(pool, community, 16, until).await.unwrap();
+    let expire = "UPDATE push_wake_outbox SET lease_until = now() - interval '1 second' \
+                  WHERE community_id = $1";
+    for statement in std::iter::once(expire).chain(breaks) {
+        sqlx::query(statement)
+            .bind(community.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    if revoke {
+        assert_eq!(
+            revoke_lease(
+                pool,
+                community,
+                &[51; 32],
+                "install",
+                super::postgres_tests::version(2, 20, 2)
+            )
+            .await
+            .unwrap(),
+            ReplaceLeaseOutcome::Accepted
+        );
+    }
+    let outcome = revalidate_wake_for_send(pool, community, id, claim[0].claim_id)
+        .await
+        .unwrap();
+    let reclaimed = claim_due_wakes(pool, community, 16, until).await.unwrap();
+    (outcome, reclaimed.iter().map(|wake| wake.id).eq([id]))
 }
 
 /// Mirrors the operator listener's admission tests: a ban on the author or

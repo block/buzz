@@ -1,6 +1,9 @@
 //! Durable NIP-PL event matcher and gateway delivery worker.
 
-use buzz_db::Scope;
+use buzz_db::{
+    push::{WakeCheck, WakeRetry},
+    Scope,
+};
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -23,6 +26,9 @@ use crate::{
     nip98::nip98_header,
     state::AppState,
 };
+
+mod suppression;
+use suppression::{final_wake_check, match_batch, send_suppression_applies, JobMatch};
 
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
 // until expiry. Dropping HTTP cannot recall requests already accepted by the
@@ -129,13 +135,72 @@ async fn matcher_loop(state: &AppState) {
 
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, the
-/// batch's named-only channels (system channels and any type added later), and
-/// its listed channels, where a mention reaches a non-member.
+/// batch's named-only channels (system channels and any type added later), its
+/// listed channels, where a mention reaches a non-member, the lease
+/// authors' `/buzz/v1` mutes and awake threads (empty unless
+/// `push_v1_mutes_enabled`; `None` until [`match_batch`] loads them for the
+/// leases whose filters matched, and when that load fails), whether
+/// agents-only messages are skipped (`push_skip_agents_only_enabled`), and
+/// the skip-aware leases' installations by author, the only leases either
+/// skip applies to.
+#[cfg_attr(test, derive(Default))]
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
+    read_state: Option<buzz_db::push::PushReadState>,
+    skip_agents_only: bool,
+    skip_aware: SkipAwareLeases,
+}
+
+/// The skip-aware leases' installation ids, by lease author.
+type SkipAwareLeases = std::collections::HashMap<Vec<u8>, std::collections::HashSet<String>>;
+
+/// The installations of `leases` that are skip-aware (NIP-PL `skip_aware`).
+fn skip_aware_leases(leases: &[buzz_db::push::MatchLease]) -> SkipAwareLeases {
+    let mut aware = SkipAwareLeases::new();
+    for lease in leases.iter().filter(|lease| lease.skip_aware) {
+        aware
+            .entry(lease.author.clone())
+            .or_default()
+            .insert(lease.installation_id.clone());
+    }
+    aware
+}
+
+/// What one job's match means for its batch: the metric result, the wakes to
+/// queue (the flush then settles the job), and whether the job goes back for
+/// another try. A failed match retries; a deferred verdict retries even after
+/// its other wakes are queued, so the reader it skipped is decided once their
+/// read state loads (see [`Settled::settle`] for how repeats are absorbed).
+#[derive(Debug)]
+struct JobOutcome {
+    result: &'static str,
+    wakes: Vec<buzz_db::push::WakeRequest>,
+    again: bool,
+}
+
+impl JobOutcome {
+    fn of(matched: anyhow::Result<JobMatch>) -> Self {
+        let Ok(JobMatch { wakes, deferred }) = matched else {
+            return Self {
+                result: "error",
+                wakes: Vec::new(),
+                again: true,
+            };
+        };
+        let result = match (wakes.is_empty(), deferred) {
+            (false, _) => "matched",
+            (true, true) => "deferred",
+            (true, false) => "unmatched",
+        };
+        Self {
+            result,
+            wakes,
+            again: deferred,
+        }
+    }
 }
 
 async fn load_match_context(
@@ -177,17 +242,26 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
+    let either_skip_on =
+        state.config.push_v1_mutes_enabled || state.config.push_skip_agents_only_enabled;
     Ok(MatchContext {
+        skip_aware: if either_skip_on {
+            skip_aware_leases(&leases)
+        } else {
+            SkipAwareLeases::new()
+        },
         leases,
         memberships,
         named_only,
         listed,
+        read_state: (!state.config.push_v1_mutes_enabled).then(Default::default),
+        skip_agents_only: state.config.push_skip_agents_only_enabled,
     })
 }
 
 async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
     let community = batch.community;
-    let context = match load_match_context(state, &batch).await {
+    let mut context = match load_match_context(state, &batch).await {
         Ok(context) => context,
         Err(e) => {
             // Shared context failed to load, so no job was evaluated: release
@@ -216,13 +290,13 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             return;
         }
     };
-    let mut completed = Vec::new();
-    let mut retry = Vec::new();
+    let mut settled = Settled::default();
     // Jobs whose wakes are pending the set-wise enqueue below: their
     // completion is decided by the flush, not by match evaluation.
     let mut pending = Vec::new();
     let mut wakes: Vec<buzz_db::push::WakeRequest> = Vec::new();
-    for job in &batch.jobs {
+    let results = match_batch(state, &batch, &mut context).await;
+    for (job, matched) in batch.jobs.iter().zip(results) {
         let match_queue_seconds = Utc::now()
             .signed_duration_since(job.event.received_at)
             .num_milliseconds()
@@ -230,28 +304,16 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             / 1_000.0;
         metrics::histogram!("buzz_push_match_queue_seconds").record(match_queue_seconds);
         let event_id = job.event.event.id.as_bytes().to_vec();
-        match match_job(job, &context) {
-            Ok(job_wakes) if job_wakes.is_empty() => {
-                metrics::counter!("buzz_push_match_jobs_total", "result" => "unmatched")
-                    .increment(1);
-                completed.push(event_id);
-            }
-            Ok(job_wakes) => {
-                metrics::counter!("buzz_push_match_jobs_total", "result" => "matched").increment(1);
-                pending.push((event_id, job.attempt));
-                wakes.extend(job_wakes);
-            }
-            Err(e) => {
-                metrics::counter!("buzz_push_match_jobs_total", "result" => "error").increment(1);
-                warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
-                if job.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS {
-                    // A poison event/lease must not retry forever or pin
-                    // delivered outbox retention through the rematch guard.
-                    completed.push(event_id);
-                } else {
-                    retry.push(event_id);
-                }
-            }
+        let matched = matched.inspect_err(|e| {
+            warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
+        });
+        let outcome = JobOutcome::of(matched);
+        metrics::counter!("buzz_push_match_jobs_total", "result" => outcome.result).increment(1);
+        if outcome.wakes.is_empty() {
+            settled.settle(event_id, job.attempt, outcome.again);
+        } else {
+            pending.push((event_id, job.attempt, outcome.again));
+            wakes.extend(outcome.wakes);
         }
     }
     // One transaction for every wake in the batch (T2b). InactiveLease and
@@ -272,23 +334,25 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
                 };
                 metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
             }
-            completed.extend(pending.into_iter().map(|(event_id, _)| event_id));
+            for (event_id, attempt, deferred) in pending {
+                settled.settle(event_id, attempt, deferred);
+            }
         }
         Err(e) => {
             metrics::counter!("buzz_push_wake_enqueue_errors_total").increment(1);
             warn!(%community, "push wake batch enqueue failed: {e}");
-            for (event_id, attempt) in pending {
-                if attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS {
-                    completed.push(event_id);
-                } else {
-                    retry.push(event_id);
-                }
+            for (event_id, attempt, _) in pending {
+                settled.settle(event_id, attempt, true);
             }
         }
     }
     if let Err(e) = state
         .db
-        .complete_push_match_batch(Scope::Community(community), batch.claim_id, &completed)
+        .complete_push_match_batch(
+            Scope::Community(community),
+            batch.claim_id,
+            &settled.completed,
+        )
         .await
     {
         warn!(%community, "push match batch completion failed: {e}");
@@ -298,7 +362,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         .retry_push_match_batch(
             Scope::Community(community),
             batch.claim_id,
-            &retry,
+            &settled.retry,
             Utc::now() + TimeDelta::seconds(2),
         )
         .await
@@ -307,8 +371,33 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     }
 }
 
-/// Pure match evaluation: no DB access. Returns the wake requests this job
-/// owes, which the caller flushes set-wise for the whole batch.
+/// The batch's jobs by where they go once settled: done, or back for
+/// another try.
+#[derive(Debug, Default)]
+struct Settled {
+    completed: Vec<Vec<u8>>,
+    retry: Vec<Vec<u8>>,
+}
+
+impl Settled {
+    /// Where a job goes once its wakes, if any, are queued: back for another
+    /// try when `again` (its match failed, was deferred, or its enqueue
+    /// failed) and attempts remain, otherwise done. A poison event or lease
+    /// must not retry forever or pin delivered outbox retention through the
+    /// rematch guard. A retried job's already-queued wakes are absorbed by the
+    /// outbox key `(community, endpoint, event)`, so a repeat reaches a phone
+    /// only if its push endpoint changed between tries.
+    fn settle(&mut self, event_id: Vec<u8>, attempt: i32, again: bool) {
+        if again && attempt < buzz_db::push::MAX_MATCH_ATTEMPTS {
+            self.retry.push(event_id);
+        } else {
+            self.completed.push(event_id);
+        }
+    }
+}
+
+/// The wake each lease whose filters match this job would get, before its
+/// author's own state is consulted. Pure: no DB access.
 fn match_job(
     job: &buzz_db::push::BatchedMatch,
     context: &MatchContext,
@@ -334,14 +423,14 @@ fn match_job(
                 continue;
             }
         }
-        let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
+        let Some(subscriptions) = readable_subscriptions(lease) else {
+            continue;
+        };
         let mut class: Option<&str> = None;
-        for sub in &subscriptions {
-            let filter: Filter =
-                serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
-            if !push_filter_authorized_for_event(&filter, &job.event.event, &author_hex)
-                || !push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
-                || !filters_match(std::slice::from_ref(&filter), &job.event)
+        for (sub, filter) in &subscriptions {
+            if !push_filter_authorized_for_event(filter, &job.event.event, &author_hex)
+                || !push_filter_reads_channel(filter, job.event.channel_id, &context.named_only)
+                || !filters_match(std::slice::from_ref(filter), &job.event)
             {
                 continue;
             }
@@ -403,6 +492,37 @@ fn mentioned_readers(event: &nostr::Event) -> HashSet<&str> {
         .collect()
 }
 
+/// A lease's subscriptions with their parsed filters, or `None` when this
+/// relay cannot read them (for example a field only a newer relay knows,
+/// during a rolling deploy or after a rollback). Skipping the lease costs only
+/// its own author's wake; failing the job would cost every reader of the
+/// message theirs.
+fn readable_subscriptions(
+    lease: &buzz_db::push::MatchLease,
+) -> Option<Vec<(Subscription, Filter)>> {
+    let parsed = serde_json::from_value::<Vec<Subscription>>(lease.subscriptions.clone()).and_then(
+        |subscriptions| {
+            subscriptions
+                .into_iter()
+                .map(|sub| {
+                    let filter =
+                        serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
+                    Ok((sub, filter))
+                })
+                .collect()
+        },
+    );
+    match parsed {
+        Ok(subscriptions) => Some(subscriptions),
+        Err(error) => {
+            // Per lease per message, so debug: the counter is the signal.
+            debug!(installation = %lease.installation_id, %error, "push lease unreadable; skipped");
+            metrics::counter!("buzz_push_lease_unreadable_total").increment(1);
+            None
+        }
+    }
+}
+
 /// Whether `event` mentions `reader_hex`, by the same rule as matching.
 fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
     mentioned_readers(event).contains(reader_hex)
@@ -429,7 +549,7 @@ fn push_filter_reads_channel(
 
 /// Send-time authorization for every wake class: the lease author still
 /// passes the connection gate, and a channel wake still passes the channel
-/// rule.
+/// rule. Suppression runs separately after authorization.
 async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
@@ -446,40 +566,51 @@ async fn wake_authorized(
     {
         return Ok(false);
     }
-    match wake.channel_id {
-        Some(channel) => channel_authorizes_wake(state, wake, channel).await,
-        None => Ok(true),
-    }
+    let Some(channel) = wake.channel_id else {
+        return Ok(true);
+    };
+    channel_wake_authorized(state, wake, channel).await
 }
 
-/// Send-time counterpart of the matcher's channel rule: the lease author is a
-/// member, or the event mentions them and the channel is still listed.
-async fn channel_authorizes_wake(
+/// Membership permits a channel wake. A nonmember needs a direct
+/// mention in a channel that is still listed.
+async fn channel_wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
     channel: uuid::Uuid,
 ) -> buzz_db::Result<bool> {
-    if state
+    let member = state
         .db
         .is_member(Scope::Channel(wake.community, channel), &wake.author)
-        .await?
-    {
+        .await?;
+    if member {
         return Ok(true);
     }
-    if state
-        .db
-        .listed_channels_among(Scope::Channels(wake.community, [channel].to_vec()))
-        .await?
-        .is_empty()
-    {
+    if !channel_is_listed(state, wake.community, channel).await? {
         return Ok(false);
     }
-    let author_hex = hex::encode(&wake.author);
-    Ok(state
+    let reader = hex::encode(&wake.author);
+    if let Some(event) = &wake.source {
+        return Ok(mentions_reader(event, &reader));
+    }
+    let stored = state
         .db
         .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
+        .await?;
+    Ok(stored.is_some_and(|stored| mentions_reader(&stored.event, &reader)))
+}
+
+/// Whether `channel` is still listed, so a mention there reaches a nonmember.
+async fn channel_is_listed(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    channel: uuid::Uuid,
+) -> buzz_db::Result<bool> {
+    Ok(!state
+        .db
+        .listed_channels_among(Scope::Channels(community, [channel].to_vec()))
         .await?
-        .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
+        .is_empty())
 }
 
 /// Match-time counterpart of REQ's filter-level `#p` authorization gate.
@@ -582,33 +713,8 @@ async fn deliver_one(
     http: &reqwest::Client,
     claimed: buzz_db::push::ClaimedWake,
 ) {
-    let outcome = match state
-        .db
-        .revalidate_push_wake(
-            Scope::Community(claimed.community),
-            claimed.id,
-            claimed.claim_id,
-        )
-        .await
-    {
-        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
-        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(claimed.community),
-                    claimed.id,
-                    claimed.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
-        Err(e) => {
-            warn!(wake=%claimed.id, "push revalidation failed: {e}");
-            record_delivery("worker_error");
-            return;
-        }
+    let Some(outcome) = prepare_delivery(state, &claimed).await else {
+        return;
     };
     if outcome.attempt == 1 {
         let wake_queue_seconds = Utc::now()
@@ -618,65 +724,6 @@ async fn deliver_one(
             / 1_000.0;
         metrics::histogram!("buzz_push_wake_queue_seconds").record(wake_queue_seconds);
     }
-    match wake_authorized(state, &outcome).await {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
-        Err(e) => {
-            warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
-            let _ = state
-                .db
-                .retry_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                    Utc::now() + TimeDelta::seconds(2),
-                )
-                .await;
-            record_delivery("retry");
-            return;
-        }
-    }
-    // Membership I/O above can race lease replacement. Re-run the generation
-    // fence as the final database operation before transport.
-    let outcome = match state
-        .db
-        .revalidate_push_wake(
-            Scope::Community(outcome.community),
-            outcome.id,
-            outcome.claim_id,
-        )
-        .await
-    {
-        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
-        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
-        Err(e) => {
-            warn!(wake=%outcome.id, "final push revalidation failed: {e}");
-            record_delivery("worker_error");
-            return;
-        }
-    };
     let serving_write = match buzz_deletion::acquire_serving_write(
         &state.db,
         outcome.community,
@@ -842,6 +889,101 @@ async fn deliver_one(
     }
 }
 
+async fn prepare_delivery(
+    state: &AppState,
+    claimed: &buzz_db::push::ClaimedWake,
+) -> Option<Box<buzz_db::push::ClaimedWake>> {
+    let check = if claimed.channel_id.is_some() && send_suppression_applies(state, claimed) {
+        WakeCheck::Inspect
+    } else {
+        WakeCheck::Plain
+    };
+    let outcome = revalidated(state, claimed, check).await?;
+    match wake_authorized(state, &outcome).await {
+        Ok(true) => {}
+        Ok(false) => {
+            suppress(state, &outcome).await;
+            return None;
+        }
+        Err(e) => {
+            warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
+            let _ = state
+                .db
+                .retry_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                    Utc::now() + TimeDelta::seconds(2),
+                    WakeRetry::Deferred,
+                )
+                .await;
+            record_delivery("retry");
+            return None;
+        }
+    }
+    // Membership I/O above can race lease replacement. Re-run the generation
+    // fence as the final database operation before transport.
+    let Some(check) = final_wake_check(state, &outcome) else {
+        suppress(state, &outcome).await;
+        return None;
+    };
+    revalidated(state, &outcome, check).await
+}
+
+async fn suppress(state: &AppState, wake: &buzz_db::push::ClaimedWake) {
+    if let Err(error) = state
+        .db
+        .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+        .await
+    {
+        warn!(wake=%wake.id, %error, "failed to retire suppressed wake");
+    }
+    record_delivery("suppressed");
+}
+
+/// The claimed wake as it stands now, when it may still be sent. A wake that
+/// can never be sent is failed; one whose claim alone ran out (the worker
+/// took too long) is left for the next claim, since failing it would drop a
+/// wake still owed; on an error it stays claimed until its claim runs out.
+async fn revalidated(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    check: WakeCheck,
+) -> Option<Box<buzz_db::push::ClaimedWake>> {
+    let validate = |mode| {
+        state.db.revalidate_push_wake(
+            Scope::Community(wake.community),
+            wake.id,
+            wake.claim_id,
+            mode,
+        )
+    };
+    let mut checked = validate(check).await;
+    if let (WakeCheck::Mutes, Err(error)) = (check, &checked) {
+        // Mutes are best effort. Never reuse a previous authorization or
+        // drop the event, generation, deadline or claim fences on failure.
+        warn!(wake=%wake.id, %error, "retrying final push check without mute state");
+        metrics::counter!("buzz_push_read_state_errors_total").increment(1);
+        checked = validate(WakeCheck::Plain).await;
+    }
+    match checked {
+        Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => Some(wake),
+        Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired) => {
+            record_delivery("claim_expired");
+            None
+        }
+        Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
+            suppress(state, wake).await;
+            None
+        }
+        Err(e) => {
+            warn!(wake=%wake.id, "push revalidation failed: {e}");
+            record_delivery("worker_error");
+            None
+        }
+    }
+}
+
 fn delivery_body(
     endpoint_grant: &str,
     request_id: uuid::Uuid,
@@ -900,6 +1042,7 @@ async fn retry_or_fail(
                 wake.id,
                 wake.claim_id,
                 Utc::now() + TimeDelta::seconds(secs),
+                WakeRetry::Transport,
             )
             .await;
         "retry"
@@ -973,6 +1116,7 @@ mod tests {
                 installation_id: "phone".into(),
                 generation: 1,
                 subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
+                skip_aware: false,
                 expires_at: Utc::now().timestamp() + 3600,
             }],
             memberships: [legacy, system, future]
@@ -984,6 +1128,9 @@ mod tests {
                 (future, "later-type".to_owned()),
             ]),
             listed: Default::default(),
+            read_state: Some(Default::default()),
+            skip_agents_only: false,
+            skip_aware: Default::default(),
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1066,6 +1213,7 @@ mod tests {
                     "class": "default",
                     "ignore": [{"kinds": [9], "authors": [me]}],
                 }]),
+                skip_aware: false,
                 expires_at: Utc::now().timestamp() + 3600,
             }
         };
@@ -1077,6 +1225,9 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
+            read_state: Some(Default::default()),
+            skip_agents_only: false,
+            skip_aware: Default::default(),
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1121,11 +1272,15 @@ mod tests {
                         "class": "default",
                         "suppress": {"p_tags_max": 1},
                     }]),
+                    skip_aware: false,
                     ..lease(&agent)
                 }],
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
+                read_state: Some(Default::default()),
+                skip_agents_only: false,
+                skip_aware: Default::default(),
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1146,6 +1301,56 @@ mod tests {
         };
         assert_eq!(gated(&[&agent]), 1, "one mention under the gate");
         assert_eq!(gated(&[&agent, &owner]), 0, "two mentions over the gate");
+    }
+
+    /// A lease this relay cannot read (here a subscription field it does not
+    /// know, and a filter it cannot parse) is skipped on its own: the job
+    /// still succeeds and every readable lease still wakes. Mutation: fail
+    /// the job on an unreadable lease (the old `?`) → RED.
+    #[test]
+    fn an_unreadable_lease_costs_only_its_own_wake() {
+        let channel = uuid::Uuid::new_v4();
+        let readers: Vec<nostr::Keys> = (0..3).map(|_| nostr::Keys::generate()).collect();
+        let subscriptions = [
+            serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
+            serde_json::json!([{"filter": {"kinds": [9]}, "class": "default", "newer": true}]),
+            serde_json::json!([{"filter": {"kinds": "nine"}, "class": "default"}]),
+        ];
+        let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
+        let context = MatchContext {
+            leases: readers
+                .iter()
+                .zip(subscriptions)
+                .map(|(keys, subscriptions)| buzz_db::push::MatchLease {
+                    author: author(keys),
+                    installation_id: "phone".into(),
+                    generation: 1,
+                    subscriptions,
+                    skip_aware: false,
+                    expires_at: Utc::now().timestamp() + 3600,
+                })
+                .collect(),
+            memberships: readers.iter().map(|keys| (channel, author(keys))).collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+            read_state: Some(Default::default()),
+            skip_agents_only: false,
+            skip_aware: Default::default(),
+        };
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        let job = buzz_db::push::BatchedMatch {
+            event: buzz_core::StoredEvent::new(event, Some(channel)),
+            attempt: 1,
+        };
+        let woken: Vec<Vec<u8>> = match_job(&job, &context)
+            .expect("an unreadable lease does not fail the job")
+            .into_iter()
+            .map(|wake| wake.author)
+            .collect();
+        assert_eq!(woken, vec![author(&readers[0])]);
     }
 
     /// A non-member's lease wakes only for a message that mentions them in a
@@ -1169,11 +1374,13 @@ mod tests {
                 installation_id: "phone".into(),
                 generation: 1,
                 subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
+                skip_aware: false,
                 expires_at: Utc::now().timestamp() + 3600,
             }],
-            memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
+            read_state: Some(Default::default()),
+            ..Default::default()
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1289,6 +1496,14 @@ mod tests {
 mod delivery_postgres_tests;
 
 #[cfg(test)]
+#[path = "push_runtime/v1_mutes_postgres_tests.rs"]
+mod v1_mutes_postgres_tests;
+
+#[cfg(test)]
+#[path = "push_runtime/suppression_tests.rs"]
+mod suppression_tests;
+
+#[cfg(test)]
 mod shutdown_tests {
     use super::run_push_task;
     use std::sync::{
@@ -1357,7 +1572,7 @@ mod shutdown_tests {
 
 #[cfg(test)]
 mod postgres_tests {
-    use super::{channel_authorizes_wake, load_match_context, match_job};
+    use super::{channel_wake_authorized, load_match_context, match_job};
     use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
 
@@ -1437,6 +1652,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions: &subscriptions,
+                        skip_aware: false,
                     },
                 )
                 .await
@@ -1600,6 +1816,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions,
+                        skip_aware: false,
                     },
                 )
                 .await
@@ -1732,6 +1949,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    skip_aware: false,
                 },
             )
             .await
@@ -1801,12 +2019,14 @@ mod postgres_tests {
             id: uuid::Uuid::new_v4(),
             claim_id: uuid::Uuid::new_v4(),
             event_id: job.event.event.id.as_bytes().to_vec(),
+            source: None,
             channel_id: job.event.channel_id,
             author: outsider_bytes.clone(),
             installation_id: "phone".into(),
             lease_generation: 1,
             endpoint_grant: "opaque-grant".into(),
             class: "default".into(),
+            skip_aware: false,
             expires_at: i64::MAX / 2,
             queued_at: chrono::Utc::now(),
             attempt: 1,
@@ -1815,7 +2035,7 @@ mod postgres_tests {
             let wake = wake(&batch.jobs[index]);
             let state = &state;
             async move {
-                channel_authorizes_wake(state, &wake, channel)
+                channel_wake_authorized(state, &wake, channel)
                     .await
                     .expect("revalidate")
             }
