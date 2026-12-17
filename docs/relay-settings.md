@@ -94,7 +94,7 @@ Read once at startup.
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
 | `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. |
-| `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` | `false` | Let new channels name a membership authority (NIP-MA). |
+| `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` | `false` | Let new channels name a membership authority (NIP-MA). Keep this off until all old writers have drained. This release tags new metadata publications only. Historical tagging and validation must precede NIP-MA advertisement. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 
@@ -258,7 +258,7 @@ Read once at startup.
 | `BUZZ_POOL_METRICS_INTERVAL_SECS` | `10` | Database pool metrics interval. |
 | `BUZZ_USAGE_METRICS_INTERVAL_SECS` | `300` | Usage metrics interval. |
 | `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS` | `not set` | Usage metrics idle timeout; defaults from the interval. |
-| `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` | `72` | Missing channel discovery repair lookback at startup; 0 disables. A second startup pass over every channel adds the `community` tag (NIP-MA) to older kind:39000 events; 0 disables it too. |
+| `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` | `72` | Missing channel discovery repair lookback at startup; 0 disables. |
 | `BUZZ_STORAGE_METRICS` | `snapshot` | Storage metrics reader: on unless off. |
 | `RUST_LOG` | `not set` | Log filter. |
 | `BUZZ_OTEL_FILTER` | `not set` | Trace export filter. |
