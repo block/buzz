@@ -841,7 +841,8 @@ pub enum MessagesCmd {
 
 /// `buzz groups`. A group is a named list of people: always open, so anyone
 /// in the community can read its name, description and members; only its
-/// owners and admins add or remove people; and agents can never be members.
+/// owners and admins remove others, and by default (`admin_adds` on) only
+/// they add people; and agents can never be members.
 /// Refused if the relay does not advertise `buzz-groups`.
 #[derive(Subcommand)]
 pub enum GroupsCmd {

@@ -204,6 +204,12 @@ pub struct Config {
     pub require_auth_token: bool,
     /// Opt-in private accessory API; disabled until explicitly deployed.
     pub buzz_v1_enabled: bool,
+    /// Send and advertise the `/buzz/v1` read-state signal. It needs
+    /// `buzz_v1_enabled` too. The signal travels on the community's global
+    /// Redis topic, which every relay node reads, and a node without this
+    /// code has no reader check for it. So it is set only after the whole
+    /// fleet runs this code, and unset before a rollback. Dark by default.
+    pub buzz_v1_read_state_signal_enabled: bool,
     /// Opt-in NIP-CL compact membership projection; dark by default.
     pub membership_snapshot_enabled: bool,
     /// Opt-in NIP-CL public memberships, independent of self discovery.
@@ -1085,6 +1091,11 @@ impl Config {
         }
 
         let buzz_v1_enabled = env.get(&settings::V1_ENABLED).map_err(get)?;
+        // Like every v1 setting, ignored while v1 is off.
+        let buzz_v1_read_state_signal_enabled = buzz_v1_enabled
+            && env
+                .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
+                .map_err(get)?;
         // Read only when enabled: a disabled relay ignores every v1 setting.
         let buzz_v1_retention_seconds =
             match env.get(&settings::V1_RETENTION_SECONDS).map_err(get)? {
@@ -1132,6 +1143,7 @@ impl Config {
             client_ip_header,
             require_auth_token,
             buzz_v1_enabled,
+            buzz_v1_read_state_signal_enabled,
             membership_snapshot_enabled: env
                 .get(&settings::MEMBERSHIP_SNAPSHOT_ENABLED)
                 .map_err(get)?,
@@ -2235,6 +2247,36 @@ mod tests {
             Err(ConfigError::InvalidValue(ref message))
                 if message.contains("BUZZ_V1_RETENTION_SECONDS")
         ));
+    }
+
+    fn set_or_remove(key: &str, value: Option<impl AsRef<std::ffi::OsStr>>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn read_state_signal_needs_v1_and_its_own_flag() {
+        let _guards = env_guards();
+        const KEYS: [&str; 2] = ["BUZZ_V1_ENABLED", "BUZZ_V1_READ_STATE_SIGNAL_ENABLED"];
+        let previous = KEYS.map(std::env::var_os);
+        let cases = [
+            (None, None),
+            (Some("true"), None),
+            (None, Some("true")),
+            (Some("true"), Some("true")),
+        ];
+        let enabled = cases.map(|(v1, signal): (Option<&str>, Option<&str>)| {
+            set_or_remove(KEYS[0], v1);
+            set_or_remove(KEYS[1], signal);
+            Config::from_env().map(|config| config.buzz_v1_read_state_signal_enabled)
+        });
+        for (key, value) in KEYS.into_iter().zip(previous) {
+            set_or_remove(key, value);
+        }
+        let enabled = enabled.map(|result| result.expect("config parses"));
+        assert_eq!(enabled, [false, false, false, true]);
     }
 
     #[test]

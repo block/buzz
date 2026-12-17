@@ -6,7 +6,8 @@ use crate::{
     event::ThreadMetadataParams,
     migration,
     personal_read::{
-        Follow, IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS,
+        Follow, IntentOutcome, IntentResult, ReadIntent, ReadState, ReadTarget,
+        DEFAULT_RETENTION_SECONDS,
     },
     Db,
 };
@@ -258,6 +259,17 @@ impl Fixture {
     }
 
     async fn intent(&self, intent: ReadIntent) -> IntentOutcome {
+        self.intent_result(intent).await.outcome
+    }
+
+    /// Whether an intent that must apply changed read state.
+    async fn changed(&self, intent: ReadIntent) -> bool {
+        let result = self.intent_result(intent.clone()).await;
+        assert_eq!(result.outcome, IntentOutcome::Applied, "{intent:?}");
+        result.changed
+    }
+
+    async fn intent_result(&self, intent: ReadIntent) -> IntentResult {
         self.db
             .apply_personal_read_intent(
                 crate::Scope::User(self.community, self.me.public_key()),
@@ -1138,14 +1150,14 @@ async fn activity_a_dm_thread_cannot_be_unfollowed() {
         target: f.target(Some(&asked)),
         follow: Follow::Unfollowed,
     };
-    let outcome =
+    let result =
         f.db.apply_personal_read_intent(
             crate::Scope::User(f.community, outsider.public_key()),
             &unfollow,
         )
         .await
         .expect("apply intent");
-    assert_eq!(outcome, IntentOutcome::Blocked);
+    assert_eq!(result.outcome, IntentOutcome::Blocked);
 }
 
 /// [`earns_attention_sql`](super::attention::earns_attention_sql) gives the
@@ -3583,4 +3595,84 @@ async fn activity_leaves_out_a_writers_channels() {
     assert!(page.removed.is_empty(), "{page:?}");
     assert!(page.rows.iter().any(|row| row.id == f.channel.to_string()));
     assert_eq!(f.mention_ids(false).await.len(), 1);
+}
+
+/// An intent that leaves everything as it was is `applied` on the wire but
+/// reports no change, so the relay tells no other device about it. A repeat,
+/// an older position, a mention already read, a state already set and a
+/// carryover after it closed change nothing; each real change is reported,
+/// including a mention unread alone.
+///
+/// Mutations: report `changed` for every write (skip the comparison in
+/// `frontier_upsert`) → RED on the repeats; drop `|| mentions_changed` →
+/// RED on the mention-only unread; report a no-op `mark_read` as
+/// changed → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_an_intent_reports_whether_it_changed_anything() {
+    let f = fixture().await;
+    // A mention that arrives before the account starts is never unread.
+    let early = f.event(&f.other, 9, "early", 5, vec![f.tag_me()]);
+    f.store(&early, f.channel, None).await;
+    f.list().await;
+    let ping = f.event(&f.other, 9, "ping", 10, vec![f.tag_me()]);
+    f.store(&ping, f.channel, None).await;
+    let later = f.post(&f.other, "later", 20).await;
+    let target = || f.target(None);
+    let through = |message: &Event| ReadIntent::MarkThrough {
+        target: target(),
+        message_id: message.id.to_hex(),
+    };
+    let read = |message: &Event| ReadIntent::MarkRead {
+        target: target(),
+        message_id: message.id.to_hex(),
+    };
+    let unread_from = |message: &Event| ReadIntent::MarkUnread {
+        target: target(),
+        message_id: Some(message.id.to_hex()),
+    };
+    let flag = ReadIntent::MarkUnread {
+        target: target(),
+        message_id: None,
+    };
+    let set_state = |state| ReadIntent::SetState {
+        target: target(),
+        state,
+    };
+
+    // Each intent in turn, and whether it changed anything. The carryover
+    // while it is open flags the row, and a retry flags it again for nothing;
+    // the first mark or read closes it, so a late carry changes nothing. An older
+    // position after a newer one moves nothing, but clears a manual unread.
+    // A mention the position or the account's start already covers reads as
+    // nothing new. Unread from a message moves the position back and unreads
+    // its mention, which then reads as a change; with the row already there,
+    // the mention alone is a change.
+    let carry = ReadIntent::CarryUnread { target: target() };
+    let steps = [
+        ("carry", carry.clone(), true),
+        ("carry again", carry.clone(), false),
+        ("mention from before the start", read(&early), false),
+        ("first mark", through(&later), true),
+        ("mark again", through(&later), false),
+        ("older mark", through(&ping), false),
+        ("carry after close", carry, false),
+        ("manual unread", flag.clone(), true),
+        ("manual unread again", flag, false),
+        ("older mark clears it", through(&ping), true),
+        ("mute", set_state(ReadState::Muted), true),
+        ("mute again", set_state(ReadState::Muted), false),
+        ("unmute", set_state(ReadState::Default), true),
+        ("mention read by position", read(&ping), false),
+        ("mention read again", read(&ping), false),
+        ("message with no mention", read(&later), false),
+        ("unread from mention", unread_from(&ping), true),
+        ("unread from it again", unread_from(&ping), false),
+        ("mention read", read(&ping), true),
+        ("mention read twice", read(&ping), false),
+        ("unread mention alone", unread_from(&ping), true),
+    ];
+    for (what, intent, changed) in steps {
+        assert_eq!(f.changed(intent).await, changed, "{what}");
+    }
 }

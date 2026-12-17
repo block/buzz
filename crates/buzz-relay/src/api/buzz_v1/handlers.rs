@@ -367,6 +367,7 @@ pub(super) async fn write(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut outcomes = Vec::with_capacity(batch.intents.len());
     let mut applied = Vec::new();
+    let mut changed = false;
     for item in batch.intents {
         let Ok(intent) = serde_json::from_value::<ReadIntent>(item) else {
             outcomes.push(json!({"status":"invalid"}));
@@ -374,16 +375,23 @@ pub(super) async fn write(
         };
         // A deadline/DB failure after commit is ambiguous, not a false failure.
         // Earlier acknowledged commits survive all later projection/item failures.
-        let outcome = tokio::time::timeout_at(
+        let (outcome, intent_changed) = tokio::time::timeout_at(
             deadline,
             write_intent(&state, &headers, &principal, &intent),
         )
         .await
-        .unwrap_or_else(|_| json!({"status":"unknown","retryable":true}));
+        .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false));
         if outcome["status"] == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
         }
+        changed |= intent_changed;
         outcomes.push(outcome);
+    }
+    // One signal per request that changed read state, to every connection
+    // of this person that asked for it, the writing device's included. An
+    // `applied` intent that changed nothing tells no other device anything.
+    if changed {
+        super::signal::spawn(&state, &principal.tenant, principal.actor);
     }
     let mut body = json!({ "outcomes": outcomes });
     // Committed outcomes stand even when their rows cannot be read in the
@@ -398,19 +406,24 @@ pub(super) async fn write(
 }
 
 // Preserve earlier committed outcomes while distinguishing a definite denial
-// before the transaction from an ambiguous storage/timeout failure.
+// before the transaction from an ambiguous storage/timeout failure. The
+// outcome is the wire value; the flag is whether the intent changed read
+// state, which the wire does not say.
 pub(super) async fn write_intent(
     state: &AppState,
     headers: &HeaderMap,
     principal: &auth::Principal,
     intent: &ReadIntent,
-) -> Value {
+) -> (Value, bool) {
     if let Err(error) = auth::recheck(state, headers, principal).await {
-        return if error.terminal_denial() {
-            json!({"status":"blocked"})
-        } else {
-            json!({"status":"unknown","retryable":true})
-        };
+        return (
+            if error.terminal_denial() {
+                json!({"status":"blocked"})
+            } else {
+                json!({"status":"unknown","retryable":true})
+            },
+            false,
+        );
     }
     match state
         .db
@@ -420,8 +433,8 @@ pub(super) async fn write_intent(
         )
         .await
     {
-        Ok(outcome) => json!(outcome),
-        Err(_) => json!({"status":"unknown","retryable":true}),
+        Ok(result) => (json!(result.outcome), result.changed),
+        Err(_) => (json!({"status":"unknown","retryable":true}), false),
     }
 }
 
