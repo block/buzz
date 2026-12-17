@@ -1516,13 +1516,19 @@ async fn unconfirmed_agent_definitions_are_skipped_not_blocking() {
         .await
         .unwrap();
     assert_eq!(preview.record, "preview_complete");
-    assert_eq!(preview.skipped.len(), 2, "{:?}", preview.skipped);
+    assert_eq!(
+        preview.skipped.definitions.len(),
+        2,
+        "{:?}",
+        preview.skipped
+    );
     for kept in [&claimed, &others] {
         assert!(
             preview
                 .skipped
+                .definitions
                 .iter()
-                .any(|s| s.contains(&kept.id.to_hex())),
+                .any(|s| s.event == kept.id.to_hex()),
             "{:?}",
             preview.skipped
         );
@@ -1551,4 +1557,62 @@ async fn unconfirmed_agent_definitions_are_skipped_not_blocking() {
     .await
     .unwrap();
     assert!(foreign_kept);
+}
+
+/// A definition planned for deletion because its agent had no user row here
+/// is not deleted once another owner's row for that agent appears before the
+/// write. The batch rolls back, and the retry skips the definition.
+/// RED-on-revert: drop the per-batch recheck and the definition is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn agent_row_appearing_after_planning_keeps_the_definition() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), late.public_key().to_hex()]],
+            "late agent",
+        )
+        .await;
+    let mut inserted = false;
+    let mut output = RecordHook(|record: Value| {
+        if record["record"] == "proposed_batch" && !inserted {
+            inserted = true;
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+                        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+                        .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+                })
+            });
+        }
+        Ok(())
+    });
+    let error = f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut output)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("now has a user row"), "{error}");
+    assert!(inserted);
+    let retry = f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(retry.record, "delete_complete");
+    assert_eq!(retry.skipped.definitions.len(), 1, "{:?}", retry.skipped);
+    assert_eq!(retry.skipped.definitions[0].event, definition.id.to_hex());
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(f.community)
+            .bind(definition.id.to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(kept);
 }

@@ -685,3 +685,184 @@ async fn resumes_media_when_an_older_worker_committed_the_gate_transition() {
     assert_eq!(resumed.id, successor.id);
     assert_eq!(resumed.stage, "purge_media");
 }
+
+/// A profile retry can no longer discover an agent whose identity an earlier
+/// attempt removed, so it would not see another key's definition of that agent
+/// as skipped. The stage journals skips before the first write, so the retry
+/// still reports it. RED-on-revert: drop the journal write and the retry
+/// reports nothing skipped.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
+    use buzz_db::user_deletion::profile_batches::ProfileBatchOptions;
+    use std::io::Write;
+    struct FailAfterAgent<'a>(&'a str, bool);
+    impl Write for FailAfterAgent<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            for line in buf.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                let record: Value = serde_json::from_slice(line).unwrap();
+                if record["record"] == "proposed_batch" {
+                    self.1 = record["items"][0]["table"] == "users"
+                        && record["items"][0]["key"]["pubkey"] == format!("\\x{}", self.0);
+                }
+                if record["record"] == "batch_committed" && self.1 {
+                    return Err(std::io::Error::other("lost output after agent removal"));
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (store, _) = fixture().await;
+    let human = nostr::Keys::generate();
+    let agent = nostr::Keys::generate();
+    let other = nostr::Keys::generate();
+    let target = human.public_key().to_hex();
+    let community = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities(id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("{community}.profile.example"))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO relay_members(community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(community)
+        .bind(&target)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    for key in [&human, &agent, &other] {
+        sqlx::query("INSERT INTO users(community_id,pubkey,display_name) VALUES($1,$2,'fixture')")
+            .bind(community)
+            .bind(key.public_key().to_bytes().as_slice())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
+        .bind(community)
+        .bind(human.public_key().to_bytes().as_slice())
+        .bind(agent.public_key().to_bytes().as_slice())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let definition = nostr::EventBuilder::new(nostr::Kind::Custom(30179), "")
+        .tags([nostr::Tag::parse(["d", &agent.public_key().to_hex()]).unwrap()])
+        .sign_with_keys(&other)
+        .unwrap();
+    sqlx::query("INSERT INTO events(community_id,id,pubkey,created_at,kind,tags,content,sig) VALUES($1,$2,$3,now(),30179,$4,'',$5)")
+        .bind(community).bind(definition.id.to_bytes().as_slice()).bind(other.public_key().to_bytes().as_slice())
+        .bind(serde_json::to_value(&definition.tags).unwrap()).bind(definition.sig.serialize().as_slice())
+        .execute(&store.pool).await.unwrap();
+    let request = store.submit(&target, "operator", None).await.unwrap();
+    store
+        .approve(
+            request.id,
+            "operator",
+            request.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    // Account cleanup removes the membership before profile cleanup runs.
+    sqlx::query("DELETE FROM relay_members WHERE community_id=$1")
+        .bind(community)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let lease = claim(&store, request.id, "worker").await;
+    let options = super::super::worker::RunOptions {
+        db: Db::from_pool(store.pool.clone()),
+        identity: None,
+        cleanup_verified: false,
+        media: None,
+        row_ids: None,
+        relay_pubkey: None,
+        batch_size: 100,
+        max_items: 1_000_000,
+        delete: true,
+        next_step: true,
+    };
+    let handler = super::super::worker::HandlerOptions {
+        options: &options,
+        report: None,
+    };
+    let profile = loop {
+        let row = next(&store, &lease, None).await;
+        if row.stage == "purge_profile" {
+            break row;
+        }
+        if row.stage == "wait_for_draining" {
+            super::super::handlers::dispatch(&store, &lease, &row, &handler)
+                .await
+                .unwrap();
+            continue;
+        }
+        store.start_stage(&lease, row.id).await.unwrap();
+        let result = match row.stage.as_str() {
+            "gate_user" => serde_json::json!({"execution_mode":"delete","implemented":false}),
+            "purge_content" => serde_json::json!({"content": {"record": "delete_complete"}}),
+            _ => serde_json::json!({}),
+        };
+        store
+            .save_stage_success(&lease, row.id, result)
+            .await
+            .unwrap();
+        store.get_next_stage(&lease, Some(row.id)).await.unwrap();
+    };
+    let profiles = Db::from_pool(store.pool.clone()).user_deletion_store();
+    let batch = ProfileBatchOptions {
+        community,
+        pubkey: target.clone(),
+        relay_pubkeys: Vec::new(),
+        batch_size: 1,
+        max_items: 1000,
+    };
+    store.start_stage(&lease, profile.id).await.unwrap();
+    let agent_hex = agent.public_key().to_hex();
+    assert!(profiles
+        .delete_profile_stage(
+            &batch,
+            None,
+            (&lease, profile.id),
+            &mut FailAfterAgent(&agent_hex, false)
+        )
+        .await
+        .is_err());
+    store
+        .fail_stage(&lease, profile.id, "lost output", Duration::from_millis(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store.start_stage(&lease, profile.id).await.unwrap();
+    let summary = profiles
+        .delete_profile_stage(&batch, None, (&lease, profile.id), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.target_pubkeys, vec![target]);
+    let event = definition.id.to_hex();
+    assert_eq!(
+        summary.skipped.definitions.len(),
+        1,
+        "{:?}",
+        summary.skipped
+    );
+    assert_eq!(summary.skipped.definitions[0].event, event);
+    let saved = store.inspect(request.id).await.unwrap();
+    let stage = saved
+        .stage_history
+        .iter()
+        .find(|s| s.id == profile.id)
+        .unwrap();
+    assert_eq!(
+        stage.metadata_json["skipped"]["definitions"][0]["event"],
+        event
+    );
+    let kept: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)")
+        .bind(definition.id.to_bytes().as_slice())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert!(kept);
+}

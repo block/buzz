@@ -41,17 +41,67 @@ fn subject(tags: &Value, name: &str) -> Result<String> {
     normalize_user_deletion_pubkey(value)
 }
 
-/// Details reported per run; the rest are counted, keeping output bounded.
-const SKIPPED_DETAILS: usize = 100;
+/// Agent definitions reported in detail; any beyond this set `truncated`.
+pub(super) const SKIPPED_DETAILS: usize = 100;
+
+/// An agent definition left in place because this community cannot confirm it
+/// is the target's to delete.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct SkippedDefinition {
+    /// Event id, hex.
+    pub event: String,
+    /// Event kind, 30177 or 30179.
+    pub kind: i32,
+    /// Signer, hex.
+    pub signer: String,
+    /// Agent named in the `d` tag, hex.
+    pub agent: String,
+    /// Why it was left in place.
+    pub reason: String,
+}
+
+/// Skipped definitions, deduplicated by event id across plans and retries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct Skipped {
+    /// Up to [`SKIPPED_DETAILS`] skipped definitions.
+    pub definitions: Vec<SkippedDefinition>,
+    /// More definitions were skipped than are listed.
+    pub truncated: bool,
+}
+
+impl Skipped {
+    pub(super) fn is_empty(&self) -> bool {
+        self.definitions.is_empty() && !self.truncated
+    }
+    /// Adds one definition, keeping the first report of each event.
+    pub(super) fn add(&mut self, definition: SkippedDefinition) {
+        if self.definitions.iter().any(|d| d.event == definition.event) {
+            return;
+        }
+        if self.definitions.len() < SKIPPED_DETAILS {
+            self.definitions.push(definition);
+        } else {
+            self.truncated = true;
+        }
+    }
+    pub(super) fn merge(&mut self, other: Skipped) {
+        self.truncated |= other.truncated;
+        for definition in other.definitions {
+            self.add(definition);
+        }
+    }
+}
 
 /// Selects the target's profile events. Agent definitions whose ownership this
-/// community cannot confirm are left in place and described in `skipped`
-/// instead of stopping the cleanup.
+/// community cannot confirm are left in place and added to `skipped` instead
+/// of stopping the cleanup. The account's own definitions selected only
+/// because their agent has no user row here add that agent to `absent`.
 pub(super) async fn select(
     conn: &mut PgConnection,
     scope: &Scope,
     max: u32,
-    skipped: &mut Vec<String>,
+    skipped: &mut Skipped,
+    absent: &mut Vec<String>,
 ) -> Result<Vec<Selected>> {
     // Scope before payload inspection. Case-insensitive subject comparison covers historical hex.
     // Historical replacement references survive unarchive removing the canonical row.
@@ -118,7 +168,6 @@ pub(super) async fn select(
     let mut next_time: HashMap<String, u64> = HashMap::new();
     let mut snapshot_index: HashMap<String, usize> = HashMap::new();
     let mut has_local_row: HashMap<String, bool> = HashMap::new();
-    let mut skips = 0usize;
     for row in candidates {
         let kind: i32 = row.try_get("kind")?;
         let author: String = row.try_get("author")?;
@@ -149,20 +198,24 @@ pub(super) async fn select(
                             exists
                         }
                     };
-                    // With no local row the agent has nothing here to protect.
+                    // With no local row the agent has nothing here to protect;
+                    // each write rechecks that no row has appeared since.
+                    if !exists && !absent.contains(&agent) {
+                        absent.push(agent.clone());
+                    }
                     exists.then_some(
                         "names an agent whose user row here is not owned by this account",
                     )
                 };
                 if let Some(reason) = reason {
-                    skips += 1;
-                    if skipped.len() < SKIPPED_DETAILS {
-                        let id: Vec<u8> = row.try_get("id")?;
-                        skipped.push(format!(
-                            "kind {kind} event {} signed by {author} for agent {agent} {reason}; left in place",
-                            hex::encode(id)
-                        ));
-                    }
+                    let id: Vec<u8> = row.try_get("id")?;
+                    skipped.add(SkippedDefinition {
+                        event: hex::encode(id),
+                        kind,
+                        signer: author.clone(),
+                        agent,
+                        reason: reason.into(),
+                    });
                 }
                 reason.is_none() && authored
             }
@@ -241,12 +294,6 @@ pub(super) async fn select(
                 snapshot,
             });
         }
-    }
-    if skips > SKIPPED_DETAILS {
-        skipped.push(format!(
-            "{} more agent definitions skipped",
-            skips - SKIPPED_DETAILS
-        ));
     }
     Ok(out)
 }

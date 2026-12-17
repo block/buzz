@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 mod events;
 mod ownership;
+pub use events::{Skipped, SkippedDefinition};
 mod plan;
 #[cfg(test)]
 mod postgres_tests;
@@ -56,10 +57,11 @@ pub struct ProfileBatchSummary {
     /// Outstanding prerequisites observed before preceding stages have applied changes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prerequisites: Vec<String>,
-    /// Records left in place because this community cannot confirm they are
-    /// the target's to delete. They never block cleanup.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<String>,
+    /// Agent definitions left in place because this community cannot confirm
+    /// they are the target's to delete. They never block cleanup. A workflow
+    /// stage keeps them across retries in its `skipped` metadata.
+    #[serde(skip_serializing_if = "Skipped::is_empty")]
+    pub skipped: Skipped,
 }
 
 #[derive(Clone)]
@@ -75,7 +77,10 @@ struct Plan {
     scope: Scope,
     ops: Vec<rows::Operation>,
     blockers: Vec<String>,
-    skipped: Vec<String>,
+    skipped: Skipped,
+    /// Agents whose definitions are deleted only because they have no user
+    /// row here; every write rechecks that none has appeared.
+    absent: Vec<String>,
 }
 
 impl UserDeletionStore {
@@ -174,6 +179,19 @@ impl UserDeletionStore {
                 "profile prerequisites unresolved; see printed blockers; no changes made",
             ));
         }
+        let absent_bytes: Vec<Vec<u8>> = plan
+            .absent
+            .iter()
+            .map(|p| hex::decode(p).map_err(|_| invalid("invalid agent key")))
+            .collect::<Result<_>>()?;
+        // Journal skips before the first write, so a retry that can no longer
+        // discover a removed agent still reports what was left in place.
+        let mut skipped = plan.skipped.clone();
+        if delete {
+            if let Some(stage) = stage {
+                skipped = self.record_skipped(stage, &plan.scope, &skipped).await?;
+            }
+        }
         // Sign before the first mutation: a missing/wrong key cannot strand a partial deletion.
         let replacements = events::sign_snapshots(&plan, signer.as_ref())?;
         let mut groups = Vec::new();
@@ -240,6 +258,13 @@ impl UserDeletionStore {
                 )
                 .await?;
                 ownership::recheck(tx.conn(), &plan.scope, &remaining_targets).await?;
+                if !absent_bytes.is_empty() {
+                    let appeared: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=ANY($2::bytea[]))")
+                        .bind(plan.scope.community).bind(&absent_bytes).fetch_one(tx.conn()).await?;
+                    if appeared {
+                        return Err(invalid("an agent named by a planned agent definition now has a user row; retry to re-plan, which skips it"));
+                    }
+                }
                 for op in *batch {
                     rows::apply(&mut tx, &plan.scope, op, &replacements).await?;
                 }
@@ -285,6 +310,10 @@ impl UserDeletionStore {
                 ));
             }
             tx.commit().await?;
+            skipped.merge(remaining.skipped);
+            if let Some(stage) = stage {
+                skipped = self.record_skipped(stage, &plan.scope, &skipped).await?;
+            }
         }
         let summary = ProfileBatchSummary {
             record: if delete {
@@ -298,11 +327,54 @@ impl UserDeletionStore {
             batches,
             target_pubkeys: plan.scope.targets,
             prerequisites: plan.blockers,
-            skipped: plan.skipped,
+            skipped,
         };
         line(writer, &summary)?;
         conn.close().await?;
         Ok(summary)
+    }
+}
+
+impl UserDeletionStore {
+    /// Merge `skipped` into the stage's journal and return the merged list.
+    async fn record_skipped(
+        &self,
+        (lease, stage_id): (&EntityLease, Uuid),
+        scope: &Scope,
+        skipped: &Skipped,
+    ) -> Result<Skipped> {
+        let mut tx = self.pool.begin().await?;
+        super::validate_cleanup_stage(
+            &mut tx,
+            lease,
+            stage_id,
+            "purge_profile",
+            Some(scope.community),
+            &scope.human,
+        )
+        .await?;
+        let stored: Option<Value> = sqlx::query_scalar(
+            "SELECT metadata_json->'skipped' FROM entity_deletion_stage_history WHERE id=$1",
+        )
+        .bind(stage_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut merged: Skipped = match stored {
+            Some(stored) => serde_json::from_value(stored)?,
+            None => Skipped::default(),
+        };
+        merged.merge(skipped.clone());
+        if !merged.is_empty() {
+            sqlx::query(
+                "UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{skipped}', $2), updated_at = clock_timestamp() WHERE id = $1",
+            )
+            .bind(stage_id)
+            .bind(serde_json::to_value(&merged)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(merged)
     }
 }
 
