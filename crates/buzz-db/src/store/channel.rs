@@ -361,9 +361,14 @@ pub(crate) async fn create_channel_with_event(
     .await?;
     tx.set_push_enqueue(db.push_enqueue.clone());
 
+    let (channel_type, created_by) = (channel.channel_type, channel.created_by);
     if !insert_channel_rows(&mut tx, channel_id, channel, db.nip_fi_community_policy).await? {
         let resent = crate::event::live_event_exists(tx.conn(), community_id, event).await?;
         return Ok(ChannelCreate::Exists { resent });
+    }
+    // A DM is identified by its people and a group refuses agents.
+    if matches!(channel_type, ChannelType::Stream | ChannelType::Forum) {
+        add_agent_owner_as_co_owner(&mut tx, channel_id, created_by).await?;
     }
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
@@ -375,6 +380,29 @@ pub(crate) async fn create_channel_with_event(
     }
     tx.commit().await?;
     Ok(ChannelCreate::Created(Box::new(stored)))
+}
+
+/// Makes the creator's verified NIP-OA owner, if it is an agent, a co-owner,
+/// so the owner can always remove the agent from the channel it created.
+async fn add_agent_owner_as_co_owner(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    created_by: &[u8],
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+        SELECT community_id, $2, agent_owner_pubkey, 'owner', pubkey FROM users
+        WHERE community_id = $1 AND pubkey = $3 AND agent_owner_pubkey IS NOT NULL
+        ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET role = 'owner'
+        "#,
+    )
+    .bind(tx.community().as_uuid())
+    .bind(channel_id)
+    .bind(created_by)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// Inserts the channel row, its owner and its initial members on `tx`.
@@ -4127,6 +4155,60 @@ mod postgres_tests {
         .await
         .expect("retry");
         assert!(matches!(retry, ChannelCreate::Created(_)), "{retry:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_agents_stream_or_forum_makes_its_owner_a_co_owner() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let agent = Keys::generate();
+        let agent_bytes = agent.public_key().to_bytes().to_vec();
+        let owner = random_pubkey();
+        for pk in [&agent_bytes, &owner] {
+            ensure_user(&pool, community, pk).await.expect("user");
+        }
+        crate::user::set_agent_owner(&pool, community, &agent_bytes, &owner)
+            .await
+            .expect("record owner");
+        for (channel_type, co_owner) in [
+            (ChannelType::Stream, true),
+            (ChannelType::Forum, true),
+            (ChannelType::Dm, false),
+            (ChannelType::Group, false),
+        ] {
+            let channel_id = Uuid::new_v4();
+            let name = format!("agent-{}", channel_id.simple());
+            let created = create_channel_with_event(
+                &Db::from_pool(pool.clone()),
+                community,
+                channel_id,
+                NewChannel {
+                    name: &name,
+                    channel_type,
+                    ..new_channel(&agent_bytes, &[])
+                },
+                &create_event(&agent, channel_id),
+            )
+            .await
+            .expect("create");
+            assert!(matches!(created, ChannelCreate::Created(_)), "{created:?}");
+            let members = crate::channel_members::get_members(&pool, community, channel_id)
+                .await
+                .expect("members");
+            let role = |pk: &[u8]| {
+                members
+                    .iter()
+                    .find(|m| m.pubkey == pk)
+                    .map(|m| m.role.as_str())
+            };
+            assert_eq!(role(&agent_bytes), Some("owner"), "{channel_type:?}");
+            assert_eq!(
+                role(&owner),
+                co_owner.then_some("owner"),
+                "{channel_type:?}"
+            );
+        }
     }
 
     #[tokio::test]

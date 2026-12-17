@@ -825,6 +825,25 @@ pub async fn validate_admin_event(
                             Err(ChannelAuthzError::ActorNotAuthorized.into())
                         }
                     }
+                    // Only the agent's verified owner, never a delegate, may
+                    // remove an agent that holds the owner role. The locked
+                    // write promotes the owner first when the agent is the
+                    // last owner.
+                    RemoveOtherDecision::CheckOwnsOwnerAgent => {
+                        if state
+                            .db
+                            .is_agent_owner(
+                                Scope::Home(tenant.community()),
+                                &target_pubkey,
+                                &actor_bytes,
+                            )
+                            .await?
+                        {
+                            Ok(())
+                        } else {
+                            Err(ChannelAuthzError::ActorNotAuthorized.into())
+                        }
+                    }
                     // Agent ownership and delegation both require active
                     // membership in the destination.
                     RemoveOtherDecision::Deny => Err(ChannelAuthzError::ActorNotAuthorized.into()),
@@ -2479,6 +2498,10 @@ pub(crate) async fn persist_remove_user(
         return Ok((stored, false));
     }
     state.invalidate_membership(tenant, channel_id, &target_pubkey);
+    if target_pubkey != actor_bytes {
+        // Removing a last-owner agent promotes its owner in the same write.
+        state.invalidate_membership(tenant, channel_id, &actor_bytes);
+    }
     evict_live_channel_subscriptions(tenant, state, channel_id, &target_pubkey).await;
     disable_departed_member_workflows(tenant, state, channel_id, &target_pubkey).await;
 
@@ -3086,11 +3109,32 @@ async fn handle_create_group(
     // Ingest added these in the create's transaction; announce them as a
     // kind:9000 would. A failed announcement for one member must not cost the
     // rest theirs: a resend writes nothing, so nothing would retry them.
-    let members = if members_added {
+    let mut members = if members_added {
         initial_members(event)?
     } else {
         Vec::new()
     };
+    // An agent creator's verified owner was added as a co-owner in the same
+    // write; announce them too.
+    if members_added
+        && matches!(
+            channel_type,
+            buzz_core::channel::ChannelType::Stream | buzz_core::channel::ChannelType::Forum
+        )
+    {
+        for member in state
+            .db
+            .get_members(Scope::Channel(tenant.community(), channel.id))
+            .await?
+        {
+            if member.role == "owner"
+                && member.pubkey != actor_bytes
+                && !members.contains(&member.pubkey)
+            {
+                members.push(member.pubkey);
+            }
+        }
+    }
     let group = channel_type == buzz_core::channel::ChannelType::Group;
     for member in members {
         state.invalidate_membership(tenant, channel.id, &member);

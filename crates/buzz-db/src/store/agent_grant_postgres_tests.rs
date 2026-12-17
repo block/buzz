@@ -20,6 +20,7 @@ struct Fixture {
     owner: Keys,
     agent: [u8; 32],
     actor: [u8; 32],
+    actor_keys: Keys,
 }
 
 fn key() -> [u8; 32] {
@@ -50,12 +51,14 @@ async fn fixture() -> Fixture {
             .await
             .expect("record owner");
     assert!(recorded);
+    let actor_keys = Keys::generate();
     Fixture {
         db: Db::from_pool(pool),
         community,
         owner,
         agent,
-        actor: key(),
+        actor: actor_keys.public_key().to_bytes(),
+        actor_keys,
     }
 }
 
@@ -839,4 +842,68 @@ async fn a_grant_stops_placing_once_its_signer_becomes_an_agent() {
 
     fixture.enroll_owner_as_agent().await;
     assert!(!fixture.authorized().await);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_admin_delegate_cannot_remove_an_owner_role_agent() {
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    fixture.grant_admin(group).await;
+    assert!(fixture.authorized().await);
+    let channel = Uuid::new_v4();
+    crate::channel::create_channel_with_id(
+        &fixture.db.pool,
+        fixture.community,
+        channel,
+        &format!("c-{}", channel.simple()),
+        ChannelType::Stream,
+        ChannelVisibility::Private,
+        None,
+        &fixture.agent,
+        None,
+        &[],
+    )
+    .await
+    .expect("agent creates channel");
+    crate::channel_members::add_member(
+        &fixture.db.pool,
+        fixture.community,
+        channel,
+        &fixture.actor,
+        MemberRole::Member,
+        Some(&fixture.agent),
+    )
+    .await
+    .expect("add delegate");
+    let removal = EventBuilder::new(Kind::Custom(9001), "")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).expect("h"),
+            Tag::parse(["p", &hex::encode(fixture.agent)]).expect("p"),
+        ])
+        .sign_with_keys(&fixture.actor_keys)
+        .expect("sign removal");
+    let err = fixture
+        .db
+        .remove_member_with_event(
+            Scope::Channel(fixture.community, channel),
+            &fixture.agent,
+            &removal,
+            None,
+        )
+        .await
+        .expect_err("a delegate may not remove an owner");
+    assert!(matches!(err, crate::DbError::AccessDenied(_)), "{err:?}");
+    assert_eq!(
+        crate::channel_members::get_member_role(
+            &fixture.db.pool,
+            fixture.community,
+            channel,
+            &fixture.agent
+        )
+        .await
+        .expect("role")
+        .as_deref(),
+        Some("owner")
+    );
 }

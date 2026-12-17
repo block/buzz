@@ -203,3 +203,167 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     );
     event_publish_counter::deregister(community);
 }
+
+/// A channel the agent created and alone owns, with its verified owner as a
+/// member. Returns `(tenant, channel, removal signed by the owner)`.
+async fn last_owner_agent_channel(
+    state: &Arc<crate::state::AppState>,
+    label: &str,
+    agent: &Keys,
+    human: &Keys,
+) -> (buzz_core::TenantContext, uuid::Uuid, nostr::Event) {
+    let tenant = community(state, label).await;
+    // Created before the owner is recorded, so the agent is the only owner.
+    let channel = create_channel(
+        state,
+        &tenant,
+        agent,
+        &[
+            &["visibility", "private"],
+            &["p", &human.public_key().to_hex()],
+        ],
+    )
+    .await;
+    assert!(state
+        .db
+        .set_agent_owner(
+            Scope::Home(tenant.community()),
+            &agent.public_key().to_bytes(),
+            &human.public_key().to_bytes(),
+        )
+        .await
+        .expect("record owner"));
+    let removal = EventBuilder::new(Kind::Custom(9001), "")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::parse(["p", &agent.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(human)
+        .expect("sign removal");
+    (tenant, channel, removal)
+}
+
+/// The stuck-delete case: an owner removes its banned agent from a channel
+/// the agent alone owns, and becomes the channel's owner.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_owner_removes_its_banned_last_owner_agent() {
+    let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("local Postgres and Redis");
+    let (agent, human) = (Keys::generate(), Keys::generate());
+    let (tenant, channel, removal) =
+        last_owner_agent_channel(&state, "remove-banned-agent", &agent, &human).await;
+    let scope = Scope::Channel(tenant.community(), channel);
+    state
+        .db
+        .ban_community_member(
+            Scope::Home(tenant.community()),
+            &agent.public_key().to_bytes(),
+            &human.public_key().to_bytes(),
+            None,
+            None,
+        )
+        .await
+        .expect("ban agent");
+    let accepted = ingest_event(&state, &tenant, removal, http_auth(&human))
+        .await
+        .expect("owner removes its agent");
+    assert!(accepted.accepted, "{}", accepted.message);
+    assert!(state
+        .db
+        .get_member_role(scope.clone(), &agent.public_key().to_bytes())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        state
+            .db
+            .get_member_role(scope, &human.public_key().to_bytes())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_banned_owner_cannot_remove_its_agent() {
+    let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("local Postgres and Redis");
+    let (agent, human) = (Keys::generate(), Keys::generate());
+    let (tenant, channel, removal) =
+        last_owner_agent_channel(&state, "remove-by-banned-owner", &agent, &human).await;
+    state
+        .db
+        .ban_community_member(
+            Scope::Home(tenant.community()),
+            &human.public_key().to_bytes(),
+            &agent.public_key().to_bytes(),
+            None,
+            None,
+        )
+        .await
+        .expect("ban owner");
+    assert!(
+        ingest_event(&state, &tenant, removal, http_auth(&human))
+            .await
+            .is_err(),
+        "a banned signer is refused"
+    );
+    assert_eq!(
+        state
+            .db
+            .get_member_role(
+                Scope::Channel(tenant.community(), channel),
+                &agent.public_key().to_bytes()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+}
+
+/// An agent's kind:9007 makes its verified owner a co-owner.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_agents_channel_has_its_owner_as_co_owner() {
+    let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("local Postgres and Redis");
+    let (agent, human) = (Keys::generate(), Keys::generate());
+    let tenant = community(&state, "agent-create-co-owner").await;
+    state
+        .db
+        .ensure_user(
+            Scope::Home(tenant.community()),
+            &agent.public_key().to_bytes(),
+        )
+        .await
+        .expect("ensure agent");
+    assert!(state
+        .db
+        .set_agent_owner(
+            Scope::Home(tenant.community()),
+            &agent.public_key().to_bytes(),
+            &human.public_key().to_bytes(),
+        )
+        .await
+        .expect("record owner"));
+    let channel = create_channel(&state, &tenant, &agent, &[&["visibility", "private"]]).await;
+    let scope = Scope::Channel(tenant.community(), channel);
+    for keys in [&agent, &human] {
+        assert_eq!(
+            state
+                .db
+                .get_member_role(scope.clone(), &keys.public_key().to_bytes())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("owner")
+        );
+    }
+}
