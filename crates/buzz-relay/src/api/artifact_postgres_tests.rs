@@ -654,6 +654,8 @@ async fn writes_use_channel_gates_for_home_and_move_source() {
         .execute(&f.pool)
         .await
         .unwrap();
+    f.state
+        .invalidate_channel_write_meta_local(f.community, f.private);
     let (status, body) = f.try_publish(&missing_move(&f.owner)).await;
     let owner_missing = (status, without_event_id(body));
     assert!(!owner_missing.0.is_success(), "{owner_missing:?}");

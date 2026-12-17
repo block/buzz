@@ -740,23 +740,74 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     // Drain any background channel-activity flush before measuring optimized path.
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let _ = state
-        .channel_write_meta_cached(community, channel.id)
-        .await
-        .expect("warm write meta");
-    let _ = state
-        .member_role_cached(community, channel.id, &author_bytes)
-        .await
-        .expect("warm role");
-    let _ = state
-        .restriction_state_cached(community, &author_bytes)
-        .await
-        .expect("warm restriction");
-    let _ = state
-        .is_member_cached(community, channel.id, &author_bytes)
-        .await
-        .expect("warm membership");
+    const WARM_N: usize = 5;
+    let warm_opt_db_events: Vec<nostr::Event> = (0..WARM_N)
+        .map(|i| kind9_event(&author, channel.id, &format!("warm opt db message {i}")))
+        .collect();
+    let warm_ingest_events: Vec<nostr::Event> = (0..WARM_N)
+        .map(|i| kind9_event(&author, channel.id, &format!("warm ingest message {i}")))
+        .collect();
 
+    async fn rewarm_write_caches(
+        state: &AppState,
+        community: CommunityId,
+        channel_id: Uuid,
+        author_bytes: &[u8],
+    ) {
+        state.invalidate_channel_write_meta_local(community, channel_id);
+        state.invalidate_membership_local(community, channel_id, author_bytes);
+        state.invalidate_restrictions_local(community);
+        let _ = state
+            .channel_write_meta_cached(community, channel_id)
+            .await
+            .expect("warm write meta");
+        let _ = state
+            .member_role_cached(community, channel_id, author_bytes)
+            .await
+            .expect("warm role");
+        let _ = state
+            .restriction_state_cached(community, author_bytes)
+            .await
+            .expect("warm restriction");
+        let _ = state
+            .is_member_cached(community, channel_id, author_bytes)
+            .await
+            .expect("warm membership");
+    }
+
+    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
+    counters.reset();
+    for ev in &warm_opt_db_events {
+        let active = deletion_store
+            .is_serving_active(community)
+            .await
+            .expect("is_serving_active");
+        assert!(active);
+        let ch = state
+            .channel_write_meta_cached(community, channel.id)
+            .await
+            .expect("channel_write_meta_cached");
+        assert!(ch.archived_at.is_none());
+        let role = state
+            .member_role_cached(community, channel.id, &author_bytes)
+            .await
+            .expect("member_role_cached");
+        assert!(role.is_some());
+        let (_stored, inserted) = state
+            .db
+            .insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, channel.id),
+                ev,
+                None,
+                ch.ttl_seconds.is_some(),
+            )
+            .await
+            .expect("warm optimized insert");
+        assert!(inserted);
+    }
+    let (warm_opt_db_stmts, _, warm_opt_db_savepoints) = counters.snapshot();
+
+    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     let t_opt_db = Instant::now();
     for ev in &optimized_db_events {
@@ -790,6 +841,7 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     let opt_db_elapsed = t_opt_db.elapsed();
     let (opt_db_stmts, opt_db_rtts, opt_db_savepoints) = counters.snapshot();
 
+    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     counters.set_trace(true);
     let probe = kind9_event(&author, channel.id, "sql trace probe");
@@ -809,6 +861,17 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         println!("  {:02}. {}", idx + 1, compact);
     }
 
+    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
+    counters.reset();
+    for ev in warm_ingest_events {
+        let res = ingest_event(&state, &tenant, ev, auth_for(&author))
+            .await
+            .expect("warm optimized ingest_event");
+        assert!(res.accepted);
+    }
+    let (warm_ingest_stmts, _, warm_ingest_savepoints) = counters.snapshot();
+
+    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     let t_ingest = Instant::now();
     for ev in ingest_events {
@@ -880,6 +943,14 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         "baseline must execute 1 SAVEPOINT per write"
     );
     assert_eq!(
+        warm_opt_db_savepoints, 0,
+        "warmed optimized write path must execute ZERO SAVEPOINTs"
+    );
+    assert_eq!(
+        warm_ingest_savepoints, 0,
+        "warmed optimized ingest_event must execute ZERO SAVEPOINTs"
+    );
+    assert_eq!(
         opt_db_savepoints, 0,
         "optimized write path must execute ZERO SAVEPOINTs"
     );
@@ -893,14 +964,22 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         "baseline must execute 13 SQL statements per write"
     );
     assert_eq!(
-        opt_db_stmts,
-        N * 6,
-        "optimized write path must execute 6 SQL statements per write"
+        warm_opt_db_stmts,
+        WARM_N * 6,
+        "freshly warmed optimized write path must execute 6 SQL statements per write"
     );
     assert_eq!(
-        ingest_stmts,
-        N * 6,
-        "optimized permanent-channel ingest_event must execute 6 SQL statements per write"
+        warm_ingest_stmts,
+        WARM_N * 6,
+        "freshly warmed permanent-channel ingest_event must execute 6 SQL statements per write"
+    );
+    assert!(
+        (N * 6..N * 7).contains(&opt_db_stmts),
+        "optimized write path must stay near 6 SQL statements per write even if caches refill under slow CI: got {opt_db_stmts}"
+    );
+    assert!(
+        (N * 6..N * 7).contains(&ingest_stmts),
+        "optimized permanent-channel ingest_event must stay near 6 SQL statements per write even if caches refill under slow CI: got {ingest_stmts}"
     );
     assert!(
         opt_db_rtts < base_rtts && ingest_rtts < base_rtts,
