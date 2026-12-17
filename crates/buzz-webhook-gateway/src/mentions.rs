@@ -20,8 +20,11 @@ pub fn classify(values: &[String]) -> Entries {
         let value = value.trim();
         let key = if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
             PublicKey::from_hex(value).ok()
-        } else if value.starts_with("npub1") {
-            PublicKey::from_bech32(&value.to_ascii_lowercase()).ok()
+        } else if value
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("npub1"))
+        {
+            PublicKey::from_bech32(value).ok()
         } else {
             None
         };

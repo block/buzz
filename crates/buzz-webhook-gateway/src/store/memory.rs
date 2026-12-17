@@ -89,6 +89,18 @@ impl MemoryState {
             .find_map(|(agent, id)| (*id == integration_id).then_some(*agent))
     }
 
+    /// Whether a thread reply to `id` can still get a root: the group has one,
+    /// or a queued message may yet become it.
+    fn thread_group_can_start(&self, id: &str) -> bool {
+        self.groups.get(id).is_some_and(|group| {
+            group.root_event_id.is_some()
+                || self.messages.values().any(|other| {
+                    other.state == DeliveryState::Queued
+                        && other.group.as_ref().is_some_and(|g| g.id == id)
+                })
+        })
+    }
+
     fn message_counts(&self, integration_id: Uuid, delivery_id: &str) -> MessageCounts {
         let mut counts = MessageCounts::default();
         for (_, message) in self
@@ -510,7 +522,7 @@ impl OutboxStore for MemoryStore {
                 && message
                     .thread_group
                     .as_ref()
-                    .is_some_and(|id| !s.groups.contains_key(id))
+                    .is_some_and(|id| !s.thread_group_can_start(id))
             {
                 (state, content, error) =
                     (DeliveryState::Failed, "", Some(NO_THREAD_GROUP.to_owned()));
@@ -568,15 +580,9 @@ impl OutboxStore for MemoryStore {
             .filter(|(_, m)| m.state == DeliveryState::Queued)
             .filter(|(_, m)| m.next_attempt_at.is_some_and(|at| at <= now))
             .filter(|(_, m)| {
-                m.thread_group.as_ref().is_some_and(|id| {
-                    !s.groups.get(id).is_some_and(|group| {
-                        group.root_event_id.is_some()
-                            || s.messages.values().any(|other| {
-                                other.state == DeliveryState::Queued
-                                    && other.group.as_ref().is_some_and(|g| &g.id == id)
-                            })
-                    })
-                })
+                m.thread_group
+                    .as_ref()
+                    .is_some_and(|id| !s.thread_group_can_start(id))
             })
             .map(|(key, _)| key.clone())
             .collect();

@@ -121,7 +121,7 @@ pub enum Mutation {
         provider: Provider,
         config: IntegrationConfig,
     },
-    /// Replace only the four CEL expressions on an existing integration.
+    /// Replace only the CEL expressions on an existing integration.
     ReplaceExpressions {
         binding: Option<OwnerEdit>,
         expressions: IntegrationExpressions,

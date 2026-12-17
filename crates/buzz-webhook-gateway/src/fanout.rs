@@ -387,7 +387,8 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
-    let outcome = match evaluate_delivery(delivery, subscriptions).await {
+    let (evaluation, entries) = evaluate_delivery(delivery, subscriptions).await;
+    let outcome = match evaluation {
         Evaluation::Settled(outcome) => outcome,
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
@@ -412,6 +413,7 @@ async fn fan_out(
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
+    let queued = queued_messages(&outcome);
     let settled_at = now();
     match store
         .complete_fanout(integration_id, &delivery_id, attempts, outcome, settled_at)
@@ -420,6 +422,9 @@ async fn fan_out(
         FanoutCommit::Settled => {
             record_fanout(result);
             record_queue_age(QueueStage::Fanout, result.label(), received_at, settled_at);
+            if let Some(entries) = &entries {
+                record_mention_entries(queued, entries);
+            }
         }
         FanoutCommit::Lost => {}
     }
@@ -432,7 +437,7 @@ async fn fan_out(
 async fn evaluate_delivery(
     delivery: ClaimedDelivery,
     subscriptions: &dyn SubscriptionSource,
-) -> Evaluation {
+) -> (Evaluation, Option<Entries>) {
     let snapshot = match delivery.config.delivery_mode {
         DeliveryMode::CallerSelectsChannel => None,
         DeliveryMode::ChannelSubscriptions => match subscriptions
@@ -444,9 +449,9 @@ async fn evaluate_delivery(
             .await
         {
             Ok(snapshot) => Some(snapshot),
-            Err(SignerError::Unavailable(error)) => return Evaluation::Retry(error),
+            Err(SignerError::Unavailable(error)) => return (Evaluation::Retry(error), None),
             Err(SignerError::Unconfigured(error)) => {
-                return Evaluation::Settled(FanoutOutcome::Failed(error))
+                return (Evaluation::Settled(FanoutOutcome::Failed(error)), None)
             }
         },
     };
@@ -456,30 +461,33 @@ async fn evaluate_delivery(
     let evaluated =
         tokio::task::spawn_blocking(move || evaluate(&delivery, rules.as_deref())).await;
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
-        return Evaluation::Retry("channel subscriptions changed during fan-out".into());
+        return (
+            Evaluation::Retry("channel subscriptions changed during fan-out".into()),
+            None,
+        );
     }
     let Ok(Evaluated {
         evaluation,
         entries,
     }) = evaluated
     else {
-        return Evaluation::Retry("evaluator task failed".into());
+        return (Evaluation::Retry("evaluator task failed".into()), None);
     };
-    if let (Evaluation::Settled(outcome), Some(entries)) = (&evaluation, &entries) {
-        record_mention_entries(outcome, entries);
-    }
-    evaluation
+    (evaluation, entries)
 }
 
-fn record_mention_entries(outcome: &FanoutOutcome, entries: &Entries) {
-    let queued = match outcome {
+fn queued_messages(outcome: &FanoutOutcome) -> usize {
+    match outcome {
         FanoutOutcome::Fanned { messages } => messages
             .iter()
             .filter(|message| message.content.is_ok())
             .count(),
         FanoutOutcome::Directed { .. } => 1,
         FanoutOutcome::Failed(_) => 0,
-    };
+    }
+}
+
+fn record_mention_entries(queued: usize, entries: &Entries) {
     if queued == 0 {
         return;
     }
@@ -599,6 +607,60 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mentions_beyond_the_cap_are_dropped_in_order() {
+        let keys: Vec<nostr::PublicKey> = (0..buzz_sdk::mentions::MENTION_CAP + 5)
+            .map(|_| nostr::Keys::generate().public_key())
+            .collect();
+        let hex: Vec<String> = keys.iter().map(|k| k.to_hex()).collect();
+        let store = Arc::new(MemoryStore::default());
+        let integration_id = Uuid::new_v4();
+        let operation = Operation {
+            operation_id: Uuid::new_v4(),
+            integration_id,
+            revision: 1,
+            mutation: Mutation::CreateIntegration {
+                registration: None,
+                community_host: "acme.communities.example.org".to_owned(),
+                provider: Provider::Github,
+                config: IntegrationConfig {
+                    expressions: IntegrationExpressions {
+                        mentions_expr: Some("payload.who".into()),
+                        ..Default::default()
+                    },
+                    ..IntegrationConfig::default()
+                },
+            },
+        };
+        store.apply(operation, t0()).await.unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({ "who": hex })).unwrap();
+        deliver(&store, integration_id, "d-1", &body).await;
+        let mut subscriptions = TestSubscriptions::default();
+        let rule = subscriptions
+            .add(
+                integration_id,
+                nostr::Keys::generate().public_key(),
+                Uuid::new_v4(),
+                "true",
+            )
+            .await;
+        let fanout = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(subscriptions),
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: one_second_later,
+        };
+        assert_eq!(fanout.run_once().await.unwrap(), 1);
+        let key = MessageKey {
+            integration_id,
+            delivery_id: "d-1".into(),
+            subscription_id: rule,
+        };
+        let stored = store.message(&key).unwrap().mentions;
+        assert_eq!(stored, keys[..buzz_sdk::mentions::MENTION_CAP]);
+    }
+
     #[test]
     fn only_a_parser_that_could_not_start_is_retried() {
         assert!(matches!(
@@ -661,7 +723,7 @@ mod tests {
         }
 
         let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
-            evaluate_delivery(delivery, &subscriptions).await
+            evaluate_delivery(delivery, &subscriptions).await.0
         else {
             panic!("expected a fanned delivery");
         };

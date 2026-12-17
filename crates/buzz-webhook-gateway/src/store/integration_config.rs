@@ -73,8 +73,9 @@ pub struct IntegrationExpressions {
     pub message_data_expr: Option<String>,
     /// Extracts the key that groups related deliveries, such as an incident.
     pub group_key_expr: Option<String>,
-    /// Lists the people to notify, as pubkeys or `npub`s. They
-    /// become `p` tags on every event the delivery produces.
+    /// Lists the people to notify, as pubkeys or `npub`s. They become `p`
+    /// tags on the root or thread-reply event the delivery produces, not on
+    /// an edit.
     #[serde(default)]
     pub mentions_expr: Option<String>,
     /// Names the group whose first message this delivery replies under, in

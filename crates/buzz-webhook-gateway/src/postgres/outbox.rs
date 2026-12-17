@@ -67,6 +67,10 @@ impl OutboxStore for PostgresStore {
                     "UPDATE webhook_gateway_message_groups
                      SET updated_at = GREATEST(updated_at, $2)
                      WHERE id = $1
+                       AND (root_event_id IS NOT NULL OR EXISTS (
+                           SELECT 1 FROM webhook_gateway_messages pending
+                           WHERE pending.group_id = webhook_gateway_message_groups.id
+                             AND pending.state = 'queued'))
                      RETURNING id",
                 )
                 .bind(thread)
@@ -713,26 +717,26 @@ mod postgres_tests {
         assert_eq!(group_updated().await, None, "an idle group is reaped");
 
         crate::store::grouping_tests::exercise_grouped_delivery(store.clone()).await;
-        let skipped =
-            crate::store::grouping_tests::exercise_thread_replies(store.clone(), async || {
+        crate::store::grouping_tests::exercise_thread_replies(
+            store.clone(),
+            async || {
                 store
                     .reap_expired(Utc::now() + Duration::days(30), 14)
                     .await
                     .unwrap();
-            })
-            .await;
-        for key in skipped.iter().filter(|k| k.delivery_id == "late") {
-            let (state, error): (String, Option<String>) = sqlx::query_as(
-                "SELECT state, last_error FROM webhook_gateway_messages \
-                 WHERE integration_id = $1 AND delivery_id = $2",
-            )
-            .bind(key.integration_id)
-            .bind(&key.delivery_id)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-            assert_eq!(state, "failed");
-            assert_eq!(error.as_deref(), Some(crate::store::NO_THREAD_GROUP));
-        }
+            },
+            async |key| {
+                sqlx::query_as(
+                    "SELECT state, last_error FROM webhook_gateway_messages \
+                     WHERE integration_id = $1 AND delivery_id = $2",
+                )
+                .bind(key.integration_id)
+                .bind(&key.delivery_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap()
+            },
+        )
+        .await;
     }
 }

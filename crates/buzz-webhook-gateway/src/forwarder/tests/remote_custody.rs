@@ -26,6 +26,14 @@ fn response(event: Event) -> Value {
 }
 
 async fn sign(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Value> {
+    sign_with_p_tags(c, request, None).await
+}
+
+async fn sign_with_p_tags(
+    c: Custodian,
+    request: Value,
+    p_tags: Option<Vec<Vec<String>>>,
+) -> Json<Value> {
     assert_eq!(request["agent_pubkey"], c.keys.public_key().to_hex());
     c.signs.fetch_add(1, Ordering::SeqCst);
     let (field, kind) = match request.get("edit") {
@@ -47,8 +55,17 @@ async fn sign(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Va
     if let Some(data) = body["message_data_json"].as_str() {
         event = event.tag(Tag::parse([MESSAGE_DATA_TAG, data]).unwrap());
     }
-    for pubkey in body["mention_pubkeys"].as_array().into_iter().flatten() {
-        event = event.tag(Tag::parse(["p", pubkey.as_str().unwrap()]).unwrap());
+    match p_tags {
+        Some(tags) => {
+            for tag in tags {
+                event = event.tag(Tag::parse(tag).unwrap());
+            }
+        }
+        None => {
+            for pubkey in body["mention_pubkeys"].as_array().into_iter().flatten() {
+                event = event.tag(Tag::parse(["p", pubkey.as_str().unwrap()]).unwrap());
+            }
+        }
     }
     Json(json!({ field: response(event.sign_with_keys(&c.keys).unwrap()) }))
 }
@@ -312,6 +329,142 @@ async fn custody_signs_mentions_on_posts_but_not_edits() {
     assert_eq!(sent[0]["post"]["mention_pubkeys"], json!([person.to_hex()]));
     assert!(sent[1]["edit"].get("mention_pubkeys").is_none());
     server.abort();
+}
+
+/// A signer whose custodian always signs exactly `p_tags`, whatever was asked.
+async fn signer_with_p_tags(
+    keys: Keys,
+    p_tags: Vec<Vec<String>>,
+) -> (RemoteSigner, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let api = Router::new()
+        .route(
+            "/sign-message",
+            post(
+                move |State(c): State<Custodian>, Json(request): Json<Value>| {
+                    let p_tags = p_tags.clone();
+                    async move { sign_with_p_tags(c, request, Some(p_tags)).await }
+                },
+            ),
+        )
+        .with_state(Custodian {
+            keys,
+            signs: Arc::new(AtomicUsize::new(0)),
+        });
+    let server = tokio::spawn(async { axum::serve(listener, api).await.unwrap() });
+    (RemoteSigner::new(base, false).unwrap(), server)
+}
+
+fn p(values: &[&str]) -> Vec<String> {
+    std::iter::once("p")
+        .chain(values.iter().copied())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn edit_of(post: &ClaimedMessage) -> ClaimedMessage {
+    ClaimedMessage {
+        follow_up: Some(FollowUp {
+            action: GroupKeyAction::UpdateMessage,
+            root_event_id: "ab".repeat(32),
+        }),
+        ..post.clone()
+    }
+}
+
+#[tokio::test]
+async fn custody_p_tags_that_differ_from_the_request_are_rejected() {
+    let keys = Keys::generate();
+    let author = keys.public_key();
+    let (first, second, third) = (
+        Keys::generate().public_key().to_hex(),
+        Keys::generate().public_key().to_hex(),
+        Keys::generate().public_key().to_hex(),
+    );
+    let two = ClaimedMessage {
+        mentions: vec![
+            PublicKey::from_hex(&first).unwrap(),
+            PublicKey::from_hex(&second).unwrap(),
+        ],
+        ..claimed(1, Uuid::new_v4())
+    };
+    let none = claimed(1, Uuid::new_v4());
+    let cases: Vec<(&str, ClaimedMessage, Vec<Vec<String>>)> = vec![
+        (
+            "extra",
+            two.clone(),
+            vec![p(&[&first]), p(&[&second]), p(&[&third])],
+        ),
+        ("reordered", two.clone(), vec![p(&[&second]), p(&[&first])]),
+        ("modified", two.clone(), vec![p(&[&first]), p(&[&third])]),
+        ("partial", two.clone(), vec![p(&[&first])]),
+        ("too short", two.clone(), vec![p(&[&first]), p(&[])]),
+        (
+            "too long",
+            two.clone(),
+            vec![p(&[&first, "x"]), p(&[&second])],
+        ),
+        ("on an edit", edit_of(&two), vec![p(&[&first])]),
+        ("on a post with no mentions", none, vec![p(&[&first])]),
+    ];
+    for (name, message, tags) in cases {
+        let (remote, server) = signer_with_p_tags(keys.clone(), tags).await;
+        let result = remote.sign_message(author, &message).await;
+        assert!(result.is_err(), "{name} p tags must be rejected");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn custody_that_signs_exactly_the_requested_p_tags_is_accepted() {
+    let keys = Keys::generate();
+    let author = keys.public_key();
+    let first = Keys::generate().public_key();
+    let second = Keys::generate().public_key();
+    let message = ClaimedMessage {
+        mentions: vec![first, second],
+        ..claimed(1, Uuid::new_v4())
+    };
+    let (remote, server) =
+        signer_with_p_tags(keys, vec![p(&[&first.to_hex()]), p(&[&second.to_hex()])]).await;
+    remote.sign_message(author, &message).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_custodian_that_signs_no_p_tags_counts_the_mentions_it_dropped() {
+    let keys = Keys::generate();
+    let author = keys.public_key();
+    let people = [Keys::generate().public_key(), Keys::generate().public_key()];
+    let message = ClaimedMessage {
+        mentions: people.to_vec(),
+        ..claimed(1, Uuid::new_v4())
+    };
+    let counter = r#"webhook_gateway_mentions_total{outcome="dropped_by_signer"} "#;
+    let count = |scrape: &str| {
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(counter))
+            .map(|value| value.parse::<f64>().unwrap())
+    };
+
+    let (recorder, handle) = crate::metrics::test_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let (old, old_server) = signer_with_p_tags(keys.clone(), Vec::new()).await;
+    old.sign_message(author, &message).await.unwrap();
+    assert_eq!(count(&handle.render()), Some(2.0), "{}", handle.render());
+
+    let current_tags = people.iter().map(|k| p(&[&k.to_hex()])).collect();
+    let (current, current_server) = signer_with_p_tags(keys.clone(), current_tags).await;
+    current.sign_message(author, &message).await.unwrap();
+    old.sign_message(author, &claimed(1, Uuid::new_v4()))
+        .await
+        .unwrap();
+    assert_eq!(count(&handle.render()), Some(2.0), "{}", handle.render());
+    old_server.abort();
+    current_server.abort();
 }
 
 /// Run the first forward attempt against an HTTP custodian with a local fallback

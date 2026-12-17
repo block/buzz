@@ -141,7 +141,9 @@ impl MentionsExpr {
                 for item in items.iter() {
                     match item {
                         Value::String(text) => {
-                            bytes = bytes.saturating_add(text.len());
+                            bytes = bytes
+                                .saturating_add(std::mem::size_of::<String>())
+                                .saturating_add(text.len());
                             if bytes > budget.max_output_bytes {
                                 return Err(EvalError::TooLarge(budget.max_output_bytes));
                             }
@@ -268,6 +270,33 @@ mod tests {
                 "title": "Fix the build", "labels": [{"name": "sev1"}], "items": items,
             }),
         )
+    }
+
+    #[test]
+    fn mentions_charge_each_item_against_the_output_budget() {
+        use crate::filter::compile_mentions_expr;
+        let delivery = delivery();
+        let render = |source: &str, budget: &Budget| {
+            compile_mentions_expr(source)
+                .unwrap()
+                .render(&delivery, budget)
+        };
+        assert!(matches!(
+            render("payload.items.map(i, '')", &BUDGET),
+            Err(EvalError::TooLarge(_))
+        ));
+
+        let hex = "0123456789abcdef".repeat(4);
+        let budget = Budget {
+            max_output_bytes: 50 * (std::mem::size_of::<String>() + hex.len()),
+            ..BUDGET
+        };
+        let (strings, skipped) = render(
+            &format!("payload.items.filter(i, i < 50).map(i, '{hex}')"),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!((strings.len(), skipped), (50, 0));
     }
 
     #[test]

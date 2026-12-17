@@ -57,7 +57,7 @@ establish individual ownership.
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
 `provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
-includes delivery mode, group action and the four CEL expressions. It contains no
+includes delivery mode, group action and the CEL expressions. It contains no
 signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
 configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
@@ -298,17 +298,18 @@ Two more optional expressions shape a delivery's event:
 
 - `mentions_expr` evaluates to a list of strings, or null. Each entry is a
   64-character hex pubkey or an `npub1...`. Each person becomes a
-  `["p", <hex>]` tag on every event the delivery produces (a root, a thread
-  reply or an edit), so clients notify them. The message text does not change.
+  `["p", <hex>]` tag on the event the delivery produces as a root or a thread
+  reply, so clients notify them. An edit carries no `p` tags. The message text does not change.
   The gateway does not resolve usernames: the caller looks up pubkeys itself.
   It does not check pubkeys against channel membership. Any other entry,
   including a username, is skipped and never fails the delivery. The gateway
   counts entries in `webhook_gateway_mentions_total{outcome}` (`tagged`,
-  `invalid`). The list is deduplicated and capped at 50. The gateway computes
+  `invalid`, `dropped_by_signer`). The list is deduplicated and capped at 50. The gateway computes
   it once, at fan-out, and stores the pubkeys on the message, so every resend
   signs the same event. With remote custody, the custodian receives
   `mention_pubkeys` in the `sign-message` request and must sign exactly those
-  `p` tags.
+  `p` tags. A custodian that signs no `p` tags is still accepted; see the
+  remote signing contract.
 - `thread_key_expr` evaluates to a string, or null. A non-empty key posts the
   delivery as a reply (kind 9 with an `e` tag marked `reply`) under the root
   message of the group that has this key in the same integration and channel,
@@ -375,6 +376,11 @@ endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
+A post with mentions also sends `post.mention_pubkeys`, a list of hex pubkeys.
+The signed event must carry one `["p", <hex>]` tag per entry, in the same order,
+and no other `p` tag. A post without mentions and an edit must carry no `p` tag.
+A custodian that predates this field signs no `p` tags. The gateway still
+accepts its event, drops the mentions, and counts them as `dropped_by_signer`.
 Edits send an `edit` object with `target_event_id`, `content`, and its own
 `operation_id`, and receive the signed event under `edit`.
 When present, either object also carries `message_data_json`. The signed event
@@ -612,3 +618,12 @@ the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
 gateway pods to exit, then upgrade the image and restore the replica count.
 Apply the same sequence when rolling back across this change. Admission,
 rotation, and deletion coordinate only when every replica uses the same key.
+
+### Upgrade before configuring `thread_key_expr` or `mentions_expr`
+
+Finish rolling out every replica before you set `thread_key_expr` or
+`mentions_expr` on any integration. A replica from before this change claims
+queued thread replies as ordinary messages and posts them unthreaded, with no
+`e` or `p` tags. Its fan-out also evaluates `group_key_expr` and ignores
+`thread_key_expr`. Before you roll back after adopting either expression,
+clear both on every integration and wait until the queued messages drain.

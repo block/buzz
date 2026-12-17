@@ -202,21 +202,25 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
 #[tokio::test]
 async fn thread_replies_memory() {
     let store = Arc::new(MemoryStore::default());
-    let skipped = exercise_thread_replies(store.clone(), async || store.expire_groups()).await;
-    for key in skipped {
-        let row = store.message(&key).unwrap();
-        assert_eq!(row.state, DeliveryState::Failed);
-        assert_eq!(row.last_error.as_deref(), Some(NO_THREAD_GROUP));
-    }
+    exercise_thread_replies(
+        store.clone(),
+        async || store.expire_groups(),
+        async |key| {
+            let row = store.message(key).unwrap();
+            (row.state.as_str().to_owned(), row.last_error)
+        },
+    )
+    .await;
 }
 
 /// A delivery whose `thread_key_expr` names a group replies under that group's
 /// root whatever the group action is, waits for the root, carries its mentions,
-/// and is skipped when no live group has the key. Returns the skipped rows.
+/// and fails with `NO_THREAD_GROUP` when no live group can supply a root.
 pub(crate) async fn exercise_thread_replies(
     store: Arc<dyn Store>,
     expire_groups: impl AsyncFn(),
-) -> Vec<MessageKey> {
+    message_state: impl AsyncFn(&MessageKey) -> (String, Option<String>),
+) {
     let id = Uuid::new_v4();
     let channel = Uuid::new_v4();
     let agent = Keys::generate().public_key();
@@ -349,6 +353,61 @@ pub(crate) async fn exercise_thread_replies(
         .await
         .unwrap());
 
+    deliver("dead", serde_json::json!({"id": "d1"}), 0).await;
+    deliver(
+        "dead-reply",
+        serde_json::json!({"id": "d2", "parent": "d1"}),
+        0,
+    )
+    .await;
+    while fanout.run_once().await.unwrap() > 0 {}
+    let roots = store.claim_due_messages(later, lease, 8).await.unwrap();
+    assert_eq!(roots.len(), 1, "the reply waits for its root");
+    assert_eq!(roots[0].key.delivery_id, "dead");
+    assert!(store
+        .complete_message(
+            &roots[0],
+            ForwardOutcome::Failed {
+                event_id: None,
+                error: "refused".into()
+            },
+            later,
+        )
+        .await
+        .unwrap());
+    let key = |delivery_id: &str| MessageKey {
+        integration_id: id,
+        delivery_id: delivery_id.into(),
+        subscription_id: rule,
+    };
+    assert_eq!(message_state(&key("dead-reply")).await.0, "queued");
+    deliver(
+        "dead-late",
+        serde_json::json!({"id": "d3", "parent": "d1"}),
+        0,
+    )
+    .await;
+    while fanout.run_once().await.unwrap() > 0 {}
+    assert_eq!(
+        message_state(&key("dead-late")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+        "a reply to a failed root fails without waiting for the sweep"
+    );
+    assert!(store
+        .claim_due_messages(later + lease, lease, 8)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        message_state(&key("dead-reply")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+        "the sweep fails a reply whose root failed"
+    );
+    assert_eq!(
+        message_state(&key("orphan")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+    );
+
     expire_groups().await;
     deliver("late", serde_json::json!({"id": "c9", "parent": "c1"}), 0).await;
     while fanout.run_once().await.unwrap() > 0 {}
@@ -357,12 +416,8 @@ pub(crate) async fn exercise_thread_replies(
         .await
         .unwrap()
         .is_empty());
-    ["orphan", "late"]
-        .into_iter()
-        .map(|delivery_id| MessageKey {
-            integration_id: id,
-            delivery_id: delivery_id.into(),
-            subscription_id: rule,
-        })
-        .collect()
+    assert_eq!(
+        message_state(&key("late")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+    );
 }
