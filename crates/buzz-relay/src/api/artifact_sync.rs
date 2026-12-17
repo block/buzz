@@ -25,6 +25,9 @@ const RESPONSE_BYTES: usize = 8_388_608;
 static WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 type Response = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
+// Version 1 progress omitted TTL channels. Keep its MAC domain so it can reset.
+const TOKEN_VERSION: u8 = 2;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Request {
@@ -83,7 +86,7 @@ fn db_error(e: buzz_db::DbError) -> (StatusCode, Json<Value>) {
 /// Bounds advertised to clients that use the incremental protocol.
 pub(crate) fn capability() -> Value {
     json!({"version":1,"overlapSeconds":OVERLAP,"pageRows":PAGE_ROWS,
-        "currentRows":PAGE_ROWS,"responseBytes":RESPONSE_BYTES,"permanentChannelsOnly":true,
+        "currentRows":PAGE_ROWS,"responseBytes":RESPONSE_BYTES,"permanentChannelsOnly":false,
         "checkpointLifetimeSeconds":CHECKPOINT_DAYS*86400})
 }
 
@@ -216,7 +219,7 @@ async fn execute(
     let encoded = request.cursor.as_ref().or(request.checkpoint.as_ref());
     let mut token = if let Some(encoded) = encoded {
         let previous = decode(state, encoded)?;
-        if previous.version != 1
+        if !matches!(previous.version, 1 | TOKEN_VERSION)
             || previous.community != *tenant.community().as_uuid()
             || previous.reader != reader.to_hex()
             || previous.query != query_binding
@@ -231,7 +234,7 @@ async fn execute(
         // An older relay records a channel access change only in this stamp,
         // without the channel rows that replay or remove it. This check can go
         // once no relay that moves the stamp writes channel settings.
-        if previous.policy != policy {
+        if previous.version != TOKEN_VERSION || previous.policy != policy {
             return Err(reset("policy_changed"));
         }
         if previous.cursor {
@@ -247,7 +250,7 @@ async fn execute(
         }
     } else {
         Token {
-            version: 1,
+            version: TOKEN_VERSION,
             community: *tenant.community().as_uuid(),
             reader: reader.to_hex(),
             query: query_binding,
@@ -396,5 +399,15 @@ pub(super) fn expired_checkpoint_for_test(
 ) -> Result<String, (StatusCode, Json<Value>)> {
     let mut token = decode(state, value)?;
     token.at -= Duration::days(31);
+    encode(state, &token)
+}
+
+#[cfg(test)]
+pub(super) fn permanent_only_token_for_test(
+    state: &AppState,
+    value: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let mut token = decode(state, value)?;
+    token.version = 1;
     encode(state, &token)
 }

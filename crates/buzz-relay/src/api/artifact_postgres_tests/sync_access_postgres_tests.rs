@@ -126,66 +126,56 @@ async fn sync_rejoin_replays_old_heads_without_resetting_on_task_edits() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn sync_excludes_ttl_channels_and_preserves_other_changes() {
+async fn sync_discovers_ttl_artifacts_and_keeps_them_after_expiry() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
-    let permanent_id = Uuid::new_v4();
-    let permanent = f.revision(permanent_id, "create", None);
-    accept(&f, &permanent).await;
+    update(
+        &f,
+        f.private,
+        buzz_db::channel::ChannelUpdate {
+            ttl_seconds: Some(Some(3600)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = Uuid::new_v4();
+    let event = f.revision_as(&f.owner, f.private, id, "create", None);
+    accept(&f, &event).await;
     let first = sync(&f, None).await;
-    let rename = buzz_db::channel::ChannelUpdate {
-        visibility: Some("open".into()),
-        name: Some("renamed".into()),
-        ..Default::default()
-    };
-    update(&f, f.home, rename).await;
-    let renamed = sync(&f, Some(&first["checkpoint"])).await;
-    assert_eq!(renamed["changes"][0]["event"]["id"], permanent.id.to_hex());
-    assert_eq!(renamed["changes"].as_array().unwrap().len(), 1);
-    let expire = buzz_db::channel::ChannelUpdate {
-        ttl_seconds: Some(Some(3600)),
-        ..Default::default()
-    };
-    update(&f, f.private, expire).await;
-    let next = sync(&f, Some(&renamed["checkpoint"])).await;
-    let removed = json!({"type":"removeChannel","channelId":f.private});
-    assert_eq!(next["changes"][0]["event"]["id"], permanent.id.to_hex());
-    assert_eq!(next["changes"][1], removed);
-    let expiring_id = Uuid::new_v4();
-    let expiring = f.revision_as(&f.owner, f.private, expiring_id, "create", None);
-    accept(&f, &expiring).await;
-    let page = sync(&f, None).await;
-    assert_eq!(page["changes"].as_array().unwrap().len(), 1);
-    assert_eq!(page["changes"][0]["event"]["id"], permanent.id.to_hex());
-    assert!(page["checkpoint"].is_string());
-    let (status, current) = f
+    let change = first["changes"][0].clone();
+    assert_eq!(change["event"]["id"], event.id.to_hex());
+    let old = crate::api::artifact_sync::permanent_only_token_for_test(
+        &f.state,
+        first["checkpoint"].as_str().unwrap(),
+    )
+    .unwrap();
+    let (status, reset) = f
         .request(
             "/query",
             json!([{
-                "artifact":"incremental","action":"current","query":query(),
-                "artifactIds":[permanent_id,expiring_id]
+                "artifact":"incremental","query":query(),"checkpoint":old
             }]),
         )
         .await;
-    assert!(status.is_success(), "{status}: {current}");
-    assert_eq!(current["changes"][0]["type"], "upsert");
-    assert_eq!(
-        current["changes"][1],
-        json!({"type":"remove","artifactId":expiring_id})
-    );
-    let named = json!({"artifact":"current","#h":[f.private]});
-    let named = incremental(&f, &f.owner, named, None).await;
-    assert_eq!(named["changes"], json!([]));
-    let moved = f.revision_as(&f.owner, f.private, permanent_id, "move", Some(&permanent));
-    accept(&f, &moved).await;
-    let delta = sync(&f, Some(&next["checkpoint"])).await;
-    assert_eq!(
-        delta["changes"],
-        json!([removed, {"type":"remove","artifactId":permanent_id}])
-    );
-    let scoped = json!({"artifact":"current","#h":[f.home]});
-    let scoped = incremental(&f, &f.owner, scoped, None).await;
-    assert_eq!(scoped["changes"], json!([]));
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reset["reason"], "policy_changed");
+
+    sqlx::query("UPDATE channels SET ttl_deadline=now()-interval '1 second' WHERE community_id=$1 AND id=$2")
+        .bind(f.community.as_uuid()).bind(f.private).execute(&f.pool).await.unwrap();
+    let reaped = buzz_db::channel::reap_expired_ephemeral_channels(&f.pool)
+        .await
+        .unwrap();
+    assert!(reaped.iter().any(|channel| channel.channel_id == f.private));
+    assert_eq!(sync(&f, None).await["changes"], json!([change]));
+    let current = json!([{
+        "artifact":"incremental","action":"current","query":query(),"artifactIds":[id]
+    }]);
+    let (status, body) = f.request("/query", current.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["changes"], json!([change]));
+    let (status, body) = f.request_as(&f.peer, "/query", current).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["changes"], json!([{"type":"remove","artifactId":id}]));
 }
 
 #[tokio::test]
@@ -255,7 +245,7 @@ async fn sync_http_reads_and_capability_are_available() {
         info["artifacts"]["incremental"],
         json!({"version":1,"overlapSeconds":120,
         "pageRows":100,"currentRows":100,"responseBytes":8388608,
-        "permanentChannelsOnly":true,"checkpointLifetimeSeconds":2592000})
+        "permanentChannelsOnly":false,"checkpointLifetimeSeconds":2592000})
     );
     let (status, _) = f
         .request(

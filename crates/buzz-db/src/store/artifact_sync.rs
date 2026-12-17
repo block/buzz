@@ -153,7 +153,6 @@ impl Db {
         let mut qb = QueryBuilder::new("SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ");
         super::artifact_query::predicates(&mut qb, community, reader, query);
         qb.push(" AND a.artifact_id=ANY(").push_bind(ids).push(")");
-        qb.push(" AND EXISTS (SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id AND c.ttl_seconds IS NULL)");
         qb.push(" LIMIT ").push_bind(PAGE_ROWS as i64);
         let mut events = Vec::new();
         let mut bytes = 0;
@@ -183,7 +182,7 @@ impl Db {
 const CANDIDATES: &str = r#"
 WITH visible AS NOT MATERIALIZED (
     SELECT c.id,c.deleted_at,c.artifact_access_modified_at FROM channels c
-    WHERE c.community_id=$1 AND c.ttl_seconds IS NULL
+    WHERE c.community_id=$1
       AND (NOT $12::boolean OR c.id=ANY($9))
       AND (c.channel_type::text=ANY($11) OR c.id=ANY($9))
       AND ((c.visibility='open' AND (NOT c.unlisted OR c.id=ANY($9))) OR EXISTS (
@@ -241,15 +240,11 @@ WITH visible AS NOT MATERIALIZED (
     CROSS JOIN LATERAL (
         SELECT max(at) AS at FROM (VALUES
             (c.artifact_listed_access_lost_at),
-            (CASE WHEN c.id=ANY($9) THEN c.artifact_open_access_lost_at END),
-            (CASE WHEN EXISTS (
-                SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id
-                AND m.channel_id=c.id AND m.pubkey=$2 AND m.removed_at IS NULL
-                AND m.role::text <> 'writer' AND m.joined_at <= c.artifact_member_access_lost_at
-            ) THEN c.artifact_member_access_lost_at END)
+            (CASE WHEN c.id=ANY($9) THEN c.artifact_open_access_lost_at END)
         ) AS audience(at) WHERE at BETWEEN $3 AND $4
     ) loss
     WHERE c.community_id=$1 AND $3::timestamptz IS NOT NULL
+      -- Keep the legacy member stamp in the index expression, not the audience.
       AND GREATEST(c.artifact_listed_access_lost_at,c.artifact_open_access_lost_at,
                    c.artifact_member_access_lost_at) >= $3
       AND (NOT $12::boolean OR c.id=ANY($9))

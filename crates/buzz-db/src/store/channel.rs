@@ -1787,21 +1787,16 @@ async fn update_channel_on(
          artifact_access_modified_at = CASE \
              WHEN (COALESCE($3::channel_visibility, visibility) = 'open' \
                    AND (visibility <> 'open' OR (unlisted AND NOT COALESCE($5, unlisted)))) \
-               OR ($8 AND $9::int IS NULL AND ttl_seconds IS NOT NULL) \
              THEN clock_timestamp() ELSE artifact_access_modified_at END, \
          artifact_listed_access_lost_at = CASE \
-             WHEN ttl_seconds IS NULL AND visibility = 'open' AND NOT unlisted \
+             WHEN visibility = 'open' AND NOT unlisted \
                AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
-                    OR COALESCE($5, unlisted) OR ($8 AND $9::int IS NOT NULL)) \
+                    OR COALESCE($5, unlisted)) \
              THEN clock_timestamp() ELSE artifact_listed_access_lost_at END, \
          artifact_open_access_lost_at = CASE \
-             WHEN ttl_seconds IS NULL AND visibility = 'open' \
-               AND (COALESCE($3::channel_visibility, visibility) <> 'open' \
-                    OR ($8 AND $9::int IS NOT NULL)) \
+             WHEN visibility = 'open' \
+               AND COALESCE($3::channel_visibility, visibility) <> 'open' \
              THEN clock_timestamp() ELSE artifact_open_access_lost_at END, \
-         artifact_member_access_lost_at = CASE \
-             WHEN ttl_seconds IS NULL AND $8 AND $9::int IS NOT NULL \
-             THEN clock_timestamp() ELSE artifact_member_access_lost_at END, \
          updated_at = NOW() \
          WHERE community_id = $11 AND id = $12 AND deleted_at IS NULL",
     )

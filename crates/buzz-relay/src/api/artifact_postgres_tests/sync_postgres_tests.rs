@@ -115,6 +115,21 @@ async fn sync_pages_equal_timestamps_and_replays_the_same_cursor() {
     let first = sync(&f, None).await;
     assert_eq!(first["changes"].as_array().unwrap().len(), 100);
     assert!(first["checkpoint"].is_null());
+    let old = crate::api::artifact_sync::permanent_only_token_for_test(
+        &f.state,
+        first["nextCursor"].as_str().unwrap(),
+    )
+    .unwrap();
+    let (status, reset) = f
+        .request(
+            "/query",
+            json!([{
+                "artifact":"incremental","query":query(),"cursor":old
+            }]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reset["reason"], "policy_changed");
     let request = json!([{"artifact":"incremental","query":query(),"cursor":first["nextCursor"]}]);
     let (status, last) = f.request("/query", request.clone()).await;
     assert!(status.is_success(), "{status}: {last}");
