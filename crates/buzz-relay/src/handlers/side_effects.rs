@@ -2543,6 +2543,25 @@ pub(crate) async fn persist_edit_metadata(
     event: &Event,
     state: &Arc<AppState>,
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
+    if event.tags.iter().any(|tag| {
+        tag.as_slice()
+            .first()
+            .is_some_and(|name| name == buzz_core::channel::OPERATOR_COMMAND_TAG)
+    }) {
+        return Err(buzz_db::DbError::AccessDenied(
+            "operator command events require the admin command run endpoint".into(),
+        )
+        .into());
+    }
+    persist_channel_metadata(tenant, event, state, None).await
+}
+
+pub(crate) async fn persist_channel_metadata(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+    operator_command_id: Option<Uuid>,
+) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
@@ -2550,7 +2569,10 @@ pub(crate) async fn persist_edit_metadata(
 
     // kind:9002 is a partial update: a missing tag means "no change". If a
     // tag repeats, its last value wins.
-    let mut edit = buzz_db::channel::ChannelMetadataEdit::default();
+    let mut edit = buzz_db::channel::ChannelMetadataEdit {
+        operator_command_id,
+        ..Default::default()
+    };
     for tag in event.tags.iter() {
         let Some(val) = tag.content() else { continue };
         match tag.kind().to_string().as_str() {

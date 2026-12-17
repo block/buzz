@@ -1583,6 +1583,7 @@ mod postgres_tests {
             "relay_operator_audit",
             "community_auth_upgrades",
             "entity_deletion_approvals",
+            "operator_command_requests",
             "entity_deletion_requests",
             "artifact_heads",
             "artifact_revisions",
@@ -1810,6 +1811,7 @@ mod postgres_tests {
             "user_deletion_fences",
             "media_backfill_requests",
             "entity_deletion_approvals",
+            "operator_command_requests",
             "workflow_runs",
             "push_gateway_installations",
             "push_gateway_delegations",
@@ -2707,9 +2709,9 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,git_grants,operator_command_requests,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
-            "deletion must accept the pre-retirement fences: {drift}"
+            "unexpected deletion catalog drift before fence retirement: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
         store
@@ -2769,9 +2771,9 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,git_grants,operator_command_requests,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
-            "deletion must accept the catalog before the drop: {drift}"
+            "unexpected deletion catalog drift before function retirement: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
         assert_eq!(present(&pool).await, (false, false));

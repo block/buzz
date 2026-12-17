@@ -15,6 +15,9 @@ BUZZ_ADMIN_WEB_DIR=/srv/buzz/admin-web
 
 Plus one of the authentication modes below.
 
+Relay operators can also propose, approve, and run channel renames through the
+[operator command CLI](../operator-commands.md).
+
 ## Authentication
 
 The admin API requires explicit authentication configuration. Setting only

@@ -1,3 +1,4 @@
+pub(crate) mod admin_commands;
 pub mod agents;
 pub mod channel_templates;
 pub mod channel_unread;

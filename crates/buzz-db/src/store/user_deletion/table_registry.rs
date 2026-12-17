@@ -162,6 +162,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
          early could readmit an identity the provider disconnected."),
     t("nip_fi_profile_heads", Handled, &[PurgeProfile],
         "Delete the user's profile heads."),
+    t("operator_command_requests", Keep, &[],
+        "Retained operator approval and execution receipts. Community deletion purges the rows."),
     t("operator_listener_outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued listener deliveries for the events it deletes."),
     t("operator_listener_pubkeys", Partial, &[GlobalCommand],

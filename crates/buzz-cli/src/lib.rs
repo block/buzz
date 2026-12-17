@@ -283,6 +283,8 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Propose, approve and run commands with two relay operators
+    AdminCommands(commands::admin_commands::AdminCommandsArgs),
     /// Archive, unarchive, and list archived agent identities
     #[command(subcommand)]
     Agents(AgentsCmd),
@@ -2955,6 +2957,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     };
 
     match command {
+        Cmd::AdminCommands(args) => commands::admin_commands::dispatch(args, &client).await,
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
@@ -3290,6 +3293,7 @@ mod tests {
     #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
+            "admin-commands",
             "agents",
             "auth",
             "canvas",
@@ -3360,6 +3364,10 @@ mod tests {
         }
 
         let cmd = Cli::command();
+        assert_eq!(
+            names(&cmd, "admin-commands"),
+            vec!["approve-rename", "propose-rename", "run-rename", "show"]
+        );
         assert_eq!(
             names(&cmd, "agents"),
             vec![
