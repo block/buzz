@@ -20,6 +20,7 @@ Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
 NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
+[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served, and
 [`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
 it on ([Rollout](#read-state-signal-rollout)). Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
@@ -306,8 +307,8 @@ coalesced read: `since` returns `totals.mention` but not which mention
 changed, and a count that stops at 99 can stay the same while the feed
 changes, so compare rows, not totals. One
 request sends one signal however many intents changed something. An intent
-changed read state when it moved a read position, set a state or the unread
-flag, read a mention that was unread, or made mentions unread again. An intent
+changed read state when it moved a read position, set a state, a follow or
+the unread flag, read a mention that was unread, or made mentions unread again. An intent
 that is `applied` on the wire but left everything as it was changed nothing:
 a repeated `mark_through` or an older one that clears no unread flag, a
 `mark_read` of a mention already read, on its own or by the read position or
@@ -402,8 +403,8 @@ again.
   sends `set_follow` when the person follows, unfollows or resets a thread,
   so the list and its unread follow that choice
   ([Thread follows](#thread-follows)). It does not move existing follows over
-  in one go yet, and sends no `mark_through` on their behalf. Two things are
-  missing first:
+  in one go yet, and sends no `mark_through` for them. Two things are missing
+  first:
   - **A read of a follow by thread root** (follow-up 10430-5). The list shows
     a thread only once it has a reply, so a follow on a message with no reply
     yet cannot be read back from the relay (see [Limits](#limits)). Until
@@ -514,9 +515,9 @@ one they took part in reads by the engagement rule. The epoch is past every
 horizon, so this relay reads it as it reads no engagement.
 
 A follow does not move your read position. Following a thread you have never
-read makes its earlier replies unread, back to the start of your account;
-send a `mark_through` after it if that is not what you want. While the NIP-RS
-carryover is open, that mark waits for it (step 4 of
+read makes its earlier replies unread, back to the start of your account. A
+client that does not want that may send a `mark_through` after the person's
+follow. While the NIP-RS carryover is open, that mark waits for it (step 4 of
 [Moving over from NIP-RS](#moving-over-from-nip-rs)).
 
 Two choices here are defaults that wait on product answers (Open

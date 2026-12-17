@@ -1070,13 +1070,14 @@ async fn activity_a_relay_older_than_follows_reads_a_followed_thread() {
     assert_eq!(f.unread_before_follows(&mine).await, Some(true));
 }
 
-/// Follows keep the NIP-RS carryover: carries and follows first, then a mark
-/// only for a followed thread that was not carried. A mark sent with each
-/// follow clears the carried flag, and the carryover closes for every thread
-/// not yet carried.
+/// A follow leaves the NIP-RS carryover open, so a carried thread that is
+/// followed stays unread as long as marks come after the carries. A mark sent
+/// with the carried thread's follow clears the flag, and the first mark closes
+/// the carryover for every thread not yet carried. A follow import
+/// (follow-up 10430-6) has to keep this order.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn activity_the_follow_move_keeps_carried_unread() {
+async fn activity_a_follow_keeps_carried_unread() {
     let f = fixture().await;
     f.list().await;
     let carried = f.post(&f.other, "unread under NIP-RS", 10).await;
@@ -1107,7 +1108,7 @@ async fn activity_the_follow_move_keeps_carried_unread() {
         (IntentOutcome::Applied, false)
     );
 
-    // The earlier order: a mark with the carried thread's follow clears it.
+    // A mark with the carried thread's follow clears it.
     let g = fixture().await;
     g.list().await;
     let carried = g.post(&g.other, "unread under NIP-RS", 10).await;
