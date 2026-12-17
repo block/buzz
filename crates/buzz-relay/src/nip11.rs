@@ -588,6 +588,11 @@ pub(crate) async fn nip11_document(
                     .get_or_insert_default()
                     .push(crate::api::buzz_v1::READ_STATE_SIGNAL_EXTENSION.to_string());
             }
+            if state.config.channel_import.is_some() {
+                info.supported_extensions
+                    .get_or_insert_default()
+                    .push(crate::api::buzz_v1::CHANNEL_IMPORT_EXTENSION.to_string());
+            }
         }
         if state.config.membership_snapshot_enabled {
             info.membership_snapshot = Some(serde_json::json!({
