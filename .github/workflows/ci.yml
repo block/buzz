@@ -312,13 +312,16 @@ jobs:
   # shows the plan in the job summary: the result first, then what needs a
   # reviewed step, then each statement with what pg-sprite does with it and
   # why. pg-sprite loads the base commit's schema into a scratch PostgreSQL
-  # 17, the version Buzz's compose files run, so no database or secret is
-  # needed, and the check works the same on pull requests from forks.
+  # of SCRATCH_POSTGRES's major version, so no database or secret is needed,
+  # and the check works the same on pull requests from forks. The plan
+  # depends on the major version, so it follows the postgres:16 image Buzz's
+  # database tests run (_ci-relay.yml).
   #
   # scripts/schema-plan.mjs decides what fails the check (docs/database.md
-  # Rule 6, and a run that did not finish) and what only warns (Rule 5 drops,
-  # and changes pg-sprite cannot run online yet). Rules 1, 2 and 4 stay with
-  # `just migration-lint`. The Schema Plan gate below reports the result.
+  # Rules 5 and 6, and a run that did not finish) and what only warns (Rule 5
+  # drops, and changes pg-sprite cannot run online yet). Rules 1, 2 and 4
+  # stay with `just migration-lint`. The Schema Plan gate below reports the
+  # result.
   schema-plan-domain:
     name: pg-sprite plan
     needs: [changes]
@@ -329,17 +332,21 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      SCRATCH_POSTGRES: "16"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       # The schemas this change starts from: the PR's base, the merge queue's
       # base, or the commit a push replaced. They go in base/ after the main
-      # checkout, which would otherwise clean them away.
+      # checkout, which would otherwise clean them away. A push that creates
+      # the branch replaced no commit (`before` is all zeros), so it plans
+      # from its own commit and finds no change.
       - name: Check out the base commit's schemas
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
           path: base
           sparse-checkout: |
             schema
@@ -351,12 +358,25 @@ jobs:
         run: scripts/ci-hermit-retry.sh sh -c './bin/pg-sprite --version && ./bin/node --version'
       - name: Test the plan review
         run: ./bin/node --test scripts/schema-plan.test.mjs
+      # pg-sprite downloads its scratch PostgreSQL build on first use, once,
+      # with no retry, and checks it against the SHA-256 it pins. A one-table
+      # plan fetches it under the same retry as the tools, so a dropped
+      # download does not fail the plan. The build is not cached: this
+      # workflow also runs on release pushes, where a saved cache could be
+      # poisoned.
+      - name: Fetch the scratch PostgreSQL build
+        run: |
+          warm="$RUNNER_TEMP/warm"
+          mkdir -p "$warm"
+          echo 'CREATE TABLE warm (id int PRIMARY KEY);' > "$warm/warm.sql"
+          WARM="$warm" scripts/ci-hermit-retry.sh sh -c \
+            './bin/pg-sprite diff --source-dir "$WARM" --target-dir "$WARM" --scratch-version "$SCRATCH_POSTGRES" --json > /dev/null'
       # One diff per schema directory, each with the paths it leaves out:
-      # pg-sprite refuses an --exclude pattern that matches nothing. It
-      # downloads its scratch PostgreSQL build on first use and checks it
-      # against the SHA-256 it pins. It exits 0 when every file planned, 2
-      # when some file was refused, and 1 when the run failed; the next step
-      # reads each exit code with its report.
+      # pg-sprite refuses an --exclude pattern that matches nothing. The
+      # source directory must exist, so a directory this change adds is
+      # planned against an empty one. pg-sprite exits 0 when every file
+      # planned, 2 when some file was refused, and 1 when the run failed;
+      # the next step reads each exit code and stderr with its report.
       - name: Plan
         run: |
           set +e
@@ -366,19 +386,35 @@ jobs:
             crates/buzz-webhook-gateway/schema:schema.sql; do
             dir="${entry%%:*}"
             report="$RUNNER_TEMP/plan-${dir//\//-}.json"
+            mkdir -p "base/$dir"
+            echo "::group::pg-sprite diff $dir"
             ./bin/pg-sprite diff \
               --source-dir "base/$dir" \
               --target-dir "$dir" \
               --exclude "${entry#*:}" \
-              --scratch-version 17 \
-              --json > "$report"
-            printf '%s\n%s\n' "$report" "$?" >> "$RUNNER_TEMP/plan-reports"
+              --scratch-version "$SCRATCH_POSTGRES" \
+              --json > "$report" 2> "$report.err"
+            status=$?
+            cat "$report.err" >&2
+            echo "exit $status"
+            echo "::endgroup::"
+            printf '%s\n%s\n%s\n' "$report" "$status" "$dir" >> "$RUNNER_TEMP/plan-reports"
           done
       - name: Review the plan
         run: |
           mapfile -t reports < "$RUNNER_TEMP/plan-reports"
           PG_SPRITE_VERSION="$(./bin/pg-sprite --version)" \
             ./bin/node scripts/schema-plan.mjs "${reports[@]}"
+      # The raw reports and pg-sprite's stderr, for a run the summary does
+      # not explain.
+      - name: Keep the plan reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: schema-plan-reports
+          path: ${{ runner.temp }}/plan-*
+          retention-days: 7
+          if-no-files-found: ignore
 
   rust-lint:
     name: Rust Lint

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { annotations, mergeReviews, renderSummary, reviewReport } from "./schema-plan.mjs";
+import { annotations, mergeReviews, PG_SPRITE_RELEASE, renderSummary, reviewReport } from "./schema-plan.mjs";
 
 const root = "/work/buzz";
 const script = path.join(import.meta.dirname, "schema-plan.mjs");
@@ -21,7 +21,7 @@ function tableFile(name, statements, advisories = []) {
     path: `${root}/schema/tables/public/${name}.sql`,
     kind: "table",
     outcome: statements.some((s) => s.disposition !== "execute") ? "refused" : statements.length ? "changes" : "no_changes",
-    result: { schema: "public", table: name, statements, advisories },
+    result: { format_version: 61, schema: "public", table: name, statements, advisories },
   };
 }
 
@@ -104,6 +104,7 @@ test("a PR that changes nothing passes with an empty plan", () => {
   assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.11 · planned from `main` · plan only, nothing ran\n/);
   assert.match(summary, /\n✅ \*\*No database change\.\*\*/);
   assert.doesNotMatch(summary, /### Plan/);
+  assert.match(summary, /\nThis check covers Rules 3, 5 and 6 of \[docs\/database\.md\]\(.+\)\. `just migration-lint` checks Rules 1, 2 and 4\.$/);
 });
 
 test("an online change passes and is shown as written", () => {
@@ -159,39 +160,207 @@ test("a drop passes with a Rule 5 warning", () => {
     "`DROP COLUMN canvas` deletes data from `public.channels`. Ship it only after no running release reads it (Rule 5).",
   ]]);
   assert.equal(got.rows[0].verdict, "Drops data");
-  assert.match(renderSummary(got), /\n⚠️ \*\*Passes with 1 warning\.\*\* It needs a reviewed step before it ships\./);
+  const summary = renderSummary(got);
+  assert.match(summary, /\n⚠️ \*\*Passes with 1 warning\.\*\* It needs a reviewed step before it ships\./);
+  assert.match(summary, /### Needs a reviewed step\n\n\*\*Drop needs a contract step\*\* · `schema\/tables\/public\/channels\.sql`  \n`DROP COLUMN canvas`/);
 });
 
 test("a change pg-sprite cannot run online yet passes with a warning", () => {
-  const got = review(report([tableFile("events", [setExpression])]), 2);
+  const addCollatedColumn = {
+    sql: 'ALTER TABLE public.channels ADD COLUMN name_ci text COLLATE "C"',
+    kind: "add-column",
+    destructive: false,
+    route: "refuse",
+    disposition: "refuse",
+    reason: "unsupported-statement",
+    class: "capability-boundary",
+    decisions: [{ operation: "ADD COLUMN name_ci", route: "refuse", reason: "unsupported-operation" }],
+  };
+  const got = review(report([tableFile("channels", [addCollatedColumn])]), 2);
   assert.deepEqual(got.errors, []);
-  assert.deepEqual(files(got.warnings), ["schema/tables/public/events.sql"]);
-  assert.equal(got.warnings[0].title, "pg-sprite cannot run this online yet");
-  assert.equal(
-    got.warnings[0].message,
-    "`set-generated-expression` on `public.events` needs a separately reviewed procedure, and the PR must name it (Rule 6, `unsupported-statement`).",
-  );
+  assert.deepEqual(titled(got.warnings), [[
+    "schema/tables/public/channels.sql",
+    "pg-sprite cannot run this online yet",
+    "`add-column` on `public.channels` needs a separately reviewed procedure, and the PR must name it (Rule 6, `unsupported-statement`).",
+  ]]);
   assert.equal(got.rows[0].verdict, "Refused");
+});
+
+test("a refused change to the generated search column fails under Rule 6", () => {
+  const got = review(report([tableFile("events", [setExpression])]), 2);
+  assert.deepEqual(got.warnings, []);
+  assert.deepEqual(titled(got.errors), [[
+    "schema/tables/public/events.sql",
+    "Rule 6: rewrites the table",
+    "`set-generated-expression` on `public.events` rewrites or blocks the table while it runs, which Rule 6 forbids whether or not pg-sprite can run it (`unsupported-statement`). Use the expand and contract steps in docs/database.md instead.",
+  ]]);
+  assert.equal(got.rows[0].verdict, "Refused");
+});
+
+test("a refused persistence change fails under Rule 6 and flags the rest of the file", () => {
+  const unlogged = {
+    path: `${root}/schema/tables/public/events.sql`,
+    kind: "table",
+    outcome: "refused",
+    result: {
+      outcome: "refused",
+      reason: "not-native-safe-rewrite-required",
+      class: "capability-boundary",
+      detail: "table persistence (unlogged) differs between live and desired",
+    },
+  };
+  const got = review(report([unlogged]), 2);
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 6: rewrites the table"]);
+  assert.deepEqual(got.warnings.map((w) => w.title), ["Rest of the file not planned"]);
 });
 
 test("a statement pg-sprite leaves to an operator passes with a warning", () => {
   const got = review(report([functionInTableFile]), 2);
   assert.deepEqual(got.errors, []);
-  assert.deepEqual(titled(got.warnings), [[
-    "schema/tables/public/channel_pins.sql",
-    "Runs outside pg-sprite",
-    "pg-sprite does not plan this file. An operator runs it by hand (`unsupported-statement`). A desired file holds one CREATE TABLE, its indexes, and its row security; nothing was planned or executed.",
-  ]]);
+  assert.deepEqual(titled(got.warnings), [
+    [
+      "schema/tables/public/channel_pins.sql",
+      "Runs outside pg-sprite",
+      "pg-sprite does not plan this file. An operator runs it by hand (`unsupported-statement`). A desired file holds one CREATE TABLE, its indexes, and its row security; nothing was planned or executed.",
+    ],
+    [
+      "schema/tables/public/channel_pins.sql",
+      "Rest of the file not planned",
+      "pg-sprite stops at the first change it refuses, so if this file changes anything else, none of it was planned. Check those changes against docs/database.md by hand, or move the refused change to a PR of its own so pg-sprite plans the rest.",
+    ],
+  ]);
   assert.deepEqual(got.rows, []);
 });
 
+test("a rename fails under Rule 5, not as a write block", () => {
+  const renameColumn = {
+    sql: "ALTER TABLE public.channels RENAME COLUMN topic TO subject",
+    kind: "rename-column",
+    destructive: false,
+    route: "native",
+    disposition: "rewrite-required",
+    decisions: [{ operation: "RENAME COLUMN topic", route: "native", reason: "app-breaking-rename" }],
+    guidance: "expand-contract-column",
+  };
+  const got = review(report([tableFile("channels", [renameColumn])]), 2);
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 5: breaks the running release"]);
+  assert.match(got.errors[0].message, /calls `expand-contract-column`/);
+  assert.equal(got.rows[0].verdict, "Breaks the running release");
+  assert.equal(got.rows[0].why, "Queries that use the old name fail as soon as it commits.");
+});
+
+test("a NOT NULL column with no default fails, though the scratch table is empty", () => {
+  const notNull = {
+    ...addColumn,
+    sql: "ALTER TABLE public.channels ADD COLUMN owner_id uuid NOT NULL",
+    decisions: [{ operation: "ADD COLUMN owner_id", route: "native", reason: "metadata-only" }],
+  };
+  notNull.exec_sql = [notNull.sql];
+  const got = review(report([tableFile("channels", [notNull])]));
+  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 5: breaks the running release"]);
+  const errorsFor = (sql) => review(report([tableFile("channels", [{ ...notNull, sql }])])).errors.map((e) => e.title);
+  // Spelling DEFAULT, or "default" as a collation, does not fill rows; only a non-NULL default does.
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT NULL"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT ( NULL )"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT (0)"), []);
+  // Any NULL in the default fails closed, however it is spelled.
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT CAST(NULL AS int)"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int DEFAULT 0 NOT NULL CHECK (a IS NOT NULL OR a IS NULL)"), []);
+  // serial is a type only where the type goes; as a column name it fills nothing.
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN serial int NOT NULL"), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN id bigserial NOT NULL"), []);
+  assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN "Id" serial NOT NULL'), []);
+  assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN a text COLLATE "default" NOT NULL'), ["Rule 5: breaks the running release"]);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a text DEFAULT 'NULL' NOT NULL"), []);
+  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL"), []);
+  assert.deepEqual(review(report([tableFile("channels", [addColumn])])).errors, []);
+});
+
+test("an index built on the partitioned events table passes with a warning", () => {
+  const partitionedIndex = {
+    sql: "CREATE INDEX events_kind_idx ON public.events (kind)",
+    kind: "create-index",
+    destructive: false,
+    route: "native",
+    disposition: "execute",
+    execution: "partitioned-index-build",
+    decisions: [{ operation: "CREATE INDEX events_kind_idx", route: "native", reason: "online-idiom" }],
+    exec_sql: ["CREATE INDEX events_kind_idx ON public.events (kind)"],
+  };
+  const got = review(report([tableFile("events", [partitionedIndex])]));
+  assert.deepEqual(got.errors, []);
+  assert.deepEqual(got.warnings.map((w) => w.title), ["Partitioned table needs its own procedure"]);
+  assert.equal(got.rows[0].verdict, "Needs its own procedure");
+  for (const execution of ["partitioned-foreign-key-build", "online-create-partition", "unfinished-partitioned-index-drop"]) {
+    const other = review(report([tableFile("events", [{ ...partitionedIndex, execution }])]));
+    assert.deepEqual(other.warnings.map((w) => w.title), ["Partitioned table needs its own procedure"], execution);
+  }
+});
+
+test("a live partition the file declares differently is a warning", () => {
+  const partitions = {
+    path: `${root}/schema/partitions/events.sql`,
+    kind: "partitions",
+    outcome: "no_changes",
+    result: {
+      format_version: 61,
+      schema: "public",
+      table: "events",
+      statements: [],
+      advisories: [{ kind: "partition-bound-differs", partition: "events_default", bound: "DEFAULT", desired_bound: "FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')" }],
+    },
+  };
+  const got = review(report([partitions]));
+  assert.deepEqual(got.errors, []);
+  assert.deepEqual(got.warnings.map((w) => w.title), ["Partition bound differs"]);
+});
+
+test("a row-type advisory needs nothing, and an unknown advisory fails", () => {
+  const rowType = tableFile("channels", [addColumn], [{ kind: "row-type-change", column: "slow_mode_seconds", change: "add" }]);
+  assert.deepEqual(review(report([rowType])).warnings, []);
+  const unknown = tableFile("channels", [], [{ kind: "brand-new" }]);
+  assert.deepEqual(review(report([unknown])).errors.map((e) => e.title), ["Unknown to this check"]);
+});
+
+test("guidance links follow the pg-sprite release bin/ pins", () => {
+  const pins = readdirSync(path.join(import.meta.dirname, "..", "bin")).filter((name) => name.startsWith(".pg-sprite-"));
+  assert.deepEqual(pins, [`.pg-sprite-${PG_SPRITE_RELEASE.slice(1)}.pkg`]);
+});
+
+test("ci.yml selects, checks out and plans the same schema directories", () => {
+  const workflow = readFileSync(path.join(import.meta.dirname, "..", ".github", "workflows", "ci.yml"), "utf8");
+  const filter = workflow.match(/^ {12}schema:\n((?: {14}- .+\n)+)/m)[1];
+  const filtered = [...filter.matchAll(/^ {14}- '((?:[\w-]+\/)*schema)\/\*\*'$/gm)].map((m) => m[1]);
+  const sparse = workflow.match(/sparse-checkout: \|\n((?: {12}\S+\n)+)/)[1].trim().split(/\s+/);
+  const planned = [...workflow.matchAll(/^ {12}((?:[\w-]+\/)*schema):[\w.,]+(?: \\|; do)$/gm)].map((m) => m[1]);
+  assert.ok(planned.length > 0);
+  assert.deepEqual(filtered, planned);
+  assert.deepEqual(sparse, planned);
+});
+
 test("refusals pg-sprite will not lift fail the check", () => {
-  for (const cls of ["by-design", "environmental", "invariant-violation", "project-rule"]) {
+  for (const cls of ["by-design", "environmental", "invariant-violation"]) {
     const statement = { ...setExpression, class: cls };
     const got = review(report([tableFile("events", [statement])]), 2);
     assert.deepEqual(files(got.errors), ["schema/tables/public/events.sql"], cls);
     assert.deepEqual(got.warnings, [], cls);
   }
+  // A refusal of the whole plan keeps the route it would have run on and
+  // sets only the disposition, as pg-sprite does for CREATE TABLE IF NOT EXISTS.
+  const ifNotExists = {
+    sql: "CREATE TABLE IF NOT EXISTS public.pins (id bigint PRIMARY KEY)",
+    kind: "create-table",
+    route: "native",
+    disposition: "refuse",
+    reason: "unsupported-statement",
+    class: "by-design",
+  };
+  const got = review(report([tableFile("pins", [ifNotExists])]), 2);
+  assert.deepEqual(got.errors.map((e) => e.title), ["pg-sprite never runs this form"]);
+  assert.equal(got.rows[0].verdict, "Refused");
+  // An environment that stopped pg-sprite is not the change's fault.
+  const stopped = review(report([tableFile("events", [{ ...setExpression, class: "environmental" }])]), 2);
+  assert.match(renderSummary(stopped), /\n❌ \*\*The check could not finish\.\*\* This is not a problem with your change/);
 });
 
 test("a statement that blocks as written fails under Rule 6 and names pg-sprite's steps", () => {
@@ -208,7 +377,7 @@ test("a statement that blocks as written fails under Rule 6 and names pg-sprite'
   assert.deepEqual(titled(got.errors), [[
     "schema/tables/public/channels.sql",
     "Rule 6: blocks writes as written",
-    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md#add-column-then-constraint",
+    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/v0.5.11/docs/suggest-report.md#add-column-then-constraint",
   ]]);
   assert.deepEqual(got.warnings, []);
   assert.deepEqual(got.rows[0], {
@@ -262,7 +431,7 @@ test("a removed enum label and a removed table are warnings", () => {
     path: `${root}/schema/types/approval_status.sql`,
     kind: "enum_type",
     outcome: "no_changes",
-    result: { schema: "public", type: "approval_status", statements: [], advisories: [{ kind: "enum-label-kept", label: "expired" }] },
+    result: { format_version: 61, schema: "public", type: "approval_status", statements: [], advisories: [{ kind: "enum-label-kept", label: "expired" }] },
   };
   const got = review(report([enumFile], { source_only: ["table audit"] }));
   assert.deepEqual(got.errors, []);
@@ -270,22 +439,26 @@ test("a removed enum label and a removed table are warnings", () => {
     got.warnings.map((w) => w.message),
     [
       "`public.approval_status` keeps label `expired`, because PostgreSQL cannot drop a label from an enum type.",
-      "`table audit` is gone from schema/, and the plan drops nothing for it. Drop it in a contract step of its own (Rule 5).",
+      "`table audit` was removed from schema/, and pg-sprite plans no drop for a removed file. This PR's migration must drop it, once the release that stops using it has shipped (Rules 4 and 5).",
     ],
   );
+  const gateway = { ...report([], { source_only: ["table devices"] }), directory: `${root}/crates/buzz-push-gateway/schema` };
+  assert.deepEqual(review(gateway).warnings.map((w) => w.title), ["Removed from crates/buzz-push-gateway/schema/"]);
 });
 
 test("a failed run fails the check", () => {
   const errored = { path: `${root}/schema/tables/public/channels.sql`, kind: "table", outcome: "error", error: "parse: syntax error at or near \"TABEL\"" };
-  assert.deepEqual(
-    review(report([errored]), 1).errors.map((e) => e.message),
-    [
-      'pg-sprite exited 1. Its log is in the "Plan" step.',
-      'Parse: syntax error at or near "TABEL".',
-    ],
-  );
-  assert.equal(review(null, 1).errors.length, 2);
-  assert.equal(review(report([]), 3).errors.length, 1);
+  // The file's own error explains the exit code, so it is the only finding.
+  assert.deepEqual(review(report([errored]), 1).errors.map((e) => e.message), ['Parse: syntax error at or near "TABEL".']);
+  const stderr = "Usage: pg-sprite diff ...\n\npg-sprite: error: --source-dir: stat base/crates/x/schema: no such file or directory\n";
+  assert.deepEqual(titled(reviewReport(null, { exitCode: 1, root, directory: "crates/x/schema", stderr }).errors), [[
+    null,
+    "No plan",
+    'pg-sprite exited 1 and printed no plan for `crates/x/schema/`. It said `pg-sprite: error: --source-dir: stat base/crates/x/schema: no such file or directory`. Its full log is in the "Plan" step.',
+  ]]);
+  assert.deepEqual(review(report([]), 3).errors.map((e) => e.title), ["Plan incomplete"]);
+  assert.match(renderSummary(review(null, 1)), /\n❌ \*\*The check could not finish\.\*\*/);
+  assert.match(renderSummary(review(report([errored]), 1)), /\n❌ \*\*Fails\.\*\* Fix the finding below/);
 });
 
 test("anything the check does not know fails it", () => {
@@ -304,6 +477,19 @@ test("anything the check does not know fails it", () => {
   assert.equal(review(report([tableFile("events", [unknownClass])]), 2).errors.length, 1);
   assert.equal(review(report([unknownOutcome])).errors.length, 1);
   assert.equal(review({ ...report([]), format_version: 2 }).errors.length, 1);
+  // A new way to run a statement would otherwise read as online as written.
+  const unknownExecution = { ...addColumn, execution: "online-detach" };
+  assert.deepEqual(review(report([tableFile("events", [unknownExecution])])).errors.map((e) => e.title), ["Unknown to this check"]);
+  const unknownOwner = { ...functionInTableFile, result: { ...functionInTableFile.result, owner: "someone-else" } };
+  assert.deepEqual(review(report([unknownOwner]), 2).errors.map((e) => e.title), ["Unknown to this check"]);
+  // Each file's plan is versioned apart from the directory report around it.
+  const newerPlan = tableFile("channels", [addColumn]);
+  newerPlan.result.format_version = 62;
+  assert.deepEqual(titled(review(report([newerPlan])).errors), [[
+    "schema/tables/public/channels.sql",
+    "Plan format changed",
+    "pg-sprite printed plan format 62 for this file, and this check reads format 61. Update scripts/schema-plan.mjs with the pg-sprite pin.",
+  ]]);
 });
 
 test("annotations name the file and escape the message", () => {
@@ -314,6 +500,17 @@ test("annotations name the file and escape the message", () => {
   assert.deepEqual(got, [
     "::error file=schema/tables/public/a%2Cb.sql,title=Rule 6%3A rewrites::50%25 done%0Anext",
     "::warning title=Removed::no file",
+  ]);
+  // GitHub shows only a few annotations per step, so one file's findings
+  // under one title share one annotation.
+  const same = { file: "schema/tables/public/channels.sql", title: "Rule 6: rewrites the table" };
+  const grouped = annotations({
+    errors: [{ ...same, message: "first" }, { ...same, message: "second" }, { ...same, file: "other.sql", message: "third" }],
+    warnings: [],
+  });
+  assert.deepEqual(grouped, [
+    "::error file=schema/tables/public/channels.sql,title=Rule 6%3A rewrites the table::first (1 more like this in the job summary)",
+    "::error file=other.sql,title=Rule 6%3A rewrites the table::third",
   ]);
 });
 
@@ -327,7 +524,7 @@ test("the command writes the summary and exits 1 on a failure", () => {
   const planned = JSON.stringify(report([tableFile("channels", [retype])])).replaceAll(root, dir);
   writeFileSync(reportPath, planned);
   writeFileSync(summaryPath, "");
-  const run = spawnSync(process.execPath, [script, reportPath, "0"], {
+  const run = spawnSync(process.execPath, [script, reportPath, "0", "schema"], {
     cwd: dir,
     encoding: "utf8",
     env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, PG_SPRITE_VERSION: "v0.5.11", GITHUB_BASE_REF: "main" },
@@ -342,12 +539,12 @@ test("the command reviews each schema directory's report in one summary", () => 
   const gatewayRoot = `${root}/crates/buzz-push-gateway/schema`;
   const gatewayFile = { ...tableFile("devices", [dropColumn]), path: `${gatewayRoot}/tables/public/devices.sql` };
   const reports = [
-    [report([tableFile("channels", [addColumn])]), "0"],
-    [{ format_version: 1, directory: gatewayRoot, files: [gatewayFile] }, "0"],
-  ].map(([planned, exit], i) => {
+    [report([tableFile("channels", [addColumn])]), "0", "schema"],
+    [{ format_version: 1, directory: gatewayRoot, files: [gatewayFile] }, "0", "crates/buzz-push-gateway/schema"],
+  ].map(([planned, exit, planDir], i) => {
     const reportPath = path.join(dir, `plan-${i}.json`);
     writeFileSync(reportPath, JSON.stringify(planned).replaceAll(root, dir));
-    return [reportPath, exit];
+    return [reportPath, exit, planDir];
   });
   const env = { ...process.env };
   delete env.GITHUB_STEP_SUMMARY;
@@ -357,7 +554,9 @@ test("the command reviews each schema directory's report in one summary", () => 
   assert.match(run.stdout, /\| `tables\/public\/channels\.sql` \|/);
   assert.match(run.stdout, /\| `crates\/buzz-push-gateway\/schema\/tables\/public\/devices\.sql` \|/);
   assert.match(run.stdout, /^::warning file=crates\/buzz-push-gateway\/schema\/tables\/public\/devices\.sql,title=Drop needs a contract step::/m);
-  assert.equal(spawnSync(process.execPath, [script, reports[0][0]], { encoding: "utf8", env }).status, 2);
+  assert.equal(spawnSync(process.execPath, [script, reports[0][0], reports[0][1]], { encoding: "utf8", env }).status, 2);
+  // With no report at all, the plan must not read as an empty change.
+  assert.equal(spawnSync(process.execPath, [script], { encoding: "utf8", env }).status, 2);
 });
 
 test("merged reviews keep every finding and the first server version", () => {
@@ -373,10 +572,17 @@ test("the command fails closed on a report it cannot read", () => {
   // that executes these tests.
   const env = { ...process.env };
   delete env.GITHUB_STEP_SUMMARY;
-  const run = spawnSync(process.execPath, [script, path.join(dir, "missing.json"), "0"], { encoding: "utf8", env });
+  const run = spawnSync(process.execPath, [script, path.join(dir, "missing.json"), "0", "schema"], { encoding: "utf8", env });
   assert.equal(run.status, 1);
-  assert.match(run.stdout, /✅|❌/u);
-  assert.match(run.stdout, /\*\*No plan\*\*  \npg-sprite printed no plan\./);
+  assert.match(run.stdout, /\*\*No plan\*\*  \npg-sprite printed no plan for `schema\/`\./);
+  // A crash leaves an empty report, and the finding quotes pg-sprite's error
+  // from the stderr file beside it.
+  const crashed = path.join(dir, "plan-gateway.json");
+  writeFileSync(crashed, "");
+  writeFileSync(`${crashed}.err`, "Usage: pg-sprite diff ...\npg-sprite: error: unknown flag --bogus\n");
+  const crash = spawnSync(process.execPath, [script, crashed, "1", "crates/buzz-push-gateway/schema"], { encoding: "utf8", env });
+  assert.equal(crash.status, 1);
+  assert.match(crash.stdout, /pg-sprite exited 1 and printed no plan for `crates\/buzz-push-gateway\/schema\/`\. It said `pg-sprite: error: unknown flag --bogus`\./);
 });
 
 test("a table cell keeps a pipe in the SQL inside its cell", () => {
@@ -393,6 +599,6 @@ test("a new table and a new enum label say what they lock", () => {
   assert.equal(got.rows[0].why, "A new table locks nothing that exists.");
   const addValue = { ...addColumn, sql: "ALTER TYPE public.channel_type ADD VALUE 'voice'", kind: "add-enum-value", decisions: [{ operation: "ADD VALUE voice", route: "native", reason: "metadata-only" }] };
   addValue.exec_sql = [addValue.sql];
-  const enumFile = { path: `${root}/schema/types/channel_type.sql`, kind: "enum_type", outcome: "changes", result: { schema: "public", type: "channel_type", statements: [addValue] } };
+  const enumFile = { path: `${root}/schema/types/channel_type.sql`, kind: "enum_type", outcome: "changes", result: { format_version: 61, schema: "public", type: "channel_type", statements: [addValue] } };
   assert.equal(review(report([enumFile])).rows[0].why, "A new enum label locks no table.");
 });
