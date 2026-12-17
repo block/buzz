@@ -129,13 +129,26 @@ async fn matcher_loop(state: &AppState) {
 
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, the
-/// batch's named-only channels (system channels and any type added later), and
-/// its listed channels, where a mention reaches a non-member.
+/// batch's named-only channels (system channels and any type added later), its
+/// listed channels, where a mention reaches a non-member, and the lease
+/// authors' `/buzz/v1` mutes, empty unless `push_v1_mutes_enabled`.
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
+    read_state: buzz_db::push::PushReadState,
+}
+
+impl MatchContext {
+    /// Whether the lease author muted every scope the message sits in through
+    /// `/buzz/v1` and the message does not tag them: a mention gets through a
+    /// mute, as it does in the activity list.
+    fn muted_for(&self, event: &buzz_core::StoredEvent, author: &[u8], author_hex: &str) -> bool {
+        self.read_state
+            .quiet_for(event.channel_id, event.event.id.as_bytes(), author)
+            && !mentions_reader(&event.event, author_hex)
+    }
 }
 
 async fn load_match_context(
@@ -177,12 +190,47 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
+    let read_state = load_read_state(state, batch, channels, &memberships).await?;
     Ok(MatchContext {
         leases,
         memberships,
         named_only,
         listed,
+        read_state,
     })
+}
+
+/// The batch's `/buzz/v1` read state, empty unless `push_v1_mutes_enabled`.
+/// Only channel members' mutes are read: a non-member reaches a wake only by
+/// a mention, which a mute never holds back.
+async fn load_read_state(
+    state: &AppState,
+    batch: &buzz_db::push::ClaimedMatchBatch,
+    channels: Vec<uuid::Uuid>,
+    memberships: &HashSet<(uuid::Uuid, Vec<u8>)>,
+) -> anyhow::Result<buzz_db::push::PushReadState> {
+    if !state.config.push_v1_mutes_enabled {
+        return Ok(buzz_db::push::PushReadState::default());
+    }
+    let mut members: Vec<Vec<u8>> = memberships
+        .iter()
+        .map(|(_, author)| author.clone())
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    let event_ids: Vec<Vec<u8>> = batch
+        .jobs
+        .iter()
+        .map(|job| job.event.event.id.as_bytes().to_vec())
+        .collect();
+    Ok(state
+        .db
+        .push_read_state(
+            Scope::Channels(batch.community, channels),
+            &event_ids,
+            &members,
+        )
+        .await?)
 }
 
 async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
@@ -334,14 +382,18 @@ fn match_job(
                 continue;
             }
         }
-        let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
+        if context.muted_for(&job.event, &lease.author, &author_hex) {
+            metrics::counter!("buzz_push_v1_muted_total").increment(1);
+            continue;
+        }
+        let Some(subscriptions) = readable_subscriptions(lease) else {
+            continue;
+        };
         let mut class: Option<&str> = None;
-        for sub in &subscriptions {
-            let filter: Filter =
-                serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
-            if !push_filter_authorized_for_event(&filter, &job.event.event, &author_hex)
-                || !push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
-                || !filters_match(std::slice::from_ref(&filter), &job.event)
+        for (sub, filter) in &subscriptions {
+            if !push_filter_authorized_for_event(filter, &job.event.event, &author_hex)
+                || !push_filter_reads_channel(filter, job.event.channel_id, &context.named_only)
+                || !filters_match(std::slice::from_ref(filter), &job.event)
             {
                 continue;
             }
@@ -403,6 +455,37 @@ fn mentioned_readers(event: &nostr::Event) -> HashSet<&str> {
         .collect()
 }
 
+/// A lease's subscriptions with their parsed filters, or `None` when this
+/// relay cannot read them (for example a field only a newer relay knows,
+/// during a rolling deploy or after a rollback). Skipping the lease costs only
+/// its own author's wake; failing the job would cost every reader of the
+/// message theirs.
+fn readable_subscriptions(
+    lease: &buzz_db::push::MatchLease,
+) -> Option<Vec<(Subscription, Filter)>> {
+    let parsed = serde_json::from_value::<Vec<Subscription>>(lease.subscriptions.clone()).and_then(
+        |subscriptions| {
+            subscriptions
+                .into_iter()
+                .map(|sub| {
+                    let filter =
+                        serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
+                    Ok((sub, filter))
+                })
+                .collect()
+        },
+    );
+    match parsed {
+        Ok(subscriptions) => Some(subscriptions),
+        Err(error) => {
+            // Per lease per message, so debug: the counter is the signal.
+            debug!(installation = %lease.installation_id, %error, "push lease unreadable; skipped");
+            metrics::counter!("buzz_push_lease_unreadable_total").increment(1);
+            None
+        }
+    }
+}
+
 /// Whether `event` mentions `reader_hex`, by the same rule as matching.
 fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
     mentioned_readers(event).contains(reader_hex)
@@ -446,10 +529,42 @@ async fn wake_authorized(
     {
         return Ok(false);
     }
-    match wake.channel_id {
-        Some(channel) => channel_authorizes_wake(state, wake, channel).await,
-        None => Ok(true),
+    let Some(channel) = wake.channel_id else {
+        return Ok(true);
+    };
+    Ok(channel_authorizes_wake(state, wake, channel).await?
+        && !wake_muted_since_match(state, wake, channel).await?)
+}
+
+/// Send-time counterpart of the matcher's mute rule, so a mute or unfollow
+/// set after the wake was queued still holds it back. Mute state changes no
+/// lease generation, so lease revalidation cannot catch it. A mention still
+/// gets through; a message no longer stored sends nothing.
+async fn wake_muted_since_match(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    channel: uuid::Uuid,
+) -> buzz_db::Result<bool> {
+    if !state.config.push_v1_mutes_enabled {
+        return Ok(false);
     }
+    let read_state = state
+        .db
+        .push_read_state(
+            Scope::Channels(wake.community, vec![channel]),
+            std::slice::from_ref(&wake.event_id),
+            std::slice::from_ref(&wake.author),
+        )
+        .await?;
+    if !read_state.quiet_for(Some(channel), &wake.event_id, &wake.author) {
+        return Ok(false);
+    }
+    let author_hex = hex::encode(&wake.author);
+    Ok(!state
+        .db
+        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
+        .await?
+        .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
 }
 
 /// Send-time counterpart of the matcher's channel rule: the lease author is a
@@ -984,6 +1099,7 @@ mod tests {
                 (future, "later-type".to_owned()),
             ]),
             listed: Default::default(),
+            read_state: Default::default(),
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1077,6 +1193,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
+            read_state: Default::default(),
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1126,6 +1243,7 @@ mod tests {
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
+                read_state: Default::default(),
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1153,6 +1271,53 @@ mod tests {
     /// (plain and someone-else messages wake); drop the listed check →
     /// RED (private, unlisted or system mentions wake); count owner
     /// attribution as a mention → RED.
+    /// A lease this relay cannot read (here a subscription field it does not
+    /// know, and a filter it cannot parse) is skipped on its own: the job
+    /// still succeeds and every readable lease still wakes. Mutation: fail
+    /// the job on an unreadable lease (the old `?`) → RED.
+    #[test]
+    fn an_unreadable_lease_costs_only_its_own_wake() {
+        let channel = uuid::Uuid::new_v4();
+        let readers: Vec<nostr::Keys> = (0..3).map(|_| nostr::Keys::generate()).collect();
+        let subscriptions = [
+            serde_json::json!([{"filter": {"kinds": [9]}, "class": "default"}]),
+            serde_json::json!([{"filter": {"kinds": [9]}, "class": "default", "newer": true}]),
+            serde_json::json!([{"filter": {"kinds": "nine"}, "class": "default"}]),
+        ];
+        let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
+        let context = MatchContext {
+            leases: readers
+                .iter()
+                .zip(subscriptions)
+                .map(|(keys, subscriptions)| buzz_db::push::MatchLease {
+                    author: author(keys),
+                    installation_id: "phone".into(),
+                    generation: 1,
+                    subscriptions,
+                    expires_at: Utc::now().timestamp() + 3600,
+                })
+                .collect(),
+            memberships: readers.iter().map(|keys| (channel, author(keys))).collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+            read_state: Default::default(),
+        };
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        let job = buzz_db::push::BatchedMatch {
+            event: buzz_core::StoredEvent::new(event, Some(channel)),
+            attempt: 1,
+        };
+        let woken: Vec<Vec<u8>> = match_job(&job, &context)
+            .expect("an unreadable lease does not fail the job")
+            .into_iter()
+            .map(|wake| wake.author)
+            .collect();
+        assert_eq!(woken, vec![author(&readers[0])]);
+    }
+
     #[test]
     fn nonmember_wakes_only_when_mentioned_in_a_listed_channel() {
         let outsider = nostr::Keys::generate();
@@ -1174,6 +1339,7 @@ mod tests {
             memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
+            read_state: Default::default(),
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1287,6 +1453,10 @@ mod tests {
 #[cfg(test)]
 #[path = "push_runtime/delivery_postgres_tests.rs"]
 mod delivery_postgres_tests;
+
+#[cfg(test)]
+#[path = "push_runtime/v1_mutes_postgres_tests.rs"]
+mod v1_mutes_postgres_tests;
 
 #[cfg(test)]
 mod shutdown_tests {

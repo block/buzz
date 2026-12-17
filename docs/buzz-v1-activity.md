@@ -426,7 +426,7 @@ carryover is open, that mark waits for it, as in the follow move above.
 
 Two choices here are defaults that wait on product answers (Open
 questions, below): that unfollowing is muting, not leaving the list; and that
-`auto` exists. Following changes nothing about push.
+`auto` exists. Following adds no push (see [Push](#push)).
 
 Posting a message moves your own read position to it, in the thread and, for a
 top-level or broadcast message, in the channel. No intent is needed. It does not
@@ -457,6 +457,27 @@ user actually saw. `mark_through` takes the greatest; only
 `mark_unread` with a message moves a position back. Arrival is the accepting
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
+
+### Push
+
+A phone's push lease (NIP-PL) says what may wake it. With
+`BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay also skips a message where the
+lease's author has muted every scope the message sits in through this API,
+unless the message tags them with `p`. It checks when it queues a wake and
+again just before it sends one, so a mute set in between still holds it back:
+
+| The message | Skipped when |
+|---|---|
+| top-level, in a conversation | the conversation is `muted` |
+| a reply | its thread is `muted` or unfollowed |
+| a reply broadcast to the channel | both the thread and the conversation are |
+
+A mute of a conversation does not reach its threads: a reply in one of them
+still wakes whoever the lease matches, unless that thread is itself muted or
+unfollowed. A followed thread wakes nothing a lease would not already wake. Messages outside a channel, and
+agents-only messages, are unchanged. The flag is off by default. It reads only
+the state this API holds, so turn it on once phones keep their mutes and
+follows here; until then a phone's own lease filters keep doing what they do.
 
 ## Moving over from NIP-RS
 
