@@ -2392,6 +2392,13 @@ async fn http_self_membership_count_ignores_filters_with_bridge_extensions() {
         1,
         "the self-membership shape answers from the roster"
     );
+    let mut limited = own_entry.clone();
+    limited["limit"] = json!(1);
+    assert_eq!(
+        bridge_count(bridge(&f, &writer, "/count", json!([limited])).await),
+        1,
+        "a limit keeps the shortcut"
+    );
     let mut scoped = own_entry;
     scoped["#buzz-channel"] = json!([channel.to_string()]);
     assert_eq!(

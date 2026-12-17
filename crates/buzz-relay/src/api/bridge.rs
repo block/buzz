@@ -5038,6 +5038,40 @@ pub(crate) mod postgres_tests {
     }
 
     #[test]
+    fn only_the_exact_self_count_keys_take_the_shortcut() {
+        let shape = || {
+            serde_json::json!({
+                "kinds": [39002],
+                "#d": ["00000000-0000-4000-8000-000000000000"],
+                "#p": ["ab"],
+            })
+        };
+        assert!(only_self_count_keys(&shape()));
+        let mut limited = shape();
+        limited["limit"] = serde_json::json!(1);
+        assert!(only_self_count_keys(&limited), "limit is allowed");
+        for extra in [
+            "#buzz-channel",
+            "consistency",
+            "before_id",
+            "top_level",
+            "#unknown-tag",
+            "since",
+        ] {
+            let mut filter = shape();
+            filter[extra] = serde_json::json!(["x"]);
+            assert!(!only_self_count_keys(&filter), "{extra}");
+        }
+        for not_an_object in [
+            serde_json::json!(null),
+            serde_json::json!([39002]),
+            serde_json::json!("kinds"),
+        ] {
+            assert!(!only_self_count_keys(&not_an_object), "{not_an_object}");
+        }
+    }
+
+    #[test]
     fn extract_before_id_valid_hex() {
         let hex = "a".repeat(64);
         let raw = serde_json::json!({ "before_id": hex });
