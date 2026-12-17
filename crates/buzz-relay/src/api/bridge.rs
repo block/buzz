@@ -1897,7 +1897,7 @@ pub async fn query_events(
             .or_else(|| value.get("summaries"))
             .and_then(Value::as_array)
             .map(Vec::len),
-        Ok(QueryPayload::Raw { result_count, .. }) => *result_count,
+        Ok(QueryPayload::Raw(_)) => None,
         Err(_) => None,
     };
     if let Some(n) = returned {
@@ -1911,17 +1911,14 @@ pub async fn query_events(
 
 enum QueryPayload {
     Json(Json<Value>),
-    Raw {
-        response: Response,
-        result_count: Option<usize>,
-    },
+    Raw(Response),
 }
 
 impl IntoResponse for QueryPayload {
     fn into_response(self) -> Response {
         match self {
             Self::Json(json) => json.into_response(),
-            Self::Raw { response, .. } => response,
+            Self::Raw(response) => response,
         }
     }
 }
@@ -2079,10 +2076,7 @@ async fn query_member_events(
     if read_state_snapshot::requested(&raw_filters) {
         return read_state_snapshot::query(state, tenant, &pubkey, &raw_filters)
             .await
-            .map(|response| QueryPayload::Raw {
-                response,
-                result_count: None,
-            });
+            .map(QueryPayload::Raw);
     }
 
     // Get channels this user can access — same enforcement as WS REQ handler.
@@ -12795,7 +12789,7 @@ pub(crate) mod postgres_tests {
                         .await
                         .map(|payload| match payload {
                             QueryPayload::Json(Json(events)) => events,
-                            QueryPayload::Raw { .. } => unreachable!("expected JSON array payload"),
+                            QueryPayload::Raw(_) => unreachable!("expected JSON array payload"),
                         })
                         .map_err(|(status, _)| status)
                 })

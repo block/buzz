@@ -136,6 +136,10 @@ pub enum DbError {
     #[error("invalid data: {0}")]
     InvalidData(String),
 
+    /// A blocking worker task failed to complete (cancelled or panicked).
+    #[error("blocking task failed: {0}")]
+    TaskFailed(String),
+
     /// A partition the catalog audit had already listed was dropped before the
     /// audit finished. A fresh snapshot sees a consistent catalog.
     #[error("partition catalog changed mid-audit: {0}")]
@@ -470,6 +474,7 @@ impl DatastoreSpanError for DbError {
             E::InviteRevokeForbidden => "invite_revoke_forbidden",
             E::Serde(_) => "serde",
             E::InvalidData(_) => "invalid_data",
+            E::TaskFailed(_) => "task_failed",
             E::PartitionDroppedMidAudit(_) => "partition_dropped_mid_audit",
             E::ServingWritesNotDrained { .. } => "serving_writes_not_drained",
             E::DeletionSafety(_) => "deletion_safety",
@@ -499,6 +504,7 @@ impl DbError {
         let kind = match self {
             E::Serde(_) => "serde",
             E::InvalidData(_) => "invalid_data",
+            E::TaskFailed(_) => "task_failed",
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",

@@ -87,7 +87,7 @@ where
                 "read-state snapshot scope mismatch".into(),
             ));
         }
-        if !verify_event_id(&event) {
+        if !verify_event_id(&event) || !event.verify_signature() {
             return Err(DbError::InvalidData(
                 "invalid signed read-state snapshot event".into(),
             ));
@@ -111,6 +111,22 @@ where
     })
 }
 
+async fn build_read_state_snapshot_offloaded<I>(
+    community: CommunityId,
+    author: nostr::PublicKey,
+    expected_count: usize,
+    decoded_events: I,
+) -> Result<ReadStateSnapshot>
+where
+    I: IntoIterator<Item = Result<Option<nostr::Event>>> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        build_read_state_snapshot_from_events(community, author, expected_count, decoded_events)
+    })
+    .await
+    .map_err(|err| DbError::TaskFailed(format!("read-state snapshot worker failed: {err}")))?
+}
+
 impl Db {
     /// Load all current kind-30078 events for exactly one author and community.
     ///
@@ -119,12 +135,10 @@ impl Db {
     /// query-page cap is involved. Any corrupt row or budget overflow fails the
     /// whole operation before a caller can assert completeness.
     ///
-    /// Row decoding, NIP-01 content-id verification, and compact JSON
-    /// serialization run on Tokio's blocking pool after the writer connection is
-    /// released, keeping async worker threads responsive under concurrent
-    /// reconnects. Because events are Schnorr-verified before insertion into
-    /// `events`, reads verify canonical NIP-01 content-id hashes instead of
-    /// repeating secp256k1 signature math on already-ingested rows.
+    /// Row decoding, NIP-01 content-id verification, Schnorr signature
+    /// verification, and compact JSON serialization run on Tokio's blocking
+    /// pool after the writer connection is released, keeping async worker
+    /// threads responsive under concurrent reconnects.
     ///
     /// Scope: [`Scope::User`] naming the author. A cross-scope read: it reads
     /// the author's kind:30078 events in every channel and in Home.
@@ -187,18 +201,14 @@ impl Db {
             });
         }
         let expected_count = count as usize;
-        tokio::task::spawn_blocking(move || {
-            build_read_state_snapshot_from_events(
-                community,
-                author,
-                expected_count,
-                rows.into_iter().map(|row| {
-                    super::event::row_to_stored_event(row).map(|opt| opt.map(|s| s.event))
-                }),
-            )
-        })
+        build_read_state_snapshot_offloaded(
+            community,
+            author,
+            expected_count,
+            rows.into_iter()
+                .map(|row| super::event::row_to_stored_event(row).map(|opt| opt.map(|s| s.event))),
+        )
         .await
-        .map_err(|err| DbError::InvalidData(format!("read-state snapshot worker failed: {err}")))?
     }
 }
 
@@ -487,11 +497,67 @@ mod unit_tests {
         assert_eq!(reparsed, legacy_vals);
     }
 
+    #[test]
+    fn build_snapshot_rejects_mutated_signature_with_valid_id() {
+        let keys = Keys::generate();
+        let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let event = EventBuilder::new(Kind::Custom(30078), r#"{"slot":1}"#)
+            .tags([Tag::identifier("slot-1")])
+            .custom_created_at(Timestamp::from(1_789_090_000))
+            .sign_with_keys(&keys)
+            .unwrap();
+
+        let mut mutated_sig = *event.sig.as_ref();
+        mutated_sig[0] ^= 0xff;
+        let reconstructed = super::super::event::reconstruct_event(
+            event.id.as_bytes(),
+            &event.pubkey.to_bytes(),
+            event.created_at.as_secs() as i64,
+            event.kind.as_u16(),
+            event.tags.clone().to_vec(),
+            event.content.clone(),
+            &mutated_sig,
+        )
+        .expect("mutated 64-byte signature reconstructs into Event");
+
+        assert!(verify_event_id(&reconstructed));
+        assert!(!reconstructed.verify_signature());
+
+        let result = build_read_state_snapshot_from_events(
+            community,
+            keys.public_key(),
+            1,
+            std::iter::once(Ok(Some(reconstructed))),
+        );
+        assert!(
+            matches!(result, Err(DbError::InvalidData(_))),
+            "expected InvalidData for mutated signature, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_offload_join_error_is_not_classified_as_invalid_data() {
+        let keys = Keys::generate();
+        let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let panicking = std::iter::from_fn(|| -> Option<Result<Option<Event>>> {
+            panic!("simulated blocking worker panic")
+        });
+
+        let err = build_read_state_snapshot_offloaded(community, keys.public_key(), 1, panicking)
+            .await
+            .expect_err("panicking blocking task must return an error");
+
+        assert!(
+            matches!(err, DbError::TaskFailed(_)),
+            "JoinError must map to DbError::TaskFailed, not DbError::InvalidData: {err:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn snapshot_build_offloaded_does_not_stall_tokio_worker() {
         let keys = Keys::generate();
         let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
-        let events: Vec<Event> = (0..512)
+        let events: Vec<Event> = (0..64)
             .map(|i| {
                 EventBuilder::new(Kind::Custom(30078), format!(r#"{{"c":"ch-{i}","ts":{i}}}"#))
                     .tags([Tag::identifier(format!("read-state:{i}"))])
@@ -503,35 +569,51 @@ mod unit_tests {
 
         let author = keys.public_key();
         let expected_len = events.len();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = done.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let probe = tokio::spawn(async move {
+            let _ = ready_tx.send(());
             let mut max_gap = Duration::ZERO;
+            let mut ticks = 0usize;
             let mut last = Instant::now();
-            for _ in 0..10 {
+            while !done_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 let now = Instant::now();
                 let gap = now.duration_since(last);
                 if gap > max_gap {
                     max_gap = gap;
                 }
+                ticks += 1;
                 last = now;
             }
-            max_gap
+            (ticks, max_gap)
         });
+        ready_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
 
-        let snap = tokio::task::spawn_blocking(move || {
-            build_read_state_snapshot_from_events(
+        let snap = tokio::spawn(async move {
+            build_read_state_snapshot_offloaded(
                 community,
                 author,
                 expected_len,
-                events.into_iter().map(|e| Ok(Some(e))),
+                events.into_iter().enumerate().map(|(idx, e)| {
+                    if idx == 0 {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Ok(Some(e))
+                }),
             )
+            .await
         })
         .await
         .unwrap()
         .unwrap();
 
-        let max_gap = probe.await.unwrap();
-        assert_eq!(snap.events.len(), 512);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ticks, max_gap) = probe.await.unwrap();
+        assert_eq!(snap.events.len(), expected_len);
+        assert!(ticks > 0, "probe task never ran during snapshot build");
         assert!(
             max_gap < Duration::from_millis(100),
             "Tokio worker stalled for {max_gap:?}"
@@ -612,16 +694,13 @@ mod unit_tests {
 
         let (after_snap, after_wall) = tokio::spawn(async move {
             let start = Instant::now();
-            let snap = tokio::task::spawn_blocking(move || {
-                build_read_state_snapshot_from_events(
-                    community,
-                    author,
-                    events.len(),
-                    events.into_iter().map(|e| Ok(Some(e))),
-                )
-            })
+            let snap = build_read_state_snapshot_offloaded(
+                community,
+                author,
+                events.len(),
+                events.into_iter().map(|e| Ok(Some(e))),
+            )
             .await
-            .unwrap()
             .unwrap();
             (snap, start.elapsed())
         })

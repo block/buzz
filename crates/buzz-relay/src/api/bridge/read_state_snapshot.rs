@@ -32,6 +32,28 @@ pub(super) fn requested(filters: &[Value]) -> bool {
         .any(|f| f.get("read_state_snapshot").is_some())
 }
 
+fn map_snapshot_error(error: buzz_db::DbError) -> (StatusCode, Json<Value>) {
+    match error {
+        buzz_db::DbError::ReadStateSnapshotTooLarge => api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "read_state_snapshot exceeds event or byte limit; cannot prove complete",
+        ),
+        // A stored event that cannot be read back fails every retry;
+        // clients may stop waiting for it, unlike a storage failure.
+        buzz_db::DbError::InvalidData(_) => {
+            tracing::error!(%error, "read-state snapshot unreadable");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, UNREADABLE)
+        }
+        _ => {
+            tracing::error!(%error, "read-state snapshot failed");
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "read_state_snapshot unavailable; cannot prove complete",
+            )
+        }
+    }
+}
+
 pub(super) async fn query(
     state: &AppState,
     tenant: &TenantContext,
@@ -55,25 +77,7 @@ pub(super) async fn query(
         .db
         .read_state_snapshot(Scope::User(tenant.community(), *author))
         .await
-        .map_err(|error| match error {
-            buzz_db::DbError::ReadStateSnapshotTooLarge => api_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "read_state_snapshot exceeds event or byte limit; cannot prove complete",
-            ),
-            // A stored event that cannot be read back fails every retry;
-            // clients may stop waiting for it, unlike a storage failure.
-            buzz_db::DbError::InvalidData(_) => {
-                tracing::error!(%error, "read-state snapshot unreadable");
-                api_error(StatusCode::SERVICE_UNAVAILABLE, UNREADABLE)
-            }
-            _ => {
-                tracing::error!(%error, "read-state snapshot failed");
-                api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "read_state_snapshot unavailable; cannot prove complete",
-                )
-            }
-        })?;
+        .map_err(map_snapshot_error)?;
     Ok(Json(ReadStateSnapshotEnvelope {
         read_state_snapshot: 1,
         complete: true,
@@ -83,6 +87,32 @@ pub(super) async fn query(
         events: snapshot.events,
     })
     .into_response())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn task_failed_maps_to_retryable_503_not_permanent_unreadable() {
+        let (status, Json(body)) = map_snapshot_error(buzz_db::DbError::TaskFailed(
+            "read-state snapshot worker failed: task cancelled".into(),
+        ));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body["error"],
+            "read_state_snapshot unavailable; cannot prove complete"
+        );
+        assert_ne!(body["error"], UNREADABLE);
+
+        let (status, Json(body)) =
+            map_snapshot_error(buzz_db::DbError::InvalidData("bad sig".into()));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], UNREADABLE);
+
+        let (status, _) = map_snapshot_error(buzz_db::DbError::ReadStateSnapshotTooLarge);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }
 
 #[cfg(test)]
