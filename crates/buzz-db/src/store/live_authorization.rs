@@ -92,8 +92,6 @@ pub struct LiveAuthorizationState {
     pub require_relay_membership: bool,
     /// Whether the principal is currently in the community relay roster.
     pub relay_member: bool,
-    /// Whether its current owner is currently in the community relay roster.
-    pub owner_is_relay_member: bool,
     /// Whether the principal, captured owner, or current owner has an active community ban.
     pub banned: bool,
 }
@@ -153,12 +151,6 @@ async fn live_authorization_state_batch(
                ) AS relay_member,
                EXISTS (
                    SELECT 1
-                   FROM relay_members
-                   WHERE relay_members.community_id = requested.community_id
-                     AND relay_members.pubkey = encode(users.agent_owner_pubkey, 'hex')
-               ) AS owner_is_relay_member,
-               EXISTS (
-                   SELECT 1
                    FROM community_bans
                    WHERE community_bans.community_id = requested.community_id
                      AND community_bans.pubkey IN
@@ -200,7 +192,6 @@ async fn live_authorization_state_batch(
                 agent_owner_pubkey,
                 require_relay_membership: row.try_get("require_relay_membership")?,
                 relay_member: row.try_get("relay_member")?,
-                owner_is_relay_member: row.try_get("owner_is_relay_member")?,
                 banned: row.try_get("banned")?,
             })
         })
@@ -604,11 +595,10 @@ mod postgres_tests {
         let agent_state = state(community_a, agent);
         assert_eq!(agent_state.agent_owner_pubkey, Some(current_owner));
         assert_eq!(agent_state.session_owner_pubkey, Some(owner));
-        assert!(agent_state.session_owner_is_relay_member);
         assert!(!agent_state.relay_member);
         assert!(
-            agent_state.owner_is_relay_member,
-            "active bans are reported independently of roster membership"
+            agent_state.session_owner_is_relay_member,
+            "active bans are reported independently of the captured owner's roster membership"
         );
         assert!(
             agent_state.banned,
