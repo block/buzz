@@ -226,6 +226,12 @@ pub struct MappedImportEvent {
     pub root_created_at: Option<DateTime<Utc>>,
     /// Nesting depth (`0` for channel roots, `>= 1` for replies).
     pub depth: i32,
+    /// Whether this mapped parent (and its thread root, if any) is currently
+    /// live (`deleted_at IS NULL`) and locked `FOR SHARE` in the batch tx.
+    /// `false` when a previously imported parent was deleted between batches,
+    /// allowing the caller to degrade orphaned replies to top-level roots
+    /// rather than permanently stalling the import session.
+    pub is_live: bool,
 }
 
 /// Prepared batch returned by the caller's signing closure inside
@@ -465,7 +471,7 @@ async fn enforce_moderation_in_transaction(
     let state =
         crate::moderation::restriction_state_on(tx.conn(), community_id, auth.requester_pubkey)
             .await?;
-    if state.banned || state.muted_until.is_some_and(|until| until > Utc::now()) {
+    if state.banned || state.muted_until.is_some() {
         return Err(DbError::ChannelImportRestricted {
             banned: state.banned,
             own_banned: state.own_banned,
@@ -1288,6 +1294,18 @@ impl Db {
                     .transpose()?;
                 let root_created_at: Option<DateTime<Utc>> = mr.try_get("root_event_created_at")?;
                 let depth: i32 = mr.try_get("depth")?;
+                // Lock live parent (and distinct root) FOR SHARE up front so
+                // concurrent deletes serialize cleanly and already-deleted
+                // parents report `is_live = false` (allowing the caller to
+                // degrade orphaned replies to roots without stalling the session).
+                let parent_live =
+                    lock_live_import_parent(&mut tx, channel_id, &event_id, created_at).await?;
+                let root_live = match (parent_live, root_event_id, root_created_at) {
+                    (true, Some(root_id), Some(root_ts)) if root_id != event_id => {
+                        lock_live_import_parent(&mut tx, channel_id, &root_id, root_ts).await?
+                    }
+                    (live, _, _) => live,
+                };
                 parent_map.insert(
                     source_id,
                     MappedImportEvent {
@@ -1296,6 +1314,7 @@ impl Db {
                         root_event_id,
                         root_created_at,
                         depth,
+                        is_live: parent_live && root_live,
                     },
                 );
             }

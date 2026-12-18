@@ -515,7 +515,9 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
     .await
     .expect_err("duplicate source_message_id across batches must fail");
 
-    // Soft-delete root event; replying to it in batch 2 must be rejected.
+    // Soft-delete root event; attaching thread_meta to the tombstone is still rejected,
+    // while parent_map reports `is_live == false` so callers degrade orphaned replies
+    // to top-level roots instead of permanently stalling the session.
     sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(&root_id)
@@ -525,7 +527,7 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
 
     let reply_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "reply to deleted");
     f.db.commit_channel_import_batch(
-        scope,
+        scope.clone(),
         session.id,
         &auth,
         2,
@@ -533,6 +535,10 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
         &["dup-id".into()],
         |_, parent_map| {
             let p = parent_map.get("dup-id").expect("mapped");
+            assert!(
+                !p.is_live,
+                "soft-deleted parent must report is_live = false"
+            );
             Ok(PreparedImportBatch {
                 items: vec![PreparedImportItem {
                     source_message_id: "reply-1".into(),
@@ -551,7 +557,40 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
         },
     )
     .await
-    .expect_err("reply to soft-deleted parent must fail");
+    .expect_err("reply attaching thread_meta to soft-deleted parent must fail");
+
+    // Degrading the orphaned reply to a root (thread_meta: None) succeeds and advances seq.
+    let degraded_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "orphan degraded");
+    let degraded =
+        f.db.commit_channel_import_batch(
+            scope,
+            session.id,
+            &auth,
+            2,
+            [4u8; 32],
+            &["dup-id".into()],
+            |_, parent_map| {
+                let p = parent_map.get("dup-id").expect("mapped");
+                assert!(!p.is_live);
+                Ok(PreparedImportBatch {
+                    items: vec![PreparedImportItem {
+                        source_message_id: "reply-1".into(),
+                        event: degraded_ev,
+                        thread_meta: None,
+                    }],
+                    media_publication_hashes: Vec::new(),
+                })
+            },
+        )
+        .await
+        .expect("degraded orphan reply must commit cleanly");
+    assert!(matches!(
+        degraded,
+        BatchCommitOutcome::Committed {
+            newly_inserted: 1,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
