@@ -98,6 +98,10 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
    - Before `warm_until` elapses, returns `425 Too Early` with `Retry-After`.
    - Each batch carries a 1-based monotonic `seq` and up to 100 canonical
      `ImportMessage` items (`buzz-import` crate).
+   - Send each parent before its replies in the same session. An unknown
+     parent returns `400 Bad Request`. A deleted parent or thread root returns
+     `409 Conflict`. Either error rejects the whole batch. Correct the input
+     and retry at the same sequence number.
    - Relay-signs deterministic `kind:9` events off the DB lock (in
      `spawn_blocking`), commits with set-based `UNNEST` writes, updates
      historical `thread_metadata.last_reply_at`, enqueues `search_outbox`, and
@@ -105,8 +109,8 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
    - Retrying `seq == last_batch_seq` with the identical payload returns
      `200 OK` with `duplicate: true` without duplicating rows or re-checking
      media storage.
-   - Status codes: `409 Conflict` (sequence conflict, duplicate source ID, or
-     closed session), `410 Gone` (idle expiry past 5 minutes — call `POST /jobs`
+   - Status codes: `409 Conflict` (sequence conflict, previously committed source ID,
+     deleted parent or root, or closed session), `410 Gone` (idle expiry past 5 minutes — call `POST /jobs`
      with `resume_job_id` to re-arm warm-up), `413 Payload Too Large` (body
      limit exceeded), `425 Too Early` (warming up), `429 Too Many Requests`
      (pod batch permits saturated).

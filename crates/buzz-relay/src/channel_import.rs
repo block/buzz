@@ -175,23 +175,6 @@ fn estimate_tags_bytes(tags: &[Tag]) -> usize {
         .sum()
 }
 
-fn build_unsigned_event_id(
-    relay_keys: &Keys,
-    kind: Kind,
-    created_at: Timestamp,
-    tags: Vec<Tag>,
-    content: String,
-) -> buzz_db::Result<[u8; 32]> {
-    let unsigned = EventBuilder::new(kind, content)
-        .custom_created_at(created_at)
-        .tags(tags)
-        .build(relay_keys.public_key());
-    Ok(unsigned
-        .id
-        .ok_or_else(|| DbError::InvalidData("unsigned event missing id".into()))?
-        .to_bytes())
-}
-
 fn sign_deterministic_event(
     relay_keys: &Keys,
     kind: Kind,
@@ -399,151 +382,12 @@ fn materialize_message_parts(
     ))
 }
 
-/// Compute the deterministic event IDs of any top-level messages in `messages`
-/// that are referenced as a parent by another message in the same batch.
-///
-/// Called before signing so `Db::lookup_tombstoned_event_ids` can flag any
-/// previously soft-deleted root in the same batch, letting its same-batch
-/// children degrade cleanly to roots instead of rolling back on every retry.
-/// Compute deterministic event IDs for every in-batch message (top-level roots
-/// AND nested replies) referenced as a `parent_source_message_id` by another
-/// message in `messages`, simulating [`prepare_import_batch`]'s parent
-/// resolution against `persisted_parents` and `known_tombstoned` without
-/// performing Schnorr signing.
-///
-/// The HTTP handler runs this in a small fixed-point loop against
-/// [`buzz_db::Db::lookup_tombstoned_event_ids`] so soft-deleted in-batch roots
-/// AND soft-deleted nested replies are detected before signing their children.
-pub fn compute_in_batch_parent_ids(
-    relay_keys: &Keys,
-    session: &ChannelImportSession,
-    messages: &[ImportMessage],
-    persisted_parents: &HashMap<String, MappedImportEvent>,
-    known_tombstoned: &HashSet<[u8; 32]>,
-    prior_source_ids: &HashSet<String>,
-    policy: &SigningPolicy,
-) -> buzz_db::Result<Vec<[u8; 32]>> {
-    let referenced: HashSet<&str> = messages
-        .iter()
-        .filter_map(|m| m.parent_source_message_id.as_deref())
-        .collect();
-    if referenced.is_empty() {
-        return Ok(Vec::new());
-    }
-    let channel_id_str = session.channel_id.to_string();
-    let channel_disc = source_channel_discriminator(session);
-    let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
-    let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
-    let mut dummy_media = BTreeSet::new();
-    let mut in_batch_parents: HashMap<String, MappedImportEvent> =
-        HashMap::with_capacity(referenced.len());
-    let mut parent_ids = Vec::with_capacity(referenced.len());
-
-    for msg in messages {
-        if !referenced.contains(msg.source_message_id.as_str()) {
-            continue;
-        }
-        let parent_ref = if let Some(ref parent_src_id) = msg.parent_source_message_id {
-            let live_parent = match in_batch_parents
-                .get(parent_src_id)
-                .or_else(|| persisted_parents.get(parent_src_id))
-            {
-                Some(m) if m.is_live => Some(m.clone()),
-                Some(_) => None,
-                // If the parent was previously imported in an earlier session
-                // and skipped in an earlier batch of this re-import (because
-                // its own ancestor was tombstoned), treat it as non-live across
-                // the batch boundary rather than failing with InvalidData.
-                None if prior_source_ids.contains(parent_src_id) => None,
-                None => {
-                    return Err(DbError::InvalidData(format!(
-                        "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
-                    )));
-                }
-            };
-            if let Some(m) = live_parent {
-                Some(m)
-            } else if prior_source_ids.contains(&msg.source_message_id) {
-                // Previously imported reply whose parent is now tombstoned will
-                // be skipped (never promoted to a new top-level event ID);
-                // record a dead placeholder so nested children also see it as dead.
-                in_batch_parents.insert(
-                    msg.source_message_id.clone(),
-                    MappedImportEvent {
-                        event_id: [0u8; 32],
-                        created_at: DateTime::from_timestamp(msg.created_at, 0)
-                            .unwrap_or_else(Utc::now),
-                        root_event_id: None,
-                        root_created_at: None,
-                        depth: 0,
-                        is_live: false,
-                    },
-                );
-                continue;
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (
-            effective_secs,
-            created_dt,
-            final_content,
-            tags,
-            _,
-            mapped_root_id,
-            mapped_root_ts,
-            mapped_depth,
-        ) = materialize_message_parts(
-            session,
-            &channel_id_str,
-            &channel_disc,
-            msg,
-            parent_ref.as_ref(),
-            policy,
-            max_future_secs,
-            &mut dummy_media,
-        )?;
-        let id = build_unsigned_event_id(
-            relay_keys,
-            kind,
-            Timestamp::from(effective_secs as u64),
-            tags,
-            final_content,
-        )?;
-        let is_live = !known_tombstoned.contains(&id);
-        in_batch_parents.insert(
-            msg.source_message_id.clone(),
-            MappedImportEvent {
-                event_id: id,
-                created_at: created_dt,
-                root_event_id: mapped_root_id,
-                root_created_at: mapped_root_ts,
-                depth: mapped_depth,
-                is_live,
-            },
-        );
-        parent_ids.push(id);
-    }
-    Ok(parent_ids)
-}
-
-/// Convert one validated batch of [`ImportMessage`]s into a relay-signed
-/// [`PreparedImportBatch`] using `persisted_parents` from
-/// `channel_import_event_map` + `thread_metadata`, `tombstoned_event_ids` for
-/// previously soft-deleted deterministic in-batch parents, `prior_source_ids`
-/// for source messages already imported into this channel from the same source
-/// (so re-importing a reply whose parent was deleted never mints a new top-level
-/// event ID that republishes deleted text or duplicates a live reply), and an
-/// in-batch lookup for parents appearing earlier in the same batch.
+/// Resolve each reply against this session in source order. The commit locks and checks all referenced events.
 pub fn prepare_import_batch(
     relay_keys: &Keys,
     session: &ChannelImportSession,
     messages: &[ImportMessage],
     persisted_parents: &HashMap<String, MappedImportEvent>,
-    tombstoned_event_ids: &HashSet<[u8; 32]>,
-    prior_source_ids: &HashSet<String>,
     policy: &SigningPolicy,
 ) -> buzz_db::Result<PreparedImportBatch> {
     let channel_id_str = session.channel_id.to_string();
@@ -558,48 +402,20 @@ pub fn prepare_import_batch(
 
     for msg in messages {
         let parent_ref = if let Some(ref parent_src_id) = msg.parent_source_message_id {
-            let live_parent = match in_batch_parents
+            let parent = in_batch_parents
                 .get(parent_src_id)
                 .or_else(|| persisted_parents.get(parent_src_id))
-            {
-                Some(m) if m.is_live => Some(m.clone()),
-                Some(_) => None,
-                // If the parent was previously imported in an earlier session
-                // and skipped in an earlier batch of this re-import, treat it
-                // as non-live across the batch boundary so children can skip or
-                // degrade cleanly instead of stalling with InvalidData.
-                None if prior_source_ids.contains(parent_src_id) => None,
-                None => {
-                    return Err(DbError::InvalidData(format!(
-                        "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
-                    )));
-                }
-            };
-            if let Some(m) = live_parent {
-                Some(m)
-            } else if prior_source_ids.contains(&msg.source_message_id) {
-                // This reply was already imported into this channel in a prior
-                // session (and may have been soft-deleted or remain live under
-                // its original reply event ID). Do NOT drop its `e` tag to mint
-                // a new top-level event ID — skip it cleanly instead.
-                in_batch_parents.insert(
-                    msg.source_message_id.clone(),
-                    MappedImportEvent {
-                        event_id: [0u8; 32],
-                        created_at: DateTime::from_timestamp(msg.created_at, 0)
-                            .unwrap_or_else(Utc::now),
-                        root_event_id: None,
-                        root_created_at: None,
-                        depth: 0,
-                        is_live: false,
-                    },
-                );
-                continue;
-            } else {
-                // Never-imported reply whose parent was soft-deleted degrades
-                // safely to a top-level channel root so the session advances.
-                None
+                .ok_or_else(|| {
+                    DbError::InvalidData(format!(
+                        "unknown parent_source_message_id {parent_src_id:?}"
+                    ))
+                })?;
+            if !parent.is_live {
+                return Err(DbError::ChannelImportConflict(
+                    "deleted parent or root".into(),
+                ));
             }
+            Some(parent)
         } else {
             None
         };
@@ -618,7 +434,7 @@ pub fn prepare_import_batch(
             &channel_id_str,
             &channel_disc,
             msg,
-            parent_ref.as_ref(),
+            parent_ref,
             policy,
             max_future_secs,
             &mut media_publications,
@@ -627,7 +443,6 @@ pub fn prepare_import_batch(
         let ts = Timestamp::from(effective_secs as u64);
         let event = sign_deterministic_event(relay_keys, kind, ts, tags, final_content)?;
         let event_id: [u8; 32] = *event.id.as_bytes();
-        let is_live = !tombstoned_event_ids.contains(&event_id);
 
         in_batch_parents.insert(
             msg.source_message_id.clone(),
@@ -637,7 +452,7 @@ pub fn prepare_import_batch(
                 root_event_id: mapped_root_id,
                 root_created_at: mapped_root_ts,
                 depth: mapped_depth,
-                is_live,
+                is_live: true,
             },
         );
         prepared.push(PreparedImportItem {
@@ -724,16 +539,8 @@ mod tests {
         };
         let mut policy = base_policy("https://relay.example.org/media", &[]);
         policy.allow_trusted_actor_attribution = false;
-        let err = prepare_import_batch(
-            &keys,
-            &session,
-            &[msg],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect_err("non-operator must not forge actor tag");
+        let err = prepare_import_batch(&keys, &session, &[msg], &HashMap::new(), &policy)
+            .expect_err("non-operator must not forge actor tag");
         assert!(matches!(err, DbError::AccessDenied(_)));
     }
 
@@ -809,13 +616,42 @@ mod tests {
             is_synthetic_stub: false,
         };
 
+        let deleted = HashMap::from([(
+            "m1".to_owned(),
+            MappedImportEvent {
+                event_id: [1; 32],
+                created_at: DateTime::from_timestamp(root.created_at, 0).unwrap(),
+                root_event_id: None,
+                root_created_at: None,
+                depth: 0,
+                is_live: false,
+            },
+        )]);
+        assert!(matches!(
+            prepare_import_batch(
+                &keys,
+                &session,
+                std::slice::from_ref(&reply1),
+                &deleted,
+                &policy
+            ),
+            Err(DbError::ChannelImportConflict(_))
+        ));
+        let unknown = prepare_import_batch(
+            &keys,
+            &session,
+            std::slice::from_ref(&reply1),
+            &HashMap::new(),
+            &policy,
+        );
+        assert!(
+            matches!(unknown, Err(DbError::InvalidData(reason)) if reason.contains("unknown parent"))
+        );
         let batch = prepare_import_batch(
             &keys,
             &session,
             &[root, reply1, reply2],
             &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
             &policy,
         )
         .expect("prepare batch");
@@ -869,16 +705,8 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(
-            &keys,
-            &session,
-            &[unauth_msg],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect_err("unauthorized local media blob must be rejected");
+        let err = prepare_import_batch(&keys, &session, &[unauth_msg], &HashMap::new(), &policy)
+            .expect_err("unauthorized local media blob must be rejected");
         assert!(matches!(err, DbError::AccessDenied(_)));
 
         // Far-future message timestamp must be rejected.
@@ -898,21 +726,13 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(
-            &keys,
-            &session,
-            &[future_msg],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect_err("far-future message must be rejected");
+        let err = prepare_import_batch(&keys, &session, &[future_msg], &HashMap::new(), &policy)
+            .expect_err("far-future message must be rejected");
         assert!(matches!(err, DbError::InvalidData(_)));
     }
 
     #[test]
-    fn synthetic_stub_tombstoned_in_batch_root_and_source_channel_discrimination() {
+    fn synthetic_stub_and_source_channel_discrimination() {
         let keys = Keys::generate();
         let session_a = sample_session();
         let mut session_b = session_a.clone();
@@ -944,8 +764,6 @@ mod tests {
             &session_a,
             std::slice::from_ref(&forged_stub),
             &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
             &policy,
         )
         .expect("stub prepares");
@@ -953,204 +771,9 @@ mod tests {
 
         // Two distinct source channels importing an identical message into the
         // same Buzz channel must produce distinct event IDs.
-        let batch_b = prepare_import_batch(
-            &keys,
-            &session_b,
-            &[forged_stub],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect("session b prepares");
+        let batch_b =
+            prepare_import_batch(&keys, &session_b, &[forged_stub], &HashMap::new(), &policy)
+                .expect("session b prepares");
         assert_ne!(batch_a.items[0].event.id, batch_b.items[0].event.id);
-
-        // Same-batch root whose deterministic ID is tombstoned degrades its
-        // same-batch child reply cleanly to a top-level root.
-        let root = ImportMessage {
-            source_message_id: "r1".into(),
-            created_at: 1_700_000_100,
-            created_at_ms: None,
-            author: ImportAuthor {
-                source_id: "U1".into(),
-                display_name: "Alice".into(),
-                trusted_actor_pubkey: None,
-            },
-            content: "Previously deleted root".into(),
-            parent_source_message_id: None,
-            broadcast: false,
-            attachments: Vec::new(),
-            reactions: Vec::new(),
-            is_synthetic_stub: false,
-        };
-        let child = ImportMessage {
-            source_message_id: "c1".into(),
-            created_at: 1_700_000_200,
-            created_at_ms: None,
-            author: ImportAuthor {
-                source_id: "U2".into(),
-                display_name: "Bob".into(),
-                trusted_actor_pubkey: None,
-            },
-            content: "Child of tombstoned root".into(),
-            parent_source_message_id: Some("r1".into()),
-            broadcast: true,
-            attachments: Vec::new(),
-            reactions: Vec::new(),
-            is_synthetic_stub: false,
-        };
-        let root_ids = compute_in_batch_parent_ids(
-            &keys,
-            &session_a,
-            &[root.clone(), child.clone()],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect("compute parent ids");
-        assert_eq!(root_ids.len(), 1);
-        let tombstones: HashSet<[u8; 32]> = root_ids.into_iter().collect();
-
-        // When `child` has NEVER been imported before (`prior_source_ids` empty),
-        // it safely degrades to a top-level root.
-        let degraded = prepare_import_batch(
-            &keys,
-            &session_a,
-            &[root.clone(), child.clone()],
-            &HashMap::new(),
-            &tombstones,
-            &HashSet::new(),
-            &policy,
-        )
-        .expect("never-imported child of tombstoned in-batch root degrades cleanly");
-        assert_eq!(degraded.items.len(), 2);
-        assert!(degraded.items[1].thread_meta.is_none());
-        assert!(!degraded.items[1].event.tags.iter().any(|t| t
-            .as_slice()
-            .first()
-            .map(String::as_str)
-            == Some("e")));
-
-        // Both-deleted (or root-deleted + live-reply) re-import in a fresh job:
-        // `child` is already in `prior_source_ids`, so it MUST be skipped rather
-        // than re-signed without its `e` tag and republished as a live post.
-        let prior_ids: HashSet<String> = ["r1".to_string(), "c1".to_string()].into_iter().collect();
-        let reimport_skipped = prepare_import_batch(
-            &keys,
-            &session_a,
-            &[root.clone(), child.clone()],
-            &HashMap::new(),
-            &tombstones,
-            &prior_ids,
-            &policy,
-        )
-        .expect("previously imported reply under tombstoned root must be skipped");
-        assert_eq!(
-            reimport_skipped.items.len(),
-            1,
-            "previously imported reply must NOT be republished as a new top-level event"
-        );
-        assert_eq!(reimport_skipped.items[0].source_message_id, "r1");
-
-        // Cross-batch nested reply C referencing previously skipped reply B
-        // (not in current job's `persisted_parents`, present in `prior_source_ids`):
-        // - If C was also previously imported -> skipped cleanly (0 items, no InvalidData).
-        // - If C is brand-new -> degrades cleanly to a top-level root.
-        let cross_batch_child = ImportMessage {
-            source_message_id: "g_cross".into(),
-            created_at: 1_700_000_350,
-            created_at_ms: None,
-            author: ImportAuthor {
-                source_id: "U3".into(),
-                display_name: "Cara".into(),
-                trusted_actor_pubkey: None,
-            },
-            content: "Cross-batch reply to skipped B".into(),
-            parent_source_message_id: Some("c1".into()),
-            broadcast: false,
-            attachments: Vec::new(),
-            reactions: Vec::new(),
-            is_synthetic_stub: false,
-        };
-        let cross_new = prepare_import_batch(
-            &keys,
-            &session_a,
-            std::slice::from_ref(&cross_batch_child),
-            &HashMap::new(),
-            &HashSet::new(),
-            &prior_ids,
-            &policy,
-        )
-        .expect("new cross-batch child of skipped reply degrades cleanly");
-        assert_eq!(cross_new.items.len(), 1);
-        assert!(cross_new.items[0].thread_meta.is_none());
-
-        let mut prior_with_cross = prior_ids.clone();
-        prior_with_cross.insert("g_cross".to_string());
-        let cross_prev = prepare_import_batch(
-            &keys,
-            &session_a,
-            &[cross_batch_child],
-            &HashMap::new(),
-            &HashSet::new(),
-            &prior_with_cross,
-            &policy,
-        )
-        .expect("previously imported cross-batch child of skipped reply skips cleanly");
-        assert!(cross_prev.items.is_empty());
-
-        // Nested reply chain A -> B -> C where B is soft-deleted must also be
-        // discovered by `compute_in_batch_parent_ids` so C degrades cleanly.
-        let grandchild = ImportMessage {
-            source_message_id: "g1".into(),
-            created_at: 1_700_000_300,
-            created_at_ms: None,
-            author: ImportAuthor {
-                source_id: "U3".into(),
-                display_name: "Cara".into(),
-                trusted_actor_pubkey: None,
-            },
-            content: "Reply to tombstoned nested reply B".into(),
-            parent_source_message_id: Some("c1".into()),
-            broadcast: false,
-            attachments: Vec::new(),
-            reactions: Vec::new(),
-            is_synthetic_stub: false,
-        };
-        let nested_parent_ids = compute_in_batch_parent_ids(
-            &keys,
-            &session_a,
-            &[root.clone(), child.clone(), grandchild.clone()],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect("compute nested parent ids");
-        assert_eq!(
-            nested_parent_ids.len(),
-            2,
-            "must include both root A and nested reply B"
-        );
-        let b_only_tombstone: HashSet<[u8; 32]> = [nested_parent_ids[1]].into_iter().collect();
-        let nested_prepared = prepare_import_batch(
-            &keys,
-            &session_a,
-            &[root, child, grandchild],
-            &HashMap::new(),
-            &b_only_tombstone,
-            &HashSet::new(),
-            &policy,
-        )
-        .expect("grandchild of tombstoned nested reply B degrades cleanly");
-        assert!(
-            nested_prepared.items[1].thread_meta.is_some(),
-            "B links to live root A"
-        );
-        assert!(
-            nested_prepared.items[2].thread_meta.is_none(),
-            "C must degrade to top-level root when nested parent B is tombstoned"
-        );
     }
 }

@@ -280,8 +280,7 @@ pub struct MappedImportEvent {
     pub depth: i32,
     /// Whether this mapped parent (and its thread root, if any) is currently
     /// live (`deleted_at IS NULL`). `false` when a previously imported parent
-    /// was deleted between batches, allowing the caller to degrade orphaned
-    /// replies to top-level roots rather than stalling the import session.
+    /// or its root was deleted between batches.
     pub is_live: bool,
 }
 
@@ -396,9 +395,7 @@ pub enum BatchCommitOutcome {
         /// Terminal session status.
         status: ImportSessionStatus,
     },
-    /// A reply parent or thread root was deleted concurrently between preflight
-    /// and the locked commit transaction; the caller should re-preflight and
-    /// re-sign once so orphaned replies degrade cleanly to roots.
+    /// A referenced parent or root failed the locked liveness check.
     ParentStale,
 }
 
@@ -1631,85 +1628,6 @@ impl Db {
             session,
             parent_map,
         })
-    }
-
-    /// Return the subset of `event_ids` that already exist in `channel_id` as
-    /// soft-deleted tombstones (`deleted_at IS NOT NULL`).
-    ///
-    /// Called before signing reply events whose parent is a deterministic root
-    /// in the same batch so re-importing a previously soft-deleted root
-    /// degrades its children cleanly to top-level roots instead of rolling back.
-    pub async fn lookup_tombstoned_event_ids(
-        &self,
-        scope: Scope,
-        event_ids: &[[u8; 32]],
-    ) -> Result<HashSet<[u8; 32]>> {
-        if event_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let (community_id, channel_id) = scope.channel_key()?;
-        let id_vecs: Vec<Vec<u8>> = event_ids.iter().map(|id| id.to_vec()).collect();
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT id FROM events \
-             WHERE community_id = $1 \
-               AND channel_id = $2 \
-               AND id = ANY($3) \
-               AND deleted_at IS NOT NULL",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&id_vecs)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = HashSet::with_capacity(rows.len());
-        for id_vec in rows {
-            if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
-                out.insert(arr);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Return the subset of `source_message_ids` that were already imported
-    /// into this `(community_id, channel_id)` from `(source_namespace,
-    /// source_channel_id)` in any session (prior or current).
-    ///
-    /// Used before promoting an orphan reply whose parent is tombstoned so a
-    /// previously imported reply (whether subsequently soft-deleted or still
-    /// live) is never re-signed without its `e` tag and republished or
-    /// duplicated under a new event ID.
-    pub async fn lookup_prior_source_message_ids(
-        &self,
-        scope: Scope,
-        source_namespace: &str,
-        source_channel_id: &str,
-        source_message_ids: &[String],
-    ) -> Result<HashSet<String>> {
-        if source_message_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let (community_id, channel_id) = scope.channel_key()?;
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT m.source_message_id \
-             FROM channel_import_event_map m \
-             JOIN channel_import_jobs j \
-               ON j.community_id = m.community_id \
-              AND j.channel_id = m.channel_id \
-              AND j.id = m.job_id \
-             WHERE m.community_id = $1 \
-               AND m.channel_id = $2 \
-               AND m.source_message_id = ANY($3) \
-               AND j.source_namespace = $4 \
-               AND j.source_channel_id = $5",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(source_message_ids)
-        .bind(source_namespace)
-        .bind(source_channel_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().collect())
     }
 
     /// Commit one sequential pre-signed historical import batch atomically

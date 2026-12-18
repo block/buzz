@@ -38,8 +38,7 @@ use super::auth::{self, Error, Principal};
 use crate::api::admin::auth::{lookup_admin_principal, AdminRole, AdminSource};
 use crate::api::media_access::MediaReadMode;
 use crate::channel_import::{
-    compute_in_batch_parent_ids, current_unix_secs, extract_batch_attachment_hashes,
-    prepare_import_batch, SigningPolicy,
+    current_unix_secs, extract_batch_attachment_hashes, prepare_import_batch, SigningPolicy,
 };
 use crate::handlers::auth::BanSource;
 use crate::handlers::ingest::{BanRefusal, IngestError};
@@ -674,227 +673,153 @@ pub(super) async fn commit_batch(
         principal.tenant.host(),
     );
 
-    let mut authorized_media_hashes: Option<HashSet<String>> = None;
-
-    // Up to 2 attempts: attempt 2 only runs if a live parent delete raced
-    // between preflight and the locked commit transaction (`ParentStale`).
-    for attempt in 0..2 {
-        // Step 1: Run read-only authorization + session + duplicate-ack +
-        // parent preflight BEFORE any media I/O or Schnorr signing.
-        let (session, parent_map) = match state
-            .db
-            .preflight_channel_import_batch(
-                scope.clone(),
-                job_id,
-                &import_auth,
-                req.seq,
-                digest,
-                &parent_ids,
-            )
-            .await
-            .map_err(|err| map_db_error(err, has_token_owner))?
-        {
-            BatchPreflightOutcome::Ready {
-                session,
-                parent_map,
-            } => (session, parent_map),
-            BatchPreflightOutcome::DuplicateAck { session } => {
-                return Ok(no_store_json(
-                    StatusCode::OK,
-                    &CommitImportBatchResponse {
-                        session: session_to_response(session),
-                        newly_inserted: 0,
-                        duplicate: true,
-                    },
-                ));
-            }
-            BatchPreflightOutcome::WarmingUp {
-                warm_until,
-                retry_after_secs,
-            } => return Ok(warming_up_response(warm_until, retry_after_secs)),
-            BatchPreflightOutcome::SessionExpired => {
-                return Err(Error::new(StatusCode::GONE, "session_expired").into());
-            }
-            BatchPreflightOutcome::SequenceConflict { expected_seq } => {
-                return Ok(sequence_conflict_response(expected_seq));
-            }
-            BatchPreflightOutcome::SessionClosed { .. } => {
-                return Err(Error::new(StatusCode::CONFLICT, "session_closed").into());
-            }
-        };
-
-        // Step 2: Authorize referenced local Blossom media once (only after
-        // session/role/duplicate-ack checks have passed).
-        if authorized_media_hashes.is_none() {
-            let hashes = authorize_batch_media(
-                &state,
-                &principal,
-                &actor_bytes,
-                &media_base_url,
-                &req.messages,
-            )
-            .await?;
-            authorized_media_hashes = Some(hashes);
-        }
-
-        let policy = SigningPolicy {
-            allow_trusted_actor_attribution: import_auth.allow_operator_override,
-            media_base_url: media_base_url.clone(),
-            enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
-            authorized_media_hashes: authorized_media_hashes.clone().unwrap_or_default(),
-            now_secs: current_unix_secs(),
-        };
-
-        // Step 3: Load previously imported source_message_ids for this
-        // channel+source so re-importing a reply whose parent was deleted never
-        // republishes deleted text (or duplicates a live reply) under a new
-        // top-level event ID, then detect any soft-deleted deterministic
-        // in-batch parents (roots AND nested replies) in a fixed-point loop.
-        let mut prior_lookup_set: HashSet<String> = HashSet::new();
-        for m in &req.messages {
-            if let Some(ref parent_id) = m.parent_source_message_id {
-                prior_lookup_set.insert(m.source_message_id.clone());
-                prior_lookup_set.insert(parent_id.clone());
-            }
-        }
-        let batch_source_ids: Vec<String> = prior_lookup_set.into_iter().collect();
-        let prior_source_ids = state
-            .db
-            .lookup_prior_source_message_ids(
-                scope.clone(),
-                &session.source_namespace,
-                &session.source_channel_id,
-                &batch_source_ids,
-            )
-            .await
-            .map_err(|err| map_db_error(err, has_token_owner))?;
-
-        let mut checked_parent_ids: HashSet<[u8; 32]> = HashSet::new();
-        let mut tombstoned_ids: HashSet<[u8; 32]> = HashSet::new();
-        loop {
-            let candidate_ids = compute_in_batch_parent_ids(
-                &state.relay_keypair,
-                &session,
-                &req.messages,
-                &parent_map,
-                &tombstoned_ids,
-                &prior_source_ids,
-                &policy,
-            )
-            .map_err(|err| map_db_error(err, has_token_owner))?;
-            let unchecked: Vec<[u8; 32]> = candidate_ids
-                .into_iter()
-                .filter(|id| checked_parent_ids.insert(*id))
-                .collect();
-            if unchecked.is_empty() {
-                break;
-            }
-            let found = state
-                .db
-                .lookup_tombstoned_event_ids(scope.clone(), &unchecked)
-                .await
-                .map_err(|err| map_db_error(err, has_token_owner))?;
-            if found.is_empty() {
-                break;
-            }
-            tombstoned_ids.extend(found);
-        }
-
-        // Step 4: Perform all Schnorr signing on a blocking thread OUTSIDE any
-        // DB transaction or lock hold.
-        let relay_keys = state.relay_keypair.clone();
-        let messages_for_sign = req.messages.clone();
-        let session_for_sign = session.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_import_batch(
-                &relay_keys,
-                &session_for_sign,
-                &messages_for_sign,
-                &parent_map,
-                &tombstoned_ids,
-                &prior_source_ids,
-                &policy,
-            )
-        })
+    // Step 1: Run read-only authorization + session + duplicate-ack +
+    // parent preflight BEFORE any media I/O or Schnorr signing.
+    let (session, parent_map) = match state
+        .db
+        .preflight_channel_import_batch(
+            scope.clone(),
+            job_id,
+            &import_auth,
+            req.seq,
+            digest,
+            &parent_ids,
+        )
         .await
-        .map_err(|_| RespErr::from(Error::unavailable()))?
+        .map_err(|err| map_db_error(err, has_token_owner))?
+    {
+        BatchPreflightOutcome::Ready {
+            session,
+            parent_map,
+        } => (session, parent_map),
+        BatchPreflightOutcome::DuplicateAck { session } => {
+            return Ok(no_store_json(
+                StatusCode::OK,
+                &CommitImportBatchResponse {
+                    session: session_to_response(session),
+                    newly_inserted: 0,
+                    duplicate: true,
+                },
+            ));
+        }
+        BatchPreflightOutcome::WarmingUp {
+            warm_until,
+            retry_after_secs,
+        } => return Ok(warming_up_response(warm_until, retry_after_secs)),
+        BatchPreflightOutcome::SessionExpired => {
+            return Err(Error::new(StatusCode::GONE, "session_expired").into());
+        }
+        BatchPreflightOutcome::SequenceConflict { expected_seq } => {
+            return Ok(sequence_conflict_response(expected_seq));
+        }
+        BatchPreflightOutcome::SessionClosed { .. } => {
+            return Err(Error::new(StatusCode::CONFLICT, "session_closed").into());
+        }
+    };
+
+    // Step 2: Authorize referenced local Blossom media once (only after
+    // session/role/duplicate-ack checks have passed).
+    let authorized_media_hashes = authorize_batch_media(
+        &state,
+        &principal,
+        &actor_bytes,
+        &media_base_url,
+        &req.messages,
+    )
+    .await?;
+
+    let policy = SigningPolicy {
+        allow_trusted_actor_attribution: import_auth.allow_operator_override,
+        media_base_url,
+        enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
+        authorized_media_hashes,
+        now_secs: current_unix_secs(),
+    };
+
+    // Step 3: Perform all Schnorr signing on a blocking thread OUTSIDE any
+    // DB transaction or lock hold.
+    let relay_keys = state.relay_keypair.clone();
+    let messages_for_sign = req.messages;
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_import_batch(
+            &relay_keys,
+            &session,
+            &messages_for_sign,
+            &parent_map,
+            &policy,
+        )
+    })
+    .await
+    .map_err(|_| RespErr::from(Error::unavailable()))?
+    .map_err(|err| map_db_error(err, has_token_owner))?;
+
+    let batch_item_count = prepared.items.len();
+    let audit_hook = build_operator_import_audit_hook(
+        community,
+        actor_bytes,
+        operator_source.as_ref(),
+        "commit_batch",
+        channel_id,
+        json!({
+            "seq": req.seq,
+            "batch_messages": batch_item_count,
+            "trusted_actor_count": trusted_actor_count,
+        }),
+    );
+
+    // Step 4: Commit pre-signed batch with set-based UNNEST writes (and
+    // transactional operator audit append if applicable).
+    let outcome = state
+        .db
+        .commit_channel_import_batch_with_hook(
+            scope.clone(),
+            job_id,
+            &import_auth,
+            req.seq,
+            digest,
+            prepared,
+            audit_hook,
+        )
+        .await
         .map_err(|err| map_db_error(err, has_token_owner))?;
 
-        let batch_item_count = prepared.items.len();
-        let audit_hook = build_operator_import_audit_hook(
-            community,
-            actor_bytes,
-            operator_source.as_ref(),
-            "commit_batch",
-            channel_id,
-            json!({
-                "seq": req.seq,
-                "batch_messages": batch_item_count,
-                "trusted_actor_count": trusted_actor_count,
-            }),
-        );
-
-        // Step 5: Commit pre-signed batch with set-based UNNEST writes (and
-        // transactional operator audit append if applicable).
-        let outcome = state
-            .db
-            .commit_channel_import_batch_with_hook(
-                scope.clone(),
-                job_id,
-                &import_auth,
-                req.seq,
-                digest,
-                prepared,
-                audit_hook,
-            )
-            .await
-            .map_err(|err| map_db_error(err, has_token_owner))?;
-
-        match outcome {
-            BatchCommitOutcome::Committed {
-                session,
+    match outcome {
+        BatchCommitOutcome::Committed {
+            session,
+            newly_inserted,
+        } => Ok(no_store_json(
+            StatusCode::OK,
+            &CommitImportBatchResponse {
+                session: session_to_response(session),
                 newly_inserted,
-            } => {
-                return Ok(no_store_json(
-                    StatusCode::OK,
-                    &CommitImportBatchResponse {
-                        session: session_to_response(session),
-                        newly_inserted,
-                        duplicate: false,
-                    },
-                ));
-            }
-            BatchCommitOutcome::DuplicateAck { session } => {
-                return Ok(no_store_json(
-                    StatusCode::OK,
-                    &CommitImportBatchResponse {
-                        session: session_to_response(session),
-                        newly_inserted: 0,
-                        duplicate: true,
-                    },
-                ));
-            }
-            BatchCommitOutcome::WarmingUp {
-                warm_until,
-                retry_after_secs,
-            } => return Ok(warming_up_response(warm_until, retry_after_secs)),
-            BatchCommitOutcome::SessionExpired => {
-                return Err(Error::new(StatusCode::GONE, "session_expired").into());
-            }
-            BatchCommitOutcome::SequenceConflict { expected_seq } => {
-                return Ok(sequence_conflict_response(expected_seq));
-            }
-            BatchCommitOutcome::SessionClosed { .. } => {
-                return Err(Error::new(StatusCode::CONFLICT, "session_closed").into());
-            }
-            BatchCommitOutcome::ParentStale if attempt == 0 => continue,
-            BatchCommitOutcome::ParentStale => {
-                return Err(Error::new(StatusCode::CONFLICT, "parent_stale").into());
-            }
+                duplicate: false,
+            },
+        )),
+        BatchCommitOutcome::DuplicateAck { session } => Ok(no_store_json(
+            StatusCode::OK,
+            &CommitImportBatchResponse {
+                session: session_to_response(session),
+                newly_inserted: 0,
+                duplicate: true,
+            },
+        )),
+        BatchCommitOutcome::WarmingUp {
+            warm_until,
+            retry_after_secs,
+        } => Ok(warming_up_response(warm_until, retry_after_secs)),
+        BatchCommitOutcome::SessionExpired => {
+            Err(Error::new(StatusCode::GONE, "session_expired").into())
+        }
+        BatchCommitOutcome::SequenceConflict { expected_seq } => {
+            Ok(sequence_conflict_response(expected_seq))
+        }
+        BatchCommitOutcome::SessionClosed { .. } => {
+            Err(Error::new(StatusCode::CONFLICT, "session_closed").into())
+        }
+        BatchCommitOutcome::ParentStale => {
+            Err(Error::new(StatusCode::CONFLICT, "parent_stale").into())
         }
     }
-
-    Err(Error::unavailable().into())
 }
 
 /// `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/complete`

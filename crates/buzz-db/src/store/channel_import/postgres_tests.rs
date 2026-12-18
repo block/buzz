@@ -642,6 +642,102 @@ async fn renewal_unanchored_rewarm_and_source_binding() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn ordered_replay_with_deleted_intermediate_reply_conflicts_atomically() {
+    let f = fixture().await;
+    let auth = auth_for(&f.owner_key);
+    let scope = Scope::Channel(f.community, f.channel_id);
+    let mut items = Vec::new();
+    let mut previous = None;
+    let mut root = None;
+    for depth in 0..3 {
+        let ts = 1_700_000_000 + i64::from(depth);
+        let event = signed_msg(&f.relay_keys, f.channel_id, ts, &format!("message {depth}"));
+        let thread_meta = previous.map(|parent| ImportedThreadMeta {
+            parent_event_id: Some(parent),
+            parent_event_created_at: DateTime::from_timestamp(ts - 1, 0),
+            root_event_id: root.clone(),
+            root_event_created_at: DateTime::from_timestamp(1_700_000_000, 0),
+            depth,
+            broadcast: false,
+        });
+        let id = event.id.as_bytes().to_vec();
+        root.get_or_insert_with(|| id.clone());
+        previous = Some(id);
+        items.push(PreparedImportItem {
+            source_message_id: depth.to_string(),
+            event,
+            thread_meta,
+        });
+    }
+    let batch = PreparedImportBatch {
+        items,
+        media_publication_hashes: vec![],
+    };
+    for replay in [false, true] {
+        let job =
+            f.db.start_or_resume_channel_import_session(
+                scope.clone(),
+                &auth,
+                StartImportSessionParams {
+                    channel_id: f.channel_id,
+                    resume_job_id: None,
+                    source_namespace: "slack".into(),
+                    source_channel_id: "C100".into(),
+                    source_channel_name: "eng".into(),
+                    total_messages: 3,
+                    require_private_target: false,
+                },
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' WHERE community_id = $1 AND channel_id = $2 AND id = $3")
+            .bind(f.community.as_uuid()).bind(f.channel_id).bind(job.id).execute(f.db.pool()).await.unwrap();
+        let outcome = f
+            .db
+            .commit_channel_import_batch(scope.clone(), job.id, &auth, 1, [1; 32], batch.clone())
+            .await
+            .unwrap();
+        if replay {
+            assert!(matches!(outcome, BatchCommitOutcome::ParentStale));
+            let pre =
+                f.db.preflight_channel_import_batch(
+                    scope.clone(),
+                    job.id,
+                    &auth,
+                    1,
+                    [1; 32],
+                    &["0".into(), "1".into(), "2".into()],
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(pre, BatchPreflightOutcome::Ready {parent_map, ..} if parent_map.is_empty())
+            );
+        } else {
+            assert!(matches!(
+                outcome,
+                BatchCommitOutcome::Committed {
+                    newly_inserted: 3,
+                    ..
+                }
+            ));
+            f.db.finish_channel_import_session(
+                scope.clone(),
+                job.id,
+                &auth,
+                ImportSessionStatus::Completed,
+            )
+            .await
+            .unwrap();
+            let deleted = sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND channel_id = $2 AND id = $3")
+                .bind(f.community.as_uuid()).bind(f.channel_id).bind(batch.items[1].event.id.as_bytes().to_vec()).execute(f.db.pool()).await.unwrap();
+            assert_eq!(deleted.rows_affected(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     let f = fixture().await;
     let auth = auth_for(&f.owner_key);
@@ -717,20 +813,13 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
         .expect_err("duplicate source_message_id across batches must conflict");
     assert!(matches!(dup_err, DbError::ChannelImportConflict(_)));
 
-    // Soft-delete root event: preflight reports `is_live == false` AND lookup_tombstoned_event_ids
-    // flags it; attempting to commit thread_meta targeting the tombstone returns ParentStale.
+    // Deleted roots fail both preflight liveness and the locked check.
     sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(&root_id)
         .execute(f.db.pool())
         .await
         .expect("soft-delete root");
-
-    let tombstones =
-        f.db.lookup_tombstoned_event_ids(scope.clone(), &[root_id.as_slice().try_into().unwrap()])
-            .await
-            .expect("tombstone lookup");
-    assert!(tombstones.contains(&<[u8; 32]>::try_from(root_id.as_slice()).unwrap()));
 
     let pre =
         f.db.preflight_channel_import_batch(
@@ -780,54 +869,6 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
         .expect("stale parent returns ParentStale outcome");
     assert!(matches!(stale, BatchCommitOutcome::ParentStale));
 
-    // Degrading the orphaned reply to a root (thread_meta: None) succeeds and advances seq.
-    let degraded_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "orphan degraded");
-    let degraded =
-        f.db.commit_channel_import_batch(
-            scope.clone(),
-            session.id,
-            &auth,
-            2,
-            [4u8; 32],
-            PreparedImportBatch {
-                items: vec![PreparedImportItem {
-                    source_message_id: "reply-1".into(),
-                    event: degraded_ev,
-                    thread_meta: None,
-                }],
-                media_publication_hashes: Vec::new(),
-            },
-        )
-        .await
-        .expect("degraded orphan reply must commit cleanly");
-    assert!(matches!(
-        degraded,
-        BatchCommitOutcome::Committed {
-            newly_inserted: 1,
-            ..
-        }
-    ));
-
-    // `lookup_prior_source_message_ids` distinguishes already-imported source
-    // messages in this channel+source from never-imported ones or other sources.
-    let prior =
-        f.db.lookup_prior_source_message_ids(
-            scope.clone(),
-            "slack",
-            "C300",
-            &["dup-id".into(), "reply-1".into(), "brand-new".into()],
-        )
-        .await
-        .expect("lookup prior source ids");
-    assert!(prior.contains("dup-id"));
-    assert!(prior.contains("reply-1"));
-    assert!(!prior.contains("brand-new"));
-    let other_source =
-        f.db.lookup_prior_source_message_ids(scope.clone(), "slack", "C999", &["dup-id".into()])
-            .await
-            .expect("lookup other source");
-    assert!(other_source.is_empty());
-
     // Concurrent soft-delete on an already-existing live in-batch parent:
     // commit_channel_import_batch must lock the existing in-batch root `FOR SHARE`,
     // wait for the concurrent delete to commit, observe `deleted_at IS NOT NULL`,
@@ -841,7 +882,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
         scope.clone(),
         session.id,
         &auth,
-        3,
+        2,
         [5u8; 32],
         PreparedImportBatch {
             items: vec![PreparedImportItem {
@@ -879,7 +920,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                 scope_clone,
                 session_id,
                 &task_auth,
-                4,
+                3,
                 [6u8; 32],
                 PreparedImportBatch {
                     items: vec![
