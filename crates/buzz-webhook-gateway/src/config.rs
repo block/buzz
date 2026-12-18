@@ -66,6 +66,10 @@ pub struct Config {
     /// Provider-specific intake hostnames, keyed by provider wire name.
     pub provider_hosts: HashMap<String, String>,
     pub max_body_bytes: usize,
+    /// Maximum concurrent public intake requests per process.
+    pub intake_concurrency: usize,
+    /// Whole-request intake deadline in milliseconds.
+    pub intake_timeout_ms: u64,
     /// Accepted skew between a provider's signed timestamp and gateway time.
     pub timestamp_tolerance_seconds: i64,
     pub forward_concurrency: usize,
@@ -234,6 +238,11 @@ impl Config {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
             }
         }
+        let intake_timeout_ms =
+            bounded_positive(env, "BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS", 10_000, 120_000)? as u64;
+        if intake_timeout_ms < 1_000 {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS"));
+        }
         let shared_sources: HashMap<String, SharedSources> = env
             .get("BUZZ_WEBHOOK_SHARED_SOURCES")
             .map(|value| serde_json::from_str(value))
@@ -268,6 +277,9 @@ impl Config {
             provider_hosts,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
+            intake_concurrency: bounded_positive(env, "BUZZ_WEBHOOK_INTAKE_CONCURRENCY", 32, 1024)?
+                as usize,
+            intake_timeout_ms,
             timestamp_tolerance_seconds: bounded_positive(
                 env,
                 "BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS",
@@ -409,6 +421,8 @@ mod tests {
         assert_eq!(c.public_host, None);
         assert!(c.provider_hosts.is_empty());
         assert_eq!(c.max_body_bytes, 1 << 20);
+        assert_eq!(c.intake_concurrency, 32);
+        assert_eq!(c.intake_timeout_ms, 10_000);
         assert_eq!(c.timestamp_tolerance_seconds, 300);
         assert_eq!(c.forward_concurrency, 16);
         assert_eq!(c.retry_max_age_seconds, 86_400);
@@ -606,6 +620,8 @@ mod tests {
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
             ("BUZZ_WEBHOOK_PUBLIC_HOST", "https://hooks.example.org"),
             ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
+            ("BUZZ_WEBHOOK_INTAKE_CONCURRENCY", "0"),
+            ("BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS", "999"),
             ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
             ("BUZZ_WEBHOOK_FORWARD_CONCURRENCY", "-1"),
         ];

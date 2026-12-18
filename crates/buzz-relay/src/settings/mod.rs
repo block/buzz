@@ -1594,6 +1594,21 @@ macro_rules! process {
 }
 
 use crate::process_env as pe;
+#[cfg(feature = "nip-fi-conformance-breakpoint")]
+process!(
+    NIP_FI_CONFORMANCE_BREAKPOINT,
+    "BUZZ_NIP_FI_CONFORMANCE_BREAKPOINT",
+    bool,
+    pe::opt_in,
+    "Arm NIP-FI replay for a closed, initially empty conformance run."
+);
+#[cfg(feature = "nip-fi-conformance-breakpoint")]
+raw!(
+    NIP_FI_CONFORMANCE_SYNTHETIC_FAULT,
+    "BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT",
+    NIP_FI,
+    "Inject admit_disabled or impl_bug in an armed conformance run."
+);
 process!(
     AUTO_MIGRATE,
     "BUZZ_AUTO_MIGRATE",
@@ -1900,6 +1915,10 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &FEATURE_FLAGS_PROVIDER,
     &LAUNCHDARKLY_SDK_KEY,
     &LAUNCHDARKLY_RELAY_PROXY_URL,
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    &NIP_FI_CONFORMANCE_BREAKPOINT,
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    &NIP_FI_CONFORMANCE_SYNTHETIC_FAULT,
     &NIP_FI_MODE,
     &NIP_FI_ENFORCE_PERCENT,
     &NIP_FI_COMMUNITY_SOURCE,
@@ -1968,9 +1987,18 @@ mod tests {
     const DOC: &str = "docs/relay-settings.md";
 
     fn reference() -> String {
-        RELAY_SETTINGS.render_reference(
+        // Generate the default binary's reference even in conformance builds.
+        #[cfg(feature = "nip-fi-conformance-breakpoint")]
+        let excluded = [
+            NIP_FI_CONFORMANCE_BREAKPOINT.name,
+            NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name,
+        ];
+        #[cfg(not(feature = "nip-fi-conformance-breakpoint"))]
+        let excluded = [];
+        RELAY_SETTINGS.render_reference_excluding(
             "Relay settings",
             "Generated from `crates/buzz-relay/src/settings/mod.rs` by `just relay-settings-doc`; do not edit.",
+            &excluded,
         )
     }
 

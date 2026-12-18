@@ -113,7 +113,7 @@ pub(crate) struct ProvenCaller {
     event_id_bytes: [u8; 32],
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
-    pub(crate) token_owner: Option<nostr::PublicKey>,
+    pub(crate) token_owner: Option<crate::nip_fi_http::TokenOwner>,
     /// The class the verified assertion states (Enforce only).
     pub(crate) issuer: Option<buzz_auth::ActorClass>,
     /// Verified NIP-FI assertion + admission timestamps moved from admission so
@@ -182,7 +182,7 @@ impl ProvenCaller {
         // Only schedules need the deferred NIP-OA credential. NIP-FI proof takes
         // precedence when it verified the admitting request's owner.
         let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = self.token_owner {
-            (Some(owner.to_bytes()), None)
+            (Some(owner.key.to_bytes()), None)
         } else if let Some(tag) = auth_tag {
             let owner = super::relay_members::extract_nip_oa_owner(
                 self.pubkey.as_bytes(),
