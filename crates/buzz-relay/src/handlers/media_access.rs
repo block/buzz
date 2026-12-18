@@ -101,7 +101,8 @@ pub(crate) async fn authorize_media_references(
                 })?;
             let access = state
                 .db
-                .media_access(
+                .media_access_with_source(
+                    state.config.media_reference_source,
                     Scope::Community(tenant.community()),
                     hash,
                     &meta.ext,

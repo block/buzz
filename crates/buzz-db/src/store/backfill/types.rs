@@ -502,9 +502,19 @@ pub enum Disposition {
     Stale,
 }
 
+/// Result of a bounded read-only worker validation page.
+pub enum ValidationPage {
+    /// A strictly advancing definition-owned cursor (bounded by [`MAX_POSITION_BYTES`]).
+    Advance(serde_json::Value),
+    /// The entire bounded source has been validated, or a violation found.
+    Finish(Validation),
+}
+
 /// What one validation attempt did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidationOutcome {
+    /// One validation page committed progress; the backfill is still validating.
+    Advanced,
     /// The postcondition held and the row is `completed`.
     Completed,
     /// The attempt failed; the failure is durably recorded.

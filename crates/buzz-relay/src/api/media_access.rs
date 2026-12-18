@@ -114,7 +114,8 @@ async fn evaluate_read(
     let base = super::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
     let result = state
         .db
-        .media_access(
+        .media_access_with_source(
+            state.config.media_reference_source,
             Scope::Community(tenant.community()),
             hash,
             &meta.ext,

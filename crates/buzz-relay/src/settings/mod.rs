@@ -543,6 +543,16 @@ pub static MEDIA_REFERENCE_WRITER_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_MEDIA_REFERENCE_WRITER_ENABLED", false),
     "Write structured media references for newly admitted events.",
 );
+pub static MEDIA_REFERENCE_SOURCE: Startup<buzz_db::media::MediaReferenceSource> = startup(
+    "BUZZ_MEDIA_REFERENCE_SOURCE",
+    ACCESS,
+    Parse::Custom(|raw| match raw {
+        Ok(value) => value.parse().map_err(Into::into),
+        Err(std::env::VarError::NotPresent) => Ok(buzz_db::media::MediaReferenceSource::Legacy),
+        Err(_) => Err("BUZZ_MEDIA_REFERENCE_SOURCE must be valid Unicode".into()),
+    }),
+    "Private media reference lookup source: legacy, shadow_compare, or index.",
+);
 pub static GROUPS_ENABLED: Startup<bool> = startup(
     "BUZZ_GROUPS_ENABLED",
     ACCESS,
@@ -1826,6 +1836,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &MEDIA_REFERENCE_WRITER_ENABLED,
+    &MEDIA_REFERENCE_SOURCE,
     &GROUPS_ENABLED,
     &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
@@ -2016,6 +2027,7 @@ mod tests {
             "BUZZ_AGE_ATTESTATION_REQUIRED",
             "BUZZ_MEDIA_READ_MODE",
             "BUZZ_MEDIA_REFERENCE_WRITER_ENABLED",
+            "BUZZ_MEDIA_REFERENCE_SOURCE",
             "RELAY_OPERATOR_PUBKEYS",
             "BUZZ_ADMIN_TOKEN",
             "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS",

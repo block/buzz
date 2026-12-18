@@ -393,6 +393,8 @@ pub struct Config {
     pub media_read_mode: crate::api::media_access::MediaReadMode,
     /// Whether admitted events also write the media-reference projection.
     pub media_reference_writer_enabled: bool,
+    /// Candidate source for private-media authorization.
+    pub media_reference_source: buzz_db::media::MediaReferenceSource,
     /// Maximum concurrent media uploads handled by one relay process.
     pub media_max_concurrent_uploads: usize,
     /// Maximum concurrent media uploads accepted from one pubkey.
@@ -915,6 +917,7 @@ impl Config {
         let media_reference_writer_enabled = env
             .get(&settings::MEDIA_REFERENCE_WRITER_ENABLED)
             .map_err(get)?;
+        let media_reference_source = env.get(&settings::MEDIA_REFERENCE_SOURCE).map_err(get)?;
         let media = buzz_media::MediaConfig {
             s3_endpoint: env.get(&settings::S3_ENDPOINT).map_err(get)?.into_owned(),
             s3_access_key: env.get(&settings::S3_ACCESS_KEY).map_err(get)?.into_owned(),
@@ -1186,6 +1189,7 @@ impl Config {
             media,
             media_read_mode,
             media_reference_writer_enabled,
+            media_reference_source,
             media_max_concurrent_uploads,
             media_max_concurrent_uploads_per_pubkey,
             media_uploads_per_minute,

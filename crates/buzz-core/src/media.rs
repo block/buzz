@@ -153,7 +153,14 @@ fn visit_avatar_urls(value: &str, mut visit: impl FnMut(&str)) {
 /// are the explicitly supported non-message references. Free text grants nothing.
 pub fn reference_hashes(event: &Event, base: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    visit_reference_urls(event, |value, _| out.extend(local_hash(value, base)));
+    visit_reference_urls(
+        event.kind.as_u16(),
+        &event.tags,
+        &event.content,
+        |value, _| {
+            out.extend(local_hash(value, base));
+        },
+    );
     out
 }
 
@@ -161,8 +168,18 @@ pub fn reference_hashes(event: &Event, base: &str) -> BTreeSet<String> {
 /// Duplicate entries combine source bits. Entries include foreign bases and do
 /// not grant access; callers must apply tenant and event visibility checks.
 pub fn extract_reference_entries(event: &Event) -> BTreeMap<(String, String), i16> {
+    extract_reference_entries_from_parts(event.kind.as_u16(), &event.tags, &event.content)
+}
+
+/// Extract the same keys from a stored event's payload without hydrating
+/// fields the projection does not use (signature, author, or timestamps).
+pub fn extract_reference_entries_from_parts(
+    kind: u16,
+    tags: &nostr::Tags,
+    content: &str,
+) -> BTreeMap<(String, String), i16> {
     let mut out = BTreeMap::new();
-    visit_reference_urls(event, |value, source| {
+    visit_reference_urls(kind, tags, content, |value, source| {
         if let Some((base, hash)) = parse_media_url(value) {
             *out.entry((hash, base.to_owned())).or_default() |= source;
         }
@@ -170,13 +187,16 @@ pub fn extract_reference_entries(event: &Event) -> BTreeMap<(String, String), i1
     out
 }
 
-fn visit_reference_urls(event: &Event, mut visit: impl FnMut(&str, i16)) {
-    let kind = event.kind.as_u16();
-    let preview_suppressed = event
-        .tags
+fn visit_reference_urls(
+    kind: u16,
+    tags: &nostr::Tags,
+    content: &str,
+    mut visit: impl FnMut(&str, i16),
+) {
+    let preview_suppressed = tags
         .iter()
         .any(|tag| matches!(tag.as_slice(),[name,value] if name=="link-preview" && value=="none"));
-    for tag in event.tags.iter() {
+    for tag in tags.iter() {
         let parts = tag.as_slice();
         match parts.first().map(String::as_str) {
             Some("imeta") => {
@@ -210,7 +230,7 @@ fn visit_reference_urls(event: &Event, mut visit: impl FnMut(&str, i16)) {
         }
     }
     if matches!(kind, 0 | 30175) {
-        if let Ok(profile) = serde_json::from_str::<serde_json::Value>(&event.content) {
+        if let Ok(profile) = serde_json::from_str::<serde_json::Value>(content) {
             let fields = if kind == 30175 {
                 [profile.get("avatar_url"), None]
             } else {
