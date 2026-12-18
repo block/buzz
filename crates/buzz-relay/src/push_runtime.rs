@@ -229,13 +229,15 @@ async fn enqueue_matches(
     state: &AppState,
     community: buzz_core::CommunityId,
     wakes: &[buzz_db::push::WakeRequest],
+    claim: uuid::Uuid,
+    other: &[&buzz_db::push::WakeRequest],
 ) -> bool {
     if wakes.is_empty() {
         return true;
     }
     match state
         .db
-        .enqueue_push_wakes(Scope::Community(community), wakes)
+        .enqueue_push_wakes(Scope::Community(community), wakes, claim, other)
         .await
     {
         Ok(outcomes) => {
@@ -333,14 +335,20 @@ async fn process_match_batch(
     }
     // Commit ready installations before any optional I/O. Only a failed
     // mandatory write can return a matched event to the queue.
-    let ready_ok = enqueue_matches(state, community, &wakes).await;
+    let remaining: Vec<_> = optional.values().flatten().collect();
+    let ready_ok = enqueue_matches(state, community, &wakes, batch.claim_id, &remaining).await;
     let mut failed = HashSet::new();
     if !ready_ok {
-        failed.extend(wakes.into_iter().map(|wake| wake.event_id));
+        failed.extend(wakes.iter().map(|wake| wake.event_id.clone()));
     }
     if !optional.is_empty() {
         let resolved = suppression::resolve_mutes(state, community, optional, claim_until).await;
-        if !enqueue_matches(state, community, &resolved).await {
+        let remaining = if ready_ok {
+            Vec::new()
+        } else {
+            wakes.iter().collect()
+        };
+        if !enqueue_matches(state, community, &resolved, batch.claim_id, &remaining).await {
             failed.extend(resolved.into_iter().map(|wake| wake.event_id));
         }
     }
@@ -386,9 +394,8 @@ impl Settled {
     /// try when `again` (its match failed or its enqueue
     /// failed) and attempts remain, otherwise done. A poison event or lease
     /// must not retry forever or pin delivered outbox retention through the
-    /// rematch guard. A retried job's already-queued wakes are absorbed by the
-    /// outbox key `(community, endpoint, event)`, so a repeat reaches a phone
-    /// only if its push endpoint changed between tries.
+    /// rematch guard. A partial enqueue restricts subsequent claims
+    /// to the unfinished installations and their original generations.
     fn settle(&mut self, event_id: Vec<u8>, attempt: i32, again: bool) {
         if again && attempt < buzz_db::push::MAX_MATCH_ATTEMPTS {
             self.retry.push(event_id);
@@ -557,6 +564,14 @@ fn push_filter_reads_channel(
     filter_channel_scope(filter, &[], named_only).contains(&channel)
 }
 
+fn push_admission(state: &AppState) -> buzz_db::operator_listener::DeliveryAdmission {
+    buzz_db::operator_listener::DeliveryAdmission {
+        require_membership: state.config.require_relay_membership,
+        allow_owner_membership: state.config.allow_nip_oa_auth,
+        require_allowlist: state.config.pubkey_allowlist_enabled,
+    }
+}
+
 /// Send-time authorization for every wake class: the lease author still
 /// passes the connection gate, and a channel wake still passes the channel
 /// rule. Suppression runs separately after authorization.
@@ -564,11 +579,7 @@ async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
 ) -> buzz_db::Result<bool> {
-    let admission = buzz_db::operator_listener::DeliveryAdmission {
-        require_membership: state.config.require_relay_membership,
-        allow_owner_membership: state.config.allow_nip_oa_auth,
-        require_allowlist: state.config.pubkey_allowlist_enabled,
-    };
+    let admission = push_admission(state);
     if !state
         .db
         .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)
@@ -695,9 +706,10 @@ async fn delivery_worker_loop(state: &AppState) {
                     .await
                 {
                     Ok(wakes) => {
+                        let mut budget = Duration::from_millis(250);
                         for wake in wakes {
                             found = true;
-                            deliver_one(state, &http, wake).await;
+                            deliver_one(state, &http, wake, &mut budget).await;
                         }
                     }
                     // Discovery is advisory; admission still enforces lifecycle.
@@ -722,31 +734,10 @@ async fn deliver_one(
     state: &AppState,
     http: &reqwest::Client,
     claimed: buzz_db::push::ClaimedWake,
+    budget: &mut Duration,
 ) {
-    let Some(outcome) = prepare_delivery(state, &claimed).await else {
+    let Some(outcome) = prepare_delivery(state, &claimed, budget).await else {
         return;
-    };
-    let serving_write = match buzz_deletion::acquire_serving_write(
-        &state.db,
-        outcome.community,
-        "push_delivery",
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(error) => {
-            warn!(wake=%outcome.id, %error, "push delivery suppressed by community deletion fence");
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
-            return;
-        }
     };
     let Some(url) = state.config.push_gateway_delivery_url.as_ref() else {
         record_delivery("configuration_error");
@@ -768,32 +759,32 @@ async fn deliver_one(
             return;
         }
     };
-    if let Err(error) = serving_write.verify().await {
-        warn!(wake=%outcome.id, %error, "push serving lease lost before delivery");
-        record_delivery("suppressed");
-        return;
-    }
-    match state
-        .db
-        .begin_push_dispatch(
-            Scope::Community(outcome.community),
-            outcome.id,
-            outcome.claim_id,
-        )
-        .await
+    // protect() verifies the serving lease immediately before and after I/O.
+    let (serving_write, replay) = match buzz_deletion::acquire_push_delivery(
+        &state.db,
+        &outcome,
+        push_admission(state),
+    )
+    .await
     {
-        Ok(true) => {}
-        Ok(false) => {
-            record_delivery("claim_expired");
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            // Leave expired claims for recovery. Retire revoked grants and access.
+            if authorize_or_settle(state, &outcome).await {
+                let _ = revalidated(state, &outcome, WakeCheck::Plain).await;
+            }
+            return;
+        }
+        Err(error) if buzz_deletion::ServingWriteGuard::acquisition_is_fenced(&error) => {
+            suppress(state, &outcome).await;
             return;
         }
         Err(error) => {
-            warn!(wake=%outcome.id, %error, "could not persist push dispatch");
-            record_delivery("worker_error");
+            warn!(wake=%outcome.id, %error, "could not admit push dispatch");
+            defer_wake(state, &outcome).await;
             return;
         }
-    }
-    let replay = outcome.attempt > 1 || outcome.previously_dispatched;
+    };
     if !replay {
         let wake_queue_seconds = Utc::now()
             .signed_duration_since(outcome.queued_at)
@@ -924,6 +915,7 @@ async fn deliver_one(
 async fn prepare_delivery(
     state: &AppState,
     claimed: &buzz_db::push::ClaimedWake,
+    budget: &mut Duration,
 ) -> Option<Box<buzz_db::push::ClaimedWake>> {
     let check = if claimed.channel_id.is_some() && send_suppression_applies(state, claimed) {
         WakeCheck::Inspect
@@ -931,36 +923,45 @@ async fn prepare_delivery(
         WakeCheck::Plain
     };
     let outcome = revalidated(state, claimed, check).await?;
-    let Some(check) = final_wake_check(state, &outcome) else {
+    let Some(check) = final_wake_check(state, &outcome, tokio::time::Instant::now() + *budget)
+    else {
         suppress(state, &outcome).await;
         return None;
     };
-    finish_delivery_checks(state, &outcome, check).await
+    finish_delivery_checks(state, &outcome, check, budget).await
 }
 
 async fn finish_delivery_checks(
     state: &AppState,
     outcome: &buzz_db::push::ClaimedWake,
     check: WakeCheck,
+    budget: &mut Duration,
 ) -> Option<Box<buzz_db::push::ClaimedWake>> {
-    if check == WakeCheck::Mutes {
+    if let WakeCheck::Mutes(deadline) = check {
+        let started = tokio::time::Instant::now();
         let lookup = state.db.revalidate_push_wake(
             Scope::Community(outcome.community),
             outcome.id,
             outcome.claim_id,
             check,
         );
-        match tokio::time::timeout(Duration::from_millis(250), lookup).await {
-            Ok(Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed)) => {
+        let read = if started >= deadline {
+            None
+        } else {
+            tokio::time::timeout_at(deadline, lookup).await.ok()
+        };
+        *budget = budget.saturating_sub(started.elapsed());
+        match read {
+            Some(Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed)) => {
                 suppress(state, outcome).await;
                 return None;
             }
-            Ok(Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired)) => {
+            Some(Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired)) => {
                 record_delivery("claim_expired");
                 return None;
             }
-            Ok(Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(_))) => {}
-            Ok(Err(_)) | Err(_) => {
+            Some(Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(_))) => {}
+            Some(Err(_)) | None => {
                 metrics::counter!("buzz_push_read_state_errors_total").increment(1);
             }
         }
@@ -981,21 +982,25 @@ async fn authorize_or_settle(state: &AppState, outcome: &buzz_db::push::ClaimedW
         }
         Err(e) => {
             warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
-            let _ = state
-                .db
-                .retry_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                    Utc::now() + TimeDelta::seconds(2),
-                    WakeRetry::Deferred,
-                )
-                .await;
-            record_delivery("retry");
+            defer_wake(state, outcome).await;
             return false;
         }
     }
     true
+}
+
+async fn defer_wake(state: &AppState, outcome: &buzz_db::push::ClaimedWake) {
+    let _ = state
+        .db
+        .retry_push_wake(
+            Scope::Community(outcome.community),
+            outcome.id,
+            outcome.claim_id,
+            Utc::now() + TimeDelta::seconds(2),
+            WakeRetry::Deferred,
+        )
+        .await;
+    record_delivery("retry");
 }
 
 async fn suppress(state: &AppState, wake: &buzz_db::push::ClaimedWake) {
@@ -1756,6 +1761,7 @@ mod postgres_tests {
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
+            retry_targets: Default::default(),
             community,
             claim_id: uuid::Uuid::new_v4(),
             jobs,
@@ -1909,6 +1915,7 @@ mod postgres_tests {
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
+            retry_targets: Default::default(),
             community,
             claim_id: uuid::Uuid::new_v4(),
             jobs,
@@ -2049,6 +2056,7 @@ mod postgres_tests {
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
+            retry_targets: Default::default(),
             community,
             claim_id: uuid::Uuid::new_v4(),
             jobs,
@@ -2081,7 +2089,6 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             event_id: job.event.event.id.as_bytes().to_vec(),
             source: None,
-            previously_dispatched: false,
             channel_id: job.event.channel_id,
             author: outsider_bytes.clone(),
             installation_id: "phone".into(),

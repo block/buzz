@@ -595,18 +595,23 @@ already wake. Messages outside a channel are unchanged. The match worker
 queues older phones’ wakes and mentions before checking mutes. It allows
 250 ms total for batches of up to 256 reader and event pairs, including
 connection acquisition and one retry per failed batch. If the lookup fails or times out,
-it queues unresolved wakes for the send-time mute check. This avoids
-rematching an already notified phone after its grant rotates.
-The send-time mute lookup has a separate 250 ms deadline. Whether it
-succeeds or fails, the relay checks access again before final validation. The
-agents-only rule, access checks, event, lease and claim requirements still
-apply. Only retryable gateway attempts spend the transport retry budget.
-The relay retires a wake after eight expired worker claims or authorization
-deferrals in total. It checks this separate limit before granting another
-claim, even if the last worker crashed. Just before transport, the worker
-records which claim started dispatch. A retry can then recognize a possible
-gateway replay without counting a pre-dispatch expiry as a send. A terminal
-replay retires the wake but does not prove provider acceptance.
+it queues unresolved wakes for the send-time mute check. When a message
+has both groups, the first successful write records which installation
+generations still need a wake. A retry can only enqueue those targets.
+
+Each delivery batch of up to 16 wakes shares 250 ms of mute lookup time.
+Both workers limit PostgreSQL statement time as well as client wait time.
+The relay checks access after the optional lookup, including on timeout.
+It locks the wake and checks access, event, lease and claim again before
+recording dispatch in the same transaction as the serving lease. It commits
+before contacting the gateway.
+
+Temporary access errors defer delivery until recovery or wake expiry.
+Eight expired worker claims retire a wake. Only retryable gateway failures
+spend the transport retry budget. Dispatch increments the attempt count
+that older workers use to recognize a possible replay after a lost
+acknowledgement. A terminal replay retires the wake without proving provider
+acceptance.
 A queued wake is tied to its lease generation. Renewal invalidates a wake
 that has not yet been sent.
 

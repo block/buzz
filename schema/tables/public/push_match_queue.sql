@@ -10,6 +10,7 @@ CREATE TABLE push_match_queue (
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     lease_until TIMESTAMPTZ,
     claim_id UUID,
+    retry_targets BYTEA[],
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (community_id, event_id)
 );

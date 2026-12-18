@@ -256,6 +256,7 @@ impl Db {
         &self,
         scope: Scope,
         probes: &[ReadStateProbe],
+        deadline: tokio::time::Instant,
     ) -> Result<PushReadState> {
         let (_, channels) = scope.channels_key()?;
         if channels.is_empty() || probes.is_empty() {
@@ -270,12 +271,17 @@ impl Db {
             probes.iter().map(|probe| probe.event_id.clone()).collect();
         event_ids.sort_unstable();
         event_ids.dedup();
-        let replies = reply_places(&mut connection, &scope, &event_ids).await?;
+        use sqlx::Connection as _;
+        let mut tx = connection.begin().await?;
+        set_mute_timeout(&mut tx, deadline).await?;
+        let replies = reply_places(&mut tx, &scope, &event_ids).await?;
         let scopes = probe_scopes(probes, &replies);
-        let (awake, muted) = scope_states(&mut connection, &scope, scopes)
+        set_mute_timeout(&mut tx, deadline).await?;
+        let (awake, muted) = scope_states(&mut tx, &scope, scopes)
             .await?
             .into_iter()
             .partition::<Vec<_>, _>(|(_, awake)| *awake);
+        tx.commit().await?;
         let keys = |rows: Vec<(_, bool)>| rows.into_iter().map(|(key, _)| key).collect();
         Ok(PushReadState {
             replies,

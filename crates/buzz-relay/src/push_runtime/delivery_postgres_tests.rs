@@ -388,7 +388,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
             assert_eq!(claimed.len(), queued.len(), "every queued wake is claimed");
             let http = reqwest::Client::new();
             for wake in claimed {
-                deliver_one(&state, &http, wake).await;
+                deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
             }
             queued
         }
@@ -581,7 +581,7 @@ async fn channel_member_wakes_follow_the_connection_gate() {
             .expect("claim wakes");
         assert_eq!(claimed.len(), 3);
         for wake in claimed {
-            deliver_one(&state, &http, wake).await;
+            deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
         }
         let mut sent = Vec::new();
         while let Ok(id) = received.try_recv() {

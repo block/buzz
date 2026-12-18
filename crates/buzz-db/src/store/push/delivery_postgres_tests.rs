@@ -533,7 +533,7 @@ async fn stalled_claims_stop_without_spending_transport_retries() {
     let id = enqueue_one(&pool, community, &author, &[23; 32], 1).await;
     let past = Utc::now() - chrono::TimeDelta::seconds(1);
     let future = Utc::now() + chrono::TimeDelta::minutes(1);
-    for n in 0..MAX_STALLED_CLAIMS {
+    for n in 0..2 * MAX_STALLED_CLAIMS {
         let defer = n % 2 == 0;
         let until = if defer { future } else { past };
         let wake = claim_due_wakes(&pool, community, 1, until)
