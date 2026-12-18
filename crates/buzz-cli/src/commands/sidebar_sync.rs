@@ -158,7 +158,7 @@ pub(crate) async fn publish(
         .await
         .map_err(|e| CliError::Other(format!("failed to encrypt {}: {e}", lane.label)))?;
     let ciphertext_limit = match lane.d_tag {
-        "channel-stars" | "channel-mutes" => FLAG_MAX_CIPHERTEXT_BYTES,
+        "channel-workspaces" | "channel-stars" | "channel-mutes" => FLAG_MAX_CIPHERTEXT_BYTES,
         _ => MAX_CIPHERTEXT_BYTES,
     };
     if content.len() > ciphertext_limit {
