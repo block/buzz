@@ -267,7 +267,7 @@ const scenarios = [
     ["crates/buzz-webhook-gateway/schema/schema.sql"],
     ["rust", "schema"],
   ],
-  ["pg-sprite pin", ["bin/.pg-sprite-0.5.11.pkg"], ["schema"]],
+  ["pg-sprite pin", ["bin/.pg-sprite-0.5.12.pkg"], ["schema"]],
   ["schema plan review", ["scripts/schema-plan.mjs"], ["schema"]],
   ["migration Markdown", ["migrations/README.md"], ["rust"]],
   [
