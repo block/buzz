@@ -547,7 +547,8 @@ async fn the_moderation_home_channel_backfill_is_started_by_an_operator() {
     .await
     .expect("seed a legacy report");
 
-    let registrations = super::registrations(false).expect("build the registrations");
+    let registrations = super::registrations(false, &nostr::Keys::generate(), false)
+        .expect("build the registrations");
     let shipped = registrations
         .iter()
         .find(|registration| registration.definition.id().as_str() == id)

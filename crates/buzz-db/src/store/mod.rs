@@ -86,6 +86,12 @@ mod moderation_home_backfill_postgres_tests;
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
 
+/// Backfill: the community tag on historical channel metadata.
+pub mod channel_metadata_community_tag_backfill;
+
+#[cfg(test)]
+mod channel_metadata_community_tag_backfill_postgres_tests;
+
 /// Home feed queries.
 pub mod feed;
 /// The governed Git land transaction.

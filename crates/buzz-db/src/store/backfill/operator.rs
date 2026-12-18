@@ -378,14 +378,14 @@ pub(super) async fn validate_read_only<B: Backfill>(
     bound: Option<&B::Position>,
 ) -> Result<StepResult<Validation>> {
     sqlx::query("SAVEPOINT backfill_validation")
-        .execute(&mut *tx.tx)
+        .execute(&mut **tx.txn()?)
         .await?;
     sqlx::query("SET TRANSACTION READ ONLY")
-        .execute(&mut *tx.tx)
+        .execute(&mut **tx.txn()?)
         .await?;
     let verdict = definition.validate(tx, bound).await;
     sqlx::query("ROLLBACK TO SAVEPOINT backfill_validation")
-        .execute(&mut *tx.tx)
+        .execute(&mut **tx.txn()?)
         .await?;
     Ok(verdict)
 }
@@ -624,7 +624,7 @@ impl BackfillStore {
                 return self.record_check(tx, request, id, prior, checked).await;
             }
         };
-        let mut tx = BackfillTx { tx };
+        let mut tx = BackfillTx::new(tx, self.pool.clone());
         let verdict = tokio::time::timeout(
             limits.validation_timeout,
             validate_read_only(&mut tx, definition, bound.as_ref()),
@@ -643,7 +643,7 @@ impl BackfillStore {
                         &format!("validation did not finish: {}", error.diagnostic),
                     ),
                 };
-                (tx.tx, checked)
+                (tx.into_txn()?, checked)
             }
             Err(_) => {
                 // The interrupted transaction cannot continue. Record the
