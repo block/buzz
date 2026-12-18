@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::channel::ChannelUpdate;
+use crate::nip_fi_disconnect::{NipFiClaimOutcome, NipFiCommandClaim};
 use crate::runtime::{ChannelScoped, RouteDecision, RoutePredicate};
 use crate::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
 use buzz_core::channel::{ChannelType, ChannelVisibility};
@@ -855,27 +856,37 @@ async fn privacy_private_to_open_refusal_nip_fi_moderation_and_abort_after_archi
     assert!(matches!(err_missing, DbError::AccessDenied(_)));
 
     // NIP-FI disconnect fence rejects start_or_resume_channel_import_session transactionally.
-    let issuer = "https://idp.example";
-    sqlx::query(
-        "INSERT INTO nip_fi_disconnects (community_id, issuer, pubkey, cutoff_secs, cutoff_nanos) \
-         VALUES ($1, $2, $3, $4, 0)",
-    )
-    .bind(f.community.as_uuid())
-    .bind(issuer)
-    .bind(f.owner_key.as_slice())
-    .bind(2_000_000_000i64)
-    .execute(f.db.pool())
-    .await
-    .expect("insert nip_fi disconnect");
+    let issuer = format!("https://idp-{}.example", f.community.as_uuid().simple());
+    let jti = format!("jti-channel-import-{}", f.community.as_uuid().simple());
+    let now_secs = Utc::now().timestamp();
+    let claim_outcome =
+        f.db.claim_nip_fi_disconnect(
+            NipFiDisconnectMode::Enforce,
+            &NipFiCommandClaim {
+                issuer: &issuer,
+                jti: &jti,
+                ttl_secs: 300,
+                target_pubkey: f.owner_key,
+                revoke_through: Some(now_secs + 60),
+                until_secs: now_secs + 3600,
+                until_nanos: 0,
+                active_capacity: 100,
+                retained_capacity: 100,
+                max_connection_lifetime_secs: 60,
+            },
+        )
+        .await
+        .expect("record nip_fi disconnect");
+    assert_eq!(claim_outcome, NipFiClaimOutcome::Claimed);
     let fi_modes = [NipFiDisconnectMode::Enforce];
     let fi_auth = ChannelImportAuth {
         requester_pubkey: &f.owner_key,
         allow_operator_override: false,
         nip_fi: Some(NipFiAdmissionContext {
-            issuer,
-            iat_secs: 1_900_000_000,
+            issuer: &issuer,
+            iat_secs: now_secs,
             iat_nanos: 0,
-            admission: NipFiAdmissionTime::Exact(1_900_000_001, 0),
+            admission: NipFiAdmissionTime::Exact(now_secs, 0),
             admission_owner: None,
             grant_generation: None,
             authority_deadline: None,
