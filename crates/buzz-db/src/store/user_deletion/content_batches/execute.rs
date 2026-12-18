@@ -13,11 +13,15 @@
 //! committed batches stay committed and a rerun plans only what is left.
 use super::*;
 use crate::entity_deletion::EntityLease;
-use crate::store::user_deletion::{within_hold_budget, LOCKED_STATEMENT_TIMEOUT};
+use crate::store::user_deletion::{
+    exceeded_hold_budget, within_hold_budget, HeldLock, LOCKED_STATEMENT_TIMEOUT,
+};
 use std::time::Instant;
 
 /// Statement timeout for work that holds no community lock.
 pub(super) const UNLOCKED_STATEMENT_TIMEOUT: &str = "30s";
+/// What to do when a batch or stale-preview chunk runs out of hold budget.
+const SMALLER_BATCH: &str = "rerun with a smaller --batch-size";
 /// Lock wait limit for every transaction here.
 pub(super) const LOCK_TIMEOUT: &str = "3s";
 
@@ -59,14 +63,17 @@ impl UserDeletionStore {
             .idle_timeout(None)
             .connect_with((*self.pool.connect_options()).clone())
             .await?;
-        let result = execute_session(&session, options, writer, stage).await;
+        let result = execute_session(&session, &self.pool, options, writer, stage).await;
         session.close().await;
         result
     }
 }
 
+/// `pool` is the serving pool: it ends the session's connection if a batch
+/// runs out of hold budget (see [`within_hold_budget`]).
 async fn execute_session(
     session: &sqlx::PgPool,
+    pool: &sqlx::PgPool,
     options: &ContentBatchOptions,
     writer: &mut impl Write,
     stage: Option<(&EntityLease, Uuid)>,
@@ -81,11 +88,12 @@ async fn execute_session(
     line(writer, &plan.start)?;
     for batch in &plan.batches {
         let started = Instant::now();
-        let result = execute_owned_batch(session, options, &plan.start, batch, writer, stage).await;
+        let result =
+            execute_owned_batch(session, pool, options, &plan.start, batch, writer, stage).await;
         failed(writer, "batch", Some(batch), started, result)?;
     }
     let started = Instant::now();
-    let result = forget_stale_previews(session, options, &plan.start, stage).await;
+    let result = forget_stale_previews(session, pool, options, &plan.start, stage).await;
     failed(writer, "stale_previews", None, started, result)?;
     let started = Instant::now();
     let result = async {
@@ -159,6 +167,7 @@ pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
 
 pub(super) async fn execute_owned_batch(
     session: &sqlx::PgPool,
+    pool: &sqlx::PgPool,
     options: &ContentBatchOptions,
     start: &Value,
     batch: &Value,
@@ -167,8 +176,8 @@ pub(super) async fn execute_owned_batch(
 ) -> Result<()> {
     // A blocked or failed output must never hold a community write lock.
     line(writer, batch)?;
-    let (raw, locked_at) = lock_community(session, options.community).await?;
-    let tx = within_hold_budget(locked_at, async {
+    let (raw, held) = lock_community(session, options.community).await?;
+    let tx = within_hold_budget(held, pool, SMALLER_BATCH, async {
         let mut tx = admit_locked(raw, session, options, start, stage).await?;
         grouped::execute(&mut tx, batch).await?;
         if let Some((lease, _)) = stage {
@@ -191,6 +200,7 @@ pub(super) async fn execute_owned_batch(
 /// run that finds some takes it, admitted like a batch.
 async fn forget_stale_previews(
     session: &sqlx::PgPool,
+    pool: &sqlx::PgPool,
     options: &ContentBatchOptions,
     start: &Value,
     stage: Option<(&EntityLease, Uuid)>,
@@ -206,8 +216,8 @@ async fn forget_stale_previews(
     // chunks of the batch size, one locked transaction each, so no chunk
     // holds the lock longer than a batch would.
     for chunk in stale.chunks(usize::from(options.batch_size)) {
-        let (raw, locked_at) = lock_community(session, options.community).await?;
-        let tx = within_hold_budget(locked_at, async {
+        let (raw, held) = lock_community(session, options.community).await?;
+        let tx = within_hold_budget(held, pool, SMALLER_BATCH, async {
             let mut tx = admit_locked(raw, session, options, start, stage).await?;
             grouped::forget_stale_previews(tx.conn(), options.community, &targets, &chunk).await?;
             if let Some((lease, _)) = stage {
@@ -265,21 +275,49 @@ fn failed<T>(
                 "record": "phase_failed", "phase": phase,
                 "batch": batch.map(|b| &b["number"]),
                 "items": batch.and_then(|b| b["items"].as_array()).map(Vec::len),
+                "tables": batch.and_then(|b| batch_tables(b).ok()),
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "error_kind": error.kind(),
+                "cause": cause(error),
             }),
         )?;
     }
     result
 }
 
+/// Which limit a failure hit, if it hit one.
+fn cause(error: &DbError) -> Option<&'static str> {
+    if exceeded_hold_budget(error) {
+        Some("hold_budget")
+    } else if error.is_statement_cancelled() {
+        Some("statement_timeout")
+    } else if error.is_lock_timeout() {
+        Some("lock_timeout")
+    } else {
+        None
+    }
+}
+
+/// The tables a batch writes, in order, without any row keys.
+fn batch_tables(batch: &Value) -> Result<Vec<&str>> {
+    let mut tables: Vec<&str> = Vec::new();
+    for item in items(batch)? {
+        if let Some(table) = item["table"].as_str() {
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
+    }
+    Ok(tables)
+}
+
 /// Begin a transaction on the private session and take the community's
-/// exclusive deletion lock. Returns when the lock was granted, which starts
-/// the hold budget.
+/// exclusive deletion lock. The returned lock records when it was granted,
+/// which starts the hold budget.
 async fn lock_community(
     session: &sqlx::PgPool,
     community: Uuid,
-) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Instant)> {
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, HeldLock)> {
     let mut tx = session.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
@@ -295,13 +333,8 @@ async fn lock_community(
     // lock still orders the outbox check in `admit_locked` against an
     // indexer's first read, and keeps an activity-preview rebuild from copying
     // a message the batch is erasing before the batch commits.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(crate::deletion::community_deletion_lock_key(
-            crate::CommunityId::from_uuid(community),
-        ))
-        .execute(&mut *tx)
-        .await?;
-    Ok((tx, Instant::now()))
+    let held = HeldLock::take(&mut tx, community).await?;
+    Ok((tx, held))
 }
 
 /// Recheck, under the lock [`lock_community`] took, the community's state,

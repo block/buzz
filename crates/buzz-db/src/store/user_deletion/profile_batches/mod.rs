@@ -262,11 +262,11 @@ impl UserDeletionStore {
             if delete {
                 let mut raw = self.pool.begin().await?;
                 locked_limits(&mut raw).await?;
-                lock(&mut raw, &plan.scope).await?;
-                let locked_at = std::time::Instant::now();
+                let held = lock(&mut raw, &plan.scope).await?;
                 // The exclusive lock blocks every writer in the community, so
                 // the batch must finish within the hold budget or roll back.
-                let tx = super::within_hold_budget(locked_at, async {
+                let tx = super::within_hold_budget(held, &self.pool, "rerun with a smaller --batch-size", async {
+                    ensure_active(&mut raw, &plan.scope).await?;
                     if let Some((lease, id)) = stage {
                         super::validate_cleanup_stage(
                             &mut raw,
@@ -340,9 +340,11 @@ impl UserDeletionStore {
             // final verification or become imported authority for a later invocation.
             let mut tx = conn.begin().await?;
             locked_limits(&mut tx).await?;
-            lock(&mut tx, &plan.scope).await?;
-            let locked_at = std::time::Instant::now();
-            let remaining = super::within_hold_budget(locked_at, async {
+            let held = lock(&mut tx, &plan.scope).await?;
+            // The final check's size follows the community's remaining
+            // profile rows, not --batch-size.
+            let remaining = super::within_hold_budget(held, &self.pool, "the final check does not depend on --batch-size; rerun when the community is quieter", async {
+                ensure_active(&mut tx, &plan.scope).await?;
                 ownership::recheck(&mut tx, &plan.scope, &remaining_targets).await?;
                 plan::inspect(&mut tx, plan.scope.clone(), options.max_items).await
             })
@@ -508,17 +510,19 @@ async fn locked_limits(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
+/// Take the schema-destruction lock shared and the community's deletion lock
+/// exclusive. The hold budget starts when the second is granted.
+async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<super::HeldLock> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(crate::deletion::SCHEMA_DESTRUCTION_LOCK_KEY)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(crate::deletion::community_deletion_lock_key(
-            buzz_core::CommunityId::from_uuid(scope.community),
-        ))
-        .execute(&mut *conn)
-        .await?;
+    super::HeldLock::take(conn, scope.community).await
+}
+
+/// Refuse a community that is gone or being deleted whole. Run under the
+/// exclusive lock, inside the hold budget.
+async fn ensure_active(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
     let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM communities WHERE id=$1 AND deletion_state='active' AND deleted_at IS NULL)")
         .bind(scope.community).fetch_one(conn).await?;
     if !active {

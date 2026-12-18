@@ -108,11 +108,16 @@ final check) gets a 30-second statement timeout. Each batch, and each chunk of
 stale previews it clears, holds the community's exclusive deletion lock, which
 blocks every writer in the community. It installs transaction-local limits
 before taking that lock: a 3-second statement timeout, a 3-second lock wait,
-and 3 seconds in total from taking the lock to starting its commit. Exceeding
-any of them rolls the batch back; committed batches stay committed, and a rerun
-plans only what is left. If a batch keeps timing out, rerun with a smaller
-`--batch-size` (10, then 5, 2 and 1). A failed phase writes a `phase_failed`
-line with the phase, batch number, item count, elapsed time and error kind.
+and 3 seconds in total from taking the lock to starting its commit. When the
+total runs out, the command ends the batch's database session, which cancels
+any running statement, rolls the batch back and releases the lock at once.
+Exceeding any limit rolls the batch back; committed batches stay committed, and
+a rerun plans only what is left. If a batch keeps timing out, rerun with a
+smaller `--batch-size` (10, then 5, 2 and 1). A failed phase writes a
+`phase_failed` line with the phase, batch number, item count, the tables the
+batch writes, elapsed time, error kind and `cause` (`hold_budget`,
+`statement_timeout` or `lock_timeout` when a limit was hit). It contains no row
+content.
 Its planned output is written before locking; the commit receipt is written
 after commit. An output failure may leave earlier batches
 committed; retry replans the remaining records. A lost database session also

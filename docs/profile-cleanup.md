@@ -58,8 +58,10 @@ support up to 10,000 retained identities. Exceeding any limit is an error, never
 a successful partial preview. Planning, which holds no community lock, gives
 each SQL statement 30 seconds. Each batch and the final check hold the
 community's exclusive deletion lock, so they get 3 seconds per statement and 3
-seconds in total from taking the lock to starting the commit; exceeding either
-rolls that transaction back, and a smaller `--batch-size` shortens a batch.
+seconds in total from taking the lock to starting the commit. When the total
+runs out, the command ends that transaction's database session, which rolls it
+back and releases the lock at once. A smaller `--batch-size` shortens a batch;
+the final check's size does not depend on it.
 Locks have a three-second wait timeout. Large accounts can require a separately
 reviewed plan.
 
