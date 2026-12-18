@@ -240,7 +240,11 @@ impl<R: Read + Seek> SlackExportZip<R> {
                 (u.id, name)
             })
             .collect();
-        let channel_names = channels.into_iter().map(|c| (c.id, c.name)).collect();
+        let channel_names = channels
+            .into_iter()
+            .filter(|c| !c.is_private)
+            .map(|c| (c.id, c.name))
+            .collect();
         Ok(SlackLookupMaps {
             user_names,
             channel_names,
@@ -359,7 +363,13 @@ mod tests {
         assert_eq!(channels[2].name, "secret-ops");
         assert!(channels[2].is_private);
 
-        let maps = export.load_lookup_maps(false).unwrap();
+        let maps = export.load_lookup_maps(true).unwrap();
+        assert_eq!(
+            maps.channel_names.get("C1").map(String::as_str),
+            Some("engineering")
+        );
+        assert!(!maps.channel_names.contains_key("C2"));
+        assert!(!maps.channel_names.contains_key("G1"));
         let raw = export.load_channel_messages("engineering").unwrap();
         assert_eq!(raw.len(), 2);
 
