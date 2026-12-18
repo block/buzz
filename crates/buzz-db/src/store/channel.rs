@@ -2041,8 +2041,10 @@ pub struct ChannelMetadataEdit {
 /// A kind:9002 conversion of a group DM to a private stream. See
 /// [`crate::dm::convert_dm_in_transaction`].
 pub struct DmConversionRequest {
-    /// The relay's own pubkey: its moderation DM never becomes a channel.
-    pub relay_pubkey: Vec<u8>,
+    /// The relay's keys. Its moderation DM (the one that holds its pubkey)
+    /// never becomes a channel, and it signs the visibility snapshot of every
+    /// member who had the DM hidden, in the conversion's transaction.
+    pub relay_keys: nostr::Keys,
 }
 
 impl ChannelMetadataEdit {
@@ -2273,16 +2275,28 @@ pub(crate) async fn apply_channel_metadata_event(
     let converted = match convert_dm {
         Some(request) => {
             let community_id = locked.tx().community();
-            Some(
-                crate::dm::convert_dm_in_transaction(
-                    locked.tx().conn(),
-                    community_id,
-                    channel_id,
-                    &actor,
-                    &request.relay_pubkey,
-                )
-                .await?,
+            let relay_pubkey = request.relay_keys.public_key().to_bytes();
+            let mut conversion = crate::dm::convert_dm_in_transaction(
+                locked.tx().conn(),
+                community_id,
+                channel_id,
+                &actor,
+                &relay_pubkey,
             )
+            .await?;
+            // Each unhiding member's snapshot commits with the conversion, so
+            // none can still list the channel as a hidden DM: a resend is a
+            // duplicate that changes nothing, and could not repair it.
+            for viewer in &conversion.unhidden {
+                let snapshot = crate::dm::write_dm_visibility_snapshot(
+                    locked.tx(),
+                    &request.relay_keys,
+                    viewer,
+                )
+                .await?;
+                conversion.snapshots.push(snapshot);
+            }
+            Some(conversion)
         }
         None => None,
     };

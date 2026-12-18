@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
-use buzz_db::activity::{Query, Removed, RowKind, Select, DEFAULT_LIMIT};
+use buzz_db::activity::{Query, RowKind, Select, DEFAULT_LIMIT};
 use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
@@ -148,6 +148,27 @@ async fn activity(
         .expect("activity")
 }
 
+/// The DMs `keys`'s stored NIP-DV snapshot (kind:30622) hides.
+async fn snapshot_hides(state: &AppState, tenant: &TenantContext, keys: &Keys) -> Vec<String> {
+    let tags: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT tags FROM events WHERE community_id = $1 AND kind = $2 AND d_tag = $3 \
+         AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(buzz_core::kind::KIND_DM_VISIBILITY as i32)
+    .bind(hex(keys))
+    .fetch_optional(state.db.pool())
+    .await
+    .expect("snapshot");
+    let Some(serde_json::Value::Array(tags)) = tags else {
+        return Vec::new();
+    };
+    tags.iter()
+        .filter(|t| t[0] == "h")
+        .filter_map(|t| t[1].as_str().map(str::to_string))
+        .collect()
+}
+
 /// Make `agent` an agent owned by `owner`.
 async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owner: &Keys) {
     let agent_bytes = agent.public_key().to_bytes();
@@ -171,11 +192,11 @@ async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owne
 /// owns it and everyone else is a member (an agent keeps its role); every
 /// setting has a new private channel's default; a member who had hidden it
 /// sees it again; its relay-signed metadata says `stream` and no longer
-/// `hidden`; a member's activity list swaps the DM row for a channel row; and
+/// `hidden`; a member's activity list is rebuilt with a channel row; and
 /// the same people now get a new DM. A resend is a duplicate, not a refusal.
 /// Mutations: skip the type change, the role update, the agents' exception,
 /// the unhide or the identity release in `convert_dm_in_transaction`, or the
-/// conversion report in the activity `since` read → RED.
+/// conversion reset in the activity `since` read → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_person_converts_a_group_dm_in_place() {
@@ -238,6 +259,10 @@ async fn a_person_converts_a_group_dm_in_place() {
             .is_empty(),
         "B sees the channel again"
     );
+    assert!(
+        snapshot_hides(&state, &tenant, &b).await.is_empty(),
+        "B's stored snapshot no longer hides it"
+    );
 
     let metadata = group_state_tags(&state, &tenant, dm, 39000).await;
     assert!(
@@ -292,24 +317,18 @@ async fn a_person_converts_a_group_dm_in_place() {
         "the converter finds their conversion by author and channel"
     );
 
-    // C's list drops the DM row and lists the channel.
+    // C's list is rebuilt: `removed` would drop the conversation's threads
+    // and mentions with the DM row. Page one lists the channel, not the DM.
     let page = activity(&state, &tenant, &c, Some(marker)).await;
-    assert!(!page.reset, "a conversion is reported, not a reset");
-    assert!(
-        page.removed.contains(&Removed {
-            kind: RowKind::Dm,
-            id: dm.to_string()
-        }),
-        "{:?}",
-        page.removed
-    );
-    assert!(
-        page.rows
-            .iter()
-            .any(|row| row.kind == RowKind::Channel && row.id == dm.to_string()),
-        "{:?}",
-        page.rows
-    );
+    assert!(page.reset, "a conversion resets the list");
+    let page = activity(&state, &tenant, &c, None).await;
+    let kinds: Vec<RowKind> = page
+        .rows
+        .iter()
+        .filter(|row| row.id == dm.to_string())
+        .map(|row| row.kind)
+        .collect();
+    assert_eq!(kinds, [RowKind::Channel], "{:?}", page.rows);
 
     // The same people now get a new, empty DM.
     let again = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
@@ -499,8 +518,8 @@ async fn a_second_conversion_at_once_is_refused() {
 
 /// A converter whose clock lags signs a conversion with an old `created_at`
 /// (ingest accepts up to 15 minutes either way). A member's activity list read
-/// since just before it still reports the DM row removed and the channel row:
-/// the read goes by when the relay received it.
+/// since just before it still resets: the read goes by when the relay
+/// received it.
 /// Mutation: filter `converted_since` on `e.created_at >= since` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -530,20 +549,63 @@ async fn a_conversion_with_a_lagging_clock_still_reaches_activity() {
     assert!(result.accepted, "{:?}", result.message);
 
     let page = activity(&state, &tenant, &c, Some(marker)).await;
-    assert!(!page.reset, "a conversion is reported, not a reset");
+    assert!(page.reset, "the lagging conversion resets the list");
+}
+
+/// A member's visibility snapshot commits with the conversion, or neither
+/// does: if it cannot be stored, the DM stays a DM, still hidden, and a resend
+/// converts it then. A resend could repair nothing once the conversion had
+/// committed, as a duplicate changes nothing.
+///
+/// Mutation: write the snapshots after the conversion commits → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_conversion_whose_snapshot_fails_changes_nothing() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-snapshot").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let hide = sign(&b, 41012, &[vec!["h".into(), dm.to_string()]]);
+    send(&state, &tenant, &b, hide).await.expect("hide");
+    assert_eq!(snapshot_hides(&state, &tenant, &b).await, [dm.to_string()]);
+
+    // The trigger skips B's snapshot insert, so its replacement reports it did
+    // not land.
+    let refuse = format!("refuse_dm_snapshot_{}", Uuid::new_v4().simple());
+    let pool = state.db.pool();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {refuse}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN NULL; END $$; \
+         CREATE TRIGGER {refuse} BEFORE INSERT ON events FOR EACH ROW \
+         WHEN (NEW.kind = {} AND NEW.d_tag = '{}') \
+         EXECUTE FUNCTION {refuse}();",
+        buzz_core::kind::KIND_DM_VISIBILITY,
+        hex(&b)
+    )))
+    .execute(pool)
+    .await
+    .expect("install snapshot refusal");
+    let conversion = sign(&a, 9002, &conversion_tags(dm, "Launch planning"));
+    let failed = send(&state, &tenant, &a, conversion.clone()).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {refuse} ON events; DROP FUNCTION {refuse}();"
+    )))
+    .execute(pool)
+    .await
+    .expect("remove snapshot refusal");
     assert!(
-        page.removed.contains(&Removed {
-            kind: RowKind::Dm,
-            id: dm.to_string()
-        }),
-        "{:?}",
-        page.removed
+        !matches!(&failed, Ok(result) if result.accepted),
+        "converted without B's snapshot"
     );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
+    assert_eq!(snapshot_hides(&state, &tenant, &b).await, [dm.to_string()]);
+
+    let resent = send(&state, &tenant, &a, conversion).await.expect("resend");
     assert!(
-        page.rows
-            .iter()
-            .any(|row| row.kind == RowKind::Channel && row.id == dm.to_string()),
-        "{:?}",
-        page.rows
+        resent.accepted && !resent.message.starts_with("duplicate"),
+        "resend: {}",
+        resent.message
     );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
+    assert!(snapshot_hides(&state, &tenant, &b).await.is_empty());
 }

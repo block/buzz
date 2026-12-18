@@ -2730,7 +2730,7 @@ pub(crate) async fn persist_edit_metadata(
                     return Err(anyhow::anyhow!("invalid channel_type value: {val}"));
                 }
                 edit.convert_dm = Some(buzz_db::channel::DmConversionRequest {
-                    relay_pubkey: state.relay_keypair.public_key().to_bytes().to_vec(),
+                    relay_keys: state.relay_keypair.clone(),
                 });
             }
             _ => {}
@@ -2856,10 +2856,9 @@ pub(crate) async fn persist_edit_metadata(
         for member in &converted.members {
             state.invalidate_membership(tenant, channel_id, member);
         }
-        for viewer in &converted.unhidden {
-            if let Err(e) = publish_dm_visibility_snapshot(tenant, state, viewer).await {
-                warn!(channel = %channel_id, error = %e, "DM conversion: visibility snapshot failed");
-            }
+        // Stored with the conversion; only their live fan-out is left.
+        for snapshot in &converted.snapshots {
+            dispatch_dm_visibility_snapshot(tenant, state, snapshot).await;
         }
     }
     for message in &system_messages {
@@ -5215,80 +5214,18 @@ pub async fn publish_dm_visibility_snapshot(
     Ok(())
 }
 
-/// In `tx`, replace `viewer`'s snapshot (`d` = viewer pubkey, one `h` tag per
-/// hidden DM) with one built from the state read under its replacement lock.
-/// Returns the stored snapshot, for dispatch once `tx` commits. The snapshot
-/// is dated past the last one under its lock, so it always replaces it.
+/// In `tx`, replace `viewer`'s snapshot ([`buzz_db::dm::write_dm_visibility_snapshot`]).
+/// Returns the stored snapshot, for dispatch once `tx` commits.
 async fn write_dm_visibility_snapshot(
     tx: &mut buzz_db::CommunityTx,
     state: &Arc<AppState>,
     viewer: &[u8],
 ) -> anyhow::Result<StoredEvent> {
-    use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-
-    let viewer_hex = hex::encode(viewer);
-    let relay_pubkey = state.relay_keypair.public_key();
-    let visibility = buzz_db::dm::lock_dm_visibility(tx, &relay_pubkey.to_bytes(), viewer).await?;
-
-    let mut tags: Vec<Tag> = Vec::with_capacity(visibility.hidden.len() + 2);
-    tags.push(
-        Tag::parse(["d", &viewer_hex])
-            .map_err(|e| anyhow::anyhow!("failed to build d tag: {e}"))?,
-    );
-    // `p` = viewer so the relay's `#p`-gated read path scopes the snapshot to
-    // its owner; no one else may query another viewer's hidden-DM set.
-    tags.push(
-        Tag::parse(["p", &viewer_hex])
-            .map_err(|e| anyhow::anyhow!("failed to build p tag: {e}"))?,
-    );
-    for channel_id in &visibility.hidden {
-        tags.push(
-            Tag::parse(["h", &channel_id.to_string()])
-                .map_err(|e| anyhow::anyhow!("failed to build h tag: {e}"))?,
-        );
-    }
-
-    // Force created_at strictly past any prior snapshot for this viewer: a same-second
-    // replacement whose random event id sorts higher is rejected by stale-write
-    // protection, so a hide→re-open within one second could otherwise strand the stale
-    // snapshot. Same guard as emit_addressable_discovery_event.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let ts = visibility
-        .latest_snapshot_at
-        .map(|at| (u64::try_from(at).unwrap_or_default() + 1).max(now))
-        .unwrap_or(now);
-
-    let event = EventBuilder::new(Kind::Custom(KIND_DM_VISIBILITY as u16), "")
-        .tags(tags)
-        .custom_created_at(nostr::Timestamp::from(ts))
-        .sign_with_keys(&state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("failed to sign kind:{KIND_DM_VISIBILITY}: {e}"))?;
-
-    let result = state
-        .db
-        .replace_parameterized_event_in_transaction(
-            Scope::Home(tx.community()),
-            tx,
-            &event,
-            &viewer_hex,
-            ParameterizedReplacePrecondition::Unconditional,
-        )
+    let stored = buzz_db::dm::write_dm_visibility_snapshot(tx, &state.relay_keypair, viewer)
         .await
         .map_err(|e| anyhow::anyhow!("DM visibility write failed: {}", e.kind()))?;
-    // Anything else left the previous snapshot in place, which would still
-    // hide what this transaction unhid, so the caller must roll back.
-    if result.status != ParameterizedReplaceStatus::Inserted {
-        anyhow::bail!("DM visibility snapshot for {viewer_hex} was not inserted");
-    }
-    info!(
-        viewer = %viewer_hex,
-        hidden_count = visibility.hidden.len(),
-        "NIP-DV DM visibility snapshot written"
-    );
-    Ok(result.event)
+    info!(viewer = %hex::encode(viewer), "NIP-DV DM visibility snapshot written");
+    Ok(stored)
 }
 
 /// Fan out a snapshot from [`persist_dm_message`] once its transaction commits.

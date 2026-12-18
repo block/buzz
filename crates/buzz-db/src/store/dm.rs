@@ -1108,6 +1108,9 @@ pub struct DmConversion {
     pub members: Vec<Vec<u8>>,
     /// The members who had hidden the DM and now see the channel again.
     pub unhidden: Vec<Vec<u8>>,
+    /// Their new visibility snapshots, stored with the conversion, for the
+    /// caller to fan out once it commits.
+    pub snapshots: Vec<buzz_core::StoredEvent>,
 }
 
 /// Make the group DM `channel_id` a private stream, in place: same id, members
@@ -1190,7 +1193,11 @@ pub(crate) async fn convert_dm_in_transaction(
     .bind(channel_id)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(DmConversion { members, unhidden })
+    Ok(DmConversion {
+        members,
+        unhidden,
+        snapshots: Vec::new(),
+    })
 }
 
 /// [`DmGrowth::Existing`] for `actor`, who must be an active member of that
@@ -1381,6 +1388,74 @@ pub struct DmVisibilityState {
     pub hidden: Vec<Uuid>,
     /// The `created_at` of `viewer`'s latest snapshot, in Unix seconds.
     pub latest_snapshot_at: Option<i64>,
+}
+
+/// In `tx`, replace `viewer`'s NIP-DV snapshot, signed by `signer` (the
+/// relay), with one built from the state read under its replacement lock: `d`
+/// and `p` = viewer, one `h` tag per DM they have hidden. The snapshot is dated
+/// past the last one under that lock, so it always replaces it. Anything but an
+/// insert is an error: the previous snapshot would still hide what the caller
+/// changed, so the caller must roll back.
+pub async fn write_dm_visibility_snapshot(
+    tx: &mut CommunityTx,
+    signer: &nostr::Keys,
+    viewer: &[u8],
+) -> Result<buzz_core::StoredEvent> {
+    use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
+    use buzz_core::kind::KIND_DM_VISIBILITY;
+
+    let viewer_hex = hex::encode(viewer);
+    let relay_pubkey = signer.public_key().to_bytes();
+    let visibility = lock_dm_visibility(tx, &relay_pubkey, viewer).await?;
+
+    let tag = |parts: [&str; 2]| {
+        nostr::Tag::parse(parts)
+            .map_err(|e| DbError::InvalidData(format!("failed to build {} tag: {e}", parts[0])))
+    };
+    let mut tags = Vec::with_capacity(visibility.hidden.len() + 2);
+    tags.push(tag(["d", &viewer_hex])?);
+    // `p` = viewer so the relay's `#p`-gated read path scopes the snapshot to
+    // its owner; no one else may query another viewer's hidden-DM set.
+    tags.push(tag(["p", &viewer_hex])?);
+    for channel_id in &visibility.hidden {
+        tags.push(tag(["h", &channel_id.to_string()])?);
+    }
+
+    // Force created_at strictly past any prior snapshot for this viewer: a
+    // same-second replacement whose random event id sorts higher is rejected
+    // by stale-write protection, so a hide→re-open within one second could
+    // otherwise strand the stale snapshot.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ts = visibility
+        .latest_snapshot_at
+        .map(|at| (u64::try_from(at).unwrap_or_default() + 1).max(now))
+        .unwrap_or(now);
+
+    let event = nostr::EventBuilder::new(nostr::Kind::Custom(KIND_DM_VISIBILITY as u16), "")
+        .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(ts))
+        .sign_with_keys(signer)
+        .map_err(|e| {
+            DbError::InvalidData(format!("failed to sign kind:{KIND_DM_VISIBILITY}: {e}"))
+        })?;
+
+    let result = crate::replaceable::replace_parameterized_event_in_transaction_impl(
+        tx,
+        &event,
+        &viewer_hex,
+        None,
+        ParameterizedReplacePrecondition::Unconditional,
+    )
+    .await?;
+    if result.status != ParameterizedReplaceStatus::Inserted {
+        return Err(DbError::InvalidData(format!(
+            "DM visibility snapshot for {viewer_hex} was not inserted"
+        )));
+    }
+    Ok(result.event)
 }
 
 /// In `tx`, take the replacement lock on `viewer`'s NIP-DV snapshot (signed by

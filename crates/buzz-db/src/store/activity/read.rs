@@ -663,26 +663,23 @@ impl Db {
             _ => None,
         };
         let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
-        // A group DM made a channel since the marker changed its row's kind:
-        // the client drops the DM row and reads the channel row. Repeating
-        // that on a later read is harmless, so the skewed marker that catches
-        // a late commit costs nothing.
-        let converted = match since {
-            Some(since) => converted_since(&mut tx, community, &actor_bytes, since.at).await?,
-            None => Vec::new(),
-        };
+        // A group DM made a channel since the marker changed its row's kind.
+        // `removed` cannot say so: a client drops a removed conversation's
+        // thread and mention rows with it, though the person still has them.
+        // So the client rebuilds its list. The skewed marker that catches a
+        // late commit may repeat that for the next `COMMIT_SKEW_SECONDS`;
+        // conversions are rare. A view without conversations has no row to
+        // change.
+        if let Some(since) = since {
+            if wants(0) && converted_since(&mut tx, community, &actor_bytes, since.at).await? {
+                return Ok(reset());
+            }
+        }
         // A `since` read first finds what changed, then reads only those rows.
         let changed = match since {
             Some(since) => {
                 match changed(&mut tx, community, &actor_bytes, since, &query.kinds).await? {
-                    Some(mut changed) => {
-                        if wants(0) {
-                            for channel in &converted {
-                                if !changed.channels.contains(channel) {
-                                    changed.channels.push(*channel);
-                                }
-                            }
-                        }
+                    Some(changed) => {
                         if changed.channels.len() + changed.roots.len() > MAX_SINCE_ROWS {
                             return Ok(reset());
                         }
@@ -788,10 +785,6 @@ impl Db {
             // A conversation's removal is always reported: its threads go
             // with it.
             page.removed = removed(&mut tx, community, &actor_bytes, since.at).await?;
-            page.removed.extend(converted.iter().map(|channel| Removed {
-                kind: RowKind::Dm,
-                id: channel.to_string(),
-            }));
             if wants(1) {
                 page.removed.extend(
                     removed_threads(&mut tx, community, &actor_bytes, since, snapshot.now).await?,
@@ -1095,7 +1088,7 @@ async fn totals(
 /// thread and mention rows go with them: a client drops rows by channel. A
 /// member demoted to `writer` can no longer read the conversation, so it is
 /// reported as left; promotion back bumps `sync_modified_at` and lists it again.
-/// The person's conversations that stopped being DMs since `since`: their
+/// Whether one of the person's conversations stopped being a DM since `since`: its
 /// kind:9002 conversion (`["channel_type", "stream"]`) arrived after it, by
 /// the relay's `received_at`, not the signer's `created_at`: a converter's
 /// clock may lag by as much as ingest allows. The `created_at` bound
@@ -1107,10 +1100,10 @@ async fn converted_since(
     community: CommunityId,
     actor: &[u8; 32],
     since: DateTime<Utc>,
-) -> Result<Vec<Uuid>> {
+) -> Result<bool> {
     // scope-lint: manual: cm on community_id = $1, c joins on it, e binds community_id = $1; late is a constant interval
     let converted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        r#"SELECT c.id FROM channel_members cm
+        r#"SELECT EXISTS (SELECT 1 FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
                 AND cm.role::text <> 'writer'
@@ -1121,16 +1114,14 @@ async fn converted_since(
                         AND e.received_at >= $3
                         AND e.created_at >= $3::timestamptz - {late}
                         AND e.kind = $4
-                        AND e.tags @> '[["channel_type", "stream"]]'::jsonb)
-            ORDER BY c.id LIMIT $5"#,
+                        AND e.tags @> '[["channel_type", "stream"]]'::jsonb))"#,
         late = fill::LATE_ARRIVAL,
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
     .bind(since)
     .bind(buzz_core::kind::KIND_NIP29_EDIT_METADATA as i32)
-    .bind(MAX_SINCE_ROWS as i64 + 1)
-    .fetch_all(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(converted)
 }

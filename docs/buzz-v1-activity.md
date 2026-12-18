@@ -245,7 +245,8 @@ fresh `totals`, and nothing else: the feed is read on its own.
 
 It does not report a deletion that changes only a count, or a row whose only
 change is that it aged out. `reset: true` means the marker is older than 30
-days, more than 1,000 rows changed (conversations of every type if `kinds`
+days, a group DM you are in became a channel (its row changes kind; if the
+read asks for conversations), more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
 would not fit in a 1 MiB response plus room for 1,000 rows' read anchors
 (about 0.19 MiB more): discard the list and read page one.
