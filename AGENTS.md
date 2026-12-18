@@ -94,7 +94,11 @@ The rule covers functionality, not only identifiers. Every feature here must be 
 
 Tests, fixtures, docs, and examples use example values (`example.org`, `example-org`, fictional names).
 
-The same goes for issues, PR text, commit messages and reviews: no quotes, links or attributions from internal discussions.
+These restrictions also apply to issues, PR text, commit messages and reviews. Keep quotes, attributions and links from internal discussions private, with the following exception.
+
+Public PR descriptions, comments (including reviews) and documentation may cite Buzz messages, threads and artifacts using `buzz://` links that contain only IDs. Readers still need access to the target. Explain the relevant context for readers who cannot open the link. Keep private content, internal hosts and access tokens out of the citation.
+
+The team discussed this exception in `buzz://message?channel=dcbc45d2-e9cc-45b3-940b-568dd06652ff&id=4ecc1e7d704937a87f45bc30935ba7a407f2ac16b2a73dc30db06dbf48fdb8a9`.
 
 Reviewers treat a violation as a blocking finding.
 
