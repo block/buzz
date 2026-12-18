@@ -166,24 +166,23 @@ async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owne
         .expect("owner");
 }
 
-/// A person in a group DM makes it a private channel in place: same id,
-/// members and privacy; the converter owns it, the other people are admins
-/// and an agent keeps its role; only owners and admins add people, so the
-/// agent cannot bring anyone into the history; a member who had hidden it
+/// A person in a group DM makes it a private channel in place, ending up as
+/// if they had just created it: same id, members and privacy; the converter
+/// owns it and everyone else is a member (an agent keeps its role); every
+/// setting has a new private channel's default; a member who had hidden it
 /// sees it again; its relay-signed metadata says `stream` and no longer
 /// `hidden`; a member's activity list swaps the DM row for a channel row; and
 /// the same people now get a new DM. A resend is a duplicate, not a refusal.
-/// Mutations: skip the type change, `admin_adds`, the role update, the
-/// agents' exception, the unhide or the identity release in
-/// `convert_dm_in_transaction`, or the conversion report in the activity
-/// `since` read → RED.
+/// Mutations: skip the type change, the role update, the agents' exception,
+/// the unhide or the identity release in `convert_dm_in_transaction`, or the
+/// conversion report in the activity `since` read → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_person_converts_a_group_dm_in_place() {
     let state = state().await;
     let tenant = community(&state, "dm-convert").await;
     let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let (agent, outsider) = (Keys::generate(), Keys::generate());
+    let agent = Keys::generate();
     make_agent(&state, &tenant, &agent, &a).await;
     let dm = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
     // C's activity list, read before the conversion.
@@ -220,22 +219,16 @@ async fn a_person_converts_a_group_dm_in_place() {
     assert_eq!(channel.visibility, "private");
     assert_eq!(channel.name, "Launch planning");
     assert_eq!(role_of(&state, &tenant, dm, &a).await, "owner");
-    assert_eq!(role_of(&state, &tenant, dm, &b).await, "admin");
-    assert_eq!(role_of(&state, &tenant, dm, &c).await, "admin");
+    assert_eq!(role_of(&state, &tenant, dm, &b).await, "member");
+    assert_eq!(role_of(&state, &tenant, dm, &c).await, "member");
     assert_eq!(role_of(&state, &tenant, dm, &agent).await, "member");
-    assert!(channel.admin_adds, "only owners and admins add people");
-    let add = sign(
-        &agent,
-        9000,
-        &[
-            vec!["h".into(), dm.to_string()],
-            vec!["p".into(), hex(&outsider)],
-        ],
-    );
-    refused(
-        send(&state, &tenant, &agent, add).await,
-        "only owners and admins can add people",
-    );
+    // A new private channel's defaults.
+    assert!(!channel.admin_adds);
+    assert_eq!(channel.join_role, "member");
+    assert!(!channel.unlisted);
+    assert!(!channel.auto_join);
+    assert!(channel.ttl_seconds.is_none());
+    assert!(channel.labels.is_empty());
     assert!(
         state
             .db
@@ -255,12 +248,19 @@ async fn a_person_converts_a_group_dm_in_place() {
     );
     assert!(!metadata.iter().any(|t| t[0] == "hidden"), "{metadata:?}");
     let admins = group_state_tags(&state, &tenant, dm, 39001).await;
-    for keys in [&a, &b, &c] {
+    let listed: Vec<&String> = admins
+        .iter()
+        .filter(|t| t[0] == "p")
+        .filter_map(|t| t.get(1))
+        .collect();
+    assert_eq!(listed, vec![&hex(&a)], "the converter is the only admin");
+    let members = group_state_tags(&state, &tenant, dm, 39002).await;
+    for keys in [&a, &b, &c, &agent] {
         assert!(
-            admins
+            members
                 .iter()
                 .any(|t| t[0] == "p" && t.get(1) == Some(&hex(keys))),
-            "{admins:?} lists {}",
+            "{members:?} lists {}",
             hex(keys)
         );
     }

@@ -1086,10 +1086,10 @@ pub(crate) async fn release_dm_identity(
 
 /// The role every member of a group DM except the person converting it, and
 /// except agents, gets when it becomes a private channel
-/// ([`convert_dm_in_transaction`]). The person converting it becomes its owner.
-/// Admins keep the say they had in the DM: adding people and changing the
-/// channel's settings.
-pub const DM_CONVERSION_PEOPLE_ROLE: MemberRole = MemberRole::Admin;
+/// ([`convert_dm_in_transaction`]). The person converting it becomes its owner,
+/// as the creator of a new private channel does, and everyone else a member,
+/// as the people they add do.
+pub const DM_CONVERSION_PEOPLE_ROLE: MemberRole = MemberRole::Member;
 
 /// The fewest active members, agents included, a DM needs to become a
 /// channel. A 1:1 DM never does.
@@ -1121,11 +1121,11 @@ pub struct DmConversion {
 /// - it has at least [`MIN_CONVERTIBLE_DM_MEMBERS`] active members.
 ///
 /// Then `actor` becomes owner, every other person [`DM_CONVERSION_PEOPLE_ROLE`]
-/// (agents keep their role), only owners and admins add people (`admin_adds`,
-/// so an agent, which could never grow the DM, cannot bring anyone into its
-/// history), no member has it hidden, and it gives up its DM
+/// (agents keep their role), no member has it hidden, and it gives up its DM
 /// identity, so opening a DM with the same people starts a new one. Its
-/// visibility stays private. A channel never becomes a DM again.
+/// visibility stays private, and its other settings keep the defaults a DM
+/// was created with, which are those of a new private channel (`admin_adds`
+/// off included). A channel never becomes a DM again.
 pub(crate) async fn convert_dm_in_transaction(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
@@ -1158,7 +1158,7 @@ pub(crate) async fn convert_dm_in_transaction(
     }
     sqlx::query(
         "UPDATE channels SET channel_type = 'stream', participant_hash = NULL, \
-             admin_adds = TRUE, updated_at = NOW() \
+             updated_at = NOW() \
          WHERE community_id = $1 AND id = $2 AND channel_type = 'dm'",
     )
     .bind(community_id.as_uuid())
