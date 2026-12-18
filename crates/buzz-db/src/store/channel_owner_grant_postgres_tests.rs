@@ -207,6 +207,30 @@ async fn a_retry_returns_the_stored_receipt_and_writes_nothing_again() {
     assert_eq!(first.prior_role.as_deref(), Some("member"));
 }
 
+/// Two copies of one request racing past the early receipt lookup: the one
+/// that waits on the channel lock replays the winner's receipt instead of
+/// answering "already owner".
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn concurrent_copies_of_a_request_grant_once_and_replay() {
+    let f = fixture().await;
+    let channel = f.channel("race", "stream", &[]).await;
+    let member = f.person().await;
+    f.seat(channel, &member, "member").await;
+    let request = Uuid::new_v4();
+    let (a, b) = tokio::join!(
+        f.grant(request, channel, &member, None),
+        f.grant(request, channel, &member, None)
+    );
+    let mut outcomes = [a, b];
+    outcomes.sort_by_key(|o| matches!(o, OwnerGrant::Replayed(_)));
+    let [OwnerGrant::Granted(first), OwnerGrant::Replayed(second)] = outcomes else {
+        panic!("one grant and one replay: {outcomes:?}");
+    };
+    assert_eq!(first, second);
+    assert_eq!(f.notices(channel).await.len(), 1);
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_request_id_reused_for_another_channel_receiver_or_reason_conflicts() {

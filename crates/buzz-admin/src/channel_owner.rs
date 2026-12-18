@@ -44,15 +44,8 @@ pub struct Args {
     request_id: Option<Uuid>,
 }
 
-/// Run the signed grant and print the relay's JSON answer. Exits 0 when the
-/// grant applied or replayed, 1 for a refusal.
-pub async fn run(args: Args) -> Result<i32> {
-    ensure!(
-        args.pubkey.len() == 64 && args.pubkey.bytes().all(|b| b.is_ascii_hexdigit()),
-        "pubkey must be 64 hex characters"
-    );
-    let request_id = args.request_id.unwrap_or_else(Uuid::new_v4);
-    ensure!(!request_id.is_nil(), "request-id must not be nil");
+/// The grant's URL and JSON body, in the shape the relay's route decodes.
+fn request(args: &Args, request_id: Uuid) -> Result<(url::Url, Vec<u8>)> {
     let mut url = endpoint(&args.origin, "/api/admin/v1/members")?;
     url.path_segments_mut()
         .map_err(|()| anyhow::anyhow!("invalid admin origin"))?
@@ -62,10 +55,23 @@ pub async fn run(args: Args) -> Result<i32> {
         .append_pair("communityHost", &args.host);
     let body = serde_json::to_vec(&serde_json::json!({
         "requestId": request_id,
-        "channelId": args.channel_id,
-        "channelName": args.channel_name,
-        "reason": args.reason,
+        "channelId": &args.channel_id,
+        "channelName": &args.channel_name,
+        "reason": &args.reason,
     }))?;
+    Ok((url, body))
+}
+
+/// Run the signed grant and print the relay's JSON answer. Exits 0 when the
+/// grant applied or replayed, 1 for a refusal.
+pub async fn run(args: Args) -> Result<i32> {
+    ensure!(
+        args.pubkey.len() == 64 && args.pubkey.bytes().all(|b| b.is_ascii_hexdigit()),
+        "pubkey must be 64 hex characters"
+    );
+    let request_id = args.request_id.unwrap_or_else(Uuid::new_v4);
+    ensure!(!request_id.is_nil(), "request-id must not be nil");
+    let (url, body) = request(&args, request_id)?;
     // Printed before sending, so a lost response can be recovered.
     eprintln!("request_id: {request_id}");
     let secret = read_bounded(&args.key_file, 1024)?;
@@ -84,4 +90,56 @@ pub async fn run(args: Args) -> Result<i32> {
     })?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(if status.is_success() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    /// The relay decodes `communityHost` and the camelCase body with
+    /// `deny_unknown_fields`, so any other spelling is a 400 before
+    /// authorization.
+    #[test]
+    fn the_request_uses_the_names_the_relay_route_decodes() {
+        let pubkey = "ab".repeat(32);
+        let cli = Cli::parse_from([
+            "channel-owner",
+            "--origin",
+            "https://admin.example",
+            "--key-file",
+            "/dev/null",
+            "--host",
+            "team.example",
+            "--pubkey",
+            &pubkey,
+            "--channel-name",
+            "general",
+        ]);
+        let request_id = Uuid::new_v4();
+        let (url, body) = request(&cli.args, request_id).expect("request");
+        assert_eq!(
+            url.as_str(),
+            format!(
+                "https://admin.example/api/admin/v1/members/{pubkey}/channel-owner?communityHost=team.example"
+            )
+        );
+        let body: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "requestId": request_id,
+                "channelId": null,
+                "channelName": "general",
+                "reason": null,
+            })
+        );
+    }
 }

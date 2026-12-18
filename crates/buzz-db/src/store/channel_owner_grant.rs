@@ -157,6 +157,12 @@ async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant>
         }
         locked => locked?,
     }
+    // A concurrent attempt of the same request may have committed while this
+    // one waited for the lock; its receipt wins over a fresh check.
+    if let Some(stored) = find_grant(pool, input).await? {
+        tx.rollback().await?;
+        return Ok(stored);
+    }
     let grantable: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2 AND ",
         grantable!(),
