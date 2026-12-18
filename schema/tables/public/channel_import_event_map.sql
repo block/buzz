@@ -9,3 +9,6 @@ CREATE TABLE channel_import_event_map (
     event_created_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (community_id, channel_id, job_id, source_message_id)
 );
+
+CREATE INDEX idx_channel_import_event_map_source
+    ON channel_import_event_map (community_id, channel_id, source_message_id);

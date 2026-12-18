@@ -712,12 +712,15 @@ async fn insert_imported_events_batch_tx(
 
     // Collect distinct reply parents and roots referenced by this batch.
     // External (cross-batch) references must exist live (`deleted_at IS NULL`)
-    // and are locked `FOR SHARE` in deterministic `(created_at, id)` order so
+    // Lock ALL existing referenced parent/root rows — both external parents and
+    // any in-batch parents that already exist in `events` on a re-import — in
+    // one global deterministic `(created_at, id)` order `FOR SHARE` so
     // concurrent soft-deletes (`FOR NO KEY UPDATE`) and user-deletion batches
-    // (`FOR UPDATE`) serialize cleanly without deadlocks.
-    // In-batch parents must not already exist as soft-deleted tombstones.
-    let mut external_parents: BTreeMap<(DateTime<Utc>, [u8; 32]), ()> = BTreeMap::new();
-    let mut in_batch_parents: HashSet<[u8; 32]> = HashSet::new();
+    // (`FOR UPDATE`) serialize cleanly without deadlocks or post-check deletes.
+    // Value is `true` for external parents (must exist and be live) and `false`
+    // for in-batch parents (may be newly inserted in this batch, or if already
+    // present in `events` must have `deleted_at IS NULL`).
+    let mut all_parents: BTreeMap<(DateTime<Utc>, [u8; 32]), bool> = BTreeMap::new();
     for item in items {
         let Some(ref meta) = item.thread_meta else {
             continue;
@@ -729,11 +732,11 @@ async fn insert_imported_events_batch_tx(
             let pid: [u8; 32] = parent
                 .try_into()
                 .map_err(|_| DbError::InvalidData("parent_event_id must be 32 bytes".into()))?;
-            if in_batch_ids.contains(&pid) {
-                in_batch_parents.insert(pid);
-            } else {
-                external_parents.insert((parent_ts, pid), ());
-            }
+            let is_external = !in_batch_ids.contains(&pid);
+            all_parents
+                .entry((parent_ts, pid))
+                .and_modify(|ext| *ext |= is_external)
+                .or_insert(is_external);
         }
         if let (Some(root), Some(root_ts)) =
             (meta.root_event_id.as_deref(), meta.root_event_created_at)
@@ -741,57 +744,50 @@ async fn insert_imported_events_batch_tx(
             let rid: [u8; 32] = root
                 .try_into()
                 .map_err(|_| DbError::InvalidData("root_event_id must be 32 bytes".into()))?;
-            if in_batch_ids.contains(&rid) {
-                in_batch_parents.insert(rid);
-            } else {
-                external_parents.insert((root_ts, rid), ());
-            }
+            let is_external = !in_batch_ids.contains(&rid);
+            all_parents
+                .entry((root_ts, rid))
+                .and_modify(|ext| *ext |= is_external)
+                .or_insert(is_external);
         }
     }
 
-    if !external_parents.is_empty() {
-        let ext_ts: Vec<DateTime<Utc>> = external_parents.keys().map(|(ts, _)| *ts).collect();
-        let ext_ids: Vec<Vec<u8>> = external_parents.keys().map(|(_, id)| id.to_vec()).collect();
-        let live_locked: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT e.id \
+    if !all_parents.is_empty() {
+        let parent_ts: Vec<DateTime<Utc>> = all_parents.keys().map(|(ts, _)| *ts).collect();
+        let parent_ids: Vec<Vec<u8>> = all_parents.keys().map(|(_, id)| id.to_vec()).collect();
+        let locked_rows = sqlx::query(
+            "SELECT e.id, e.deleted_at \
              FROM events e \
              JOIN UNNEST($3::timestamptz[], $4::bytea[]) AS p(created_at, id) \
                ON e.created_at = p.created_at AND e.id = p.id \
              WHERE e.community_id = $1 \
                AND e.channel_id = $2 \
                AND e.kind = 9 \
-               AND e.deleted_at IS NULL \
              ORDER BY e.created_at ASC, e.id ASC \
              FOR SHARE OF e",
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
-        .bind(&ext_ts)
-        .bind(&ext_ids)
+        .bind(&parent_ts)
+        .bind(&parent_ids)
         .fetch_all(tx.conn())
         .await?;
-        if live_locked.len() < external_parents.len() {
-            return Ok(Err(()));
-        }
-    }
 
-    if !in_batch_parents.is_empty() {
-        let ib_ids: Vec<Vec<u8>> = in_batch_parents.iter().map(|id| id.to_vec()).collect();
-        let tombstoned: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT id FROM events \
-             WHERE community_id = $1 \
-               AND channel_id = $2 \
-               AND id = ANY($3) \
-               AND deleted_at IS NOT NULL \
-             LIMIT 1",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&ib_ids)
-        .fetch_optional(tx.conn())
-        .await?;
-        if tombstoned.is_some() {
-            return Ok(Err(()));
+        let mut live_locked_ids: HashSet<[u8; 32]> = HashSet::with_capacity(locked_rows.len());
+        for row in locked_rows {
+            let deleted_at: Option<DateTime<Utc>> = row.try_get("deleted_at")?;
+            if deleted_at.is_some() {
+                return Ok(Err(()));
+            }
+            let id_vec: Vec<u8> = row.try_get("id")?;
+            if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
+                live_locked_ids.insert(arr);
+            }
+        }
+        for ((_, pid), is_external) in &all_parents {
+            if *is_external && !live_locked_ids.contains(pid) {
+                return Ok(Err(()));
+            }
         }
     }
 
@@ -1304,8 +1300,8 @@ impl Db {
                 .bind((IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_RETENTION_SECS) as f64)
                 .execute(tx.conn())
                 .await?;
-                recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
                 run_commit_hook(on_commit, &mut tx, job_id).await?;
+                recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
                 tx.commit().await?;
                 return self
                     .anchor_post_commit_warmup(community_id, params.channel_id, job_id)
@@ -1337,9 +1333,9 @@ impl Db {
             .fetch_one(tx.conn())
             .await?;
 
-            recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
             let session = row_to_session(&updated_row)?;
             run_commit_hook(on_commit, &mut tx, job_id).await?;
+            recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
             tx.commit().await?;
             return Ok(session);
         }
@@ -1408,8 +1404,8 @@ impl Db {
             };
         }
 
-        recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
         run_commit_hook(on_commit, &mut tx, job_id).await?;
+        recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
         tx.commit().await?;
         self.anchor_post_commit_warmup(community_id, params.channel_id, job_id)
             .await
@@ -1674,6 +1670,48 @@ impl Db {
         Ok(out)
     }
 
+    /// Return the subset of `source_message_ids` that were already imported
+    /// into this `(community_id, channel_id)` from `(source_namespace,
+    /// source_channel_id)` in any session (prior or current).
+    ///
+    /// Used before promoting an orphan reply whose parent is tombstoned so a
+    /// previously imported reply (whether subsequently soft-deleted or still
+    /// live) is never re-signed without its `e` tag and republished or
+    /// duplicated under a new event ID.
+    pub async fn lookup_prior_source_message_ids(
+        &self,
+        scope: Scope,
+        source_namespace: &str,
+        source_channel_id: &str,
+        source_message_ids: &[String],
+    ) -> Result<HashSet<String>> {
+        if source_message_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let (community_id, channel_id) = scope.channel_key()?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT m.source_message_id \
+             FROM channel_import_event_map m \
+             JOIN channel_import_jobs j \
+               ON j.community_id = m.community_id \
+              AND j.channel_id = m.channel_id \
+              AND j.id = m.job_id \
+             WHERE m.community_id = $1 \
+               AND m.channel_id = $2 \
+               AND m.source_message_id = ANY($3) \
+               AND j.source_namespace = $4 \
+               AND j.source_channel_id = $5",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(source_message_ids)
+        .bind(source_namespace)
+        .bind(source_channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Commit one sequential pre-signed historical import batch atomically
     /// inside a single channel-admitted transaction.
     ///
@@ -1824,13 +1862,12 @@ impl Db {
         let inserted_delta = i32::try_from(newly_inserted).unwrap_or(i32::MAX);
         let threads_delta = i32::try_from(thread_replies).unwrap_or(i32::MAX);
 
-        // Re-verify both the replica-fence expiry margin and the NIP-FI authority
-        // deadline after all blocking inserts, right before advancing session state.
+        // Re-verify the replica-fence expiry margin after all blocking inserts,
+        // right before advancing session state.
         crate::replica_fence::guard_event_created_at_floor_for_channel_import(
             &mut tx, channel_id, job_id,
         )
         .await?;
-        recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
 
         let updated_row = sqlx::query(
             "UPDATE channel_import_jobs \
@@ -1866,6 +1903,7 @@ impl Db {
 
         let updated = row_to_session(&updated_row)?;
         run_commit_hook(on_commit, &mut tx, job_id).await?;
+        recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
         tx.commit().await?;
         Ok(BatchCommitOutcome::Committed {
             session: updated,
@@ -1978,10 +2016,11 @@ impl Db {
                 ));
             }
         } else if !auth.allow_operator_override && !is_requester && !is_channel_admin {
-            return Err(DbError::AccessDenied(
-                "only the requester, a channel admin, or a relay operator may abort this session"
-                    .into(),
-            ));
+            // Return the same NotFound error as a missing job so aborting an
+            // unreadable job does not act as a job-existence oracle.
+            return Err(DbError::NotFound(format!(
+                "import session {job_id} not found"
+            )));
         }
 
         if current.status == target_status {
@@ -1998,8 +2037,6 @@ impl Db {
                 target_status.as_str()
             )));
         }
-
-        recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
 
         let updated_row = sqlx::query(
             "UPDATE channel_import_jobs \
@@ -2028,6 +2065,7 @@ impl Db {
 
         let session = row_to_session(&updated_row)?;
         run_commit_hook(on_commit, &mut tx, job_id).await?;
+        recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
         tx.commit().await?;
         Ok(session)
     }

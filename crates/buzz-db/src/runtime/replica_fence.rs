@@ -913,22 +913,24 @@ async fn sample_writer(
         let oldest_xact_start: Option<DateTime<Utc>> = row.get("oldest_xact_start");
 
         // 2b. Collect active and recently-ended channel import pins on the
-        //     writer clock (partial index scan; returns 0 rows when no import
-        //     has run within `IMPORT_PIN_RETENTION_SECS`, and excludes
+        //     sampled writer clock (`sampled_at`). Binding `sampled_at` as a
+        //     parameter (instead of volatile `clock_timestamp()`) lets
+        //     `idx_channel_import_jobs_writer_pin` serve this as a narrow index
+        //     range scan regardless of historical job count, and excludes
         //     long-expired abandoned sessions whose `writer_pinned_until` has
-        //     also elapsed).
+        //     elapsed.
         // scope-lint: fleet: deployment-wide replica-fence probe collects active/recent channel import pins across all communities
         let pin_rows = sqlx::query(
             "SELECT community_id, channel_id, \
                     CASE \
-                        WHEN status IN ('warming_up', 'active') AND session_expires_at > clock_timestamp() THEN NULL \
+                        WHEN status IN ('warming_up', 'active') AND session_expires_at > $1 THEN NULL \
                         WHEN status IN ('warming_up', 'active') THEN session_expires_at \
                         ELSE COALESCE(completed_at, updated_at) \
                     END AS ended_at \
              FROM channel_import_jobs \
-             WHERE (status IN ('warming_up', 'active') AND session_expires_at > clock_timestamp()) \
-                OR writer_pinned_until > clock_timestamp()",
+             WHERE writer_pinned_until > $1",
         )
+        .bind(sampled_at)
         .fetch_all(&mut *tx)
         .await?;
         let mut import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState> =
