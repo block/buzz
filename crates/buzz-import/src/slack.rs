@@ -210,14 +210,14 @@ pub enum SlackConvertError {
         /// Attachment filename.
         name: String,
     },
-    /// Converted message content exceeded the canonical protocol byte limit.
-    #[error("converted message {ts:?} exceeds maximum content size ({bytes} > {limit} bytes)")]
+    /// Converted message content exceeded the canonical protocol character limit.
+    #[error("converted message {ts:?} exceeds maximum content length ({chars} > {limit} chars)")]
     MessageTooLarge {
         /// Slack message timestamp.
         ts: String,
-        /// Resulting byte length.
-        bytes: usize,
-        /// Maximum allowed bytes.
+        /// Resulting Unicode scalar count.
+        chars: usize,
+        /// Maximum allowed characters.
         limit: usize,
     },
 }
@@ -313,17 +313,19 @@ fn convert_mrkdwn_bounded(
     raw: &str,
     user_names: &HashMap<String, String>,
     channel_names: &HashMap<String, String>,
-    max_bytes: usize,
+    max_chars: usize,
 ) -> Result<String, usize> {
-    let mut out = String::with_capacity(raw.len().min(max_bytes.min(64 * 1024)));
+    let mut out = String::with_capacity(raw.len().min(64 * 1024));
+    let mut char_count = 0usize;
     let mut rest = raw;
 
-    let push_checked = |out: &mut String, piece: &str| -> Result<(), usize> {
-        let next_len = out.len().saturating_add(piece.len());
-        if next_len > max_bytes {
-            return Err(next_len);
+    let mut push_checked = |out: &mut String, piece: &str| -> Result<(), usize> {
+        let next_chars = char_count.saturating_add(piece.chars().count());
+        if next_chars > max_chars {
+            return Err(next_chars);
         }
         out.push_str(piece);
+        char_count = next_chars;
         Ok(())
     };
 
@@ -497,9 +499,9 @@ pub fn convert_slack_messages(
             channel_names,
             crate::wire::MAX_CONTENT_CHARS,
         )
-        .map_err(|bytes| SlackConvertError::MessageTooLarge {
+        .map_err(|chars| SlackConvertError::MessageTooLarge {
             ts: msg.ts.clone(),
-            bytes,
+            chars,
             limit: crate::wire::MAX_CONTENT_CHARS,
         })?;
 
@@ -920,5 +922,29 @@ mod tests {
         )
         .expect_err("oversized expanded content must fail closed");
         assert!(matches!(err, SlackConvertError::MessageTooLarge { .. }));
+
+        // Multibyte content under MAX_CONTENT_CHARS (65_536 chars, >65_536 UTF-8 bytes)
+        // must be accepted because the protocol limit is in Unicode characters.
+        let multibyte_msg = SlackMessage {
+            msg_type: "message".into(),
+            subtype: None,
+            ts: "1700000101.000000".into(),
+            thread_ts: None,
+            user: Some("U1".into()),
+            bot_id: None,
+            username: None,
+            user_profile: None,
+            text: "é".repeat(40_000), // 40k chars, 80k UTF-8 bytes
+            files: vec![],
+            reactions: vec![],
+        };
+        let ok = convert_slack_messages(
+            vec![multibyte_msg],
+            &users,
+            &HashMap::new(),
+            &SlackConvertOptions::default(),
+        )
+        .expect("40k multibyte chars is within MAX_CONTENT_CHARS");
+        assert_eq!(ok[0].content.chars().count(), 40_000);
     }
 }

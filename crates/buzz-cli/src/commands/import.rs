@@ -727,7 +727,7 @@ mod tests {
         assert!(verify_resume_parity(&session, "slack", "C1", &[modified, b2]).is_err());
 
         // Mismatched source channel must fail.
-        assert!(verify_resume_parity(&session, "slack", "C2", &[b1.clone()]).is_err());
+        assert!(verify_resume_parity(&session, "slack", "C2", std::slice::from_ref(&b1)).is_err());
 
         // Fewer batches than cursor must fail.
         session.last_batch_seq = 2;

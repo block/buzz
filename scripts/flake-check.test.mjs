@@ -763,13 +763,19 @@ test("repeat invocations mirror the lanes they stand in for", () => {
     }
     graphs[crate].push({ features: features?.split(",") ?? [] });
   }
-  // The workspace unit run also enables reqwest through the relay dependency.
+  // The workspace unit run also enables reqwest through the relay dependency
+  // and slack-zip through the CLI dependency.
   if (runsWorkspaceUnit) {
     assert.match(
       read("../crates/buzz-relay/Cargo.toml"),
       /^buzz-workflow = \{ workspace = true, features = \["reqwest"\] \}$/m,
     );
     graphs["buzz-workflow"] = [{ features: ["reqwest"] }];
+    assert.match(
+      read("../crates/buzz-cli/Cargo.toml"),
+      /^buzz-import = \{ workspace = true, features = \["slack-zip"\] \}$/m,
+    );
+    graphs["buzz-import"] = [{ features: ["slack-zip"] }];
   }
   assert.deepEqual(
     rustFeatureGraphs,
