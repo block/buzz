@@ -1972,6 +1972,8 @@ pub struct AppState {
     pub tracer: Arc<dyn buzz_conformance::Tracer>,
     /// The Git land's conformance trace (`buzz_conformance::git_land`).
     pub land_tracer: Arc<dyn buzz_conformance::git_land::LandTracer>,
+    /// The Git read doors' conformance trace (`buzz_conformance::git_read`).
+    pub read_tracer: Arc<dyn buzz_conformance::git_read::ReadTracer>,
     /// The NIP-FI allowlist conformance trace (`buzz_conformance::nip_fi`).
     pub fi_tracer: Arc<dyn buzz_conformance::nip_fi::FiTracer>,
 
@@ -2333,6 +2335,7 @@ impl AppState {
             // `crates/buzz-test-client` once those land).
             tracer: Arc::new(crate::conformance::NoopTracer),
             land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
+            read_tracer: Arc::new(buzz_conformance::git_read::NoopReadTracer),
             fi_tracer: Arc::new(buzz_conformance::nip_fi::NoopFiTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,
