@@ -259,6 +259,38 @@ A `CancellationToken` coordinates shutdown across all three loops.
 
 Slow clients: `ConnectionState::send()` uses `try_send` — if the send buffer is full, a grace counter increments. After `SLOW_CLIENT_GRACE_LIMIT` (3) consecutive full-buffer events, the connection is cancelled. A successful send resets the counter.
 
+### Live Community Authorization Revalidation
+
+Removal and ban still close sockets locally and publish a disconnect to other pods.
+One worker on each pod independently rechecks **admitted root and huddle sockets**
+against the writer every 5 seconds. It owns periodic roster, owner and ban checks;
+community archive and NIP-FI policy changes have a separate lifecycle sweep. An
+operator's switch to members-only still checks local connections immediately.
+
+The writer snapshot decides access in the socket's community: a committed removal
+or ban applies; a re-add or unban committed before the snapshot is visible too.
+A stored owner link is not a membership credential. An open community becoming
+members-only honors the owner proof the socket actually presented. Direct roster
+admission still depends on the principal's own row. Admission also records whether
+its captured owner was a member, so later owner removal is distinguishable from
+ordinary open-community nonmembership. Bans apply to the principal, captured
+owner and current owner; a moderation timeout restricts writes, not the socket.
+
+The maximum stale-authorization budget is **30 seconds**. Scans group identical
+`(community, principal, captured owner)` targets oldest-check first; batches of
+500 share four query slots and a 5-second scan deadline. Each query has a 1-second
+deadline and a server-side statement cap of at most 900 ms. An incomplete batch
+or failed read never refreshes a session's lease. A confirmed denial closes the
+socket; an unavailable writer closes it after 5 seconds of grace plus a fixed
+per-socket offset below 9 seconds from its last good check. Including the cadence,
+two scan windows and a query deadline gives the 30-second budget. At the default
+10,000-connection limit that is at most 20 batches, not 10,000 timers.
+
+An extended writer outage can disconnect otherwise eligible sessions, including
+huddles. Reconnect uses normal admission. Root and audio keep their established
+NIP-FI denied/unavailable responses. There is no migration or rollout flag; the
+bound only applies fleet-wide once every serving relay runs this code.
+
 ### Step 5: Cleanup
 
 On disconnect (any cause):
