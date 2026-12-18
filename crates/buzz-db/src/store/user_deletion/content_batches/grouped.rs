@@ -29,7 +29,9 @@ fn predicate(table: &str) -> Result<String> {
 
 fn active(table: &str) -> &'static str {
     match table {
-        "push_match_queue" => "COALESCE(t.lease_until>clock_timestamp(),false)",
+        "push_match_queue" => {
+            "COALESCE(COALESCE(t.content_hold_until,t.lease_until)>clock_timestamp(),false)"
+        }
         "push_wake_outbox" | "operator_listener_outbox" => {
             "t.state='sending' OR COALESCE(t.lease_until>clock_timestamp(),false)"
         }

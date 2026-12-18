@@ -1051,6 +1051,9 @@ where
         )
         UPDATE push_match_queue q
         SET state='matching', claim_id=$1, attempts=q.attempts+1,
+            -- Explicit deletion keeps the ordinary worker deadline even
+            -- when the last attempt needs longer protection from sweeping.
+            content_hold_until=CASE WHEN q.attempts+1 = $3 THEN $2::timestamptz END,
             -- Earlier attempts can be reclaimed. Only the last one needs
             -- protection from exhausted-job sweepers (including older pods)
             -- while the event can still produce a wake. Missing events keep
@@ -1264,7 +1267,7 @@ pub async fn retry_match_batch(
     .await?;
     let affected = sqlx::query(
         "UPDATE push_match_queue \
-         SET state='pending', claim_id=NULL, lease_until=NULL, next_attempt_at=$4 \
+         SET state='pending', claim_id=NULL, lease_until=NULL, content_hold_until=NULL, next_attempt_at=$4 \
          WHERE community_id=$1 AND claim_id=$2 AND state='matching' AND event_id = ANY($3)",
     )
     .bind(community.as_uuid())
@@ -3221,6 +3224,80 @@ mod postgres_tests {
                 .await
                 .expect("expired claim remains recoverable")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn final_load_failure_protects_against_sweep_but_allows_content_purge() {
+        use crate::user_deletion::{content_batches::ContentBatchOptions, ExecutionMode};
+        use nostr::ToBech32;
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        activate(&pool, community, &[79; 32], "install", &[80; 32], 1).await;
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "last attempt")
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        insert_push_event(community, &event, None).await.unwrap();
+        sqlx::query("UPDATE push_match_queue SET attempts=$2 WHERE community_id=$1")
+            .bind(community.as_uuid())
+            .bind(MAX_MATCH_ATTEMPTS - 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = claim_due_match_batch_with_loader(
+            &pool,
+            1,
+            Utc::now() - chrono::Duration::seconds(1),
+            |_, _, _| async { Err(crate::DbError::InvalidData("injected load failure".into())) },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("injected load failure"));
+        assert_eq!(reap_exhausted_matches(&pool).await.unwrap(), 0);
+        let claim: Uuid = sqlx::query_scalar(
+            "SELECT claim_id FROM push_match_queue WHERE community_id=$1 AND attempts=$2
+             AND content_hold_until < now() AND lease_until > now()",
+        )
+        .bind(community.as_uuid())
+        .bind(MAX_MATCH_ATTEMPTS)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let options = ContentBatchOptions {
+            community: *community.as_uuid(),
+            pubkey: event.pubkey.to_bech32().unwrap(),
+            relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
+            batch_size: 100,
+            max_items: 1000,
+        };
+        crate::Db::from_pool(pool.clone())
+            .user_deletion_store()
+            .run_message_batches(&options, ExecutionMode::Delete, None, &mut Vec::new())
+            .await
+            .unwrap();
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM push_match_queue WHERE community_id=$1 AND claim_id=$2",
+        )
+        .bind(community.as_uuid())
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
+        let request = WakeRequest {
+            author: vec![79; 32],
+            installation_id: "install".into(),
+            lease_generation: 1,
+            event_id: event.id.as_bytes().to_vec(),
+            class: "default".into(),
+            expires_at: Utc::now().timestamp() + 3600,
+        };
+        assert!(
+            enqueue_group(&pool, community, &[request], Some((claim, &[])))
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

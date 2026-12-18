@@ -60,12 +60,17 @@ Content cleanup also removes signed file-metadata publications (kind 1063),
 without deleting referenced blobs. Mentions and pending delivery rows are
 removed before their source events.
 
-A selected push match with an active lease can stop content cleanup before
-deletion or roll back the current batch. If the worker crashes on its eighth
-and final attempt, the lease can last until one hour after the signed event
-time, capped at 75 minutes from claim. Retry the same request after the lease
-and any scheduled retry delay expire. This check applies to selected content
-batches. Account cleanup uses separate rules.
+Content cleanup can reject a plan or roll back a batch while a selected push
+match is active. Retry the same request after the ordinary 30-second claim
+and any scheduled retry delay expire. The longer protection against background
+sweeps on the final attempt does not extend this deadline.
+
+Apply the schema first, then upgrade deletion executors and operator CLIs
+before deploying the new matchers. Older deletion tools read only the sweep
+lease and can require a retry up to 75 minutes after a final claim. On rollback,
+roll back matchers first and keep the upgraded tools and schema until all
+extended claims drain. Older matchers use the ordinary lease. A blocked
+`purge_content` stage also delays `purge_account` for that participant.
 
 Workflow cleanup deletes owned definitions with no runs, approvals or linked
 schedule history, removing each definition and its unused schedule claims in the same transaction.

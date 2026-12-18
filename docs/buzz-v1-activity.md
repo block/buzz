@@ -677,6 +677,11 @@ while that is still the lease's generation. A lease renewed as v1, by a phone
 that stopped sending v2 or through a node on an older build, wakes for
 everything again.
 
+Apply the migrations first. Upgrade all [deletion executors and operator
+CLIs](operator-user-deletion-executor.md) before starting upgraded matchers,
+even with both filters off. An older executor treats the entire final sweep
+lease as active work and can delay content deletion for up to 75 minutes.
+
 Before starting any older matcher, complete these steps on every node.
 Older matchers ignore saved targets and can duplicate a wake after renewal.
 
@@ -686,6 +691,11 @@ Older matchers ignore saved targets and can duplicate a wake after renewal.
 3. Keep upgraded matchers running to reclaim interrupted work. Verify that
    no rows remain in `push_match_queue` with `retry_targets IS NOT NULL`,
    including expired claims and jobs waiting for retry. Check across all tenants.
+
+Once all upgraded matchers stop, keep upgraded deletion tools until no
+`push_match_queue` rows have both `content_hold_until IS NOT NULL` and
+`lease_until > now()`. If one binary runs both roles, stop matching and
+drain these claims before downgrading it.
 
 Leave the new columns in place and start the older build
 with `BUZZ_AUTO_MIGRATE=false`. That includes any older pod that restarts while

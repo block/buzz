@@ -1928,3 +1928,88 @@ async fn expired_match_claim_keeps_the_last_legacy_attempt() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn explicit_content_purge_keeps_the_ordinary_final_match_deadline() {
+    use buzz_db::{
+        push,
+        user_deletion::{content_batches::ContentBatchOptions, ExecutionMode},
+    };
+    use nostr::ToBech32;
+    let room = Room::with_lease_capability(false).await;
+    room.assert_private_database().await;
+    let pool = room.state.db.pool();
+    let event = room.message(room.open, None, false);
+    room.ingest(event.clone()).await;
+    sqlx::query(
+        "INSERT INTO push_match_queue (community_id,event_id,attempts) VALUES ($1,$2,7)
+        ON CONFLICT (community_id,event_id) DO UPDATE SET attempts=7",
+    )
+    .bind(room.community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+    let ordinary = Utc::now() + TimeDelta::seconds(30);
+    let batch = push::claim_due_match_batch(pool, 1, ordinary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.jobs[0].event.event.id, event.id);
+    let options = ContentBatchOptions {
+        community: *room.community.as_uuid(),
+        pubkey: room.sender.public_key().to_bech32().unwrap(),
+        relay_pubkey: Some(Keys::generate().public_key().to_hex()),
+        batch_size: 100,
+        max_items: 1000,
+    };
+    let store = room.state.db.user_deletion_store();
+    // New claims carry the ordinary deadline. A legacy worker leaves it
+    // null and requires the same protection via its original lease.
+    let hold: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT content_hold_until FROM push_match_queue WHERE community_id=$1 AND claim_id=$2",
+    )
+    .bind(room.community.as_uuid())
+    .bind(batch.claim_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(hold.timestamp_micros(), ordinary.timestamp_micros());
+    for deadline in [Some(hold), None] {
+        sqlx::query("UPDATE push_match_queue SET content_hold_until=$3 WHERE community_id=$1 AND claim_id=$2")
+            .bind(room.community.as_uuid()).bind(batch.claim_id).bind(deadline).execute(pool).await.unwrap();
+        let error = store
+            .run_message_batches(&options, ExecutionMode::Delete, None, &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("active-work"), "{error}");
+    }
+    // Simulate the ordinary deadline passing while the final matcher is stalled.
+    sqlx::query("UPDATE push_match_queue SET content_hold_until=now()-interval '1 second' WHERE community_id=$1 AND claim_id=$2")
+        .bind(room.community.as_uuid()).bind(batch.claim_id).execute(pool).await.unwrap();
+    assert_eq!(push::reap_exhausted_matches(pool).await.unwrap(), 0);
+    store
+        .run_message_batches(&options, ExecutionMode::Delete, None, &mut Vec::new())
+        .await
+        .unwrap();
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM push_match_queue WHERE community_id=$1 AND event_id=$2",
+    )
+    .bind(room.community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+    process_match_batch(&room.state, batch, ordinary).await;
+    assert!(push::claim_due_wakes(
+        pool,
+        room.community,
+        10,
+        Utc::now() + TimeDelta::seconds(30)
+    )
+    .await
+    .unwrap()
+    .is_empty());
+}
