@@ -53,6 +53,10 @@ CREATE TABLE relay_admin_actions (
     -- The name a by-name grant request gave, so its retry replays after a
     -- rename; NULL for a by-id request.
     grant_channel_name TEXT,
+    -- The kind:40099 and kind:44100 a grant's first notice delivery stored;
+    -- NULL until then.
+    grant_notice_event_id BYTEA,
+    grant_receiver_event_id BYTEA,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Report-scoped idempotency: one action per (report, request_id).

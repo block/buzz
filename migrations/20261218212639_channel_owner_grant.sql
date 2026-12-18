@@ -10,6 +10,9 @@ SET LOCAL lock_timeout = '5s';
 --   retry; NULL when they had no seat.
 -- grant_channel_name: the name a by-name request gave, so its retry still
 --   replays after a rename; NULL for a by-id request.
+-- grant_notice_event_id, grant_receiver_event_id: the kind:40099 and
+--   kind:44100 the first delivery stored, so a redelivery republishes them
+--   instead of signing new ones; NULL until then.
 --
 -- The checks are added NOT VALID, so no table is scanned under these
 -- write-blocking locks; the next migration validates them.
@@ -17,6 +20,8 @@ SET LOCAL lock_timeout = '5s';
 ALTER TABLE relay_admin_actions
     ADD COLUMN grant_prior_role TEXT,
     ADD COLUMN grant_channel_name TEXT,
+    ADD COLUMN grant_notice_event_id BYTEA,
+    ADD COLUMN grant_receiver_event_id BYTEA,
     ADD CONSTRAINT relay_admin_actions_grant_prior_role_check
         CHECK (grant_prior_role IS NULL OR grant_prior_role IN ('admin', 'member', 'guest', 'bot', 'writer'))
         NOT VALID,

@@ -182,7 +182,6 @@ pub async fn send_moderation_notice(
         relay_pubkey_bytes.as_slice(),
         KIND_MEMBER_ADDED_NOTIFICATION,
         &[Tag::parse([MODERATION_SOURCE_TAG, &source_id.to_string()])?],
-        None,
     )
     .await
     {

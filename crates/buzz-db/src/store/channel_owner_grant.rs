@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::outbox::{enqueue_in_transaction, NewOutboxItem};
 use crate::{CommunityId, Db, Scope};
+use buzz_core::StoredEvent;
 
 /// Outbox kind that publishes a grant's roster and channel notice.
 pub const GRANT_NOTICE_KIND: &str = "channel_owner_grant_notice";
@@ -329,6 +330,75 @@ async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant>
     }))
 }
 
+/// A grant's two notices: the kind:40099 in its channel and the kind:44100
+/// to its receiver.
+#[derive(Debug, Clone)]
+pub struct GrantNotices {
+    /// The kind:40099 channel notice.
+    pub channel: StoredEvent,
+    /// The kind:44100 receiver notification.
+    pub receiver: StoredEvent,
+}
+
+async fn store_notices(
+    pool: &PgPool,
+    community: CommunityId,
+    channel_id: Uuid,
+    action_id: Uuid,
+    channel_notice: &nostr::Event,
+    receiver_notice: &nostr::Event,
+) -> Result<GrantNotices> {
+    let mut tx = crate::begin_community_event_write_transaction(
+        pool,
+        crate::WriteScope::Community(community),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    let row = sqlx::query(
+        "SELECT grant_notice_event_id, grant_receiver_event_id FROM relay_admin_actions \
+         WHERE report_community_id = $1 AND id = $2 AND action = $3 FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(action_id)
+    .bind(ACTION)
+    .fetch_one(tx.conn())
+    .await?;
+    let stored: (Option<Vec<u8>>, Option<Vec<u8>>) = (
+        row.try_get("grant_notice_event_id")?,
+        row.try_get("grant_receiver_event_id")?,
+    );
+    if let (Some(channel), Some(receiver)) = stored {
+        drop(tx);
+        let load = |id: Vec<u8>| async move {
+            crate::event::get_event_by_id_including_deleted(pool, community, &id)
+                .await?
+                .ok_or_else(|| crate::DbError::InvalidData("grant notice event missing".into()))
+        };
+        return Ok(GrantNotices {
+            channel: load(channel).await?,
+            receiver: load(receiver).await?,
+        });
+    }
+    let (channel, _) =
+        crate::event::insert_event_in_transaction(&mut tx, channel_notice, Some(channel_id))
+            .await?;
+    let (receiver, _) =
+        crate::event::insert_event_in_transaction(&mut tx, receiver_notice, None).await?;
+    sqlx::query(
+        "UPDATE relay_admin_actions \
+         SET grant_notice_event_id = $3, grant_receiver_event_id = $4, updated_at = now() \
+         WHERE report_community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(action_id)
+    .bind(channel.event.id.as_bytes().as_slice())
+    .bind(receiver.event.id.as_bytes().as_slice())
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(GrantNotices { channel, receiver })
+}
+
 impl Db {
     /// The stored outcome of `request`, if its request id was used: the
     /// receipt when it is the same request, else
@@ -402,5 +472,33 @@ impl Db {
             ));
         }
         grant(&self.pool, input).await
+    }
+
+    /// Store grant `action_id`'s notices once. The first call inserts
+    /// `channel_notice` and `receiver_notice` and records their ids on the
+    /// action in one transaction; a later call stores nothing and returns
+    /// the recorded events, so a redelivery republishes rather than adds.
+    /// Freshly signed notices clear the old-event limit on new channel events
+    /// however late the first delivery is.
+    ///
+    /// Scope: [`Scope::Channel`], the grant's community and channel.
+    #[datastore_span(name = "store_channel_owner_grant_notices", system = "postgresql")]
+    pub async fn store_channel_owner_grant_notices(
+        &self,
+        scope: Scope,
+        action_id: Uuid,
+        channel_notice: &nostr::Event,
+        receiver_notice: &nostr::Event,
+    ) -> Result<GrantNotices> {
+        let (community, channel) = scope.channel_key()?;
+        store_notices(
+            &self.pool,
+            community,
+            channel,
+            action_id,
+            channel_notice,
+            receiver_notice,
+        )
+        .await
     }
 }

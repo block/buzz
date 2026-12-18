@@ -1,6 +1,7 @@
-//! A channel owner grant's notices survive a crash between delivery and
-//! finish: the item is claimed again, in a later clock second, and stores
-//! the same channel notice and receiver notification, not second ones.
+//! A channel owner grant's notices survive a late first delivery and a crash
+//! between delivery and finish: the item, delivered 17 minutes after the
+//! grant, stores both notices, and claimed again in a later clock second it
+//! stores no second ones.
 
 use std::time::Duration;
 
@@ -96,11 +97,16 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     ));
     assert_eq!(stored().await, (0, 0));
     set_archived(false).await.expect("restore");
-    sqlx::query("UPDATE outbox SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
-        .bind(parked.id)
-        .execute(state.db.pool())
-        .await
-        .expect("end the lease");
+    // Restored 17 minutes after the grant, past the 960-second limit on new
+    // channel events older than now; then the lease ends.
+    sqlx::query(
+        "UPDATE outbox SET created_at = created_at - interval '17 minutes', \
+                next_attempt_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(parked.id)
+    .execute(state.db.pool())
+    .await
+    .expect("end the lease");
 
     // Delivered, then the worker dies before it finishes the item.
     let first = queue

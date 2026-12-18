@@ -1497,17 +1497,13 @@ pub async fn emit_membership_notification(
         actor_pubkey,
         notification_kind,
         &[],
-        None,
     )
     .await
 }
 
 /// [`emit_membership_notification`] with `extra_tags` after the standard
 /// ones. A tag that differs per cause, such as a moderation source, keeps two
-/// notices in the same second from sharing one event id. With `created_at`,
-/// the event is dated then instead of now, so a redelivery of the same cause
-/// stores the same event again rather than a second one.
-#[allow(clippy::too_many_arguments)]
+/// notices in the same second from sharing one event id.
 pub(crate) async fn emit_membership_notification_tagged(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1516,7 +1512,6 @@ pub(crate) async fn emit_membership_notification_tagged(
     actor_pubkey: &[u8],
     notification_kind: u32,
     extra_tags: &[Tag],
-    created_at: Option<nostr::Timestamp>,
 ) -> anyhow::Result<()> {
     // No channel row means no type to tag. Send nothing rather than an
     // untagged notice, which every client would treat as a legacy type.
@@ -1537,7 +1532,6 @@ pub(crate) async fn emit_membership_notification_tagged(
         actor_pubkey,
         notification_kind,
         extra_tags,
-        created_at,
     )
     .await
 }
@@ -1554,8 +1548,42 @@ async fn emit_typed_membership_notification(
     actor_pubkey: &[u8],
     notification_kind: u32,
     extra_tags: &[Tag],
-    created_at: Option<nostr::Timestamp>,
 ) -> anyhow::Result<()> {
+    let event = sign_typed_membership_notification(
+        state,
+        channel_id,
+        channel_type,
+        target_pubkey,
+        actor_pubkey,
+        notification_kind,
+        extra_tags,
+    )
+    .await?;
+
+    // Store with channel_id = None → globally scoped, reachable by global subscribers.
+    let (stored, was_inserted) = state
+        .db
+        .insert_event(Scope::Home(tenant.community()), &event)
+        .await
+        .map_err(|e| anyhow::anyhow!("membership notification insert failed: {}", e.kind()))?;
+    if !was_inserted {
+        return Ok(());
+    }
+
+    publish_membership_notification(tenant, state, channel_id, target_pubkey, &stored).await;
+    Ok(())
+}
+
+/// A relay-signed kind:44100 or 44101 for `target_pubkey`, unsent.
+pub(crate) async fn sign_typed_membership_notification(
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    channel_type: &str,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+    notification_kind: u32,
+    extra_tags: &[Tag],
+) -> anyhow::Result<Event> {
     let target_hex = hex::encode(target_pubkey);
     let actor_hex = hex::encode(actor_pubkey);
     let channel_id_str = channel_id.to_string();
@@ -1590,29 +1618,26 @@ async fn emit_typed_membership_notification(
     let builder = EventBuilder::new(Kind::Custom(notification_kind as u16), content)
         .tags([p_tag, h_tag, type_tag])
         .tags(extra_tags.iter().cloned());
-    let builder = match created_at {
-        Some(at) => builder.custom_created_at(at),
-        None => builder,
-    };
     #[cfg(test)]
     let builder = match notice_barrier::pinned_created_at(target_pubkey) {
         Some(at) => builder.custom_created_at(nostr::Timestamp::from(at)),
         None => builder,
     };
-    let event = builder
+    builder
         .sign_with_keys(&state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("failed to sign membership notification: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to sign membership notification: {e}"))
+}
 
-    // Store with channel_id = None → globally scoped, reachable by global subscribers.
-    let (stored, was_inserted) = state
-        .db
-        .insert_event(Scope::Home(tenant.community()), &event)
-        .await
-        .map_err(|e| anyhow::anyhow!("membership notification insert failed: {}", e.kind()))?;
-    if !was_inserted {
-        return Ok(());
-    }
-
+/// Send a stored membership notification to subscribers on every pod.
+pub(crate) async fn publish_membership_notification(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    target_pubkey: &[u8],
+    stored: &StoredEvent,
+) {
+    let target_hex = hex::encode(target_pubkey);
+    let notification_kind = stored.event.kind.as_u16();
     // Fan-out only — skip search indexing and workflow evaluation. Publish through
     // Redis before local fan-out so agents connected to other relay pods receive
     // the global membership notification and can subscribe to the new channel.
@@ -1637,7 +1662,7 @@ async fn emit_typed_membership_notification(
 
     // Routed through the guarded send path for uniformity; the access gate no-ops
     // for these globally-scoped (channel_id = None) events.
-    crate::handlers::event::fan_out_event_to_local_subscribers(state, tenant.community(), &stored)
+    crate::handlers::event::fan_out_event_to_local_subscribers(state, tenant.community(), stored)
         .await;
 
     info!(
@@ -1646,7 +1671,6 @@ async fn emit_typed_membership_notification(
         kind = notification_kind,
         "membership notification emitted"
     );
-    Ok(())
 }
 
 /// kind:9002 tags that only a channel owner or admin may change.
@@ -2414,7 +2438,6 @@ pub(crate) async fn persist_put_user(
                 &actor_bytes,
                 KIND_MEMBER_ADDED_NOTIFICATION,
                 &[],
-                None,
             )
             .await
             {
@@ -3223,7 +3246,6 @@ async fn handle_delete_group(
                         &actor_bytes,
                         KIND_MEMBER_REMOVED_NOTIFICATION,
                         &[],
-                        None,
                     )
                     .await
                     {

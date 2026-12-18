@@ -5,9 +5,11 @@
 //! roster events, drops cached membership, posts the kind:40099 channel
 //! notice and sends the receiver a kind:44100 member-added notification, so a
 //! client that was not subscribed to the channel learns of its new seat. Both
-//! events are dated by the item's `created_at` and name the action, so a
-//! redelivery after a crash stores the same events again rather than second
-//! ones. The grant itself is never repeated.
+//! events are signed at delivery, so a late first delivery stays within the
+//! old-event limit on new channel events, and are stored with their ids on
+//! the grant's action in one transaction. A redelivery after a crash finds
+//! them there and republishes them instead of signing new ones. The grant
+//! itself is never repeated.
 
 use std::sync::Arc;
 
@@ -19,7 +21,8 @@ use buzz_outbox::{ClaimedItem, Handler, Outcome, Policy, Worker};
 use tokio_util::sync::CancellationToken;
 
 use super::side_effects::{
-    emit_group_discovery_events, emit_membership_notification_tagged, emit_system_message,
+    emit_group_discovery_events, fan_out_system_message, publish_membership_notification,
+    sign_system_message, sign_typed_membership_notification,
 };
 use crate::state::AppState;
 
@@ -94,33 +97,66 @@ impl Handler for GrantNoticeHandler {
             "target": payload.receiver,
             "action_id": payload.action_id,
         });
-        if let Err(e) =
-            emit_system_message(&tenant, state, channel_id, notice, item.created_at).await
+        let channel_type = match state
+            .db
+            .channel_type_of(Scope::Channel(item.community, channel_id))
+            .await
         {
-            return retry(e);
-        }
-        let action_tag = match nostr::Tag::parse(["action_id", &payload.action_id.to_string()]) {
-            Ok(tag) => tag,
+            Ok(Some(channel_type)) => channel_type,
+            // A deleted channel's purge removes this item.
+            Ok(None) => return Outcome::Done,
+            Err(e) => return retry(e),
+        };
+        let signed = nostr::Tag::parse(["action_id", &payload.action_id.to_string()])
+            .map_err(anyhow::Error::from)
+            .and_then(|tag| {
+                Ok((
+                    sign_system_message(state, channel_id, notice, chrono::Utc::now())?,
+                    tag,
+                ))
+            });
+        let (channel_notice, action_tag) = match signed {
+            Ok(signed) => signed,
             Err(e) => {
                 return Outcome::Fail {
                     error: e.to_string(),
                 }
             }
         };
-        if let Err(e) = emit_membership_notification_tagged(
-            &tenant,
+        let receiver_notice = match sign_typed_membership_notification(
             state,
             channel_id,
+            &channel_type,
             &receiver,
             &actor,
             KIND_MEMBER_ADDED_NOTIFICATION,
             &[action_tag],
-            Some(nostr::Timestamp::from(item.created_at.timestamp() as u64)),
         )
         .await
         {
-            return retry(e);
-        }
+            Ok(event) => event,
+            Err(e) => {
+                return Outcome::Fail {
+                    error: e.to_string(),
+                }
+            }
+        };
+        let stored = match state
+            .db
+            .store_channel_owner_grant_notices(
+                Scope::Channel(item.community, channel_id),
+                payload.action_id,
+                &channel_notice,
+                &receiver_notice,
+            )
+            .await
+        {
+            Ok(stored) => stored,
+            Err(e) => return retry(e),
+        };
+        fan_out_system_message(&tenant, state, channel_id, &stored.channel.event).await;
+        publish_membership_notification(&tenant, state, channel_id, &receiver, &stored.receiver)
+            .await;
         Outcome::Done
     }
 }
