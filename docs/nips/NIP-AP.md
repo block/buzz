@@ -338,6 +338,7 @@ How a relay advertises each one is defined by the specification of that feature.
 | --- | --- | --- | --- | --- |
 | Agent config channel | agent | the agent's owner | `agent-config` | the agent's 64-character lowercase hex pubkey |
 | Agent attention channel | agent | the agent's owner | `agent-attention` | the agent's 64-character lowercase hex pubkey |
+| Agent diagnostics channel | agent | the agent's owner | `agent-diagnostics` | the agent's 64-character lowercase hex pubkey |
 | Team config channel | team | the team's owner | `team-config` | `team-` followed by the first 59 lowercase hex characters of the SHA-256 hash of the team id's UTF-8 bytes |
 
 The owner creates a config channel with a kind:9007 that carries `["channel_type", "system"]`, both labels as `t` tags, and no `visibility` or `ttl` tag. A config channel MUST be private and MUST NOT have a TTL. The owner MUST NOT change a config channel's labels.
@@ -511,11 +512,11 @@ Each object is one artifact of type `buzz.agent-attention` in the attention chan
 }
 ```
 
-- **Type.** One type for every object, so one sync filter reads the whole set. NIP-AR does not let a type change, so the object's kind is in `value.type`, not in the artifact type.
-- **Slug.** `interest/<id>` for an Interest, `watch/<id>` for an event watch, timer or source watch. `<id>` matches `^[!-~]{1,64}$`. All watches share the `watch/` space. A later object family uses a new prefix and a new `schema`.
+- **Type.** One type for every Attention object, so one sync filter reads the whole set. NIP-AR does not let a type change, so the object's kind is in `value.type`, not in the artifact type.
+- **Slug.** `interest/<id>` for an Interest, `watch/<id>` for an event watch, timer or source watch. `<id>` matches `^[!-~]{1,64}$`. All watches share the `watch/` space. "Routing" adds `route/`, `fn/` and `routing/`. A later object family uses a new prefix and a new `schema`.
 - **`d`.** NIP-AR's standard derivation (NIP-AR, "Deterministic identity and the ensure flow") with `h` = the attention channel, `type` = `buzz.agent-attention` and `key` = the slug. Two writers that add the same slug use the same `d`.
 - **Title.** The slug. Only channel members can read it.
-- **Content.** A UTF-8 JSON object with exactly the fields `schema`, `slug` and `value`, at most 65,535 bytes. `schema` is `agent-attention/v1` or `agent-attention/v2` (see "Schemas" for which one a writer uses). Config artifacts carry an integer `version`; attention carries a `schema` string instead, because one artifact type holds several object families and each family can change its format on its own.
+- **Content.** A UTF-8 JSON object with exactly the fields `schema`, `slug` and `value`, at most 65,535 bytes. `schema` is `agent-attention/v1` or `agent-attention/v2` (see "Schemas" for which one a writer uses), or `agent-routing/v1` for a routing record (see "Routing"). Config artifacts carry an integer `version`; attention carries a `schema` string instead, because one artifact type holds several object families and each family can change its format on its own.
 - **Deletion.** A `delete` revision has empty content and no `title`, and keeps the head's `root`, as NIP-AR defines.
 - **Other tags.** This section defines none. Readers ignore tags they do not know, and editors keep them, as NIP-AR requires. Tags that a signer sets for itself, such as NIP-OA `auth`, are not among them: they belong to the revision's signer, and the relay checks `auth` against that signer. An editor never copies them from another revision.
 - **Modified time.** The revision's `created_at`, for display only.
@@ -523,7 +524,7 @@ Each object is one artifact of type `buzz.agent-attention` in the attention chan
 
 ### Values
 
-`value.type` is required and agrees with the slug: `"interest"` for `interest/`, and `"event"`, `"timer"` or `"source"` for `watch/`. Every field not marked optional is required. A value with an unknown field, a missing required field, a wrong type or a value over a limit is invalid. A new field needs a new `schema` string, and readers that know it ship before writers that write it.
+`value.type` is required and agrees with the slug: `"interest"` for `interest/`, and `"event"`, `"timer"` or `"source"` for `watch/`, and the routing types of "Routing records" for its prefixes. Every field not marked optional is required. A value with an unknown field, a missing required field, a wrong type or a value over a limit is invalid. A new field needs a new `schema` string, and readers that know it ship before writers that write it.
 
 Common types:
 
@@ -537,8 +538,9 @@ Common types:
 
 - **`agent-attention/v1`**: the values in this section, except a timer's `schedule`.
 - **`agent-attention/v2`**: v1, plus a timer's optional `schedule`. Nothing else differs.
+- **`agent-routing/v1`**: the values of "Routing records", for the `route/`, `fn/` and `routing/` slugs.
 
-A reader that knows v2 accepts both. A writer MUST write v2 only for a timer with `schedule`, and v1 for every other value. A reader that knows only v1 then still reads and runs every other object; an Interest written as v2 would be skipped there, and every watch that names it with it. A v1 record with `schedule` is invalid. A reader that knows only v1 skips a v2 record and reports it, as for any unknown `schema` ("Reading attention"). For a runtime, reading v2 means it can run `schedule`. A runtime that cannot run calendar timers reads only v1, so it skips and reports v2 records in the same way.
+A reader that knows v2 accepts both. A writer MUST write v2 only for a timer with `schedule`, and v1 for every other Interest and watch value. A routing slug MUST use `agent-routing/v1`, and an Interest or watch slug MUST NOT. A reader that knows only v1 then still reads and runs every other object; an Interest written as v2 would be skipped there, and every watch that names it with it. A v1 record with `schedule` is invalid. A reader that knows only v1 skips a v2 record and reports it, as for any unknown `schema` ("Reading attention"). For a runtime, reading v2 means it can run `schedule`. A runtime that cannot run calendar timers reads only v1, so it skips and reports v2 records in the same way.
 
 A runtime that cannot run a `schedule` refuses, in its own Attention tools, to add a timer with `schedule` or to add `schedule` to a timer, with an error that says calendar timers are not available on this host. So the agent cannot write a timer that its own runtime would skip.
 
@@ -640,9 +642,9 @@ The runtime asks a model for the probability that each question is true for the 
 
 ### Limits
 
-- A set holds at most 250 Interests, and at most 250 watches (event, timer and source together). A writer refuses a change over a limit.
-- A reader that finds more valid objects than a limit allows sorts that group by slug, applies the first 250 and reports the rest as skipped.
-- A NIP-AR sync fails when the set is larger than the relay's `max_events`, and it counts every live head of the type, valid or not. A head whose revision is a deletion is not in the set and is not counted. So a writer also refuses to create a record while the channel holds 500 live heads of type `buzz.agent-attention`, and a relay qualifies only when its `max_events` is at least 500 (see "Attention relay support").
+- A set holds at most 250 Interests, at most 250 watches (event, timer and source together), and the routing groups of "Routing limits". A writer refuses a change over a limit.
+- A reader that finds more valid objects than a limit allows sorts that group by slug, applies the first ones up to that group's limit and reports the rest as skipped.
+- A NIP-AR sync fails when the set is larger than the relay's `max_events`, and it counts every live head of the type, valid or not. A head whose revision is a deletion is not in the set and is not counted. So a writer also refuses to create a record while the channel holds 500 live heads of type `buzz.agent-attention`, whatever their group: this head limit caps the whole set, and each group limit is a maximum within it. A relay qualifies only when its `max_events` is at least 500 (see "Attention relay support").
 - A writer MAY add lower limits on its own writes. For example, the reference client refuses a timer interval under 60 seconds from the agent's own tools.
 
 ### Writing attention
@@ -770,12 +772,14 @@ A `schedule` (`agent-attention/v2`) names a time of day, every day or on some we
 
 #### Runtime writes
 
-A runtime writes in two cases only:
+A runtime writes Attention records in two cases only:
 
 - it removes a spent timer after the task for its last occurrence succeeds;
 - it removes a source watch after every task from its run succeeds.
 
-Each is a `delete` signed as the agent. The runtime first reads the record again ("Writing attention", step 1). It deletes the record only if its head is still the revision that the run started from, with `prev` = that revision. If the head is another revision, even one with the same value, or the delete gets `conflict`, another writer changed the record during the task, for example by removing and adding it again. The runtime keeps the record and applies the new head as an edit: a timer keeps the state that "Timer schedule" gives it, so a rearm keeps occurrences used, and a source watch starts a new run, with none of the old run's state. A timer that is spent with no last task stays, and the runtime reports it as spent.
+A runtime that routes also writes routing records and diagnostics: classifier migration ("Classifier migration") and diagnostics posts ("Diagnostics channel").
+
+Each Attention write is a `delete` signed as the agent. The runtime first reads the record again ("Writing attention", step 1). It deletes the record only if its head is still the revision that the run started from, with `prev` = that revision. If the head is another revision, even one with the same value, or the delete gets `conflict`, another writer changed the record during the task, for example by removing and adding it again. The runtime keeps the record and applies the new head as an edit: a timer keeps the state that "Timer schedule" gives it, so a rearm keeps occurrences used, and a source watch starts a new run, with none of the old run's state. A timer that is spent with no last task stays, and the runtime reports it as spent.
 
 When a source run has a failed task, the runtime keeps the record, marks the run complete in its own state, and does not run it again until the record changes. A runtime with no such state runs a kept source once more.
 
@@ -828,6 +832,84 @@ An importer:
 2. Checks every value ("Values") and the limits: at most 250 Interests and 250 watches.
 3. Checks that each watch's `interest_id` names an Interest in the same object.
 4. Refuses the whole import when any check fails, and names the object, so that no part of an agent's Attention arrives without the rest.
+
+### Routing
+
+An agent's Attention decides what wakes it. **Routing** decides what happens when it wakes. Each route is keyed by a watch or timer's slug (`watch/<id>`) or by `mention`, and sends the wake to a turn, to nothing, or to a **function**: a small program that handles the wake without an LLM turn, using only the agent's own tools. Routing is optional: a runtime that does not route, or a wake with no route, runs as "Running" describes, with the watch's classifier.
+
+Routing records are Attention records (see "Records") with their own slug prefixes and `schema`. A reader that does not know `agent-routing/v1` skips them and reports them, as for any unknown `schema`.
+
+#### Routing records
+
+Everything in "Records", "Writing attention" and "Reading attention" applies, with `schema` = `agent-routing/v1` and these slugs:
+
+| Slug | `value.type` | Holds |
+| --- | --- | --- |
+| `route/<key>` | `"route"` | What a wake does. `<key>` is a watch or timer's whole slug, `watch/<id>`, or `mention`, so no watch's route can be the mention route. |
+| `fn/<id>` | `"function"` | A function. `<id>` matches `^[A-Za-z0-9._-]{1,64}$`. |
+| `routing/settings` | `"routing-settings"` | Settings for the agent's routing. |
+
+A **route** has exactly one of `to` and `choice`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `to` | `"turn"`, `"drop"` or `"fn:<id>"`, optional | Where the wake goes. |
+| `choice` | object, optional | `{"instructions": text ≤ 8,192 bytes, "options": {<target>: text ≤ 2,048 bytes}}` with 2–8 options, each key a target as in `to`. A model picks one option for the wake. |
+| `min_confidence` | number greater than 0 and at most 1, optional; default 0.8 | A choice whose confidence is below it goes to `turn`; one equal to it stands. |
+| `migrated` | `true`, optional | The runtime built this route from the watch's classifier (see "Classifier migration"). |
+| `classifier_hash` | 32 lowercase hex characters, optional | With `migrated`: the first 16 bytes, as hex, of the SHA-256 of the watch's `classifier` value serialized as RFC 8785 (JCS) canonical JSON. |
+
+`min_confidence`, `migrated` and `classifier_hash` are valid only with `choice`; a route with `to` that carries any of them is invalid. A timer's route is `turn` or `fn:<id>`: a timer brings no event to choose on or to drop.
+
+A **function** carries its `source`, so every runtime that supports its language can run it:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `language` | label ≤ 16 bytes, lowercase letters | The language of `source`, such as `js` or `python`. |
+| `tools` | array of 0–64 unique labels | The agent's tools the function may call. |
+| `source` | text ≤ 49,152 bytes | The program. It defines `run(input, tools)`. |
+| `timeout_secs` | integer 1–20, optional; default 15 | |
+| `name` | label, optional | Display name. |
+
+A runtime runs a function only in a language it supports; otherwise the wake goes to a turn that says the function cannot run here. A runtime MUST run a function only from a revision signed by the agent or the agent owner (see "Routing security").
+
+A function keeps no state of its own in routing records. Data it needs between runs lives wherever the agent's own tools can keep it.
+
+**Routing settings** is `{"telemetry": boolean}`; absent means `false`.
+
+#### Routing limits
+
+A set holds at most 250 routes, 64 functions and 1 routing settings record, applied as "Limits" applies the others. Routing records are live heads of the attention type, so they count toward its head limit.
+
+#### Running a route
+
+For a wake whose watch or mention has a route, the runtime does what the route says instead of the watch's classifier:
+
+- `turn` starts the agent's turn. `drop` wakes nothing.
+- `choice` asks a model to pick one option, given the event or output; a failure or an answer under `min_confidence` goes to `turn`, and the turn says why.
+- `fn:<id>` runs the function with:
+  - `input`: the wake (its trigger type, slug, and the event, catch-up events, source output or timer prompt);
+  - `tools.call(name, args, conversation?)`: calls one of the function's `tools` as the agent, with the agent's own permissions, and nothing else.
+
+  The function returns `drop`, `done` (handled, no turn) or `escalate` (start a turn with a reason). The function's code MUST reach nothing but these two: no other network, files, processes or environment. A throw, a timeout or an invalid result starts a turn that names the tools already called, so the agent neither misses the wake nor repeats the work.
+
+A function call is one occurrence of a timer, as a turn would be.
+
+#### Classifier migration
+
+A runtime that routes MAY replace a watch's classifier with a choice route: on the first wake of a watch that has a classifier and no route, it writes `route/watch/<id>` as a choice between `turn` (any question is yes) and `drop` (every question is no), with `migrated` and `classifier_hash`. When the classifier later changes, it rewrites a route that is still `migrated`. A route without `migrated` is the agent's or owner's own and is never rewritten. The classifier stays on the watch, so a runtime that does not route keeps using it.
+
+#### Diagnostics channel
+
+When routing settings have `telemetry` on, the runtime posts one kind:9 message for each wake it dropped or a function handled, in the agent's **diagnostics channel**: a config channel (see "Config channels") with family label `agent-diagnostics` and the agent's key as subject label, created by the agent owner, with the agent as a member. The message carries `["outcome", "drop" | "handled"]`, `["route", <key>]`, `["option", <target>]` (the target the route or choice took), `["reason", <label>]`, the wake's event ID in `["event", <id>]`, and a link to it in `["link", <URL>]` when the runtime knows its channel. The runtime writes `reason` itself (such as `chose drop at 0.92` or `<id> handled it`); it never takes it from a function. It MUST NOT copy the wake's content, or a function's summary of it: a member of the diagnostics channel may not be able to read the original. The agent owner adds whichever other agents should read it.
+
+#### Routing security
+
+- **Functions are code from the relay.** Unlike other records, a runtime does not trust the roster for them: it runs `fn/<id>` only from a revision that the agent or the agent owner signed, and reports others as skipped.
+- **A function can do only what the agent can.** Every effect goes through `tools.call`, which checks the function's `tools` list and the agent's own permissions, including any tool protection the agent has.
+- **Diagnostics name, not quote.** They carry event IDs, links and route names; reading the linked message still needs access to its channel.
+- **Readers without routing can remove it.** A reader that does not know `agent-routing/v1` skips routing records and offers the owner their removal, as for any unknown `schema`.
+- **A mention route applies to every mention.** `route/mention` routes the owner's direct mentions too, so a `drop` there drops them without telling anyone. Route mentions to `drop` only on purpose.
 
 ### Attention security
 
