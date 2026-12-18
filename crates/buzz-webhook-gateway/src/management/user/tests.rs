@@ -2,7 +2,6 @@ use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::{
     http::IntakeLimits,
-    intake::RateLimiter,
     postgres::PostgresStore,
     secrets::{SecretKey, SecretKeyring},
     store::{MemoryStore, Store},
@@ -145,9 +144,11 @@ async fn exercise(store: Arc<dyn Store>) {
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
-        rate_limiter: Arc::new(RateLimiter::new(100)),
+        rate_limit_per_minute: 100,
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
@@ -752,9 +753,11 @@ fn app_state(
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
-        rate_limiter: Arc::new(RateLimiter::new(100)),
+        rate_limit_per_minute: 100,
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,

@@ -19,7 +19,10 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
-NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). Version 1
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
+[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served, and
+[`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
+it on ([Rollout](#read-state-signal-rollout)). Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
 finds a version other than 2 shows no read state. Use the requesting origin
 plus this relative prefix. Discovery is a configured
@@ -85,7 +88,7 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
+| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
 | `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
@@ -113,13 +116,19 @@ not this API.
   - thread: its newest reply is someone else's and arrived after your read
     position, and you were last part of it (posted, were replied to, were
     tagged, by a reply that [earns attention](#what-earns-attention)) within
-    30 days. Or you flagged it unread.
+    30 days, or you follow it, however long ago that was. Or you flagged it
+    unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
-- **`state`** is `default` or `muted`.
+- **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
+  you follow is `default`.
+- **`follow`** is `"followed"` on a thread you follow, and on a mention of you
+  in one of its replies, and absent otherwise. A mention on the thread's root
+  message, which is not a reply, carries none. A client that predates follows
+  sees only a `default` thread.
 - **`read_through`** is where you left off: `at` is your read position in
   the scope, in Unix seconds of relay arrival like the row's `at` (rounded
   down, so a message of that same second may be read or not), floored at
@@ -192,8 +201,8 @@ The feed is read when a person opens it, and paged as they scroll. It has no
 connected client already receives it as an event; whether it is unread changes
 only when a read position moves or a mention is read or unread on its own,
 which the client that did it knows and other devices learn from their next
-`since` read. To refresh the feed, read
-its first page again.
+`since` read, or from the [read-state signal](#read-state-signal). To refresh
+the feed, read its first page again.
 
 A page examines at most 2,000 of the person's mentions. With `unread=true`, or
 when many of them cannot be shown (deleted, or in a channel the person left),
@@ -249,11 +258,98 @@ A `since` read costs what the person's own list costs, not what the community
 did meanwhile: it walks the person's memberships and thread rows, looks each
 shared row up by its key, and then reads only the rows that changed.
 
-Read-state changes are not pushed: the device that makes one gets its rows in
-the `POST` response below, and your other devices see the change on their next
-`since` read, which a client makes on start, on reconnect, and on foreground
-or focus (below). A per-connection opt-in push may come later, with the first
-client that reads it.
+The device that changes read state gets its rows in the `POST` response
+below. Your other devices see the change on their next `since` read, which a
+client makes on start, on reconnect, and on foreground or focus (below), or
+sooner when they subscribe to the read-state signal.
+
+### Read-state signal
+
+Extension `buzz-v1-read-state-signal`, listed in NIP-11 `supported_extensions`
+only where `buzz_v1` is served and only when the operator has turned it on
+([Rollout](#read-state-signal-rollout)). After a `POST /me/read-state` in
+which at least one intent changed read state (below), the relay sends one
+ephemeral event, signed by the relay's own key, to every connection of that
+person that asked for it, on every relay node, the writing device's included:
+
+```json
+{"kind":24260,"pubkey":"<relay>","tags":[["p","<your pubkey>"]],
+ "content":"<opaque nonce>", ...}
+```
+
+A connection asks with a REQ for
+`{"kinds":[24260],"#p":["<own pubkey>"],"limit":0}` after it authenticates
+(NIP-42) as that pubkey. Keep `"limit":0`: the event is never stored, so there
+is no history to return, and without it every connect and reconnect runs a
+history query over the event store for nothing, whose failure closes the live
+subscription. A REQ that can match kind
+24260 must name only the reader in `#p`, even with `ids`, or the relay closes
+it, so no one receives another person's signal. A live REQ with no `kinds`
+and `#p` naming only the reader matches it too, as it matches every
+reader-only kind: a client ignores kinds it does not know. Clients cannot publish kind 24260: the relay
+rejects it over WebSocket and HTTP. The event is never stored.
+
+The signal carries no ids or state. It means "read `since` now". A device
+that gets it reads `since` as it does on foreground, with at most one read in
+flight and one trailing read after it, each after a random 0–2 second delay.
+A signal that arrives while a read is in flight, one the device started for
+its own write included, is covered by that trailing read. A signal that
+arrives before a `since` read starts is covered by that read, so a device
+that reads `since` after its own `POST` needs no second read for a signal of
+its own that has already arrived; one that arrives during the read costs the
+one trailing read. A device cannot tell its own signal from another device's,
+so it does not skip one because it just wrote: its own `POST` returns only
+its own write, and another device's write a moment later is known only from a
+signal that arrives after its read started. A device with the
+[mention feed](#mentions) open also reads that
+feed's first page again, with the same `unread` filter, in the same
+coalesced read: `since` returns `totals.mention` but not which mention
+changed, and a count that stops at 99 can stay the same while the feed
+changes, so compare rows, not totals. One
+request sends one signal however many intents changed something. An intent
+changed read state when it moved a read position, set a state, a follow or
+the unread flag, read a mention that was unread, or made mentions unread again. An intent
+that is `applied` on the wire but left everything as it was changed nothing:
+a repeated `mark_through` or an older one that clears no unread flag, a
+`mark_read` of a mention already read, on its own or by the read position or
+the account's start, or a `carry_unread` after the carryover closed. A
+request in which no intent changed anything sends no signal: all of them
+no-ops, `invalid` or `blocked`, or `unknown` after a timeout, which the
+device's own retry or next `since` read settles. A retry of a write that had committed before its `unknown`
+finds nothing left to change, so it signals no one, and the person's other
+devices catch up at their next foreground read. The wire status of an intent does not change, and a client
+cannot tell which intents changed something. A missed signal
+costs only the next foreground read. A message from someone else sends no
+signal, since a client already receives it on its channel subscriptions.
+
+<a id="read-state-signal-rollout"></a>
+#### Rollout
+
+The signal is published on the community's global Redis topic, which every
+relay node reads. A node from before this release does not know kind 24260
+and has no reader check for it, so it could give the signal to a connection
+that subscribed to another person's `#p`, which tells that connection who read
+something and when. So a relay sends and lists the signal only when both
+`BUZZ_V1_ENABLED=true` and `BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true` are set,
+and the second is off by default:
+
+1. Deploy this release to every relay with the setting off. Nothing is sent
+   or listed yet.
+2. Set `BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true` on the relays. A node
+   lists `buzz-v1-read-state-signal` in `supported_extensions` once its own
+   setting is on, and a client that sees it subscribes.
+3. To roll back to an earlier release, unset the setting on every relay first
+   and wait for the rolling restart to finish, then roll back. A signal is
+   never stored, so none outlives the change.
+
+A relay with the setting off still delivers a signal that another node sent
+to its connections, through the same reader checks.
+
+Until every relay runs this release, a node from before it also accepts kind
+24260 from a client, so a person connected to such a node could send another
+person's devices an extra `since` read. It carries no data. Step 1 closes it
+once no earlier node is left, and a rollback to an earlier release opens it
+again.
 
 ### What a client does
 
@@ -266,6 +362,11 @@ client that reads it.
   that stayed connected: read on your phone, come back to your desktop, and it
   catches up in one small read. A window on screen that has not gained focus
   catches up only at its next focus or reconnect.
+- **When `supported_extensions` lists `buzz-v1-read-state-signal`, subscribe to it** on each
+  connection and read `since` when it arrives (see
+  [Read-state signal](#read-state-signal)), so an open device catches up
+  without waiting for focus. If the mention feed is open, read its first page
+  again in the same coalesced read.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
@@ -296,6 +397,38 @@ client that reads it.
   where it is written, on every device. A client that still keeps mutes in its
   own synced preferences moves them here once: one `set_state` per muted
   conversation (100 per request), then stops writing them there.
+- **Leave follows on NIP-RS for now.** A client keeps reading and writing a
+  person's follows in its own synced follows, as before, and sends no
+  `set_follow` yet, not even for a follow or unfollow the person makes now.
+  Telling the relay about follows, the person's live changes and their
+  existing follows alike, is one later step (follow-up 10430-6). Until then
+  the relay holds no follows, and lists a thread by engagement, a mute or an
+  unread flag, as before. Two things are missing first:
+  - **A read of a follow by thread root** (follow-up 10430-5). The list shows
+    a thread only once it has a reply, so a follow on a message with no reply
+    yet cannot be read back from the relay (see [Limits](#limits)).
+  - **Writes that cannot overwrite a newer choice** (follow-up 10430-6): a
+    `set_follow` applied only while the thread's state on the relay is still
+    what the client last saw, retries included. NIP-RS keeps the newest
+    choice by when the person made it; the relay keeps whichever write
+    arrived last.
+
+  Sending follows before then would race in four ways:
+  - A delayed or retried `set_follow`, live or imported, would re-follow a
+    thread the person had since unfollowed on another device, because a
+    write replaces the stored state, and its replies would count as unread
+    again.
+  - On first use, a reply that arrived after the client took its NIP-RS
+    state but before the account started would already be below the
+    account's start, so an import could not keep it unread.
+  - A `mark_through` sent to restore what NIP-RS showed as read would clear
+    a manual unread the person had since set on another device, even when
+    the read position did not move.
+  - A `mark_through` sent along with a follow would do the same, even after
+    the carryover has closed.
+- **Mark read only when the person reads.** A client sends `mark_through`
+  when the person opens or scrolls a conversation or thread, never as a side
+  effect of following, unfollowing or moving state over.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -313,7 +446,8 @@ buzz-mobile for the mobile app.
  {"type":"mark_unread","target":{"channel_id":"<uuid>","root_id":"<64-hex>"}},
  {"type":"mark_unread","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
  {"type":"carry_unread","target":{"channel_id":"<uuid>"}},
- {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"}
+ {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"},
+ {"type":"set_follow","target":{"channel_id":"<uuid>","root_id":"<64-hex>"},"follow":"followed"}
 ]}
 ```
 
@@ -351,8 +485,51 @@ The two keep independent read positions.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
-  changes nothing. A `set_state` does not end it.
-- **`set_state`** sets `default` or `muted`.
+  changes nothing. A `set_state` or `set_follow` does not end it.
+- **`set_state`** sets `default` or `muted`. On a followed thread either one
+  ends the follow.
+- **`set_follow`** (extension `buzz-v1-thread-follow`) sets a thread to `followed`,
+  `unfollowed` or `auto`. It is `invalid` on a channel target, and an
+  `unfollowed` is `invalid` on a thread in a DM. See
+  [Thread follows](#thread-follows).
+
+### Thread follows
+
+A follow is stored in the thread's own row of `personal_read_frontiers`, in
+its `state` column, so it needs no new table and no migration:
+
+| `follow` | Stored `state` | The thread |
+|---|---|---|
+| `followed` | `followed` | is listed, and unread when its newest reply is someone else's and after your read position, with no 30-day engagement window and whether or not you ever posted in it |
+| `unfollowed` | `muted` | is listed and never unread; a mention in it is still unread and counted. `invalid` on a thread in a DM: NIP-RS says an unfollow does not suppress DMs |
+| `auto` | `default` | goes back to the engagement rule |
+
+Only `set_follow` writes `followed`, and rows report it as state `default`
+with `follow: "followed"`, so a client that predates follows never meets a
+state it does not know. The relay names this addition `buzz-v1-thread-follow`
+in NIP-11 `supported_extensions`, listed only where `/buzz/v1` is served; a
+client sends `set_follow` only when it is listed. Clients send none yet:
+follows stay on NIP-RS until follow-ups 10430-5 and 10430-6 land
+([What a client does](#what-a-client-does)).
+
+A follow also gives the row an engagement time of the Unix epoch when it has
+none, and keeps a real one. A relay older than follows reads a thread's unread
+from its engagement time alone; with none, once someone else replies, that
+unread is NULL and the person's whole list fails to read. With the epoch it is
+false, so on an older relay, after a rollback or during a rolling deploy, a
+followed thread the person never took part in is listed and never unread, and
+one they took part in reads by the engagement rule. The epoch is past every
+horizon, so this relay reads it as it reads no engagement.
+
+A follow does not move your read position. Following a thread you have never
+read makes its earlier replies unread, back to the start of your account. A
+client sends no `mark_through` because of a follow: a mark is for a read the
+person made, and one sent with a follow can clear a manual unread they set on
+another device since, carryover or not.
+
+Two choices here are defaults that wait on product answers (Open
+questions, below): that unfollowing is muting, not leaving the list; and that
+`auto` exists. Following changes nothing about push.
 
 Posting a message moves your own read position to it, in the thread and, for a
 top-level or broadcast message, in the channel. No intent is needed. It does not
@@ -403,9 +580,10 @@ The client carries that unread state over once, with `carry_unread`:
    person reads it with `mark_through`, on any device. A flag also keeps a
    thread on the list after the 30-day window, which is why only threads the
    client already lists are carried.
-3. The person's first applied mark or unread (any intent but `carry_unread`
-   and `set_state`) closes the carryover for the account. A `set_state` leaves
-   it open, so moving mutes over first is safe: a carried flag on a muted
+3. The person's first applied mark or unread (any intent but `carry_unread`,
+   `set_state` and `set_follow`) closes the carryover for the account. A
+   `set_state` or `set_follow` leaves it open, so moving mutes over first is
+   safe, and so would be a follow: a carried flag on a muted
    scope shows only once it is unmuted. From then on `carry_unread`
    is applied and changes nothing, so a retry that lands late, or a second
    device that upgrades later, cannot undo what the person did since.
@@ -560,8 +738,13 @@ These are accepted. Each is rare, and the counters above watch the first two.
   repair above misses such a notice only if its hand-off was lost too.
 - A message with an author time ahead of the relay's clock is checked for only
   once that time has passed.
-- Threads you neither muted nor flagged leave the list 30 days after
-  you were last part of them.
+- Threads you neither followed, muted nor flagged leave the list 30 days
+  after you were last part of them.
+- A follow on a thread with no reply yet cannot be read back: the list shows
+  a thread only once it has a reply, and no other read returns a follow. So
+  clients keep follows on NIP-RS and send no `set_follow` until a read by
+  thread root (follow-up 10430-5) and writes that cannot overwrite a newer
+  choice (follow-up 10430-6) exist.
 - Mention rows written before this migration have no arrival time and are not
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
@@ -576,12 +759,19 @@ These are accepted. Each is rare, and the counters above watch the first two.
   one. For a person on more than 512 threads, an older thread whose row is
   stale (its write was lost, the row exists) stays stale until its next
   write, or a read that names it. A thread on the list only because it is
-  muted or flagged unread has no engagement time and is checked last. This is
-  the same loss as the lost-write limits above.
+  followed, muted or flagged unread has no recent engagement time (a follow's
+  is the epoch) and is checked last. This is the same loss as the lost-write
+  limits above.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
   shows no preview until a new one arrives.
+- Each signal makes a device with the mention feed open read the feed's first
+  page again, even for a write in an unrelated channel, because `since` does
+  not name the mention rows whose read state changed. It is at most one read
+  of the first page per coalesced read; later pages stay as they were until
+  the feed is reopened. Until `since` names the mention rows that changed
+  (follow-up 10436-4), clients should not subscribe to the signal.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
 - At most 64 people tagged by one message, and 1,024 people per channel per
@@ -659,9 +849,10 @@ one only when the relay lists its name in NIP-11 `supported_extensions`, and
 ignore names you do not know. A name is `buzz-v1-<name>` and is listed only
 where `buzz_v1` itself is served. A relay that lacks a name does not have the
 addition, so a client that does not know one keeps using version 2 as it is.
-The relay sends no new WebSocket frames. A frame added later gets a name in
-`supported_extensions` and its own section here, which defines how a
-connection opts in.
+A new WebSocket event gets a name in `supported_extensions` and its own section
+here, which defines how a connection opts in: the
+[read-state signal](#read-state-signal) reaches only the person's own
+connections, through a REQ that names their pubkey in `#p`.
 
 The relay keeps `version` at 2 and keeps every version-2 request and response
 working. A new request parameter, intent type or WebSocket frame gets a name
@@ -679,8 +870,8 @@ from relays with migration 20261209170110; the version is unchanged, so a client
 for the keys, and a row without them leaves the line to the client.
 
 Not in this version: a window of rows around a given message, search cursors,
-reading NIP-RS on the relay, per-row mention counts, reply counts, following
-a thread you are not part of, and a server-side unread filter for
+reading NIP-RS on the relay, per-row mention counts, reply counts, and a
+server-side unread filter for
 conversations and threads (the client holds that whole list and filters it).
 Each was left out because no view draws it yet; add it when one does.
 
@@ -688,6 +879,19 @@ Each was left out because no view draws it yet; add it when one does.
 
 - **Older clients.** How long must a mute set through this API also be written
   to the place older clients read it from?
+- **Unfollow.** Is unfollowing a thread the same as muting it (built: never
+  unread, a mention still gets through, still listed), or should it leave the
+  list? Leaving the list would store a new value and filter it in the list
+  query.
+- **`auto`.** Should a client be able to hand a thread back to the engagement
+  rule (built), or is it only follow and unfollow? Without it, `auto` is
+  removed from the intent.
+- **Which writes signal.** A request signals when it changed read state
+  (built), including mutes, follows and the carryover, since they share one
+  write path. Should only read and unread changes signal?
+- **Others' messages.** Should a new message from someone else that changes
+  your totals also signal (built: no, your channel subscriptions already carry
+  it)?
 
 ## Privacy and lifecycle
 
