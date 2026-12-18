@@ -165,3 +165,7 @@ pub(super) async fn grant(
     )
         .into_response())
 }
+
+#[cfg(test)]
+#[path = "channel_owner_tests.rs"]
+mod postgres_tests;

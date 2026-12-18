@@ -42,6 +42,13 @@ fn retry(error: impl std::fmt::Display) -> Outcome {
     }
 }
 
+impl GrantNoticeHandler {
+    /// A handler publishing through `state`.
+    pub fn new(state: Arc<AppState>) -> Self {
+        Self { state }
+    }
+}
+
 impl Handler for GrantNoticeHandler {
     async fn handle(&self, item: &ClaimedItem) -> Outcome {
         let state = &self.state;
@@ -108,9 +115,7 @@ impl Handler for GrantNoticeHandler {
 /// The worker for [`GRANT_NOTICE_KIND`] items.
 pub async fn run_worker(state: Arc<AppState>, shutdown: CancellationToken) {
     let queue = state.db.outbox_store();
-    let handler = GrantNoticeHandler {
-        state: Arc::clone(&state),
-    };
+    let handler = GrantNoticeHandler::new(Arc::clone(&state));
     Worker::new(queue, handler, Policy::new(GRANT_NOTICE_KIND))
         .run(shutdown)
         .await;

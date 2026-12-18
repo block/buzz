@@ -17,6 +17,8 @@ pub mod auth;
 pub mod channel_authz;
 /// Publishes the roster and channel notice of an operator's channel owner grant.
 pub mod channel_owner_grant_notice;
+#[cfg(test)]
+mod channel_owner_grant_notice_postgres_tests;
 /// Subscription close (CLOSE) handler.
 pub mod close;
 /// Per-key single-flight refresh with a minimum interval.

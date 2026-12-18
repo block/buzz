@@ -3921,7 +3921,7 @@ mod postgres_tests {
     // ── Phase 2: mutation routes require a resolved principal ─────────────
 
     /// Build a NIP-98 POST body-bearing Authorization header with `payload` sha256.
-    fn make_nostr_auth_post(keys: &nostr::Keys, path: &str, body: &[u8]) -> String {
+    pub(super) fn make_nostr_auth_post(keys: &nostr::Keys, path: &str, body: &[u8]) -> String {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
         use nostr::{EventBuilder, Kind, Tag};

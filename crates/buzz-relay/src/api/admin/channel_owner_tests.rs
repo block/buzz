@@ -1,0 +1,107 @@
+//! Only an explicit relay operator may make a person a channel owner:
+//! a moderator and the implicit relay-owner fallback are refused before
+//! anything is read or written.
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use buzz_db::Scope;
+use nostr::Keys;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use super::super::postgres_tests::{
+    make_nostr_auth_post, nip98_state_with_real_pool, test_operator_keys,
+};
+use crate::state::AppState;
+use crate::test_support::database_url;
+
+/// A state whose config `configure` adjusts, and a community host on it.
+async fn state_with(configure: impl FnOnce(&mut crate::config::Config)) -> (Arc<AppState>, String) {
+    let pool = sqlx::PgPool::connect(&database_url())
+        .await
+        .expect("connect test database");
+    let mut state = nip98_state_with_real_pool(pool).await;
+    let inner = Arc::get_mut(&mut state).expect("unique state");
+    let mut config = (*inner.config).clone();
+    configure(&mut config);
+    inner.config = Arc::new(config);
+    let host = format!("owner-grant-http-{}.example", Uuid::new_v4().simple());
+    state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .expect("create community");
+    (state, host)
+}
+
+/// A signed grant for a fresh receiver by name; returns the status and body.
+async fn grant(state: &Arc<AppState>, keys: &Keys, host: &str) -> (StatusCode, Value) {
+    let receiver = Keys::generate().public_key().to_hex();
+    let path = format!("/members/{receiver}/channel-owner?communityHost={host}");
+    let body = json!({ "requestId": Uuid::new_v4(), "channelName": "missing" }).to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header(header::HOST, "admin.example")
+        .header(
+            header::AUTHORIZATION,
+            make_nostr_auth_post(keys, &path, body.as_bytes()),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("request");
+    let response = super::super::router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_moderator_is_refused_and_an_operator_is_not() {
+    let (state, host) = state_with(|_| {}).await;
+    let moderator = Keys::generate();
+    let moderator_bytes = moderator.public_key().to_bytes();
+    state
+        .db
+        .control_plane()
+        .upsert_relay_operator(&moderator_bytes, "moderator", &moderator_bytes, true)
+        .await
+        .expect("seed moderator");
+
+    let (status, body) = grant(&state, &moderator, &host).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The same request from a configured operator passes authorization and
+    // reaches the channel lookup.
+    let (status, body) = grant(&state, &test_operator_keys(), &host).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::NOT_FOUND, &Value::from("channel_not_found")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_relay_owner_fallback_is_refused() {
+    let owner = Keys::generate();
+    let (state, host) = state_with(|config| {
+        config.relay_operator_pubkeys.clear();
+        config.relay_owner_pubkey = Some(owner.public_key().to_hex());
+    })
+    .await;
+    let (status, body) = grant(&state, &owner, &host).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}

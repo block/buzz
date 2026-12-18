@@ -59,7 +59,7 @@ pub async fn run(args: Args) -> Result<i32> {
         .push(&args.pubkey.to_ascii_lowercase())
         .push("channel-owner");
     url.query_pairs_mut()
-        .append_pair("community_host", &args.host);
+        .append_pair("communityHost", &args.host);
     let body = serde_json::to_vec(&serde_json::json!({
         "requestId": request_id,
         "channelId": args.channel_id,
