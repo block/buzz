@@ -1,14 +1,18 @@
-//! Opt-in per-channel historical import jobs and batched historical event writes.
+//! Source-agnostic per-channel historical import sessions and batched event writes.
 //!
-//! Backfills read pre-staged per-channel archives from object storage and write
-//! directly into PostgreSQL in bounded, community-admitted transactions.
+//! Historical imports stream bounded batches of messages into an existing active
+//! `stream` channel inside community-admitted, channel-scoped transactions.
 //! Because imported events carry historical `created_at` timestamps older than
-//! the replica freshness floor (`CREATED_AT_FLOOR_SECS`), each active job
-//! warms for [`IMPORT_WARMUP_SECS`] before its first write and keeps the target
-//! channel pinned to the writer for [`IMPORT_POST_COMMIT_PIN_SECS`] after
-//! completion. Covered replica reads inspect `channel_import_jobs` on the same
-//! `REPEATABLE READ` reader snapshot and fail closed to the writer while a job
-//! is running or within its post-commit pin window.
+//! the replica freshness floor (`CREATED_AT_FLOOR_SECS`), each session arms a
+//! [`IMPORT_WARMUP_SECS`] warm-up barrier (strictly longer than
+//! [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`]) before accepting its first
+//! batch and holds a [`IMPORT_POST_COMMIT_PIN_SECS`] writer pin after every
+//! committed batch and terminal transition. Covered replica reads inspect
+//! `channel_import_jobs` on the same `REPEATABLE READ` reader snapshot and fail
+//! closed to the writer while a session is live or within its post-commit pin
+//! window.
+
+use std::collections::HashMap;
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
@@ -17,14 +21,15 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::event::{extract_d_tag, extract_not_before, ThreadMetadataParams};
-use crate::store::scheduled_send::{self, NipFiAdmissionTime};
+use crate::store::nip_fi_disconnect::lock_nip_fi_targets_shared;
+use crate::store::scheduled_send::{self, NipFiAdmissionContext};
 use crate::{CommunityTx, Db, DbError, NipFiDisconnectMode, Result, Scope, WriteScope};
 
-/// Minimum seconds a running import job must be visible before writing rows
-/// older than [`crate::replica_fence::CREATED_AT_FLOOR_SECS`]. Strictly
-/// exceeds [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`] (60 s) so every
-/// reader snapshot capable of proving a valid fence entry observes the running
-/// job and routes that channel to the writer.
+/// Minimum seconds an active import session must be visible before accepting
+/// historical rows older than [`crate::replica_fence::CREATED_AT_FLOOR_SECS`].
+/// Strictly exceeds [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`] (60 s) so
+/// every reader snapshot capable of proving a valid fence entry observes the
+/// session and routes covered reads for `channel_id` to the writer.
 pub const IMPORT_WARMUP_SECS: i64 = 75;
 
 const _: () = assert!(
@@ -32,111 +37,56 @@ const _: () = assert!(
     "IMPORT_WARMUP_SECS must strictly exceed MAX_ACCEPTED_PROOF_AGE"
 );
 
-/// Seconds a target channel remains writer-pinned after an import job finishes
-/// (completed or failed after partial batches) so replicas finish replaying
-/// the final committed rows before resuming covered reads.
+/// Seconds a target channel remains writer-pinned after each committed batch
+/// and after session completion or abort so replicas replay committed rows
+/// before resuming covered reads.
 pub const IMPORT_POST_COMMIT_PIN_SECS: i64 = 75;
 
-/// Lease duration in seconds granted to a worker claiming or renewing a
-/// running channel import job. If a worker crashes without renewing, another
-/// worker may reclaim the job once `lease_expires_at` elapses.
-pub const IMPORT_LEASE_SECS: i64 = 180;
+/// Idle lifetime of an open import session in seconds. If a client abandons a
+/// session without completing or aborting it, the session stops pinning reads
+/// once `session_expires_at` elapses, and resuming it re-arms the full
+/// [`IMPORT_WARMUP_SECS`] warm-up before accepting more batches.
+pub const IMPORT_SESSION_IDLE_SECS: i64 = 300;
 
 const _: () = assert!(
-    IMPORT_LEASE_SECS > IMPORT_WARMUP_SECS,
-    "IMPORT_LEASE_SECS must exceed IMPORT_WARMUP_SECS"
+    IMPORT_SESSION_IDLE_SECS > IMPORT_WARMUP_SECS,
+    "IMPORT_SESSION_IDLE_SECS must exceed IMPORT_WARMUP_SECS"
 );
 
 /// Maximum events accepted in a single historical import batch transaction.
 pub const MAX_IMPORT_BATCH_SIZE: usize = 500;
 
-/// Supported external export sources.
+/// Lifecycle state of a channel import session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportSourceType {
-    /// Standard Slack export JSON archive.
-    Slack,
-}
-
-impl ImportSourceType {
-    /// Canonical database value.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Slack => "slack",
-        }
-    }
-
-    /// Parse a database value.
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "slack" => Ok(Self::Slack),
-            other => Err(DbError::InvalidData(format!(
-                "unknown import source_type: {other}"
-            ))),
-        }
-    }
-}
-
-/// Whether an import targets an existing channel or creates a new archive channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportTargetMode {
-    /// Interweave historical messages chronologically into an existing channel.
-    Existing,
-    /// Create a new dedicated archive channel (e.g. `#team-slack`).
-    New,
-}
-
-impl ImportTargetMode {
-    /// Canonical database value.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Existing => "existing",
-            Self::New => "new",
-        }
-    }
-
-    /// Parse a database value.
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "existing" => Ok(Self::Existing),
-            "new" => Ok(Self::New),
-            other => Err(DbError::InvalidData(format!(
-                "unknown import target_mode: {other}"
-            ))),
-        }
-    }
-}
-
-/// Lifecycle state of a channel import job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelImportStatus {
-    /// Enqueued and awaiting worker claim.
-    Queued,
-    /// Claimed by a worker (warming up or writing batches).
-    Running,
-    /// Finished importing all eligible messages.
+pub enum ImportSessionStatus {
+    /// Armed and waiting for [`IMPORT_WARMUP_SECS`] to elapse before writes.
+    WarmingUp,
+    /// Actively accepting sequential historical batches.
+    Active,
+    /// Completed normally; channel remains writer-pinned until `writer_pinned_until`.
     Completed,
-    /// Terminated with an error (partial batches remain idempotent on retry).
-    Failed,
+    /// Aborted explicitly or expired after abandonment.
+    Aborted,
 }
 
-impl ChannelImportStatus {
+impl ImportSessionStatus {
     /// Canonical database value.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
+            Self::WarmingUp => "warming_up",
+            Self::Active => "active",
             Self::Completed => "completed",
-            Self::Failed => "failed",
+            Self::Aborted => "aborted",
         }
     }
 
     /// Parse a database value.
     pub fn parse(value: &str) -> Result<Self> {
         match value {
-            "queued" => Ok(Self::Queued),
-            "running" => Ok(Self::Running),
+            "warming_up" => Ok(Self::WarmingUp),
+            "active" => Ok(Self::Active),
             "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
+            "aborted" => Ok(Self::Aborted),
             other => Err(DbError::InvalidData(format!(
                 "unknown channel import status: {other}"
             ))),
@@ -144,117 +94,90 @@ impl ChannelImportStatus {
     }
 }
 
-/// Durable NIP-FI deferred-action provenance persisted on a channel import job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChannelImportNipFi {
-    /// Issuer (`iss`) that admitted the enqueue request.
-    pub issuer: String,
-    /// Verified delegated owner pubkey (32 bytes), if any.
-    pub owner: Option<[u8; 32]>,
-    /// Verified assertion `iat` (seconds since epoch).
-    pub iat_secs: i64,
-    /// Verified assertion `iat` sub-second nanoseconds (`0..1_000_000_000`).
-    pub iat_nanos: i32,
-    /// Storage-clock admission timestamp (seconds since epoch).
-    pub admitted_at_secs: i64,
-    /// Storage-clock admission sub-second nanoseconds (`0..1_000_000_000`).
-    pub admitted_at_nanos: i32,
-}
-
-/// NIP-FI admission input passed when enqueueing a channel import job.
-#[derive(Debug, Clone)]
-pub struct EnqueueChannelImportNipFi {
-    /// Issuer (`iss`) that admitted the enqueue request.
-    pub issuer: String,
-    /// Verified delegated owner pubkey (32 bytes), if any.
-    pub owner: Option<[u8; 32]>,
-    /// Verified assertion `iat` (seconds since epoch).
-    pub iat_secs: i64,
-    /// Verified assertion `iat` sub-second nanoseconds (`0..1_000_000_000`).
-    pub iat_nanos: i32,
-    /// Admission instant (projected to storage clock inside the enqueue transaction).
-    pub admission: NipFiAdmissionTime,
-    /// Disconnect mode namespaces enforced by this pod.
-    pub disconnect_modes: Vec<NipFiDisconnectMode>,
-}
-
 /// Durable row in `channel_import_jobs`.
 #[derive(Debug, Clone)]
-pub struct ChannelImportJob {
+pub struct ChannelImportSession {
     /// Owning community.
     pub community_id: CommunityId,
-    /// Unique job identifier.
+    /// Unique session identifier.
     pub id: Uuid,
-    /// External archive format.
-    pub source_type: ImportSourceType,
-    /// External channel identifier (e.g. Slack channel ID).
+    /// Target active `stream` channel UUID.
+    pub channel_id: Uuid,
+    /// Source namespace identifier (e.g. `"slack:T012345"` or `"slack"`).
+    pub source_namespace: String,
+    /// External channel identifier.
     pub source_channel_id: String,
-    /// External channel slug/name.
+    /// External channel display slug/name.
     pub source_channel_name: String,
-    /// Whether this job targets an existing channel or creates a new one.
-    pub target_mode: ImportTargetMode,
-    /// Target Buzz channel UUID (`Some` for existing targets, or once reserved/created for new targets).
-    pub target_channel_id: Option<Uuid>,
-    /// Target Buzz channel name.
-    pub target_channel_name: String,
-    /// Optional Unix-second upper bound (exclusive) for existing-channel imports.
-    pub cutoff_before_ts: Option<i64>,
-    /// 32-byte public key of the user who requested the import.
+    /// 32-byte public key of the requester who initiated the session.
     pub requester_pubkey: Vec<u8>,
     /// Current lifecycle state.
-    pub status: ChannelImportStatus,
-    /// Lease token held by the worker currently running this job, if any.
-    pub lease_token: Option<Uuid>,
-    /// Timestamp when the active worker lease expires and another worker may reclaim the job.
-    pub lease_expires_at: Option<DateTime<Utc>>,
-    /// Frozen source-user -> Buzz pubkey attribution map captured before the first batch,
-    /// ensuring deterministic event IDs across lease recovery retries.
-    pub attribution_map: Option<serde_json::Value>,
-    /// NIP-FI deferred-action provenance recorded when the enqueue request carried a NIP-FI assertion.
-    pub nip_fi: Option<ChannelImportNipFi>,
+    pub status: ImportSessionStatus,
+    /// Idle expiry timestamp for an open session (`None` once terminal).
+    pub session_expires_at: Option<DateTime<Utc>>,
     /// Earliest DB timestamp at which backdated writes are permitted.
-    pub warm_until: Option<DateTime<Utc>>,
-    /// Timestamp until which covered replica reads for `target_channel_id` stay on the writer.
+    pub warm_until: DateTime<Utc>,
+    /// Timestamp until which covered replica reads for `channel_id` stay on the writer.
     pub writer_pinned_until: Option<DateTime<Utc>>,
-    /// Expected total messages to import (from archive index).
+    /// Highest committed sequential batch number (`0` before the first batch).
+    pub last_batch_seq: i64,
+    /// 32-byte SHA-256 digest of the last committed batch for idempotent retries.
+    pub last_batch_digest: Option<Vec<u8>>,
+    /// Expected total messages to import (informational, supplied by caller).
     pub total_messages: i32,
-    /// Messages imported so far.
+    /// Messages processed across committed batches.
     pub imported_messages: i32,
-    /// Threads reconstructed so far.
+    /// Reply/thread items processed across committed batches.
     pub imported_threads: i32,
-    /// Terminal error description when `status == Failed`.
-    pub error_message: Option<String>,
-    /// When the job was enqueued.
+    /// When the session was created.
     pub created_at: DateTime<Utc>,
-    /// When a worker claimed the job.
-    pub started_at: Option<DateTime<Utc>>,
-    /// When the job reached a terminal state.
+    /// When the session was last updated.
+    pub updated_at: DateTime<Utc>,
+    /// When the session reached a terminal state.
     pub completed_at: Option<DateTime<Utc>>,
 }
 
-/// Input parameters for enqueueing a new opt-in channel import job.
+/// Per-request caller authorization context enforced transactionally on every
+/// mutating channel-import operation.
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelImportAuth<'a> {
+    /// Authenticated caller's 32-byte Nostr public key.
+    pub requester_pubkey: &'a [u8; 32],
+    /// Whether the relay operator explicitly allowlisted this pubkey to run
+    /// imports without holding a target-channel `owner`/`admin` role.
+    pub allow_operator_override: bool,
+    /// Optional NIP-FI admission context for serialized disconnect and virtual
+    /// grant enforcement inside the write transaction.
+    pub nip_fi: Option<NipFiAdmissionContext<'a>>,
+    /// Active NIP-FI disconnect modes enforced by this relay pod.
+    pub nip_fi_modes: &'a [NipFiDisconnectMode],
+}
+
+/// Input parameters for starting or resuming a channel import session.
 #[derive(Debug, Clone)]
-pub struct EnqueueChannelImportParams {
-    /// External export format.
-    pub source_type: ImportSourceType,
+pub struct StartImportSessionParams {
+    /// Target active `stream` channel UUID.
+    pub channel_id: Uuid,
+    /// Optional existing session UUID to resume.
+    pub resume_job_id: Option<Uuid>,
+    /// Source namespace identifier (e.g. `"slack:T012345"`).
+    pub source_namespace: String,
     /// External channel identifier.
     pub source_channel_id: String,
-    /// External channel slug/name.
+    /// External channel display slug/name.
     pub source_channel_name: String,
-    /// Existing channel or new archive channel.
-    pub target_mode: ImportTargetMode,
-    /// Existing target channel UUID (required for `Existing`, `None` for `New`).
-    pub target_channel_id: Option<Uuid>,
-    /// Target Buzz channel name.
-    pub target_channel_name: String,
-    /// Optional Unix-second cutoff (exclusive) so existing channels don't interleave live chat.
-    pub cutoff_before_ts: Option<i64>,
-    /// 32-byte public key of the requester.
-    pub requester_pubkey: Vec<u8>,
-    /// Expected message count from the archive manifest.
+    /// Informational total message count.
     pub total_messages: i32,
-    /// Optional NIP-FI deferred-action admission context for disconnect fencing.
-    pub nip_fi: Option<EnqueueChannelImportNipFi>,
+}
+
+/// Resolved `(event_id, event_created_at)` recorded in `channel_import_event_map`
+/// for a previously committed source message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedImportEvent {
+    /// 32-byte Nostr event ID.
+    pub event_id: [u8; 32],
+    /// Original historical event creation timestamp.
+    pub created_at: DateTime<Utc>,
 }
 
 /// Owned thread-ancestry fields for one imported message in a batch.
@@ -274,82 +197,75 @@ pub struct ImportedThreadMeta {
     pub broadcast: bool,
 }
 
-/// One signed historical event and its optional thread ancestry for batched persistence.
+/// One relay-signed historical event and its source mapping for atomic batch commit.
 #[derive(Debug, Clone)]
-pub struct ImportedEventItem {
-    /// Relay-signed Nostr event carrying the original historical `created_at`.
+pub struct PreparedImportItem {
+    /// Caller-provided source message ID persisted in `channel_import_event_map`.
+    pub source_message_id: String,
+    /// Relay-signed Nostr `kind:9` event carrying the historical `created_at`.
     pub event: Event,
     /// Thread metadata when this event is a thread reply.
     pub thread_meta: Option<ImportedThreadMeta>,
 }
 
-fn row_to_job(row: &sqlx::postgres::PgRow) -> Result<ChannelImportJob> {
+/// Outcome of [`Db::commit_channel_import_batch`].
+#[derive(Debug, Clone)]
+pub enum BatchCommitOutcome {
+    /// Batch committed atomically along with event mappings and session progress.
+    Committed {
+        /// Updated session row after commit.
+        session: ChannelImportSession,
+        /// Number of new event rows inserted (excluding idempotent duplicates).
+        newly_inserted: usize,
+    },
+    /// Exact retry of `last_batch_seq` with matching digest; returned idempotently.
+    DuplicateAck {
+        /// Current session row.
+        session: ChannelImportSession,
+    },
+    /// Session warm-up barrier has not yet elapsed on the DB clock (`425 Too Early`).
+    WarmingUp {
+        /// Timestamp when writes become admissible.
+        warm_until: DateTime<Utc>,
+        /// Remaining whole seconds (rounded up, at least 1).
+        retry_after_secs: u64,
+    },
+    /// Session idle timeout elapsed; caller must call start/resume to re-arm warm-up.
+    SessionExpired,
+    /// Batch sequence did not match `last_batch_seq + 1` (or digest differed on replay).
+    SequenceConflict {
+        /// Next expected sequence number.
+        expected_seq: i64,
+    },
+    /// Session is already terminal (`completed` or `aborted`).
+    SessionClosed {
+        /// Terminal session status.
+        status: ImportSessionStatus,
+    },
+}
+
+fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<ChannelImportSession> {
     let community_uuid: Uuid = row.try_get("community_id")?;
-    let source_type: String = row.try_get("source_type")?;
-    let target_mode: String = row.try_get("target_mode")?;
     let status: String = row.try_get("status")?;
-    let nip_fi_issuer: Option<String> = row.try_get("nip_fi_issuer")?;
-    let nip_fi = match nip_fi_issuer {
-        Some(issuer) => {
-            let owner_vec: Option<Vec<u8>> = row.try_get("nip_fi_owner")?;
-            let owner = match owner_vec {
-                Some(bytes) => {
-                    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                        DbError::InvalidData("nip_fi_owner must be 32 bytes".into())
-                    })?;
-                    Some(arr)
-                }
-                None => None,
-            };
-            let iat_secs: i64 = row
-                .try_get::<Option<i64>, _>("nip_fi_iat_secs")?
-                .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_secs".into()))?;
-            let iat_nanos: i32 = row
-                .try_get::<Option<i32>, _>("nip_fi_iat_nanos")?
-                .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_nanos".into()))?;
-            let admitted_at_secs: i64 = row
-                .try_get::<Option<i64>, _>("nip_fi_admitted_at_secs")?
-                .ok_or_else(|| {
-                DbError::InvalidData("missing nip_fi_admitted_at_secs".into())
-            })?;
-            let admitted_at_nanos: i32 = row
-                .try_get::<Option<i32>, _>("nip_fi_admitted_at_nanos")?
-                .ok_or_else(|| DbError::InvalidData("missing nip_fi_admitted_at_nanos".into()))?;
-            Some(ChannelImportNipFi {
-                issuer,
-                owner,
-                iat_secs,
-                iat_nanos,
-                admitted_at_secs,
-                admitted_at_nanos,
-            })
-        }
-        None => None,
-    };
-    Ok(ChannelImportJob {
+    Ok(ChannelImportSession {
         community_id: CommunityId::from_uuid(community_uuid),
         id: row.try_get("id")?,
-        source_type: ImportSourceType::parse(&source_type)?,
+        channel_id: row.try_get("channel_id")?,
+        source_namespace: row.try_get("source_namespace")?,
         source_channel_id: row.try_get("source_channel_id")?,
         source_channel_name: row.try_get("source_channel_name")?,
-        target_mode: ImportTargetMode::parse(&target_mode)?,
-        target_channel_id: row.try_get("target_channel_id")?,
-        target_channel_name: row.try_get("target_channel_name")?,
-        cutoff_before_ts: row.try_get("cutoff_before_ts")?,
         requester_pubkey: row.try_get("requester_pubkey")?,
-        status: ChannelImportStatus::parse(&status)?,
-        lease_token: row.try_get("lease_token")?,
-        lease_expires_at: row.try_get("lease_expires_at")?,
-        attribution_map: row.try_get("attribution_map")?,
-        nip_fi,
+        status: ImportSessionStatus::parse(&status)?,
+        session_expires_at: row.try_get("session_expires_at")?,
         warm_until: row.try_get("warm_until")?,
         writer_pinned_until: row.try_get("writer_pinned_until")?,
+        last_batch_seq: row.try_get("last_batch_seq")?,
+        last_batch_digest: row.try_get("last_batch_digest")?,
         total_messages: row.try_get("total_messages")?,
         imported_messages: row.try_get("imported_messages")?,
         imported_threads: row.try_get("imported_threads")?,
-        error_message: row.try_get("error_message")?,
         created_at: row.try_get("created_at")?,
-        started_at: row.try_get("started_at")?,
+        updated_at: row.try_get("updated_at")?,
         completed_at: row.try_get("completed_at")?,
     })
 }
@@ -357,7 +273,7 @@ fn row_to_job(row: &sqlx::postgres::PgRow) -> Result<ChannelImportJob> {
 /// Check on the caller's snapshot (e.g. a proved `REPEATABLE READ` replica
 /// transaction) whether covered reads for `channel_id` (or any channel in
 /// `community_id` when `channel_id` is `None`) must stay on the writer because
-/// an import job is currently running or within its post-commit replay window.
+/// an import session is live or within its post-commit replay window.
 pub(crate) async fn is_channel_writer_pinned_on(
     conn: &mut PgConnection,
     community_id: CommunityId,
@@ -369,8 +285,11 @@ pub(crate) async fn is_channel_writer_pinned_on(
                 "SELECT EXISTS( \
                      SELECT 1 FROM channel_import_jobs \
                      WHERE community_id = $1 \
-                       AND target_channel_id = $2 \
-                       AND (status = 'running' OR writer_pinned_until > NOW()) \
+                       AND channel_id = $2 \
+                       AND ( \
+                           (status IN ('warming_up', 'active') AND session_expires_at > NOW()) \
+                           OR writer_pinned_until > NOW() \
+                       ) \
                  )",
             )
             .bind(community_id.as_uuid())
@@ -383,7 +302,10 @@ pub(crate) async fn is_channel_writer_pinned_on(
                 "SELECT EXISTS( \
                      SELECT 1 FROM channel_import_jobs \
                      WHERE community_id = $1 \
-                       AND (status = 'running' OR writer_pinned_until > NOW()) \
+                       AND ( \
+                           (status IN ('warming_up', 'active') AND session_expires_at > NOW()) \
+                           OR writer_pinned_until > NOW() \
+                       ) \
                  )",
             )
             .bind(community_id.as_uuid())
@@ -394,25 +316,130 @@ pub(crate) async fn is_channel_writer_pinned_on(
     Ok(pinned)
 }
 
-/// Insert a bounded batch of historical imported events and their thread
-/// metadata inside an already-admitted channel write transaction.
+/// Enforce serialized NIP-FI disconnect, authority-deadline, and virtual-grant
+/// fencing inside the caller's admitted transaction, holding shared target and
+/// grant locks through commit.
+async fn enforce_nip_fi_in_transaction(
+    tx: &mut CommunityTx,
+    auth: &ChannelImportAuth<'_>,
+) -> Result<()> {
+    let Some(fi) = auth.nip_fi else {
+        return Ok(());
+    };
+    if auth.nip_fi_modes.is_empty() {
+        return Ok(());
+    }
+    lock_nip_fi_targets_shared(
+        tx.conn(),
+        auth.nip_fi_modes,
+        fi.issuer,
+        auth.requester_pubkey,
+        fi.admission_owner,
+    )
+    .await?;
+    let (admitted_secs, admitted_nanos) = fi.admission.on_storage_clock(tx.conn()).await?;
+    if scheduled_send::is_admission_fenced(
+        tx.conn(),
+        auth.nip_fi_modes,
+        fi.issuer,
+        fi.iat_secs,
+        fi.iat_nanos,
+        admitted_secs,
+        admitted_nanos,
+        auth.requester_pubkey,
+        fi.admission_owner,
+    )
+    .await?
+    {
+        return Err(DbError::ChannelImportDisconnected);
+    }
+    if scheduled_send::is_authority_expired(tx.conn(), fi.authority_deadline).await? {
+        return Err(DbError::ChannelImportDisconnected);
+    }
+    if scheduled_send::is_grant_withdrawn(
+        tx,
+        fi.grant_generation,
+        auth.requester_pubkey,
+        fi.admission_owner,
+    )
+    .await?
+    {
+        return Err(DbError::ChannelImportDisconnected);
+    }
+    Ok(())
+}
+
+/// Enforce channel lock order (membership lock -> channel row `FOR NO KEY UPDATE`),
+/// active `stream` channel check, and transactional `owner`/`admin` authority
+/// (unless `auth.allow_operator_override` is set).
+async fn lock_and_authorize_import_channel(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    auth: &ChannelImportAuth<'_>,
+) -> Result<()> {
+    let community_id = tx.community();
+    let _membership_locks =
+        crate::channel_members::lock_channel_memberships_in_transaction(tx, &[channel_id]).await?;
+
+    let row = sqlx::query(
+        "SELECT channel_type::text AS channel_type, archived_at, deleted_at \
+         FROM channels \
+         WHERE community_id = $1 AND id = $2 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?;
+
+    let Some(row) = row else {
+        return Err(DbError::ChannelNotFound(channel_id));
+    };
+    let channel_type: String = row.try_get("channel_type")?;
+    let archived_at: Option<DateTime<Utc>> = row.try_get("archived_at")?;
+    let deleted_at: Option<DateTime<Utc>> = row.try_get("deleted_at")?;
+
+    if deleted_at.is_some() {
+        return Err(DbError::ChannelNotFound(channel_id));
+    }
+    if archived_at.is_some() || channel_type != "stream" {
+        return Err(DbError::AccessDenied(
+            "imports require an active stream channel".into(),
+        ));
+    }
+
+    if !auth.allow_operator_override {
+        let role = crate::channel_members::active_role_in_transaction(
+            tx,
+            channel_id,
+            auth.requester_pubkey,
+        )
+        .await?;
+        if !matches!(role.as_deref(), Some("owner" | "admin")) {
+            return Err(DbError::AccessDenied(
+                "channel owner or admin role required for import".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Insert a bounded batch of relay-signed historical events, thread metadata,
+/// and `channel_import_event_map` rows inside an already-admitted, locked
+/// channel write transaction.
 ///
-/// Enforces [`crate::replica_fence::guard_event_created_at_floor_for_channel_import`]
-/// so backdated rows can only commit while `job_id` is `running` for
-/// `channel_id` and past its `warm_until` barrier. Calls
+/// Enforces [`crate::replica_fence::guard_event_created_at_floor_for_channel_import`],
+/// re-locks reply parents `FOR KEY SHARE` against concurrent deletion, and calls
 /// [`crate::store::event_follow_up::after_admitted_import_insert`] to enqueue
-/// search indexing while deliberately skipping push notifications, live
-/// fan-out, and mention writes.
-pub(crate) async fn insert_imported_events_batch_tx(
+/// search indexing while skipping push wakes, live fan-out, and mention writes.
+async fn insert_imported_events_batch_tx(
     tx: &mut CommunityTx,
     job_id: Uuid,
-    lease_token: Uuid,
     channel_id: Uuid,
-    nip_fi_modes: &[NipFiDisconnectMode],
-    items: &[ImportedEventItem],
-) -> Result<usize> {
+    items: &[PreparedImportItem],
+) -> Result<(usize, usize)> {
     if items.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     if items.len() > MAX_IMPORT_BATCH_SIZE {
         return Err(DbError::InvalidData(format!(
@@ -423,79 +450,12 @@ pub(crate) async fn insert_imported_events_batch_tx(
     }
 
     let community_id = tx.community();
-    crate::replica_fence::guard_event_created_at_floor_for_channel_import(
-        tx,
-        channel_id,
-        job_id,
-        lease_token,
-    )
-    .await?;
-    if !nip_fi_modes.is_empty() {
-        let nip_fi_row = sqlx::query(
-            "SELECT requester_pubkey, nip_fi_issuer, nip_fi_owner, \
-                    nip_fi_iat_secs, nip_fi_iat_nanos, \
-                    nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos \
-             FROM channel_import_jobs \
-             WHERE community_id = $1 AND id = $2",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .fetch_optional(tx.conn())
+    crate::replica_fence::guard_event_created_at_floor_for_channel_import(tx, channel_id, job_id)
         .await?;
-        if let Some(row) = nip_fi_row {
-            let issuer: Option<String> = row.try_get("nip_fi_issuer")?;
-            if let Some(issuer) = issuer {
-                let requester: Vec<u8> = row.try_get("requester_pubkey")?;
-                let author: [u8; 32] = requester.try_into().map_err(|_| {
-                    DbError::InvalidData("requester_pubkey must be 32 bytes".into())
-                })?;
-                let owner_vec: Option<Vec<u8>> = row.try_get("nip_fi_owner")?;
-                let owner = match owner_vec {
-                    Some(bytes) => {
-                        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                            DbError::InvalidData("nip_fi_owner must be 32 bytes".into())
-                        })?;
-                        Some(arr)
-                    }
-                    None => None,
-                };
-                let iat_secs: i64 = row
-                    .try_get::<Option<i64>, _>("nip_fi_iat_secs")?
-                    .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_secs".into()))?;
-                let iat_nanos: i32 = row
-                    .try_get::<Option<i32>, _>("nip_fi_iat_nanos")?
-                    .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_nanos".into()))?;
-                let admitted_at_secs: i64 = row
-                    .try_get::<Option<i64>, _>("nip_fi_admitted_at_secs")?
-                    .ok_or_else(|| {
-                        DbError::InvalidData("missing nip_fi_admitted_at_secs".into())
-                    })?;
-                let admitted_at_nanos: i32 = row
-                    .try_get::<Option<i32>, _>("nip_fi_admitted_at_nanos")?
-                    .ok_or_else(|| {
-                        DbError::InvalidData("missing nip_fi_admitted_at_nanos".into())
-                    })?;
-                if scheduled_send::is_admission_fenced(
-                    tx.conn(),
-                    nip_fi_modes,
-                    &issuer,
-                    iat_secs,
-                    iat_nanos,
-                    admitted_at_secs,
-                    admitted_at_nanos,
-                    &author,
-                    owner,
-                )
-                .await?
-                {
-                    return Err(DbError::ChannelImportDisconnected);
-                }
-            }
-        }
-    }
-    crate::store::reference_check::require_channel(tx.conn(), community_id, channel_id).await?;
 
-    let mut inserted_count = 0usize;
+    let mut newly_inserted = 0usize;
+    let mut thread_replies = 0usize;
+
     for item in items {
         let event = &item.event;
         let kind_u16 = event.kind.as_u16();
@@ -547,10 +507,48 @@ pub(crate) async fn insert_imported_events_batch_tx(
         .execute(tx.conn())
         .await?;
 
+        // Re-lock reply parent FOR KEY SHARE against concurrent user-deletion
+        // batches (matching `store::event::insert_event_with_thread_metadata`).
+        if let Some(ref meta_owned) = item.thread_meta {
+            if let (Some(parent), Some(parent_created)) = (
+                meta_owned.parent_event_id.as_deref(),
+                meta_owned.parent_event_created_at,
+            ) {
+                let exists = crate::store::reference_check::lock_event(
+                    tx.conn(),
+                    community_id,
+                    parent,
+                    parent_created,
+                    false,
+                )
+                .await?;
+                if !exists {
+                    return Err(DbError::InvalidData(
+                        "reply parent disappeared before persistence".into(),
+                    ));
+                }
+            }
+        }
+
+        // Persist source-message mapping even if event row was an idempotent duplicate.
+        sqlx::query(
+            "INSERT INTO channel_import_event_map \
+                 (community_id, job_id, source_message_id, event_id, event_created_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .bind(&item.source_message_id)
+        .bind(id_bytes.as_slice())
+        .bind(created_at)
+        .execute(tx.conn())
+        .await?;
+
         if result.rows_affected() == 0 {
             continue;
         }
-        inserted_count += 1;
+        newly_inserted += 1;
 
         crate::store::event_follow_up::after_admitted_import_insert(
             tx,
@@ -562,6 +560,7 @@ pub(crate) async fn insert_imported_events_batch_tx(
         .await?;
 
         if let Some(ref meta_owned) = item.thread_meta {
+            thread_replies += 1;
             let meta = ThreadMetadataParams {
                 event_id: id_bytes.as_slice(),
                 event_created_at: created_at,
@@ -645,7 +644,7 @@ pub(crate) async fn insert_imported_events_batch_tx(
                         }
                     }
 
-                    // Preserve the historical reply timestamp rather than stamping NOW().
+                    // Preserve historical reply timestamp instead of stamping NOW().
                     sqlx::query(
                         r#"
                         UPDATE thread_metadata
@@ -678,579 +677,513 @@ pub(crate) async fn insert_imported_events_batch_tx(
         }
     }
 
-    Ok(inserted_count)
+    Ok((newly_inserted, thread_replies))
 }
 
 impl Db {
-    /// Enqueue an opt-in channel import job inside a community-admitted write transaction.
+    /// Start a new channel import session or resume an existing open session
+    /// for an active `stream` channel inside one admitted channel transaction.
     ///
-    /// Fails with a unique-constraint error if an active (`queued`, `running`) or
-    /// `completed` job already exists for `(community_id, source_type, source_channel_id)`.
-    pub async fn enqueue_channel_import_job(
+    /// - Enforces serialized NIP-FI disconnect/grant checks, channel membership
+    ///   locking, active `stream` validation, and `owner`/`admin` role (unless
+    ///   `allow_operator_override`).
+    /// - When resuming a session whose `session_expires_at` elapsed (so its
+    ///   replica writer pin lapsed), re-arms `status = 'warming_up'` and a full
+    ///   [`IMPORT_WARMUP_SECS`] barrier before accepting new batches.
+    /// - When starting a new session, automatically expires any abandoned idle
+    ///   session on the same channel so an interrupted client never wedges the
+    ///   channel.
+    pub async fn start_or_resume_channel_import_session(
         &self,
         scope: Scope,
-        params: EnqueueChannelImportParams,
-    ) -> Result<ChannelImportJob> {
+        auth: &ChannelImportAuth<'_>,
+        params: StartImportSessionParams,
+    ) -> Result<ChannelImportSession> {
         let community_id = scope.community_key()?;
-        if params.requester_pubkey.len() != 32 {
-            return Err(DbError::InvalidData(
-                "requester_pubkey must be 32 bytes".into(),
-            ));
+        let mut tx = self
+            .begin_event_write_transaction(WriteScope::Channel(community_id, params.channel_id))
+            .await?;
+
+        enforce_nip_fi_in_transaction(&mut tx, auth).await?;
+        lock_and_authorize_import_channel(&mut tx, params.channel_id, auth).await?;
+
+        if let Some(job_id) = params.resume_job_id {
+            let existing = sqlx::query(
+                "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
+                        source_channel_name, requester_pubkey, status, session_expires_at, \
+                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                        total_messages, imported_messages, imported_threads, \
+                        created_at, updated_at, completed_at \
+                 FROM channel_import_jobs \
+                 WHERE community_id = $1 AND id = $2 \
+                 FOR UPDATE",
+            )
+            .bind(community_id.as_uuid())
+            .bind(job_id)
+            .fetch_optional(tx.conn())
+            .await?;
+
+            let Some(row) = existing else {
+                return Err(DbError::NotFound(format!(
+                    "import session {job_id} not found"
+                )));
+            };
+            let current = row_to_session(&row)?;
+            if current.channel_id != params.channel_id {
+                return Err(DbError::InvalidData(
+                    "resume_job_id does not belong to target channel".into(),
+                ));
+            }
+            if !auth.allow_operator_override
+                && current.requester_pubkey.as_slice() != auth.requester_pubkey
+            {
+                return Err(DbError::AccessDenied(
+                    "import session belongs to another requester".into(),
+                ));
+            }
+            if !matches!(
+                current.status,
+                ImportSessionStatus::WarmingUp | ImportSessionStatus::Active
+            ) {
+                return Err(DbError::InvalidData(format!(
+                    "cannot resume {} import session",
+                    current.status.as_str()
+                )));
+            }
+
+            // If the session pin lapsed while idle, re-arm the full 75s warm-up.
+            let updated_row = sqlx::query(
+                "UPDATE channel_import_jobs \
+                 SET status = CASE \
+                         WHEN session_expires_at IS NULL OR session_expires_at <= clock_timestamp() \
+                             THEN 'warming_up' \
+                         ELSE status \
+                     END, \
+                     warm_until = CASE \
+                         WHEN session_expires_at IS NULL OR session_expires_at <= clock_timestamp() \
+                             THEN clock_timestamp() + make_interval(secs => $3::double precision) \
+                         ELSE warm_until \
+                     END, \
+                     session_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
+                     updated_at = clock_timestamp() \
+                 WHERE community_id = $1 AND id = $2 \
+                 RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
+                           source_channel_name, requester_pubkey, status, session_expires_at, \
+                           warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                           total_messages, imported_messages, imported_threads, \
+                           created_at, updated_at, completed_at",
+            )
+            .bind(community_id.as_uuid())
+            .bind(job_id)
+            .bind(IMPORT_WARMUP_SECS as f64)
+            .bind(IMPORT_SESSION_IDLE_SECS as f64)
+            .fetch_one(tx.conn())
+            .await?;
+
+            let session = row_to_session(&updated_row)?;
+            tx.commit().await?;
+            return Ok(session);
         }
-        if params.target_mode == ImportTargetMode::Existing && params.target_channel_id.is_none() {
-            return Err(DbError::InvalidData(
-                "existing target_mode requires target_channel_id".into(),
-            ));
-        }
-        if params.target_mode == ImportTargetMode::New && params.target_channel_id.is_some() {
-            return Err(DbError::InvalidData(
-                "new target_mode must not specify target_channel_id".into(),
-            ));
-        }
+
+        // Reap any idle-expired abandoned session on this channel before creating a new one.
+        sqlx::query(
+            "UPDATE channel_import_jobs \
+             SET status = 'aborted', \
+                 session_expires_at = NULL, \
+                 completed_at = clock_timestamp(), \
+                 updated_at = clock_timestamp() \
+             WHERE community_id = $1 \
+               AND channel_id = $2 \
+               AND status IN ('warming_up', 'active') \
+               AND session_expires_at <= clock_timestamp()",
+        )
+        .bind(community_id.as_uuid())
+        .bind(params.channel_id)
+        .execute(tx.conn())
+        .await?;
 
         let job_id = Uuid::new_v4();
-        let write_scope = match params.target_channel_id {
-            Some(channel) => WriteScope::Channel(community_id, channel),
-            None => WriteScope::Community(community_id),
-        };
-        let mut tx = self.begin_event_write_transaction(write_scope).await?;
-        if let Some(ch) = params.target_channel_id {
-            crate::store::reference_check::require_channel(tx.conn(), community_id, ch).await?;
-        }
-        let author_arr: [u8; 32] = params
-            .requester_pubkey
-            .as_slice()
-            .try_into()
-            .map_err(|_| DbError::InvalidData("requester_pubkey must be 32 bytes".into()))?;
-        let nip_fi_stored = if let Some(ref nf) = params.nip_fi {
-            let (admitted_at_secs, admitted_at_nanos) =
-                nf.admission.on_storage_clock(tx.conn()).await?;
-            if scheduled_send::is_admission_fenced(
-                tx.conn(),
-                &nf.disconnect_modes,
-                &nf.issuer,
-                nf.iat_secs,
-                nf.iat_nanos,
-                admitted_at_secs,
-                admitted_at_nanos,
-                &author_arr,
-                nf.owner,
-            )
-            .await?
-            {
-                return Err(DbError::ChannelImportDisconnected);
-            }
-            Some((
-                nf.issuer.as_str(),
-                nf.owner.map(|o| o.to_vec()),
-                nf.iat_secs,
-                nf.iat_nanos,
-                admitted_at_secs,
-                admitted_at_nanos,
-            ))
-        } else {
-            None
-        };
-
         let row = sqlx::query(
             "INSERT INTO channel_import_jobs \
-                 (community_id, id, source_type, source_channel_id, source_channel_name, \
-                  target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                  requester_pubkey, total_messages, \
-                  nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, nip_fi_iat_nanos, \
-                  nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
-             RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
-                       target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                       requester_pubkey, status, lease_token, lease_expires_at, \
-                       attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
-                       nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
-                       warm_until, writer_pinned_until, \
-                       total_messages, imported_messages, imported_threads, error_message, \
-                       created_at, started_at, completed_at",
+                 (community_id, id, channel_id, source_namespace, source_channel_id, \
+                  source_channel_name, requester_pubkey, status, session_expires_at, \
+                  warm_until, total_messages) \
+             VALUES ( \
+                 $1, $2, $3, $4, $5, $6, $7, 'warming_up', \
+                 clock_timestamp() + make_interval(secs => $8::double precision), \
+                 clock_timestamp() + make_interval(secs => $9::double precision), \
+                 $10 \
+             ) \
+             RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
+                       source_channel_name, requester_pubkey, status, session_expires_at, \
+                       warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                       total_messages, imported_messages, imported_threads, \
+                       created_at, updated_at, completed_at",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
-        .bind(params.source_type.as_str())
+        .bind(params.channel_id)
+        .bind(&params.source_namespace)
         .bind(&params.source_channel_id)
         .bind(&params.source_channel_name)
-        .bind(params.target_mode.as_str())
-        .bind(params.target_channel_id)
-        .bind(&params.target_channel_name)
-        .bind(params.cutoff_before_ts)
-        .bind(&params.requester_pubkey)
+        .bind(auth.requester_pubkey.as_slice())
+        .bind(IMPORT_SESSION_IDLE_SECS as f64)
+        .bind(IMPORT_WARMUP_SECS as f64)
         .bind(params.total_messages.max(0))
-        .bind(nip_fi_stored.as_ref().map(|v| v.0))
-        .bind(nip_fi_stored.as_ref().and_then(|v| v.1.as_deref()))
-        .bind(nip_fi_stored.as_ref().map(|v| v.2))
-        .bind(nip_fi_stored.as_ref().map(|v| v.3))
-        .bind(nip_fi_stored.as_ref().map(|v| v.4))
-        .bind(nip_fi_stored.as_ref().map(|v| v.5))
         .fetch_one(tx.conn())
         .await?;
 
-        let job = row_to_job(&row)?;
+        let session = row_to_session(&row)?;
         tx.commit().await?;
-        Ok(job)
+        Ok(session)
     }
 
-    /// Fetch one channel import job by ID within a community.
-    pub async fn get_channel_import_job(
+    /// Commit one sequential historical import batch atomically inside a single
+    /// channel-admitted transaction.
+    ///
+    /// Resolves previously committed `parent_source_message_ids` from
+    /// `channel_import_event_map` and passes them to `prepare_items` so the
+    /// caller can sign deterministic `kind:9` events with exact NIP-10 `e` tags
+    /// inside the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_channel_import_batch<F>(
         &self,
         scope: Scope,
         job_id: Uuid,
-    ) -> Result<Option<ChannelImportJob>> {
+        auth: &ChannelImportAuth<'_>,
+        batch_seq: i64,
+        batch_digest: [u8; 32],
+        parent_source_message_ids: &[String],
+        prepare_items: F,
+    ) -> Result<BatchCommitOutcome>
+    where
+        F: FnOnce(
+            &ChannelImportSession,
+            &HashMap<String, MappedImportEvent>,
+        ) -> Result<Vec<PreparedImportItem>>,
+    {
+        if batch_seq <= 0 {
+            return Err(DbError::InvalidData("batch_seq must be positive".into()));
+        }
         let community_id = scope.community_key()?;
-        let row = sqlx::query(
-            "SELECT community_id, id, source_type, source_channel_id, source_channel_name, \
-                    target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                    requester_pubkey, status, lease_token, lease_expires_at, \
-                    attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
-                    nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
-                    warm_until, writer_pinned_until, \
-                    total_messages, imported_messages, imported_threads, error_message, \
-                    created_at, started_at, completed_at \
-             FROM channel_import_jobs WHERE community_id = $1 AND id = $2",
+
+        // Resolve immutable target channel_id so we can open a WriteScope::Channel tx.
+        let channel_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT channel_id FROM channel_import_jobs WHERE community_id = $1 AND id = $2",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
         .fetch_optional(&self.pool)
         .await?;
-        row.as_ref().map(row_to_job).transpose()
+        let Some(channel_id) = channel_id else {
+            return Err(DbError::NotFound(format!(
+                "import session {job_id} not found"
+            )));
+        };
+
+        let mut tx = self
+            .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
+            .await?;
+
+        enforce_nip_fi_in_transaction(&mut tx, auth).await?;
+        lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
+
+        let row = sqlx::query(
+            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
+                    source_channel_name, requester_pubkey, status, session_expires_at, \
+                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                    total_messages, imported_messages, imported_threads, \
+                    created_at, updated_at, completed_at, \
+                    clock_timestamp() AS db_now \
+             FROM channel_import_jobs \
+             WHERE community_id = $1 AND id = $2 \
+             FOR UPDATE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .fetch_optional(tx.conn())
+        .await?;
+
+        let Some(row) = row else {
+            return Err(DbError::NotFound(format!(
+                "import session {job_id} not found"
+            )));
+        };
+        let db_now: DateTime<Utc> = row.try_get("db_now")?;
+        let session = row_to_session(&row)?;
+
+        if !auth.allow_operator_override
+            && session.requester_pubkey.as_slice() != auth.requester_pubkey
+        {
+            return Err(DbError::AccessDenied(
+                "import session belongs to another requester".into(),
+            ));
+        }
+        if !matches!(
+            session.status,
+            ImportSessionStatus::WarmingUp | ImportSessionStatus::Active
+        ) {
+            return Ok(BatchCommitOutcome::SessionClosed {
+                status: session.status,
+            });
+        }
+        if session.session_expires_at.is_none_or(|exp| exp <= db_now) {
+            return Ok(BatchCommitOutcome::SessionExpired);
+        }
+
+        // Exact retry of the most recently committed sequence returns idempotently.
+        if batch_seq == session.last_batch_seq
+            && session.last_batch_digest.as_deref() == Some(batch_digest.as_slice())
+        {
+            tx.rollback().await?;
+            return Ok(BatchCommitOutcome::DuplicateAck { session });
+        }
+        if batch_seq != session.last_batch_seq + 1 {
+            tx.rollback().await?;
+            return Ok(BatchCommitOutcome::SequenceConflict {
+                expected_seq: session.last_batch_seq + 1,
+            });
+        }
+
+        if session.warm_until > db_now {
+            let remaining = (session.warm_until - db_now).num_seconds().max(0) as u64 + 1;
+            tx.rollback().await?;
+            return Ok(BatchCommitOutcome::WarmingUp {
+                warm_until: session.warm_until,
+                retry_after_secs: remaining,
+            });
+        }
+
+        // Load previously committed parent mappings referenced by this batch.
+        let mut parent_map: HashMap<String, MappedImportEvent> = HashMap::new();
+        if !parent_source_message_ids.is_empty() {
+            let mapped_rows = sqlx::query(
+                "SELECT source_message_id, event_id, event_created_at \
+                 FROM channel_import_event_map \
+                 WHERE community_id = $1 \
+                   AND job_id = $2 \
+                   AND source_message_id = ANY($3)",
+            )
+            .bind(community_id.as_uuid())
+            .bind(job_id)
+            .bind(parent_source_message_ids)
+            .fetch_all(tx.conn())
+            .await?;
+
+            for mr in mapped_rows {
+                let source_id: String = mr.try_get("source_message_id")?;
+                let event_id_vec: Vec<u8> = mr.try_get("event_id")?;
+                let event_id: [u8; 32] = event_id_vec
+                    .try_into()
+                    .map_err(|_| DbError::InvalidData("mapped event_id must be 32 bytes".into()))?;
+                let created_at: DateTime<Utc> = mr.try_get("event_created_at")?;
+                parent_map.insert(
+                    source_id,
+                    MappedImportEvent {
+                        event_id,
+                        created_at,
+                    },
+                );
+            }
+        }
+
+        let items = prepare_items(&session, &parent_map)?;
+        let processed_count = i32::try_from(items.len()).unwrap_or(i32::MAX);
+        let (newly_inserted, thread_replies) =
+            insert_imported_events_batch_tx(&mut tx, job_id, channel_id, &items).await?;
+        let threads_delta = i32::try_from(thread_replies).unwrap_or(i32::MAX);
+
+        let updated_row = sqlx::query(
+            "UPDATE channel_import_jobs \
+             SET status = 'active', \
+                 last_batch_seq = $3, \
+                 last_batch_digest = $4, \
+                 imported_messages = imported_messages + $5, \
+                 imported_threads = imported_threads + $6, \
+                 session_expires_at = clock_timestamp() + make_interval(secs => $7::double precision), \
+                 writer_pinned_until = clock_timestamp() + make_interval(secs => $8::double precision), \
+                 updated_at = clock_timestamp() \
+             WHERE community_id = $1 AND id = $2 \
+             RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
+                       source_channel_name, requester_pubkey, status, session_expires_at, \
+                       warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                       total_messages, imported_messages, imported_threads, \
+                       created_at, updated_at, completed_at",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .bind(batch_seq)
+        .bind(batch_digest.as_slice())
+        .bind(processed_count)
+        .bind(threads_delta)
+        .bind(IMPORT_SESSION_IDLE_SECS as f64)
+        .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
+        .fetch_one(tx.conn())
+        .await?;
+
+        let updated = row_to_session(&updated_row)?;
+        tx.commit().await?;
+        Ok(BatchCommitOutcome::Committed {
+            session: updated,
+            newly_inserted,
+        })
     }
 
-    /// List channel import jobs for a community, newest first.
-    pub async fn list_channel_import_jobs(&self, scope: Scope) -> Result<Vec<ChannelImportJob>> {
+    /// Finish an import session cleanly (`completed` or `aborted`), holding the
+    /// post-commit replica writer pin for [`IMPORT_POST_COMMIT_PIN_SECS`].
+    /// Idempotent when called on a session already in `target_status`.
+    pub async fn finish_channel_import_session(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+        auth: &ChannelImportAuth<'_>,
+        target_status: ImportSessionStatus,
+    ) -> Result<ChannelImportSession> {
+        if !matches!(
+            target_status,
+            ImportSessionStatus::Completed | ImportSessionStatus::Aborted
+        ) {
+            return Err(DbError::InvalidData(
+                "finish target status must be completed or aborted".into(),
+            ));
+        }
+        let community_id = scope.community_key()?;
+        let channel_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT channel_id FROM channel_import_jobs WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(channel_id) = channel_id else {
+            return Err(DbError::NotFound(format!(
+                "import session {job_id} not found"
+            )));
+        };
+
+        let mut tx = self
+            .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
+            .await?;
+
+        enforce_nip_fi_in_transaction(&mut tx, auth).await?;
+        lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
+
+        let existing = sqlx::query(
+            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
+                    source_channel_name, requester_pubkey, status, session_expires_at, \
+                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                    total_messages, imported_messages, imported_threads, \
+                    created_at, updated_at, completed_at \
+             FROM channel_import_jobs \
+             WHERE community_id = $1 AND id = $2 \
+             FOR UPDATE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .fetch_optional(tx.conn())
+        .await?;
+
+        let Some(row) = existing else {
+            return Err(DbError::NotFound(format!(
+                "import session {job_id} not found"
+            )));
+        };
+        let current = row_to_session(&row)?;
+        if !auth.allow_operator_override
+            && current.requester_pubkey.as_slice() != auth.requester_pubkey
+        {
+            return Err(DbError::AccessDenied(
+                "import session belongs to another requester".into(),
+            ));
+        }
+        if current.status == target_status {
+            tx.rollback().await?;
+            return Ok(current);
+        }
+        if !matches!(
+            current.status,
+            ImportSessionStatus::WarmingUp | ImportSessionStatus::Active
+        ) {
+            return Err(DbError::InvalidData(format!(
+                "cannot transition {} import session to {}",
+                current.status.as_str(),
+                target_status.as_str()
+            )));
+        }
+
+        let updated_row = sqlx::query(
+            "UPDATE channel_import_jobs \
+             SET status = $3, \
+                 session_expires_at = NULL, \
+                 completed_at = clock_timestamp(), \
+                 updated_at = clock_timestamp(), \
+                 writer_pinned_until = clock_timestamp() + make_interval(secs => $4::double precision) \
+             WHERE community_id = $1 AND id = $2 \
+             RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
+                       source_channel_name, requester_pubkey, status, session_expires_at, \
+                       warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                       total_messages, imported_messages, imported_threads, \
+                       created_at, updated_at, completed_at",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .bind(target_status.as_str())
+        .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
+        .fetch_one(tx.conn())
+        .await?;
+
+        let session = row_to_session(&updated_row)?;
+        tx.commit().await?;
+        Ok(session)
+    }
+
+    /// Fetch one channel import session by ID within a community.
+    pub async fn get_channel_import_session(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+    ) -> Result<Option<ChannelImportSession>> {
+        let community_id = scope.community_key()?;
+        let row = sqlx::query(
+            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
+                    source_channel_name, requester_pubkey, status, session_expires_at, \
+                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                    total_messages, imported_messages, imported_threads, \
+                    created_at, updated_at, completed_at \
+             FROM channel_import_jobs \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_session).transpose()
+    }
+
+    /// List recent channel import sessions for a community, newest first.
+    pub async fn list_channel_import_sessions(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<ChannelImportSession>> {
         let community_id = scope.community_key()?;
         let rows = sqlx::query(
-            "SELECT community_id, id, source_type, source_channel_id, source_channel_name, \
-                    target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                    requester_pubkey, status, lease_token, lease_expires_at, \
-                    attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
-                    nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
-                    warm_until, writer_pinned_until, \
-                    total_messages, imported_messages, imported_threads, error_message, \
-                    created_at, started_at, completed_at \
-             FROM channel_import_jobs WHERE community_id = $1 \
+            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
+                    source_channel_name, requester_pubkey, status, session_expires_at, \
+                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                    total_messages, imported_messages, imported_threads, \
+                    created_at, updated_at, completed_at \
+             FROM channel_import_jobs \
+             WHERE community_id = $1 \
              ORDER BY created_at DESC, id DESC LIMIT 500",
         )
         .bind(community_id.as_uuid())
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(row_to_job).collect()
+        rows.iter().map(row_to_session).collect()
     }
 
-    /// Claim the oldest queued or lease-expired running channel import job
-    /// across active communities.
-    ///
-    /// Transitions the job to `running`, preserves `started_at` on lease
-    /// recovery, mints a fresh `lease_token` valid for [`IMPORT_LEASE_SECS`],
-    /// and sets `warm_until` for jobs that already have a `target_channel_id`
-    /// inside a community-admitted transaction.
-    pub async fn claim_next_channel_import_job(&self) -> Result<Option<ChannelImportJob>> {
-        // scope-lint: fleet: background worker claims the oldest queued or lease-expired import job across active communities
-        let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT j.community_id, j.id \
-             FROM channel_import_jobs j \
-             JOIN communities c ON c.id = j.community_id \
-             WHERE (j.status = 'queued' \
-                    OR (j.status = 'running' \
-                        AND (j.lease_expires_at IS NULL \
-                             OR j.lease_expires_at <= clock_timestamp()))) \
-               AND c.deletion_state = 'active' \
-               AND c.deleted_at IS NULL \
-             ORDER BY j.created_at ASC, j.id ASC \
-             LIMIT 8 \
-             FOR UPDATE OF j SKIP LOCKED",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (community_uuid, job_id) in candidates {
-            let community_id = CommunityId::from_uuid(community_uuid);
-            let lease_token = Uuid::new_v4();
-            let mut tx = self
-                .begin_event_write_transaction(WriteScope::Community(community_id))
-                .await?;
-
-            let row = sqlx::query(
-                "WITH claimed AS ( \
-                     SELECT community_id, id \
-                     FROM channel_import_jobs \
-                     WHERE community_id = $1 \
-                       AND id = $2 \
-                       AND (status = 'queued' \
-                            OR (status = 'running' \
-                                AND (lease_expires_at IS NULL \
-                                     OR lease_expires_at <= clock_timestamp()))) \
-                     FOR UPDATE SKIP LOCKED \
-                 ) \
-                 UPDATE channel_import_jobs j \
-                 SET status = 'running', \
-                     started_at = COALESCE(j.started_at, clock_timestamp()), \
-                     lease_token = $3, \
-                     lease_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
-                     warm_until = CASE \
-                         WHEN j.target_channel_id IS NOT NULL THEN \
-                             COALESCE( \
-                                 j.warm_until, \
-                                 clock_timestamp() + make_interval(secs => $5::double precision) \
-                             ) \
-                         ELSE j.warm_until \
-                     END \
-                 FROM claimed \
-                 WHERE j.community_id = $1 \
-                   AND j.id = claimed.id \
-                 RETURNING j.community_id, j.id, j.source_type, j.source_channel_id, \
-                           j.source_channel_name, j.target_mode, j.target_channel_id, \
-                           j.target_channel_name, j.cutoff_before_ts, j.requester_pubkey, \
-                           j.status, j.lease_token, j.lease_expires_at, \
-                           j.attribution_map, j.nip_fi_issuer, j.nip_fi_owner, \
-                           j.nip_fi_iat_secs, j.nip_fi_iat_nanos, \
-                           j.nip_fi_admitted_at_secs, j.nip_fi_admitted_at_nanos, \
-                           j.warm_until, \
-                           j.writer_pinned_until, j.total_messages, j.imported_messages, \
-                           j.imported_threads, j.error_message, j.created_at, j.started_at, \
-                           j.completed_at",
-            )
-            .bind(community_id.as_uuid())
-            .bind(job_id)
-            .bind(lease_token)
-            .bind(IMPORT_LEASE_SECS as f64)
-            .bind(IMPORT_WARMUP_SECS as f64)
-            .fetch_optional(tx.conn())
-            .await?;
-
-            if let Some(row) = row {
-                let job = row_to_job(&row)?;
-                tx.commit().await?;
-                return Ok(Some(job));
-            }
-            tx.rollback().await?;
-        }
-        Ok(None)
-    }
-
-    /// Extend the active worker lease on a running channel import job.
-    ///
-    /// Returns `true` if `lease_token` still owns the running job and the
-    /// lease was renewed, or `false` if ownership was lost.
-    pub async fn renew_channel_import_lease(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-    ) -> Result<bool> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Community(community_id))
-            .await?;
-        let result = sqlx::query(
-            "UPDATE channel_import_jobs \
-             SET lease_expires_at = clock_timestamp() + make_interval(secs => $4::double precision) \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND status = 'running' \
-               AND lease_token = $3",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(lease_token)
-        .bind(IMPORT_LEASE_SECS as f64)
-        .execute(tx.conn())
-        .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Durably reserve a target channel UUID on a running `new`-mode job BEFORE
-    /// creating the channel with [`Db::create_channel_with_id`], refreshing the
-    /// worker lease and establishing `warm_until`.
-    ///
-    /// Uses `COALESCE(target_channel_id, $4)` so a resumed worker never
-    /// overwrites an already-reserved UUID; paired with idempotent
-    /// `create_channel_with_id`, a crash at any point between reservation and
-    /// creation reuses the exact same channel UUID instead of colliding on
-    /// `idx_channels_listed_name`.
-    ///
-    /// Returns [`DbError::ChannelImportLeaseLost`] if `lease_token` no longer
-    /// owns the running job.
-    pub async fn reserve_channel_import_target_channel(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-        reserved_channel_id: Uuid,
-    ) -> Result<ChannelImportJob> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Community(community_id))
-            .await?;
-        let row = sqlx::query(
-            "UPDATE channel_import_jobs \
-             SET target_channel_id = COALESCE(target_channel_id, $4), \
-                 lease_expires_at = clock_timestamp() + make_interval(secs => $5::double precision), \
-                 warm_until = COALESCE( \
-                     warm_until, \
-                     clock_timestamp() + make_interval(secs => $6::double precision) \
-                 ) \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND status = 'running' \
-               AND target_mode = 'new' \
-               AND lease_token = $3 \
-             RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
-                       target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                       requester_pubkey, status, lease_token, lease_expires_at, \
-                       attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
-                       nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
-                       warm_until, writer_pinned_until, \
-                       total_messages, imported_messages, imported_threads, error_message, \
-                       created_at, started_at, completed_at",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(lease_token)
-        .bind(reserved_channel_id)
-        .bind(IMPORT_LEASE_SECS as f64)
-        .bind(IMPORT_WARMUP_SECS as f64)
-        .fetch_optional(tx.conn())
-        .await?;
-        let Some(row) = row else {
-            return Err(DbError::ChannelImportLeaseLost);
-        };
-        let job = row_to_job(&row)?;
-        tx.commit().await?;
-        Ok(job)
-    }
-
-    /// Freeze the resolved source-user attribution map on a running job before
-    /// its first event batch so lease-recovery retries generate identical actor
-    /// tags, content, and deterministic event IDs even if user handles change.
-    ///
-    /// Uses `COALESCE(attribution_map, $4)` so the first frozen snapshot wins
-    /// permanently and returns the canonical stored map.
-    pub async fn freeze_channel_import_attribution_map(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-        attribution_map: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Community(community_id))
-            .await?;
-        let stored: Option<Option<serde_json::Value>> = sqlx::query_scalar(
-            "UPDATE channel_import_jobs \
-             SET attribution_map = COALESCE(attribution_map, $4), \
-                 lease_expires_at = clock_timestamp() + make_interval(secs => $5::double precision) \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND status = 'running' \
-               AND lease_token = $3 \
-             RETURNING attribution_map",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(lease_token)
-        .bind(attribution_map)
-        .bind(IMPORT_LEASE_SECS as f64)
-        .fetch_optional(tx.conn())
-        .await?;
-        let Some(Some(canonical)) = stored else {
-            return Err(DbError::ChannelImportLeaseLost);
-        };
-        tx.commit().await?;
-        Ok(canonical)
-    }
-
-    /// Check whether a channel import job's stored NIP-FI admission is fenced by
-    /// any durable record in `nip_fi_disconnects` for the active `modes`.
-    pub async fn is_channel_import_nip_fi_fenced(
-        &self,
-        scope: Scope,
-        job: &ChannelImportJob,
-        modes: &[NipFiDisconnectMode],
-    ) -> Result<bool> {
-        let _community_id = scope.community_key()?;
-        let Some(ref nf) = job.nip_fi else {
-            return Ok(false);
-        };
-        if modes.is_empty() {
-            return Ok(false);
-        }
-        let author: [u8; 32] = job
-            .requester_pubkey
-            .as_slice()
-            .try_into()
-            .map_err(|_| DbError::InvalidData("requester_pubkey must be 32 bytes".into()))?;
-        let mut conn = self.pool.acquire().await?;
-        scheduled_send::is_admission_fenced(
-            &mut conn,
-            modes,
-            &nf.issuer,
-            nf.iat_secs,
-            nf.iat_nanos,
-            nf.admitted_at_secs,
-            nf.admitted_at_nanos,
-            &author,
-            nf.owner,
-        )
-        .await
-    }
-
-    /// Update progress counters and refresh the active lease on a running
-    /// channel import job. Returns `false` if `lease_token` no longer owns
-    /// the job.
-    pub async fn update_channel_import_progress(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-        imported_messages: i32,
-        imported_threads: i32,
-    ) -> Result<bool> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Community(community_id))
-            .await?;
-        let result = sqlx::query(
-            "UPDATE channel_import_jobs \
-             SET imported_messages = $4, \
-                 imported_threads = $5, \
-                 lease_expires_at = clock_timestamp() + make_interval(secs => $6::double precision) \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND status = 'running' \
-               AND lease_token = $3",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(lease_token)
-        .bind(imported_messages.max(0))
-        .bind(imported_threads.max(0))
-        .bind(IMPORT_LEASE_SECS as f64)
-        .execute(tx.conn())
-        .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Mark a running channel import job as completed, clearing its lease
-    /// while keeping the target channel writer-pinned for
-    /// [`IMPORT_POST_COMMIT_PIN_SECS`] so replicas replay the final committed
-    /// rows before serving covered reads. Returns `false` if `lease_token` no
-    /// longer owns the job.
-    pub async fn complete_channel_import_job(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-        imported_messages: i32,
-        imported_threads: i32,
-    ) -> Result<bool> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Community(community_id))
-            .await?;
-        let result = sqlx::query(
-            "UPDATE channel_import_jobs \
-             SET status = 'completed', \
-                 lease_token = NULL, \
-                 lease_expires_at = NULL, \
-                 imported_messages = $4, \
-                 imported_threads = $5, \
-                 completed_at = clock_timestamp(), \
-                 writer_pinned_until = clock_timestamp() + make_interval(secs => $6::double precision) \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND status = 'running' \
-               AND lease_token = $3",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(lease_token)
-        .bind(imported_messages.max(0))
-        .bind(imported_threads.max(0))
-        .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
-        .execute(tx.conn())
-        .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Mark a running channel import job as failed, clearing its lease while
-    /// retaining the post-commit writer pin in case earlier batches already
-    /// committed. Returns `false` if `lease_token` no longer owns the job.
-    pub async fn fail_channel_import_job(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-        error_message: &str,
-    ) -> Result<bool> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Community(community_id))
-            .await?;
-        let truncated: String = error_message.chars().take(1024).collect();
-        let result = sqlx::query(
-            "UPDATE channel_import_jobs \
-             SET status = 'failed', \
-                 lease_token = NULL, \
-                 lease_expires_at = NULL, \
-                 error_message = $4, \
-                 completed_at = clock_timestamp(), \
-                 writer_pinned_until = clock_timestamp() + make_interval(secs => $5::double precision) \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND status = 'running' \
-               AND lease_token = $3",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(lease_token)
-        .bind(&truncated)
-        .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
-        .execute(tx.conn())
-        .await?;
-        tx.commit().await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Insert one bounded batch of historical imported events for an active,
-    /// warmed channel import job inside a single admitted transaction fenced
-    /// on `lease_token` and durable NIP-FI disconnect records.
-    pub async fn insert_imported_events_batch(
-        &self,
-        scope: Scope,
-        job_id: Uuid,
-        lease_token: Uuid,
-        channel_id: Uuid,
-        nip_fi_modes: &[NipFiDisconnectMode],
-        items: &[ImportedEventItem],
-    ) -> Result<usize> {
-        let community_id = scope.community_key()?;
-        let mut tx = self
-            .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
-            .await?;
-        let inserted = insert_imported_events_batch_tx(
-            &mut tx,
-            job_id,
-            lease_token,
-            channel_id,
-            nip_fi_modes,
-            items,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(inserted)
-    }
-
-    /// Find the earliest non-deleted message timestamp (`created_at`, Unix seconds)
-    /// currently stored in `channel_id`, used as a suggested cutoff when opting
-    /// an existing channel into historical import.
+    /// Find the earliest non-deleted `kind:9` message timestamp (`created_at`,
+    /// Unix seconds) currently stored in `channel_id`.
     pub async fn earliest_channel_message_ts(
         &self,
         scope: Scope,
@@ -1278,44 +1211,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_target_status_round_trip() {
-        assert_eq!(
-            ImportSourceType::parse(ImportSourceType::Slack.as_str()).unwrap(),
-            ImportSourceType::Slack
-        );
-        assert!(ImportSourceType::parse("unknown").is_err());
-
-        for mode in [ImportTargetMode::Existing, ImportTargetMode::New] {
-            assert_eq!(ImportTargetMode::parse(mode.as_str()).unwrap(), mode);
-        }
-        assert!(ImportTargetMode::parse("other").is_err());
-
+    fn session_status_round_trip() {
         for status in [
-            ChannelImportStatus::Queued,
-            ChannelImportStatus::Running,
-            ChannelImportStatus::Completed,
-            ChannelImportStatus::Failed,
+            ImportSessionStatus::WarmingUp,
+            ImportSessionStatus::Active,
+            ImportSessionStatus::Completed,
+            ImportSessionStatus::Aborted,
         ] {
-            assert_eq!(ChannelImportStatus::parse(status.as_str()).unwrap(), status);
+            assert_eq!(ImportSessionStatus::parse(status.as_str()).unwrap(), status);
         }
-        assert!(ChannelImportStatus::parse("cancelled").is_err());
+        assert!(ImportSessionStatus::parse("running").is_err());
     }
 
     #[test]
-    fn warmup_and_pin_exceed_accepted_proof_age() {
+    fn warmup_pin_and_idle_invariants_hold() {
         let staleness_secs = crate::replica_fence::FENCE_STALENESS.as_secs() as i64;
         let max_proof_age_secs = crate::replica_fence::MAX_ACCEPTED_PROOF_AGE.as_secs() as i64;
-        assert!(
-            max_proof_age_secs > staleness_secs,
-            "max accepted proof age ({max_proof_age_secs}s) must exceed replica fence staleness ({staleness_secs}s)"
-        );
-        assert!(
-            IMPORT_WARMUP_SECS > max_proof_age_secs,
-            "warmup ({IMPORT_WARMUP_SECS}s) must exceed max accepted proof age ({max_proof_age_secs}s)"
-        );
-        assert!(
-            IMPORT_POST_COMMIT_PIN_SECS > max_proof_age_secs,
-            "post-commit pin ({IMPORT_POST_COMMIT_PIN_SECS}s) must exceed max accepted proof age ({max_proof_age_secs}s)"
-        );
+        assert!(max_proof_age_secs > staleness_secs);
+        assert!(IMPORT_WARMUP_SECS > max_proof_age_secs);
+        assert!(IMPORT_POST_COMMIT_PIN_SECS > max_proof_age_secs);
+        let idle_secs = std::hint::black_box(IMPORT_SESSION_IDLE_SECS);
+        assert!(idle_secs > IMPORT_WARMUP_SECS);
     }
 }

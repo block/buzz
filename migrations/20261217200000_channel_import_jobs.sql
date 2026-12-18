@@ -1,51 +1,45 @@
 SET LOCAL lock_timeout = '5s';
 
--- Opt-in per-channel historical import jobs backed by pre-staged object-storage exports.
+-- Opt-in per-channel historical import sessions for bounded, resumable bulk ingestion.
 CREATE TABLE channel_import_jobs (
     community_id UUID NOT NULL,
     id UUID NOT NULL,
-    source_type TEXT NOT NULL CHECK (source_type IN ('slack')),
+    channel_id UUID NOT NULL,
+    source_namespace TEXT NOT NULL CHECK (length(source_namespace) BETWEEN 1 AND 128),
     source_channel_id TEXT NOT NULL CHECK (length(source_channel_id) BETWEEN 1 AND 128),
     source_channel_name TEXT NOT NULL CHECK (length(source_channel_name) BETWEEN 1 AND 256),
-    target_mode TEXT NOT NULL CHECK (target_mode IN ('existing', 'new')),
-    target_channel_id UUID,
-    target_channel_name TEXT NOT NULL CHECK (length(target_channel_name) BETWEEN 1 AND 256),
-    cutoff_before_ts BIGINT,
     requester_pubkey BYTEA NOT NULL CHECK (length(requester_pubkey) = 32),
-    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed')),
-    lease_token UUID,
-    lease_expires_at TIMESTAMPTZ,
-    attribution_map JSONB,
-    nip_fi_issuer TEXT,
-    nip_fi_owner BYTEA CHECK (nip_fi_owner IS NULL OR length(nip_fi_owner) = 32),
-    nip_fi_iat_secs BIGINT,
-    nip_fi_iat_nanos INTEGER,
-    nip_fi_admitted_at_secs BIGINT,
-    nip_fi_admitted_at_nanos INTEGER,
-    warm_until TIMESTAMPTZ,
+    status TEXT NOT NULL DEFAULT 'warming_up'
+        CHECK (status IN ('warming_up', 'active', 'completed', 'aborted')),
+    session_expires_at TIMESTAMPTZ,
+    warm_until TIMESTAMPTZ NOT NULL,
     writer_pinned_until TIMESTAMPTZ,
+    last_batch_seq BIGINT NOT NULL DEFAULT 0 CHECK (last_batch_seq >= 0),
+    last_batch_digest BYTEA CHECK (last_batch_digest IS NULL OR length(last_batch_digest) = 32),
     total_messages INTEGER NOT NULL DEFAULT 0 CHECK (total_messages >= 0),
     imported_messages INTEGER NOT NULL DEFAULT 0 CHECK (imported_messages >= 0),
     imported_threads INTEGER NOT NULL DEFAULT 0 CHECK (imported_threads >= 0),
-    error_message TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    started_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, id)
 );
 
-CREATE UNIQUE INDEX idx_channel_import_jobs_active_source
-    ON channel_import_jobs (community_id, source_type, source_channel_id)
-    WHERE status IN ('queued', 'running', 'completed');
-
-CREATE INDEX idx_channel_import_jobs_queued
-    ON channel_import_jobs (created_at ASC, id ASC)
-    WHERE status = 'queued';
-
-CREATE INDEX idx_channel_import_jobs_running_lease
-    ON channel_import_jobs (lease_expires_at)
-    WHERE status = 'running';
+CREATE UNIQUE INDEX idx_channel_import_jobs_active_channel
+    ON channel_import_jobs (community_id, channel_id)
+    WHERE status IN ('warming_up', 'active');
 
 CREATE INDEX idx_channel_import_jobs_writer_pin
-    ON channel_import_jobs (community_id, target_channel_id)
-    WHERE status = 'running' OR writer_pinned_until IS NOT NULL;
+    ON channel_import_jobs (community_id, channel_id)
+    WHERE status IN ('warming_up', 'active') OR writer_pinned_until IS NOT NULL;
+
+-- Source-message to Nostr event-ID mapping for cross-batch thread resolution and
+-- idempotent retries within an import session.
+CREATE TABLE channel_import_event_map (
+    community_id UUID NOT NULL,
+    job_id UUID NOT NULL,
+    source_message_id TEXT NOT NULL CHECK (length(source_message_id) BETWEEN 1 AND 256),
+    event_id BYTEA NOT NULL CHECK (length(event_id) = 32),
+    event_created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (community_id, job_id, source_message_id)
+);
