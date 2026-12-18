@@ -7,6 +7,17 @@ use nostr::Filter;
 use crate::channel::LEGACY_CHANNEL_TYPES;
 use crate::event::StoredEvent;
 
+fn is_owner_attribution_p_tag(tag: &nostr::Tag) -> bool {
+    matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
+}
+
+fn has_workflow_marker(event: &nostr::Event) -> bool {
+    event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
+}
+
 /// Whether `tag` attributes a workflow message to its owner instead of
 /// mentioning them: `["p", <owner>, "", "owner"]` on an event marked
 /// `["buzz:workflow", "true"]`. The relay names the owner that way so clients
@@ -16,11 +27,7 @@ use crate::event::StoredEvent;
 /// other `p` tags with a fourth field, such as NIP-29 roster roles. An author
 /// who marks a tag only withholds a mention they could have left out.
 pub fn is_workflow_owner_attribution(event: &nostr::Event, tag: &nostr::Tag) -> bool {
-    matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
-        && event
-            .tags
-            .iter()
-            .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
+    is_owner_attribution_p_tag(tag) && has_workflow_marker(event)
 }
 
 /// Returns `true` if the event matches any of the provided NIP-01 filters.
@@ -137,13 +144,14 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
         }
     }
 
-    // NIP-01 allows prefix matching on event IDs.
+    // nostr::Filter::ids stores full 32-byte EventIds in a BTreeSet.
     if let Some(ids) = &f.ids {
-        let event_id_hex = ev.event.id.to_hex();
-        if !ids.iter().any(|id| event_id_hex.starts_with(&id.to_hex())) {
+        if !ids.contains(&ev.event.id) {
             return false;
         }
     }
+
+    let mut workflow_marked: Option<bool> = None;
 
     for (tag_key, tag_values) in f.generic_tags.iter() {
         let tag_key_str = tag_key.as_str();
@@ -154,47 +162,56 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
         if tag_values.is_empty() {
             return false;
         }
+
+        let is_p = tag_key_str == "p";
+        let is_h = tag_key_str == "h";
+        let mut saw_h_tag = false;
+        let mut has_match = false;
+
         // Walk the event's few tags once and look each value up in the
         // filter's set: a live subscription can name thousands of channels.
         // Compare the raw tag name: `tag_key` is a single letter, which
         // `Tag::kind()` round-trips unchanged, and formatting it per tag
         // costs more than the lookup.
-        let has_match = ev
-            .event
-            .tags
-            .iter()
-            .filter(|t| {
-                t.as_slice().first().map(String::as_str) == Some(tag_key_str)
-                    && !is_workflow_owner_attribution(&ev.event, t)
-            })
-            .filter_map(|t| t.content())
-            .any(|event_val| tag_values.contains(event_val));
+        for t in ev.event.tags.iter() {
+            if t.as_slice().first().map(String::as_str) != Some(tag_key_str) {
+                continue;
+            }
+            if is_h {
+                saw_h_tag = true;
+            }
+            if is_p && is_owner_attribution_p_tag(t) {
+                let marked = *workflow_marked.get_or_insert_with(|| has_workflow_marker(&ev.event));
+                if marked {
+                    continue;
+                }
+            }
+            if let Some(event_val) = t.content() {
+                if tag_values.contains(event_val) {
+                    has_match = true;
+                    break;
+                }
+            }
+        }
+
         // Fallback for #h (channel) filters: some events (reactions kind:7,
         // deletions kind:5) derive their channel from the target event and
         // don't carry an h-tag themselves. Use StoredEvent.channel_id as a
         // fallback ONLY when the event has no h-tags at all — if the event
         // has explicit h-tags, those are authoritative and must match.
-        if !has_match && tag_key_str == "h" {
-            let event_has_h_tags = ev
-                .event
-                .tags
-                .iter()
-                .any(|t| t.as_slice().first().map(String::as_str) == Some("h"));
-            if !event_has_h_tags {
-                if let Some(ch_id) = ev.channel_id {
-                    let ch_str = ch_id.to_string();
-                    if !tag_values.contains(&ch_str) {
-                        return false;
-                    }
-                } else {
+        if !has_match {
+            if is_h && !saw_h_tag {
+                let Some(ch_id) = ev.channel_id else {
+                    return false;
+                };
+                let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+                let ch_str: &str = ch_id.hyphenated().encode_lower(&mut uuid_buf);
+                if !tag_values.contains(ch_str) {
                     return false;
                 }
             } else {
-                // Event has h-tags but none matched — strict rejection.
                 return false;
             }
-        } else if !has_match {
-            return false;
         }
     }
 
@@ -578,5 +595,55 @@ mod tests {
             !reader_authorized_for_event(&metric, &agent_keys.public_key().to_hex()),
             "the authoring agent must NOT be authorized to read its own metric event (owner-only)"
         );
+    }
+
+    #[test]
+    fn valueless_h_tag_blocks_channel_id_fallback() {
+        let keys = Keys::generate();
+        let channel_id = uuid::Uuid::from_u128(10_000);
+        let h_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
+        let filter = Filter::new()
+            .kind(Kind::Custom(9))
+            .custom_tags(h_tag, [channel_id.to_string()]);
+
+        let ev_no_h = EventBuilder::new(Kind::Custom(9), "no-h")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let stored_no_h =
+            StoredEvent::with_received_at(ev_no_h, Utc::now(), Some(channel_id), true);
+        assert!(
+            filters_match(std::slice::from_ref(&filter), &stored_no_h),
+            "event without an h tag must fall back to StoredEvent.channel_id"
+        );
+
+        let ev_valueless_h = EventBuilder::new(Kind::Custom(9), "empty-h")
+            .tags([Tag::parse(["h"]).unwrap()])
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let stored_valueless_h =
+            StoredEvent::with_received_at(ev_valueless_h, Utc::now(), Some(channel_id), true);
+        assert!(
+            !filters_match(std::slice::from_ref(&filter), &stored_valueless_h),
+            "present but valueless h tag counts as explicit h tag and must not fall back"
+        );
+    }
+
+    #[test]
+    fn ids_filter_table() {
+        let ev = make_stored_event(Kind::TextNote, None);
+        let zero = nostr::EventId::all_zeros();
+        let ones = nostr::EventId::from_byte_array([0xff; 32]);
+        let cases: [(Filter, bool); 4] = [
+            (Filter::new().ids([zero, ev.event.id, ones]), true),
+            (Filter::new().ids([ev.event.id]), true),
+            (Filter::new().ids([zero, ones]), false),
+            (
+                serde_json::from_value(serde_json::json!({ "ids": [] })).unwrap(),
+                false,
+            ),
+        ];
+        for (filter, expected) in cases {
+            assert_eq!(filters_match(&[filter], &ev), expected);
+        }
     }
 }
