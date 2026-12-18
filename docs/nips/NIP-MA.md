@@ -241,16 +241,22 @@ kind:39002 lists and kind:9023 decisions. It MUST also let it read that
 channel's pending requests (kinds 9000, 9001, 9021 and 9022), the
 kind:9023 decisions it signed there, its kind:39000 and its kind:39002
 (unless its own current list names it a `writer`), in open and private
-channels alike, whether or not the key is in the community. The
-authority needs the kind:39000 for the `t`, `P` and `community` it signs into
-a list, and it can read back the list it published. The grant follows the
-channel's current authority: a handoff or upgrade moves it to the next key
-and ends it for the outgoing one. It covers only that channel and those
-kinds. It gives no other community access, and the authority reads more of
-the channel only if its own list makes it a member. A community ban wins: if
-the community has banned the authority's key, the relay gives it none of this
-access. Its list, already published, stays in force, but it can't publish or
-read through the relay until it is unbanned.
+channels alike, whether or not the key is in the community. When the
+channel's current authority reads those request kinds in that channel, the
+relay returns only pending requests, even if the authority is also a member
+and including when it fetches a request by id. A decided or withdrawn
+request is not returned to it unless the authority wrote that request
+itself. A request already delivered on a live subscription is not retracted
+when it is later decided. The authority needs the kind:39000 for the `t`,
+`P` and `community` it signs into a list, and it can read back the list it
+published. The grant follows the channel's current authority: a handoff or
+upgrade moves it to the next key and ends it for the outgoing one. It covers
+only that channel and those kinds. It gives no other community access, and
+the authority reads more of the channel only if its own list makes it a
+member. A community ban wins: if the community has banned the authority's
+key, the relay gives it none of this access. Its list, already published,
+stays in force, but it can't publish or read through the relay until it is
+unbanned.
 
 ### Who can read the list
 
