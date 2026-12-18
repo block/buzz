@@ -26,8 +26,8 @@ of its NIP-11 document and adds a `live_mentions` object:
 }
 ```
 
-A relay that also lists `buzz-mentionable-groups` (Buzz's NOSTR.md,
-"Mentionable groups") adds `reader_groups` to the descriptor, the opt-in for
+A relay that also lists `buzz-mentionable-groups` (mentionable groups: a
+message that carries `["g", "<group id>"]` notifies the group's members) adds `reader_groups` to the descriptor, the opt-in for
 reading the mentions of the reader's groups (see "Mentions through your
 groups"):
 
@@ -108,8 +108,8 @@ once for each.
 ## Mentions through your groups
 
 A person can be mentioned through a group they are in: a message carries
-`["g", "<group id>"]` and notifies the group's members (Buzz's NOSTR.md,
-"Mentionable groups"). A client reads those mentions with the same filter
+`["g", "<group id>"]` and notifies the group's members (the
+`buzz-mentionable-groups` extension). A client reads those mentions with the same filter
 and a second `#t` value, `buzz:mentions-groups`, beside `buzz:mentions`. It
 asks for "mentions of me", and the relay resolves the groups; the client
 neither tracks which groups it is in nor subscribes per group.
@@ -122,8 +122,12 @@ The filter is the one above, with these differences:
 - `kinds` may be the union of the descriptor's `kinds` and
   `reader_groups.kinds`. Each side reads only its own kinds: the `#p` side the
   descriptor's `kinds`, the group side `reader_groups.kinds`.
-- The relay must have group mentions on. A relay that has this extension with
-  them off answers the second marker with `"unsupported: ..."`.
+- The relay must have group mentions on, which it states by listing
+  `buzz-mentionable-groups` and `reader_groups` in its descriptor. With them
+  off, `buzz:mentions-groups` is not a marker: it is an ordinary `#t` value, a
+  filter that carries it alone is an ordinary read, and the pair is the
+  `buzz:mentions` filter above with one more `#t` constraint, exactly as on a
+  relay without group mentions.
 - A connection whose token is limited to some channels is refused with
   `"restricted: ..."`: which groups the token's owner is in is not for a
   channel-scoped credential to learn.
@@ -139,8 +143,10 @@ group the reader is a member of now. A group counts whether or not it is
 mentionable now, so mentions already received stay when `mentionable` is
 turned off. Nothing is written per member when a message is sent. History can
 include events stored before a group became mentionable, or while group
-mentions were off, that carry a `g` for it: such a tag was never checked, but
-every event still comes from a channel the reader can read.
+mentions were off, that carry a `g` for it; every event still comes from a
+channel the reader can read. A message does not mention its own author: the
+reader's own messages are not part of the group side, however many groups they
+share with it.
 
 History reads both sides as one page, ordered `created_at` descending then
 `id` ascending and cut at the limit, with each event once, so paging with
@@ -158,6 +164,11 @@ invalidation). So a leave stops delivery at the next event, and the
 subscription stays open: nothing is closed when a group is left. A group
 joined while subscribed delivers from the next cache refresh, which a client's
 periodic read of history (below) also covers.
+
+Membership is read the same way for history, so leaving a group takes its
+earlier group mentions out of history too (after that cache delay), while the
+mentions that `p`-tag the reader stay. A client that keeps what it has already
+received, and reads history only to catch up, does not lose them.
 
 `POST /query` honors the same marker pair, as a history read only, with the
 same validation and the same page. A client uses it for the periodic read
