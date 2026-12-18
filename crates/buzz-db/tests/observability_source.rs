@@ -1789,6 +1789,7 @@ fn events_insert_tails(source: &str) -> Vec<String> {
 fn runs_event_follow_ups(function_source: &str) -> bool {
     let code = mask_comments_and_literals(function_source);
     code.contains("event_follow_up::after_admitted_insert(")
+        || code.contains("event_follow_up::after_admitted_import_insert(")
         || (code.contains("event_follow_up::enqueue_push_match(")
             && code.contains("search_outbox::enqueue_in_transaction(")
             && code.contains(".record_channel_event("))
@@ -2940,7 +2941,9 @@ fn file_event_floor_policy_violations(path: &std::path::Path, source: &str) -> V
 
 fn enforces_event_created_at_floor(function: &str) -> bool {
     let masked = mask_comments_and_literals(function);
-    if masked.contains("replica_fence::guard_event_created_at_floor(") {
+    if masked.contains("replica_fence::guard_event_created_at_floor(")
+        || masked.contains("replica_fence::guard_event_created_at_floor_for_channel_import(")
+    {
         return true;
     }
     masked.contains("replica_fence::check_event_created_at_floor(")
