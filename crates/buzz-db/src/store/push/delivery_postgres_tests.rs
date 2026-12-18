@@ -95,13 +95,25 @@ async fn discovery_preserves_claim_eligibility_and_recovers_expired_workers() {
             .pop()
             .unwrap();
             assert_eq!(wake.id, id);
+            // The recovered worker has claimed the wake but has not dispatched it.
+            let due = Utc::now() - chrono::Duration::seconds(1);
+            assert!(!retry_wake(
+                &pool,
+                community,
+                id,
+                wake.claim_id,
+                due,
+                WakeRetry::Transport
+            )
+            .await
+            .unwrap());
             assert!(retry_wake(
                 &pool,
                 community,
                 id,
                 wake.claim_id,
-                Utc::now() - chrono::Duration::seconds(1),
-                WakeRetry::Transport
+                due,
+                WakeRetry::Deferred
             )
             .await
             .unwrap());

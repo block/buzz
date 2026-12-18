@@ -606,10 +606,14 @@ It locks the wake and checks access, event, lease and claim again before
 recording dispatch in the same transaction as the serving lease. It commits
 before contacting the gateway.
 
-Temporary access errors defer delivery until recovery or wake expiry.
-Eight expired worker claims retire a wake. Only retryable gateway failures
-spend the transport retry budget. Dispatch increments the attempt count
-that older workers use to recognize a possible replay after a lost
+On upgraded workers, temporary access errors defer delivery until recovery
+or wake expiry. Eight expired worker claims retire a wake. Upgraded workers
+exclude interrupted dispatches from the gateway retry count. Older workers
+count every claim and record access deferrals and gateway retries identically.
+During a mixed deployment those older claims still spend the retry budget.
+Upgraded workers check the limit only after a retryable result, so old
+access deferrals cannot prevent a first send. Each dispatch increments
+the attempt count that older workers use to recognize a replay after a lost
 acknowledgement. A terminal replay retires the wake without proving provider
 acceptance.
 A queued wake is tied to its lease generation. Renewal invalidates a wake

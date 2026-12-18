@@ -1243,11 +1243,11 @@ async fn gateway_not_found_only_counts_as_a_replay_after_recovery() {
             assert_eq!(wake.attempt, 1);
             // A rolling downgrade reads only attempts + 1. A recovered
             // dispatch skips the first-attempt histogram and accepts replay 404.
-            let (legacy_attempt, failures): (i32, Option<i32>) = sqlx::query_as(
-                "SELECT attempts+1, gateway_failures FROM push_wake_outbox WHERE community_id=$1 AND id=$2",
+            let (legacy_attempt, unconfirmed): (i32, i32) = sqlx::query_as(
+                "SELECT attempts+1, unconfirmed_dispatches FROM push_wake_outbox WHERE community_id=$1 AND id=$2",
             ).bind(community).bind(id).fetch_one(state.db.pool()).await.unwrap();
             assert_eq!(legacy_attempt, if recover { 2 } else { 1 });
-            assert_eq!(failures, recover.then_some(0));
+            assert_eq!(unconfirmed, i32::from(recover));
         }
         let id = wake.id;
         deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
@@ -1444,6 +1444,7 @@ async fn revocation_during_dispatch_wait_prevents_transport() {
             .fetch_one(&mut *lock)
             .await
             .unwrap();
+    let wake_id = wake.id;
     let revoke = async {
         loop {
             if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).fetch_one(pool).await.unwrap(){break;}
@@ -1477,6 +1478,14 @@ async fn revocation_during_dispatch_wait_prevents_transport() {
     .unwrap();
     server.abort();
     assert!(rx.try_recv().is_err(), "transport used the revoked grant");
+    let status: String =
+        sqlx::query_scalar("SELECT state FROM push_wake_outbox WHERE community_id=$1 AND id=$2")
+            .bind(room.community.as_uuid())
+            .bind(wake_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
 }
 
 #[tokio::test]
@@ -1548,4 +1557,141 @@ async fn blocked_delivery_batch(opted_in: usize, connections: u32) {
         result.is_ok() && elapsed < Duration::from_secs(2),
         "{opted_in} optional reads before legacy took {elapsed:?}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn mixed_workers_count_one_legacy_retry() {
+    mixed_worker_retries(6, 1, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn mixed_workers_count_six_legacy_retries() {
+    mixed_worker_retries(1, 6, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn mixed_workers_preserve_backoff_after_legacy_retry() {
+    mixed_worker_retries(1, 1, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn legacy_access_deferrals_still_allow_a_first_send() {
+    mixed_worker_retries(0, 0, MAX_ATTEMPTS - 1).await;
+}
+
+async fn mixed_worker_retries(new_first: i32, old_count: i32, deferred: i32) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let room = Room::with_lease_capability(false).await;
+    let mut state = (*room.state).clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Arc::make_mut(&mut state.config);
+    config.push_v1_mutes_enabled = false;
+    config.push_skip_agents_only_enabled = false;
+    config.push_lease_v2_advertised = false;
+    let url = format!("http://{}/deliver", listener.local_addr().unwrap())
+        .parse::<url::Url>()
+        .unwrap();
+    config.push_gateway_delivery_url = Some(url.clone());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let app = axum::Router::new().route(
+        "/deliver",
+        axum::routing::post(move || async move {
+            counter.fetch_add(1, Ordering::Relaxed);
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let event = room.message(room.open, None, false);
+    room.ingest(event.clone()).await;
+    let initial = room.queued_wake(&event, room.open);
+    room.insert_claim(&initial).await;
+    let pool = state.db.pool();
+    let tenant = room.community.as_uuid();
+    let id = initial.id;
+    let claim = || {
+        buzz_db::push::claim_due_wakes(pool, room.community, 1, Utc::now() + TimeDelta::minutes(1))
+    };
+    if deferred > 0 {
+        // An old access deferral left exactly the same row as an old 503.
+        sqlx::query(
+            "UPDATE push_wake_outbox SET state='pending', attempts=$3, claim_id=NULL,
+            lease_until=NULL, next_attempt_at=now() WHERE community_id=$1 AND id=$2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(deferred)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    for n in deferred + 1..=MAX_ATTEMPTS {
+        let start = Utc::now();
+        if n > new_first && n <= new_first + old_count {
+            // Legacy worker's claim and retry mutations for the only due row.
+            let token = Uuid::new_v4();
+            let attempt:i32 = sqlx::query_scalar("UPDATE push_wake_outbox SET state='sending', claim_id=$3,
+                lease_until=now()+interval '1 minute', attempts=attempts+1
+                WHERE community_id=$1 AND id=$2 AND state='pending' AND next_attempt_at<=now() RETURNING attempts")
+                .bind(tenant).bind(id).bind(token).fetch_one(pool).await.unwrap();
+            assert_eq!(attempt, n);
+            let body = delivery_body(&initial.endpoint_grant, id, initial.expires_at).unwrap();
+            let auth = nip98_header(&state.relay_keypair, url.as_str(), &body).unwrap();
+            assert_eq!(
+                send_gateway_request(&http, &url, body, auth)
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
+            sqlx::query("UPDATE push_wake_outbox SET state='pending', next_attempt_at=$4, claim_id=NULL, lease_until=NULL
+                WHERE community_id=$1 AND id=$2 AND claim_id=$3 AND state='sending'")
+                .bind(tenant).bind(id).bind(token).bind(Utc::now()+TimeDelta::seconds(2_i64 << (attempt-1)))
+                .execute(pool).await.unwrap();
+        } else {
+            let wake = if n == 1 {
+                initial.clone()
+            } else {
+                claim().await.unwrap().pop().unwrap()
+            };
+            deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
+        }
+        let (status, due): (String, chrono::DateTime<Utc>) = sqlx::query_as(
+            "SELECT state,next_attempt_at FROM push_wake_outbox WHERE community_id=$1 AND id=$2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), (n - deferred) as usize);
+        if n == MAX_ATTEMPTS {
+            assert_eq!(
+                status, "failed",
+                "the eighth counted attempt must exhaust the wake"
+            );
+        } else {
+            assert_eq!(status, "pending");
+            let delay = TimeDelta::seconds(2_i64 << (n - 1));
+            assert!(
+                (start + delay..=Utc::now() + delay).contains(&due),
+                "wrong backoff after request {n}"
+            );
+        }
+        sqlx::query(
+            "UPDATE push_wake_outbox SET next_attempt_at=now() WHERE community_id=$1 AND id=$2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    assert!(claim().await.unwrap().is_empty());
+    server.abort();
 }

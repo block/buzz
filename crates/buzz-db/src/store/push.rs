@@ -1300,7 +1300,7 @@ pub async fn claim_due_wakes(
         RETURNING o.community_id, o.id AS wake_id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
                   l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-                  o.attempts, o.gateway_failures, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
+                  o.attempts - o.unconfirmed_dispatches AS failures, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
         )
         SELECT * FROM claimed WHERE claim_id IS NOT NULL
         "#,
@@ -1380,7 +1380,7 @@ async fn check_wake(
         SELECT o.community_id, o.id AS wake_id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
                l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-               o.attempts, o.gateway_failures, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware,
+               o.attempts - o.unconfirmed_dispatches AS failures, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware,
                COALESCE(o.lease_until >= now(), false) AS claim_live {projection}
         FROM push_wake_outbox o
         JOIN push_leases l
@@ -1525,12 +1525,13 @@ pub(crate) async fn begin_push_dispatch(
         return Ok(None);
     }
     // Older workers use attempts to distinguish a replay from a first
-    // request. Only gateway_failures spends the transport retry budget.
+    // request. Discount a new dispatch until its retry is confirmed. An
+    // older worker increments attempts alone, so its retries still count.
     // scope-lint: manual: $1 scopes the outbox, lease, event and channel joins.
     let sql = format!(
         r#"
             UPDATE push_wake_outbox o
-               SET dispatch_claim = $3, gateway_failures=COALESCE(o.gateway_failures, o.attempts),
+               SET dispatch_claim = $3, unconfirmed_dispatches=o.unconfirmed_dispatches+1,
                    attempts=o.attempts+1
               FROM push_leases l, events e
              WHERE o.community_id=$1 AND o.id=$2 AND o.claim_id=$3 AND o.state='sending'
@@ -1624,9 +1625,9 @@ pub async fn retry_wake(
     .await?;
     let result = sqlx::query(
         "UPDATE push_wake_outbox \
-         SET state = 'pending', gateway_failures = COALESCE(gateway_failures, attempts) + $5, \
+         SET state = 'pending', unconfirmed_dispatches = unconfirmed_dispatches - $5, \
              next_attempt_at = $4, claim_id = NULL, lease_until = NULL \
-         WHERE community_id = $1 AND id = $2 AND claim_id = $3 AND state = 'sending'",
+         WHERE community_id = $1 AND id = $2 AND claim_id = $3 AND state = 'sending' AND ($5 = 0 OR dispatch_claim = $3)",
     )
     .bind(community.as_uuid())
     .bind(id)
@@ -1746,10 +1747,7 @@ fn row_to_claimed_wake(row: &sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         class: row.try_get("class")?,
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
-        attempt: row
-            .try_get::<Option<i32>, _>("gateway_failures")?
-            .unwrap_or(row.try_get("attempts")?)
-            + 1,
+        attempt: row.try_get::<i32, _>("failures")? + 1,
         source: None,
         skip_aware: row.try_get("skip_aware")?,
     })
@@ -2972,6 +2970,10 @@ mod postgres_tests {
             .fetch_one(&pool)
             .await
             .expect("read database clock");
+        // A transport result must belong to this exact dispatch.
+        sqlx::query("UPDATE push_wake_outbox SET dispatch_claim=claim_id, attempts=attempts+1,
+            unconfirmed_dispatches=unconfirmed_dispatches+1 WHERE community_id=$1 AND id=$2 AND claim_id=$3")
+            .bind(community.as_uuid()).bind(retry_id).bind(first.claim_id).execute(&pool).await.unwrap();
         assert!(retry_wake(
             &pool,
             community,
