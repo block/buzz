@@ -1454,12 +1454,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("User mentions index worker not started (BUZZ_USER_MENTIONS_INDEX is off)");
     }
 
-    if let Some(handle) =
-        buzz_relay::channel_import::worker::spawn(Arc::clone(&state), outbox_shutdown.clone())
-    {
-        outbox_workers.push(("channel import worker", handle));
-    }
-
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
         &state,

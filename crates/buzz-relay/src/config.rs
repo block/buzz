@@ -116,65 +116,23 @@ impl std::fmt::Debug for KlipyConfig {
 ///
 /// Static credentials stay private and are redacted in [`Debug`] output; leave
 /// both unset to resolve credentials via the default AWS chain (IRSA/IAM role).
-#[derive(Clone)]
+/// Configuration for the opt-in `/buzz/v1/imports` historical channel import API.
+#[derive(Debug, Clone, Default)]
 pub struct ChannelImportConfig {
-    /// S3 bucket containing per-community archives under `{s3_prefix}/{community_id}/`.
-    pub s3_bucket: String,
-    /// Optional key prefix inside `s3_bucket`; each community lives under `{s3_prefix}/{community_id}/`.
-    pub s3_prefix: String,
-    /// Optional custom S3 endpoint URL (e.g. MinIO/LocalStack).
-    pub s3_endpoint: Option<String>,
-    /// AWS region for `s3_bucket`.
-    pub s3_region: String,
-    /// Whether to use path-style S3 addressing.
-    pub s3_path_style: bool,
-    s3_access_key: Option<String>,
-    s3_secret_key: Option<String>,
+    /// Whether `/buzz/v1/imports` routes and NIP-11 advertisement are enabled.
+    pub enabled: bool,
+    /// Lowercase 64-char hex pubkeys explicitly authorized by the operator to
+    /// push imports across channels and supply verified `trusted_actor_pubkey`
+    /// attribution bindings.
+    pub operator_pubkeys: Vec<String>,
 }
 
 impl ChannelImportConfig {
-    /// Return the static S3 access key if configured.
-    pub(crate) fn s3_access_key(&self) -> Option<&str> {
-        self.s3_access_key.as_deref()
-    }
-
-    /// Return the static S3 secret key if configured.
-    pub(crate) fn s3_secret_key(&self) -> Option<&str> {
-        self.s3_secret_key.as_deref()
-    }
-
-    /// Construct a test-only configuration with static dummy credentials.
-    #[cfg(test)]
-    pub(crate) fn for_test(s3_bucket: &str, s3_prefix: &str) -> Self {
-        Self {
-            s3_bucket: s3_bucket.to_string(),
-            s3_prefix: s3_prefix.to_string(),
-            s3_endpoint: Some("http://127.0.0.1:9000".to_string()),
-            s3_region: "us-east-1".to_string(),
-            s3_path_style: true,
-            s3_access_key: Some("test-access-key".to_string()),
-            s3_secret_key: Some("test-secret-key".to_string()),
-        }
-    }
-}
-
-impl std::fmt::Debug for ChannelImportConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChannelImportConfig")
-            .field("s3_bucket", &self.s3_bucket)
-            .field("s3_prefix", &self.s3_prefix)
-            .field("s3_endpoint", &self.s3_endpoint)
-            .field("s3_region", &self.s3_region)
-            .field("s3_path_style", &self.s3_path_style)
-            .field(
-                "s3_access_key",
-                &self.s3_access_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "s3_secret_key",
-                &self.s3_secret_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
+    /// Whether `pubkey_hex` (lowercase 64-char hex) is an allowlisted import operator.
+    pub fn is_operator(&self, pubkey_hex: &str) -> bool {
+        self.operator_pubkeys
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(pubkey_hex))
     }
 }
 
@@ -453,9 +411,9 @@ pub struct Config {
     /// and its proxy routes return 404.
     pub klipy: Option<KlipyConfig>,
 
-    /// Optional S3 pre-staged archive config for opt-in channel history imports.
-    /// Unset disables the import worker and import API routes.
-    pub channel_import: Option<ChannelImportConfig>,
+    /// Optional configuration for the opt-in `/buzz/v1/imports` bulk historical
+    /// import API. Disabled by default.
+    pub channel_import: ChannelImportConfig,
 
     /// Media storage configuration (S3/MinIO).
     pub media: buzz_media::MediaConfig,
@@ -880,49 +838,13 @@ impl Config {
             .map(|api_key| KlipyConfig {
                 api_key: api_key.into_owned(),
             });
-        let channel_import = match env.get(&settings::CHANNEL_IMPORT_S3_BUCKET).map_err(get)? {
-            Some(bucket) => {
-                let s3_prefix = env
-                    .get(&settings::CHANNEL_IMPORT_S3_PREFIX)
-                    .map_err(get)?
-                    .map(|v| v.into_owned())
-                    .unwrap_or_default();
-                let s3_endpoint = env
-                    .get(&settings::CHANNEL_IMPORT_S3_ENDPOINT)
-                    .map_err(get)?
-                    .map(|v| v.into_owned());
-                let s3_region = env
-                    .get(&settings::CHANNEL_IMPORT_S3_REGION)
-                    .map_err(get)?
-                    .map(|v| v.into_owned())
-                    .unwrap_or_else(|| "us-east-1".to_string());
-                let s3_access_key = env
-                    .get(&settings::CHANNEL_IMPORT_S3_ACCESS_KEY)
-                    .map_err(get)?
-                    .map(|v| v.into_owned());
-                let s3_secret_key = env
-                    .get(&settings::CHANNEL_IMPORT_S3_SECRET_KEY)
-                    .map_err(get)?
-                    .map(|v| v.into_owned());
-                let s3_path_style = env
-                    .get(&settings::CHANNEL_IMPORT_S3_PATH_STYLE)
-                    .map_err(get)?;
-                if s3_access_key.is_some() != s3_secret_key.is_some() {
-                    return Err(ConfigError::InvalidValue(
-                        "BUZZ_CHANNEL_IMPORT_S3_ACCESS_KEY and BUZZ_CHANNEL_IMPORT_S3_SECRET_KEY must both be set or both unset".to_owned(),
-                    ));
-                }
-                Some(ChannelImportConfig {
-                    s3_bucket: bucket.into_owned(),
-                    s3_prefix,
-                    s3_endpoint,
-                    s3_region,
-                    s3_path_style,
-                    s3_access_key,
-                    s3_secret_key,
-                })
-            }
-            None => None,
+        let channel_import_enabled = env.get(&settings::CHANNEL_IMPORT_ENABLED).map_err(get)?;
+        let channel_import_operator_pubkeys = env
+            .get(&settings::CHANNEL_IMPORT_OPERATOR_PUBKEYS)
+            .map_err(get)?;
+        let channel_import = ChannelImportConfig {
+            enabled: channel_import_enabled,
+            operator_pubkeys: channel_import_operator_pubkeys,
         };
 
         let relay_owner_pubkey = env.get(&settings::RELAY_OWNER_PUBKEY).map_err(get)?;
