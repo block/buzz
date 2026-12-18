@@ -658,11 +658,31 @@ impl Db {
             _ => None,
         };
         let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
+        // A group DM made a channel since the marker changed its row's kind:
+        // the client drops the DM row and reads the channel row. Repeating
+        // that on a later read is harmless, so the skewed marker that catches
+        // a late commit costs nothing.
+        let converted = match since {
+            Some(since) => converted_since(&mut tx, community, &actor_bytes, since.at).await?,
+            None => Vec::new(),
+        };
         // A `since` read first finds what changed, then reads only those rows.
         let changed = match since {
             Some(since) => {
                 match changed(&mut tx, community, &actor_bytes, since, &query.kinds).await? {
-                    Some(changed) => Some(changed),
+                    Some(mut changed) => {
+                        if wants(0) {
+                            for channel in &converted {
+                                if !changed.channels.contains(channel) {
+                                    changed.channels.push(*channel);
+                                }
+                            }
+                        }
+                        if changed.channels.len() + changed.roots.len() > MAX_SINCE_ROWS {
+                            return Ok(reset());
+                        }
+                        Some(changed)
+                    }
                     None => return Ok(reset()),
                 }
             }
@@ -763,6 +783,10 @@ impl Db {
             // A conversation's removal is always reported: its threads go
             // with it.
             page.removed = removed(&mut tx, community, &actor_bytes, since.at).await?;
+            page.removed.extend(converted.iter().map(|channel| Removed {
+                kind: RowKind::Dm,
+                id: channel.to_string(),
+            }));
             if wants(1) {
                 page.removed.extend(
                     removed_threads(&mut tx, community, &actor_bytes, since, snapshot.now).await?,
@@ -1066,6 +1090,39 @@ async fn totals(
 /// thread and mention rows go with them: a client drops rows by channel. A
 /// member demoted to `writer` can no longer read the conversation, so it is
 /// reported as left; promotion back bumps `sync_modified_at` and lists it again.
+/// The person's conversations that stopped being DMs since `since`: their
+/// kind:9002 conversion (`["channel_type", "stream"]`) arrived after it. A
+/// conversion also moves the channel's `updated_at`, so only the person's
+/// channels edited since then look for one.
+async fn converted_since(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    since: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+    let converted = sqlx::query_scalar(
+        r#"SELECT c.id FROM channel_members cm
+            JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                AND cm.role::text <> 'writer'
+                AND c.deleted_at IS NULL AND c.channel_type::text <> 'dm'
+                AND c.updated_at >= $3
+                AND EXISTS (SELECT 1 FROM events e
+                    WHERE e.community_id = $1 AND e.channel_id = c.id
+                        AND e.created_at >= $3 AND e.kind = $4
+                        AND e.tags @> '[["channel_type", "stream"]]'::jsonb)
+            ORDER BY c.id LIMIT $5"#,
+    )
+    .bind(community.as_uuid())
+    .bind(actor.as_slice())
+    .bind(since)
+    .bind(buzz_core::kind::KIND_NIP29_EDIT_METADATA as i32)
+    .bind(MAX_SINCE_ROWS as i64 + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(converted)
+}
+
 async fn removed(
     conn: &mut PgConnection,
     community: CommunityId,

@@ -1098,6 +1098,9 @@ pub const MIN_CONVERTIBLE_DM_MEMBERS: usize = 3;
 /// The refusal of a conversion by someone who is not a person in the DM.
 const ONLY_PEOPLE_CONVERT: &str = "only a person in this DM can make it a channel";
 
+/// The refusal of a conversion of a channel that is not, or no longer, a DM.
+pub const NOT_A_DM: &str = "only a DM can become a channel";
+
 /// What [`convert_dm_in_transaction`] changed, for the caller's live effects.
 #[derive(Debug, Clone, Default)]
 pub struct DmConversion {
@@ -1118,7 +1121,9 @@ pub struct DmConversion {
 /// - it has at least [`MIN_CONVERTIBLE_DM_MEMBERS`] active members.
 ///
 /// Then `actor` becomes owner, every other person [`DM_CONVERSION_PEOPLE_ROLE`]
-/// (agents keep their role), no member has it hidden, and it gives up its DM
+/// (agents keep their role), only owners and admins add people (`admin_adds`,
+/// so an agent, which could never grow the DM, cannot bring anyone into its
+/// history), no member has it hidden, and it gives up its DM
 /// identity, so opening a DM with the same people starts a new one. Its
 /// visibility stays private. A channel never becomes a DM again.
 pub(crate) async fn convert_dm_in_transaction(
@@ -1128,7 +1133,14 @@ pub(crate) async fn convert_dm_in_transaction(
     actor: &[u8],
     relay_pubkey: &[u8],
 ) -> Result<DmConversion> {
-    let members = locked_dm_members(&mut *conn, community_id, channel_id, actor).await?;
+    // A channel that is no longer a DM was converted by someone else first: a
+    // refusal, not a retryable failure.
+    let members = locked_dm_members(&mut *conn, community_id, channel_id, actor)
+        .await
+        .map_err(|error| match error {
+            DbError::InvalidData(_) => DbError::AccessDenied(NOT_A_DM.to_string()),
+            error => error,
+        })?;
     if members.iter().any(|m| m.as_slice() == relay_pubkey) {
         return Err(DbError::AccessDenied(
             "this DM cannot be changed".to_string(),
@@ -1146,7 +1158,7 @@ pub(crate) async fn convert_dm_in_transaction(
     }
     sqlx::query(
         "UPDATE channels SET channel_type = 'stream', participant_hash = NULL, \
-             updated_at = NOW() \
+             admin_adds = TRUE, updated_at = NOW() \
          WHERE community_id = $1 AND id = $2 AND channel_type = 'dm'",
     )
     .bind(community_id.as_uuid())
@@ -1221,6 +1233,20 @@ pub async fn hide_dm(
     // visible (see [`lock_dm_for_unhide`]): it lands before or after it.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
+    // Checked again under the lock: a conversion (which takes it too) may
+    // have made the DM a channel since the caller's check, and a channel
+    // has no hidden state.
+    let is_dm: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channels \
+         WHERE community_id = $1 AND id = $2 AND channel_type = 'dm')",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if !is_dm {
+        return Err(DbError::InvalidData("channel is not a DM".to_string()));
+    }
     // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let result = sqlx::query(
         r#"

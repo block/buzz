@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
+use buzz_db::activity::{Query, Removed, RowKind, Select, DEFAULT_LIMIT};
 use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
@@ -117,6 +118,36 @@ async fn role_of(state: &AppState, tenant: &TenantContext, channel: Uuid, keys: 
         .expect("a member")
 }
 
+/// One read of `keys`'s activity list: the first page, or what changed since
+/// `marker`.
+async fn activity(
+    state: &AppState,
+    tenant: &TenantContext,
+    keys: &Keys,
+    marker: Option<buzz_db::activity::Marker>,
+) -> buzz_db::activity::Page {
+    let select = match marker {
+        Some(marker) => Select::Since(marker),
+        None => Select::Page {
+            before: None,
+            limit: DEFAULT_LIMIT,
+        },
+    };
+    state
+        .db
+        .activity(
+            tenant.community(),
+            &keys.public_key(),
+            state.config.buzz_v1_retention_seconds,
+            &Query {
+                kinds: RowKind::LIST.to_vec(),
+                select,
+            },
+        )
+        .await
+        .expect("activity")
+}
+
 /// Make `agent` an agent owned by `owner`.
 async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owner: &Keys) {
     let agent_bytes = agent.public_key().to_bytes();
@@ -136,19 +167,30 @@ async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owne
 }
 
 /// A person in a group DM makes it a private channel in place: same id,
-/// members and privacy; the converter owns it and the other people are
-/// admins; a member who had hidden it sees it again; its relay-signed
-/// metadata says `stream` and no longer `hidden`; and the same people now get
-/// a new DM. A resend is a duplicate, not a refusal.
-/// Mutations: skip the type change, the role update, the unhide or the
-/// identity release in `convert_dm_in_transaction` → RED.
+/// members and privacy; the converter owns it, the other people are admins
+/// and an agent keeps its role; only owners and admins add people, so the
+/// agent cannot bring anyone into the history; a member who had hidden it
+/// sees it again; its relay-signed metadata says `stream` and no longer
+/// `hidden`; a member's activity list swaps the DM row for a channel row; and
+/// the same people now get a new DM. A resend is a duplicate, not a refusal.
+/// Mutations: skip the type change, `admin_adds`, the role update, the
+/// agents' exception, the unhide or the identity release in
+/// `convert_dm_in_transaction`, or the conversion report in the activity
+/// `since` read → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_person_converts_a_group_dm_in_place() {
     let state = state().await;
     let tenant = community(&state, "dm-convert").await;
     let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let (agent, outsider) = (Keys::generate(), Keys::generate());
+    make_agent(&state, &tenant, &agent, &a).await;
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
+    // C's activity list, read before the conversion.
+    let marker = activity(&state, &tenant, &c, None)
+        .await
+        .marker
+        .expect("marker");
 
     // B hides the DM.
     let hide = sign(&b, 41012, &[vec!["h".into(), dm.to_string()]]);
@@ -180,6 +222,20 @@ async fn a_person_converts_a_group_dm_in_place() {
     assert_eq!(role_of(&state, &tenant, dm, &a).await, "owner");
     assert_eq!(role_of(&state, &tenant, dm, &b).await, "admin");
     assert_eq!(role_of(&state, &tenant, dm, &c).await, "admin");
+    assert_eq!(role_of(&state, &tenant, dm, &agent).await, "member");
+    assert!(channel.admin_adds, "only owners and admins add people");
+    let add = sign(
+        &agent,
+        9000,
+        &[
+            vec!["h".into(), dm.to_string()],
+            vec!["p".into(), hex(&outsider)],
+        ],
+    );
+    refused(
+        send(&state, &tenant, &agent, add).await,
+        "only owners and admins can add people",
+    );
     assert!(
         state
             .db
@@ -236,8 +292,27 @@ async fn a_person_converts_a_group_dm_in_place() {
         "the converter finds their conversion by author and channel"
     );
 
+    // C's list drops the DM row and lists the channel.
+    let page = activity(&state, &tenant, &c, Some(marker)).await;
+    assert!(!page.reset, "a conversion is reported, not a reset");
+    assert!(
+        page.removed.contains(&Removed {
+            kind: RowKind::Dm,
+            id: dm.to_string()
+        }),
+        "{:?}",
+        page.removed
+    );
+    assert!(
+        page.rows
+            .iter()
+            .any(|row| row.kind == RowKind::Channel && row.id == dm.to_string()),
+        "{:?}",
+        page.rows
+    );
+
     // The same people now get a new, empty DM.
-    let again = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let again = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
     assert_ne!(again, dm, "the channel is no longer these people's DM");
     assert_eq!(channel_type(&state, &tenant, again).await, "dm");
 
@@ -365,4 +440,59 @@ async fn conversion_fences_refuse() {
         "cannot be changed",
     );
     assert_eq!(channel_type(&state, &tenant, moderation.id).await, "dm");
+
+    let archived = open_dm(&state, &tenant, &b, &[&c, &outsider]).await;
+    sqlx::query("UPDATE channels SET archived_at = NOW() WHERE id = $1")
+        .bind(archived)
+        .execute(state.db.pool())
+        .await
+        .expect("archive");
+    refused(
+        send(
+            &state,
+            &tenant,
+            &b,
+            sign(&b, 9002, &conversion_tags(archived, "X")),
+        )
+        .await,
+        "archived",
+    );
+    assert_eq!(channel_type(&state, &tenant, archived).await, "dm");
+}
+
+/// Two people converting the same DM at once: one converts it, and the other
+/// gets a refusal (`invalid:`), not a retryable failure (`error:`).
+/// Mutation: let `locked_dm_members`'s "not a DM" through unmapped in
+/// `convert_dm_in_transaction` → RED whenever both reach the store.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_second_conversion_at_once_is_refused() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-race").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let by_b = sign(&b, 9002, &conversion_tags(dm, "From B"));
+    let by_c = sign(&c, 9002, &conversion_tags(dm, "From C"));
+    let (first, second) = tokio::join!(
+        send(&state, &tenant, &b, by_b),
+        send(&state, &tenant, &c, by_c)
+    );
+    let (won, lost) = match (&first, &second) {
+        (Ok(result), _) if result.accepted => (b, second),
+        (_, Ok(result)) if result.accepted => (c, first),
+        _ => {
+            let describe = |r: &Result<IngestResult, IngestError>| match r {
+                Ok(result) => result.message.clone(),
+                Err(error) => format!("{error:?}"),
+            };
+            panic!(
+                "neither conversion landed: {} / {}",
+                describe(&first),
+                describe(&second)
+            )
+        }
+    };
+    refused(lost, "only a DM can become a channel");
+    assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
+    assert_eq!(role_of(&state, &tenant, dm, &won).await, "owner");
 }

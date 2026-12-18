@@ -1640,24 +1640,6 @@ pub(crate) async fn lock_channel_for_settings_write<'tx>(
     lock_channel_row(tx, channel_id, updates.changes_admission(), ttl).await
 }
 
-/// Takes the locks a DM conversion carrying `updates` needs, in the same order
-/// as [`lock_channel_for_settings_write`]. A conversion changes the channel's
-/// type and its members' roles, which decide admission, so it always takes the
-/// membership lock: a membership write (kind:41011 included) or a huddle join
-/// either commits first or sees the channel converted.
-async fn lock_channel_for_dm_conversion<'tx>(
-    tx: &'tx mut crate::CommunityTx,
-    channel_id: Uuid,
-    updates: &ChannelUpdate,
-) -> Result<ChannelSettingsWriter<'tx>> {
-    let ttl = if updates.ttl_seconds.is_some() {
-        TtlLock::Exclusive
-    } else {
-        TtlLock::Shared
-    };
-    lock_channel_row(tx, channel_id, true, ttl).await
-}
-
 /// Takes the locks that deleting `channel_id` needs, in the same order as
 /// [`lock_channel_for_settings_write`]. A delete ends admission, so it takes
 /// the membership lock: a membership write or a huddle join either commits
@@ -2067,21 +2049,43 @@ impl ChannelMetadataEdit {
     /// Whether a DM conversion changes only what one may change: the name,
     /// which it must set, and the description.
     fn conversion_is_name_only(&self) -> bool {
-        let c = &self.columns;
-        c.name.is_some()
-            && c.visibility.is_none()
-            && c.ttl_seconds.is_none()
-            && c.labels.is_none()
-            && c.join_role.is_none()
-            && c.unlisted.is_none()
-            && c.auto_join.is_none()
-            && c.admin_adds.is_none()
-            && c.mentionable.is_none()
-            && c.handle.is_none()
-            && self.topic.is_none()
-            && self.purpose.is_none()
-            && self.archived.is_none()
-            && !self.operator_rename
+        // No `..`: a new field must be decided here before this compiles.
+        let Self {
+            columns:
+                ChannelUpdate {
+                    name,
+                    description: _,
+                    visibility,
+                    ttl_seconds,
+                    labels,
+                    join_role,
+                    unlisted,
+                    auto_join,
+                    admin_adds,
+                    mentionable,
+                    handle,
+                },
+            topic,
+            purpose,
+            archived,
+            operator_rename,
+            channel_authority: _,
+            convert_dm: _,
+        } = self;
+        name.is_some()
+            && visibility.is_none()
+            && ttl_seconds.is_none()
+            && labels.is_none()
+            && join_role.is_none()
+            && unlisted.is_none()
+            && auto_join.is_none()
+            && admin_adds.is_none()
+            && mentionable.is_none()
+            && handle.is_none()
+            && topic.is_none()
+            && purpose.is_none()
+            && archived.is_none()
+            && !operator_rename
     }
 }
 
@@ -2146,9 +2150,12 @@ pub(crate) async fn apply_channel_metadata_event(
     // The row lock also orders two copies of the same event: the second
     // waits, then sees the first stored. A DM conversion changes roles and
     // the channel's type, which decide admission, so it also takes the
-    // membership lock.
+    // membership lock: a membership write (kind:41011 included) or a huddle
+    // join either commits first or sees the channel converted. It never
+    // changes the TTL (`conversion_is_name_only` refuses one), so the TTL
+    // lock is SHARED.
     let mut locked = if edit.convert_dm.is_some() {
-        lock_channel_for_dm_conversion(&mut tx, channel_id, &edit.columns).await?
+        lock_channel_row(&mut tx, channel_id, true, TtlLock::Shared).await?
     } else {
         lock_channel_for_settings_write(&mut tx, channel_id, &edit.columns).await?
     };
