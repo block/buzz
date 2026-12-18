@@ -246,6 +246,7 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
                         }),
                     },
                 ],
+                skipped_source_message_ids: Vec::new(),
                 media_publication_hashes: vec![media_hash.clone()],
             },
         )
@@ -334,6 +335,7 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
                         broadcast: false,
                     }),
                 }],
+                skipped_source_message_ids: Vec::new(),
                 media_publication_hashes: Vec::new(),
             },
         )
@@ -482,6 +484,7 @@ async fn activity_rebuild_after_import_preserves_newer_live_head() {
                 event: old_ev.clone(),
                 thread_meta: None,
             }],
+            skipped_source_message_ids: Vec::new(),
             media_publication_hashes: Vec::new(),
         },
     )
@@ -689,6 +692,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                 event: root_ev,
                 thread_meta: None,
             }],
+            skipped_source_message_ids: Vec::new(),
             media_publication_hashes: Vec::new(),
         },
     )
@@ -710,6 +714,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                     event: dup_ev,
                     thread_meta: None,
                 }],
+                skipped_source_message_ids: Vec::new(),
                 media_publication_hashes: Vec::new(),
             },
         )
@@ -773,6 +778,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                         broadcast: false,
                     }),
                 }],
+                skipped_source_message_ids: Vec::new(),
                 media_publication_hashes: Vec::new(),
             },
         )
@@ -795,6 +801,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                     event: degraded_ev,
                     thread_meta: None,
                 }],
+                skipped_source_message_ids: Vec::new(),
                 media_publication_hashes: Vec::new(),
             },
         )
@@ -849,6 +856,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                 event: live_root_ev.clone(),
                 thread_meta: None,
             }],
+            skipped_source_message_ids: Vec::new(),
             media_publication_hashes: Vec::new(),
         },
     )
@@ -901,6 +909,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
                             }),
                         },
                     ],
+                    skipped_source_message_ids: Vec::new(),
                     media_publication_hashes: Vec::new(),
                 },
             )
@@ -916,6 +925,86 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
         .expect("commit task join")
         .expect("raced in-batch parent returns ParentStale");
     assert!(matches!(raced, BatchCommitOutcome::ParentStale));
+
+    // Persisting a skipped source_message_id records `(NULL, NULL)` in
+    // `channel_import_event_map` without publishing any event, resolves as
+    // `is_live: false` for cross-batch preflights, AND causes a later
+    // resubmission of that ID as a root to fail with `ChannelImportConflict`.
+    let skip_outcome =
+        f.db.commit_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            4,
+            [7u8; 32],
+            PreparedImportBatch {
+                items: Vec::new(),
+                skipped_source_message_ids: vec!["skipped-b".into()],
+                media_publication_hashes: Vec::new(),
+            },
+        )
+        .await
+        .expect("commit skipped-only batch");
+    assert!(matches!(
+        skip_outcome,
+        BatchCommitOutcome::Committed {
+            newly_inserted: 0,
+            ..
+        }
+    ));
+
+    let pre_skipped =
+        f.db.preflight_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            5,
+            [8u8; 32],
+            &["skipped-b".into()],
+        )
+        .await
+        .expect("preflight resolving skipped parent");
+    let BatchPreflightOutcome::Ready {
+        parent_map: skipped_map,
+        ..
+    } = pre_skipped
+    else {
+        panic!("expected Ready");
+    };
+    let skipped_entry = skipped_map
+        .get("skipped-b")
+        .expect("skipped source_message_id must appear in job-local parent_map");
+    assert!(
+        !skipped_entry.is_live,
+        "skipped source_message_id must report is_live = false"
+    );
+
+    let resubmit_ev = signed_msg(
+        &f.relay_keys,
+        f.channel_id,
+        live_root_ts + 20,
+        "resubmitted",
+    );
+    let resubmit_err =
+        f.db.commit_channel_import_batch(
+            scope,
+            session.id,
+            &auth,
+            5,
+            [8u8; 32],
+            PreparedImportBatch {
+                items: vec![PreparedImportItem {
+                    source_message_id: "skipped-b".into(),
+                    event: resubmit_ev,
+                    thread_meta: None,
+                }],
+                skipped_source_message_ids: Vec::new(),
+                media_publication_hashes: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("resubmitting a previously skipped source_message_id must conflict (409)");
+    assert!(matches!(resubmit_err, DbError::ChannelImportConflict(_)));
 }
 
 #[tokio::test]

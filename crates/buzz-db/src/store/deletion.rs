@@ -11062,6 +11062,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                         event: ev,
                         thread_meta: None,
                     }],
+                    skipped_source_message_ids: Vec::new(),
                     media_publication_hashes: Vec::new(),
                 },
             )
