@@ -419,10 +419,10 @@ macro_rules! replacement_supersede_sql {
         ))
     };
     (hard, $scope:tt) => {
-        // scope-lint: manual: all three deletes pin community_id = $1
+        // scope-lint: manual: parent and mention deletes both pin community_id = $1
         superseded_with_mentions_sql!(
-            concat!("DELETE FROM events WHERE ", replacement_scope!($scope)),
-            delete_media_references_for!("superseded")
+            hard,
+            concat!("DELETE FROM events WHERE ", replacement_scope!($scope))
         )
     };
 }
@@ -449,6 +449,39 @@ pub(crate) fn replacement_sql(in_channel: bool, hard_delete: bool) -> (&'static 
         (false, true) => replacement_supersede_sql!(hard, global),
     };
     (head, supersede)
+}
+
+/// Retire the head and then erase any media projection for physically deleted
+/// event keys. The hard statement emits a key row without a recipient for
+/// every parent removal; both variants emit the same mention rows.
+pub(crate) async fn retire_replacement_head(
+    tx: &mut CommunityTx,
+    supersede_sql: &'static str,
+    kind: i32,
+    author: &[u8],
+    channel: Option<Uuid>,
+) -> Result<()> {
+    // scope-lint: manual: replacement_sql scopes both events and mentions by community_id=$1
+    let mut supersede =
+        sqlx::query_as::<_, (Vec<u8>, DateTime<Utc>, Option<Uuid>, Option<String>)>(supersede_sql)
+            .bind(*tx.community().as_uuid())
+            .bind(kind)
+            .bind(author);
+    if let Some(channel) = channel {
+        supersede = supersede.bind(channel);
+    }
+    let rows = supersede.fetch_all(tx.conn()).await?;
+    let mut removed = Vec::new();
+    let mut mentions = Vec::new();
+    for (id, created_at, channel, recipient) in rows {
+        match recipient {
+            Some(recipient) => mentions.push((id, created_at, channel, recipient)),
+            None => removed.push((created_at, id)),
+        }
+    }
+    crate::store::event_follow_up::delete_media_references(tx, removed).await?;
+    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(mentions))
+        .await
 }
 
 /// Take the replacement lock of the `(kind, pubkey, channel_id)` coordinate
@@ -536,17 +569,14 @@ pub(crate) async fn replace_addressable_event_under_lock(
 
     // Retire the old event (if any): soft-delete it, or delete a relay-owned
     // list's head (`hard_deletes_superseded`).
-    // scope-lint: manual: replacement_sql supersede pins events, event_mentions and media_references to community_id = $1
-    let mut supersede = sqlx::query_as(supersede_sql)
-        .bind(community_id.as_uuid())
-        .bind(kind_i32)
-        .bind(pubkey_bytes.as_slice());
-    if let Some(channel_id) = channel_id {
-        supersede = supersede.bind(channel_id);
-    }
-    let retired = supersede.fetch_all(tx.conn()).await?;
-    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(retired))
-        .await?;
+    retire_replacement_head(
+        tx,
+        supersede_sql,
+        kind_i32,
+        pubkey_bytes.as_slice(),
+        channel_id,
+    )
+    .await?;
 
     // Insert the new event inside the same transaction.
     let sig_bytes = event.sig.serialize();
@@ -1186,6 +1216,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn superseded_heads_clean_derived_rows() {
+        crate::set_media_reference_writer_enabled(true);
         use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
         let (pool, _scratch) = ScratchDb::migrated(&admin_url().await, "superseded_mentions").await;

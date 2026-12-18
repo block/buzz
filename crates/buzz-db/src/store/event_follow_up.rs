@@ -26,6 +26,7 @@
 //! `INSERT INTO events` must call this module, enforced by source-policy tests.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
@@ -48,6 +49,40 @@ const KIND_CHANNEL_CREATE: i32 = 9007;
 /// SQLSTATE `lock_not_available`, raised when `lock_timeout` expires.
 const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 
+static MEDIA_REFERENCE_WRITER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable the live event projection. Defaults to off until every event
+/// mutator and deletion executor has been upgraded. Cleanup is independent.
+pub fn set_media_reference_writer_enabled(enabled: bool) {
+    MEDIA_REFERENCE_WRITER_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub(crate) type MediaEventKey = (DateTime<Utc>, Vec<u8>);
+
+/// Remove projection rows for events already deleted on this transaction.
+/// Run this as a separate statement: READ COMMITTED refreshes the snapshot
+/// after DELETE may have waited for a backfill holding the source row lock.
+pub(crate) async fn delete_media_references(
+    tx: &mut CommunityTx,
+    keys: Vec<MediaEventKey>,
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let (dates, ids): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+    sqlx::query(
+        "DELETE FROM media_references r
+         USING UNNEST($2::timestamptz[], $3::bytea[]) AS d(created_at, id)
+         WHERE r.community_id=$1 AND r.event_created_at=d.created_at AND r.event_id=d.id",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(&dates)
+    .bind(&ids)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
 /// Follow-up for an event row inserted in an admitted transaction.
 ///
 /// Call only when the INSERT affected a row, after releasing any savepoint
@@ -62,7 +97,9 @@ pub(crate) async fn after_admitted_insert(
 ) -> Result<()> {
     let event_id = event.id.as_bytes().as_slice();
     let kind = i32::from(event.kind.as_u16());
-    upsert_media_references(tx, event, created_at).await?;
+    if MEDIA_REFERENCE_WRITER_ENABLED.load(Ordering::Acquire) {
+        upsert_media_references(tx, event, created_at).await?;
+    }
     tx.record_push_event(event_id, created_at, kind);
     crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
     if kind == buzz_core::kind::KIND_EVENT_REMINDER as i32 {
@@ -80,6 +117,7 @@ async fn upsert_media_references(
     created_at: DateTime<Utc>,
 ) -> Result<()> {
     let entries = buzz_core::media::extract_reference_entries(event);
+    metrics::histogram!("buzz_media_reference_rows_per_event").record(entries.len() as f64);
     if entries.is_empty() {
         return Ok(());
     }

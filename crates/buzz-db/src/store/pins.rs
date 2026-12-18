@@ -249,18 +249,18 @@ const ERASED: &[u8] = &[];
 
 /// Remove the community's erased command records from `cutoff` and before.
 async fn delete_erased_command_records(tx: &mut CommunityTx, cutoff: DateTime<Utc>) -> Result<u64> {
-    // scope-lint: manual: delete_events_with_media_sql pins both deletes to community_id = $1
-    let removed: i64 = sqlx::query_scalar(delete_events_with_media_sql!(
-        "DELETE FROM events e WHERE e.community_id = $1 AND kind = ANY($2) \
-         AND pubkey = $3 AND created_at <= $4"
-    ))
+    let removed = sqlx::query_as(
+        "DELETE FROM events WHERE community_id = $1 AND kind = ANY($2)          AND pubkey = $3 AND created_at <= $4 RETURNING created_at, id",
+    )
     .bind(tx.community().as_uuid())
     .bind(COMMAND_KINDS.as_slice())
     .bind(ERASED)
     .bind(cutoff)
-    .fetch_one(tx.conn())
+    .fetch_all(tx.conn())
     .await?;
-    Ok(removed as u64)
+    let count = removed.len() as u64;
+    crate::store::event_follow_up::delete_media_references(tx, removed).await?;
+    Ok(count)
 }
 
 impl Db {

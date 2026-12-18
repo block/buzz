@@ -515,16 +515,17 @@ async fn delete_schedule_event(
     id: &[u8],
     created_at: i64,
 ) -> Result<()> {
-    // scope-lint: manual: delete_events_with_media_sql pins both deletes to community_id = $1
-    sqlx::query(delete_events_with_media_sql!(
-        "DELETE FROM events e WHERE e.community_id = $1 AND e.created_at = $2 AND e.id = $3 AND kind = $4"
-    ))
+    let removed = sqlx::query_as(
+        "DELETE FROM events WHERE community_id = $1 AND created_at = $2 AND id = $3 AND kind = $4
+         RETURNING created_at, id",
+    )
     .bind(tx.community().as_uuid())
     .bind(timestamp(created_at)?)
     .bind(id)
     .bind(kind as i32)
-    .execute(tx.conn())
+    .fetch_all(tx.conn())
     .await?;
+    crate::store::event_follow_up::delete_media_references(tx, removed).await?;
     if kind == KIND_SCHEDULE_STATUS {
         let gone: Vec<MentionRow> = sqlx::query_as(
             "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = $2 \
@@ -569,19 +570,20 @@ async fn delete_schedule_events_batch(
         .chunks(DELETE_EVENTS_BATCH_CHUNK)
         .zip(created_ats.chunks(DELETE_EVENTS_BATCH_CHUNK))
     {
-        // scope-lint: manual: delete_events_with_media_sql pins both deletes to community_id = $1
-        sqlx::query(delete_events_with_media_sql!(
-            "DELETE FROM events e \
-             USING UNNEST($2::bytea[], $3::timestamptz[]) AS d(id, created_at) \
-             WHERE e.community_id = $1 AND e.created_at = d.created_at \
-               AND e.id = d.id AND e.kind = $4"
-        ))
+        let removed = sqlx::query_as(
+            "DELETE FROM events e
+             USING UNNEST($2::bytea[], $3::timestamptz[]) AS d(id, created_at)
+             WHERE e.community_id = $1 AND e.created_at = d.created_at
+               AND e.id = d.id AND e.kind = $4
+             RETURNING e.created_at, e.id",
+        )
         .bind(tx.community().as_uuid())
         .bind(id_chunk)
         .bind(ts_chunk)
         .bind(kind as i32)
-        .execute(tx.conn())
+        .fetch_all(tx.conn())
         .await?;
+        crate::store::event_follow_up::delete_media_references(tx, removed).await?;
     }
     if kind == KIND_SCHEDULE_STATUS {
         let gone: Vec<MentionRow> = sqlx::query_as(

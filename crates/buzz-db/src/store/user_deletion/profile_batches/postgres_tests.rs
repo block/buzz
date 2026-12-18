@@ -158,6 +158,7 @@ async fn export(pool: &PgPool) -> BTreeMap<String, Value> {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn profile_erasure_removes_only_the_selected_events_media_references() {
+    crate::set_media_reference_writer_enabled(true);
     use crate::{test_support::media_reference_count, Db, Scope};
     use buzz_core::CommunityId;
 
@@ -181,6 +182,7 @@ async fn profile_erasure_removes_only_the_selected_events_media_references() {
         );
         assert_eq!(media_reference_count(&f.pool, community, event).await, 1);
     }
+    crate::set_media_reference_writer_enabled(false);
     let opts = f.options(2);
     f.store
         .run_profile_batches(&opts, false, None, &mut Vec::new())

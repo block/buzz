@@ -444,20 +444,21 @@ pub(super) async fn delete_profile_event(
     scope: &Scope,
     op: &rows::Operation,
 ) -> Result<u64> {
-    // scope-lint: manual: delete_events_with_media_sql pins both deletes to community_id = $1
-    let removed: i64 = sqlx::query_scalar(delete_events_with_media_sql!(
+    let removed = sqlx::query_as(
         "DELETE FROM events e WHERE e.community_id=$1 AND e.id=($2->>'id')::bytea
          AND e.created_at=($2->>'created_at')::timestamptz
          AND encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex')=$3
-         AND e.kind=ANY($4)"
-    ))
+         AND e.kind=ANY($4) RETURNING e.created_at, e.id",
+    )
     .bind(scope.community)
     .bind(&op.key)
     .bind(&op.fingerprint)
     .bind(super::super::event_kinds::PROFILE)
-    .fetch_one(tx.conn())
+    .fetch_all(tx.conn())
     .await?;
-    Ok(removed as u64)
+    let count = removed.len() as u64;
+    crate::store::event_follow_up::delete_media_references(tx, removed).await?;
+    Ok(count)
 }
 
 #[cfg(test)]

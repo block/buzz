@@ -23,6 +23,7 @@ async fn fixture() -> (PgPool, Db, CommunityId) {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn admitted_insert_projects_media_and_rolls_back_on_projection_error() {
+    crate::set_media_reference_writer_enabled(true);
     let (pool, db, community) = fixture().await;
     let a = "a".repeat(64);
     let b = "b".repeat(64);
@@ -145,6 +146,7 @@ async fn admitted_insert_projects_media_and_rolls_back_on_projection_error() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn many_foreign_media_bases_fit_one_batched_projection() {
+    crate::set_media_reference_writer_enabled(true);
     let (pool, db, community) = fixture().await;
     let hash = "a".repeat(64);
     let fields = std::iter::once("imeta".to_owned())
@@ -164,4 +166,86 @@ async fn many_foreign_media_bases_fit_one_batched_projection() {
         test_support::media_reference_count(&pool, community, &event).await,
         4096
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn media_reference_writer_defaults_off_and_records_entry_counts_when_enabled() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let measurements = recorder.snapshotter();
+    recorder.install().unwrap();
+    let (pool, db, community) = fixture().await;
+    let keys = Keys::generate();
+    let hash = "a".repeat(64);
+    let event = |body| {
+        EventBuilder::new(Kind::Custom(9), body)
+            .tags([Tag::parse([
+                "imeta",
+                &format!("url /media/{hash}.jpg"),
+                &format!("image https://other.example.org/media/{hash}.png"),
+            ])
+            .unwrap()])
+            .sign_with_keys(&keys)
+            .unwrap()
+    };
+    let off = event("writer off by default");
+    assert!(
+        db.insert_event(Scope::Home(community), &off)
+            .await
+            .unwrap()
+            .1
+    );
+    assert_eq!(
+        test_support::media_reference_count(&pool, community, &off).await,
+        0
+    );
+    assert!(!measurements
+        .snapshot()
+        .into_vec()
+        .iter()
+        .any(|(key, ..)| key.key().name() == "buzz_media_reference_rows_per_event"));
+
+    crate::set_media_reference_writer_enabled(true);
+    let on = event("writer on");
+    assert!(
+        db.insert_event(Scope::Home(community), &on)
+            .await
+            .unwrap()
+            .1
+    );
+    assert_eq!(
+        test_support::media_reference_count(&pool, community, &on).await,
+        2
+    );
+    let plain = EventBuilder::new(Kind::Custom(9), "no references")
+        .sign_with_keys(&keys)
+        .unwrap();
+    assert!(
+        db.insert_event(Scope::Home(community), &plain)
+            .await
+            .unwrap()
+            .1
+    );
+    let values = measurements
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find_map(|(key, _, _, value)| {
+            if key.key().name() == "buzz_media_reference_rows_per_event"
+                && key.key().labels().count() == 0
+            {
+                if let DebugValue::Histogram(samples) = value {
+                    return Some(
+                        samples
+                            .into_iter()
+                            .map(|sample| sample.into_inner())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            None
+        });
+    assert_eq!(values, Some(vec![2.0, 0.0]));
 }

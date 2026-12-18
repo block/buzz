@@ -1390,15 +1390,14 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // unconditionally. A superseded list is deleted, not soft-deleted.
     let (_, supersede_sql) =
         replaceable::replacement_sql(false, replaceable::hard_deletes_superseded(kind_i32));
-    // scope-lint: manual: replacement_sql supersede pins events, event_mentions and media_references to community_id = $1
-    let retired = sqlx::query_as(supersede_sql)
-        .bind(community_id.as_uuid())
-        .bind(kind_i32)
-        .bind(pubkey_bytes.as_slice())
-        .fetch_all(tx.conn())
-        .await?;
-    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(retired))
-        .await?;
+    replaceable::retire_replacement_head(
+        tx,
+        supersede_sql,
+        kind_i32,
+        pubkey_bytes.as_slice(),
+        None,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '00000000-0000-0000-0000-000000000000'::uuid, $10)",

@@ -181,7 +181,6 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
-    "media_references",
     "thread_agent_reply_counts",
 ];
 
@@ -9692,6 +9691,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn checkpointed_resume_is_idempotent_and_tombstone_blocks_name_reuse() {
+        crate::set_media_reference_writer_enabled(true);
         let (db, store) = store().await;
         let (request, inventory) = inventoried_request(&db, &store).await;
         let host = request.community_host.clone();

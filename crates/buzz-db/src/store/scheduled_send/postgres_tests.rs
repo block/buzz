@@ -701,6 +701,7 @@ async fn nip_fi_disconnect_cancels_across_communities_respects_cutoff_and_fences
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublished_cancellations() {
+    crate::set_media_reference_writer_enabled(true);
     let f = fixture().await;
     let active = new_community(&f.db, "sched-act").await;
     let author = Keys::generate();

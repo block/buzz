@@ -49,20 +49,30 @@ its existing authorization-unavailable response contract.
 
 ## Media reference index: expand and dual-write
 
-`media_references` stores derived reference keys for newly inserted events;
-this release does not read it for authorization or backfill existing events.
-Apply the additive schema before starting the new writer (or let startup
-migration apply it). There is no index build on the `events` table.
+`media_references` can store derived reference keys for newly inserted events.
+This release does not read it for authorization or backfill existing events.
+The additive schema does not build an index on the `events` table.
 
-Follow the [tenant table rollout rules](database.md#checklist-adding-a-tenant-owned-community_id-table).
-Before enabling new writes, upgrade or suspend and drain all community and
-user deletion executors, including separately run operator commands. Old event
-mutators also do not clean this table on hard delete, supersession, or scrub.
-If the old mutators and new writers would overlap, drain the old mutators
-before restarting writes; do not assume a mixed writer fleet maintains the
-projection. On rollback, keep deletion executors that know the table and do
-not run old erasure tools while it contains rows. Do not enable indexed reads
-until the writer rollout and backfill have been verified.
+Follow the [tenant table rollout rules](database.md#checklist-adding-a-tenant-owned-community_id-table):
+
+1. First deploy the release that lists `media_references` as a pending scoped
+   table, including to any community deletion executors that can run during a
+   rollback. It accepts both schemas and purges the table when present.
+2. Apply the schema before or with this release. Roll it out with
+   `BUZZ_MEDIA_REFERENCE_WRITER_ENABLED=false` (the default). Cleanup is
+   enabled even with the writer off.
+3. Once all serving event mutators and community/user deletion executors and
+   operator commands are upgraded, and older in-flight work has drained, set
+   `BUZZ_MEDIA_REFERENCE_WRITER_ENABLED=true` and restart the relays. Check
+   that a new reference is written and that erasure removes it. To stop new
+   projection writes, set it back to `false` and restart; cleanup continues.
+
+The pending-table release preserves **community purge** on a binary rollback,
+not per-event index maintenance. Do not run older user erasure tools while the
+projection contains rows. Older event mutators can leave orphan rows; verify
+and reconcile the projection before any future indexed read cutover after a
+rollback. An older binary with auto-migration enabled may reject a newer schema;
+follow the rollback guidance in [database.md](database.md).
 
 The writer deduplicates by exact `(hash, base)` and uses one SQL statement with
 three arrays per event with references; an empty projection issues no SQL.

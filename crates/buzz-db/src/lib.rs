@@ -24,37 +24,6 @@
 // Test code may use the production bans in clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
-// scope-lint: manual: the derived row delete pins community_id = $1
-/// Data-modifying CTE body: remove the media entries for event keys returned
-/// by `$removed` (`id, created_at`). The parent statement binds the community as $1.
-macro_rules! delete_media_references_for {
-    ($removed:literal) => {
-        concat!(
-            "DELETE FROM media_references r USING ",
-            $removed,
-            " e WHERE r.community_id = $1 AND r.event_created_at = e.created_at AND r.event_id = e.id"
-        )
-    };
-}
-
-// scope-lint: manual: the event DELETE and derived row CTE both pin community_id = $1
-/// Count the physically removed events, not their derived rows. Both deletes
-/// use the same transaction and only keys the parent actually removed. The
-/// event delete must alias its target `e` and bind its community as $1.
-macro_rules! delete_events_with_media_sql {
-    ($delete:expr) => {
-        concat!(
-            "WITH removed AS (",
-            $delete,
-            " RETURNING e.id, e.created_at), ",
-            "media_gone AS (",
-            delete_media_references_for!("removed"),
-            ") ",
-            "SELECT count(*) FROM removed"
-        )
-    };
-}
-
 // scope-lint: manual: mention delete binds community_id = $1; every caller retire SQL does too
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
@@ -73,17 +42,24 @@ macro_rules! delete_events_with_media_sql {
 /// (`soft_delete_discovery_events`) retires live heads without a
 /// replacement and does not go through this.
 macro_rules! superseded_with_mentions_sql {
-    ($retire:expr $(, $media_cleanup:expr)?) => {
+    ($retire:expr) => {
+        superseded_with_mentions_sql!(@rows $retire, "")
+    };
+    (hard, $retire:expr) => {
+        // Return each removed event key even if there were no mentions.
+        superseded_with_mentions_sql!(@rows $retire, " UNION ALL SELECT id, created_at, NULL::uuid, NULL::text FROM superseded")
+    };
+    (@rows $retire:expr, $extra:literal) => {
         concat!(
             "WITH superseded AS (",
             $retire,
             " RETURNING id, created_at, channel_id), ",
-            $("media_gone AS (", $media_cleanup, "), ",)?
             "gone AS (DELETE FROM event_mentions mention USING superseded \
              WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
              RETURNING mention.event_id, mention.event_created_at, mention.channel_id, \
              mention.pubkey_hex) \
-             SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone"
+             SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone",
+            $extra
         )
     };
 }
@@ -92,6 +68,8 @@ extern crate self as buzz_db;
 
 mod runtime;
 mod store;
+
+pub use store::event_follow_up::set_media_reference_writer_enabled;
 
 /// Concurrency caps whose limit can change at runtime.
 pub mod concurrency_gate;

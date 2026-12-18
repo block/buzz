@@ -909,7 +909,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A raw `&mut Transaction` or `&mut PgConnection` parameter is not a route:
 /// nothing about its type says the transaction was admitted.
-const GUARDED_TABLE_WRITE_MARKERS: [&str; 14] = [
+const GUARDED_TABLE_WRITE_MARKERS: [&str; 15] = [
     "INSERT INTO events",
     "UPDATE events",
     "DELETE FROM events",
@@ -919,10 +919,9 @@ const GUARDED_TABLE_WRITE_MARKERS: [&str; 14] = [
     "INSERT INTO event_mentions",
     "UPDATE event_mentions",
     "DELETE FROM event_mentions",
-    // Account erasure deletes derived media rows under its fenced batch
-    // transaction; serving projections must use CommunityTx.
     "INSERT INTO media_references",
     "UPDATE media_references",
+    "DELETE FROM media_references",
     "INSERT INTO user_mentions",
     "UPDATE user_mentions",
     "DELETE FROM user_mentions",
@@ -1090,6 +1089,13 @@ fn function_has_syntactic_guarded_write_route(
 
     has_any_tenant_local_chokepoint(function_source)
         || function_accepts_admitted_transaction(function_source)
+        // Account erasure's batch can own a raw transaction because the same
+        // driver also handles global operations. Its event branch admits
+        // that exact transaction before any tenant event mutation.
+        || (header == "async fn mutate("
+            && function_source.contains("options: &Options")
+            && mask_comments_and_literals(function_source).split_whitespace().collect::<String>()
+                .contains("crate::deletion::guard_community_write(tx,crate::CommunityId::from_uuid(community))"))
         || (function_uses_guarded_tx_adapter_state(function_source)
             && adapter_constructor_is_chokepoint_pinned(production_source, header))
 }
