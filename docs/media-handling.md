@@ -194,8 +194,9 @@ other tag.
   may show a placeholder instead.
 - **Retry on 503** after `Retry-After`. It means the variant is being built;
   falling back would fetch the large file the variant exists to avoid. After
-  a few retries, a client with nothing else to show may load the original
-  rather than leave an error.
+  a few retries, a client may load the original rather than keep waiting,
+  even with a smaller copy showing; the next load asks for the variant
+  again.
 - **Preload the original for zoom** when a viewer opens a photo, if the
   client wants zoom to be instant. Start it once the photo has settled, not
   for photos passed on the way, and keep the smaller copy showing until the
