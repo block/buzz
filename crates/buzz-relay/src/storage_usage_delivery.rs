@@ -4,7 +4,7 @@
 //! When `BUZZ_STORAGE_USAGE_URL` is set, one relay pod (a session advisory
 //! lock) checks that row every few minutes and, when its `completed_at` is
 //! new, POSTs the per-community totals in batches, in the request shape of
-//! kgoose's `POST /v1/buzz/storage-usage/record`. Each batch is NIP-98 signed
+//! the storage-usage collector's `POST /v1/buzz/storage-usage/record`. Each batch is NIP-98 signed
 //! with the relay key, as operator-listener mention notifications are.
 //!
 //! The snapshot row is the retry record: it stays until the next worker run
@@ -55,7 +55,7 @@ pub fn parse_delivery_url(raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-/// One POST body: kgoose's `RecordBuzzStorageUsageRequest`. Batches are
+/// One POST body: the storage-usage collector's `RecordBuzzStorageUsageRequest`. Batches are
 /// independent requests sharing `measured_at`, the snapshot's RFC 3339
 /// completion time.
 #[derive(Debug, Serialize)]

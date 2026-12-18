@@ -1058,7 +1058,7 @@ pub struct CommunityNipFiBindingQuery {
 /// the provisioning policy (one label under the suffix, not reserved), and
 /// only issuers configured in `BUZZ_NIP_FI_ISSUERS`.
 ///
-/// Contract relied on by kgoose:
+/// Contract relied on by the service operator:
 /// - `host` is the host stored on the community row, not the queried text.
 /// - A community in any lifecycle state answers 200. Archived or deletion
 ///   quiesced communities, including tombstones, report `active: false`.
