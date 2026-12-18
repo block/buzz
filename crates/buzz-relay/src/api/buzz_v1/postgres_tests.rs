@@ -341,13 +341,20 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
     let auth = proof(&actor, &host, &path, "GET", None);
     let result = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
-    // The whole row: nothing else is sent.
+    // The whole row: nothing else is sent. Unread, it is read through the
+    // account's start; read, through the message marked.
     let row = |unread: bool| {
+        let read_through = if unread {
+            json!({"id":null,"at":-2_208_988_800_i64})
+        } else {
+            json!({"id":event,"at":result_at(&result.1)})
+        };
         json!({"kind":"channel","id":channel,"channel_id":channel,
             "at":result_at(&result.1),
             "preview":{"id":event,"pubkey":author,"created_at":created_at,
                 "text":"read state"},
-            "unread":unread,"state":"default"})
+            "unread":unread,"state":"default",
+            "read_through":read_through,"unread_from":null})
     };
     assert_eq!(result.1["rows"], json!([row(true)]));
     assert_eq!(result.1["removed"], json!([]));
@@ -544,7 +551,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
         .unwrap();
     // Exercise the same per-item function the batch handler uses after admission.
     let result = super::handlers::write_intent(&state, &headers, &principal, &intent).await;
-    assert_eq!(result, json!({"status":"blocked"}));
+    assert_eq!(result, (json!({"status":"blocked"}), false));
     // The message's author gets a row of their own from the background
     // writer; only the denied actor's matters here.
     let persisted: i64 = sqlx::query_scalar(
@@ -556,6 +563,17 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     .await
     .unwrap();
     assert_eq!(persisted, 0, "denied intent must not persist");
+}
+
+/// The `buzz-v1-` names in a NIP-11 document's `supported_extensions`.
+fn buzz_v1_extensions(doc: &Value) -> Vec<&str> {
+    doc["supported_extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| name.starts_with("buzz-v1-"))
+        .collect()
 }
 
 #[tokio::test]
@@ -570,10 +588,15 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap();
-    for enabled in [false, true] {
+    // The signal is listed only where `buzz_v1` is served, and only once its
+    // own flag is on. `(false, true)` cannot come from the environment (the
+    // flag is ignored while v1 is off); it pins that the listing sits inside
+    // the served block rather than trusting the flag alone.
+    for (enabled, signal) in [(false, false), (true, false), (true, true), (false, true)] {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = enabled;
+        config.buzz_v1_read_state_signal_enabled = signal;
         config.buzz_v1_retention_seconds = 1234;
         let state = Arc::new(state);
         for known_host in [true, false] {
@@ -611,16 +634,20 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
                 // A `buzz-v1-` extension names an addition to version 2, so it
-                // is listed only where `buzz_v1` is served. None exists yet, so
-                // this is a tripwire for the first addition.
-                let names_an_addition = doc["supported_extensions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|name| name.as_str().is_some_and(|n| n.starts_with("buzz-v1-")));
-                assert!(
-                    !names_an_addition || enabled,
-                    "enabled={enabled} known_host={known_host} path={path}"
+                // is listed only where `buzz_v1` is served. Thread follows are
+                // listed wherever it is; the read-state signal also needs its
+                // own flag.
+                let mut expected = Vec::new();
+                if enabled {
+                    expected.push("buzz-v1-thread-follow");
+                }
+                if enabled && signal {
+                    expected.push("buzz-v1-read-state-signal");
+                }
+                assert_eq!(
+                    buzz_v1_extensions(&doc),
+                    expected,
+                    "enabled={enabled} signal={signal} path={path}"
                 );
                 if enabled && known_host {
                     // Exactly these fields: context and thread-cap limits are
@@ -909,6 +936,112 @@ async fn accessory_a_reply_for_agents_only_earns_no_attention() {
     assert_eq!(f.unread_mentions().await, [answer.id.to_hex()]);
 }
 
+/// Following a thread over the wire: `set_follow` lists a thread the person
+/// never took part in, and its row says `follow: "followed"` beside state
+/// `default`; unfollowed it shows `muted` and no `follow`. A channel target
+/// or an unknown follow is invalid, and changes nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_set_follow_round_trip() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "their topic")
+        .tag(h.clone())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&root, &f.other).await;
+    let aside = EventBuilder::new(Kind::Custom(9), "thinking aloud")
+        .tag(h)
+        .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&aside, &f.other).await;
+    let threads = || f.get("/buzz/v1/me/activity?kinds=thread");
+    assert_eq!(threads().await["rows"], json!([]));
+
+    let target = json!({"channel_id": f.channel, "root_id": root.id.to_hex()});
+    let follow = |follow: &str| json!({"type":"set_follow","target":target,"follow":follow});
+    let result = f
+        .write(json!([
+            follow("followed"),
+            {"type":"set_follow","target":{"channel_id": f.channel},"follow":"followed"},
+            follow("loud"),
+        ]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"invalid"},{"status":"invalid"}]),
+        "{result}"
+    );
+    let page = threads().await;
+    let row = &page["rows"][0];
+    assert_eq!(row["id"], root.id.to_hex(), "{page}");
+    assert_eq!(
+        (&row["unread"], &row["state"], &row["follow"]),
+        (&json!(true), &json!("default"), &json!("followed")),
+        "{page}"
+    );
+    assert_eq!(page["totals"]["thread"], 1, "{page}");
+
+    let result = f.write(json!([follow("unfollowed")])).await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"}]),
+        "{result}"
+    );
+    let page = threads().await;
+    let row = &page["rows"][0];
+    assert_eq!(
+        (&row["unread"], &row["state"]),
+        (&json!(false), &json!("muted"))
+    );
+    assert!(row.get("follow").is_none(), "{page}");
+}
+
+/// In a DM an unfollow is `invalid` over the wire: it would be stored as a
+/// mute, and an unfollow never silences a DM. A follow is still applied.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_set_follow_refuses_a_dm_unfollow() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    let db = &f.state.db;
+    let dm = db
+        .create_channel(
+            Scope::Home(f.community),
+            "a dm",
+            buzz_db::channel::ChannelType::Dm,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &f.actor.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let asked = EventBuilder::new(Kind::Custom(9), "a question")
+        .tag(Tag::parse(["h", &dm.to_string()]).unwrap())
+        .sign_with_keys(&f.actor)
+        .unwrap();
+    db.insert_event(Scope::Channel(f.community, dm), &asked)
+        .await
+        .unwrap();
+    let target = json!({"channel_id": dm, "root_id": asked.id.to_hex()});
+    let result = f
+        .write(json!([
+            {"type":"set_follow","target":target,"follow":"unfollowed"},
+            {"type":"set_follow","target":target,"follow":"followed"},
+        ]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"invalid"},{"status":"applied"}]),
+        "{result}"
+    );
+}
+
 /// Pages continue from `next`, a `since` read returns what changed after its
 /// marker, and the mention feed pages and narrows to unread, all through the
 /// signed HTTP routes.
@@ -1076,11 +1209,18 @@ struct Accessory {
 
 impl Accessory {
     async fn new() -> Self {
+        Self::with_signal(false).await
+    }
+
+    /// As [`Self::new`], with the read-state signal turned `signal`.
+    async fn with_signal(signal: bool) -> Self {
         let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
             .unwrap();
         let mut state = (*fixture).clone();
-        Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+        let config = Arc::make_mut(&mut state.config);
+        config.buzz_v1_enabled = true;
+        config.buzz_v1_read_state_signal_enabled = signal;
         buzz_db::activity::set_writer_enabled(true);
         let state = Arc::new(state);
         let host = format!("bff-message-{}.local", uuid::Uuid::new_v4());
@@ -1155,6 +1295,17 @@ impl Accessory {
     /// Send a signed event through `POST /events`, as `key`, and wait for
     /// the background activity writer.
     async fn publish(&self, event: &nostr::Event, key: &Keys) {
+        let (status, result) = self.submit(event, key).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["accepted"], true, "{result}");
+        // The writer is process-wide, shared with other tests: this waits for
+        // everything submitted so far, this event included.
+        assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
+    }
+
+    /// Send a signed event through `POST /events`, as `key`: the status and
+    /// the answer.
+    async fn submit(&self, event: &nostr::Event, key: &Keys) -> (StatusCode, Value) {
         let body = serde_json::to_vec(event).unwrap();
         let auth = proof(key, &self.host, "/events", "POST", Some(&body));
         // /events has a different response contract from the accessory helper.
@@ -1172,12 +1323,7 @@ impl Accessory {
             .unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        let result: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["accepted"], true, "{result}");
-        // The writer is process-wide, shared with other tests: this waits for
-        // everything submitted so far, this event included.
-        assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
+        (status, serde_json::from_slice(&bytes).unwrap())
     }
 
     async fn get(&self, path: &str) -> Value {
@@ -1313,4 +1459,335 @@ async fn accessory_message_intents_round_trip() {
     // mark_read names a message.
     let result = f.write(json!([{"type":"mark_read","target":target}])).await;
     assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+}
+
+/// One live connection: what the relay sends on it arrives on `rx`.
+struct Live {
+    conn: Arc<crate::connection::ConnectionState>,
+    rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+}
+
+impl Live {
+    fn open(f: &Accessory, reader: &Keys) -> Self {
+        let tenant = buzz_core::TenantContext::resolved(f.community, &f.host);
+        let (conn, rx) =
+            crate::handlers::group_state_postgres_tests::live_test_conn(&f.state, &tenant, reader);
+        Self { conn, rx }
+    }
+
+    /// As [`Self::open`], on another community the relay serves.
+    async fn open_elsewhere(f: &Accessory, reader: &Keys) -> Self {
+        let host = format!("bff-elsewhere-{}.local", uuid::Uuid::new_v4());
+        let community = f
+            .state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let (conn, rx) =
+            crate::handlers::group_state_postgres_tests::live_test_conn(&f.state, &tenant, reader);
+        Self { conn, rx }
+    }
+
+    /// The next frame, as soon as it arrives. The bound only fails a test
+    /// whose frame never comes; it is not a wait that a passing test spends.
+    async fn next(&mut self) -> Value {
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), self.rx.recv())
+                .await
+                .expect("a frame within 10s")
+                .expect("connection open");
+            if let axum::extract::ws::Message::Text(text) = frame {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+
+    /// REQ for read-state signals naming `p`: `Ok` at EOSE, the reason when
+    /// the relay closes it.
+    async fn subscribe(&mut self, f: &Accessory, p: &Keys) -> Result<(), String> {
+        let p = p.public_key().to_hex();
+        self.req(f, json!({"kinds":[24260],"#p":[p],"limit":0}))
+            .await
+    }
+
+    async fn req(&mut self, f: &Accessory, filter: Value) -> Result<(), String> {
+        crate::handlers::req::handle_req(
+            "signal".into(),
+            vec![serde_json::from_value(filter).unwrap()],
+            vec![None],
+            self.conn.clone(),
+            f.state.clone(),
+        )
+        .await;
+        let answer = self.next().await;
+        match answer[0].as_str() {
+            Some("EOSE") => Ok(()),
+            _ => Err(answer[2].as_str().unwrap_or_default().to_owned()),
+        }
+    }
+
+    /// The events delivered so far. Call it once the sends that could reach
+    /// this connection have finished ([`Accessory::signals_sent`]), so the
+    /// count is exact and nothing waits for quiet.
+    fn delivered(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        while let Ok(frame) = self.rx.try_recv() {
+            if let axum::extract::ws::Message::Text(text) = frame {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame[0] == "EVENT" {
+                    events.push(frame[2].clone());
+                }
+            }
+        }
+        events
+    }
+}
+
+impl Accessory {
+    /// Wait until every signal the relay has spawned so far has been sent.
+    async fn signals_sent(&self) {
+        let tasks = &self.state.read_state_signal_tasks;
+        tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(10), tasks.wait())
+            .await
+            .expect("spawned signals did not finish within 10s");
+        tasks.reopen();
+    }
+
+    /// The signals `live` got, once the sends so far have finished.
+    async fn signals(&self, live: &mut Live) -> Vec<Value> {
+        self.signals_sent().await;
+        live.delivered()
+    }
+}
+
+/// With the signal flag off, as on every relay until the whole fleet runs the
+/// signal code, a committed write publishes nothing, even to a connection that
+/// subscribed to it. Mutation: skip the flag check in `signal::spawn` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_write_signals_no_one_until_the_operator_turns_it_on() {
+    let f = Accessory::new().await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    let message = f.post("hello", 1, false).await;
+    let target = json!({ "channel_id": f.channel });
+    let mark = json!({"type":"mark_through","target":target,"message_id":message});
+    let result = f.write(json!([mark])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert!(f.signals(&mut phone).await.is_empty(), "the flag is off");
+}
+
+fn assert_restricted(refused: Result<(), String>, why: &str) {
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|reason| reason.starts_with("restricted:")),
+        "{why}: {refused:?}"
+    );
+}
+
+/// A write that changes read state sends one read-state signal to each of the
+/// writer's connections that asked for it, and to no one else, not even their
+/// own connection to another community; a write that
+/// commits nothing sends none (and one that commits no change sends none:
+/// [`accessory_a_write_that_changes_nothing_signals_no_one`]). Only the person
+/// may subscribe to their signal, and a client cannot publish one over the
+/// WebSocket or `POST /events`. Mutations:
+/// send the signal whatever was submitted → RED (the invalid write signals);
+/// take the kind out of `P_GATED_KINDS` → RED (the other person subscribes to
+/// it), or out of `RESULT_GATED_KINDS`
+/// → RED (an `ids` REQ skips the `#p` check); drop the WebSocket relay-only
+/// reject → RED (the forged signal is accepted); drop the nonce → RED (two
+/// requests in one second send the same event twice).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_write_signals_the_writers_own_connections() {
+    let f = Accessory::with_signal(true).await;
+    let [mut phone, mut laptop, mut quiet] = [0; 3].map(|_| Live::open(&f, &f.actor));
+    let mut other = Live::open(&f, &f.other);
+    for live in [&mut phone, &mut laptop] {
+        live.subscribe(&f, &f.actor).await.expect("my own signal");
+    }
+    assert_restricted(other.subscribe(&f, &f.actor).await, "their signal");
+    let by_id = other.req(&f, json!({"kinds":[24260],"ids":["00".repeat(32)]}));
+    assert_restricted(by_id.await, "knowing an id is not enough");
+    other
+        .subscribe(&f, &f.other)
+        .await
+        .expect("their own signal");
+    let mut elsewhere = Live::open_elsewhere(&f, &f.actor).await;
+    elsewhere
+        .subscribe(&f, &f.actor)
+        .await
+        .expect("my own signal elsewhere");
+
+    let target = json!({ "channel_id": f.channel });
+    let message = f.post("hello", 1, false).await;
+    let result = f.write(json!([{"type":"mark_read","target":target}])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+    assert!(f.signals(&mut phone).await.is_empty(), "nothing committed");
+
+    let mark = json!({"type":"mark_through","target":target,"message_id":message});
+    let result = f.write(json!([mark, mark])).await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"applied"}])
+    );
+    // A second request straight after, almost always in the same second,
+    // that changes something too.
+    f.write(json!([{"type":"mark_unread","target":target}]))
+        .await;
+    let relay = f.state.relay_keypair.public_key().to_hex();
+    let me = f.actor.public_key().to_hex();
+    f.signals_sent().await;
+    for live in [&mut phone, &mut laptop] {
+        let events = live.delivered();
+        assert_eq!(events.len(), 2, "one signal per request: {events:?}");
+        for signal in &events {
+            assert_eq!(
+                (&signal["kind"], &signal["pubkey"], &signal["tags"]),
+                (&json!(24260), &json!(relay), &json!([["p", me]])),
+            );
+        }
+        assert_ne!(
+            events[0]["id"], events[1]["id"],
+            "a repeat would be dropped"
+        );
+    }
+    assert!(quiet.delivered().is_empty(), "no REQ, no signal");
+    assert!(other.delivered().is_empty(), "not theirs");
+    assert!(elsewhere.delivered().is_empty(), "another community");
+
+    let forged = EventBuilder::new(Kind::Custom(24260), "")
+        .tag(Tag::public_key(f.other.public_key()))
+        .sign_with_keys(&f.actor)
+        .unwrap();
+    crate::handlers::event::handle_event(forged.clone(), phone.conn.clone(), f.state.clone()).await;
+    let ack = phone.next().await;
+    assert_eq!((&ack[0], &ack[2]), (&json!("OK"), &json!(false)), "{ack}");
+    assert!(ack[3].as_str().unwrap().contains("relay-only"), "{ack}");
+    let (status, result) = f.submit(&forged, &f.actor).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert!(result.to_string().contains("relay-only"), "{result}");
+    assert!(
+        f.signals(&mut other).await.is_empty(),
+        "a forged signal reaches no one"
+    );
+}
+
+/// A request signals only when something changed: a repeated `mark_through`,
+/// a `mark_read` of a mention already read, on its own or by the read
+/// position, and a `carry_unread` after the
+/// carryover closed are `applied` on the wire and signal no one, alone or
+/// together in a batch; a real change signals once, after a request that
+/// changed nothing too. Every count is exact: the test waits for the sends
+/// to finish, not for quiet.
+/// Mutations: signal when any intent is `applied` (the old gate) → RED on the
+/// repeats; report every write as changed in buzz-db → RED likewise; count a
+/// mention the position covers as unread → RED on the mention read by
+/// position.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_a_write_that_changes_nothing_signals_no_one() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    // The account starts before the messages, so they are unread.
+    f.get("/buzz/v1/me/activity?kinds=channel").await;
+    let ping = f.post("for you", 1, true).await;
+    let later = f.post("later", 2, false).await;
+    let target = json!({ "channel_id": f.channel });
+    let through = json!({"type":"mark_through","target":target,"message_id":later});
+    let read = json!({"type":"mark_read","target":target,"message_id":ping});
+    let carry = json!({"type":"carry_unread","target":target});
+    let flag = json!({"type":"mark_unread","target":target});
+    let applied = |n: usize| json!(vec![json!({"status":"applied"}); n]);
+
+    // Each write below is `applied` on the wire; the count of signals after
+    // it is what the person's other devices see.
+    let mut signals_after = async |intents: Value| {
+        let n = intents.as_array().unwrap().len();
+        let result = f.write(intents).await;
+        assert_eq!(result["outcomes"], applied(n), "{result}");
+        f.signals(&mut phone).await.len()
+    };
+    assert_eq!(signals_after(json!([through])).await, 1, "first mark");
+    assert_eq!(signals_after(json!([through])).await, 0, "repeated mark");
+    assert_eq!(
+        signals_after(json!([read])).await,
+        0,
+        "mention read by position"
+    );
+    assert_eq!(
+        signals_after(json!([read])).await,
+        0,
+        "mention already read"
+    );
+    assert_eq!(signals_after(json!([carry])).await, 0, "carry after close");
+    assert_eq!(
+        signals_after(json!([through, read, carry])).await,
+        0,
+        "a batch of no-ops"
+    );
+    // A change among no-ops, and a change after a request of none: one each.
+    assert_eq!(signals_after(json!([through, flag, carry])).await, 1);
+    assert_eq!(signals_after(json!([read])).await, 0);
+    assert_eq!(signals_after(json!([through])).await, 1, "clears the flag");
+    let fresh = f.post("for you again", 3, true).await;
+    let read_fresh = json!({"type":"mark_read","target":target,"message_id":fresh});
+    assert_eq!(
+        signals_after(json!([read_fresh])).await,
+        1,
+        "an unread mention"
+    );
+    assert_eq!(
+        signals_after(json!([read_fresh])).await,
+        0,
+        "that mention read again"
+    );
+}
+
+// Regression for #10436: pre-0118 mentions may never be backfilled.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_legacy_mention_read_and_retry() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.unwrap();
+    let id = f.post("before migration", 1, true).await;
+    let pool = f.state.db.pool();
+    sqlx::query(
+        "UPDATE event_mentions SET received_at = NULL
+         WHERE community_id = $1 AND event_id = decode($2, 'hex')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let intent = json!({"type":"mark_read","target":{"channel_id":f.channel},"message_id":id});
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        let result = f.write(json!([intent])).await;
+        let stamped: bool = sqlx::query_scalar(
+            "SELECT read_at IS NOT NULL FROM event_mentions
+             WHERE community_id = $1 AND event_id = decode($2, 'hex') AND received_at IS NULL",
+        )
+        .bind(f.community.as_uuid())
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        attempts.push((
+            result["outcomes"].clone(),
+            stamped,
+            f.signals(&mut phone).await.len(),
+        ));
+    }
+    assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
 }

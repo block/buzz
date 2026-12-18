@@ -4374,6 +4374,9 @@ mod auto_join_index_postgres_tests;
 #[path = "tests/superseded_relay_lists_postgres_tests.rs"]
 mod superseded_relay_lists_postgres_tests;
 
+#[path = "tests/virtual_allowlist_index_postgres_tests.rs"]
+mod virtual_allowlist_index_postgres_tests;
+
 #[path = "tests/moderation_not_null_postgres_tests.rs"]
 mod moderation_not_null_postgres_tests;
 

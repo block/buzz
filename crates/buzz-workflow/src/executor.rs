@@ -54,15 +54,23 @@ impl TriggerContext {
     ///
     /// Returns `Some(&str)` for known fields; for webhook triggers, also
     /// checks `webhook_fields`. Returns `None` for unknown names.
+    ///
+    /// An empty `text`, `timestamp`, `emoji` or `message_id` falls back to a
+    /// same-named webhook field, so a webhook body like `{"text": "..."}`
+    /// resolves. `author` and `channel_id` come only from the server.
     pub fn get_field(&self, name: &str) -> Option<&str> {
-        match name {
-            "text" => Some(&self.text),
-            "author" => Some(&self.author),
-            "channel_id" => Some(&self.channel_id),
-            "timestamp" => Some(&self.timestamp),
-            "emoji" => Some(&self.emoji),
-            "message_id" => Some(&self.message_id),
-            other => self.webhook_fields.get(other).map(|s| s.as_str()),
+        let field = match name {
+            "author" => return Some(&self.author),
+            "channel_id" => return Some(&self.channel_id),
+            "text" => &self.text,
+            "timestamp" => &self.timestamp,
+            "emoji" => &self.emoji,
+            "message_id" => &self.message_id,
+            other => return self.webhook_fields.get(other).map(|s| s.as_str()),
+        };
+        match self.webhook_fields.get(name) {
+            Some(v) if field.is_empty() => Some(v),
+            _ => Some(field),
         }
     }
 }
@@ -284,7 +292,7 @@ pub fn build_eval_context(
     .map_err(|e| WorkflowError::ConditionError(e.to_string()))?;
 
     // Register webhook fields first as `trigger_FIELD` so that standard trigger
-    // fields inserted below always take precedence and cannot be spoofed.
+    // fields inserted below take precedence (see `TriggerContext::get_field`).
     for (key, val) in &trigger_ctx.webhook_fields {
         // Skip any key that would collide with a standard trigger_ or steps_ variable.
         if key.starts_with("trigger_") || key.starts_with("steps_") {
@@ -295,17 +303,16 @@ pub fn build_eval_context(
             .map_err(|e| WorkflowError::ConditionError(e.to_string()))?;
     }
 
-    let trigger_fields = [
-        ("trigger_text", trigger_ctx.text.as_str()),
-        ("trigger_author", trigger_ctx.author.as_str()),
-        ("trigger_channel_id", trigger_ctx.channel_id.as_str()),
-        ("trigger_timestamp", trigger_ctx.timestamp.as_str()),
-        ("trigger_emoji", trigger_ctx.emoji.as_str()),
-        ("trigger_message_id", trigger_ctx.message_id.as_str()),
-    ];
-
-    for (name, val) in &trigger_fields {
-        ctx.set_value((*name).into(), Value::String((*val).to_owned()))
+    for name in [
+        "text",
+        "author",
+        "channel_id",
+        "timestamp",
+        "emoji",
+        "message_id",
+    ] {
+        let val = trigger_ctx.get_field(name).unwrap_or_default();
+        ctx.set_value(format!("trigger_{name}"), Value::String(val.to_owned()))
             .map_err(|e| WorkflowError::ConditionError(e.to_string()))?;
     }
 
@@ -2223,6 +2230,52 @@ mod tests {
         ctx.webhook_fields
             .insert("repo".to_owned(), "buzz".to_owned());
         assert_eq!(ctx.get_field("repo"), Some("buzz"));
+    }
+
+    #[test]
+    fn webhook_body_fills_empty_reserved_fields() {
+        let mut ctx = TriggerContext {
+            channel_id: "channel-uuid-here".to_owned(),
+            ..Default::default()
+        };
+        for (k, v) in [
+            ("text", "Hello"),
+            ("message_id", "job-7"),
+            ("author", "spoof"),
+            ("channel_id", "spoof"),
+        ] {
+            ctx.webhook_fields.insert(k.to_owned(), v.to_owned());
+        }
+        let out = resolve_template(
+            "{{trigger.text}} {{trigger.message_id}} [{{trigger.author}}] {{trigger.channel_id}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(out, "Hello job-7 [] channel-uuid-here");
+    }
+
+    #[test]
+    fn webhook_body_does_not_override_set_reserved_fields() {
+        let mut ctx = make_trigger();
+        ctx.webhook_fields
+            .insert("text".to_owned(), "spoof".to_owned());
+        assert_eq!(ctx.get_field("text"), Some("P1 incident in production"));
+    }
+
+    #[tokio::test]
+    async fn condition_sees_webhook_text() {
+        let mut ctx = TriggerContext::default();
+        ctx.webhook_fields
+            .insert("text".to_owned(), "deploy done".to_owned());
+        let ok = evaluate_condition(
+            "str_contains(trigger_text, \"deploy\")",
+            &ctx,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert!(ok);
     }
 
     #[test]
