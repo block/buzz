@@ -96,6 +96,8 @@ older release can run against the database.
    }
    ```
 
+   On a relay in dual-control mode 2 the route answers `409 dual_control_required`; propose the same body with `buzz operator propose nip-fi-allowlist enable --community-id <uuid> --host <host>` and have a second operator approve it ([operator dual control](operator-dual-control.md)).
+
    A community owner or admin then adds keys with signed kind `9037`
    commands ([allowlist management](nips/NIP-FI.md#allowlist-management)).
    If the community has a JWT binding, include a current Bearer assertion

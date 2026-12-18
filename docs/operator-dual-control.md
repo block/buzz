@@ -7,14 +7,14 @@ A relay can require two operators for its most consequential operator actions. T
 In mode 2 these actions run only through an approved operator command:
 
 - relay roster changes, including granting or revoking the service operator role;
-- NIP-FI policy and members-only policy changes;
+- NIP-FI policy, the NIP-FI Nostr issuer allowlist switch (`propose nip-fi-allowlist enable|disable`) and members-only policy changes;
 - community ownership transfer, including legacy provisioning that would replace an existing owner (legacy provisioning that only sets the first owner of a new community stays a single-operator action);
 - community and user deletion approval;
 - starting a backfill;
 - an operator channel rename that needs operator authority (an archived channel, or one the operator doesn't administer);
 - changing the signer mode.
 
-Everything else (moderation, throttles, backfill pause/resume/retry/validate, create-only provisioning, archive, deletion intake, invites, member changes) stays a single-operator action. A direct call to a two-operator route in mode 2 answers `409` with code `dual_control_required`: flat on the operator origin (`{"error":"<message>","code":"dual_control_required"}`) and nested on the admin host (`{"error":{"code":"dual_control_required","message":"<message>","requestId":"…"}}`). In mode 1 every route behaves as before.
+Community owners and admins still edit allowlist keys themselves (kind `9037` and `/api/nip-fi/allowlist`); only the operator's switch needs two. Everything else (moderation, throttles, backfill pause/resume/retry/validate, create-only provisioning, archive, deletion intake, invites, member changes) stays a single-operator action. A direct call to a two-operator route in mode 2 answers `409` with code `dual_control_required`: flat on the operator origin (`{"error":"<message>","code":"dual_control_required"}`) and nested on the admin host (`{"error":{"code":"dual_control_required","message":"<message>","requestId":"…"}}`). In mode 1 every route behaves as before.
 
 ## Commands
 
@@ -29,7 +29,7 @@ buzz operator --origin https://ops.example cancel <command-id>
 
 - Completing the quorum executes the command in the same request: the proposal in mode 1, the approval in mode 2. The action and the command's receipt commit in one transaction.
 - Retrying with the same command ID returns the committed receipt. Reusing an ID with a different intent is refused.
-- An effect after commit (policy cache invalidation, the members-only sweep, channel discovery publication) is recorded with the receipt as `effects_pending` and cleared once it completes. A retry runs only an effect still outstanding, against current state: a members-only sweep whose community has since reopened is skipped. A failed publication stays outstanding until a retry succeeds.
+- An effect after commit (policy cache invalidation, the members-only sweep, closing a disabled allowlist issuer's sessions, channel discovery publication) is recorded with the receipt as `effects_pending` and cleared once it completes. A retry runs only an effect still outstanding, against current state: a members-only sweep whose community has since reopened is skipped. A failed publication stays outstanding until a retry succeeds.
 - A `nip_fi_policy` command answers its saved `receipt` (the policy as accepted) and a `live` readback of the operation's current state.
 - Executed is not successful. A `backfill_start` whose capture fails or times out executes with `receipt.outcome: "failed"` and the diagnostic in `receipt.detail`, counting the attempt as a direct start does; `buzz operator propose`/`approve` exit nonzero for it.
 - Commands don't expire. Approval re-checks every signer's eligibility and the command's saved preconditions, and fails if they no longer hold. Any eligible operator can cancel a pending command.

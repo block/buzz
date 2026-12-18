@@ -42,6 +42,7 @@ fn route_actions(method: &str, path: &str) -> Option<&'static [Action]> {
         ("POST", "/operator/communities/unarchive") => &[CommunityUnarchive],
         ("POST", "/operator/communities/delete") => &[DeletionIntake],
         ("POST", "/operator/communities/nip-fi-policy") => &[NipFiPolicy],
+        ("POST", "/operator/communities/nip-fi-allowlist") => &[NipFiAllowlist],
         ("POST", "/operator/communities/membership-policy") => &[MembershipPolicy],
         ("POST", "/operator/communities/transfer") => &[CommunityTransfer],
         ("POST", "/operator/communities/invites") => &[InviteMint],
@@ -136,6 +137,7 @@ fn direct_operators_routes_are_the_planned_set() {
         RosterRemove,
         BackfillStart,
         NipFiPolicy,
+        NipFiAllowlist,
         MembershipPolicy,
         CommunityTransfer,
         ProvisionOwnerRotation,
@@ -214,6 +216,7 @@ fn every_operators_handler_calls_the_gate() {
         include_str!("../operator.rs"),
         include_str!("../operator/community_policy.rs"),
         include_str!("../operator/membership_policy.rs"),
+        include_str!("../operator/nip_fi_allowlist.rs"),
         include_str!("../../handlers/community_provisioning.rs"),
     ];
     let start = admin.find("pub fn router(").unwrap();

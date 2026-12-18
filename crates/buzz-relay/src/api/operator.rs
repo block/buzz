@@ -8,7 +8,7 @@ pub(crate) mod community_policy;
 mod invites;
 mod members;
 pub(crate) mod membership_policy;
-mod nip_fi_allowlist;
+pub(crate) mod nip_fi_allowlist;
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
 pub use invites::mint_community_invite;
 pub use members::{list_community_members, write_community_member};
