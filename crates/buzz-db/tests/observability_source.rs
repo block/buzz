@@ -207,15 +207,16 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
 
     let side_effects = include_str!("../../buzz-relay/src/handlers/side_effects.rs");
     // The DM visibility snapshot reads its prior version in its write transaction.
-    let dm_snapshot = side_effects
-        .split_once("async fn write_dm_visibility_snapshot(")
-        .expect("side effects must write DM visibility snapshots")
+    let dm_store = include_str!("../src/store/dm.rs");
+    let dm_snapshot = dm_store
+        .split_once("pub async fn write_dm_visibility_snapshot(")
+        .expect("the DM store must write DM visibility snapshots")
         .1
         .split_once("\n}\n")
         .expect("the DM snapshot writer must end")
         .0;
-    assert!(dm_snapshot.contains("tx: &mut buzz_db::CommunityTx"));
-    assert!(dm_snapshot.contains("buzz_db::dm::lock_dm_visibility(tx,"));
+    assert!(dm_snapshot.contains("tx: &mut CommunityTx"));
+    assert!(dm_snapshot.contains("lock_dm_visibility(tx,"));
     let group_discovery = include_str!("../src/store/group_discovery.rs");
     assert!(group_discovery
         .contains("acquire_writer(pool, observability::WriterOperation::Maintenance)"));
@@ -2114,7 +2115,7 @@ fn event_insert_hook_inventory_carries_the_insert_timestamp() {
     let mut expected = [
         "event.rs: async fn insert_event_on(",
         "event.rs: pub(crate) async fn insert_event_with_thread_metadata_tx(",
-        "replaceable.rs: async fn replace_parameterized_event_in_transaction_impl(",
+        "replaceable.rs: pub(crate) async fn replace_parameterized_event_in_transaction_impl(",
         "replaceable.rs: pub(crate) async fn replace_addressable_event_under_lock(",
         "channel_members.rs: pub async fn replace_member_event(",
         "relay_members.rs: pub(crate) async fn write_nip43_membership_snapshot(",
@@ -4387,7 +4388,7 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
          soft_delete_event_and_update_thread_in_tx, which queues",
     ),
     (
-        "store/replaceable.rs: async fn replace_parameterized_event_in_transaction_impl(",
+        "store/replaceable.rs: pub(crate) async fn replace_parameterized_event_in_transaction_impl(",
         "replaceable and addressable kinds, plus the module's supersede macros",
     ),
     (

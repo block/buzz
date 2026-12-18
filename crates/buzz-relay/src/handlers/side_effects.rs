@@ -2850,8 +2850,8 @@ pub(crate) async fn persist_edit_metadata(
     }
     if let Some(converted) = &write.converted {
         // The channel left the DMs: its type, its members' roles and who has
-        // it hidden changed, so every cached view of them is stale.
-        state.invalidate_all_accessible_channels(tenant);
+        // it hidden changed. It stays private, so the open-channel list is
+        // unchanged and only its members' cached views are stale.
         state.invalidate_channel_visibility(tenant, channel_id);
         for member in &converted.members {
             state.invalidate_membership(tenant, channel_id, member);
