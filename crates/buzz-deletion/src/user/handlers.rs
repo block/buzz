@@ -21,19 +21,11 @@ pub(super) async fn dispatch(
     row: &EntityStage,
     options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
-    // Identity handlers journal uncertainty before sending and own their retry state.
-    if options.delete {
-        match row.stage.as_str() {
-            "gate_user" => {
-                let request = store.get(lease.request_id).await?;
-                super::gate::handle(store, lease, row, &request, options).await?;
-                return Ok(HandlerProgress::Advance);
-            }
-            "delete_account" => {
-                return super::delete_account::handle(store, lease, row, options).await
-            }
-            _ => {}
-        }
+    // The access block journals its outbound call before sending.
+    if options.delete && row.stage == "gate_user" {
+        let request = store.get(lease.request_id).await?;
+        super::gate::handle(store, lease, row, &request, options).await?;
+        return Ok(HandlerProgress::Advance);
     }
     let row = store.start_stage(lease, row.id).await?;
     let outcome = execute_and_save(store, lease, &row, options).await;
@@ -54,6 +46,9 @@ async fn execute_and_save(
     row: &EntityStage,
     options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
+    if options.delete && row.stage == "delete_account" {
+        return super::delete_account::handle(store, lease, row, options).await;
+    }
     if let Some(community) = row.target_community_id {
         if row.stage != "delete_owned_community" || !options.delete {
             let state = store
