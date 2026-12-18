@@ -20,7 +20,7 @@ use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_core::CommunityId;
 use buzz_db::channel_import::{
     BatchCommitOutcome, BatchPreflightOutcome, ChannelImportAuth, ChannelImportSession,
-    ImportSessionStatus, StartImportSessionParams,
+    ImportCommitHook, ImportSessionStatus, StartImportSessionParams,
 };
 use buzz_db::{DbError, Scope};
 use buzz_import::{
@@ -38,7 +38,7 @@ use super::auth::{self, Error, Principal};
 use crate::api::admin::auth::{lookup_admin_principal, AdminRole, AdminSource};
 use crate::api::media_access::MediaReadMode;
 use crate::channel_import::{
-    compute_in_batch_root_ids, current_unix_secs, extract_batch_attachment_hashes,
+    compute_in_batch_parent_ids, current_unix_secs, extract_batch_attachment_hashes,
     prepare_import_batch, SigningPolicy,
 };
 use crate::handlers::auth::BanSource;
@@ -206,7 +206,7 @@ fn session_to_response(session: ChannelImportSession) -> ImportSessionResponse {
     }
 }
 
-fn admin_source_label(source: AdminSource) -> &'static str {
+fn admin_source_label(source: &AdminSource) -> &'static str {
     match source {
         AdminSource::Config => "config",
         AdminSource::OwnerFallback => "owner_fallback",
@@ -252,54 +252,62 @@ async fn build_import_auth<'a>(
     ))
 }
 
-/// Emit a tamper-evident audit log entry whenever a relay Operator exercises
-/// operator privileges on a channel import (especially when minting `actor` tags).
-#[allow(clippy::too_many_arguments)]
-async fn record_operator_import_audit(
+/// Build a transaction-scoped commit hook that appends a tamper-evident audit
+/// log entry atomically inside the channel-import DB transaction whenever a
+/// relay Operator exercises operator privileges.
+///
+/// If audit persistence fails, the import transaction rolls back rather than
+/// committing an unaudited operator mutation.
+fn build_operator_import_audit_hook(
     state: &AppState,
     community_id: CommunityId,
-    actor_bytes: &[u8; 32],
-    operator_source: Option<AdminSource>,
+    actor_bytes: [u8; 32],
+    operator_source: Option<&AdminSource>,
     operation: &'static str,
-    job_id: Uuid,
     channel_id: Uuid,
     detail_extra: serde_json::Value,
-) {
-    let Some(source) = operator_source else {
-        return;
-    };
+) -> Option<ImportCommitHook<'static>> {
+    let source = operator_source?;
     let source_label = admin_source_label(source);
-    let detail = json!({
-        "operation": operation,
-        "operator_source": source_label,
-        "channel_id": channel_id.to_string(),
-        "job_id": job_id.to_string(),
-        "extra": detail_extra,
-    });
-    if let Some(audit_tx) = &state.audit_tx {
-        if let Err(err) = audit_tx
-            .send(NewAuditEntry {
-                community_id,
-                action: AuditAction::ChannelImport,
-                actor_pubkey: Some(actor_bytes.to_vec()),
-                object_id: Some(job_id.to_string()),
-                detail,
-            })
-            .await
-        {
-            tracing::error!("channel import audit channel closed — entry lost: {err}");
-            metrics::counter!("buzz_audit_send_errors_total").increment(1);
-        }
-    } else {
+    if state.audit.is_none() {
         tracing::info!(
             community_id = %community_id.as_uuid(),
             channel_id = %channel_id,
-            job_id = %job_id,
             operation,
             operator_source = source_label,
-            "operator channel import action"
+            "operator channel import action (audit service disabled)"
         );
+        return None;
     }
+    Some(Box::new(move |tx, job_id| {
+        Box::pin(async move {
+            let detail = json!({
+                "operation": operation,
+                "operator_source": source_label,
+                "channel_id": channel_id.to_string(),
+                "job_id": job_id.to_string(),
+                "extra": detail_extra,
+            });
+            buzz_audit::AuditService::log_in_transaction(
+                tx,
+                NewAuditEntry {
+                    community_id,
+                    action: AuditAction::ChannelImport,
+                    actor_pubkey: Some(actor_bytes.to_vec()),
+                    object_id: Some(job_id.to_string()),
+                    detail,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| match err {
+                buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => e,
+                other => {
+                    DbError::InvalidData(format!("operator import audit append failed: {other}"))
+                }
+            })
+        })
+    }))
 }
 
 /// Authorize every local Blossom media attachment referenced by `messages`
@@ -480,9 +488,27 @@ pub(super) async fn start_or_resume_job(
     let (import_auth, operator_source) =
         build_import_auth(&state, &principal, &actor_bytes).await?;
 
+    let audit_hook = build_operator_import_audit_hook(
+        &state,
+        community,
+        actor_bytes,
+        operator_source.as_ref(),
+        if req.resume_job_id.is_some() {
+            "resume_session"
+        } else {
+            "start_session"
+        },
+        req.channel_id,
+        json!({
+            "source_namespace": req.source_namespace,
+            "require_private_target": req.require_private_target,
+            "total_messages": req.total_messages,
+        }),
+    );
+
     let session = state
         .db
-        .start_or_resume_channel_import_session(
+        .start_or_resume_channel_import_session_with_hook(
             Scope::Channel(community, req.channel_id),
             &import_auth,
             StartImportSessionParams {
@@ -494,29 +520,10 @@ pub(super) async fn start_or_resume_job(
                 total_messages: req.total_messages,
                 require_private_target: req.require_private_target,
             },
+            audit_hook,
         )
         .await
         .map_err(|err| map_db_error(err, has_token_owner))?;
-
-    record_operator_import_audit(
-        &state,
-        community,
-        &actor_bytes,
-        operator_source,
-        if req.resume_job_id.is_some() {
-            "resume_session"
-        } else {
-            "start_session"
-        },
-        session.id,
-        session.channel_id,
-        json!({
-            "source_namespace": session.source_namespace,
-            "require_private_target": session.require_private_target,
-            "total_messages": session.total_messages,
-        }),
-    )
-    .await;
 
     let response_payload = session_to_response(session);
     let mut response = no_store_json(StatusCode::ACCEPTED, &response_payload);
@@ -749,15 +756,38 @@ pub(super) async fn commit_batch(
         };
 
         // Step 3: Detect any previously soft-deleted deterministic in-batch
-        // roots BEFORE signing their same-batch children.
-        let root_ids =
-            compute_in_batch_root_ids(&state.relay_keypair, &session, &req.messages, &policy)
-                .map_err(|err| map_db_error(err, has_token_owner))?;
-        let tombstoned_ids = state
-            .db
-            .lookup_tombstoned_event_ids(scope.clone(), &root_ids)
-            .await
+        // parents (top-level roots AND nested replies) BEFORE signing their
+        // same-batch children, iterating to a fixed point if degrading a nested
+        // parent yields another candidate ID.
+        let mut checked_parent_ids: HashSet<[u8; 32]> = HashSet::new();
+        let mut tombstoned_ids: HashSet<[u8; 32]> = HashSet::new();
+        loop {
+            let candidate_ids = compute_in_batch_parent_ids(
+                &state.relay_keypair,
+                &session,
+                &req.messages,
+                &parent_map,
+                &tombstoned_ids,
+                &policy,
+            )
             .map_err(|err| map_db_error(err, has_token_owner))?;
+            let unchecked: Vec<[u8; 32]> = candidate_ids
+                .into_iter()
+                .filter(|id| checked_parent_ids.insert(*id))
+                .collect();
+            if unchecked.is_empty() {
+                break;
+            }
+            let found = state
+                .db
+                .lookup_tombstoned_event_ids(scope.clone(), &unchecked)
+                .await
+                .map_err(|err| map_db_error(err, has_token_owner))?;
+            if found.is_empty() {
+                break;
+            }
+            tombstoned_ids.extend(found);
+        }
 
         // Step 4: Perform all Schnorr signing on a blocking thread OUTSIDE any
         // DB transaction or lock hold.
@@ -778,16 +808,33 @@ pub(super) async fn commit_batch(
         .map_err(|_| RespErr::from(Error::unavailable()))?
         .map_err(|err| map_db_error(err, has_token_owner))?;
 
-        // Step 5: Commit pre-signed batch with set-based UNNEST writes.
+        let batch_item_count = prepared.items.len();
+        let audit_hook = build_operator_import_audit_hook(
+            &state,
+            community,
+            actor_bytes,
+            operator_source.as_ref(),
+            "commit_batch",
+            channel_id,
+            json!({
+                "seq": req.seq,
+                "batch_messages": batch_item_count,
+                "trusted_actor_count": trusted_actor_count,
+            }),
+        );
+
+        // Step 5: Commit pre-signed batch with set-based UNNEST writes (and
+        // transactional operator audit append if applicable).
         let outcome = state
             .db
-            .commit_channel_import_batch(
+            .commit_channel_import_batch_with_hook(
                 scope.clone(),
                 job_id,
                 &import_auth,
                 req.seq,
                 digest,
                 prepared,
+                audit_hook,
             )
             .await
             .map_err(|err| map_db_error(err, has_token_owner))?;
@@ -797,21 +844,6 @@ pub(super) async fn commit_batch(
                 session,
                 newly_inserted,
             } => {
-                record_operator_import_audit(
-                    &state,
-                    community,
-                    &actor_bytes,
-                    operator_source,
-                    "commit_batch",
-                    job_id,
-                    channel_id,
-                    json!({
-                        "seq": req.seq,
-                        "newly_inserted": newly_inserted,
-                        "trusted_actor_count": trusted_actor_count,
-                    }),
-                )
-                .await;
                 return Ok(no_store_json(
                     StatusCode::OK,
                     &CommitImportBatchResponse {
@@ -920,34 +952,32 @@ async fn finish_job_with_status(
     let (import_auth, operator_source) =
         build_import_auth(&state, &principal, &actor_bytes).await?;
 
-    let session = state
-        .db
-        .finish_channel_import_session(
-            Scope::Channel(community, channel_id),
-            job_id,
-            &import_auth,
-            target_status,
-        )
-        .await
-        .map_err(|err| map_db_error(err, has_token_owner))?;
-
-    record_operator_import_audit(
+    let audit_hook = build_operator_import_audit_hook(
         &state,
         community,
-        &actor_bytes,
-        operator_source,
+        actor_bytes,
+        operator_source.as_ref(),
         match target_status {
             ImportSessionStatus::Completed => "complete_session",
             _ => "abort_session",
         },
-        job_id,
         channel_id,
         json!({
-            "status": session.status.as_str(),
-            "imported_messages": session.imported_messages,
+            "target_status": target_status.as_str(),
         }),
-    )
-    .await;
+    );
+
+    let session = state
+        .db
+        .finish_channel_import_session_with_hook(
+            Scope::Channel(community, channel_id),
+            job_id,
+            &import_auth,
+            target_status,
+            audit_hook,
+        )
+        .await
+        .map_err(|err| map_db_error(err, has_token_owner))?;
 
     Ok(no_store_json(StatusCode::OK, &session_to_response(session)))
 }

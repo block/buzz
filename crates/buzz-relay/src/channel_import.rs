@@ -405,10 +405,21 @@ fn materialize_message_parts(
 /// Called before signing so `Db::lookup_tombstoned_event_ids` can flag any
 /// previously soft-deleted root in the same batch, letting its same-batch
 /// children degrade cleanly to roots instead of rolling back on every retry.
-pub fn compute_in_batch_root_ids(
+/// Compute deterministic event IDs for every in-batch message (top-level roots
+/// AND nested replies) referenced as a `parent_source_message_id` by another
+/// message in `messages`, simulating [`prepare_import_batch`]'s parent
+/// resolution against `persisted_parents` and `known_tombstoned` without
+/// performing Schnorr signing.
+///
+/// The HTTP handler runs this in a small fixed-point loop against
+/// [`buzz_db::Db::lookup_tombstoned_event_ids`] so soft-deleted in-batch roots
+/// AND soft-deleted nested replies are detected before signing their children.
+pub fn compute_in_batch_parent_ids(
     relay_keys: &Keys,
     session: &ChannelImportSession,
     messages: &[ImportMessage],
+    persisted_parents: &HashMap<String, MappedImportEvent>,
+    known_tombstoned: &HashSet<[u8; 32]>,
     policy: &SigningPolicy,
 ) -> buzz_db::Result<Vec<[u8; 32]>> {
     let referenced: HashSet<&str> = messages
@@ -423,19 +434,46 @@ pub fn compute_in_batch_root_ids(
     let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
     let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
     let mut dummy_media = BTreeSet::new();
-    let mut root_ids = Vec::new();
+    let mut in_batch_parents: HashMap<String, MappedImportEvent> =
+        HashMap::with_capacity(referenced.len());
+    let mut parent_ids = Vec::with_capacity(referenced.len());
+
     for msg in messages {
-        if msg.parent_source_message_id.is_some()
-            || !referenced.contains(msg.source_message_id.as_str())
-        {
+        if !referenced.contains(msg.source_message_id.as_str()) {
             continue;
         }
-        let (effective_secs, _, final_content, tags, _, _, _, _) = materialize_message_parts(
+        let parent_ref = if let Some(ref parent_src_id) = msg.parent_source_message_id {
+            let mapped = in_batch_parents
+                .get(parent_src_id)
+                .or_else(|| persisted_parents.get(parent_src_id))
+                .ok_or_else(|| {
+                    DbError::InvalidData(format!(
+                        "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
+                    ))
+                })?;
+            if mapped.is_live {
+                Some(mapped.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (
+            effective_secs,
+            created_dt,
+            final_content,
+            tags,
+            _,
+            mapped_root_id,
+            mapped_root_ts,
+            mapped_depth,
+        ) = materialize_message_parts(
             session,
             &channel_id_str,
             &channel_disc,
             msg,
-            None,
+            parent_ref.as_ref(),
             policy,
             max_future_secs,
             &mut dummy_media,
@@ -447,9 +485,21 @@ pub fn compute_in_batch_root_ids(
             tags,
             final_content,
         )?;
-        root_ids.push(id);
+        let is_live = !known_tombstoned.contains(&id);
+        in_batch_parents.insert(
+            msg.source_message_id.clone(),
+            MappedImportEvent {
+                event_id: id,
+                created_at: created_dt,
+                root_event_id: mapped_root_id,
+                root_created_at: mapped_root_ts,
+                depth: mapped_depth,
+                is_live,
+            },
+        );
+        parent_ids.push(id);
     }
-    Ok(root_ids)
+    Ok(parent_ids)
 }
 
 /// Convert one validated batch of [`ImportMessage`]s into a relay-signed
@@ -886,16 +936,22 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let root_ids =
-            compute_in_batch_root_ids(&keys, &session_a, &[root.clone(), child.clone()], &policy)
-                .expect("compute root ids");
+        let root_ids = compute_in_batch_parent_ids(
+            &keys,
+            &session_a,
+            &[root.clone(), child.clone()],
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect("compute parent ids");
         assert_eq!(root_ids.len(), 1);
         let tombstones: HashSet<[u8; 32]> = root_ids.into_iter().collect();
 
         let degraded = prepare_import_batch(
             &keys,
             &session_a,
-            &[root, child],
+            &[root.clone(), child.clone()],
             &HashMap::new(),
             &tombstones,
             &policy,
@@ -907,5 +963,56 @@ mod tests {
             .first()
             .map(String::as_str)
             == Some("e")));
+
+        // Nested reply chain A -> B -> C where B is soft-deleted must also be
+        // discovered by `compute_in_batch_parent_ids` so C degrades cleanly.
+        let grandchild = ImportMessage {
+            source_message_id: "g1".into(),
+            created_at: 1_700_000_300,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "U3".into(),
+                display_name: "Cara".into(),
+                trusted_actor_pubkey: None,
+            },
+            content: "Reply to tombstoned nested reply B".into(),
+            parent_source_message_id: Some("c1".into()),
+            broadcast: false,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: false,
+        };
+        let nested_parent_ids = compute_in_batch_parent_ids(
+            &keys,
+            &session_a,
+            &[root.clone(), child.clone(), grandchild.clone()],
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect("compute nested parent ids");
+        assert_eq!(
+            nested_parent_ids.len(),
+            2,
+            "must include both root A and nested reply B"
+        );
+        let b_only_tombstone: HashSet<[u8; 32]> = [nested_parent_ids[1]].into_iter().collect();
+        let nested_prepared = prepare_import_batch(
+            &keys,
+            &session_a,
+            &[root, child, grandchild],
+            &HashMap::new(),
+            &b_only_tombstone,
+            &policy,
+        )
+        .expect("grandchild of tombstoned nested reply B degrades cleanly");
+        assert!(
+            nested_prepared.items[1].thread_meta.is_some(),
+            "B links to live root A"
+        );
+        assert!(
+            nested_prepared.items[2].thread_meta.is_none(),
+            "C must degrade to top-level root when nested parent B is tombstoned"
+        );
     }
 }
