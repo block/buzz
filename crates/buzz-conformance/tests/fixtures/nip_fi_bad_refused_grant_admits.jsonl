@@ -1,0 +1,4 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"delegate","role":"member","command":"cmd-2","verdict":"deny"}}
+{"schema_version":1,"action":{"type":"admit","session":"s0","transport":"ws","community":"community-a","aud":"community-a","signer":"delegate","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}

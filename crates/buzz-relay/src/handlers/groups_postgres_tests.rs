@@ -818,7 +818,7 @@ async fn a_group_takes_no_posts() {
 /// share a stream's name, whichever came first, since a group is mentioned
 /// with `@` and a channel with `#`.
 /// Mutation: drop migration 0122's index, or the `GROUP_NAME_INDEX` arm of
-/// `listed_name_taken`, or the `GroupNameTaken` arms in ingest → RED.
+/// `name_or_handle_taken`, or the `GroupNameTaken` arms in ingest → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn group_names_are_unique_among_groups() {

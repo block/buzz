@@ -204,6 +204,12 @@ pub struct Config {
     pub require_auth_token: bool,
     /// Opt-in private accessory API; disabled until explicitly deployed.
     pub buzz_v1_enabled: bool,
+    /// Send and advertise the `/buzz/v1` read-state signal. It needs
+    /// `buzz_v1_enabled` too. The signal travels on the community's global
+    /// Redis topic, which every relay node reads, and a node without this
+    /// code has no reader check for it. So it is set only after the whole
+    /// fleet runs this code, and unset before a rollback. Dark by default.
+    pub buzz_v1_read_state_signal_enabled: bool,
     /// Opt-in NIP-CL compact membership projection; dark by default.
     pub membership_snapshot_enabled: bool,
     /// Opt-in NIP-CL public memberships, independent of self discovery.
@@ -402,6 +408,11 @@ pub struct Config {
     /// `BUZZ_GROUPS_ENABLED=false` the relay refuses group creates but keeps
     /// enforcing every group rule on groups that already exist.
     pub groups_enabled: bool,
+
+    /// Whether messages may mention groups (NOSTR.md, Mentionable groups).
+    /// Defaults to false. While it is off the relay refuses to turn a
+    /// group's `mentionable` on.
+    pub mentionable_groups: bool,
 
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
@@ -1040,6 +1051,7 @@ impl Config {
         let age_attestation_required = env.get(&settings::AGE_ATTESTATION_REQUIRED).map_err(get)?;
         let audit_enabled = env.get(&settings::AUDIT_ENABLED).map_err(get)?;
         let groups_enabled = env.get(&settings::GROUPS_ENABLED).map_err(get)?;
+        let mentionable_groups = env.get(&settings::MENTIONABLE_GROUPS).map_err(get)?;
         let workflow_agent_mentions = env.get(&settings::WORKFLOW_AGENT_MENTIONS).map_err(get)?;
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
@@ -1079,6 +1091,11 @@ impl Config {
         }
 
         let buzz_v1_enabled = env.get(&settings::V1_ENABLED).map_err(get)?;
+        // Like every v1 setting, ignored while v1 is off.
+        let buzz_v1_read_state_signal_enabled = buzz_v1_enabled
+            && env
+                .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
+                .map_err(get)?;
         // Read only when enabled: a disabled relay ignores every v1 setting.
         let buzz_v1_retention_seconds =
             match env.get(&settings::V1_RETENTION_SECONDS).map_err(get)? {
@@ -1093,6 +1110,7 @@ impl Config {
         let nip_fi_resolver_bounds =
             crate::nip_fi_resolver::ResolverBounds::from_snapshot(env, db_pool_size)?;
         if nip_fi.source == crate::nip_fi_config::CommunitySource::Database
+            && !nip_fi.is_virtual_only()
             && nip_fi_provision_binding.is_none()
         {
             return Err(ConfigError::InvalidValue(
@@ -1126,6 +1144,7 @@ impl Config {
             client_ip_header,
             require_auth_token,
             buzz_v1_enabled,
+            buzz_v1_read_state_signal_enabled,
             membership_snapshot_enabled: env
                 .get(&settings::MEMBERSHIP_SNAPSHOT_ENABLED)
                 .map_err(get)?,
@@ -1166,6 +1185,7 @@ impl Config {
             media_uploads_per_minute,
             audit_enabled,
             groups_enabled,
+            mentionable_groups,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: env
                 .get(&settings::WORKFLOW_ALLOW_HTTP_WEBHOOKS)
@@ -1648,28 +1668,28 @@ mod tests {
         );
     }
 
-    // The three `source=database` startup guards. Mutation: dropping any one
-    // lets that configuration start.
-    #[test]
-    fn database_source_config_guards_refuse_startup() {
-        const VARS: [&str; 6] = [
+    fn isolate_database_source_env() -> [RestoreEnv; 6] {
+        [
             "BUZZ_NIP_FI_COMMUNITY_SOURCE",
             "BUZZ_NIP_FI_COMMUNITIES",
             "BUZZ_NIP_FI_ISSUERS",
             "BUZZ_NIP_FI_PROVISION_BINDING",
             "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
             "BUZZ_NIP_FI_MODE",
-        ];
-        struct Clear;
-        impl Drop for Clear {
-            fn drop(&mut self) {
-                for v in VARS {
-                    std::env::remove_var(v);
-                }
-            }
-        }
+        ]
+        .map(|name| {
+            let before = std::env::var(name).ok();
+            std::env::remove_var(name);
+            RestoreEnv { name, before }
+        })
+    }
+
+    // The three `source=database` startup guards. Mutation: dropping any one
+    // lets that configuration start.
+    #[test]
+    fn database_source_config_guards_refuse_startup() {
         let _guards = env_guards();
-        let _clear = Clear;
+        let _restore = isolate_database_source_env();
         let refusal = || match Config::from_env() {
             Err(ConfigError::InvalidValue(message)) => message,
             other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
@@ -1708,6 +1728,21 @@ mod tests {
         );
         let config = Config::from_env().expect("complete database-source config");
         assert!(config.nip_fi_provision_binding.is_some());
+    }
+
+    #[test]
+    fn database_source_virtual_only_starts_without_provision_binding() {
+        let _guards = env_guards();
+        let _restore = isolate_database_source_env();
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database");
+        std::env::set_var("BUZZ_NIP_FI_ISSUERS", "[]");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+        std::env::remove_var("BUZZ_NIP_FI_PROVISION_BINDING");
+
+        let config = Config::from_env().expect("virtual-only enforce config");
+        assert!(config.nip_fi.is_virtual_only());
+        assert!(config.nip_fi_provision_binding.is_none());
     }
 
     // Mutation: parsing the resolver bounds only when the resolver is built
@@ -2230,6 +2265,36 @@ mod tests {
         ));
     }
 
+    fn set_or_remove(key: &str, value: Option<impl AsRef<std::ffi::OsStr>>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn read_state_signal_needs_v1_and_its_own_flag() {
+        let _guards = env_guards();
+        const KEYS: [&str; 2] = ["BUZZ_V1_ENABLED", "BUZZ_V1_READ_STATE_SIGNAL_ENABLED"];
+        let previous = KEYS.map(std::env::var_os);
+        let cases = [
+            (None, None),
+            (Some("true"), None),
+            (None, Some("true")),
+            (Some("true"), Some("true")),
+        ];
+        let enabled = cases.map(|(v1, signal): (Option<&str>, Option<&str>)| {
+            set_or_remove(KEYS[0], v1);
+            set_or_remove(KEYS[1], signal);
+            Config::from_env().map(|config| config.buzz_v1_read_state_signal_enabled)
+        });
+        for (key, value) in KEYS.into_iter().zip(previous) {
+            set_or_remove(key, value);
+        }
+        let enabled = enabled.map(|result| result.expect("config parses"));
+        assert_eq!(enabled, [false, false, false, true]);
+    }
+
     #[test]
     fn malformed_relay_owner_pubkey_is_a_startup_error_not_warn_and_ignore() {
         let _guards = env_guards();
@@ -2701,6 +2766,30 @@ mod tests {
         } else {
             std::env::remove_var("BUZZ_AUDIT_ENABLED");
         }
+    }
+
+    #[test]
+    fn mentionable_groups_default_off_and_accept_explicit_on() {
+        const NAME: &str = "BUZZ_MENTIONABLE_GROUPS";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(Config::from_env().unwrap().mentionable_groups, expected);
+        }
+        std::env::set_var(NAME, "sometimes");
+        let invalid = Config::from_env();
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
+        }
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue(ref message)) if message.contains(NAME)
+        ));
     }
 
     #[test]
