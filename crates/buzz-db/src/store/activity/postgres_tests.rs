@@ -21,6 +21,8 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+mod group_mentions_postgres_tests;
+
 struct Fixture {
     db: Db,
     pool: PgPool,

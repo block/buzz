@@ -32,6 +32,7 @@
 
 mod attention;
 mod fill;
+mod groups;
 mod model;
 mod read;
 mod writer;
