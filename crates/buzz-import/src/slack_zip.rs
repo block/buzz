@@ -2,7 +2,8 @@
 //!
 //! Reads `channels.json`, `users.json`, and `<channel>/YYYY-MM-DD.json` entries
 //! directly from a local Slack export `.zip` without unpacking the archive to
-//! disk, enforcing a per-entry decompression size cap against zip bombs.
+//! disk, enforcing per-entry, aggregate decompressed byte, entry-count, and
+//! channel message-count ceilings against zip bombs and OOM exhaustion.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -16,6 +17,36 @@ use crate::slack::{SlackChannel, SlackMessage, SlackUser};
 
 /// Default maximum uncompressed bytes read from any single ZIP entry (64 MiB).
 pub const DEFAULT_MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum cumulative uncompressed bytes read across an archive (256 MiB).
+pub const DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Default maximum entries permitted inside a Slack export archive.
+pub const DEFAULT_MAX_ZIP_ENTRIES: usize = 50_000;
+/// Default maximum raw Slack messages loaded for a single channel.
+pub const DEFAULT_MAX_CHANNEL_MESSAGES: usize = 250_000;
+
+/// Resource limits applied when reading a Slack export `.zip`.
+#[derive(Debug, Clone, Copy)]
+pub struct SlackZipLimits {
+    /// Maximum decompressed bytes per individual ZIP entry.
+    pub max_entry_bytes: u64,
+    /// Maximum cumulative decompressed bytes across all entries read.
+    pub max_total_bytes: u64,
+    /// Maximum total entries allowed in the ZIP central directory.
+    pub max_entries: usize,
+    /// Maximum decoded Slack messages loaded for one channel.
+    pub max_channel_messages: usize,
+}
+
+impl Default for SlackZipLimits {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: DEFAULT_MAX_ZIP_ENTRY_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_UNCOMPRESSED_BYTES,
+            max_entries: DEFAULT_MAX_ZIP_ENTRIES,
+            max_channel_messages: DEFAULT_MAX_CHANNEL_MESSAGES,
+        }
+    }
+}
 
 /// Errors returned while reading a standard Slack export `.zip`.
 #[derive(Debug, Error)]
@@ -42,6 +73,26 @@ pub enum SlackZipError {
         /// Byte ceiling.
         limit: u64,
     },
+    /// Cumulative decompressed bytes across entries exceeded the archive budget.
+    #[error("cumulative decompressed bytes exceeded archive limit ({limit} bytes)")]
+    ArchiveTooLarge {
+        /// Cumulative byte ceiling.
+        limit: u64,
+    },
+    /// Archive central directory contained too many entries.
+    #[error("zip archive contains {count} entries, exceeding limit ({limit})")]
+    TooManyEntries {
+        /// Observed entry count.
+        count: usize,
+        /// Entry ceiling.
+        limit: usize,
+    },
+    /// Decoded channel messages exceeded the configured ceiling.
+    #[error("channel contains more than {limit} messages")]
+    TooManyMessages {
+        /// Message ceiling.
+        limit: usize,
+    },
     /// Requested channel was not found in `channels.json` (or `groups.json`).
     #[error("slack channel {0:?} not found in export archive")]
     ChannelNotFound(String),
@@ -59,23 +110,44 @@ pub struct SlackLookupMaps {
 /// Reader over a standard Slack export `.zip` archive.
 pub struct SlackExportZip<R: Read + Seek> {
     archive: ZipArchive<R>,
-    max_entry_bytes: u64,
+    limits: SlackZipLimits,
+    total_bytes_read: u64,
 }
 
 impl SlackExportZip<File> {
-    /// Open a standard Slack export `.zip` from disk with [`DEFAULT_MAX_ZIP_ENTRY_BYTES`].
+    /// Open a standard Slack export `.zip` from disk with [`SlackZipLimits::default`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SlackZipError> {
         let file = File::open(path)?;
-        Self::new(file, DEFAULT_MAX_ZIP_ENTRY_BYTES)
+        Self::with_limits(file, SlackZipLimits::default())
     }
 }
 
 impl<R: Read + Seek> SlackExportZip<R> {
-    /// Wrap any seekable reader with an explicit per-entry decompression byte cap.
+    /// Wrap any seekable reader with an explicit per-entry decompression byte cap
+    /// and default aggregate limits.
     pub fn new(reader: R, max_entry_bytes: u64) -> Result<Self, SlackZipError> {
+        Self::with_limits(
+            reader,
+            SlackZipLimits {
+                max_entry_bytes,
+                ..SlackZipLimits::default()
+            },
+        )
+    }
+
+    /// Wrap any seekable reader with explicit [`SlackZipLimits`].
+    pub fn with_limits(reader: R, limits: SlackZipLimits) -> Result<Self, SlackZipError> {
+        let archive = ZipArchive::new(reader)?;
+        if archive.len() > limits.max_entries {
+            return Err(SlackZipError::TooManyEntries {
+                count: archive.len(),
+                limit: limits.max_entries,
+            });
+        }
         Ok(Self {
-            archive: ZipArchive::new(reader)?,
-            max_entry_bytes,
+            archive,
+            limits,
+            total_bytes_read: 0,
         })
     }
 
@@ -85,42 +157,59 @@ impl<R: Read + Seek> SlackExportZip<R> {
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(e) => return Err(SlackZipError::Zip(e)),
         };
-        let limit = self.max_entry_bytes;
+        let remaining_total = self
+            .limits
+            .max_total_bytes
+            .saturating_sub(self.total_bytes_read);
+        let cap = self.limits.max_entry_bytes.min(remaining_total);
         let mut buf = Vec::new();
-        let mut limited = file.take(limit.saturating_add(1));
+        let mut limited = file.take(cap.saturating_add(1));
         limited.read_to_end(&mut buf)?;
-        if (buf.len() as u64) > limit {
+        let read_len = buf.len() as u64;
+        if read_len > self.limits.max_entry_bytes {
             return Err(SlackZipError::EntryTooLarge {
                 entry: entry_name.to_string(),
-                limit,
+                limit: self.limits.max_entry_bytes,
             });
         }
+        if self.total_bytes_read.saturating_add(read_len) > self.limits.max_total_bytes {
+            return Err(SlackZipError::ArchiveTooLarge {
+                limit: self.limits.max_total_bytes,
+            });
+        }
+        self.total_bytes_read = self.total_bytes_read.saturating_add(read_len);
         Ok(Some(buf))
     }
 
-    /// List public channels from `channels.json` (and optionally private
-    /// channels from `groups.json` when `include_private_groups` is true).
-    /// Never reads `dms.json` or `mpims.json`.
+    /// List public channels from `channels.json` (`is_private = false`) and
+    /// optionally private channels from `groups.json` (`is_private = true`)
+    /// when `include_private_groups` is true. Never reads `dms.json` or `mpims.json`.
     pub fn list_channels(
         &mut self,
         include_private_groups: bool,
     ) -> Result<Vec<SlackChannel>, SlackZipError> {
         let mut channels = Vec::new();
         if let Some(bytes) = self.read_entry_bounded("channels.json")? {
-            let parsed: Vec<SlackChannel> =
+            let mut parsed: Vec<SlackChannel> =
                 serde_json::from_slice(&bytes).map_err(|source| SlackZipError::Json {
                     entry: "channels.json".to_string(),
                     source,
                 })?;
+            for ch in &mut parsed {
+                ch.is_private = false;
+            }
             channels.extend(parsed);
         }
         if include_private_groups {
             if let Some(bytes) = self.read_entry_bounded("groups.json")? {
-                let parsed: Vec<SlackChannel> =
+                let mut parsed: Vec<SlackChannel> =
                     serde_json::from_slice(&bytes).map_err(|source| SlackZipError::Json {
                         entry: "groups.json".to_string(),
                         source,
                     })?;
+                for ch in &mut parsed {
+                    ch.is_private = true;
+                }
                 channels.extend(parsed);
             }
         }
@@ -161,7 +250,8 @@ impl<R: Read + Seek> SlackExportZip<R> {
     }
 
     /// Load all messages for `channel_name` by streaming its `<channel_name>/*.json`
-    /// daily files in sorted filename order.
+    /// daily files in sorted filename order, enforcing both aggregate byte and
+    /// message-count caps.
     pub fn load_channel_messages(
         &mut self,
         channel_name: &str,
@@ -197,6 +287,12 @@ impl<R: Read + Seek> SlackExportZip<R> {
                         entry: entry_name,
                         source,
                     })?;
+                if messages.len().saturating_add(day_msgs.len()) > self.limits.max_channel_messages
+                {
+                    return Err(SlackZipError::TooManyMessages {
+                        limit: self.limits.max_channel_messages,
+                    });
+                }
                 messages.append(&mut day_msgs);
             }
         }
@@ -230,11 +326,15 @@ mod tests {
     }
 
     #[test]
-    fn reads_multi_day_standard_slack_export_zip_and_converts() {
+    fn reads_multi_day_standard_slack_export_zip_and_preserves_private_provenance() {
         let zip_buf = build_test_zip(&[
             (
                 "channels.json",
                 r#"[{"id":"C1","name":"engineering","is_archived":false}]"#,
+            ),
+            (
+                "groups.json",
+                r#"[{"id":"G1","name":"secret-ops","is_archived":false}]"#,
             ),
             (
                 "users.json",
@@ -252,9 +352,12 @@ mod tests {
         ]);
 
         let mut export = SlackExportZip::new(zip_buf, DEFAULT_MAX_ZIP_ENTRY_BYTES).unwrap();
-        let channels = export.list_channels(false).unwrap();
-        assert_eq!(channels.len(), 1);
+        let channels = export.list_channels(true).unwrap();
+        assert_eq!(channels.len(), 2);
         assert_eq!(channels[0].name, "engineering");
+        assert!(!channels[0].is_private);
+        assert_eq!(channels[1].name, "secret-ops");
+        assert!(channels[1].is_private);
 
         let maps = export.load_lookup_maps(false).unwrap();
         let raw = export.load_channel_messages("engineering").unwrap();
@@ -277,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_per_entry_decompression_size_cap() {
+    fn enforces_per_entry_aggregate_bytes_and_message_count_caps() {
         let big = "a".repeat(2048);
         let zip_buf = build_test_zip(&[("channels.json", &big)]);
         let mut export = SlackExportZip::new(zip_buf, 1024).unwrap();
@@ -285,5 +388,53 @@ mod tests {
             .list_channels(false)
             .expect_err("oversized entry must fail closed");
         assert!(matches!(err, SlackZipError::EntryTooLarge { .. }));
+
+        // Aggregate decompressed bytes cap across multiple individually small entries.
+        let day_a = format!(
+            r#"[{{"type":"message","ts":"1700000001.000001","text":"{}"}}]"#,
+            "x".repeat(400)
+        );
+        let day_b = format!(
+            r#"[{{"type":"message","ts":"1700000002.000001","text":"{}"}}]"#,
+            "y".repeat(400)
+        );
+        let zip_agg = build_test_zip(&[
+            ("eng/2026-11-01.json", &day_a),
+            ("eng/2026-11-02.json", &day_b),
+        ]);
+        let mut export_agg = SlackExportZip::with_limits(
+            zip_agg,
+            SlackZipLimits {
+                max_entry_bytes: 600,
+                max_total_bytes: 700,
+                max_entries: 100,
+                max_channel_messages: 100,
+            },
+        )
+        .unwrap();
+        let err = export_agg
+            .load_channel_messages("eng")
+            .expect_err("aggregate decompressed cap must trigger");
+        assert!(matches!(err, SlackZipError::ArchiveTooLarge { .. }));
+
+        // Message count ceiling.
+        let zip_cnt = build_test_zip(&[
+            ("eng/2026-11-01.json", &day_a),
+            ("eng/2026-11-02.json", &day_b),
+        ]);
+        let mut export_cnt = SlackExportZip::with_limits(
+            zip_cnt,
+            SlackZipLimits {
+                max_entry_bytes: 10_000,
+                max_total_bytes: 10_000,
+                max_entries: 100,
+                max_channel_messages: 1,
+            },
+        )
+        .unwrap();
+        let err = export_cnt
+            .load_channel_messages("eng")
+            .expect_err("message count cap must trigger");
+        assert!(matches!(err, SlackZipError::TooManyMessages { .. }));
     }
 }

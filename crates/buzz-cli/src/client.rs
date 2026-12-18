@@ -1169,14 +1169,25 @@ impl BuzzClient {
                 Proof::post(&url, &body_bytes),
             )
             .await?;
-        let resp = req.send().await?;
+        let mut resp = req.send().await?;
         let status = resp.status();
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let text = resp.text().await?;
+        const MAX_RAW_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > MAX_RAW_RESPONSE_BYTES {
+                return Err(CliError::Other(format!(
+                    "relay response exceeded maximum allowed size ({MAX_RAW_RESPONSE_BYTES} bytes)"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|e| CliError::Other(format!("relay response was not valid UTF-8: {e}")))?;
         Ok((status, retry_after, text))
     }
 
