@@ -191,7 +191,8 @@ mod postgres_tests {
     }
 
     /// Replaying a disable command's outstanding effect after a re-enable
-    /// records no switch, so the owner's next grant still replays as legal.
+    /// records no switch, so the owner's next grant still replays as legal,
+    /// and still closes the retired issuer's sessions.
     /// Mutation: trace on replay in `nip_fi_allowlist::after_commit` → RED.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires Postgres and Redis"]
@@ -201,16 +202,47 @@ mod postgres_tests {
         assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
         assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
         assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
+        // A session of the retired issuer, opened after the first disable.
+        const ISSUER: &str = "https://retired-issuer.example";
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let conn_id = Uuid::new_v4();
+        let mgr = &f.state.conn_manager;
+        mgr.register(
+            conn_id,
+            tokio::sync::mpsc::channel(8).0,
+            tokio::sync::mpsc::channel(8).0,
+            tokio::sync::mpsc::channel(1).0,
+            None,
+            cancel.clone(),
+            f.community,
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            3,
+            crate::state::CommunityConnectionControl::new(cancel.clone()),
+        );
+        mgr.set_authenticated_identity(
+            conn_id,
+            vec![7u8; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                ISSUER, None, 3,
+            )),
+        );
         sqlx::query(
-            "UPDATE operator_commands SET effects_pending = \
-             '{\"effect\":\"nip_fi_allowlist\",\"enabled\":false,\"retired\":null}' \
-             WHERE id = $1",
+            "UPDATE operator_commands SET effects_pending = jsonb_build_object( \
+             'effect', 'nip_fi_allowlist', 'enabled', false, \
+             'retired', jsonb_build_object('issuer', $2::text, 'through', 8)) WHERE id = $1",
         )
         .bind(disable)
+        .bind(ISSUER)
         .execute(f.state.db.pool())
         .await
         .expect("owe the disable's effect");
+        assert!(!cancel.is_cancelled());
         assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
+        assert!(
+            cancel.is_cancelled(),
+            "the replay closes the retired session"
+        );
         let listed = Keys::generate();
         assert_eq!(
             code(&f.edit(&f.owner, &listed, true).await),
