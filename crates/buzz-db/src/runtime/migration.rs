@@ -1608,6 +1608,7 @@ mod postgres_tests {
             "personal_read_accounts",
             "personal_read_frontiers",
             "event_mentions",
+            "group_mention_reads",
             "user_mentions",
             "user_mentions_activation",
             "workflow_runs",
@@ -2723,7 +2724,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,group_mention_reads,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2785,7 +2786,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,group_mention_reads,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

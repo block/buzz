@@ -70,6 +70,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/personal_read_frontiers.sql
 \i tables/public/events.sql
 \i tables/public/event_mentions.sql
+\i tables/public/group_mention_reads.sql
 \i tables/public/user_mentions.sql
 \i tables/public/user_mentions_activation.sql
 \i tables/public/workflows.sql
