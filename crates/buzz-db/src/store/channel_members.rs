@@ -1745,6 +1745,42 @@ pub async fn membership_pairs(
         .collect()
 }
 
+/// How many distinct active members the given channels have besides
+/// `excluded`, by the membership rule of [`membership_pairs`] (writers and
+/// deleted channels left out), counting no further than `cap`. A caller
+/// that only compares the count with a limit reads at most `cap` members,
+/// however large the channels are.
+pub async fn count_members_among(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    excluded: &[Vec<u8>],
+    cap: i64,
+) -> Result<i64> {
+    if channel_ids.is_empty() || cap <= 0 {
+        return Ok(0);
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT DISTINCT cm.pubkey FROM channel_members cm \
+         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer' AND NOT (cm.pubkey = ANY($3)) \
+         LIMIT $4) counted",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_ids)
+    .bind(excluded)
+    .bind(cap)
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok(count)
+}
+
 /// Returns all active members of the given channel, ordered by `joined_at`.
 ///
 /// The roster is returned in full and is never truncated: callers use it to
@@ -3129,6 +3165,21 @@ impl Db {
     ) -> Result<Vec<(Uuid, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
+    }
+
+    /// How many distinct active members the channels have besides
+    /// `excluded`, counting no further than `cap`.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "count_members_among", system = "postgresql")]
+    pub async fn count_members_among(
+        &self,
+        scope: Scope,
+        excluded: &[Vec<u8>],
+        cap: i64,
+    ) -> Result<i64> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        count_members_among(&self.pool, community_id, channel_ids, excluded, cap).await
     }
 
     /// Returns all active members of a channel.
