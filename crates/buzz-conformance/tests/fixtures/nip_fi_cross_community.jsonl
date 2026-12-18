@@ -1,0 +1,8 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"enable","community":"community-b","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-b","principal":"someone-else","role":"admin","command":"cmd-2","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s1","transport":"ws","community":"community-a","aud":"community-a","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s2","transport":"ws","community":"community-b","aud":"community-b","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"deny"}}
+{"schema_version":1,"action":{"type":"admit","session":"s3","transport":"ws","community":"community-b","aud":"community-b","signer":"delegate","owner":"principal","evidence":"valid","deadline":10000,"verdict":"deny"}}
+{"schema_version":1,"action":{"type":"admit","session":"s4","transport":"ws","community":"community-c","aud":"community-c","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"deny"}}

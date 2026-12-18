@@ -1,0 +1,9 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"delegate","role":"admin","command":"cmd-2","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"enable","community":"community-b","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-b","principal":"delegate","role":"admin","command":"cmd-3","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s1","transport":"ws","community":"community-a","aud":"community-a","signer":"delegate","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s2","transport":"ws","community":"community-b","aud":"community-b","signer":"delegate","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"owner_link","community":"community-a","agent":"delegate","owner":"principal"}}
+{"schema_version":1,"action":{"type":"admit","session":"s3","transport":"ws","community":"community-a","aud":"community-a","signer":"delegate","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
