@@ -357,6 +357,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         buzz_relay::settings::provider::FeatureFlags::from_snapshot(Arc::clone(&env)).await?,
     );
 
+    buzz_db::git_visibility::set_trace_enabled(process_setting(
+        &env,
+        &settings::TRACE_DISCUSSION_AUDIENCE,
+    ));
     let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,

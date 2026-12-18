@@ -528,6 +528,19 @@ migration's lock budgets, then runs pgschema. For the trigger drops see
 foreign keys on `events` and, before `20261209173346` dropped it, `delivery_log`, apply
 `0104`.
 
+Nor can pgschema add a column to a partitioned table: it plans an `ADD COLUMN`
+for each partition as well, which PostgreSQL refuses (`42809`). Apply the
+column's migration first; for `events.repo_coordinate`, apply `20261209215727`
+and `20261209224433`. Nor can it hold a partitioned table's `CHECK` at
+`NOT VALID`: it plans a drop and re-add on each partition, which PostgreSQL
+refuses (`42P16`). So a pgschema deployment takes two steps before apply:
+commit the column and its `NOT VALID` check, then, in a separate transaction,
+`VALIDATE CONSTRAINT events_repo_coordinate_shape`. The validation scans
+`events` under `SHARE UPDATE EXCLUSIVE`, so writes continue (Rule 3), but it
+sets no `statement_timeout` and runs as long as the scan. Relays that only
+auto-migrate keep the check `NOT VALID` until a later migration validates it.
+The test launchers run both steps with `scripts/add-partitioned-columns.sql`.
+
 ### 6. Bound every lock and statement
 
 - Every migration MUST start with `SET LOCAL lock_timeout` (enforced by

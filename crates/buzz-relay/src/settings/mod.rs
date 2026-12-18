@@ -1728,6 +1728,13 @@ pub static STORAGE_METRICS: Startup<crate::storage_sweep::StorageMetricsMode> = 
     "Storage metrics reader: on unless off.",
 );
 
+pub static TRACE_DISCUSSION_AUDIENCE: Startup<bool> = startup(
+    "BUZZ_TRACE_DISCUSSION_AUDIENCE",
+    PROCESS,
+    Parse::Lenient(false, exactly_true),
+    "Set to `true` with `buzz_discussion_audience=trace` to record repository audience decisions. Traced Git reads use the primary database.",
+);
+
 // Read before logging starts, straight from the process environment.
 raw!(RUST_LOG, "RUST_LOG", PROCESS, "Log filter.");
 raw!(
@@ -1934,6 +1941,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &POD_IP,
     &DISCOVERY_REPAIR_LOOKBACK_HOURS,
     &STORAGE_METRICS,
+    &TRACE_DISCUSSION_AUDIENCE,
     &RUST_LOG,
     &OTEL_FILTER,
     &OTEL_SERVICE_NAME,
@@ -1961,6 +1969,15 @@ mod tests {
             assert_eq!(limit(value), default, "{value:?}");
         }
         assert_eq!(limit(Some(" 12 ")), 12);
+    }
+
+    #[test]
+    fn discussion_audience_trace_requires_explicit_opt_in() {
+        for (value, expected) in [(None, false), (Some("1"), false), (Some("true"), true)] {
+            let pairs = value.map(|v| ("BUZZ_TRACE_DISCUSSION_AUDIENCE", v));
+            let env = registry::EnvSnapshot::from_pairs(&RELAY_SETTINGS, pairs).unwrap();
+            assert_eq!(env.get(&TRACE_DISCUSSION_AUDIENCE).unwrap(), expected);
+        }
     }
 
     const DOC: &str = "docs/relay-settings.md";

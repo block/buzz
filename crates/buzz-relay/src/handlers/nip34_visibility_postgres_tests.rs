@@ -265,23 +265,33 @@ async fn nip34_visibility_follows_current_binding() {
         &owner,
         1630,
         "rooted status",
+        &[&["e", &issue_id, "", "root"], &["a", &coord]],
+        at,
+    );
+    let conflicting_status = signed(
+        &owner,
+        1630,
+        "conflicting status",
         &[&["e", &issue_id, "", "root"], &["a", &public_coord]],
         at,
     );
-    let status_id = status.id.to_hex();
-    state
-        .db
-        .insert_event(Scope::Home(tenant.community()), &status)
-        .await
-        .unwrap();
+    for event in [&status, &conflicting_status] {
+        state
+            .db
+            .insert_event(Scope::Home(tenant.community()), event)
+            .await
+            .unwrap();
+    }
+    let status_filter = json!({"ids": [status.id.to_hex(), conflicting_status.id.to_hex()]});
     assert!(
-        req_event_ids(&state, &tenant, &outsider, json!({"ids": [status_id]}))
+        req_event_ids(&state, &tenant, &outsider, status_filter.clone())
             .await
             .is_empty()
     );
     assert_eq!(
-        req_event_ids(&state, &tenant, &reader, json!({"ids": [status_id]})).await,
-        [status_id]
+        req_event_ids(&state, &tenant, &reader, status_filter).await,
+        [status.id.to_hex()],
+        "a member sees the consistent status and neither reader sees the conflicting status"
     );
 
     let relay_state = signed(&state.relay_keypair, 30618, "", &[&["d", "private"]], at);
@@ -678,13 +688,7 @@ async fn nip34_patch_series_inherits_repository_audience() {
         "a missing ancestor grants no visibility"
     );
 
-    let ordinary = signed(
-        &member,
-        1,
-        "ordinaryvisibilityfixture",
-        &[&["e", &tip.id.to_hex()]],
-        at + 4,
-    );
+    let ordinary = signed(&member, 1, "ordinaryvisibilityfixture", &[], at + 4);
     publish(&state, &tenant, &member, &ordinary).await;
     let id_filter = json!({"ids": [ordinary.id.to_hex()]});
     let search_filter = json!({"kinds": [1], "search": "ordinaryvisibilityfixture"});
@@ -717,20 +721,46 @@ async fn nip34_patch_series_inherits_repository_audience() {
     expect_delivery(&mut member_live, &ordinary);
     expect_delivery(&mut outsider_live, &ordinary);
 
-    // The existing tip is two links from its repository coordinate.
+    let reply = signed(
+        &member,
+        1,
+        "patchreplyvisibilityfixture",
+        &[&["e", &tip.id.to_hex()]],
+        at + 4,
+    );
+    publish(&state, &tenant, &member, &reply).await;
+    assert_metadata_audience(
+        &state,
+        &tenant,
+        &member,
+        &outsider,
+        &reply,
+        Some("patchreplyvisibilityfixture"),
+    )
+    .await;
+
+    // The series already has three events. Extend it through the two sides of
+    // the resolver's budget without using the relay admission rate limiter.
     let mut ancestor = tip.id;
-    for depth in 3..=17 {
+    for nodes in 4..=129 {
         let patch = signed(
             &member,
             1617,
             "bounded fixture",
             &[&["e", &ancestor.to_hex(), "", "reply"]],
-            at + depth + 3,
+            at + 5,
         );
-        publish(&state, &tenant, &member, &patch).await;
+        assert!(
+            state
+                .db
+                .insert_event(Scope::Home(tenant.community()), &patch)
+                .await
+                .unwrap()
+                .1
+        );
         ancestor = patch.id;
-        if depth >= 16 {
-            let expected = if depth == 16 {
+        if nodes >= 128 {
+            let expected = if nodes == 128 {
                 vec![ancestor.to_hex()]
             } else {
                 vec![]
@@ -744,7 +774,7 @@ async fn nip34_patch_series_inherits_repository_audience() {
                 )
                 .await,
                 expected,
-                "repository ancestry at depth {depth}"
+                "repository ancestry with {nodes} distinct events"
             );
         }
     }

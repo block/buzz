@@ -212,6 +212,9 @@ pub async fn create_channel(
     .execute(tx.conn())
     .await?;
 
+    crate::git_visibility::trace::stage_visibility(&mut tx, id, visibility.as_str() == "private");
+    crate::git_visibility::trace::stage_member(&mut tx, created_by, id, true);
+
     let row = sqlx::query(
         r#"
         SELECT id, name, channel_type::text AS channel_type, visibility::text AS visibility,
@@ -478,6 +481,11 @@ async fn insert_channel_rows(
     if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
         return Err(DbError::AccessDenied((*reason).into()));
     }
+    crate::git_visibility::trace::stage_visibility(
+        tx,
+        channel_id,
+        visibility.as_str() == "private",
+    );
     insert_initial_channel_members(tx, channel_id, created_by, members).await?;
     Ok(true)
 }
@@ -508,6 +516,7 @@ async fn insert_initial_channel_members(
     .bind(created_by)
     .execute(tx.conn())
     .await?;
+    crate::git_visibility::trace::stage_member(tx, created_by, channel_id, true);
 
     for member in members
         .iter()
@@ -532,6 +541,7 @@ async fn insert_initial_channel_members(
         .bind(created_by)
         .execute(tx.conn())
         .await?;
+        crate::git_visibility::trace::stage_member(tx, member, channel_id, true);
     }
     Ok(())
 }
@@ -1832,6 +1842,9 @@ async fn update_channel_on(
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
     }
+    if let Some(visibility) = updates.visibility.as_deref() {
+        crate::git_visibility::trace::stage_visibility(tx, channel_id, visibility == "private");
+    }
     Ok(())
 }
 
@@ -2310,6 +2323,7 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
+    crate::git_visibility::trace::stage_channel_deleted(w.tx, channel_id).await?;
     // Artifact sync reads `deleted_at` as a change time, like other sync stamps.
     sqlx::query(
         "UPDATE channels SET deleted_at = clock_timestamp() WHERE community_id = $1 AND id = $2",
