@@ -768,7 +768,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
         .expect("flip open during warmup");
     let race_err =
         f.db.commit_channel_import_batch(
-            scope,
+            scope.clone(),
             priv_session.id,
             &owner_auth,
             1,
@@ -779,4 +779,84 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
         .await
         .expect_err("visibility flip to open during warmup must block private import batch");
     assert!(matches!(race_err, DbError::AccessDenied(_)));
+
+    // Unlisted open channels must NOT be discoverable by non-members on GET list/detail.
+    sqlx::query(
+        "UPDATE channels SET visibility = 'open', unlisted = true WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .execute(f.db.pool())
+    .await
+    .expect("mark unlisted");
+    assert!(f
+        .db
+        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &outsider)
+        .await
+        .expect("outsider get unlisted")
+        .is_none());
+    assert!(f
+        .db
+        .list_channel_import_sessions_for_reader(scope.clone(), &outsider)
+        .await
+        .expect("outsider list unlisted")
+        .is_empty());
+    assert!(f
+        .db
+        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &f.owner_key)
+        .await
+        .expect("owner get unlisted")
+        .is_some());
+
+    // Removed private-channel member immediately loses visibility on fresh GET queries.
+    sqlx::query(
+        "UPDATE channels SET visibility = 'private', unlisted = false WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .execute(f.db.pool())
+    .await
+    .expect("mark private");
+    let member = Keys::generate().public_key().to_bytes();
+    crate::user::ensure_user(f.db.pool(), f.community, &member)
+        .await
+        .expect("member user");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'member')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(member.as_slice())
+    .execute(f.db.pool())
+    .await
+    .expect("add member");
+    assert!(f
+        .db
+        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &member)
+        .await
+        .expect("active member sees session")
+        .is_some());
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = NOW() \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(member.as_slice())
+    .execute(f.db.pool())
+    .await
+    .expect("remove member");
+    assert!(f
+        .db
+        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &member)
+        .await
+        .expect("removed member denied get")
+        .is_none());
+    assert!(f
+        .db
+        .list_channel_import_sessions_for_reader(scope, &member)
+        .await
+        .expect("removed member denied list")
+        .is_empty());
 }
