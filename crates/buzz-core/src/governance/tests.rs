@@ -222,6 +222,7 @@ fn nip_gg_names_every_kind_and_wire_variant() {
             producer: Some("e".repeat(64)),
         },
         Requirement::Codeowners,
+        Requirement::SignedCommits,
     ];
     for r in &requirements {
         match r {
@@ -231,7 +232,8 @@ fn nip_gg_names_every_kind_and_wire_variant() {
             | Requirement::Review { .. }
             | Requirement::FreshTarget { .. }
             | Requirement::Check { .. }
-            | Requirement::Codeowners => {}
+            | Requirement::Codeowners
+            | Requirement::SignedCommits => {}
         }
     }
     let bodies = [

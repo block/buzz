@@ -1819,6 +1819,7 @@ dependencies = [
  "flate2",
  "futures",
  "futures-util",
+ "git-sign-nostr",
  "hex",
  "hmac 0.13.0",
  "http-body",
