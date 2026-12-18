@@ -26,6 +26,8 @@ operator_community_availability	relay	GET	/operator/communities/availability	ope
 operator_community_nip_fi_binding	relay	GET	/operator/communities/nip-fi-binding	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
 operator_community_nip_fi_policy_status	relay	GET	/operator/communities/nip-fi-policy	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
 operator_set_community_nip_fi_policy	relay	POST	/operator/communities/nip-fi-policy	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
+operator_community_nip_fi_allowlist_get	relay	GET	/operator/communities/nip-fi-allowlist	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
+operator_community_nip_fi_allowlist_post	relay	POST	/operator/communities/nip-fi-allowlist	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
 operator_get_community_membership_policy	relay	GET	/operator/communities/membership-policy	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
 operator_set_community_membership_policy	relay	POST	/operator/communities/membership-policy	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
 operator_list_community_members	relay	GET	/operator/communities/members	operator_control	not_applicable	not_applicable:relay_operator_control	classified	-
@@ -40,6 +42,8 @@ join_policy_privacy	relay	GET	/api/join-policy/privacy	public_metadata	not_appli
 invite_accept_policy	relay	POST	/api/invites/accept-policy	pre_membership_anonymous	exempt	not_applicable:no_authenticated_principal	classified	-
 invite_claim	relay	POST	/api/invites/claim	pre_membership_nip98	exempt	enforce	pg:signed_nonmember_claims_reject_restrictions_without_consuming_invite	-
 nip_fi_disconnect	relay	POST	/api/nip-fi/disconnect	internal_nip_fi	not_applicable	not_applicable:internal_auth_plane	classified	-
+community_nip_fi_allowlist_get	relay	GET	/api/nip-fi/allowlist	community_nip98	community	enforce	pg:operator_switch_and_community_entries_require_separate_authority	-
+community_nip_fi_allowlist_post	relay	POST	/api/nip-fi/allowlist	community_nip98	community	enforce	pg:operator_switch_and_community_entries_require_separate_authority	-
 moderation_reports	relay	GET	/moderation/reports	community_nip98	community	enforce	matrix:moderation_reports+moderation_owner_ban	admin
 moderation_audit	relay	GET	/moderation/audit	community_nip98	community	enforce	matrix:moderation_audit+moderation_owner_ban	admin
 moderation_restricted	relay	GET	/moderation/restricted	community_nip98	community	enforce	matrix:moderation_restricted+moderation_owner_ban	admin

@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELAY_SRC = ROOT / "crates/buzz-relay/src"
+RELAY_TESTS = ROOT / "crates/buzz-relay/tests"
 ROUTE_INVENTORY = (
     ROOT / "crates/buzz-test-client/tests/fixtures/community-ban-route-inventory.tsv"
 )
@@ -617,7 +618,8 @@ def check_route_inventory() -> tuple[int, int, int]:
             for test_name in tests:
                 found = any(
                     test_function_exists(path, test_name)
-                    for path in RELAY_SRC.rglob("*.rs")
+                    for source in (RELAY_SRC, RELAY_TESTS)
+                    for path in source.rglob("*.rs")
                 )
                 if not found:
                     raise ValueError(f"{route_id}: missing PostgreSQL regression {test_name!r}")
