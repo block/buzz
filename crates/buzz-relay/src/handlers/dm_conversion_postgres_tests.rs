@@ -581,6 +581,40 @@ async fn a_conversion_with_a_lagging_clock_still_reaches_activity() {
     assert!(page.reset, "the lagging conversion resets the list");
 }
 
+/// A member removed after a conversion their client never saw still has the
+/// DM's row cached, and `removed` reports the channel's new kind, so their
+/// next read rebuilds the list rather than leave the DM behind.
+///
+/// Mutation: look for conversions only among channels the reader is still
+/// in → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_member_removed_after_a_conversion_rebuilds_the_list() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-departure").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let marker = activity(&state, &tenant, &c, None)
+        .await
+        .marker
+        .expect("marker");
+
+    let result = send(&state, &tenant, &a, convert(&a, dm, "Launch planning"))
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+    let remove = sign(
+        &a,
+        9001,
+        &[vec!["h".into(), dm.to_string()], vec!["p".into(), hex(&c)]],
+    );
+    let result = send(&state, &tenant, &a, remove).await.expect("remove C");
+    assert!(result.accepted, "{:?}", result.message);
+
+    let page = activity(&state, &tenant, &c, Some(marker)).await;
+    assert!(page.reset, "the departed member's list is rebuilt");
+}
+
 /// A member's visibility snapshot commits with the conversion, or neither
 /// does: if it cannot be stored, the DM stays a DM, still hidden, and a resend
 /// converts it then. A resend could repair nothing once the conversion had

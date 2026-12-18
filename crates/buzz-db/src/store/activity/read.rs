@@ -242,7 +242,8 @@ fn mentioned_since_sql() -> String {
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
-        cm.sync_modified_at >= $4 AS joined
+        cm.sync_modified_at >= $4 AS joined,
+        c.channel_type::text <> 'dm' AND c.updated_at >= $4 AS edited
     FROM channel_members cm
     JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id AND c.deleted_at IS NULL
         AND {legacy}
@@ -254,7 +255,7 @@ fn changed_sql() -> String {
             OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
-    (SELECT f.channel_id, f.root_id, false AS joined
+    (SELECT f.channel_id, f.root_id, false AS joined, false AS edited
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -478,6 +479,9 @@ struct Changed {
     roots: Vec<Vec<u8>>,
     /// Channels the person joined, whose threads are all new to the client.
     joined: Vec<Uuid>,
+    /// Changed channels that are not DMs and whose row was edited since the
+    /// marker: the only ones a DM conversion since then can be in.
+    edited: Vec<Uuid>,
 }
 
 impl Changed {
@@ -515,6 +519,9 @@ async fn changed(
         let root: Vec<u8> = row.try_get("root_id")?;
         if row.try_get("joined")? && threads {
             changed.joined.push(channel);
+        }
+        if row.try_get("edited")? {
+            changed.edited.push(channel);
         }
         if !root.is_empty() {
             changed.roots.push(root);
@@ -663,18 +670,6 @@ impl Db {
             _ => None,
         };
         let wants = |rank: u8| query.kinds.iter().any(|kind| kind.rank() == rank);
-        // A group DM made a channel since the marker changed its row's kind.
-        // `removed` cannot say so: a client drops a removed conversation's
-        // thread and mention rows with it, though the person still has them.
-        // So the client rebuilds its list. The skewed marker that catches a
-        // late commit may repeat that for the next `COMMIT_SKEW_SECONDS`;
-        // conversions are rare. A view without conversations has no row to
-        // change.
-        if let Some(since) = since {
-            if wants(0) && converted_since(&mut tx, community, &actor_bytes, since.at).await? {
-                return Ok(reset());
-            }
-        }
         // A `since` read first finds what changed, then reads only those rows.
         let changed = match since {
             Some(since) => {
@@ -690,6 +685,11 @@ impl Db {
             }
             None => None,
         };
+        // Channels a DM conversion since the marker may be in; see below.
+        let mut edited = changed
+            .as_ref()
+            .map(|changed| changed.edited.clone())
+            .unwrap_or_default();
         let (cursor, limit) = match &query.select {
             Select::Page { before, limit } => (before.as_ref(), Some(*limit)),
             Select::Since(_) => (None, Some(MAX_SINCE_ROWS)),
@@ -793,6 +793,31 @@ impl Db {
             // More removals than one read returns: the client reads again.
             if page.removed.len() > MAX_SINCE_ROWS {
                 return Ok(reset());
+            }
+            // A group DM made a channel since the marker changed its row's
+            // kind, and `removed` cannot say so: a client drops a removed
+            // conversation's thread and mention rows with it, though the
+            // person still has them, and a client that never saw the
+            // conversion keeps the DM's row when the person left the channel
+            // before or after it. So the client rebuilds its list. Only a
+            // changed or left channel that is no longer a DM can hold one,
+            // so a read where neither has one makes no extra query. The
+            // skewed marker that catches a late commit may repeat the rebuild
+            // once within `COMMIT_SKEW_SECONDS`; conversions are rare. A view
+            // without conversations has no row to change.
+            if wants(0) {
+                for gone in &page.removed {
+                    if matches!(gone.kind, RowKind::Channel | RowKind::Solo) {
+                        if let Ok(id) = gone.id.parse() {
+                            edited.push(id);
+                        }
+                    }
+                }
+                if !edited.is_empty()
+                    && converted_since(&mut tx, community, &edited, since.at).await?
+                {
+                    return Ok(reset());
+                }
             }
         }
         // A `since` read that found nothing has nothing new to count. A
@@ -1088,27 +1113,25 @@ async fn totals(
 /// thread and mention rows go with them: a client drops rows by channel. A
 /// member demoted to `writer` can no longer read the conversation, so it is
 /// reported as left; promotion back bumps `sync_modified_at` and lists it again.
-/// Whether one of the person's conversations stopped being a DM since `since`: its
+/// Whether one of `channels`, the person's changed or left conversations,
+/// stopped being a DM since `since`: its
 /// kind:9002 conversion (`["channel_type", "stream"]`) arrived after it, by
 /// the relay's `received_at`, not the signer's `created_at`: a converter's
 /// clock may lag by as much as ingest allows. The `created_at` bound
 /// ([`fill::LATE_ARRIVAL`], ingest's drift limit) only prunes partitions. A
-/// conversion also moves the channel's `updated_at`, so only the person's
-/// channels edited since then look for one.
+/// conversion also moves the channel's `updated_at`, so only channels edited
+/// since then look for one.
 async fn converted_since(
     conn: &mut PgConnection,
     community: CommunityId,
-    actor: &[u8; 32],
+    channels: &[Uuid],
     since: DateTime<Utc>,
 ) -> Result<bool> {
-    // scope-lint: manual: cm on community_id = $1, c joins on it, e binds community_id = $1; late is a constant interval
+    // scope-lint: manual: c binds community_id = $1, e binds community_id = $1; late is a constant interval
     let converted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        r#"SELECT EXISTS (SELECT 1 FROM channel_members cm
-            JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                AND cm.role::text <> 'writer'
-                AND c.deleted_at IS NULL AND c.channel_type::text <> 'dm'
-                AND c.updated_at >= $3
+        r#"SELECT EXISTS (SELECT 1 FROM channels c
+            WHERE c.community_id = $1 AND c.id = ANY($2)
+                AND c.channel_type::text <> 'dm' AND c.updated_at >= $3
                 AND EXISTS (SELECT 1 FROM events e
                     WHERE e.community_id = $1 AND e.channel_id = c.id
                         AND e.received_at >= $3
@@ -1118,7 +1141,7 @@ async fn converted_since(
         late = fill::LATE_ARRIVAL,
     )))
     .bind(community.as_uuid())
-    .bind(actor.as_slice())
+    .bind(channels)
     .bind(since)
     .bind(buzz_core::kind::KIND_NIP29_EDIT_METADATA as i32)
     .fetch_one(&mut *conn)
