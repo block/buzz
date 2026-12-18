@@ -1001,13 +1001,19 @@ async fn registration_rejects_combined_group_action() {
 
 #[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
-    let h = Harness::new().await;
-    let config = h.configure("github", 1);
-    let (status, body) = h.save("POST", "/v1/integrations", &config).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "secret_required");
-    let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
-    assert!(h.store.applied_operation(op).await.unwrap().is_none());
+    for provider in ["github", "buildkite"] {
+        let h = Harness::new().await;
+        let mut config = h.configure(provider, 1);
+        let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "secret_required");
+        let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
+        assert!(h.store.applied_operation(op).await.unwrap().is_none());
+        config["secret"] = "example-token".into();
+        let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["provider"], provider);
+    }
 }
 
 #[tokio::test]

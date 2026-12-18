@@ -445,6 +445,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buildkite_signature_freshness_and_replay_are_enforced_by_router() {
+        let fx = fixture(Provider::Buildkite, 100).await;
+        set_secret(&fx, 2, b"secret", 0).await;
+        let body = br#"{"event":"build.finished","build":{"id":"build-42","state":"failed"},"pipeline":{"id":"pipeline-1","slug":"example"}}"#;
+        let post = |body: &[u8], timestamp: i64, signing_timestamp: i64, secret: &[u8]| {
+            let signed = [signing_timestamp.to_string().as_bytes(), b".", body].concat();
+            let signature = hmac_hex(secret, &signed);
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header(
+                    "x-buildkite-signature",
+                    format!("timestamp={timestamp},signature={signature}"),
+                )
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        let now = Utc::now().timestamp();
+        assert_eq!(
+            post(body, now, now, b"wrong").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(body, now, now - 1, b"secret").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(body, now - 600, now - 600, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(body, now + 600, now + 600, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let other_event = br#"{"event":"build.running","build":{"id":"build-42"},"pipeline":{"id":"pipeline-1"}}"#;
+        assert_eq!(
+            post(other_event, now, now, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(body, now, now, b"secret").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(body, now + 1, now + 1, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let delivery_id = {
+            use sha2::Digest;
+            hex::encode(Sha256::digest(body))
+        };
+        let stored = fx.store.delivery(fx.id, &delivery_id).unwrap();
+        assert_eq!(stored.delivery.event_type, "build.finished");
+        assert_eq!(stored.delivery.body, body);
+    }
+
+    #[tokio::test]
     async fn host_binding_disablement_and_signatures_gate_intake() {
         let fx = fixture(Provider::Github, 100).await;
         set_secret(&fx, 2, b"whsec", 0).await;
