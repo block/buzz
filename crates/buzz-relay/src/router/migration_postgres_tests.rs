@@ -451,6 +451,33 @@ async fn migration_write_limit_controls_http_and_ws_across_relay_instances() {
     let paused = send_event(&mut socket, "EVENT", &ws_event).await;
     assert_eq!(paused[2], false);
     assert_eq!(paused[3], "rate-limited: quota exceeded; retry in 5s");
+
+    let demote_owner = EventBuilder::new(Kind::Custom(KIND_NIP29_PUT_USER as u16), "")
+        .tags([
+            Tag::parse(["h", &channel_b.to_string()]).unwrap(),
+            Tag::parse(["p", &owner_b.public_key().to_hex(), "member"]).unwrap(),
+            Tag::parse(["migration", "example-import"]).unwrap(),
+        ])
+        .sign_with_keys(&owner_b)
+        .unwrap();
+    let sole_owner_refusal = send_event(&mut socket, "EVENT", &demote_owner).await;
+    assert_eq!(sole_owner_refusal[2], false);
+    assert_eq!(
+        sole_owner_refusal[3],
+        "invalid: cannot demote the last owner — transfer ownership first"
+    );
+    let add_owner = EventBuilder::new(Kind::Custom(KIND_NIP29_PUT_USER as u16), "")
+        .tags([
+            Tag::parse(["h", &channel_b.to_string()]).unwrap(),
+            Tag::parse(["p", &channel_member.public_key().to_hex(), "owner"]).unwrap(),
+        ])
+        .sign_with_keys(&owner_b)
+        .unwrap();
+    assert_eq!(send_event(&mut socket, "EVENT", &add_owner).await[2], true);
+    let authorized_demotion = send_event(&mut socket, "EVENT", &demote_owner).await;
+    assert_eq!(authorized_demotion[2], false);
+    assert_eq!(authorized_demotion[3], paused[3]);
+
     let (status, headers, body) =
         add_over_http(&app_a, tenant_a.host(), &owner_a, &http_event).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);

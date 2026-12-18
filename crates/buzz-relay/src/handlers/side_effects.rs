@@ -2100,15 +2100,20 @@ pub(crate) async fn validate_put_user(
     let targets = put_user_targets(event)?;
 
     let actor_bytes = event.pubkey.to_bytes().to_vec();
-    let mut members = state
-        .db
-        .get_members(Scope::Channel(tenant.community(), channel_id))
-        .await?;
+    let keys: Vec<_> = targets.iter().map(|target| target.pubkey.clone()).collect();
+    let scope = Scope::Channel(tenant.community(), channel_id);
+    let mut members = if crate::admission::migration::is_labeled(event) {
+        state
+            .db
+            .get_put_user_members(scope, &actor_bytes, &keys)
+            .await?
+    } else {
+        state.db.get_members(scope).await?
+    };
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
     let group = super::groups::is_group(&channel.channel_type);
 
-    let keys: Vec<_> = targets.iter().map(|target| target.pubkey.clone()).collect();
     let invite_refusals = state
         .db
         .channel_invite_refusals(Scope::Home(tenant.community()), &keys, &actor_bytes)
