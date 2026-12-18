@@ -49,7 +49,20 @@ pub struct Subscription {
     #[serde(default)]
     pub ignore: Vec<Map<String, Value>>,
     pub suppress: Option<Suppress>,
+    /// Opt-in to group mentions (`buzz-push-groups`): members of a
+    /// mentionable group the event tags with `g` count as `p`-tagged. It is
+    /// the lease's: set on every subscription or none, since a queued wake
+    /// records its lease, not the subscription that matched. Without it,
+    /// matching reads only literal `p` tags.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub groups: bool,
 }
+
+/// The largest `p_tags_max` a `groups` subscription may set. A group
+/// subscription must set one, so matching never needs more than
+/// [`buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP`] members of a
+/// group: that many proves the limit is exceeded.
+pub(crate) const GROUP_P_TAGS_MAX: u64 = 20;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +84,9 @@ pub struct LeaseLimits<'a> {
     pub max_ignore: usize,
     pub max_endpoint_len: usize,
     pub max_string_len: usize,
+    /// Whether the relay accepts `groups` subscriptions: it advertises
+    /// `buzz-push-groups` (push and group mentions on).
+    pub groups: bool,
 }
 
 /// Validate the signed event's public tags and lease lifetime.
@@ -220,6 +236,10 @@ pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Re
     for subscription in subscriptions {
         validate_subscription(subscription, limits)?;
     }
+    // The group opt-in is the whole lease's (see `Subscription::groups`).
+    if subscriptions.iter().any(|sub| sub.groups) && !subscriptions.iter().all(|sub| sub.groups) {
+        return Err("groups must be set on every subscription of a lease or none".into());
+    }
     Ok(())
 }
 
@@ -237,6 +257,20 @@ fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result
     }
     if sub.suppress.as_ref().is_some_and(|s| s.p_tags_max == 0) {
         return Err("p_tags_max must be positive".into());
+    }
+    if sub.groups {
+        if !limits.groups {
+            return Err("groups requires buzz-push-groups".into());
+        }
+        if !sub
+            .suppress
+            .as_ref()
+            .is_some_and(|s| s.p_tags_max <= GROUP_P_TAGS_MAX)
+        {
+            return Err(format!(
+                "groups requires suppress.p_tags_max of at most {GROUP_P_TAGS_MAX}"
+            ));
+        }
     }
     Ok(())
 }
@@ -483,6 +517,7 @@ pub async fn accept(
         max_ignore: 8,
         max_endpoint_len: 4096,
         max_string_len: 512,
+        groups: state.config.mentionable_groups,
     };
     validate_plaintext(&body, &limits)?;
     let generation =
@@ -631,6 +666,58 @@ mod tests {
         );
     }
 
+    /// `groups` is accepted only where the relay advertises
+    /// `buzz-push-groups`, with a `p_tags_max` of at most 20, on every
+    /// subscription of the lease or none.
+    /// Mutations: drop any of the three checks → RED.
+    #[test]
+    fn groups_needs_the_advertisement_a_bounded_limit_and_the_whole_lease() {
+        let sub = |groups: bool, max: Option<u64>| -> Value {
+            let mut sub = serde_json::json!({
+                "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+                "class": "default",
+            });
+            if groups {
+                sub["groups"] = Value::Bool(true);
+            }
+            if let Some(max) = max {
+                sub["suppress"] = serde_json::json!({"p_tags_max": max});
+            }
+            sub
+        };
+        let lease = |subs: Vec<Value>| -> LeasePlaintext {
+            parse_plaintext(
+                &serde_json::json!({
+                    "v": 1, "origin": "o", "generation": 1, "active": true,
+                    "transport": "apns", "endpoint": "token", "subscriptions": subs,
+                })
+                .to_string(),
+                4096,
+            )
+            .unwrap()
+        };
+        let mut on = limits();
+        on.groups = true;
+        let mut off = limits();
+        off.groups = false;
+        assert!(validate_plaintext(&lease(vec![sub(true, Some(20))]), &on).is_ok());
+        assert!(validate_plaintext(&lease(vec![sub(false, None)]), &off).is_ok());
+        assert_eq!(
+            validate_plaintext(&lease(vec![sub(true, Some(20))]), &off).unwrap_err(),
+            "groups requires buzz-push-groups"
+        );
+        for max in [None, Some(21)] {
+            assert!(validate_plaintext(&lease(vec![sub(true, max)]), &on)
+                .unwrap_err()
+                .contains("p_tags_max of at most 20"));
+        }
+        assert_eq!(
+            validate_plaintext(&lease(vec![sub(true, Some(5)), sub(false, None)]), &on)
+                .unwrap_err(),
+            "groups must be set on every subscription of a lease or none"
+        );
+    }
+
     #[test]
     fn legacy_application_selector_is_rejected() {
         let body = r#"{"v":1,"origin":"o","generation":1,"active":true,"app_profile":"legacy","transport":"apns","endpoint":"token","subscriptions":[]}"#;
@@ -655,6 +742,7 @@ mod tests {
             max_ignore: 2,
             max_endpoint_len: 128,
             max_string_len: 128,
+            groups: true,
         }
     }
 

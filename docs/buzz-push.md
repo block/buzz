@@ -60,18 +60,41 @@ one. Private channels, unlisted channels, DMs and system channels still require
 membership. Anyone in the community can already read a listed channel with
 `REQ`, so the exception wakes no one for content they cannot read.
 
-A message (kind:9, 40002) or forum post or comment (kind:45001, 45003),
-the kinds push admits, that tags a mentionable group with `g` counts every current member of
-the group, except its author, as `p`-tagged, while the relay's
-`BUZZ_MENTIONABLE_GROUPS` switch is on (NOSTR.md, Mentionable groups). Those
-members match `#p` lease filters, count toward `p_tags_max` beside the
-event's own `p` tags (each member the group adds once), and are woken in a listed channel they are not in exactly as a
-`p`-tagged non-member is. Everything else still reads the event as sent: a
-lease still needs to be eligible and to pass the event's own read gates, and
-leases cannot select by `#g`. Matching looks up only the
-lease holders in the groups, and counts the other members no further than the
-largest `p_tags_max` needs, so a large group costs no more to match than the
-leases do. Members are read when the event is matched, usually within seconds of it being stored, so someone who joins the group in
-that gap can be woken. A non-member's wake is delivered only while they are
-still in the group; a channel member's wake already queued is delivered even
-if they leave the group first, since they can read the channel either way.
+### Group mentions (`buzz-push-groups`)
+
+Group fan-out is a versioned behavior a lease opts into. While the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch and push are both on, the relay advertises
+`buzz-push-groups` in NIP-11 and accepts `"groups": true` on lease
+subscriptions. The opt-in is the whole lease's: every subscription of a lease
+sets it or none does, since a queued wake records its lease, not the
+subscription that matched. Each `groups` subscription must also set
+`suppress.p_tags_max` to at most 20. A relay that does not advertise
+`buzz-push-groups` refuses `groups`; clients send it only where advertised.
+
+A lease without `groups` keeps today's matching exactly: literal `p` tags for
+`#p` and ignore filters, for the non-member exception, and for the
+`p_tags_max` count. A `g` tag never wakes it or counts against it, so installed
+clients, which show a mention only when it names them in `p`, see no change.
+
+For a lease with `groups`, a message (kind:9, 40002) or forum post or comment
+(kind:45001, 45003), the kinds push admits, that tags a mentionable group with
+`g` counts every current member of the group, except its author, as
+`p`-tagged (NOSTR.md, Mentionable groups). Those members match `#p` and ignore
+filters, count toward `p_tags_max` beside the event's own `p` tags (each member
+the group adds once), and are woken in a listed channel they are not in
+exactly as a `p`-tagged non-member is. Everything else still reads the event as
+sent: a lease still needs to be eligible and to pass the event's own read
+gates, and leases cannot select by `#g`.
+
+Matching reads at most 22 members of each mentioned group, with the group's
+eligibility (mentionable, unarchived, undeleted) in the same statement, and
+only when some lease opted in. Because a `groups` subscription's
+`p_tags_max` is at most 20, a group that fills those 22 exceeds it even
+without the author, so a large group costs no more to match than a small one.
+If that read fails, only the jobs that tag a group wait for a retry. Members
+are read when the event is matched, usually within seconds of it being stored,
+so someone who joins the group in that gap can be woken. A non-member's wake
+is delivered only while its lease opted into groups and they are still in a
+mentionable group the event tags, read in one statement; a channel member's
+wake already queued is delivered even if they leave the group first, since
+they can read the channel either way.
