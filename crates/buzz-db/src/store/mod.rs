@@ -93,6 +93,10 @@ pub mod media_backfill;
 pub mod membership_snapshot;
 /// Community moderation: reports, bans/timeouts, audit actions.
 pub mod moderation;
+/// Optional dual control: operator commands, signer mode and service operators.
+pub mod operator_commands;
+#[cfg(test)]
+mod operator_commands_postgres_tests;
 /// Deployment-global operator-listener mention registrations and delivery queues.
 pub mod operator_listener;
 /// The generic transactional outbox.

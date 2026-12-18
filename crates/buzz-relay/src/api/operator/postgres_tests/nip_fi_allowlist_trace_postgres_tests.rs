@@ -144,6 +144,27 @@ mod postgres_tests {
             .status()
         }
 
+        /// Run the switch as operator command `id` (one signer executes it).
+        async fn switch_command(&self, id: Uuid, enabled: bool) -> StatusCode {
+            let body = serde_json::json!({
+                "kind": "nip_fi_allowlist",
+                "intent": {
+                    "community_id": self.community.to_string(),
+                    "expected_host": self.host,
+                    "enabled": enabled,
+                },
+            });
+            signed_operator_request(
+                self.state.clone(),
+                &self.operator,
+                "POST",
+                &format!("/operator/commands/{id}/propose"),
+                Some(body.to_string()),
+            )
+            .await
+            .status()
+        }
+
         fn take(&self) -> Vec<FiStep> {
             std::mem::take(&mut *self.trace.0.lock().unwrap())
         }
@@ -167,6 +188,76 @@ mod postgres_tests {
             }
             other => panic!("expected an edit step, got {other:?}"),
         }
+    }
+
+    /// Replaying a disable command's outstanding effect after a re-enable
+    /// records no switch, so the owner's next grant still replays as legal,
+    /// and still closes the retired issuer's sessions.
+    /// Mutation: trace on replay in `nip_fi_allowlist::after_commit` → RED.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_replayed_disable_keeps_the_next_grant_legal() {
+        let f = Fixture::new().await;
+        let disable = Uuid::new_v4();
+        assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
+        assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
+        assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
+        // A session of the retired issuer, opened after the first disable.
+        let issuer = format!(
+            "{}https://{}",
+            buzz_core::nip_fi::VIRTUAL_ISSUER_PREFIX,
+            f.host
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let conn_id = Uuid::new_v4();
+        let mgr = &f.state.conn_manager;
+        mgr.register(
+            conn_id,
+            tokio::sync::mpsc::channel(8).0,
+            tokio::sync::mpsc::channel(8).0,
+            tokio::sync::mpsc::channel(1).0,
+            None,
+            cancel.clone(),
+            f.community,
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            3,
+            crate::state::CommunityConnectionControl::new(cancel.clone()),
+        );
+        mgr.set_authenticated_identity(
+            conn_id,
+            vec![7u8; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                &issuer, None, 3,
+            )),
+        );
+        sqlx::query(
+            "UPDATE operator_commands SET effects_pending = jsonb_build_object( \
+             'effect', 'nip_fi_allowlist', 'enabled', false, \
+             'retired', jsonb_build_object('issuer', $2::text, 'through', 8)) WHERE id = $1",
+        )
+        .bind(disable)
+        .bind(&issuer)
+        .execute(f.state.db.pool())
+        .await
+        .expect("owe the disable's effect");
+        assert!(!cancel.is_cancelled());
+        assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
+        assert!(
+            cancel.is_cancelled(),
+            "the replay closes the retired session"
+        );
+        let listed = Keys::generate();
+        assert_eq!(
+            code(&f.edit(&f.owner, &listed, true).await),
+            (StatusCode::OK, "accepted")
+        );
+        let community = format!("https://{}", f.host);
+        check_fi_trace(
+            &f.take(),
+            &[Expect::at("grant", FiVerdict::Allow, &community)],
+        )
+        .expect("the trace still sees the list on");
     }
 
     #[tokio::test(flavor = "current_thread")]

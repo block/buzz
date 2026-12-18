@@ -6,5 +6,6 @@ CREATE TABLE community_deletion_approvals (
     approval_origin TEXT NOT NULL DEFAULT 'operator'
         CHECK (approval_origin IN ('operator', 'owner_automatic')),
     note TEXT,
-    approved_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    approved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    command_id UUID
 );

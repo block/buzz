@@ -318,6 +318,15 @@ impl CommunityTx {
         Ok(())
     }
 
+    /// Refresh the touched channels' TTLs and hand back the raw transaction,
+    /// for a write that commits with an operator command's receipt. Staged
+    /// activity rows and push events are dropped: they are best-effort
+    /// hand-offs, and an operator rename stages none that matter.
+    pub(crate) async fn into_transaction(mut self) -> Result<Transaction<'static, Postgres>> {
+        self.flush_channel_ttl_refreshes().await?;
+        Ok(self.tx)
+    }
+
     /// Roll the transaction back explicitly.
     pub async fn rollback(self) -> Result<()> {
         self.tx.rollback().await?;

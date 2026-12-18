@@ -93,7 +93,8 @@ preconditions, so it returns `idempotency_conflict` without mutation.
 
 The old `/operator/communities/nip-fi-upgrade` endpoint and the `nip-fi-upgrade`
 admin command have been removed. Its GET and POST requests receive 404; use
-`nip-fi-policy` for both changes and receipt recovery. Upgrade existing clients
+`/operator/communities/nip-fi-policy` (changes through
+`buzz operator propose nip-fi-policy`) for both changes and receipt recovery. Upgrade existing clients
 for the [policy client contract](operator-nip-fi-policy-client.md) before this
 relay version reaches their fleet, with their mutations paused until rollout ends.
 No client may guess CAS fields or refresh a saved request during recovery.

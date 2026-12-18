@@ -134,3 +134,26 @@ impl UserDeletionStore {
             .await
     }
 }
+
+impl crate::store::operator_commands::CommandCompletion {
+    /// Approve a user deletion inside this executing command: the request
+    /// must be inventoried with exactly `digest`. The approval row links this
+    /// command, which two-signer claims require.
+    pub async fn approve_user_deletion(
+        &mut self,
+        id: uuid::Uuid,
+        digest: &str,
+        approved_by: &str,
+    ) -> Result<EntityRequest> {
+        let command_id = self.command.id;
+        crate::store::entity_deletion::approvals::approve_in_transaction(
+            &mut self.tx,
+            id,
+            approved_by,
+            digest,
+            |request| super::UserDeletionInventory::read(request).map(|_| ()),
+            Some(command_id),
+        )
+        .await
+    }
+}

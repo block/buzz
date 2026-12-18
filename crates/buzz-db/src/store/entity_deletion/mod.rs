@@ -26,7 +26,7 @@ impl Db {
     }
 }
 
-mod approvals;
+pub(crate) mod approvals;
 mod leases;
 mod observations;
 mod owned_communities;

@@ -2047,9 +2047,11 @@ pub struct ChannelMetadataEdit {
     /// `Some(true)` archives the channel; `Some(false)` restores it.
     pub archived: Option<bool>,
     /// Set for a relay operator's name-only rename, whatever the operator's
-    /// channel role. It may rename an archived listed channel
-    /// ([`LISTED_CHANNEL_SQL`]), which stays archived. Checked under the row
-    /// lock.
+    /// channel role. In signer mode 1 it may rename an archived listed channel
+    /// ([`LISTED_CHANNEL_SQL`]), which stays archived. In signer mode 2 it
+    /// grants nothing: such a rename needs an approved `channel_rename`
+    /// command ([`Db::apply_channel_rename_command`]). Both are checked under
+    /// the row lock.
     pub operator_rename: bool,
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
@@ -2104,6 +2106,7 @@ pub(crate) async fn apply_channel_metadata_event(
     edit: ChannelMetadataEdit,
     system_messages: &[nostr::Event],
 ) -> Result<ChannelMetadataWrite> {
+    let mut edit = edit;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
         crate::WriteScope::Community(community_id),
@@ -2111,11 +2114,55 @@ pub(crate) async fn apply_channel_metadata_event(
     )
     .await?;
     tx.set_push_enqueue(push_enqueue);
+    // The operator exceptions hold only in signer mode 1. The mode is read
+    // here, under its shared lock, so a switch to mode 2 either commits first
+    // and is seen, or waits for this write.
+    if edit.operator_rename
+        && crate::store::operator_commands::signer_mode_for_write(tx.conn()).await? >= 2
+    {
+        if !edit.channel_authority {
+            return Err(DbError::AccessDenied(
+                OPERATOR_RENAME_NEEDS_COMMAND.to_string(),
+            ));
+        }
+        edit.operator_rename = false;
+    }
+    let write =
+        apply_channel_metadata_on(&mut tx, channel_id, event, edit, system_messages, None).await?;
+    if write.inserted {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(write)
+}
 
+/// Refusal of an operator's rename without channel authority in signer mode 2.
+pub const OPERATOR_RENAME_NEEDS_COMMAND: &str =
+    "with two signers, a relay operator renames a channel only through an approved channel_rename command";
+
+/// Store `event` and apply `edit` on `tx` under the channel row lock. With
+/// `expected_name`, the channel must still have that name. The caller commits
+/// when the result is `inserted`.
+async fn apply_channel_metadata_on(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    event: &nostr::Event,
+    edit: ChannelMetadataEdit,
+    system_messages: &[nostr::Event],
+    expected_name: Option<&str>,
+) -> Result<ChannelMetadataWrite> {
     // The row lock also orders two copies of the same event: the second
     // waits, then sees the first stored.
-    let mut locked = lock_channel_for_settings_write(&mut tx, channel_id, &edit.columns).await?;
+    let mut locked = lock_channel_for_settings_write(tx, channel_id, &edit.columns).await?;
     let previous_visibility = locked.previous_visibility().to_owned();
+    if let Some(expected) = expected_name {
+        if locked.name_and_type().0 != expected {
+            return Err(DbError::AccessDenied(format!(
+                "channel is no longer named {expected:?}"
+            )));
+        }
+    }
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
     let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
@@ -2126,7 +2173,6 @@ pub(crate) async fn apply_channel_metadata_event(
     )
     .await?;
     if !inserted {
-        tx.rollback().await?;
         return Ok(ChannelMetadataWrite {
             stored,
             inserted,
@@ -2237,7 +2283,6 @@ pub(crate) async fn apply_channel_metadata_event(
             crate::insert_mentions_in_transaction(locked.tx(), message, Some(channel_id)).await?;
         }
     }
-    tx.commit().await?;
     Ok(ChannelMetadataWrite {
         stored,
         inserted,
@@ -2525,6 +2570,70 @@ impl Db {
             system_messages,
         )
         .await
+    }
+
+    /// Apply an approved `channel_rename` operator command: store the
+    /// completing signer's name-only kind:9002 `event` and rename the channel
+    /// to `new_name`, inside the completion's transaction so the rename
+    /// commits with the command's receipt. The channel must be listed
+    /// (archived ones included, which stay archived) and still named
+    /// `expected_name`; the new name must be free. The caller checked that
+    /// `event` is that signer's signed, name-only kind:9002 for this channel.
+    /// Hands the completion back to finish; on an error it is dropped, which
+    /// rolls everything back.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "apply_channel_rename_command", system = "postgresql")]
+    pub async fn apply_channel_rename_command(
+        &self,
+        completion: Box<crate::store::operator_commands::CommandCompletion>,
+        scope: Scope,
+        event: &nostr::Event,
+        expected_name: &str,
+        new_name: &str,
+    ) -> Result<(
+        Box<crate::store::operator_commands::CommandCompletion>,
+        ChannelMetadataWrite,
+    )> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let crate::store::operator_commands::CommandCompletion {
+            tx,
+            command,
+            signers,
+        } = *completion;
+        // `CommunityTx` owns its transaction: lend it the completion's own
+        // connection and take it back, rather than opening a second one.
+        let mut tx = crate::CommunityTx::admit(
+            tx,
+            &crate::deletion::DeletionStore::new(self.pool.clone()),
+            crate::WriteScope::Community(community_id),
+        )
+        .await?;
+        let edit = ChannelMetadataEdit {
+            columns: ChannelUpdate {
+                name: Some(new_name.to_string()),
+                ..Default::default()
+            },
+            operator_rename: true,
+            ..Default::default()
+        };
+        let write =
+            apply_channel_metadata_on(&mut tx, channel_id, event, edit, &[], Some(expected_name))
+                .await?;
+        if !write.inserted {
+            return Err(DbError::AccessDenied(
+                "this kind:9002 is already stored; sign a new one".to_string(),
+            ));
+        }
+        let tx = tx.into_transaction().await?;
+        Ok((
+            Box::new(crate::store::operator_commands::CommandCompletion {
+                tx,
+                command,
+                signers,
+            }),
+            write,
+        ))
     }
 
     /// Creates a channel with a relay-chosen UUID, an initial label set and

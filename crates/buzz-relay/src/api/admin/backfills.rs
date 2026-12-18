@@ -26,6 +26,8 @@ use super::auth::{authorize_read, authorize_write};
 use super::error::ApiError;
 use crate::access::AccessSlot;
 use crate::state::AppState;
+use buzz_db::backfill::TransactionStart;
+use buzz_db::operator_commands::{CommandCompletion, Step};
 
 /// `POST /backfills/{id}/{action}` body.
 #[derive(Deserialize)]
@@ -47,6 +49,9 @@ fn not_found() -> ApiError {
 }
 
 fn unavailable(error: buzz_db::DbError) -> ApiError {
+    if matches!(error, buzz_db::DbError::DualControlRequired) {
+        return ApiError::dual_control_required();
+    }
     tracing::warn!(error = %error.kind(), "backfill administration unavailable");
     ApiError {
         status: StatusCode::SERVICE_UNAVAILABLE,
@@ -175,6 +180,21 @@ async fn respond(
     request_id: Uuid,
     outcome: Audited<impl Outcome>,
 ) -> Result<Response, ApiError> {
+    let (refusal, body) = answer(state, id, action, request_id, outcome).await?;
+    Ok(match refusal {
+        Some(error) => error.into_response_with(body),
+        None => (StatusCode::OK, Json(body)).into_response(),
+    })
+}
+
+/// The answer body for a control's `outcome`, with its refusal if it is one.
+async fn answer(
+    state: &AppState,
+    id: &BackfillId,
+    action: OperatorAction,
+    request_id: Uuid,
+    outcome: Audited<impl Outcome>,
+) -> Result<(Option<ApiError>, serde_json::Map<String, Value>), ApiError> {
     let (name, record, detail, replayed) = match &outcome {
         Audited::Fresh(outcome) => (outcome.name(), outcome.row(), outcome.detail(), false),
         Audited::Replayed(outcome) => (outcome.name(), outcome.row(), outcome.detail(), true),
@@ -210,15 +230,112 @@ async fn respond(
     body.insert("replayed".to_owned(), Value::from(replayed));
     body.insert("detail".to_owned(), Value::from(detail));
     body.insert("backfill".to_owned(), backfill.unwrap_or(Value::Null));
-    Ok(match refusal {
-        Some((status, code, message)) => ApiError {
-            status,
-            code,
-            message,
+    let refusal = refusal.map(|(status, code, message)| ApiError {
+        status,
+        code,
+        message,
+    });
+    Ok((refusal, body))
+}
+
+/// The `backfill_start` command: start the intent's backfill on the
+/// completion's transaction, audited under the command's ID for its
+/// proposer. The receipt is the body `POST /backfills/{id}/start` answers;
+/// a refusal leaves the command pending. An executed command is not a
+/// successful start: a failed capture commits a receipt with `outcome:
+/// "failed"` and its diagnostic in `detail`. A capture that times out loses the
+/// completion's transaction; the attempt is then recorded as a direct start
+/// records it (bounded retry and failure accounting, fenced to the row as
+/// read) on a resumed completion, so the command executes with that failed
+/// receipt and the backfill retries on its own schedule.
+pub(crate) async fn start_for_command(
+    state: &AppState,
+    completion: Box<CommandCompletion>,
+    intent: &Value,
+) -> Result<(Box<CommandCompletion>, Value), (StatusCode, Json<Value>)> {
+    let flat = |error: ApiError| {
+        (
+            error.status,
+            Json(serde_json::json!({ "error": error.code, "message": error.message })),
+        )
+    };
+    let id = intent["id"]
+        .as_str()
+        .and_then(|id| BackfillId::new(id.to_owned()).ok())
+        .ok_or_else(|| flat(invalid()))?;
+    let definition = state.backfills.definition(&id).ok_or_else(|| {
+        flat(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "backfill_not_in_build",
+            message: "this relay build has no definition for the backfill".to_owned(),
+        })
+    })?;
+    let CommandCompletion {
+        tx,
+        mut command,
+        mut signers,
+    } = *completion;
+    let actor: [u8; 32] = command
+        .proposed_by
+        .as_slice()
+        .try_into()
+        .map_err(|_| flat(ApiError::internal()))?;
+    let request = OperatorRequest {
+        request_id: command.id,
+        actor,
+    };
+    let store = state.db.backfill_store();
+    let limits = state.backfills.limits();
+    let (tx, outcome) = match definition
+        .start_in_transaction(&store, tx, limits, &request)
+        .await
+        .map_err(|error| flat(unavailable(error)))?
+    {
+        TransactionStart::Settled(tx, outcome) => (tx, *outcome),
+        TransactionStart::TimedOut(current) => {
+            let resumed = state
+                .db
+                .control_plane()
+                .resume_operator_command(&command)
+                .await
+                .map_err(|error| flat(unavailable(error)))?;
+            let Step::Execute(resumed) = resumed else {
+                // Another request settled the command meanwhile, or the
+                // mode changed: a retry replays or re-proposes it.
+                return Err(flat(ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "start_timed_out",
+                    message: "the backfill start timed out; retry the command".to_owned(),
+                }));
+            };
+            let resumed = *resumed;
+            (command, signers) = (resumed.command, resumed.signers);
+            store
+                .record_start_timeout_in_transaction(resumed.tx, &current, limits, &request)
+                .await
+                .map_err(|error| flat(unavailable(error)))?
         }
-        .into_response_with(body),
-        None => (StatusCode::OK, Json(body)).into_response(),
-    })
+    };
+    let (refusal, body) = answer(
+        state,
+        &id,
+        OperatorAction::Start,
+        request.request_id,
+        outcome,
+    )
+    .await
+    .map_err(flat)?;
+    if let Some(error) = refusal {
+        return Err(flat(error));
+    }
+    Ok((
+        Box::new(CommandCompletion {
+            tx,
+            command,
+            signers,
+        }),
+        Value::Object(body),
+    ))
 }
 
 /// POST /backfills/{id}/{action}
@@ -251,6 +368,16 @@ pub(super) async fn control(
         .await?;
     let id = id.ok_or_else(invalid)?;
     let action = OperatorAction::parse(&action).ok_or_else(invalid)?;
+    if action == OperatorAction::Start {
+        if let Err(refusal) = crate::api::commands::require_single(
+            &state,
+            crate::api::commands::Action::BackfillStart,
+        )
+        .await
+        {
+            return Ok(super::error::nested(refusal));
+        }
+    }
     let request_id = body
         .map(|body| body.request_id)
         .filter(|request_id| !request_id.is_nil())

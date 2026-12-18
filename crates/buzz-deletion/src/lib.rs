@@ -1120,6 +1120,17 @@ async fn run_loop(
             )
             .await?
             {
+                // Two-signer mode stops owner intake at its frozen inventory
+                // until an operator command approves it.
+                OwnerPreparationOutcome::Prepared(prepared)
+                    if prepared.request.stage == DeletionStage::Inventoried =>
+                {
+                    print_json(&run_output(prepared.request))?;
+                    if shutdown.is_cancelled() {
+                        return Ok(0);
+                    }
+                    continue;
+                }
                 OwnerPreparationOutcome::Prepared(prepared) => claim = *prepared,
                 OwnerPreparationOutcome::Stopped => return Ok(0),
                 OwnerPreparationOutcome::Failed(output) => {
