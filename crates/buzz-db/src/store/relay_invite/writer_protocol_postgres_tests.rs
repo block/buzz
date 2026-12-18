@@ -401,3 +401,60 @@ async fn unknown_claim_code_is_rejected_without_waiting_on_admission() {
     assert_eq!(outcome, ClaimOutcome::Invalid);
     held.rollback().await.unwrap();
 }
+
+/// While the owner writer waits for the agent row, a concurrent removal
+/// must already be excluded. A standalone grant read would leave it free.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn virtual_owner_writer_holds_grant_while_waiting_for_agent() {
+    let (pool, community, _, _) = fixture().await;
+    let agent = [2; 32];
+    let owner = [4; 32];
+    for key in [agent, owner] {
+        crate::user::ensure_user(&pool, community, &key)
+            .await
+            .unwrap();
+    }
+    let generation = sqlx::query_scalar(
+        "INSERT INTO nip_fi_virtual_grants (community_id, pubkey, generation)
+         VALUES ($1, $2, nextval('nip_fi_virtual_grant_generation')) RETURNING generation",
+    )
+    .bind(community.as_uuid())
+    .bind(owner.as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2 FOR UPDATE")
+        .bind(community.as_uuid())
+        .bind(agent.as_slice())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let (writer, name) = named_pool().await;
+    let setter = tokio::spawn(async move {
+        Db::from_pool(writer)
+            .set_agent_owner_for_virtual_grant(
+                Scope::Home(community),
+                &agent,
+                crate::nip_fi_virtual::VirtualGrant {
+                    principal: owner,
+                    generation,
+                },
+            )
+            .await
+    });
+    wait_for_lock(&pool, &name, "transactionid", &setter).await;
+    let unlocked = sqlx::query(
+        "SELECT 1 FROM nip_fi_virtual_grants WHERE community_id = $1 AND pubkey = $2
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(community.as_uuid())
+    .bind(owner.as_slice())
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    held.rollback().await.unwrap();
+    assert!(setter.await.unwrap().unwrap());
+    assert!(unlocked.is_none(), "grant lock must span the owner write");
+}

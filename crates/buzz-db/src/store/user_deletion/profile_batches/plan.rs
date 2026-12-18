@@ -42,8 +42,18 @@ pub(super) async fn inspect(conn: &mut PgConnection, scope: Scope, max_items: u3
         scope,
         ops: Vec::new(),
         blockers,
+        skipped: events::Skipped::default(),
+        absent: Vec::new(),
+        atomic: Vec::new(),
     };
-    let selected = events::select(conn, &plan.scope, max_items).await?;
+    let selected = events::select(
+        conn,
+        &plan.scope,
+        max_items,
+        &mut plan.skipped,
+        &mut plan.absent,
+    )
+    .await?;
     let ids: Vec<Vec<u8>> = selected.iter().map(|e| e.id.clone()).collect();
     // Threaded/channel-bearing data belongs to content cleanup; never break a surviving discussion.
     let threaded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thread_metadata WHERE community_id=$1 AND (event_id=ANY($2::bytea[]) OR parent_event_id=ANY($2::bytea[]) OR root_event_id=ANY($2::bytea[])))")
@@ -52,8 +62,83 @@ pub(super) async fn inspect(conn: &mut PgConnection, scope: Scope, max_items: u3
         plan.blockers
             .push("selected profiles have thread dependencies; content cleanup required".into());
     }
+    // A definition selected only because its agent has no row here must go in
+    // one commit with its dependents: if the agent gains a row first, the
+    // batch rolls back and neither is touched. Definitions sharing a
+    // dependent row form one group; groups lead the plan and are never split.
+    let (conditional, selected): (Vec<_>, Vec<_>) =
+        selected.into_iter().partition(|e| e.conditional);
+    let conditional_ids: Vec<Vec<u8>> = conditional.iter().map(|e| e.id.clone()).collect();
+    let other_ids: Vec<Vec<u8>> = selected.iter().map(|e| e.id.clone()).collect();
+    if !conditional_ids.is_empty() {
+        let mut children = Vec::new();
+        for (table, sources) in rows::CHILDREN.iter().zip(rows::CHILD_SOURCES) {
+            children.extend(
+                rows::collect_sourced(conn, &plan, table, sources, &conditional_ids, max_items)
+                    .await?,
+            );
+        }
+        let index = |id: &Vec<u8>| conditional_ids.iter().position(|c| c == id);
+        let mut parent: Vec<usize> = (0..conditional_ids.len()).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        let mut owner = Vec::with_capacity(children.len());
+        for (_, sources) in &children {
+            let linked: Vec<usize> = sources.iter().filter_map(index).collect();
+            let first = *linked
+                .first()
+                .ok_or_else(|| invalid("dependent row names no selected definition"))?;
+            for other in &linked[1..] {
+                let (a, b) = (root(&mut parent, first), root(&mut parent, *other));
+                parent[b] = a;
+            }
+            owner.push(first);
+        }
+        let mut order: Vec<usize> = Vec::new();
+        let mut members: Vec<Vec<rows::Operation>> =
+            (0..conditional_ids.len()).map(|_| Vec::new()).collect();
+        for ((op, _), first) in children.into_iter().zip(owner) {
+            let group = root(&mut parent, first);
+            members[group].push(op);
+        }
+        for (i, event) in conditional.into_iter().enumerate() {
+            let group = root(&mut parent, i);
+            if !order.contains(&group) {
+                order.push(group);
+            }
+            members[group].push(rows::Operation {
+                table: &rows::EVENTS,
+                key: event.key,
+                fingerprint: event.fingerprint,
+                snapshot: None,
+            });
+        }
+        for group in order {
+            let ops = std::mem::take(&mut members[group]);
+            plan.atomic.push(ops.len());
+            for op in ops {
+                rows::push(&mut plan, op, max_items)?;
+            }
+        }
+    }
+    let atomic_len: usize = plan.atomic.iter().sum();
     for table in rows::CHILDREN {
-        rows::collect(conn, &mut plan, table, &ids, max_items).await?;
+        rows::collect(conn, &mut plan, table, &other_ids, max_items).await?;
+    }
+    // A row tied to both kinds (a reaction's two event ids) stays in its group.
+    let rest = plan.ops.split_off(atomic_len);
+    for op in rest {
+        let duplicate = plan.ops[..atomic_len]
+            .iter()
+            .any(|o| o.table.name == op.table.name && o.key == op.key);
+        if !duplicate {
+            plan.ops.push(op);
+        }
     }
     let mut snapshots = Vec::new();
     for event in selected {

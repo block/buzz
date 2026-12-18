@@ -1434,6 +1434,7 @@ mod postgres_tests {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                virtual_grant: None,
                 notice: None,
             },
             async |_tx, authority| {
@@ -1498,6 +1499,7 @@ mod postgres_tests {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                virtual_grant: None,
                 notice: None,
             },
             async |_tx, authority| {
@@ -1725,6 +1727,7 @@ mod external_infra {
                     &serving_write,
                     &self.owner.public_key().to_bytes(),
                     None,
+                    None,
                     request,
                 )
                 .await;
@@ -1906,6 +1909,7 @@ mod external_infra {
                     updates: &updates,
                     brought: brought.brought.as_deref(),
                     issuer_until,
+                    virtual_grant: None,
                     notice: Some(super::super::super::land::Notice {
                         tenant: &self.tenant,
                         manifest: prepared.manifest(),
@@ -4086,6 +4090,7 @@ mod external_infra {
                     updates: &[],
                     brought: Some(&[]),
                     issuer_until: None,
+                    virtual_grant: None,
                     notice: None,
                 },
                 async |_tx, authority| {
@@ -4181,6 +4186,7 @@ mod external_infra {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                virtual_grant: None,
                 notice: None,
             },
             async |_tx, authority| {
@@ -4459,6 +4465,7 @@ mod external_infra {
                     updates: &[],
                     brought: Some(&[]),
                     issuer_until: None,
+                    virtual_grant: None,
                     notice: None,
                 },
                 async |_tx, authority| {

@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -94,7 +94,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -146,6 +146,16 @@ For custody-backed relays behind an encrypted private transport, set
 that endpoint and keeps the public community URL for the Host header,
 identity assertion and NIP-42 proof. The private transport must encrypt
 and authenticate the connection between workloads.
+
+The public intake route has a per-process fail-fast limit on requests doing
+store work (`BUZZ_WEBHOOK_INTAKE_CONCURRENCY`, default 32, maximum 1024), taken
+once the body is read so a slow upload holds no slot, and a whole-request deadline
+(`BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS`, default 10000, range 1000–120000).
+Saturation and deadline expiry return HTTP 503 so senders can retry. Confirm
+sender retry budgets before deployment. Verified delivery attempts share a
+fixed one-minute quota per integration across gateway replicas
+(`BUZZ_WEBHOOK_RATE_LIMIT_PER_MIN`, default 600); duplicate attempts count.
+Configure the same quota on every replica.
 
 ## Run it locally
 
@@ -517,6 +527,15 @@ its record, including other community members in an open channel.
    rebuilds its subscriptions from the relay.
 
 ### Other providers
+
+Buildkite integrations use `"provider":"buildkite"` with the webhook token as
+the integration secret and HMAC signature mode enabled. Select `build.finished`
+on the Buildkite notification and limit its pipelines there. The gateway verifies
+`X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
+requests, and deduplicates identical signed bodies. Filters and message expressions
+can use `event.type`, `payload.pipeline`, and `payload.build`.
+Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
+and appear as failed deliveries in Buildkite's log.
 
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is

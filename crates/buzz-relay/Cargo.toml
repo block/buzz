@@ -96,6 +96,9 @@ async-compression = { version = "0.4.42", features = ["tokio", "gzip"] }
 
 [features]
 dev = ["buzz-auth/dev"]
+# Conformance-only runtime breakpoint for closed single-pod verification runs.
+# Disabled in default and production builds so the normal relay binary is unchanged.
+nip-fi-conformance-breakpoint = []
 
 [dev-dependencies]
 buzz-db = { workspace = true, features = ["test-support"] }
