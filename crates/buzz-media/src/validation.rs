@@ -199,8 +199,9 @@ pub fn validate_file_content(
             let mime = kind.mime_type().to_string();
             // Recognized media must never fall through exact-byte attachment
             // storage. Images and video use their canonical media validators;
-            // audio is rejected until Buzz has an explicit sanitizer and
-            // location-metadata validator for its container.
+            // audio is rejected here: audio-only MP4 (AAC) takes the MP4
+            // validator, and other containers have no sanitizer or
+            // location-metadata validator yet.
             if mime.starts_with("image/")
                 || mime.starts_with("video/")
                 || mime.starts_with("audio/")
@@ -228,20 +229,58 @@ pub fn validate_file_content(
 /// PDF is intentionally *not* inline yet — inline PDF preview is a planned
 /// fast-follow; until the renderer handles it, force download like any other file.
 pub fn serve_inline(mime: &str) -> bool {
-    mime.starts_with("image/") || mime.starts_with("video/")
+    mime.starts_with("image/") || mime.starts_with("video/") || mime == AUDIO_MP4
 }
+
+/// MIME type of an audio-only MP4: one AAC track and no video, validated by
+/// [`validate_video_file`] like any other MP4 upload.
+pub const AUDIO_MP4: &str = "audio/mp4";
 
 /// Metadata extracted from a validated MP4 file.
 #[derive(Debug, Clone)]
 pub struct VideoMeta {
-    /// Duration in seconds (from mvhd timescale — not edit lists).
+    /// Duration in seconds of the video track, or of the audio track when
+    /// there is no video (track duration / timescale — not edit lists).
     pub duration_secs: f64,
-    /// Width of the first video track in pixels.
+    /// Width of the video track in pixels; 0 without one.
     pub width: u32,
-    /// Height of the first video track in pixels.
+    /// Height of the video track in pixels; 0 without one.
     pub height: u32,
-    /// Whether the file contains at least one audio track.
+    /// Whether the file contains an audio track.
     pub has_audio: bool,
+    /// Whether the file contains a video track. Without one it is audio-only,
+    /// stored and served as [`AUDIO_MP4`].
+    pub has_video: bool,
+}
+
+impl VideoMeta {
+    /// The MIME type the blob is stored and served as.
+    pub fn mime(&self) -> &'static str {
+        if self.has_video {
+            "video/mp4"
+        } else {
+            AUDIO_MP4
+        }
+    }
+}
+
+/// A track's duration in seconds, rejecting malformed (zero) and over-long
+/// tracks. Must match imeta validation, which requires duration > 0.0.
+fn track_duration_secs(track: &mp4::Mp4Track, config: &MediaConfig) -> Result<f64, MediaError> {
+    // Guard: timescale=0 causes division-by-zero in the mp4 crate's
+    // duration() method. Fail fast before it panics.
+    if track.timescale() == 0 {
+        return Err(MediaError::InvalidVideo);
+    }
+    let duration_secs = track.duration().as_millis() as f64 / 1000.0;
+    if duration_secs <= 0.0 {
+        return Err(MediaError::InvalidVideo);
+    }
+    let max_secs = config.max_video_duration_secs;
+    if duration_secs > f64::from(max_secs) {
+        return Err(MediaError::DurationTooLong { max_secs });
+    }
+    Ok(duration_secs)
 }
 
 /// Validate uploaded bytes for the **image** upload path.
@@ -298,8 +337,9 @@ pub(crate) fn check_image_pixels(bytes: &[u8]) -> Result<(), MediaError> {
 ///
 /// Checks:
 /// - Container is MP4 (ftyp brand is not QuickTime `qt  `)
-/// - Exactly one video track using `avc1` (H.264 only — rejects HEVC, VP9, AV1)
+/// - At most one video track, using `avc1` (H.264 only — rejects HEVC, VP9, AV1)
 /// - At most one audio track, using `mp4a` (AAC)
+/// - At least one of the two: a file without video is audio-only
 /// - Duration ≤ `config.max_video_duration_secs` (from mvhd timescale, not edit lists)
 /// - Resolution: short edge ≤ 2160 and long edge ≤ 3840 (portrait or landscape)
 /// - moov atom precedes mdat (fast-start / web-optimised)
@@ -342,6 +382,7 @@ pub fn validate_video_file(path: &Path, config: &MediaConfig) -> Result<VideoMet
     // --- Track inspection ---
     let mut video_meta: Option<VideoMeta> = None;
     let mut has_audio = false;
+    let mut audio_duration_secs = None;
 
     for track in mp4.tracks().values() {
         match track.track_type().map_err(|_| MediaError::InvalidVideo)? {
@@ -360,24 +401,7 @@ pub fn validate_video_file(path: &Path, config: &MediaConfig) -> Result<VideoMet
                     return Err(MediaError::WrongCodec);
                 }
 
-                // Duration from mvhd timescale (track duration / timescale).
-                // Reject zero/negative (malformed) and longer than the
-                // configured maximum (`max_video_duration_secs`).
-                // Must match imeta validation which requires duration > 0.0.
-                // Guard: timescale=0 causes division-by-zero in the mp4 crate's
-                // duration() method. Fail fast before it panics.
-                if track.timescale() == 0 {
-                    return Err(MediaError::InvalidVideo);
-                }
-                let duration_ms = track.duration().as_millis();
-                let duration_secs = duration_ms as f64 / 1000.0;
-                if duration_secs <= 0.0 {
-                    return Err(MediaError::InvalidVideo);
-                }
-                let max_secs = config.max_video_duration_secs;
-                if duration_secs > f64::from(max_secs) {
-                    return Err(MediaError::DurationTooLong { max_secs });
-                }
+                let duration_secs = track_duration_secs(track, config)?;
 
                 // Resolution check. Apply the 2160×3840 envelope independent
                 // of orientation so equivalent portrait and landscape videos
@@ -395,6 +419,7 @@ pub fn validate_video_file(path: &Path, config: &MediaConfig) -> Result<VideoMet
                     width,
                     height,
                     has_audio: false, // filled in after audio scan
+                    has_video: true,
                 });
             }
             mp4::TrackType::Audio => {
@@ -409,20 +434,25 @@ pub fn validate_video_file(path: &Path, config: &MediaConfig) -> Result<VideoMet
                     return Err(MediaError::WrongCodec);
                 }
                 has_audio = true;
+                audio_duration_secs = Some(track_duration_secs(track, config)?);
             }
             _ => return Err(MediaError::MetadataForbidden),
         }
     }
 
-    let mut meta = video_meta.ok_or_else(|| {
-        if has_audio {
-            MediaError::DisallowedContentType("audio/mp4".to_string())
-        } else {
-            MediaError::InvalidVideo
-        }
-    })?;
-    meta.has_audio = has_audio;
-    Ok(meta)
+    if let Some(mut meta) = video_meta {
+        meta.has_audio = has_audio;
+        return Ok(meta);
+    }
+    // Audio-only: the same container, metadata and duration checks apply.
+    let duration_secs = audio_duration_secs.ok_or(MediaError::InvalidVideo)?;
+    Ok(VideoMeta {
+        duration_secs,
+        width: 0,
+        height: 0,
+        has_audio: true,
+        has_video: false,
+    })
 }
 
 /// Scan the top-level atom sequence to verify moov appears before mdat.
@@ -959,6 +989,7 @@ pub fn mime_to_ext(mime: &str) -> &'static str {
         "image/gif" => "gif",
         "image/webp" => "webp",
         "video/mp4" => "mp4",
+        AUDIO_MP4 => "m4a",
         _ => "bin",
     }
 }
@@ -1763,6 +1794,14 @@ mod tests {
         build_mp4_bytes(true, b"avc1", 1_000, 320, 240, true)
     }
 
+    /// `codec` for [`build_mp4_bytes`] that leaves out the video track.
+    const NO_VIDEO: &[u8; 4] = b"none";
+
+    /// Build an audio-only MP4: one AAC track, no video.
+    fn build_audio_only_mp4(duration_ms: u32) -> Vec<u8> {
+        build_mp4_bytes(true, NO_VIDEO, duration_ms, 0, 0, true)
+    }
+
     /// Insert a child box at the end of the top-level `moov` box.
     fn append_box_to_moov(mut bytes: Vec<u8>, child: &[u8]) -> Vec<u8> {
         const FTYP_SIZE: usize = 20;
@@ -1876,11 +1915,12 @@ mod tests {
         };
         let mvhd = box_wrap(b"mvhd", &mvhd_payload);
 
-        let video_trak = build_video_trak(1, duration, timescale, codec, width, height);
-
         let mut moov_payload = Vec::new();
         moov_payload.extend_from_slice(&mvhd);
-        moov_payload.extend_from_slice(&video_trak);
+        if codec != NO_VIDEO {
+            let video_trak = build_video_trak(1, duration, timescale, codec, width, height);
+            moov_payload.extend_from_slice(&video_trak);
+        }
 
         if with_audio {
             let audio_trak = build_audio_trak(2, duration, timescale);
@@ -2513,6 +2553,23 @@ mod tests {
             Ok(meta) => assert!(meta.has_audio),
             Err(e) => panic!("expected Ok, got {e:?}"),
         }
+    }
+
+    #[test]
+    fn test_validate_audio_only_mp4() {
+        let config = test_config();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), build_audio_only_mp4(2_500)).unwrap();
+        let meta = validate_video_file(tmp.path(), &config).expect("audio-only MP4 accepted");
+        assert!(meta.has_audio && !meta.has_video);
+        assert_eq!(meta.mime(), AUDIO_MP4);
+        assert_eq!(meta.duration_secs, 2.5);
+        let too_long = (config.max_video_duration_secs + 1) * 1000;
+        std::fs::write(tmp.path(), build_audio_only_mp4(too_long)).unwrap();
+        assert!(matches!(
+            validate_video_file(tmp.path(), &config),
+            Err(MediaError::DurationTooLong { .. })
+        ));
     }
 
     #[test]

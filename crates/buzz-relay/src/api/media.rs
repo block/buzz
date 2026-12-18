@@ -696,7 +696,7 @@ async fn upload_blob_result(
 
     // Normalize MIME to a known set to bound label cardinality.
     let mime_label = match descriptor.mime_type.as_str() {
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "video/mp4" => {
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "video/mp4" | "audio/mp4" => {
             &descriptor.mime_type
         }
         _ => "other",

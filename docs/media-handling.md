@@ -32,12 +32,26 @@ rules.
 | GIF size | 10 MB | `BUZZ_MAX_GIF_BYTES` |
 | Video size | 500 MB | `BUZZ_MAX_VIDEO_BYTES` |
 | Video length | 30 minutes | `BUZZ_MAX_VIDEO_DURATION_SECS` |
+| Audio (MP4) size and length | as video | as video |
 | Other files | 100 MB | `BUZZ_MAX_FILE_BYTES` |
 | Image pixels | 25 MP (a GIF's canvas) | fixed |
 
 The pixel limit is read from the image header before anything is decoded.
 Animated WebP and PNG count as images, not GIFs. Nothing limits the frame
 count at upload. The emoji variant caps decoding instead (below).
+
+## Audio
+
+The relay accepts audio as an MP4 with one AAC track and no video. It goes
+through the same validator as video: moov before mdat, no metadata boxes
+that could carry location, at most one audio track, and the video duration
+limit. It is stored as `audio/mp4` at `/media/<sha256>.m4a`, with its
+duration in the descriptor, and served inline with byte ranges like video.
+
+Other audio (MP3, WAV, FLAC, Ogg, raw AAC) is still rejected: the relay has
+no sanitizer for those containers. Clients convert them to AAC in MP4 before
+upload. Clients for older relays, which reject audio-only MP4, add a blank
+video track and upload `video/mp4` instead.
 
 ## Variants
 
