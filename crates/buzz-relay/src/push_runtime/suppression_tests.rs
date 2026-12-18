@@ -10,9 +10,11 @@ use nostr::{EventBuilder, Kind, Tag};
 fn job_match(
     job: &buzz_db::push::BatchedMatch,
     context: &MatchContext,
-) -> anyhow::Result<JobMatch> {
-    let facts = context.message_facts(&job.event.event);
-    Ok(context.suppress(&facts, job, match_job(job, context)?))
+) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
+    let mut pending = suppression::PendingMutes::new();
+    let mut ready = context.split_matches(job, match_job(job, context)?, &mut pending);
+    ready.extend(pending.into_values().flatten());
+    Ok(ready)
 }
 
 /// The probes [`match_batch`] would load for `batch` with `context`.
@@ -20,17 +22,9 @@ fn probes_for(
     context: &MatchContext,
     batch: &buzz_db::push::ClaimedMatchBatch,
 ) -> Vec<buzz_db::push::ReadStateProbe> {
-    let matches: Vec<_> = batch
-        .jobs
-        .iter()
-        .map(|job| match_job(job, context))
-        .collect();
-    let facts: Vec<_> = batch
-        .jobs
-        .iter()
-        .map(|job| context.message_facts(&job.event.event))
-        .collect();
-    context.read_state_probes(batch, &facts, &matches)
+    let mut pending = suppression::PendingMutes::new();
+    let _ = match_batch(batch, context, &mut pending);
+    pending.into_keys().collect()
 }
 
 /// With `skip_agents_only`, an agents-only message wakes only a lease
@@ -50,7 +44,6 @@ fn agents_only_messages_wake_only_whom_they_tag() {
         let context = member_context(&author, channel, Some(Default::default()), skip);
         !job_match(&channel_job(channel, tags), &context)
             .unwrap()
-            .wakes
             .is_empty()
     };
     let agents: &[&str] = &["audience", "agents"];
@@ -125,17 +118,16 @@ fn channel_job(channel: uuid::Uuid, tags: &[&[&str]]) -> buzz_db::push::BatchedM
     }
 }
 
-/// Whether `tags` wake the reader of `context`, and whether its verdict
-/// was deferred, for a message in `channel`.
-fn outcome(context: &MatchContext, channel: uuid::Uuid, tags: &[&[&str]]) -> (bool, bool) {
-    let matched = job_match(&channel_job(channel, tags), context).unwrap();
-    (!matched.wakes.is_empty(), matched.deferred)
+fn outcome(context: &MatchContext, channel: uuid::Uuid, tags: &[&[&str]]) -> bool {
+    !job_match(&channel_job(channel, tags), context)
+        .unwrap()
+        .is_empty()
 }
 
 /// The skips apply only to a lease that says it can take them (NIP-PL
 /// `skip_aware`). One author's phone carries the capability and the same
 /// author's tablet does not: a muted message and an agents-only one wake only
-/// the tablet, a failed read-state load defers only the phone, and only the
+/// the tablet, a failed read-state load queues both for send-time checks, and only the
 /// phone's match is probed. With no skip-aware lease at all, everything wakes
 /// and nothing defers, as with an older phone today.
 /// Mutations: drop the match gate → RED (the tablet stops waking); gate on the
@@ -165,12 +157,11 @@ fn skips_apply_only_to_leases_that_say_they_can_take_them() {
     let woken = |context: &MatchContext, tags: &[&[&str]]| {
         let matched = job_match(&channel_job(channel, tags), context).unwrap();
         let mut installations: Vec<String> = matched
-            .wakes
             .into_iter()
             .map(|wake| wake.installation_id)
             .collect();
         installations.sort();
-        (installations, matched.deferred)
+        installations
     };
     let agents: &[&str] = &["audience", "agents"];
     let both = || vec!["phone".to_string(), "tablet".to_string()];
@@ -187,11 +178,11 @@ fn skips_apply_only_to_leases_that_say_they_can_take_them() {
             woken(&older, &[agents]),
         ],
         [
-            (tablet(), false),
-            (tablet(), false),
-            (tablet(), true),
-            (both(), false),
-            (both(), false),
+            tablet(),
+            tablet(),
+            both(),
+            both(),
+            both(),
         ],
         "muted, agents-only, read state failed, then muted and agents-only with no skip-aware lease"
     );
@@ -233,7 +224,7 @@ fn mentions_in_any_case_wake_through_mutes() {
             outcome(&context, channel, &[&["p", &upper]]),
             outcome(&open, channel, &[]),
         ],
-        [(false, false), (true, false), (true, false), (true, false)],
+        [false, true, true, true],
         "muted plain, muted tags me, muted tags me uppercase, open plain"
     );
 }
@@ -242,8 +233,7 @@ fn mentions_in_any_case_wake_through_mutes() {
 /// when both settings are off), suppression passes every match through
 /// without looking at the message; the bypass stops there. Mutations: take
 /// the bypass with the agents-only rule on → RED (the agents-only message
-/// wakes); with mutes loaded → RED (the muted message wakes); with no read
-/// state loaded → RED (the plain match wakes instead of deferring).
+/// wakes); with mutes loaded → RED (the muted message wakes).
 /// Dropping the bypass changes no verdict; it only skips the tag scan.
 #[test]
 fn suppression_is_bypassed_only_when_nothing_can_be_held_back() {
@@ -268,27 +258,14 @@ fn suppression_is_bypassed_only_when_nothing_can_be_held_back() {
             outcome(&context(Some(muted), false), channel, &[]),
             outcome(&context(None, false), channel, &[]),
         ],
-        [
-            (true, false),
-            (true, false),
-            (false, false),
-            (false, false),
-            (false, true),
-        ],
+        [true, true, false, false, true,],
         "both off plain, both off agents-only, agents-only rule on, muted, read state failed"
     );
 }
 
-/// When the read state fails to load, a mention still wakes, an agents-only
-/// message the rule settles stays quiet and a message outside any channel
-/// wakes; only an untagged channel match defers. Mutations: check the read
-/// state before mentions → RED (the mention defers); treat a missing read
-/// state as awake → RED (the plain match wakes); as quiet → RED (it is
-/// dropped, not deferred); defer outside a channel → RED. On the job's last
-/// attempt the plain match wakes instead of deferring. Mutation: keep
-/// deferring on the last attempt → RED (the last try drops it).
+/// A failed optional lookup leaves mute filtering to the delivery worker.
 #[test]
-fn without_read_state_only_untagged_matches_defer() {
+fn missing_read_state_still_applies_the_agents_only_rule() {
     let reader = nostr::Keys::generate();
     let channel = uuid::Uuid::new_v4();
     let author = reader.public_key().to_bytes().to_vec();
@@ -300,25 +277,13 @@ fn without_read_state_only_untagged_matches_defer() {
             outcome(&context, channel, &[&["p", &upper]]),
             outcome(&context, channel, &[&["audience", "agents"]]),
         ],
-        [(false, true), (true, false), (false, false)],
+        [true, true, false],
         "plain, tags me uppercase, agents-only"
     );
     let mut outside = channel_job(channel, &[]);
     outside.event.channel_id = None;
     let matched = job_match(&outside, &context).unwrap();
-    assert_eq!(
-        (!matched.wakes.is_empty(), matched.deferred),
-        (true, false),
-        "outside a channel"
-    );
-    let mut last_try = channel_job(channel, &[]);
-    last_try.attempt = buzz_db::push::MAX_MATCH_ATTEMPTS;
-    let matched = job_match(&last_try, &context).unwrap();
-    assert_eq!(
-        (!matched.wakes.is_empty(), matched.deferred),
-        (true, false),
-        "plain, on the last attempt"
-    );
+    assert!(!matched.is_empty(), "outside a channel");
 }
 
 /// With the agents-only rule on, an agents-only thread title (NIP-TT)
@@ -361,7 +326,7 @@ fn agents_only_thread_titles_stay_quiet_even_for_whom_they_tag() {
             .iter()
             .map(|(label, tags, _)| {
                 let matched = job_match(&channel_job(channel, tags), &context).unwrap();
-                (*label, !matched.wakes.is_empty())
+                (*label, !matched.is_empty())
             })
             .collect();
         let expected: Vec<(&str, bool)> = cases
@@ -416,46 +381,8 @@ fn read_state_is_probed_only_for_matches_that_wait_on_it() {
     );
 }
 
-/// A failed or deferred match goes back for another try, even when its
-/// other wakes are queued, until its last attempt; a settled match is
-/// done. Mutations: complete deferred jobs → RED; retry past the last
-/// attempt → RED.
 #[test]
-fn deferred_and_failed_jobs_retry_until_their_last_attempt() {
-    let wake = || buzz_db::push::WakeRequest {
-        author: vec![3],
-        installation_id: "phone".into(),
-        lease_generation: 1,
-        event_id: vec![2],
-        class: "default".into(),
-        expires_at: 0,
-    };
-    let outcome = |matched: anyhow::Result<JobMatch>| {
-        let outcome = JobOutcome::of(matched);
-        (outcome.result, outcome.wakes.len(), outcome.again)
-    };
-    let job = |wakes: usize, deferred: bool| {
-        Ok(JobMatch {
-            wakes: (0..wakes).map(|_| wake()).collect(),
-            deferred,
-        })
-    };
-    assert_eq!(
-        [
-            outcome(job(0, false)),
-            outcome(job(0, true)),
-            outcome(job(1, true)),
-            outcome(job(1, false)),
-            outcome(Err(anyhow::anyhow!("boom"))),
-        ],
-        [
-            ("unmatched", 0, false),
-            ("deferred", 0, true),
-            ("matched", 1, true),
-            ("matched", 1, false),
-            ("error", 0, true),
-        ]
-    );
+fn failed_jobs_retry_until_their_last_attempt() {
     let last = buzz_db::push::MAX_MATCH_ATTEMPTS;
     let settled = |attempt: i32, again: bool| {
         let mut settled = Settled::default();

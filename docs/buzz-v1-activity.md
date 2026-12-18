@@ -591,17 +591,24 @@ within the last 30 days, by the list's own rule: they replied, or a reply that
 them. A reply that answers them counts at once. Their own reply counts once
 the relay has recorded it, a moment after it is stored, so another reply in
 that moment can still go quiet. Following adds nothing a lease would not
-already wake. Messages outside a channel are unchanged. If the relay cannot
-read this state when it matches, a message that tags the person still wakes
-them and the rest waits for a retry. A match is tried a bounded number of
-times, and if the state is still unreadable on the last try, the pushes it
-held back go out as if nothing were muted. If the send-time mute lookup
-fails, the relay repeats final validation without the mute lookup. The
+already wake. Messages outside a channel are unchanged. The match worker
+queues older phones’ wakes and mentions before checking mutes. It allows
+250 ms total for batches of up to 256 reader and event pairs, including
+connection acquisition and one retry per failed batch. If the lookup fails or times out,
+it queues unresolved wakes for the send-time mute check. This avoids
+rematching an already notified phone after its grant rotates.
+The send-time mute lookup has a separate 250 ms deadline. Whether it
+succeeds or fails, the relay checks access again before final validation. The
 agents-only rule, access checks, event, lease and claim requirements still
 apply. Only retryable gateway attempts spend the transport retry budget.
-A wake is tied to the lease generation it matched
-under, so a phone that renews its lease while such a match waits for its retry
-can get that message's push twice, or not at all.
+The relay retires a wake after eight expired worker claims or authorization
+deferrals in total. It checks this separate limit before granting another
+claim, even if the last worker crashed. Just before transport, the worker
+records which claim started dispatch. A retry can then recognize a possible
+gateway replay without counting a pre-dispatch expiry as a send. A terminal
+replay retires the wake but does not prove provider acceptance.
+A queued wake is tied to its lease generation. Renewal invalidates a wake
+that has not yet been sent.
 
 A DM is a conversation here like any other, so a muted DM is quiet for push.
 A DM message that tags the person still wakes them, by the rule above. Desktop
@@ -648,8 +655,11 @@ response contains an ordered subset, for example `{"eligible_event_ids":[]}`.
 The relay checks the signer, community, current opted-in lease generation,
 unexpired wake, message visibility and current suppression rules. It accepts
 delivered wakes and live sending claims because a device can receive a wake
-before the gateway acknowledges it. The result cannot identify which wake
-arrived. This read never changes activity or read state.
+before the gateway acknowledges it. A worker can claim a batch before it
+sends any of its wakes. A completed retry can also reflect an ambiguous
+gateway response. Eligibility proves neither acceptance nor delivery and
+cannot identify which wake arrived. This read never changes activity or
+read state.
 
 Present only returned candidates that the phone has not already shown. An
 empty result, a failed lookup or a missing extension after opt-in gives no
@@ -658,8 +668,9 @@ permission to preview a message. Keep excluded candidates unmarked.
 #### Older phones and deploy order
 
 Both settings apply only to a NIP-PL v2 lease that carries `skip_aware: true`,
-when the relay matches and again when it sends. A phone sets it only once it
-shows just the message that woke it. A wake carries no event id (NIP-PL), and a
+when the relay matches and again when it sends. A phone sets it only if
+it checks [preview eligibility](#push-preview-eligibility) before displaying
+a message. A wake carries no event id (NIP-PL), and a
 phone that answers one by showing the newest message its lease matches can show
 a newer skipped message and never show the one that woke it. A v1 lease, as
 every older phone sends, gets every push it got before, with either setting on.
@@ -671,9 +682,11 @@ field` for `skip_aware`), and that phone would then get no pushes from it. So
 the relay lists `buzz-push-lease-v2` in NIP-11 `supported_extensions`, beside
 `buzz-push-v1`, only while `BUZZ_PUSH_LEASE_V2_ADVERTISED=true`, which is off by
 default. A phone sends v2 only to a relay that lists it. Turn the setting on
-only once every relay node behind the origin runs a build that accepts v2, so a
-phone that reads the document never reaches a node that rejects the lease. If a
-node rejects a v2 lease anyway, renewals included, the phone drops what it
+only once every node behind the origin accepts v2 and serves the signed
+preview eligibility lookup. Keep advertisement off throughout a mixed-version
+deployment. Before rollback, stop advertising and drain v2 leases while every
+node still serves lookups. The advertisement switch controls discovery only.
+If a node rejects a v2 lease anyway, renewals included, the phone drops what it
 cached and sends that lease once more as v1.
 
 The relay stores the lease generation that opted in, and the opt-in counts only

@@ -125,9 +125,14 @@ pub const NOT_DELETED: &[i32] = &[
 /// account cleanup deletes.
 pub const STORED_ELSEWHERE: &[i32] = &[1984, 42000];
 
+/// Signed management commands accepted only by their dedicated endpoint.
+/// Community trust and expiring replay receipts live outside `events`.
+pub const MANAGEMENT_ONLY: &[i32] = &[9037, 9038];
+
 /// Ephemeral kinds (NIP-01: 20000–29999). The relay never stores them.
 pub const NOT_STORED: &[i32] = &[
-    20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24260, 24810, 27235, 28936,
+    20001, 20002, 20003, 22242, 24134, 24200, 24242, 24243, 24245, 24260, 24810, 27235, 27236,
+    28936,
 ];
 
 /// Unregistered kinds that old data can still hold. Content deletes them.
@@ -181,6 +186,7 @@ mod tests {
             ("RETAINED", RETAINED),
             ("NOT_DELETED", NOT_DELETED),
             ("STORED_ELSEWHERE", STORED_ELSEWHERE),
+            ("MANAGEMENT_ONLY", MANAGEMENT_ONLY),
             ("NOT_STORED", NOT_STORED),
             ("RELAY_SIGNED", RELAY_SIGNED),
         ];

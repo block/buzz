@@ -774,6 +774,36 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
+        let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                buzz_relay::conformance::SyntheticFault::parse(&raw)
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            ),
+            _ => None,
+        };
+        let (enabled_communities, grant_rows) = app_state
+            .db
+            .nip_fi_virtual_state_counts()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("NIP-FI conformance breakpoint startup check failed: {e}")
+            })?;
+        if enabled_communities > 0 || grant_rows > 0 {
+            return Err(anyhow::anyhow!(
+                "NIP-FI conformance breakpoint requires a closed empty-allowlist start: found {enabled_communities} enabled community(ies) and {grant_rows} virtual grant row(s); missing prior history would misreport legitimate grants as model violations"
+            ));
+        }
+        app_state.fi_tracer = Arc::new(buzz_relay::conformance::BreakpointFiTracer::halting(
+            synthetic_fault,
+        ));
+        tracing::warn!(
+            exit_code = buzz_relay::conformance::NIP_FI_BREAKPOINT_EXIT_CODE,
+            synthetic_fault = ?synthetic_fault,
+            "NIP-FI conformance breakpoint armed: model invariant violations will halt the relay"
+        );
+    }
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -794,7 +824,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             if let Some(deny_map) = app_state.nip_fi_deny_map.as_deref() {
                 deny_map.begin_restore();
             }
-        } else if nip_fi.mode.evaluates() {
+        } else if nip_fi.mode.evaluates() && !nip_fi.is_virtual_only() {
             return Err(anyhow::anyhow!(
                 "NIP-FI: failed to construct JWKS key source \
                  (empty or duplicate issuer config)"
@@ -1520,6 +1550,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             sources,
         ));
     }
+
+    // Backstop for a missed virtual revocation: rescan sockets against the
+    // shared grant table. Trust itself is read per request, never from here.
+    tokio::spawn(buzz_relay::nip_fi_virtual_trust::run_virtual_trust_poller(
+        Arc::clone(&state),
+        jwks_refresh_cancel.child_token(),
+    ));
 
     if state.config.nip_fi.mode.evaluates() {
         tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(

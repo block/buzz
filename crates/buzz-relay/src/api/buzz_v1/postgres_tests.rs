@@ -1799,7 +1799,8 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
     let mut room = Accessory::new().await;
     let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
     config.push_enabled = true;
-    config.push_lease_v2_advertised = true;
+    // A node draining existing leases still handles their signed lookups.
+    config.push_lease_v2_advertised = false;
     config.push_v1_mutes_enabled = true;
     let author = room.actor.public_key().to_bytes();
     let pool = room.state.db.pool();
@@ -1932,4 +1933,123 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
         ReplaceLeaseOutcome::Accepted
     );
     assert_eq!(lookup(&room.actor, body("phone")).await, empty);
+}
+
+/// Exercise the full request limit with 16 MiB of bodies and over 1 MiB of
+/// tags. Only an exact mention admits a listed-channel nonmember. A mute
+/// override also recognizes upper-case tags, but ignores workflow attribution.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
+    use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
+    let room = Accessory::new().await;
+    let reader = room.actor.public_key();
+    let author = reader.to_bytes();
+    let pool = room.state.db.pool();
+    let expires_at = chrono::Utc::now().timestamp() + 1800;
+    let lease = ActiveLease {
+        endpoint_hash: &[42; 32],
+        endpoint_grant: "grant",
+        max_class: "default",
+        subscriptions: &json!([{"filter":{"kinds":[9],"#h":[room.channel]},"class":"default"}]),
+        skip_aware: true,
+    };
+    assert_eq!(
+        push::replace_active_lease(
+            pool,
+            room.community,
+            &author,
+            "phone",
+            LeaseVersion {
+                source_event_id: &[1; 32],
+                source_created_at: 1,
+                generation: 1,
+                expires_at
+            },
+            lease
+        )
+        .await
+        .unwrap(),
+        ReplaceLeaseOutcome::Accepted
+    );
+    let content = " ".repeat(256 * 1024);
+    let padding = "x".repeat(16 * 1024);
+    let mut wakes = Vec::new();
+    for index in 0..64 {
+        let mut tags = vec![
+            Tag::parse(["h", &room.channel.to_string()]).unwrap(),
+            Tag::parse(["padding", &padding]).unwrap(),
+        ];
+        match index % 4 {
+            0 => tags.push(Tag::public_key(reader)),
+            1 => tags.push(Tag::parse(["p", &reader.to_hex().to_uppercase()]).unwrap()),
+            2 => {
+                // Distinct relay hints keep the owner tags separate. Put the
+                // workflow marker last to exercise the whole tag list.
+                for hint in 0..64 {
+                    let relay = format!("wss://relay-{hint}.example");
+                    tags.push(Tag::parse(["p", &reader.to_hex(), &relay, "owner"]).unwrap());
+                }
+                tags.push(Tag::parse(["buzz:workflow", "true"]).unwrap());
+            }
+            _ => {
+                tags.push(Tag::public_key(reader));
+                tags.push(Tag::parse(["audience", "agents"]).unwrap());
+                tags.push(Tag::parse(["thread-title", "1"]).unwrap());
+            }
+        }
+        let event = EventBuilder::new(Kind::Custom(9), content.clone())
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(room.base + index))
+            .sign_with_keys(&room.other)
+            .unwrap();
+        room.state
+            .db
+            .insert_event(Scope::Channel(room.community, room.channel), &event)
+            .await
+            .unwrap();
+        wakes.push(push::WakeRequest {
+            author: author.to_vec(),
+            installation_id: "phone".into(),
+            lease_generation: 1,
+            event_id: event.id.as_bytes().to_vec(),
+            class: "default".into(),
+            expires_at,
+        });
+    }
+    push::enqueue_wakes(pool, room.community, &wakes)
+        .await
+        .unwrap();
+    let claims = push::claim_due_wakes(
+        pool,
+        room.community,
+        64,
+        chrono::Utc::now() + chrono::Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claims.len(), 64);
+    for claim in claims {
+        assert!(
+            push::complete_wake(pool, room.community, claim.id, claim.claim_id)
+                .await
+                .unwrap()
+        );
+    }
+    let ids: Vec<_> = wakes.into_iter().map(|wake| wake.event_id).collect();
+    let rows = room
+        .state
+        .db
+        .push_preview_candidates(Scope::User(room.community, reader), "phone", &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 64);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.id, ids[index]);
+        assert_eq!(row.mentioned, matches!(index % 4, 0 | 3));
+        assert_eq!(row.tagged, index % 4 != 2);
+        assert_eq!(row.reader_tag, index % 4 != 1);
+        assert_eq!(row.title, index % 4 == 3);
+        assert_eq!(row.agents_only, index % 4 == 3);
+    }
 }

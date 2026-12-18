@@ -59,8 +59,20 @@ pub async fn due_wake_communities(
 /// One message with a live wake for the requesting installation. A listed
 /// channel still requires an explicit mention when the reader is not a member.
 pub struct PreviewCandidate {
-    /// Non-deleted message, for the relay's tag checks only.
-    pub event: buzz_core::StoredEvent,
+    /// Signed event ID from the requested set.
+    pub id: Vec<u8>,
+    /// Original event kind for visibility and title checks.
+    pub kind: u16,
+    /// Exact p tag for visibility of gated event kinds.
+    pub reader_tag: bool,
+    /// Exact non-attribution tag for listed channel access.
+    pub mentioned: bool,
+    /// Case-insensitive non-attribution tag for mute overrides.
+    pub tagged: bool,
+    /// Whether this message is addressed only to agents.
+    pub agents_only: bool,
+    /// A top-level kind 9 title claim.
+    pub title: bool,
     /// The reader needs the listed-channel mention exception.
     pub needs_mention: bool,
     /// Quiet by the same frontier rules as final delivery, before tag overrides.
@@ -91,13 +103,19 @@ impl Db {
         } else {
             ("", "")
         };
+        // Aggregate once per candidate, so large tags and message bodies never
+        // cross the writer connection. The one-hour lower bound follows the
+        // event deadline in match_job and prunes older monthly partitions.
         // The endpoint/event unique index bounds each candidate. A wake can
         // reach the device before the gateway acknowledges it to the worker.
         // scope-lint: manual: all joins use the lease's community bound by $1
         let sql = format!(
             r#"
-            SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig,
-                   e.received_at, e.channel_id, cm.pubkey IS NULL AS needs_mention
+            SELECT e.id, e.kind, facts.reader_tag, facts.agents_only,
+                   facts.exact OR (facts.reader_tag AND NOT facts.workflow) AS mentioned,
+                   facts.folded OR (facts.any_case AND NOT facts.workflow) AS tagged,
+                   (e.kind = 9 AND facts.single_title AND NOT facts.reply) AS title,
+                   (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $6) AS needs_mention
                    {columns}
               FROM push_leases l
               CROSS JOIN unnest($5::bytea[]) WITH ORDINALITY AS wanted(id, position)
@@ -106,7 +124,23 @@ impl Db {
                AND o.author = l.author AND o.installation_id = l.installation_id
                AND o.lease_generation = l.generation
               JOIN events e ON e.community_id = o.community_id AND e.id = o.event_id
-               AND e.deleted_at IS NULL
+               AND e.deleted_at IS NULL AND octet_length(e.pubkey) = 32
+               AND e.created_at >= now() - interval '1 hour'
+              CROSS JOIN LATERAL (
+                  SELECT count(*) FILTER (WHERE tag->>0='p' AND tag->>1=reader) > 0 AS reader_tag,
+                         count(*) FILTER (WHERE tag->>0='p' AND tag->>1=reader
+                             AND tag->>3 IS DISTINCT FROM 'owner') > 0 AS exact,
+                         count(*) FILTER (WHERE tag->>0='p' AND lower(tag->>1)=reader) > 0 AS any_case,
+                         count(*) FILTER (WHERE tag->>0='p' AND lower(tag->>1)=reader
+                             AND tag->>3 IS DISTINCT FROM 'owner') > 0 AS folded,
+                         count(*) FILTER (WHERE tag='["buzz:workflow","true"]'::jsonb) > 0 AS workflow,
+                         count(*) FILTER (WHERE tag->>0='audience' AND tag->>1='agents') > 0 AS agents_only,
+                         count(*) FILTER (WHERE tag->>0='e' AND tag->>3='reply') > 0 AS reply,
+                         (count(*) FILTER (WHERE tag->>0='thread-title') = 1 AND
+                          count(*) FILTER (WHERE tag='["thread-title","1"]'::jsonb) = 1) AS single_title
+                    FROM jsonb_array_elements(e.tags) AS tags(tag)
+                    CROSS JOIN (SELECT encode($2::bytea, 'hex') AS reader) AS actor
+              ) facts
               LEFT JOIN channels ch ON ch.community_id = e.community_id
                AND ch.id = e.channel_id AND ch.deleted_at IS NULL
               LEFT JOIN channel_members cm ON cm.community_id = ch.community_id
@@ -143,9 +177,15 @@ impl Db {
         for row in rows {
             let needs_mention = row.try_get("needs_mention")?;
             let quiet = mutes && read_state::quiet_at_send(&row)?;
-            if let Some(event) = crate::event::row_to_stored_event(row)? {
+            if let Ok(kind) = u16::try_from(row.try_get::<i32, _>("kind")?) {
                 candidates.push(PreviewCandidate {
-                    event,
+                    id: row.try_get("id")?,
+                    kind,
+                    reader_tag: row.try_get("reader_tag")?,
+                    mentioned: row.try_get("mentioned")?,
+                    tagged: row.try_get("tagged")?,
+                    agents_only: row.try_get("agents_only")?,
+                    title: row.try_get("title")?,
                     needs_mention,
                     quiet,
                 });

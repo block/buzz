@@ -4316,6 +4316,7 @@ fn every_production_single_table_guard_writer_preserves_its_invariants() {
             "set_community_icon",
             "set_community_nip_fi_policy",
             "set_community_require_relay_membership",
+            "set_nip_fi_allowlist_enabled",
             "unarchive_community_owned_by",
         ],
         vec![

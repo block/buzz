@@ -9,7 +9,8 @@ stable specification after validating the design through launch and use.
   clients must distinguish gets a new version.
 - A relay lists `buzz-push-lease-v2` only while
   `BUZZ_PUSH_LEASE_V2_ADVERTISED=true` (off by default; turn it on once every
-  node behind the origin accepts v2). A client sends a NIP-PL v2 lease, the
+  node behind the origin accepts v2 and serves the signed preview lookup).
+  Keep it off during mixed-version deployment. A client sends a NIP-PL v2 lease, the
   only version with the optional `skip_aware` member, only where it is listed,
   and retries once as v1 if a node rejects it. It is an extension name, not a
   push-descriptor member, because shipped mobile builds reject a descriptor
@@ -71,5 +72,13 @@ membership. Anyone in the community can already read a listed channel with
 
 A v2 phone opting into suppression uses the authenticated
 [push preview lookup](buzz-v1-activity.md#push-preview-eligibility) to narrow
-the messages it fetched after a wake. The wake stays opaque. Neither the
-gateway nor the push provider receives candidate IDs.
+the messages it fetched after a wake. The phone may preview any returned
+message it has not already shown. If the lookup fails or returns no IDs,
+the phone must leave the message preview empty.
+
+The relay reports which messages currently qualify. A worker can claim
+several wakes before sending them, and a retry can end without confirmation
+from the gateway. A returned ID therefore proves neither acceptance nor
+delivery. The wake carries no message ID, so the phone cannot tell which
+message triggered it. Neither the gateway nor the push provider receives
+candidate IDs.

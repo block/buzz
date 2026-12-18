@@ -75,11 +75,10 @@ pub(super) async fn lookup(
                 tracing::warn!(%err, "push eligibility lookup failed");
                 Error::unavailable()
             })?;
-        let reader = principal.actor.to_hex();
         let eligible: Vec<_> = rows
             .into_iter()
-            .filter(|row| preview_allowed(row, &reader, state.config.push_skip_agents_only_enabled))
-            .map(|row| row.event.event.id.to_hex())
+            .filter(|row| preview_allowed(row, state.config.push_skip_agents_only_enabled))
+            .map(|row| hex::encode(row.id))
             .collect();
         auth::recheck(&state, &headers, &principal).await?;
         auth::response(serde_json::json!({"eligible_event_ids":eligible}))

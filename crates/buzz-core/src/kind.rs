@@ -84,6 +84,8 @@ pub const KIND_NOSTR_IDENTITY_BINDING: u32 = 24243;
 pub const KIND_OPERATOR_LISTENER_REGISTRATION: u32 = 24245;
 /// NIP-98: HTTP auth event (used in nip98.rs, not stored).
 pub const KIND_HTTP_AUTH: u32 = 27235;
+/// Ephemeral NIP-FI virtual issuer evidence.
+pub const KIND_NIP_FI_ASSERTION: u32 = 27236;
 
 // NEW: Buzz command kinds (Pure Nostr plan)
 /// Agent metadata + owner reference (replaceable, agent-authored).
@@ -512,6 +514,10 @@ pub const KIND_NIP43_LEAVE_REQUEST: u32 = 28936;
 pub const KIND_IA_ARCHIVE_REQUEST: u32 = 9035;
 /// NIP-IA: Request that the relay unarchive a target identity.
 pub const KIND_IA_UNARCHIVE_REQUEST: u32 = 9036;
+/// Add a key to the host-bound NIP-FI Nostr allowlist.
+pub const KIND_NIP_FI_ALLOWLIST_ADD: u32 = 9037;
+/// Remove a key from the host-bound NIP-FI Nostr allowlist.
+pub const KIND_NIP_FI_ALLOWLIST_REMOVE: u32 = 9038;
 
 // NIP-IA identity archival announcement events (relay-signed)
 /// NIP-IA: Archived-identity delta (relay-signed).
@@ -838,6 +844,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_NIP43_LEAVE_REQUEST,
     KIND_IA_ARCHIVE_REQUEST,
     KIND_IA_UNARCHIVE_REQUEST,
+    KIND_NIP_FI_ALLOWLIST_ADD,
+    KIND_NIP_FI_ALLOWLIST_REMOVE,
     KIND_IA_ARCHIVED,
     KIND_IA_UNARCHIVED,
     KIND_IA_ARCHIVED_LIST,
@@ -860,6 +868,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_AGENT_OBSERVER_FRAME,
     KIND_READ_STATE_CHANGED,
     KIND_HTTP_AUTH,
+    KIND_NIP_FI_ASSERTION,
     KIND_STREAM_MESSAGE,
     KIND_STREAM_MESSAGE_V2,
     KIND_STREAM_MESSAGE_EDIT,

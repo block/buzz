@@ -139,6 +139,8 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "relay_invites",
     "relay_members",
     "scheduled_sends",
+    "nip_fi_virtual_replays",
+    "nip_fi_virtual_grants",
     "scheduled_workflow_fires",
     "search_backfill",
     "search_outbox",
@@ -227,6 +229,8 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "search_outbox",
     "join_policy_acceptances",
     "scheduled_sends",
+    "nip_fi_virtual_replays",
+    "nip_fi_virtual_grants",
     "media_uploaders",
     "media_publications",
     "channel_heads",
@@ -10803,6 +10807,91 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(schedules(&db, bystander).await, 1);
     }
 
+    /// A fenced community cannot edit its virtual allowlist, and the purge
+    /// removes its granted keys and command replay receipts.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn virtual_allowlist_refuses_writes_after_the_fence_and_is_purged() {
+        let (_, scratch) = scratch_desired_state_database("deletion_virtual_grants").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            max_connections: 5,
+            min_connections: 0,
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let scope = Scope::Home(community);
+        let owner = nostr::Keys::generate().public_key();
+        let relay_keys = nostr::Keys::generate();
+        assert!(
+            db.add_relay_member(scope.clone(), &owner.to_hex(), "owner", None, &relay_keys)
+                .await
+                .expect("add roster owner")
+                .outcome
+        );
+        db.set_nip_fi_allowlist_enabled(scope.clone(), &request.community_host, true)
+            .await
+            .expect("enable grants")
+            .expect("active community");
+        let now = chrono::Utc::now().timestamp() as u64;
+        db.mutate_nip_fi_allowlist(
+            scope.clone(),
+            owner.as_bytes(),
+            owner.as_bytes(),
+            &[1; 32],
+            now,
+            true,
+        )
+        .await
+        .expect("seed virtual grant");
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        assert!(
+            db.mutate_nip_fi_allowlist(
+                scope,
+                owner.as_bytes(),
+                owner.as_bytes(),
+                &[2; 32],
+                now,
+                false,
+            )
+            .await
+            .is_err(),
+            "a fenced community accepts no new command"
+        );
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("nip_fi_virtual_grants"), Some(&1));
+        assert_eq!(deleted.get("nip_fi_virtual_replays"), Some(&1));
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn agent_grant_admissions_refuse_writes_after_the_fence_and_are_purged() {
@@ -10831,6 +10920,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 iat_nanos: 0,
                 admission: NipFiAdmissionTime::Exact(1, 0),
                 admission_owner: None,
+                grant_generation: None,
+                authority_deadline: None,
             }),
         };
         let event = |created_at| {

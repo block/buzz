@@ -1030,7 +1030,7 @@ pub static PUSH_LEASE_V2_ADVERTISED: Startup<bool> = startup(
     "BUZZ_PUSH_LEASE_V2_ADVERTISED",
     PUSH,
     Parse::Lenient(false, exactly_true),
-    "List buzz-push-lease-v2 in NIP-11, so phones send NIP-PL lease v2 with skip_aware (exactly true). Turn on only once every relay node behind the origin runs a build that accepts v2.",
+    "List buzz-push-lease-v2 in NIP-11, so phones send NIP-PL lease v2 with skip_aware (exactly true). Keep off until every node behind the origin accepts v2 and serves the signed preview eligibility lookup. Disable advertisement before rolling back and keep serving lookups for existing v2 leases.",
 );
 pub static PUSH_EXECUTOR_KEY_ID: Startup<Text> = startup(
     "BUZZ_PUSH_EXECUTOR_KEY_ID",
@@ -1594,6 +1594,21 @@ macro_rules! process {
 }
 
 use crate::process_env as pe;
+#[cfg(feature = "nip-fi-conformance-breakpoint")]
+process!(
+    NIP_FI_CONFORMANCE_BREAKPOINT,
+    "BUZZ_NIP_FI_CONFORMANCE_BREAKPOINT",
+    bool,
+    pe::opt_in,
+    "Arm NIP-FI replay for a closed, initially empty conformance run."
+);
+#[cfg(feature = "nip-fi-conformance-breakpoint")]
+raw!(
+    NIP_FI_CONFORMANCE_SYNTHETIC_FAULT,
+    "BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT",
+    NIP_FI,
+    "Inject admit_disabled or impl_bug in an armed conformance run."
+);
 process!(
     AUTO_MIGRATE,
     "BUZZ_AUTO_MIGRATE",
@@ -1900,6 +1915,10 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &FEATURE_FLAGS_PROVIDER,
     &LAUNCHDARKLY_SDK_KEY,
     &LAUNCHDARKLY_RELAY_PROXY_URL,
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    &NIP_FI_CONFORMANCE_BREAKPOINT,
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    &NIP_FI_CONFORMANCE_SYNTHETIC_FAULT,
     &NIP_FI_MODE,
     &NIP_FI_ENFORCE_PERCENT,
     &NIP_FI_COMMUNITY_SOURCE,
@@ -1968,9 +1987,18 @@ mod tests {
     const DOC: &str = "docs/relay-settings.md";
 
     fn reference() -> String {
-        RELAY_SETTINGS.render_reference(
+        // Generate the default binary's reference even in conformance builds.
+        #[cfg(feature = "nip-fi-conformance-breakpoint")]
+        let excluded = [
+            NIP_FI_CONFORMANCE_BREAKPOINT.name,
+            NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name,
+        ];
+        #[cfg(not(feature = "nip-fi-conformance-breakpoint"))]
+        let excluded = [];
+        RELAY_SETTINGS.render_reference_excluding(
             "Relay settings",
             "Generated from `crates/buzz-relay/src/settings/mod.rs` by `just relay-settings-doc`; do not edit.",
+            &excluded,
         )
     }
 

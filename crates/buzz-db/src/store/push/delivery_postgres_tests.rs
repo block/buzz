@@ -520,3 +520,54 @@ async fn author_admission_matches_the_connection_gate() {
     .await;
     assert!(admitted(agent, allowlisted).await);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn stalled_claims_stop_without_spending_transport_retries() {
+    let pool = PgPool::connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    let community = make_community(&pool).await;
+    let author = [21; 32];
+    activate(&pool, community, &author, "install", &[22; 32], 1).await;
+    let id = enqueue_one(&pool, community, &author, &[23; 32], 1).await;
+    let past = Utc::now() - chrono::TimeDelta::seconds(1);
+    let future = Utc::now() + chrono::TimeDelta::minutes(1);
+    for n in 0..MAX_STALLED_CLAIMS {
+        let defer = n % 2 == 0;
+        let until = if defer { future } else { past };
+        let wake = claim_due_wakes(&pool, community, 1, until)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!((wake.id, wake.attempt), (id, 1));
+        if defer {
+            assert!(retry_wake(
+                &pool,
+                community,
+                id,
+                wake.claim_id,
+                past,
+                WakeRetry::Deferred
+            )
+            .await
+            .unwrap());
+        }
+        // An expired worker leaves no completion write.
+    }
+    let sibling = enqueue_one(&pool, community, &author, &[24; 32], 1).await;
+    let live = claim_due_wakes(&pool, community, 2, future).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, sibling);
+    let result: (String, i32, i32, bool) = sqlx::query_as(
+        "SELECT state, attempts, stalled_claims, claim_id IS NULL AND lease_until IS NULL \
+         FROM push_wake_outbox WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(result, ("failed".into(), 0, MAX_STALLED_CLAIMS, true));
+}

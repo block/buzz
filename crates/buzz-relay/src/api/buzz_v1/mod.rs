@@ -35,7 +35,8 @@ pub const PUSH_ELIGIBLE_EXTENSION: &str = "buzz-v1-push-eligible";
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new();
-    if state.config.push_enabled && state.config.push_lease_v2_advertised {
+    // Existing v2 leases still need lookups while advertisement rolls back.
+    if state.config.push_enabled {
         router = router.route(
             "/push/eligible",
             post(eligible::lookup).layer(axum::extract::DefaultBodyLimit::max(8192)),

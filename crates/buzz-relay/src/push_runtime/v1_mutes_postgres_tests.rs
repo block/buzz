@@ -56,6 +56,26 @@ impl Room {
         room
     }
 
+    /// Match the database created by scripts/postgres-test-wrapper.sh for
+    /// this exact test attempt before taking an exclusive lock or changing DDL.
+    async fn assert_private_database(&self) {
+        use sha2::{Digest, Sha256};
+        let identity = [
+            "NEXTEST_RUN_ID",
+            "NEXTEST_BINARY_ID",
+            "NEXTEST_TEST_NAME",
+            "NEXTEST_ATTEMPT_ID",
+        ]
+        .map(|name| std::env::var(name).expect("run with scripts/postgres-test-run.sh"))
+        .join(":");
+        let hash = hex::encode(Sha256::digest(identity.as_bytes()));
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(self.state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(database, format!("buzz_nt_{}", &hash[..24]));
+    }
+
     async fn join_and_lease(&self) {
         let reader = self.reader.public_key().to_bytes();
         for channel in [self.muted, self.open] {
@@ -237,6 +257,7 @@ impl Room {
             community: self.community,
             id: Uuid::new_v4(),
             source: None,
+            previously_dispatched: false,
             claim_id: Uuid::new_v4(),
             event_id: event.id.as_bytes().to_vec(),
             channel_id: Some(channel),
@@ -250,6 +271,15 @@ impl Room {
             queued_at: chrono::Utc::now(),
             attempt: 1,
         }
+    }
+
+    async fn insert_claim(&self, wake: &buzz_db::push::ClaimedWake) {
+        sqlx::query("INSERT INTO push_wake_outbox (community_id, id, author, installation_id,
+            lease_generation, endpoint_hash, event_id, class, expires_at, state, claim_id, lease_until)
+            VALUES ($1,$2,$3,'phone',1,$4,$5,'default',$6,'sending',$7,now()+interval '1 minute')")
+            .bind(self.community.as_uuid()).bind(wake.id).bind(&wake.author).bind([42u8;32].as_slice())
+            .bind(&wake.event_id).bind(wake.expires_at).bind(wake.claim_id)
+            .execute(self.state.db.pool()).await.unwrap();
     }
 
     /// Whether the delivery worker's send-time check still lets `wake` out,
@@ -270,12 +300,7 @@ impl Room {
         let config = Arc::make_mut(&mut state.config);
         config.push_v1_mutes_enabled = mutes;
         config.push_skip_agents_only_enabled = agents_only;
-        sqlx::query("INSERT INTO push_wake_outbox (community_id, id, author, installation_id,
-            lease_generation, endpoint_hash, event_id, class, expires_at, state, claim_id, lease_until)
-            VALUES ($1,$2,$3,'phone',1,$4,$5,'default',$6,'sending',$7,now()+interval '1 minute')")
-            .bind(self.community.as_uuid()).bind(wake.id).bind(&wake.author).bind([42u8;32].as_slice())
-            .bind(&wake.event_id).bind(wake.expires_at).bind(wake.claim_id)
-            .execute(state.db.pool()).await.unwrap();
+        self.insert_claim(wake).await;
         let sends = prepare_delivery(&state, wake).await.is_some();
         sqlx::query("DELETE FROM push_wake_outbox WHERE community_id=$1 AND id=$2")
             .bind(self.community.as_uuid())
@@ -341,13 +366,28 @@ impl Room {
         let config = Arc::make_mut(&mut state.config);
         config.push_v1_mutes_enabled = mutes;
         config.push_skip_agents_only_enabled = agents_only;
-        let mut context = load_match_context(&state, batch)
+        let context = load_match_context(&state, batch)
             .await
             .expect("match context");
-        match_batch(&state, batch, &mut context)
-            .await
-            .into_iter()
-            .map(|matched| !matched.expect("match").wakes.is_empty())
+        let mut pending = suppression::PendingMutes::new();
+        let matches = match_batch(batch, &context, &mut pending);
+        let resolved = suppression::resolve_mutes(
+            &state,
+            batch.community,
+            pending,
+            Utc::now() + TimeDelta::seconds(30),
+        )
+        .await;
+        batch
+            .jobs
+            .iter()
+            .zip(matches)
+            .map(|(job, matched)| {
+                !matched.expect("match").is_empty()
+                    || resolved
+                        .iter()
+                        .any(|wake| wake.event_id == job.event.event.id.as_bytes().as_slice())
+            })
             .collect()
     }
 }
@@ -837,6 +877,7 @@ async fn an_older_relays_renewal_makes_the_lease_wake_for_everything_again() {
 #[ignore = "requires Postgres and Redis"]
 async fn a_wake_whose_claim_ran_out_is_left_for_the_next_claim() {
     let room = Room::new().await;
+    room.assert_private_database().await;
     let event = room.message(room.open, None, false);
     room.ingest(event.clone()).await;
     sqlx::query(
@@ -911,4 +952,283 @@ async fn a_wake_whose_claim_ran_out_is_left_for_the_next_claim() {
         ("pending".into(), 1),
         "the first gateway 503 still gets a retry"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn failed_mute_lookup_rechecks_revoked_membership_before_send() {
+    revoked_during_mute_lookup(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn successful_mute_lookup_rechecks_revoked_membership_before_send() {
+    revoked_during_mute_lookup(false).await;
+}
+
+async fn wait_for_frontier_reader(pool: &sqlx::PgPool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                  AND relation='personal_read_frontiers'::regclass AND NOT granted)"
+            ).fetch_one(pool).await.unwrap();
+            if waiting { return; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("mute query blocked by test lock");
+}
+
+async fn revoked_during_mute_lookup(fail: bool) {
+    let room = Room::new().await;
+    room.assert_private_database().await;
+    let event = room.message(room.open, None, false);
+    room.ingest(event.clone()).await;
+    let claim = room.queued_wake(&event, room.open);
+    room.insert_claim(&claim).await;
+    let state = &room.state;
+    let wake = revalidated(state, &claim, WakeCheck::Inspect)
+        .await
+        .unwrap();
+    assert!(wake_authorized(state, &wake).await.unwrap());
+    let pool = state.db.pool();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE personal_read_frontiers IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let removal = async {
+        wait_for_frontier_reader(pool).await;
+        state
+            .db
+            .remove_member(
+                Scope::Channel(room.community, room.open),
+                &wake.author,
+                &room.sender.public_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+        if fail {
+            sqlx::query("ALTER TABLE personal_read_frontiers RENAME TO unavailable_frontiers")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+        }
+        lock.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        finish_delivery_checks(state, &wake, WakeCheck::Mutes),
+        removal
+    );
+    assert!(result.is_none());
+    let status: String =
+        sqlx::query_scalar("SELECT state FROM push_wake_outbox WHERE community_id=$1 AND id=$2")
+            .bind(room.community.as_uuid())
+            .bind(wake.id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn mute_outage_does_not_rematch_a_renewed_legacy_installation() {
+    use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
+    let room = Room::new().await;
+    room.assert_private_database().await;
+    let mut state = (*room.state).clone();
+    Arc::make_mut(&mut state.config).push_v1_mutes_enabled = true;
+    let pool = state.db.pool();
+    let author = room.reader.public_key().to_bytes();
+    let event = room.message(room.open, None, false);
+    room.ingest(event.clone()).await;
+    let batch = room.batch(&[&event]).await;
+    sqlx::query("INSERT INTO push_match_queue (community_id,event_id,state,claim_id,lease_until)
+        VALUES ($1,$2,'matching',$3,now()+interval '1 minute')
+        ON CONFLICT (community_id,event_id) DO UPDATE SET state='matching',claim_id=$3,lease_until=EXCLUDED.lease_until")
+        .bind(room.community.as_uuid()).bind(event.id.as_bytes().as_slice()).bind(batch.claim_id)
+        .execute(pool).await.unwrap();
+    let subscriptions =
+        serde_json::json!([{"filter":{"kinds":[9],"#h":[room.open]},"class":"default"}]);
+    let renew = |generation, hash: &'static [u8; 32], grant: &'static str| {
+        push::replace_active_lease(
+            pool,
+            room.community,
+            &author,
+            "legacy",
+            LeaseVersion {
+                source_event_id: hash,
+                source_created_at: generation,
+                generation,
+                expires_at: i64::MAX / 2,
+            },
+            ActiveLease {
+                endpoint_hash: hash,
+                endpoint_grant: grant,
+                max_class: "default",
+                subscriptions: &subscriptions,
+                skip_aware: false,
+            },
+        )
+    };
+    assert_eq!(
+        renew(1, &[51; 32], "old").await.unwrap(),
+        ReplaceLeaseOutcome::Accepted
+    );
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE personal_read_frontiers IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let verify_ready = async {
+        wait_for_frontier_reader(pool).await;
+        let ready: Vec<String> = sqlx::query_scalar(
+            "SELECT installation_id FROM push_wake_outbox WHERE community_id=$1 AND event_id=$2",
+        )
+        .bind(room.community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(ready, ["legacy"]);
+    };
+    let worker = process_match_batch(&state, batch, Utc::now() + TimeDelta::seconds(30));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(worker, verify_ready)
+    })
+    .await
+    .expect("a stalled mute lookup must not hold the legacy wake");
+    lock.rollback().await.unwrap();
+    let claims =
+        push::claim_due_wakes(pool, room.community, 10, Utc::now() + TimeDelta::minutes(1))
+            .await
+            .unwrap();
+    let legacy = claims
+        .iter()
+        .find(|wake| wake.installation_id == "legacy")
+        .unwrap();
+    assert!(
+        push::complete_wake(pool, room.community, legacy.id, legacy.claim_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        renew(2, &[52; 32], "new").await.unwrap(),
+        ReplaceLeaseOutcome::Accepted
+    );
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM push_match_queue WHERE community_id=$1 AND event_id=$2",
+    )
+    .bind(room.community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0, "no rematch under the new grant");
+    assert_eq!(
+        claims.len(),
+        2,
+        "the opted-in phone still gets a send-time mute check"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn gateway_not_found_only_counts_as_a_replay_after_recovery() {
+    let room = Room::new().await;
+    let mut state = (*room.state).clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    Arc::make_mut(&mut state.config).push_gateway_delivery_url = Some(
+        format!("http://{}/deliver", listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    // The gateway accepts the first request, but the worker loses its
+    // completion fence before it can persist the acknowledgement.
+    let pool = state.db.pool().clone();
+    let community = *room.community.as_uuid();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let app = axum::Router::new().route(
+        "/deliver",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let pool = pool.clone();
+            let log = log.clone();
+            async move {
+                let id: Uuid = serde_json::from_value(body["request_id"].clone()).unwrap();
+                let count = {
+                    let mut ids = log.lock().unwrap();
+                    ids.push(id);
+                    ids.len()
+                };
+                if count == 2 {
+                    sqlx::query(
+                        "UPDATE push_wake_outbox SET claim_id=$3 WHERE community_id=$1 AND id=$2",
+                    )
+                    .bind(community)
+                    .bind(id)
+                    .bind(Uuid::new_v4())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"status":"accepted"})),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::Value::Null),
+                    )
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    for (recover, expected) in [(false, "failed"), (true, "delivered")] {
+        let event = room.message(room.open, None, recover);
+        room.ingest(event.clone()).await;
+        let mut wake = room.queued_wake(&event, room.open);
+        room.insert_claim(&wake).await;
+        if recover {
+            deliver_one(&state, &http, wake.clone()).await;
+        }
+        {
+            sqlx::query("UPDATE push_wake_outbox SET lease_until=now()-interval '1 second' WHERE community_id=$1 AND id=$2")
+                .bind(room.community.as_uuid()).bind(wake.id).execute(state.db.pool()).await.unwrap();
+            let id = wake.id;
+            wake = state
+                .db
+                .claim_due_push_wakes(
+                    Scope::Community(room.community),
+                    1,
+                    chrono::Utc::now() + chrono::TimeDelta::seconds(60),
+                )
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(wake.id, id);
+            assert_eq!(wake.attempt, 1);
+            assert_eq!(wake.previously_dispatched, recover);
+        }
+        let id = wake.id;
+        deliver_one(&state, &http, wake).await;
+        let status: String = sqlx::query_scalar(
+            "SELECT state FROM push_wake_outbox WHERE community_id=$1 AND id=$2",
+        )
+        .bind(room.community.as_uuid())
+        .bind(id)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, expected);
+    }
+    let ids = requests.lock().unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[1], ids[2]);
+    assert_ne!(ids[0], ids[1]);
+    server.abort();
 }

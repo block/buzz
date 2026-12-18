@@ -16,9 +16,13 @@ use crate::event::StoredEvent;
 /// other `p` tags with a fourth field, such as NIP-29 roster roles. An author
 /// who marks a tag only withholds a mention they could have left out.
 pub fn is_workflow_owner_attribution(event: &nostr::Event, tag: &nostr::Tag) -> bool {
+    workflow_owner_tag(&event.tags, tag)
+}
+
+/// Check workflow attribution when only message tags are available.
+pub fn workflow_owner_tag(tags: &nostr::Tags, tag: &nostr::Tag) -> bool {
     matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
-        && event
-            .tags
+        && tags
             .iter()
             .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
 }
@@ -38,15 +42,18 @@ pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
 /// bypasses the filter-level `#p` gate (e.g. a kindless `ids:[…]` lookup of
 /// a known event id) still cannot read another user's private event.
 pub fn reader_authorized_for_event(event: &nostr::Event, reader_pubkey_hex: &str) -> bool {
-    let kind = crate::kind::event_kind_u32(event);
-    if !crate::kind::RESULT_GATED_KINDS.contains(&kind) {
-        return true;
-    }
     let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
-    event
-        .tags
-        .filter(nostr::TagKind::SingleLetter(p))
-        .any(|t| t.content() == Some(reader_pubkey_hex))
+    reader_authorized_for_kind(event.kind.as_u16(), || {
+        event
+            .tags
+            .filter(nostr::TagKind::SingleLetter(p))
+            .any(|t| t.content() == Some(reader_pubkey_hex))
+    })
+}
+
+/// Apply the same visibility gate to a signed event or its stored metadata.
+pub fn reader_authorized_for_kind(kind: u16, has_reader_tag: impl FnOnce() -> bool) -> bool {
+    !crate::kind::RESULT_GATED_KINDS.contains(&u32::from(kind)) || has_reader_tag()
 }
 
 /// The membership notice kinds (44100 added, 44101 removed). Only the relay
