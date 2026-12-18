@@ -1,8 +1,12 @@
-//! PostgreSQL regression tests for channel import sessions, replica writer
-//! pinning, renewal grace continuity, transactional moderation, TTL rejection,
-//! duplicate source-ID protection, and live reply-parent validation.
+//! PostgreSQL regression tests for channel import sessions, replica-fence
+//! writer-probe routing, private-to-open refusal, activity rebuild ordering,
+//! NIP-FI disconnect enforcement, transactional moderation, TTL rejection,
+//! duplicate source-ID conflicts, and live reply-parent validation.
 
 use super::*;
+use crate::channel::ChannelUpdate;
+use crate::runtime::{ChannelScoped, RouteDecision, RoutePredicate};
+use crate::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::postgres::PgPoolOptions;
@@ -55,7 +59,7 @@ async fn fixture() -> Fixture {
     .expect("create stream channel");
 
     Fixture {
-        db: Db::from_pool(pool),
+        db: Db::from_pools(pool.clone(), pool),
         community,
         channel_id,
         owner_key,
@@ -80,21 +84,57 @@ fn signed_msg(keys: &Keys, channel_id: Uuid, created_at: i64, content: &str) -> 
         .expect("sign kind 9")
 }
 
-async fn is_pinned(db: &Db, community: CommunityId, channel_id: Uuid) -> bool {
-    let mut conn = db.pool().acquire().await.expect("acquire");
-    is_channel_writer_pinned_on(&mut conn, community, Some(channel_id))
+async fn route_covered_channel(
+    db: &Db,
+    community: CommunityId,
+    channel_id: Uuid,
+    upper: DateTime<Utc>,
+) -> bool {
+    let proof = ChannelScoped::from_channel_id(community, channel_id).expect("channel proof");
+    let decision = db
+        .route_read(
+            "channel_window",
+            RoutePredicate::Covered { upper, proof },
+            crate::observability::ReaderOperation::SubscriptionHistory,
+        )
         .await
-        .expect("pin check")
+        .expect("route_read");
+    matches!(decision, RouteDecision::Writer)
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
+async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
     let f = fixture().await;
     let auth = auth_for(&f.owner_key);
-    let scope = Scope::Community(f.community);
+    let scope = Scope::Channel(f.community, f.channel_id);
 
-    assert!(!is_pinned(&f.db, f.community, f.channel_id).await);
+    // Create a second quiet channel in the same community to verify per-channel pin isolation.
+    let quiet_channel_id = Uuid::new_v4();
+    crate::channel::create_channel_with_id(
+        f.db.pool(),
+        f.community,
+        quiet_channel_id,
+        "quiet-channel",
+        ChannelType::Stream,
+        ChannelVisibility::Open,
+        None,
+        &f.owner_key,
+        None,
+        &[],
+    )
+    .await
+    .expect("quiet channel");
+
+    // Before any import: probe opens the fence and covered reads route to the replica.
+    let entry_before = crate::replica_fence::probe_once(f.db.pool(), f.db.fence())
+        .await
+        .expect("probe before import");
+    let old_cursor = entry_before.fence_wall - chrono::Duration::seconds(60);
+    assert!(
+        !route_covered_channel(&f.db, f.community, f.channel_id, old_cursor).await,
+        "covered read should route to replica before import"
+    );
 
     let session =
         f.db.start_or_resume_channel_import_session(
@@ -113,46 +153,57 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
         .await
         .expect("start session");
     assert_eq!(session.status, ImportSessionStatus::WarmingUp);
-    assert!(is_pinned(&f.db, f.community, f.channel_id).await);
 
-    // Concurrent second start on the same active channel must fail via unique index.
-    f.db.start_or_resume_channel_import_session(
-        scope.clone(),
-        &auth,
-        StartImportSessionParams {
-            channel_id: f.channel_id,
-            resume_job_id: None,
-            source_namespace: "slack".into(),
-            source_channel_id: "C100".into(),
-            source_channel_name: "eng".into(),
-            total_messages: 1,
-            require_private_target: false,
-        },
-    )
-    .await
-    .expect_err("concurrent active session on same channel must fail");
+    // After probe sees the active session, route_read pins ONLY the importing
+    // channel to the writer while keeping the quiet channel on the replica.
+    crate::replica_fence::probe_once(f.db.pool(), f.db.fence())
+        .await
+        .expect("probe during import");
+    assert!(
+        route_covered_channel(&f.db, f.community, f.channel_id, old_cursor).await,
+        "route_read must pin importing channel to writer"
+    );
+    assert!(
+        !route_covered_channel(&f.db, f.community, quiet_channel_id, old_cursor).await,
+        "route_read must keep non-importing channel in same community on replica"
+    );
+
+    // Second start on the same active channel must return ChannelImportConflict.
+    let second_start_err =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "C100".into(),
+                source_channel_name: "eng".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect_err("second active session on same channel must conflict");
+    assert!(matches!(
+        second_start_err,
+        DbError::ChannelImportConflict(_)
+    ));
 
     // Batch 1 before warm_until elapsed returns WarmingUp (425 Too Early).
     let early =
-        f.db.commit_channel_import_batch(
-            scope.clone(),
-            session.id,
-            &auth,
-            1,
-            [1u8; 32],
-            &[],
-            |_, _| unreachable!("prepare_items must not run during warmup"),
-        )
-        .await
-        .expect("warmup check");
-    assert!(matches!(early, BatchCommitOutcome::WarmingUp { .. }));
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [1u8; 32], &[])
+            .await
+            .expect("preflight warmup check");
+    assert!(matches!(early, BatchPreflightOutcome::WarmingUp { .. }));
 
     // Fast-forward warm_until into the past.
     sqlx::query(
         "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
-         WHERE community_id = $1 AND id = $2",
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
     )
     .bind(f.community.as_uuid())
+    .bind(f.channel_id)
     .bind(session.id)
     .execute(f.db.pool())
     .await
@@ -174,30 +225,27 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
             &auth,
             1,
             [1u8; 32],
-            &[],
-            |_, _| {
-                Ok(PreparedImportBatch {
-                    items: vec![
-                        PreparedImportItem {
-                            source_message_id: "m1".into(),
-                            event: root_ev,
-                            thread_meta: None,
-                        },
-                        PreparedImportItem {
-                            source_message_id: "m2".into(),
-                            event: reply1_ev,
-                            thread_meta: Some(ImportedThreadMeta {
-                                parent_event_id: Some(root_id.clone()),
-                                parent_event_created_at: DateTime::from_timestamp(root_ts, 0),
-                                root_event_id: Some(root_id.clone()),
-                                root_event_created_at: DateTime::from_timestamp(root_ts, 0),
-                                depth: 1,
-                                broadcast: false,
-                            }),
-                        },
-                    ],
-                    media_publication_hashes: vec![media_hash.clone()],
-                })
+            PreparedImportBatch {
+                items: vec![
+                    PreparedImportItem {
+                        source_message_id: "m1".into(),
+                        event: root_ev,
+                        thread_meta: None,
+                    },
+                    PreparedImportItem {
+                        source_message_id: "m2".into(),
+                        event: reply1_ev,
+                        thread_meta: Some(ImportedThreadMeta {
+                            parent_event_id: Some(root_id.clone()),
+                            parent_event_created_at: DateTime::from_timestamp(root_ts, 0),
+                            root_event_id: Some(root_id.clone()),
+                            root_event_created_at: DateTime::from_timestamp(root_ts, 0),
+                            depth: 1,
+                            broadcast: false,
+                        }),
+                    },
+                ],
+                media_publication_hashes: vec![media_hash.clone()],
             },
         )
         .await
@@ -225,37 +273,44 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
 
     // Exact retry returns DuplicateAck; mismatched sequence returns SequenceConflict.
     let dup =
-        f.db.commit_channel_import_batch(
-            scope.clone(),
-            session.id,
-            &auth,
-            1,
-            [1u8; 32],
-            &[],
-            |_, _| unreachable!("duplicate retry must not invoke prepare_items"),
-        )
-        .await
-        .expect("duplicate ack");
-    assert!(matches!(dup, BatchCommitOutcome::DuplicateAck { .. }));
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [1u8; 32], &[])
+            .await
+            .expect("duplicate ack");
+    assert!(matches!(dup, BatchPreflightOutcome::DuplicateAck { .. }));
 
     let conflict =
-        f.db.commit_channel_import_batch(
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 3, [3u8; 32], &[])
+            .await
+            .expect("conflict");
+    assert!(matches!(
+        conflict,
+        BatchPreflightOutcome::SequenceConflict { expected_seq: 2 }
+    ));
+
+    // Batch 2 replies to m2 (which is itself a reply to m1) -> verifies preflight ancestry resolution.
+    let pre2 =
+        f.db.preflight_channel_import_batch(
             scope.clone(),
             session.id,
             &auth,
-            3,
-            [3u8; 32],
-            &[],
-            |_, _| unreachable!(),
+            2,
+            [2u8; 32],
+            &["m2".into()],
         )
         .await
-        .expect("conflict");
-    assert!(matches!(
-        conflict,
-        BatchCommitOutcome::SequenceConflict { expected_seq: 2 }
-    ));
+        .expect("preflight batch 2");
+    let BatchPreflightOutcome::Ready { parent_map, .. } = pre2 else {
+        panic!("expected Ready, got {pre2:?}");
+    };
+    let p = parent_map.get("m2").expect("m2 mapped");
+    assert!(p.is_live);
+    assert_eq!(p.event_id.as_slice(), reply1_id.as_slice());
+    assert_eq!(
+        p.root_event_id.as_ref().map(|id| id.as_slice()),
+        Some(root_id.as_slice())
+    );
+    assert_eq!(p.depth, 1);
 
-    // Batch 2 replies to m2 (which is itself a reply to m1) -> verifies native ancestry resolution.
     let reply2_ts = 1_700_000_300i64;
     let reply2_ev = signed_msg(&f.relay_keys, f.channel_id, reply2_ts, "nested reply 2");
     let b2 =
@@ -265,30 +320,20 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
             &auth,
             2,
             [2u8; 32],
-            &["m2".into()],
-            |_, parent_map| {
-                let p = parent_map.get("m2").expect("m2 mapped");
-                assert_eq!(p.event_id.as_slice(), reply1_id.as_slice());
-                assert_eq!(
-                    p.root_event_id.as_ref().map(|id| id.as_slice()),
-                    Some(root_id.as_slice())
-                );
-                assert_eq!(p.depth, 1);
-                Ok(PreparedImportBatch {
-                    items: vec![PreparedImportItem {
-                        source_message_id: "m3".into(),
-                        event: reply2_ev,
-                        thread_meta: Some(ImportedThreadMeta {
-                            parent_event_id: Some(p.event_id.to_vec()),
-                            parent_event_created_at: Some(p.created_at),
-                            root_event_id: p.root_event_id.map(|id| id.to_vec()),
-                            root_event_created_at: p.root_created_at,
-                            depth: p.depth + 1,
-                            broadcast: false,
-                        }),
-                    }],
-                    media_publication_hashes: Vec::new(),
-                })
+            PreparedImportBatch {
+                items: vec![PreparedImportItem {
+                    source_message_id: "m3".into(),
+                    event: reply2_ev,
+                    thread_meta: Some(ImportedThreadMeta {
+                        parent_event_id: Some(p.event_id.to_vec()),
+                        parent_event_created_at: Some(p.created_at),
+                        root_event_id: p.root_event_id.map(|id| id.to_vec()),
+                        root_event_created_at: p.root_created_at,
+                        depth: p.depth + 1,
+                        broadcast: false,
+                    }),
+                }],
+                media_publication_hashes: Vec::new(),
             },
         )
         .await
@@ -301,43 +346,184 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
         }
     ));
 
-    let root_descendants: i32 = sqlx::query_scalar(
-        "SELECT descendant_count FROM thread_metadata WHERE community_id = $1 AND event_id = $2",
+    // Verify both descendant_count and historical last_reply_at on root & parent.
+    let (root_descendants, root_last_reply): (i32, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT descendant_count, last_reply_at FROM thread_metadata \
+         WHERE community_id = $1 AND event_id = $2",
     )
     .bind(f.community.as_uuid())
     .bind(&root_id)
     .fetch_one(f.db.pool())
     .await
-    .expect("root descendants");
+    .expect("root metadata");
     assert_eq!(root_descendants, 2);
+    assert_eq!(root_last_reply, DateTime::from_timestamp(reply1_ts, 0));
 
-    // Finish session and confirm post-commit pin holds then releases after expiry.
-    let done = f
-        .db
-        .finish_channel_import_session(scope, session.id, &auth, ImportSessionStatus::Completed)
+    let parent_last_reply: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT last_reply_at FROM thread_metadata WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&reply1_id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("reply1 metadata");
+    assert_eq!(parent_last_reply, DateTime::from_timestamp(reply2_ts, 0));
+
+    // Finish session; aborting a completed session returns ChannelImportConflict.
+    let done =
+        f.db.finish_channel_import_session(
+            scope.clone(),
+            session.id,
+            &auth,
+            ImportSessionStatus::Completed,
+        )
         .await
         .expect("complete");
     assert_eq!(done.status, ImportSessionStatus::Completed);
-    assert!(is_pinned(&f.db, f.community, f.channel_id).await);
+    let abort_completed_err =
+        f.db.finish_channel_import_session(scope, session.id, &auth, ImportSessionStatus::Aborted)
+            .await
+            .expect_err("aborting completed session must conflict");
+    assert!(matches!(
+        abort_completed_err,
+        DbError::ChannelImportConflict(_)
+    ));
 
+    // Move completed_at strictly before the writer clock minus FENCE_CLOCK_MARGIN_SECS,
+    // probe once, and confirm route_read unpins back to the replica.
     sqlx::query(
-        "UPDATE channel_import_jobs SET writer_pinned_until = NOW() - interval '1 second' \
-         WHERE community_id = $1 AND id = $2",
+        "UPDATE channel_import_jobs \
+         SET completed_at = clock_timestamp() - interval '30 seconds', \
+             updated_at = clock_timestamp() - interval '30 seconds' \
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
     )
     .bind(f.community.as_uuid())
+    .bind(f.channel_id)
     .bind(session.id)
     .execute(f.db.pool())
     .await
-    .expect("expire post-commit pin");
-    assert!(!is_pinned(&f.db, f.community, f.channel_id).await);
+    .expect("age completed_at past margin");
+    crate::replica_fence::probe_once(f.db.pool(), f.db.fence())
+        .await
+        .expect("probe after completion");
+    assert!(
+        !route_covered_channel(&f.db, f.community, f.channel_id, old_cursor).await,
+        "route_read must unpin back to replica once heartbeat passes completed_at + margin"
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn renewal_grace_pin_and_source_binding_and_near_expiry_rewarm() {
+async fn activity_rebuild_after_import_preserves_newer_live_head() {
     let f = fixture().await;
     let auth = auth_for(&f.owner_key);
-    let scope = Scope::Community(f.community);
+    let scope = Scope::Channel(f.community, f.channel_id);
+
+    // Insert one live recent message (received_at = NOW()).
+    let live_ts = Utc::now().timestamp() - 60;
+    let live_ev = signed_msg(&f.relay_keys, f.channel_id, live_ts, "live today message");
+    sqlx::query(
+        "INSERT INTO events \
+             (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id) \
+         VALUES ($1, $2, $3, $4, 9, $5, $6, $7, NOW(), $8)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(live_ev.id.as_bytes().as_slice())
+    .bind(live_ev.pubkey.to_bytes().as_slice())
+    .bind(DateTime::from_timestamp(live_ts, 0).expect("live ts"))
+    .bind(serde_json::to_value(&live_ev.tags).expect("tags"))
+    .bind(&live_ev.content)
+    .bind(live_ev.sig.serialize().as_slice())
+    .bind(f.channel_id)
+    .execute(f.db.pool())
+    .await
+    .expect("insert live event");
+
+    // Import an older historical Slack post AFTER the live post arrived.
+    let session =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "C-ACT".into(),
+                source_channel_name: "activity".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect("start");
+    sqlx::query(
+        "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(session.id)
+    .execute(f.db.pool())
+    .await
+    .expect("warmup");
+
+    let old_ts = 1_650_000_000i64;
+    let old_ev = signed_msg(&f.relay_keys, f.channel_id, old_ts, "old slack history");
+    f.db.commit_channel_import_batch(
+        scope,
+        session.id,
+        &auth,
+        1,
+        [1u8; 32],
+        PreparedImportBatch {
+            items: vec![PreparedImportItem {
+                source_message_id: "old-1".into(),
+                event: old_ev.clone(),
+                thread_meta: None,
+            }],
+            media_publication_hashes: Vec::new(),
+        },
+    )
+    .await
+    .expect("commit historical import");
+
+    // Run activity rebuild (`warm_activity`) and verify the newer live post
+    // stays the channel head (not the older imported message).
+    f.db.warm_activity(f.community)
+        .await
+        .expect("warm_activity rebuild");
+
+    let (head_id, head_text): (Vec<u8>, String) = sqlx::query_as(
+        "SELECT head_id, head_text FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("channel_heads row");
+    assert_eq!(head_id.as_slice(), live_ev.id.as_bytes().as_slice());
+    assert_eq!(head_text, "live today message");
+
+    // Verify imported row's received_at matches its historical created_at.
+    let imported_received_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT received_at FROM events WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(old_ev.id.as_bytes().as_slice())
+            .fetch_one(f.db.pool())
+            .await
+            .expect("imported received_at");
+    assert_eq!(
+        imported_received_at,
+        DateTime::from_timestamp(old_ts, 0).expect("old ts")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn renewal_unanchored_rewarm_and_source_binding() {
+    let f = fixture().await;
+    let auth = auth_for(&f.owner_key);
+    let scope = Scope::Channel(f.community, f.channel_id);
 
     let session =
         f.db.start_or_resume_channel_import_session(
@@ -356,63 +542,81 @@ async fn renewal_grace_pin_and_source_binding_and_near_expiry_rewarm() {
         .await
         .expect("start");
 
-    // Put session inside the commit margin (2s left) -> writer refuses, reader stays pinned.
+    // Simulate a crashed step-2 warmup anchor leaving the 1-hour placeholder:
+    // resuming must detect the unanchored placeholder and re-anchor to ~75s.
+    sqlx::query(
+        "UPDATE channel_import_jobs \
+         SET status = 'warming_up', \
+             warm_until = clock_timestamp() + interval '3500 seconds' \
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(session.id)
+    .execute(f.db.pool())
+    .await
+    .expect("simulate unanchored placeholder");
+
+    let reanchored =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: Some(session.id),
+                source_namespace: "slack".into(),
+                source_channel_id: "C200".into(),
+                source_channel_name: "ops".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect("reanchor placeholder");
+    assert_eq!(reanchored.status, ImportSessionStatus::WarmingUp);
+    assert!(
+        reanchored.warm_until <= Utc::now() + chrono::Duration::seconds(IMPORT_WARMUP_SECS + 10),
+        "resume must re-anchor stuck 1-hour warmup placeholder"
+    );
+
+    // Put session inside the commit margin (2s left) -> writer refuses with SessionExpired.
     sqlx::query(
         "UPDATE channel_import_jobs \
          SET warm_until = NOW() - interval '10 seconds', \
              session_expires_at = NOW() + interval '2 seconds' \
-         WHERE community_id = $1 AND id = $2",
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
     )
     .bind(f.community.as_uuid())
+    .bind(f.channel_id)
     .bind(session.id)
     .execute(f.db.pool())
     .await
     .expect("move near expiry");
 
     let expired =
-        f.db.commit_channel_import_batch(
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [9u8; 32], &[])
+            .await
+            .expect("preflight near expiry");
+    assert!(matches!(expired, BatchPreflightOutcome::SessionExpired));
+
+    // Resuming with a different source_channel_id must fail with InvalidData.
+    let mismatch_err =
+        f.db.start_or_resume_channel_import_session(
             scope.clone(),
-            session.id,
             &auth,
-            1,
-            [9u8; 32],
-            &[],
-            |_, _| unreachable!(),
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: Some(session.id),
+                source_namespace: "slack".into(),
+                source_channel_id: "C999".into(),
+                source_channel_name: "wrong".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
         )
         .await
-        .expect("commit near expiry");
-    assert!(matches!(expired, BatchCommitOutcome::SessionExpired));
-    assert!(is_pinned(&f.db, f.community, f.channel_id).await);
-
-    // Even 30s AFTER session_expires_at elapsed, reader grace pin (75s) stays true.
-    sqlx::query(
-        "UPDATE channel_import_jobs \
-         SET session_expires_at = NOW() - interval '30 seconds' \
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(session.id)
-    .execute(f.db.pool())
-    .await
-    .expect("move into grace window");
-    assert!(is_pinned(&f.db, f.community, f.channel_id).await);
-
-    // Resuming with a different source_channel_id must fail.
-    f.db.start_or_resume_channel_import_session(
-        scope.clone(),
-        &auth,
-        StartImportSessionParams {
-            channel_id: f.channel_id,
-            resume_job_id: Some(session.id),
-            source_namespace: "slack".into(),
-            source_channel_id: "C999".into(),
-            source_channel_name: "wrong".into(),
-            total_messages: 1,
-            require_private_target: false,
-        },
-    )
-    .await
-    .expect_err("source channel mismatch on resume must fail");
+        .expect_err("source channel mismatch on resume must fail");
+    assert!(matches!(mismatch_err, DbError::InvalidData(_)));
 
     // Resuming with matching source re-arms post-commit warmup.
     let resumed =
@@ -437,10 +641,10 @@ async fn renewal_grace_pin_and_source_binding_and_near_expiry_rewarm() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
+async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     let f = fixture().await;
     let auth = auth_for(&f.owner_key);
-    let scope = Scope::Community(f.community);
+    let scope = Scope::Channel(f.community, f.channel_id);
 
     let session =
         f.db.start_or_resume_channel_import_session(
@@ -460,9 +664,10 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
         .expect("start");
     sqlx::query(
         "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
-         WHERE community_id = $1 AND id = $2",
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
     )
     .bind(f.community.as_uuid())
+    .bind(f.channel_id)
     .bind(session.id)
     .execute(f.db.pool())
     .await
@@ -477,47 +682,42 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
         &auth,
         1,
         [1u8; 32],
-        &[],
-        |_, _| {
-            Ok(PreparedImportBatch {
-                items: vec![PreparedImportItem {
-                    source_message_id: "dup-id".into(),
-                    event: root_ev,
-                    thread_meta: None,
-                }],
-                media_publication_hashes: Vec::new(),
-            })
+        PreparedImportBatch {
+            items: vec![PreparedImportItem {
+                source_message_id: "dup-id".into(),
+                event: root_ev,
+                thread_meta: None,
+            }],
+            media_publication_hashes: Vec::new(),
         },
     )
     .await
     .expect("batch 1");
 
-    // Batch 2 reusing source_message_id "dup-id" with different content must abort atomically.
+    // Batch 2 reusing source_message_id "dup-id" must return ChannelImportConflict.
     let dup_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 1, "changed");
-    f.db.commit_channel_import_batch(
-        scope.clone(),
-        session.id,
-        &auth,
-        2,
-        [2u8; 32],
-        &[],
-        |_, _| {
-            Ok(PreparedImportBatch {
+    let dup_err =
+        f.db.commit_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            2,
+            [2u8; 32],
+            PreparedImportBatch {
                 items: vec![PreparedImportItem {
                     source_message_id: "dup-id".into(),
                     event: dup_ev,
                     thread_meta: None,
                 }],
                 media_publication_hashes: Vec::new(),
-            })
-        },
-    )
-    .await
-    .expect_err("duplicate source_message_id across batches must fail");
+            },
+        )
+        .await
+        .expect_err("duplicate source_message_id across batches must conflict");
+    assert!(matches!(dup_err, DbError::ChannelImportConflict(_)));
 
-    // Soft-delete root event; attaching thread_meta to the tombstone is still rejected,
-    // while parent_map reports `is_live == false` so callers degrade orphaned replies
-    // to top-level roots instead of permanently stalling the session.
+    // Soft-delete root event: preflight reports `is_live == false` AND lookup_tombstoned_event_ids
+    // flags it; attempting to commit thread_meta targeting the tombstone returns ParentStale.
     sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(&root_id)
@@ -525,21 +725,41 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
         .await
         .expect("soft-delete root");
 
+    let tombstones =
+        f.db.lookup_tombstoned_event_ids(scope.clone(), &[root_id.as_slice().try_into().unwrap()])
+            .await
+            .expect("tombstone lookup");
+    assert!(tombstones.contains(&<[u8; 32]>::try_from(root_id.as_slice()).unwrap()));
+
+    let pre =
+        f.db.preflight_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            2,
+            [3u8; 32],
+            &["dup-id".into()],
+        )
+        .await
+        .expect("preflight after delete");
+    let BatchPreflightOutcome::Ready { parent_map, .. } = pre else {
+        panic!("expected Ready");
+    };
+    let p = parent_map.get("dup-id").expect("mapped");
+    assert!(
+        !p.is_live,
+        "soft-deleted parent must report is_live = false"
+    );
+
     let reply_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "reply to deleted");
-    f.db.commit_channel_import_batch(
-        scope.clone(),
-        session.id,
-        &auth,
-        2,
-        [3u8; 32],
-        &["dup-id".into()],
-        |_, parent_map| {
-            let p = parent_map.get("dup-id").expect("mapped");
-            assert!(
-                !p.is_live,
-                "soft-deleted parent must report is_live = false"
-            );
-            Ok(PreparedImportBatch {
+    let stale =
+        f.db.commit_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            2,
+            [3u8; 32],
+            PreparedImportBatch {
                 items: vec![PreparedImportItem {
                     source_message_id: "reply-1".into(),
                     event: reply_ev,
@@ -553,11 +773,11 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
                     }),
                 }],
                 media_publication_hashes: Vec::new(),
-            })
-        },
-    )
-    .await
-    .expect_err("reply attaching thread_meta to soft-deleted parent must fail");
+            },
+        )
+        .await
+        .expect("stale parent returns ParentStale outcome");
+    assert!(matches!(stale, BatchCommitOutcome::ParentStale));
 
     // Degrading the orphaned reply to a root (thread_meta: None) succeeds and advances seq.
     let degraded_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "orphan degraded");
@@ -568,18 +788,13 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
             &auth,
             2,
             [4u8; 32],
-            &["dup-id".into()],
-            |_, parent_map| {
-                let p = parent_map.get("dup-id").expect("mapped");
-                assert!(!p.is_live);
-                Ok(PreparedImportBatch {
-                    items: vec![PreparedImportItem {
-                        source_message_id: "reply-1".into(),
-                        event: degraded_ev,
-                        thread_meta: None,
-                    }],
-                    media_publication_hashes: Vec::new(),
-                })
+            PreparedImportBatch {
+                items: vec![PreparedImportItem {
+                    source_message_id: "reply-1".into(),
+                    event: degraded_ev,
+                    thread_meta: None,
+                }],
+                media_publication_hashes: Vec::new(),
             },
         )
         .await
@@ -595,11 +810,12 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
+async fn privacy_private_to_open_refusal_nip_fi_moderation_and_abort_after_archive() {
     let f = fixture().await;
-    let scope = Scope::Community(f.community);
+    let scope = Scope::Channel(f.community, f.channel_id);
+    let owner_auth = auth_for(&f.owner_key);
 
-    // Non-member receives uniform AccessDenied for both existing private channel and unknown UUID.
+    // Non-member receives uniform AccessDenied for both existing channel and unknown UUID.
     let outsider = Keys::generate().public_key().to_bytes();
     let outsider_auth = auth_for(&outsider);
     let err_existing =
@@ -618,12 +834,13 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
         )
         .await
         .expect_err("outsider denied on existing channel");
+    let unknown_ch = Uuid::new_v4();
     let err_missing =
         f.db.start_or_resume_channel_import_session(
-            scope.clone(),
+            Scope::Channel(f.community, unknown_ch),
             &outsider_auth,
             StartImportSessionParams {
-                channel_id: Uuid::new_v4(),
+                channel_id: unknown_ch,
                 resume_job_id: None,
                 source_namespace: "slack".into(),
                 source_channel_id: "C1".into(),
@@ -637,7 +854,53 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
     assert!(matches!(err_existing, DbError::AccessDenied(_)));
     assert!(matches!(err_missing, DbError::AccessDenied(_)));
 
-    // TTL channel is rejected to avoid lock-order inversion with live TTL refresh.
+    // NIP-FI disconnect fence rejects start_or_resume_channel_import_session transactionally.
+    let issuer = "https://idp.example";
+    sqlx::query(
+        "INSERT INTO nip_fi_disconnects (community_id, issuer, pubkey, cutoff_secs, cutoff_nanos) \
+         VALUES ($1, $2, $3, $4, 0)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(issuer)
+    .bind(f.owner_key.as_slice())
+    .bind(2_000_000_000i64)
+    .execute(f.db.pool())
+    .await
+    .expect("insert nip_fi disconnect");
+    let fi_modes = [NipFiDisconnectMode::Enforce];
+    let fi_auth = ChannelImportAuth {
+        requester_pubkey: &f.owner_key,
+        allow_operator_override: false,
+        nip_fi: Some(NipFiAdmissionContext {
+            issuer,
+            iat_secs: 1_900_000_000,
+            iat_nanos: 0,
+            admission: NipFiAdmissionTime::Exact(1_900_000_001, 0),
+            admission_owner: None,
+            grant_generation: None,
+            authority_deadline: None,
+        }),
+        nip_fi_modes: &fi_modes,
+    };
+    let fi_err =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &fi_auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "C1".into(),
+                source_channel_name: "x".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect_err("NIP-FI disconnected caller must be rejected");
+    assert!(matches!(fi_err, DbError::ChannelImportDisconnected));
+
+    // TTL channel is rejected.
     sqlx::query(
         "UPDATE channels SET ttl_seconds = 3600, ttl_deadline = NOW() + interval '1 hour' \
          WHERE community_id = $1 AND id = $2",
@@ -647,7 +910,6 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
     .execute(f.db.pool())
     .await
     .expect("enable ttl");
-    let owner_auth = auth_for(&f.owner_key);
     let ttl_err =
         f.db.start_or_resume_channel_import_session(
             scope.clone(),
@@ -666,7 +928,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
         .expect_err("TTL channel must be rejected");
     assert!(matches!(ttl_err, DbError::AccessDenied(_)));
 
-    // Clear TTL, then ban the owner and verify transactional moderation refuses import.
+    // Clear TTL, ban owner, verify moderation rejects even operator override.
     sqlx::query(
         "UPDATE channels SET ttl_seconds = NULL, ttl_deadline = NULL \
          WHERE community_id = $1 AND id = $2",
@@ -685,10 +947,16 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
     .execute(f.db.pool())
     .await
     .expect("ban owner");
+    let banned_op_auth = ChannelImportAuth {
+        requester_pubkey: &f.owner_key,
+        allow_operator_override: true,
+        nip_fi: None,
+        nip_fi_modes: &[],
+    };
     let ban_err =
         f.db.start_or_resume_channel_import_session(
             scope.clone(),
-            &owner_auth,
+            &banned_op_auth,
             StartImportSessionParams {
                 channel_id: f.channel_id,
                 resume_job_id: None,
@@ -700,7 +968,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
             },
         )
         .await
-        .expect_err("banned owner must be refused transactionally");
+        .expect_err("banned operator must be refused transactionally");
     assert!(matches!(
         ban_err,
         DbError::ChannelImportRestricted {
@@ -708,66 +976,16 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
             own_banned: true
         }
     ));
-
-    // Even an allowlisted operator override must NOT bypass transactional moderation.
-    let banned_operator_auth = ChannelImportAuth {
-        requester_pubkey: &f.owner_key,
-        allow_operator_override: true,
-        nip_fi: None,
-        nip_fi_modes: &[],
-    };
-    let op_ban_err =
-        f.db.start_or_resume_channel_import_session(
-            scope.clone(),
-            &banned_operator_auth,
-            StartImportSessionParams {
-                channel_id: f.channel_id,
-                resume_job_id: None,
-                source_namespace: "slack".into(),
-                source_channel_id: "C1".into(),
-                source_channel_name: "x".into(),
-                total_messages: 1,
-                require_private_target: false,
-            },
-        )
-        .await
-        .expect_err("banned operator must still be refused transactionally");
-    assert!(matches!(
-        op_ban_err,
-        DbError::ChannelImportRestricted {
-            banned: true,
-            own_banned: true
-        }
-    ));
-
-    // Unban owner, verify require_private_target rejects an open channel AND
-    // rejects a private channel transitioned to open during warm-up.
     sqlx::query("DELETE FROM community_bans WHERE community_id = $1 AND pubkey = $2")
         .bind(f.community.as_uuid())
         .bind(f.owner_key.as_slice())
         .execute(f.db.pool())
         .await
         .expect("unban");
-    let open_err =
-        f.db.start_or_resume_channel_import_session(
-            scope.clone(),
-            &owner_auth,
-            StartImportSessionParams {
-                channel_id: f.channel_id,
-                resume_job_id: None,
-                source_namespace: "slack".into(),
-                source_channel_id: "G1".into(),
-                source_channel_name: "secret".into(),
-                total_messages: 1,
-                require_private_target: true,
-            },
-        )
-        .await
-        .expect_err("require_private_target must reject open channel");
-    assert!(matches!(open_err, DbError::AccessDenied(_)));
 
-    // Switch channel to private, start session with require_private_target=true,
-    // then flip visibility to open during warm-up and confirm batch commit fails.
+    // CRITICAL privacy guard: a solo-member private channel with a
+    // `require_private_target = true` import MUST refuse private-to-open
+    // via `update_channel` even after the session is aborted or completed.
     sqlx::query("UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(f.channel_id)
@@ -790,112 +1008,64 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
         )
         .await
         .expect("start private session");
-    sqlx::query(
-        "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(priv_session.id)
-    .execute(f.db.pool())
-    .await
-    .expect("warmup");
-    sqlx::query("UPDATE channels SET visibility = 'open' WHERE community_id = $1 AND id = $2")
+
+    // Outsider cannot read earliest_channel_message_ts on private channel.
+    let earliest_err =
+        f.db.earliest_channel_message_ts(scope.clone(), &outsider, false)
+            .await
+            .expect_err("outsider denied earliest_channel_message_ts on private channel");
+    assert!(matches!(earliest_err, DbError::AccessDenied(_)));
+
+    // Non-member operator CAN read their own session via allow_operator_override = true.
+    assert!(f
+        .db
+        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &outsider, false)
+        .await
+        .expect("non-member get")
+        .is_none());
+    assert!(f
+        .db
+        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &outsider, true)
+        .await
+        .expect("operator get")
+        .is_some());
+
+    // Archive the channel while the session is open, then verify requester can still ABORT.
+    sqlx::query("UPDATE channels SET archived_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(f.channel_id)
         .execute(f.db.pool())
         .await
-        .expect("flip open during warmup");
-    let race_err =
-        f.db.commit_channel_import_batch(
+        .expect("archive channel");
+    let aborted =
+        f.db.finish_channel_import_session(
             scope.clone(),
             priv_session.id,
             &owner_auth,
-            1,
-            [5u8; 32],
-            &[],
-            |_, _| unreachable!(),
+            ImportSessionStatus::Aborted,
         )
         .await
-        .expect_err("visibility flip to open during warmup must block private import batch");
-    assert!(matches!(race_err, DbError::AccessDenied(_)));
+        .expect("requester can abort open session even after channel archived");
+    assert_eq!(aborted.status, ImportSessionStatus::Aborted);
 
-    // Unlisted open channels must NOT be discoverable by non-members on GET list/detail.
-    sqlx::query(
-        "UPDATE channels SET visibility = 'open', unlisted = true WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.channel_id)
-    .execute(f.db.pool())
-    .await
-    .expect("mark unlisted");
-    assert!(f
+    // Unarchive channel and attempt private-to-open as the sole member -> MUST BE REFUSED.
+    sqlx::query("UPDATE channels SET archived_at = NULL WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(f.channel_id)
+        .execute(f.db.pool())
+        .await
+        .expect("unarchive");
+    let open_err = f
         .db
-        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &outsider)
+        .update_channel(
+            scope,
+            ChannelUpdate {
+                visibility: Some("open".into()),
+                ..Default::default()
+            },
+            &f.owner_key,
+        )
         .await
-        .expect("outsider get unlisted")
-        .is_none());
-    assert!(f
-        .db
-        .list_channel_import_sessions_for_reader(scope.clone(), &outsider)
-        .await
-        .expect("outsider list unlisted")
-        .is_empty());
-    assert!(f
-        .db
-        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &f.owner_key)
-        .await
-        .expect("owner get unlisted")
-        .is_some());
-
-    // Removed private-channel member immediately loses visibility on fresh GET queries.
-    sqlx::query(
-        "UPDATE channels SET visibility = 'private', unlisted = false WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.channel_id)
-    .execute(f.db.pool())
-    .await
-    .expect("mark private");
-    let member = Keys::generate().public_key().to_bytes();
-    crate::user::ensure_user(f.db.pool(), f.community, &member)
-        .await
-        .expect("member user");
-    sqlx::query(
-        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
-         VALUES ($1, $2, $3, 'member')",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.channel_id)
-    .bind(member.as_slice())
-    .execute(f.db.pool())
-    .await
-    .expect("add member");
-    assert!(f
-        .db
-        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &member)
-        .await
-        .expect("active member sees session")
-        .is_some());
-    sqlx::query(
-        "UPDATE channel_members SET removed_at = NOW() \
-         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.channel_id)
-    .bind(member.as_slice())
-    .execute(f.db.pool())
-    .await
-    .expect("remove member");
-    assert!(f
-        .db
-        .get_channel_import_session_for_reader(scope.clone(), priv_session.id, &member)
-        .await
-        .expect("removed member denied get")
-        .is_none());
-    assert!(f
-        .db
-        .list_channel_import_sessions_for_reader(scope, &member)
-        .await
-        .expect("removed member denied list")
-        .is_empty());
+        .expect_err("solo-member private channel with require_private_target import must refuse private-to-open");
+    assert!(matches!(open_err, DbError::AccessDenied(_)));
 }

@@ -4,59 +4,53 @@
 //! `stream` channel inside community-admitted, channel-scoped transactions.
 //! Because imported events carry historical `created_at` timestamps older than
 //! the replica freshness floor (`CREATED_AT_FLOOR_SECS`), each session arms a
-//! [`IMPORT_WARMUP_SECS`] warm-up barrier (strictly longer than
-//! [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`]) before accepting its first
-//! batch and holds a [`IMPORT_POST_COMMIT_PIN_SECS`] writer pin after every
-//! committed batch and terminal transition. Covered replica reads inspect
-//! `channel_import_jobs` on the same `REPEATABLE READ` reader snapshot and fail
-//! closed to the writer while a session is live or within its post-commit pin
-//! window.
+//! [`IMPORT_WARMUP_SECS`] warm-up barrier (strictly exceeding
+//! [`crate::replica_fence::FENCE_STALENESS`] plus probe latency) before
+//! accepting its first batch, and the writer probe in
+//! [`crate::runtime::replica_fence`] collects active and recently-ended
+//! `channel_import_jobs` pins on the writer clock so covered replica reads stay
+//! sound with zero extra per-read queries.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::Event;
-use sqlx::{PgConnection, Row};
+use sqlx::Row;
 use uuid::Uuid;
 
-use crate::event::{extract_d_tag, extract_not_before, ThreadMetadataParams};
+use crate::event::{extract_d_tag, extract_not_before};
 use crate::store::nip_fi_disconnect::lock_nip_fi_targets_shared;
 use crate::store::scheduled_send::{self, NipFiAdmissionContext};
 use crate::{CommunityTx, Db, DbError, NipFiDisconnectMode, Result, Scope, WriteScope};
 
 /// Minimum seconds an active import session must be visible before accepting
 /// historical rows older than [`crate::replica_fence::CREATED_AT_FLOOR_SECS`].
-/// Strictly exceeds [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`] (60 s) so
-/// every reader snapshot capable of proving a valid fence entry observes the
-/// session and routes covered reads for `channel_id` to the writer.
+/// Strictly exceeds [`crate::replica_fence::FENCE_STALENESS`] (30 s) so every
+/// live pod's writer probe has observed the session and pinned covered reads
+/// for `channel_id` to the writer before the first backdated row can commit.
 pub const IMPORT_WARMUP_SECS: i64 = 75;
 
 const _: () = assert!(
-    IMPORT_WARMUP_SECS as u64 > crate::runtime::replica_fence::MAX_ACCEPTED_PROOF_AGE.as_secs(),
-    "IMPORT_WARMUP_SECS must strictly exceed MAX_ACCEPTED_PROOF_AGE"
+    IMPORT_WARMUP_SECS as u64 > crate::runtime::replica_fence::FENCE_STALENESS.as_secs() + 15,
+    "IMPORT_WARMUP_SECS must strictly exceed FENCE_STALENESS plus probe latency margin"
 );
 
-/// Seconds a target channel remains writer-pinned after each committed batch
-/// and after session completion or abort so replicas replay committed rows
-/// before resuming covered reads.
-pub const IMPORT_POST_COMMIT_PIN_SECS: i64 = 75;
-
-/// Grace window past `session_expires_at` during which covered replica reads
-/// still stay pinned to the writer. Strictly exceeds
-/// [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`] (60 s) so a batch committed
-/// before `session_expires_at - IMPORT_EXPIRY_COMMIT_MARGIN_SECS` cannot leave
-/// a lagging replica observing an expired session with a still-valid proof.
-pub const IMPORT_PIN_EXPIRY_GRACE_SECS: i64 = 75;
+/// Retention window (seconds) during which a terminal import job stays visible
+/// to the writer probe's pin index so lagging replica sessions holding older
+/// retained heartbeat tokens stay pinned until they observe a post-completion
+/// writer heartbeat. Strictly exceeds
+/// [`crate::runtime::replica_fence::MAX_IMPORT_RING_PROOF_AGE`] (1500 s).
+pub const IMPORT_PIN_RETENTION_SECS: i64 = 1800;
 
 const _: () = assert!(
-    IMPORT_PIN_EXPIRY_GRACE_SECS as u64
-        > crate::runtime::replica_fence::MAX_ACCEPTED_PROOF_AGE.as_secs(),
-    "IMPORT_PIN_EXPIRY_GRACE_SECS must strictly exceed MAX_ACCEPTED_PROOF_AGE"
+    IMPORT_PIN_RETENTION_SECS as u64
+        > crate::runtime::replica_fence::MAX_IMPORT_RING_PROOF_AGE.as_secs(),
+    "IMPORT_PIN_RETENTION_SECS must strictly exceed MAX_IMPORT_RING_PROOF_AGE"
 );
 
 /// Safety margin before `session_expires_at` inside which the writer refuses to
-/// commit new batches so the full reader grace window remains intact.
+/// commit new batches so the pin transition stays unambiguous.
 pub const IMPORT_EXPIRY_COMMIT_MARGIN_SECS: i64 = 5;
 
 /// Remaining session-lifetime threshold below which resuming a session re-arms
@@ -77,10 +71,8 @@ const IMPORT_WARMUP_PLACEHOLDER_SECS: i64 = 3600;
 pub const IMPORT_MAX_FUTURE_SECS: i64 = 900;
 
 /// Idle lifetime of an open import session in seconds. If a client abandons a
-/// session without completing or aborting it, the session stops pinning reads
-/// once `session_expires_at + IMPORT_PIN_EXPIRY_GRACE_SECS` elapses, and
-/// resuming it re-arms the full [`IMPORT_WARMUP_SECS`] post-commit warm-up
-/// before accepting more batches.
+/// session without completing or aborting it, resuming it re-arms the full
+/// [`IMPORT_WARMUP_SECS`] post-commit warm-up before accepting more batches.
 pub const IMPORT_SESSION_IDLE_SECS: i64 = 300;
 
 const _: () = assert!(
@@ -89,7 +81,13 @@ const _: () = assert!(
 );
 
 /// Maximum events accepted in a single historical import batch transaction.
-pub const MAX_IMPORT_BATCH_SIZE: usize = 500;
+/// Kept at 100 so set-based `UNNEST` writes hold channel and admission locks
+/// for only a few milliseconds per batch.
+pub const MAX_IMPORT_BATCH_SIZE: usize = 100;
+
+/// Maximum concurrently open (`warming_up` or `active`, non-expired) import
+/// sessions permitted per community to cap aggregate writer load.
+pub const MAX_OPEN_SESSIONS_PER_COMMUNITY: i64 = 4;
 
 /// Lifecycle state of a channel import session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +96,7 @@ pub enum ImportSessionStatus {
     WarmingUp,
     /// Actively accepting sequential historical batches.
     Active,
-    /// Completed normally; channel remains writer-pinned until `writer_pinned_until`.
+    /// Completed normally; writer probe retains its end timestamp for lagging replicas.
     Completed,
     /// Aborted explicitly or expired after abandonment.
     Aborted,
@@ -147,8 +145,7 @@ pub struct ChannelImportSession {
     /// 32-byte public key of the requester who initiated the session.
     pub requester_pubkey: Vec<u8>,
     /// Whether this session requires the target Buzz channel to remain `private`
-    /// on start, resume, and every batch commit (e.g. when importing a private
-    /// Slack group without an explicit disclosure override).
+    /// on start, resume, every batch commit, and future visibility updates.
     pub require_private_target: bool,
     /// Current lifecycle state.
     pub status: ImportSessionStatus,
@@ -156,7 +153,7 @@ pub struct ChannelImportSession {
     pub session_expires_at: Option<DateTime<Utc>>,
     /// Earliest DB timestamp at which backdated writes are permitted.
     pub warm_until: DateTime<Utc>,
-    /// Timestamp until which covered replica reads for `channel_id` stay on the writer.
+    /// Timestamp until which the writer probe retains this job in its pin table.
     pub writer_pinned_until: Option<DateTime<Utc>>,
     /// Highest committed sequential batch number (`0` before the first batch).
     pub last_batch_seq: i64,
@@ -182,8 +179,9 @@ pub struct ChannelImportSession {
 pub struct ChannelImportAuth<'a> {
     /// Authenticated caller's 32-byte Nostr public key.
     pub requester_pubkey: &'a [u8; 32],
-    /// Whether the relay operator explicitly allowlisted this pubkey to run
-    /// imports without holding a target-channel `owner`/`admin` role.
+    /// Whether the caller holds the relay's Operator role (`RELAY_OPERATOR_PUBKEYS`,
+    /// owner fallback, or `relay_operators`), allowing imports without a
+    /// target-channel `owner`/`admin` role.
     pub allow_operator_override: bool,
     /// Optional NIP-FI admission context for serialized disconnect and virtual
     /// grant enforcement inside the write transaction.
@@ -207,7 +205,8 @@ pub struct StartImportSessionParams {
     pub source_channel_name: String,
     /// Informational total message count.
     pub total_messages: i32,
-    /// Require the target Buzz channel to remain `private` for the entire session.
+    /// Require the target Buzz channel to remain `private` for the entire session
+    /// and permanently prohibit later private-to-open transitions on the channel.
     pub require_private_target: bool,
 }
 
@@ -227,15 +226,14 @@ pub struct MappedImportEvent {
     /// Nesting depth (`0` for channel roots, `>= 1` for replies).
     pub depth: i32,
     /// Whether this mapped parent (and its thread root, if any) is currently
-    /// live (`deleted_at IS NULL`) and locked `FOR SHARE` in the batch tx.
-    /// `false` when a previously imported parent was deleted between batches,
-    /// allowing the caller to degrade orphaned replies to top-level roots
-    /// rather than permanently stalling the import session.
+    /// live (`deleted_at IS NULL`). `false` when a previously imported parent
+    /// was deleted between batches, allowing the caller to degrade orphaned
+    /// replies to top-level roots rather than stalling the import session.
     pub is_live: bool,
 }
 
-/// Prepared batch returned by the caller's signing closure inside
-/// [`Db::commit_channel_import_batch`].
+/// Pre-signed batch supplied to [`Db::commit_channel_import_batch`], built
+/// outside the DB write lock so Schnorr signing never extends lock holds.
 #[derive(Debug, Clone)]
 pub struct PreparedImportBatch {
     /// Relay-signed events and thread metadata to persist atomically.
@@ -273,6 +271,44 @@ pub struct PreparedImportItem {
     pub thread_meta: Option<ImportedThreadMeta>,
 }
 
+/// Outcome of [`Db::preflight_channel_import_batch`] run outside the write lock
+/// before media authorization and Schnorr signing.
+#[derive(Debug, Clone)]
+pub enum BatchPreflightOutcome {
+    /// Caller is authorized and the session is ready to sign and commit `batch_seq`.
+    Ready {
+        /// Current session snapshot.
+        session: ChannelImportSession,
+        /// Previously committed cross-batch parents with live status.
+        parent_map: HashMap<String, MappedImportEvent>,
+    },
+    /// Exact retry of `last_batch_seq` with matching digest; return idempotently
+    /// without touching media storage or signing.
+    DuplicateAck {
+        /// Current session row.
+        session: ChannelImportSession,
+    },
+    /// Session warm-up barrier has not yet elapsed (`425 Too Early`).
+    WarmingUp {
+        /// Timestamp when writes become admissible.
+        warm_until: DateTime<Utc>,
+        /// Remaining whole seconds (rounded up, at least 1).
+        retry_after_secs: u64,
+    },
+    /// Session idle timeout elapsed; caller must call start/resume to re-arm.
+    SessionExpired,
+    /// Batch sequence did not match `last_batch_seq + 1`.
+    SequenceConflict {
+        /// Next expected sequence number.
+        expected_seq: i64,
+    },
+    /// Session is already terminal (`completed` or `aborted`).
+    SessionClosed {
+        /// Terminal session status.
+        status: ImportSessionStatus,
+    },
+}
+
 /// Outcome of [`Db::commit_channel_import_batch`].
 #[derive(Debug, Clone)]
 pub enum BatchCommitOutcome {
@@ -307,6 +343,10 @@ pub enum BatchCommitOutcome {
         /// Terminal session status.
         status: ImportSessionStatus,
     },
+    /// A reply parent or thread root was deleted concurrently between preflight
+    /// and the locked commit transaction; the caller should re-preflight and
+    /// re-sign once so orphaned replies degrade cleanly to roots.
+    ParentStale,
 }
 
 fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<ChannelImportSession> {
@@ -334,58 +374,6 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<ChannelImportSession> {
         updated_at: row.try_get("updated_at")?,
         completed_at: row.try_get("completed_at")?,
     })
-}
-
-/// Check on the caller's snapshot (e.g. a proved `REPEATABLE READ` replica
-/// transaction) whether covered reads for `channel_id` (or any channel in
-/// `community_id` when `channel_id` is `None`) must stay on the writer because
-/// an import session is live, inside its expiry grace window, or within its
-/// post-commit replay window.
-pub(crate) async fn is_channel_writer_pinned_on(
-    conn: &mut PgConnection,
-    community_id: CommunityId,
-    channel_id: Option<Uuid>,
-) -> Result<bool> {
-    let grace_secs = IMPORT_PIN_EXPIRY_GRACE_SECS as f64;
-    let pinned: bool = match channel_id {
-        Some(ch) => {
-            sqlx::query_scalar(
-                "SELECT EXISTS( \
-                     SELECT 1 FROM channel_import_jobs \
-                     WHERE community_id = $1 \
-                       AND channel_id = $2 \
-                       AND ( \
-                           (status IN ('warming_up', 'active') \
-                               AND session_expires_at + make_interval(secs => $3::double precision) > NOW()) \
-                           OR writer_pinned_until > NOW() \
-                       ) \
-                 )",
-            )
-            .bind(community_id.as_uuid())
-            .bind(ch)
-            .bind(grace_secs)
-            .fetch_one(conn)
-            .await?
-        }
-        None => {
-            sqlx::query_scalar(
-                "SELECT EXISTS( \
-                     SELECT 1 FROM channel_import_jobs \
-                     WHERE community_id = $1 \
-                       AND ( \
-                           (status IN ('warming_up', 'active') \
-                               AND session_expires_at + make_interval(secs => $2::double precision) > NOW()) \
-                           OR writer_pinned_until > NOW() \
-                       ) \
-                 )",
-            )
-            .bind(community_id.as_uuid())
-            .bind(grace_secs)
-            .fetch_one(conn)
-            .await?
-        }
-    };
-    Ok(pinned)
 }
 
 /// Enforce serialized NIP-FI disconnect, authority-deadline, and virtual-grant
@@ -461,7 +449,7 @@ async fn recheck_nip_fi_authority_deadline(
 
 /// Enforce serialized community moderation (bans and active timeouts) inside
 /// the writer transaction under the shared community admission lock. Applies
-/// uniformly to all callers, including allowlisted import operators.
+/// uniformly to all callers, including relay operators.
 async fn enforce_moderation_in_transaction(
     tx: &mut CommunityTx,
     auth: &ChannelImportAuth<'_>,
@@ -558,45 +546,18 @@ async fn lock_and_authorize_import_channel(
     Ok(visibility)
 }
 
-/// Lock a live `kind:9` message in `channel_id` `FOR SHARE` so concurrent
-/// soft-deletes (`UPDATE events SET deleted_at = ...`, which take
-/// `FOR NO KEY UPDATE`) and user-deletion content batches (`FOR UPDATE`)
-/// serialize cleanly against reply attachment.
-async fn lock_live_import_parent(
-    tx: &mut CommunityTx,
-    channel_id: Uuid,
-    event_id: &[u8],
-    created_at: DateTime<Utc>,
-) -> Result<bool> {
-    let exists = sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM events \
-         WHERE community_id = $1 \
-           AND id = $2 \
-           AND created_at = $3 \
-           AND channel_id = $4 \
-           AND kind = 9 \
-           AND deleted_at IS NULL \
-         FOR SHARE",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(event_id)
-    .bind(created_at)
-    .bind(channel_id)
-    .persistent(false)
-    .fetch_optional(tx.conn())
-    .await?
-    .is_some();
-    Ok(exists)
-}
-
 /// Insert a bounded batch of relay-signed historical events, thread metadata,
 /// and `channel_import_event_map` rows inside an already-admitted, locked
-/// channel write transaction.
+/// channel write transaction using set-based `UNNEST` statements.
 ///
 /// Enforces [`crate::replica_fence::guard_event_created_at_floor_for_channel_import`],
-/// re-locks reply parents `FOR KEY SHARE` against concurrent deletion, and calls
-/// [`crate::store::event_follow_up::after_admitted_import_insert`] to enqueue
-/// search indexing while skipping push wakes, live fan-out, and mention writes.
+/// batch-locks cross-batch reply parents `FOR SHARE` against concurrent
+/// deletion (matching [`crate::reference_check::lock_event`] semantics), sets
+/// `received_at = created_at` so activity rebuilds never surface historical
+/// posts as newly arrived today, and calls
+/// [`crate::store::event_follow_up::after_admitted_import_insert`] once per
+/// batch to enqueue search indexing while skipping push wakes, live fan-out,
+/// and mention writes.
 async fn insert_imported_events_batch_tx(
     tx: &mut CommunityTx,
     job_id: Uuid,
@@ -604,9 +565,9 @@ async fn insert_imported_events_batch_tx(
     db_now: DateTime<Utc>,
     items: &[PreparedImportItem],
     media_publication_hashes: &[String],
-) -> Result<(usize, usize)> {
+) -> Result<std::result::Result<(usize, usize), ()>> {
     if items.is_empty() {
-        return Ok((0, 0));
+        return Ok(Ok((0, 0)));
     }
     if items.len() > MAX_IMPORT_BATCH_SIZE {
         return Err(DbError::InvalidData(format!(
@@ -620,32 +581,29 @@ async fn insert_imported_events_batch_tx(
     crate::replica_fence::guard_event_created_at_floor_for_channel_import(tx, channel_id, job_id)
         .await?;
 
-    // Reject duplicate source_message_ids across batches atomically before inserting any event.
-    let batch_source_ids: Vec<&str> = items.iter().map(|i| i.source_message_id.as_str()).collect();
-    let existing_source_id: Option<String> = sqlx::query_scalar(
-        "SELECT source_message_id \
-         FROM channel_import_event_map \
-         WHERE community_id = $1 \
-           AND job_id = $2 \
-           AND source_message_id = ANY($3) \
-         LIMIT 1",
-    )
-    .bind(community_id.as_uuid())
-    .bind(job_id)
-    .bind(&batch_source_ids)
-    .fetch_optional(tx.conn())
-    .await?;
-    if let Some(dup) = existing_source_id {
-        return Err(DbError::InvalidData(format!(
-            "source_message_id '{dup}' already committed in this import session"
-        )));
-    }
-
+    // Validate all events up front before executing any batch write.
     let max_future_ts = db_now + chrono::Duration::seconds(IMPORT_MAX_FUTURE_SECS);
-    let mut newly_inserted = 0usize;
-    let mut thread_replies = 0usize;
+    let mut seen_source_ids: HashSet<&str> = HashSet::with_capacity(items.len());
+    let mut in_batch_ids: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
+
+    let mut source_ids: Vec<&str> = Vec::with_capacity(items.len());
+    let mut event_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    let mut pubkeys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(items.len());
+    let mut kinds: Vec<i32> = Vec::with_capacity(items.len());
+    let mut tags_jsons: Vec<serde_json::Value> = Vec::with_capacity(items.len());
+    let mut contents: Vec<String> = Vec::with_capacity(items.len());
+    let mut sigs: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    let mut d_tags: Vec<Option<String>> = Vec::with_capacity(items.len());
+    let mut not_befores: Vec<Option<i64>> = Vec::with_capacity(items.len());
 
     for item in items {
+        if !seen_source_ids.insert(item.source_message_id.as_str()) {
+            return Err(DbError::ChannelImportConflict(format!(
+                "duplicate source_message_id '{}' within batch",
+                item.source_message_id
+            )));
+        }
         let event = &item.event;
         let kind_u16 = event.kind.as_u16();
         let kind_i32 = i32::from(kind_u16);
@@ -654,11 +612,6 @@ async fn insert_imported_events_batch_tx(
                 "imported channel event must be kind 9, got kind {kind_u16}"
             )));
         }
-
-        let id_bytes = event.id.as_bytes();
-        let pubkey_bytes = event.pubkey.to_bytes();
-        let sig_bytes = event.sig.serialize();
-        let tags_json = serde_json::to_value(&event.tags)?;
         let created_at_secs = event.created_at.as_secs() as i64;
         let created_at = DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
@@ -667,216 +620,424 @@ async fn insert_imported_events_batch_tx(
                 "imported event created_at exceeds maximum future skew".into(),
             ));
         }
-        let received_at = Utc::now();
-        let d_tag = extract_d_tag(event);
-        let not_before = extract_not_before(event);
 
-        // Lock live reply parent (and distinct root) FOR SHARE BEFORE inserting
-        // the child event so soft-deletes (FOR NO KEY UPDATE) and user-deletion
-        // batches (parent -> child FOR UPDATE) serialize without deadlocks or
-        // tombstone attachments.
-        if let Some(ref meta_owned) = item.thread_meta {
-            if let (Some(parent), Some(parent_created)) = (
-                meta_owned.parent_event_id.as_deref(),
-                meta_owned.parent_event_created_at,
-            ) {
-                let exists =
-                    lock_live_import_parent(tx, channel_id, parent, parent_created).await?;
-                if !exists {
-                    return Err(DbError::InvalidData(
-                        "reply parent missing or deleted before persistence".into(),
-                    ));
-                }
-                if let (Some(root), Some(root_created)) = (
-                    meta_owned.root_event_id.as_deref(),
-                    meta_owned.root_event_created_at,
-                ) {
-                    if root != parent {
-                        let root_exists =
-                            lock_live_import_parent(tx, channel_id, root, root_created).await?;
-                        if !root_exists {
-                            return Err(DbError::InvalidData(
-                                "thread root missing or deleted before persistence".into(),
-                            ));
-                        }
-                    }
-                }
+        let id_arr = event.id.to_bytes();
+        in_batch_ids.insert(id_arr);
+        source_ids.push(item.source_message_id.as_str());
+        event_ids.push(id_arr.to_vec());
+        pubkeys.push(event.pubkey.to_bytes().to_vec());
+        created_ats.push(created_at);
+        kinds.push(kind_i32);
+        tags_jsons.push(serde_json::to_value(&event.tags)?);
+        contents.push(event.content.clone());
+        sigs.push(event.sig.serialize().to_vec());
+        d_tags.push(extract_d_tag(event));
+        not_befores.push(extract_not_before(event));
+    }
+
+    // Reject duplicate source_message_ids across batches atomically before inserting any event.
+    let existing_source_id: Option<String> = sqlx::query_scalar(
+        "SELECT source_message_id \
+         FROM channel_import_event_map \
+         WHERE community_id = $1 \
+           AND channel_id = $2 \
+           AND job_id = $3 \
+           AND source_message_id = ANY($4) \
+         LIMIT 1",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(job_id)
+    .bind(&source_ids)
+    .fetch_optional(tx.conn())
+    .await?;
+    if let Some(dup) = existing_source_id {
+        return Err(DbError::ChannelImportConflict(format!(
+            "source_message_id '{dup}' already committed in this import session"
+        )));
+    }
+
+    // Collect distinct reply parents and roots referenced by this batch.
+    // External (cross-batch) references must exist live (`deleted_at IS NULL`)
+    // and are locked `FOR SHARE` in deterministic `(created_at, id)` order so
+    // concurrent soft-deletes (`FOR NO KEY UPDATE`) and user-deletion batches
+    // (`FOR UPDATE`) serialize cleanly without deadlocks.
+    // In-batch parents must not already exist as soft-deleted tombstones.
+    let mut external_parents: BTreeMap<(DateTime<Utc>, [u8; 32]), ()> = BTreeMap::new();
+    let mut in_batch_parents: HashSet<[u8; 32]> = HashSet::new();
+    for item in items {
+        let Some(ref meta) = item.thread_meta else {
+            continue;
+        };
+        if let (Some(parent), Some(parent_ts)) = (
+            meta.parent_event_id.as_deref(),
+            meta.parent_event_created_at,
+        ) {
+            let pid: [u8; 32] = parent
+                .try_into()
+                .map_err(|_| DbError::InvalidData("parent_event_id must be 32 bytes".into()))?;
+            if in_batch_ids.contains(&pid) {
+                in_batch_parents.insert(pid);
+            } else {
+                external_parents.insert((parent_ts, pid), ());
             }
         }
+        if let (Some(root), Some(root_ts)) =
+            (meta.root_event_id.as_deref(), meta.root_event_created_at)
+        {
+            let rid: [u8; 32] = root
+                .try_into()
+                .map_err(|_| DbError::InvalidData("root_event_id must be 32 bytes".into()))?;
+            if in_batch_ids.contains(&rid) {
+                in_batch_parents.insert(rid);
+            } else {
+                external_parents.insert((root_ts, rid), ());
+            }
+        }
+    }
 
-        crate::channel_members::guard_channel_roster_event(
-            tx,
-            kind_i32,
-            Some(channel_id),
-            &tags_json,
+    if !external_parents.is_empty() {
+        let ext_ts: Vec<DateTime<Utc>> = external_parents.keys().map(|(ts, _)| *ts).collect();
+        let ext_ids: Vec<Vec<u8>> = external_parents.keys().map(|(_, id)| id.to_vec()).collect();
+        let live_locked: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT e.id \
+             FROM events e \
+             JOIN UNNEST($3::timestamptz[], $4::bytea[]) AS p(created_at, id) \
+               ON e.created_at = p.created_at AND e.id = p.id \
+             WHERE e.community_id = $1 \
+               AND e.channel_id = $2 \
+               AND e.kind = 9 \
+               AND e.deleted_at IS NULL \
+             ORDER BY e.created_at ASC, e.id ASC \
+             FOR SHARE OF e",
         )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(&ext_ts)
+        .bind(&ext_ids)
+        .fetch_all(tx.conn())
         .await?;
+        if live_locked.len() < external_parents.len() {
+            return Ok(Err(()));
+        }
+    }
 
-        let result = sqlx::query(
+    if !in_batch_parents.is_empty() {
+        let ib_ids: Vec<Vec<u8>> = in_batch_parents.iter().map(|id| id.to_vec()).collect();
+        let tombstoned: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id FROM events \
+             WHERE community_id = $1 \
+               AND channel_id = $2 \
+               AND id = ANY($3) \
+               AND deleted_at IS NOT NULL \
+             LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(&ib_ids)
+        .fetch_optional(tx.conn())
+        .await?;
+        if tombstoned.is_some() {
+            return Ok(Err(()));
+        }
+    }
+
+    // All batch events are validated kind:9 above; call roster guard once to
+    // satisfy the repo's event-insert source policy with 0 DB round trips.
+    let empty_tags = serde_json::Value::Array(Vec::new());
+    crate::channel_members::guard_channel_roster_event(
+        tx,
+        buzz_core::kind::KIND_STREAM_MESSAGE as i32,
+        Some(channel_id),
+        &empty_tags,
+    )
+    .await?;
+
+    // Set `received_at = created_at` for historical imports so activity rebuilds
+    // (`store/activity/fill.rs`) never rank years-old posts above live messages
+    // or mark backfilled history unread today.
+    let inserted_rows = sqlx::query(
+        r#"
+        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+        SELECT
+            $1, u.id, u.pubkey, u.created_at, u.kind, u.tags, u.content, u.sig,
+            u.created_at, $2, u.d_tag, u.not_before
+        FROM UNNEST(
+            $3::bytea[],
+            $4::bytea[],
+            $5::timestamptz[],
+            $6::int4[],
+            $7::jsonb[],
+            $8::text[],
+            $9::bytea[],
+            $10::text[],
+            $11::int8[]
+        ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
+        ON CONFLICT DO NOTHING
+        RETURNING id, created_at
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(crate::channel_to_db(Some(channel_id)))
+    .bind(&event_ids)
+    .bind(&pubkeys)
+    .bind(&created_ats)
+    .bind(&kinds)
+    .bind(&tags_jsons)
+    .bind(&contents)
+    .bind(&sigs)
+    .bind(&d_tags)
+    .bind(&not_befores)
+    .fetch_all(tx.conn())
+    .await?;
+
+    let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(inserted_rows.len());
+    let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(inserted_rows.len());
+    let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(inserted_rows.len());
+    for row in inserted_rows {
+        let id_vec: Vec<u8> = row.try_get("id")?;
+        let ts: DateTime<Utc> = row.try_get("created_at")?;
+        if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
+            inserted_set.insert(arr);
+        }
+        inserted_ids.push(id_vec);
+        inserted_created_ats.push(ts);
+    }
+
+    // Persist immutable channel-scoped source-message mappings in one statement.
+    let map_res = sqlx::query(
+        "INSERT INTO channel_import_event_map \
+             (community_id, channel_id, job_id, source_message_id, event_id, event_created_at) \
+         SELECT $1, $2, $3, u.source_message_id, u.event_id, u.event_created_at \
+         FROM UNNEST($4::text[], $5::bytea[], $6::timestamptz[]) \
+           AS u(source_message_id, event_id, event_created_at)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(job_id)
+    .bind(&source_ids)
+    .bind(&event_ids)
+    .bind(&created_ats)
+    .execute(tx.conn())
+    .await;
+    if let Err(err) = map_res {
+        return match DbError::from(err) {
+            DbError::Conflict(_) => Err(DbError::ChannelImportConflict(
+                "duplicate source_message_id in import session".into(),
+            )),
+            other => Err(other),
+        };
+    }
+
+    let newly_inserted = inserted_ids.len();
+    crate::store::event_follow_up::after_admitted_import_insert(
+        tx,
+        &inserted_ids,
+        &inserted_created_ats,
+        Some(channel_id),
+    )
+    .await?;
+
+    // Collect thread metadata rows ONLY for newly inserted reply events, and
+    // aggregate parent `reply_count`/`last_reply_at` and root `descendant_count`
+    // updates to one set-based statement each.
+    let mut tm_event_ts: Vec<DateTime<Utc>> = Vec::new();
+    let mut tm_event_ids: Vec<Vec<u8>> = Vec::new();
+    let mut tm_parent_ids: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut tm_parent_ts: Vec<Option<DateTime<Utc>>> = Vec::new();
+    let mut tm_root_ids: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut tm_root_ts: Vec<Option<DateTime<Utc>>> = Vec::new();
+    let mut tm_depths: Vec<i32> = Vec::new();
+    let mut tm_broadcasts: Vec<bool> = Vec::new();
+
+    // Candidate root/parent placeholder rows (`depth = 0`) that must exist
+    // before counter updates.
+    let mut stub_roots: BTreeMap<[u8; 32], DateTime<Utc>> = BTreeMap::new();
+    let mut reply_meta_by_id: HashMap<[u8; 32], (&ImportedThreadMeta, DateTime<Utc>)> =
+        HashMap::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(ref meta) = item.thread_meta else {
+            continue;
+        };
+        let id_arr = item.event.id.to_bytes();
+        if !inserted_set.contains(&id_arr) {
+            continue;
+        }
+        let created_at = created_ats[idx];
+        tm_event_ts.push(created_at);
+        tm_event_ids.push(id_arr.to_vec());
+        tm_parent_ids.push(meta.parent_event_id.clone());
+        tm_parent_ts.push(meta.parent_event_created_at);
+        tm_root_ids.push(meta.root_event_id.clone());
+        tm_root_ts.push(meta.root_event_created_at);
+        tm_depths.push(meta.depth);
+        tm_broadcasts.push(meta.broadcast);
+        reply_meta_by_id.insert(id_arr, (meta, created_at));
+
+        if let Some(pid) = meta.parent_event_id.as_deref() {
+            if let Ok(pid_arr) = <[u8; 32]>::try_from(pid) {
+                stub_roots
+                    .entry(pid_arr)
+                    .or_insert(meta.parent_event_created_at.unwrap_or(created_at));
+            }
+        }
+        if let Some(rid) = meta.root_event_id.as_deref() {
+            if let Ok(rid_arr) = <[u8; 32]>::try_from(rid) {
+                stub_roots
+                    .entry(rid_arr)
+                    .or_insert(meta.root_event_created_at.unwrap_or(created_at));
+            }
+        }
+    }
+
+    let mut thread_replies = 0usize;
+    if !tm_event_ids.is_empty() {
+        // 1. Insert all reply thread_metadata rows in one statement and capture
+        //    only the ones newly inserted (for exact counter deltas).
+        let inserted_tm_ids: Vec<Vec<u8>> = sqlx::query_scalar(
             r#"
-            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            INSERT INTO thread_metadata (
+                community_id, event_created_at, event_id, channel_id,
+                parent_event_id, parent_event_created_at,
+                root_event_id, root_event_created_at,
+                depth, broadcast
+            )
+            SELECT
+                $1, u.event_created_at, u.event_id, $2,
+                u.parent_event_id, u.parent_event_created_at,
+                u.root_event_id, u.root_event_created_at,
+                u.depth, u.broadcast
+            FROM UNNEST(
+                $3::timestamptz[],
+                $4::bytea[],
+                $5::bytea[],
+                $6::timestamptz[],
+                $7::bytea[],
+                $8::timestamptz[],
+                $9::int4[],
+                $10::bool[]
+            ) AS u(
+                event_created_at, event_id,
+                parent_event_id, parent_event_created_at,
+                root_event_id, root_event_created_at,
+                depth, broadcast
+            )
             ON CONFLICT DO NOTHING
+            RETURNING event_id
             "#,
         )
         .bind(community_id.as_uuid())
-        .bind(id_bytes.as_slice())
-        .bind(pubkey_bytes.as_slice())
-        .bind(created_at)
-        .bind(kind_i32)
-        .bind(&tags_json)
-        .bind(&event.content)
-        .bind(sig_bytes.as_slice())
-        .bind(received_at)
-        .bind(crate::channel_to_db(Some(channel_id)))
-        .bind(d_tag.as_deref())
-        .bind(not_before)
-        .execute(tx.conn())
+        .bind(channel_id)
+        .bind(&tm_event_ts)
+        .bind(&tm_event_ids)
+        .bind(&tm_parent_ids)
+        .bind(&tm_parent_ts)
+        .bind(&tm_root_ids)
+        .bind(&tm_root_ts)
+        .bind(&tm_depths)
+        .bind(&tm_broadcasts)
+        .fetch_all(tx.conn())
         .await?;
 
-        // Enforce immutable source-message mapping atomically via PK uniqueness.
-        sqlx::query(
-            "INSERT INTO channel_import_event_map \
-                 (community_id, job_id, source_message_id, event_id, event_created_at) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .bind(&item.source_message_id)
-        .bind(id_bytes.as_slice())
-        .bind(created_at)
-        .execute(tx.conn())
-        .await?;
+        thread_replies = inserted_tm_ids.len();
 
-        if result.rows_affected() == 0 {
-            continue;
-        }
-        newly_inserted += 1;
-
-        crate::store::event_follow_up::after_admitted_import_insert(
-            tx,
-            id_bytes.as_slice(),
-            created_at,
-            kind_i32,
-            Some(channel_id),
-        )
-        .await?;
-
-        if let Some(ref meta_owned) = item.thread_meta {
-            thread_replies += 1;
-            let meta = ThreadMetadataParams {
-                event_id: id_bytes.as_slice(),
-                event_created_at: created_at,
-                channel_id,
-                parent_event_id: meta_owned.parent_event_id.as_deref(),
-                parent_event_created_at: meta_owned.parent_event_created_at,
-                root_event_id: meta_owned.root_event_id.as_deref(),
-                root_event_created_at: meta_owned.root_event_created_at,
-                depth: meta_owned.depth,
-                broadcast: meta_owned.broadcast,
-            };
-
-            let tm_result = sqlx::query(
+        // 2. Ensure parent/root summary rows exist in one statement.
+        if !stub_roots.is_empty() {
+            let root_ts: Vec<DateTime<Utc>> = stub_roots.values().copied().collect();
+            let root_ids: Vec<Vec<u8>> = stub_roots.keys().map(|id| id.to_vec()).collect();
+            sqlx::query(
                 r#"
-                INSERT INTO thread_metadata
-                    (community_id, event_created_at, event_id, channel_id,
-                     parent_event_id, parent_event_created_at,
-                     root_event_id, root_event_created_at,
-                     depth, broadcast)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                INSERT INTO thread_metadata (
+                    community_id, event_created_at, event_id, channel_id,
+                    parent_event_id, parent_event_created_at,
+                    root_event_id, root_event_created_at,
+                    depth, broadcast
+                )
+                SELECT $1, u.event_created_at, u.event_id, $2, NULL, NULL, NULL, NULL, 0, false
+                FROM UNNEST($3::timestamptz[], $4::bytea[]) AS u(event_created_at, event_id)
                 ON CONFLICT DO NOTHING
                 "#,
             )
             .bind(community_id.as_uuid())
-            .bind(meta.event_created_at)
-            .bind(meta.event_id)
-            .bind(meta.channel_id)
-            .bind(meta.parent_event_id)
-            .bind(meta.parent_event_created_at)
-            .bind(meta.root_event_id)
-            .bind(meta.root_event_created_at)
-            .bind(meta.depth)
-            .bind(meta.broadcast)
+            .bind(channel_id)
+            .bind(&root_ts)
+            .bind(&root_ids)
             .execute(tx.conn())
             .await?;
+        }
 
-            if tm_result.rows_affected() > 0 {
-                if let Some(pid) = meta.parent_event_id {
-                    let parent_ts = meta
-                        .parent_event_created_at
-                        .unwrap_or(meta.event_created_at);
-                    sqlx::query(
-                        r#"
-                        INSERT INTO thread_metadata
-                            (community_id, event_created_at, event_id, channel_id,
-                             parent_event_id, parent_event_created_at,
-                             root_event_id, root_event_created_at,
-                             depth, broadcast)
-                        VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, 0, false)
-                        ON CONFLICT DO NOTHING
-                        "#,
-                    )
-                    .bind(community_id.as_uuid())
-                    .bind(parent_ts)
-                    .bind(pid)
-                    .bind(meta.channel_id)
-                    .execute(tx.conn())
-                    .await?;
-
-                    if let Some(root_id) = meta.root_event_id {
-                        if root_id != pid {
-                            let root_ts =
-                                meta.root_event_created_at.unwrap_or(meta.event_created_at);
-                            sqlx::query(
-                                r#"
-                                INSERT INTO thread_metadata
-                                    (community_id, event_created_at, event_id, channel_id,
-                                     parent_event_id, parent_event_created_at,
-                                     root_event_id, root_event_created_at,
-                                     depth, broadcast)
-                                VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, 0, false)
-                                ON CONFLICT DO NOTHING
-                                "#,
-                            )
-                            .bind(community_id.as_uuid())
-                            .bind(root_ts)
-                            .bind(root_id)
-                            .bind(meta.channel_id)
-                            .execute(tx.conn())
-                            .await?;
-                        }
-                    }
-
-                    // Preserve historical reply timestamp instead of stamping NOW().
-                    sqlx::query(
-                        r#"
-                        UPDATE thread_metadata
-                        SET reply_count = reply_count + 1,
-                            last_reply_at = GREATEST(COALESCE(last_reply_at, $3), $3)
-                        WHERE community_id = $1 AND event_id = $2
-                        "#,
-                    )
-                    .bind(community_id.as_uuid())
-                    .bind(pid)
-                    .bind(meta.event_created_at)
-                    .execute(tx.conn())
-                    .await?;
-
-                    if let Some(root_id) = meta.root_event_id {
-                        sqlx::query(
-                            r#"
-                            UPDATE thread_metadata
-                            SET descendant_count = descendant_count + 1
-                            WHERE community_id = $1 AND event_id = $2
-                            "#,
-                        )
-                        .bind(community_id.as_uuid())
-                        .bind(root_id)
-                        .execute(tx.conn())
-                        .await?;
-                    }
+        // 3. Aggregate per-parent (reply_count delta, max last_reply_at) and
+        //    per-root (descendant_count delta) updates — one statement each.
+        let mut parent_agg: BTreeMap<[u8; 32], (i32, DateTime<Utc>)> = BTreeMap::new();
+        let mut root_agg: BTreeMap<[u8; 32], i32> = BTreeMap::new();
+        for id_vec in &inserted_tm_ids {
+            let Ok(id_arr) = <[u8; 32]>::try_from(id_vec.as_slice()) else {
+                continue;
+            };
+            let Some((meta, created_at)) = reply_meta_by_id.get(&id_arr) else {
+                continue;
+            };
+            if let Some(pid) = meta.parent_event_id.as_deref() {
+                if let Ok(pid_arr) = <[u8; 32]>::try_from(pid) {
+                    parent_agg
+                        .entry(pid_arr)
+                        .and_modify(|(cnt, max_ts)| {
+                            *cnt += 1;
+                            if *created_at > *max_ts {
+                                *max_ts = *created_at;
+                            }
+                        })
+                        .or_insert((1, *created_at));
                 }
             }
+            if let Some(rid) = meta.root_event_id.as_deref() {
+                if let Ok(rid_arr) = <[u8; 32]>::try_from(rid) {
+                    *root_agg.entry(rid_arr).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if !parent_agg.is_empty() {
+            let p_ids: Vec<Vec<u8>> = parent_agg.keys().map(|id| id.to_vec()).collect();
+            let p_counts: Vec<i32> = parent_agg.values().map(|(c, _)| *c).collect();
+            let p_max_ts: Vec<DateTime<Utc>> = parent_agg.values().map(|(_, ts)| *ts).collect();
+            sqlx::query(
+                r#"
+                UPDATE thread_metadata tm
+                SET reply_count = tm.reply_count + u.delta,
+                    last_reply_at = GREATEST(COALESCE(tm.last_reply_at, u.max_ts), u.max_ts)
+                FROM UNNEST($2::bytea[], $3::int4[], $4::timestamptz[])
+                  AS u(event_id, delta, max_ts)
+                WHERE tm.community_id = $1
+                  AND tm.event_id = u.event_id
+                "#,
+            )
+            .bind(community_id.as_uuid())
+            .bind(&p_ids)
+            .bind(&p_counts)
+            .bind(&p_max_ts)
+            .execute(tx.conn())
+            .await?;
+        }
+
+        if !root_agg.is_empty() {
+            let r_ids: Vec<Vec<u8>> = root_agg.keys().map(|id| id.to_vec()).collect();
+            let r_counts: Vec<i32> = root_agg.values().copied().collect();
+            sqlx::query(
+                r#"
+                UPDATE thread_metadata tm
+                SET descendant_count = tm.descendant_count + u.delta
+                FROM UNNEST($2::bytea[], $3::int4[]) AS u(event_id, delta)
+                WHERE tm.community_id = $1
+                  AND tm.event_id = u.event_id
+                "#,
+            )
+            .bind(community_id.as_uuid())
+            .bind(&r_ids)
+            .bind(&r_counts)
+            .execute(tx.conn())
+            .await?;
         }
     }
 
@@ -885,14 +1046,14 @@ async fn insert_imported_events_batch_tx(
             .await?;
     }
 
-    Ok((newly_inserted, thread_replies))
+    Ok(Ok((newly_inserted, thread_replies)))
 }
 
 impl Db {
     /// Step 2 of post-commit warm-up anchoring: strictly after the session's
     /// `warming_up` state has committed in step 1, stamp `warm_until` relative
     /// to the database clock so even an arbitrarily slow step-1 commit cannot
-    /// shorten the `IMPORT_WARMUP_SECS` barrier below `MAX_ACCEPTED_PROOF_AGE`.
+    /// shorten the `IMPORT_WARMUP_SECS` barrier below `FENCE_STALENESS`.
     async fn anchor_post_commit_warmup(
         &self,
         community_id: CommunityId,
@@ -904,10 +1065,14 @@ impl Db {
             .await?;
         let row = sqlx::query(
             "UPDATE channel_import_jobs \
-             SET warm_until = clock_timestamp() + make_interval(secs => $3::double precision), \
-                 session_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
+             SET warm_until = clock_timestamp() + make_interval(secs => $4::double precision), \
+                 session_expires_at = clock_timestamp() + make_interval(secs => $5::double precision), \
+                 writer_pinned_until = GREATEST( \
+                     COALESCE(writer_pinned_until, '-infinity'::timestamptz), \
+                     clock_timestamp() + make_interval(secs => $6::double precision) \
+                 ), \
                  updated_at = clock_timestamp() \
-             WHERE community_id = $1 AND id = $2 AND status = 'warming_up' \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3 AND status = 'warming_up' \
              RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
                        source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
@@ -915,11 +1080,18 @@ impl Db {
                        created_at, updated_at, completed_at",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(job_id)
         .bind(IMPORT_WARMUP_SECS as f64)
         .bind(IMPORT_SESSION_IDLE_SECS as f64)
-        .fetch_one(tx.conn())
+        .bind((IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_RETENTION_SECS) as f64)
+        .fetch_optional(tx.conn())
         .await?;
+        let Some(row) = row else {
+            return Err(DbError::NotFound(format!(
+                "import session {job_id} is no longer warming up"
+            )));
+        };
         let session = row_to_session(&row)?;
         tx.commit().await?;
         Ok(session)
@@ -930,22 +1102,29 @@ impl Db {
     ///
     /// - Enforces serialized NIP-FI disconnect/grant checks, transactional
     ///   community moderation under the shared admission lock, channel
-    ///   membership locking, active permanent `stream` validation, and
-    ///   `owner`/`admin` role (unless `allow_operator_override`).
-    /// - When creating a session or resuming one that expired (or is within
-    ///   [`IMPORT_RESUME_REWARM_BUFFER_SECS`] of expiry), publishes
+    ///   membership locking, active permanent `stream` validation,
+    ///   per-community open session caps, and `owner`/`admin` role (unless
+    ///   `allow_operator_override`).
+    /// - When creating a session or resuming one that expired, has an
+    ///   unanchored placeholder `warm_until`, or is within
+    ///   [`IMPORT_RESUME_REWARM_BUFFER_SECS`] of expiry, publishes
     ///   `status = 'warming_up'` with a fail-closed placeholder in tx 1 and
     ///   anchors `warm_until = clock_timestamp() + IMPORT_WARMUP_SECS` strictly
     ///   after commit in tx 2.
     /// - When starting a new session, automatically expires any abandoned idle
-    ///   session on the same channel while preserving its reader grace pin.
+    ///   session on the same channel while preserving its pin retention window.
     pub async fn start_or_resume_channel_import_session(
         &self,
         scope: Scope,
         auth: &ChannelImportAuth<'_>,
         params: StartImportSessionParams,
     ) -> Result<ChannelImportSession> {
-        let community_id = scope.community_key()?;
+        let (community_id, scope_channel_id) = scope.channel_key()?;
+        if scope_channel_id != params.channel_id {
+            return Err(DbError::InvalidData(
+                "scope channel_id does not match params.channel_id".into(),
+            ));
+        }
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(community_id, params.channel_id))
             .await?;
@@ -969,10 +1148,11 @@ impl Db {
                         created_at, updated_at, completed_at, \
                         clock_timestamp() AS db_now \
                  FROM channel_import_jobs \
-                 WHERE community_id = $1 AND id = $2 \
+                 WHERE community_id = $1 AND channel_id = $2 AND id = $3 \
                  FOR UPDATE",
             )
             .bind(community_id.as_uuid())
+            .bind(params.channel_id)
             .bind(job_id)
             .fetch_optional(tx.conn())
             .await?;
@@ -984,11 +1164,6 @@ impl Db {
             };
             let db_now: DateTime<Utc> = row.try_get("db_now")?;
             let current = row_to_session(&row)?;
-            if current.channel_id != params.channel_id {
-                return Err(DbError::InvalidData(
-                    "resume_job_id does not belong to target channel".into(),
-                ));
-            }
             if !auth.allow_operator_override
                 && current.requester_pubkey.as_slice() != auth.requester_pubkey
             {
@@ -1000,7 +1175,7 @@ impl Db {
                 current.status,
                 ImportSessionStatus::WarmingUp | ImportSessionStatus::Active
             ) {
-                return Err(DbError::InvalidData(format!(
+                return Err(DbError::ChannelImportConflict(format!(
                     "cannot resume {} import session",
                     current.status.as_str()
                 )));
@@ -1021,25 +1196,36 @@ impl Db {
                 ));
             }
 
-            let needs_rewarm = current.session_expires_at.is_none_or(|exp| {
-                exp <= db_now + chrono::Duration::seconds(IMPORT_RESUME_REWARM_BUFFER_SECS)
-            });
+            // Re-arm warm-up when the session expired, is near expiry, or was
+            // left with an unanchored 1-hour placeholder from a crashed step 2.
+            let unanchored_placeholder = current.status == ImportSessionStatus::WarmingUp
+                && current.warm_until > db_now + chrono::Duration::seconds(IMPORT_WARMUP_SECS);
+            let needs_rewarm = unanchored_placeholder
+                || current.session_expires_at.is_none_or(|exp| {
+                    exp <= db_now + chrono::Duration::seconds(IMPORT_RESUME_REWARM_BUFFER_SECS)
+                });
 
             if needs_rewarm {
                 sqlx::query(
                     "UPDATE channel_import_jobs \
                      SET status = 'warming_up', \
-                         require_private_target = $5, \
-                         warm_until = clock_timestamp() + make_interval(secs => $3::double precision), \
-                         session_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
+                         require_private_target = $6, \
+                         warm_until = clock_timestamp() + make_interval(secs => $4::double precision), \
+                         session_expires_at = clock_timestamp() + make_interval(secs => $5::double precision), \
+                         writer_pinned_until = GREATEST( \
+                             COALESCE(writer_pinned_until, '-infinity'::timestamptz), \
+                             clock_timestamp() + make_interval(secs => $7::double precision) \
+                         ), \
                          updated_at = clock_timestamp() \
-                     WHERE community_id = $1 AND id = $2",
+                     WHERE community_id = $1 AND channel_id = $2 AND id = $3",
                 )
                 .bind(community_id.as_uuid())
+                .bind(params.channel_id)
                 .bind(job_id)
                 .bind(IMPORT_WARMUP_PLACEHOLDER_SECS as f64)
                 .bind(IMPORT_SESSION_IDLE_SECS as f64)
                 .bind(effective_require_private)
+                .bind((IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_RETENTION_SECS) as f64)
                 .execute(tx.conn())
                 .await?;
                 recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
@@ -1051,10 +1237,14 @@ impl Db {
 
             let updated_row = sqlx::query(
                 "UPDATE channel_import_jobs \
-                 SET require_private_target = $4, \
-                     session_expires_at = clock_timestamp() + make_interval(secs => $3::double precision), \
+                 SET require_private_target = $5, \
+                     session_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
+                     writer_pinned_until = GREATEST( \
+                         COALESCE(writer_pinned_until, '-infinity'::timestamptz), \
+                         clock_timestamp() + make_interval(secs => $6::double precision) \
+                     ), \
                      updated_at = clock_timestamp() \
-                 WHERE community_id = $1 AND id = $2 \
+                 WHERE community_id = $1 AND channel_id = $2 AND id = $3 \
                  RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
                            source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                            warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
@@ -1062,9 +1252,11 @@ impl Db {
                            created_at, updated_at, completed_at",
             )
             .bind(community_id.as_uuid())
+            .bind(params.channel_id)
             .bind(job_id)
             .bind(IMPORT_SESSION_IDLE_SECS as f64)
             .bind(effective_require_private)
+            .bind((IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_RETENTION_SECS) as f64)
             .fetch_one(tx.conn())
             .await?;
 
@@ -1074,8 +1266,8 @@ impl Db {
             return Ok(session);
         }
 
-        // Reap any idle-expired abandoned session on this channel while preserving
-        // its full reader grace pin so lagging replicas cannot lose coverage.
+        // Reap any idle-expired abandoned session on this channel while
+        // preserving its pin retention window for lagging replicas.
         sqlx::query(
             "UPDATE channel_import_jobs \
              SET status = 'aborted', \
@@ -1093,26 +1285,43 @@ impl Db {
         )
         .bind(community_id.as_uuid())
         .bind(params.channel_id)
-        .bind(IMPORT_PIN_EXPIRY_GRACE_SECS as f64)
+        .bind(IMPORT_PIN_RETENTION_SECS as f64)
         .execute(tx.conn())
         .await?;
 
+        // Cap concurrently open non-expired import sessions per community.
+        let open_in_community: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM channel_import_jobs \
+             WHERE community_id = $1 \
+               AND status IN ('warming_up', 'active') \
+               AND session_expires_at > clock_timestamp()",
+        )
+        .bind(community_id.as_uuid())
+        .fetch_one(tx.conn())
+        .await?;
+        if open_in_community >= MAX_OPEN_SESSIONS_PER_COMMUNITY {
+            return Err(DbError::ChannelImportConflict(format!(
+                "community already has {open_in_community} active import session(s) (max {MAX_OPEN_SESSIONS_PER_COMMUNITY})"
+            )));
+        }
+
         let job_id = Uuid::new_v4();
-        sqlx::query(
+        let insert_res = sqlx::query(
             "INSERT INTO channel_import_jobs \
-                 (community_id, id, channel_id, source_namespace, source_channel_id, \
-                  source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
-                  warm_until, total_messages) \
+                 (community_id, channel_id, id, source_namespace, source_channel_id, \
+                  source_channel_name, requester_pubkey, require_private_target, status, \
+                  session_expires_at, warm_until, writer_pinned_until, total_messages) \
              VALUES ( \
                  $1, $2, $3, $4, $5, $6, $7, $8, 'warming_up', \
                  clock_timestamp() + make_interval(secs => $9::double precision), \
                  clock_timestamp() + make_interval(secs => $10::double precision), \
-                 $11 \
+                 clock_timestamp() + make_interval(secs => $11::double precision), \
+                 $12 \
              )",
         )
         .bind(community_id.as_uuid())
-        .bind(job_id)
         .bind(params.channel_id)
+        .bind(job_id)
         .bind(&params.source_namespace)
         .bind(&params.source_channel_id)
         .bind(&params.source_channel_name)
@@ -1120,9 +1329,18 @@ impl Db {
         .bind(params.require_private_target)
         .bind(IMPORT_SESSION_IDLE_SECS as f64)
         .bind(IMPORT_WARMUP_PLACEHOLDER_SECS as f64)
+        .bind((IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_RETENTION_SECS) as f64)
         .bind(params.total_messages.max(0))
         .execute(tx.conn())
-        .await?;
+        .await;
+        if let Err(err) = insert_res {
+            return match DbError::from(err) {
+                DbError::Conflict(_) => Err(DbError::ChannelImportConflict(
+                    "channel already has an active import session".into(),
+                )),
+                other => Err(other),
+            };
+        }
 
         recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
         tx.commit().await?;
@@ -1130,15 +1348,15 @@ impl Db {
             .await
     }
 
-    /// Commit one sequential historical import batch atomically inside a single
-    /// channel-admitted transaction.
+    /// Read-only preflight check for one import batch run OUTSIDE any write
+    /// lock, BEFORE media authorization I/O or Schnorr signing.
     ///
-    /// Resolves previously committed `parent_source_message_ids` from
-    /// `channel_import_event_map` joined with `thread_metadata` and passes them
-    /// to `prepare_items` so the caller can sign deterministic `kind:9` events
-    /// with exact native NIP-10 ancestry tags inside the same transaction.
+    /// Verifies channel access/role, session ownership, status, duplicate-ack
+    /// idempotency, sequence order, expiry, warm-up, and loads previously
+    /// committed parent mappings (with live status) so the relay can sign
+    /// events off the lock in `spawn_blocking`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn commit_channel_import_batch<F>(
+    pub async fn preflight_channel_import_batch(
         &self,
         scope: Scope,
         job_id: Uuid,
@@ -1146,32 +1364,269 @@ impl Db {
         batch_seq: i64,
         batch_digest: [u8; 32],
         parent_source_message_ids: &[String],
-        prepare_items: F,
-    ) -> Result<BatchCommitOutcome>
-    where
-        F: FnOnce(
-            &ChannelImportSession,
-            &HashMap<String, MappedImportEvent>,
-        ) -> Result<PreparedImportBatch>,
-    {
+    ) -> Result<BatchPreflightOutcome> {
         if batch_seq <= 0 {
             return Err(DbError::InvalidData("batch_seq must be positive".into()));
         }
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_key()?;
 
-        // Resolve immutable target channel_id so we can open a WriteScope::Channel tx.
-        let channel_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT channel_id FROM channel_import_jobs WHERE community_id = $1 AND id = $2",
+        let mut conn = self.pool.acquire().await?;
+
+        // Check channel existence, permanent stream invariant, visibility, and role.
+        let ch_row = sqlx::query(
+            "SELECT c.channel_type::text AS channel_type, \
+                    c.visibility::text AS visibility, \
+                    c.archived_at, c.deleted_at, c.ttl_seconds, \
+                    (SELECT cm.role::text FROM channel_members cm \
+                     WHERE cm.community_id = c.community_id \
+                       AND cm.channel_id = c.id \
+                       AND cm.pubkey = $3 \
+                       AND cm.removed_at IS NULL \
+                       AND cm.role::text <> 'writer' \
+                     LIMIT 1) AS caller_role \
+             FROM channels c \
+             WHERE c.community_id = $1 AND c.id = $2",
         )
         .bind(community_id.as_uuid())
-        .bind(job_id)
-        .fetch_optional(&self.pool)
+        .bind(channel_id)
+        .bind(auth.requester_pubkey.as_slice())
+        .fetch_optional(&mut *conn)
         .await?;
-        let Some(channel_id) = channel_id else {
+
+        let Some(ch_row) = ch_row else {
+            return if auth.allow_operator_override {
+                Err(DbError::ChannelNotFound(channel_id))
+            } else {
+                Err(DbError::AccessDenied(
+                    "channel not accessible for import".into(),
+                ))
+            };
+        };
+        let channel_type: String = ch_row.try_get("channel_type")?;
+        let visibility: String = ch_row.try_get("visibility")?;
+        let archived_at: Option<DateTime<Utc>> = ch_row.try_get("archived_at")?;
+        let deleted_at: Option<DateTime<Utc>> = ch_row.try_get("deleted_at")?;
+        let ttl_seconds: Option<i32> = ch_row.try_get("ttl_seconds")?;
+        let caller_role: Option<String> = ch_row.try_get("caller_role")?;
+
+        if !auth.allow_operator_override {
+            if deleted_at.is_some() || !matches!(caller_role.as_deref(), Some("owner" | "admin")) {
+                return Err(DbError::AccessDenied(
+                    "channel not accessible for import".into(),
+                ));
+            }
+        } else if deleted_at.is_some() {
+            return Err(DbError::ChannelNotFound(channel_id));
+        }
+        if archived_at.is_some() || channel_type != "stream" {
+            return Err(DbError::AccessDenied(
+                "imports require an active stream channel".into(),
+            ));
+        }
+        if ttl_seconds.is_some() {
+            return Err(DbError::AccessDenied(
+                "imports are not supported on TTL channels".into(),
+            ));
+        }
+
+        let row = sqlx::query(
+            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
+                    source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
+                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
+                    total_messages, imported_messages, imported_threads, \
+                    created_at, updated_at, completed_at, \
+                    clock_timestamp() AS db_now \
+             FROM channel_import_jobs \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(job_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        let Some(row) = row else {
             return Err(DbError::NotFound(format!(
                 "import session {job_id} not found"
             )));
         };
+        let db_now: DateTime<Utc> = row.try_get("db_now")?;
+        let session = row_to_session(&row)?;
+
+        if session.require_private_target && visibility != "private" {
+            return Err(DbError::AccessDenied(
+                "import requires a private target channel".into(),
+            ));
+        }
+        if !auth.allow_operator_override
+            && session.requester_pubkey.as_slice() != auth.requester_pubkey
+        {
+            return Err(DbError::AccessDenied(
+                "import session belongs to another requester".into(),
+            ));
+        }
+        if !matches!(
+            session.status,
+            ImportSessionStatus::WarmingUp | ImportSessionStatus::Active
+        ) {
+            return Ok(BatchPreflightOutcome::SessionClosed {
+                status: session.status,
+            });
+        }
+        if session.session_expires_at.is_none_or(|exp| {
+            exp <= db_now + chrono::Duration::seconds(IMPORT_EXPIRY_COMMIT_MARGIN_SECS)
+        }) {
+            return Ok(BatchPreflightOutcome::SessionExpired);
+        }
+        if batch_seq == session.last_batch_seq
+            && session.last_batch_digest.as_deref() == Some(batch_digest.as_slice())
+        {
+            return Ok(BatchPreflightOutcome::DuplicateAck { session });
+        }
+        if batch_seq != session.last_batch_seq + 1 {
+            return Ok(BatchPreflightOutcome::SequenceConflict {
+                expected_seq: session.last_batch_seq + 1,
+            });
+        }
+        if session.warm_until > db_now {
+            let remaining = (session.warm_until - db_now).num_seconds().max(0) as u64 + 1;
+            return Ok(BatchPreflightOutcome::WarmingUp {
+                warm_until: session.warm_until,
+                retry_after_secs: remaining,
+            });
+        }
+
+        let mut parent_map: HashMap<String, MappedImportEvent> = HashMap::new();
+        if !parent_source_message_ids.is_empty() {
+            let mapped_rows = sqlx::query(
+                "SELECT m.source_message_id, m.event_id, m.event_created_at, \
+                        tm.root_event_id, tm.root_event_created_at, COALESCE(tm.depth, 0) AS depth, \
+                        (pe.id IS NOT NULL AND pe.deleted_at IS NULL \
+                         AND (tm.root_event_id IS NULL OR (re.id IS NOT NULL AND re.deleted_at IS NULL))) AS is_live \
+                 FROM channel_import_event_map m \
+                 LEFT JOIN thread_metadata tm \
+                   ON tm.community_id = m.community_id \
+                  AND tm.event_id = m.event_id \
+                  AND tm.event_created_at = m.event_created_at \
+                 LEFT JOIN events pe \
+                   ON pe.community_id = m.community_id \
+                  AND pe.created_at = m.event_created_at \
+                  AND pe.id = m.event_id \
+                  AND pe.channel_id = m.channel_id \
+                  AND pe.kind = 9 \
+                 LEFT JOIN events re \
+                   ON re.community_id = m.community_id \
+                  AND re.created_at = tm.root_event_created_at \
+                  AND re.id = tm.root_event_id \
+                  AND re.channel_id = m.channel_id \
+                  AND re.kind = 9 \
+                 WHERE m.community_id = $1 \
+                   AND m.channel_id = $2 \
+                   AND m.job_id = $3 \
+                   AND m.source_message_id = ANY($4)",
+            )
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(job_id)
+            .bind(parent_source_message_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+
+            for mr in mapped_rows {
+                let source_id: String = mr.try_get("source_message_id")?;
+                let event_id: [u8; 32] = mr
+                    .try_get::<Vec<u8>, _>("event_id")?
+                    .try_into()
+                    .map_err(|_| DbError::InvalidData("mapped event_id must be 32 bytes".into()))?;
+                let created_at: DateTime<Utc> = mr.try_get("event_created_at")?;
+                let root_event_id: Option<[u8; 32]> = mr
+                    .try_get::<Option<Vec<u8>>, _>("root_event_id")?
+                    .map(|v| {
+                        v.try_into().map_err(|_| {
+                            DbError::InvalidData("mapped root_event_id must be 32 bytes".into())
+                        })
+                    })
+                    .transpose()?;
+                let root_created_at: Option<DateTime<Utc>> = mr.try_get("root_event_created_at")?;
+                let depth: i32 = mr.try_get("depth")?;
+                let is_live: bool = mr.try_get("is_live")?;
+                parent_map.insert(
+                    source_id,
+                    MappedImportEvent {
+                        event_id,
+                        created_at,
+                        root_event_id,
+                        root_created_at,
+                        depth,
+                        is_live,
+                    },
+                );
+            }
+        }
+
+        Ok(BatchPreflightOutcome::Ready {
+            session,
+            parent_map,
+        })
+    }
+
+    /// Return the subset of `event_ids` that already exist in `channel_id` as
+    /// soft-deleted tombstones (`deleted_at IS NOT NULL`).
+    ///
+    /// Called before signing reply events whose parent is a deterministic root
+    /// in the same batch so re-importing a previously soft-deleted root
+    /// degrades its children cleanly to top-level roots instead of rolling back.
+    pub async fn lookup_tombstoned_event_ids(
+        &self,
+        scope: Scope,
+        event_ids: &[[u8; 32]],
+    ) -> Result<HashSet<[u8; 32]>> {
+        if event_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let (community_id, channel_id) = scope.channel_key()?;
+        let id_vecs: Vec<Vec<u8>> = event_ids.iter().map(|id| id.to_vec()).collect();
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id FROM events \
+             WHERE community_id = $1 \
+               AND channel_id = $2 \
+               AND id = ANY($3) \
+               AND deleted_at IS NOT NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(&id_vecs)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashSet::with_capacity(rows.len());
+        for id_vec in rows {
+            if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
+                out.insert(arr);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Commit one sequential pre-signed historical import batch atomically
+    /// inside a single channel-admitted transaction.
+    ///
+    /// All Schnorr signing runs outside this method before acquiring DB locks;
+    /// this transaction re-verifies NIP-FI, moderation, channel authority,
+    /// `require_private_target`, session state, and parent liveness `FOR SHARE`
+    /// before executing set-based `UNNEST` writes.
+    pub async fn commit_channel_import_batch(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+        auth: &ChannelImportAuth<'_>,
+        batch_seq: i64,
+        batch_digest: [u8; 32],
+        prepared: PreparedImportBatch,
+    ) -> Result<BatchCommitOutcome> {
+        if batch_seq <= 0 {
+            return Err(DbError::InvalidData("batch_seq must be positive".into()));
+        }
+        let (community_id, channel_id) = scope.channel_key()?;
 
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
@@ -1190,10 +1645,11 @@ impl Db {
                     created_at, updated_at, completed_at, \
                     clock_timestamp() AS db_now \
              FROM channel_import_jobs \
-             WHERE community_id = $1 AND id = $2 \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3 \
              FOR UPDATE",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(job_id)
         .fetch_optional(tx.conn())
         .await?;
@@ -1256,72 +1712,7 @@ impl Db {
             });
         }
 
-        // Load previously committed parent mappings joined with thread ancestry.
-        let mut parent_map: HashMap<String, MappedImportEvent> = HashMap::new();
-        if !parent_source_message_ids.is_empty() {
-            let mapped_rows = sqlx::query(
-                "SELECT m.source_message_id, m.event_id, m.event_created_at, \
-                        tm.root_event_id, tm.root_event_created_at, COALESCE(tm.depth, 0) AS depth \
-                 FROM channel_import_event_map m \
-                 LEFT JOIN thread_metadata tm \
-                   ON tm.community_id = m.community_id \
-                  AND tm.event_id = m.event_id \
-                  AND tm.event_created_at = m.event_created_at \
-                 WHERE m.community_id = $1 \
-                   AND m.job_id = $2 \
-                   AND m.source_message_id = ANY($3)",
-            )
-            .bind(community_id.as_uuid())
-            .bind(job_id)
-            .bind(parent_source_message_ids)
-            .fetch_all(tx.conn())
-            .await?;
-
-            for mr in mapped_rows {
-                let source_id: String = mr.try_get("source_message_id")?;
-                let event_id_vec: Vec<u8> = mr.try_get("event_id")?;
-                let event_id: [u8; 32] = event_id_vec
-                    .try_into()
-                    .map_err(|_| DbError::InvalidData("mapped event_id must be 32 bytes".into()))?;
-                let created_at: DateTime<Utc> = mr.try_get("event_created_at")?;
-                let root_event_id: Option<[u8; 32]> = mr
-                    .try_get::<Option<Vec<u8>>, _>("root_event_id")?
-                    .map(|v| {
-                        v.try_into().map_err(|_| {
-                            DbError::InvalidData("mapped root_event_id must be 32 bytes".into())
-                        })
-                    })
-                    .transpose()?;
-                let root_created_at: Option<DateTime<Utc>> = mr.try_get("root_event_created_at")?;
-                let depth: i32 = mr.try_get("depth")?;
-                // Lock live parent (and distinct root) FOR SHARE up front so
-                // concurrent deletes serialize cleanly and already-deleted
-                // parents report `is_live = false` (allowing the caller to
-                // degrade orphaned replies to roots without stalling the session).
-                let parent_live =
-                    lock_live_import_parent(&mut tx, channel_id, &event_id, created_at).await?;
-                let root_live = match (parent_live, root_event_id, root_created_at) {
-                    (true, Some(root_id), Some(root_ts)) if root_id != event_id => {
-                        lock_live_import_parent(&mut tx, channel_id, &root_id, root_ts).await?
-                    }
-                    (live, _, _) => live,
-                };
-                parent_map.insert(
-                    source_id,
-                    MappedImportEvent {
-                        event_id,
-                        created_at,
-                        root_event_id,
-                        root_created_at,
-                        depth,
-                        is_live: parent_live && root_live,
-                    },
-                );
-            }
-        }
-
-        let prepared = prepare_items(&session, &parent_map)?;
-        let (newly_inserted, thread_replies) = insert_imported_events_batch_tx(
+        let (newly_inserted, thread_replies) = match insert_imported_events_batch_tx(
             &mut tx,
             job_id,
             channel_id,
@@ -1329,7 +1720,14 @@ impl Db {
             &prepared.items,
             &prepared.media_publication_hashes,
         )
-        .await?;
+        .await?
+        {
+            Ok(counts) => counts,
+            Err(()) => {
+                tx.rollback().await?;
+                return Ok(BatchCommitOutcome::ParentStale);
+            }
+        };
         let inserted_delta = i32::try_from(newly_inserted).unwrap_or(i32::MAX);
         let threads_delta = i32::try_from(thread_replies).unwrap_or(i32::MAX);
 
@@ -1344,14 +1742,17 @@ impl Db {
         let updated_row = sqlx::query(
             "UPDATE channel_import_jobs \
              SET status = 'active', \
-                 last_batch_seq = $3, \
-                 last_batch_digest = $4, \
-                 imported_messages = imported_messages + $5, \
-                 imported_threads = imported_threads + $6, \
-                 session_expires_at = clock_timestamp() + make_interval(secs => $7::double precision), \
-                 writer_pinned_until = clock_timestamp() + make_interval(secs => $8::double precision), \
+                 last_batch_seq = $4, \
+                 last_batch_digest = $5, \
+                 imported_messages = imported_messages + $6, \
+                 imported_threads = imported_threads + $7, \
+                 session_expires_at = clock_timestamp() + make_interval(secs => $8::double precision), \
+                 writer_pinned_until = GREATEST( \
+                     COALESCE(writer_pinned_until, '-infinity'::timestamptz), \
+                     clock_timestamp() + make_interval(secs => $9::double precision) \
+                 ), \
                  updated_at = clock_timestamp() \
-             WHERE community_id = $1 AND id = $2 \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3 \
              RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
                        source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
@@ -1359,13 +1760,14 @@ impl Db {
                        created_at, updated_at, completed_at",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(job_id)
         .bind(batch_seq)
         .bind(batch_digest.as_slice())
         .bind(inserted_delta)
         .bind(threads_delta)
         .bind(IMPORT_SESSION_IDLE_SECS as f64)
-        .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
+        .bind((IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_RETENTION_SECS) as f64)
         .fetch_one(tx.conn())
         .await?;
 
@@ -1377,9 +1779,16 @@ impl Db {
         })
     }
 
-    /// Finish an import session cleanly (`completed` or `aborted`), holding the
-    /// post-commit replica writer pin for [`IMPORT_POST_COMMIT_PIN_SECS`].
-    /// Idempotent when called on a session already in `target_status`.
+    /// Finish an import session cleanly (`completed` or `aborted`), retaining
+    /// its completion timestamp in the writer-probe pin table for
+    /// [`IMPORT_PIN_RETENTION_SECS`].
+    ///
+    /// - Idempotent when called on a session already in `target_status`.
+    /// - Returns [`DbError::ChannelImportConflict`] when attempting to
+    ///   transition a terminal session to a different terminal status.
+    /// - `Aborted` allows the original requester, any current channel
+    ///   owner/admin, or a relay operator to clean up an open session even if
+    ///   the channel was archived, deleted, or turned into a TTL channel.
     pub async fn finish_channel_import_session(
         &self,
         scope: Scope,
@@ -1395,19 +1804,7 @@ impl Db {
                 "finish target status must be completed or aborted".into(),
             ));
         }
-        let community_id = scope.community_key()?;
-        let channel_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT channel_id FROM channel_import_jobs WHERE community_id = $1 AND id = $2",
-        )
-        .bind(community_id.as_uuid())
-        .bind(job_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(channel_id) = channel_id else {
-            return Err(DbError::NotFound(format!(
-                "import session {job_id} not found"
-            )));
-        };
+        let (community_id, channel_id) = scope.channel_key()?;
 
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
@@ -1415,8 +1812,32 @@ impl Db {
 
         enforce_nip_fi_in_transaction(&mut tx, auth).await?;
         enforce_moderation_in_transaction(&mut tx, auth).await?;
-        let _channel_visibility =
-            lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
+
+        let is_channel_admin = if target_status == ImportSessionStatus::Completed {
+            let _channel_visibility =
+                lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
+            true
+        } else {
+            // Abort may run even after channel archive/delete/TTL change so an
+            // open session never stays stuck pinned until idle timeout.
+            let _membership_locks =
+                crate::channel_members::lock_channel_memberships_in_transaction(
+                    &mut tx,
+                    &[channel_id],
+                )
+                .await?;
+            if auth.allow_operator_override {
+                true
+            } else {
+                let role = crate::channel_members::active_role_in_transaction(
+                    &mut tx,
+                    channel_id,
+                    auth.requester_pubkey,
+                )
+                .await?;
+                matches!(role.as_deref(), Some("owner" | "admin"))
+            }
+        };
 
         let existing = sqlx::query(
             "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
@@ -1425,10 +1846,11 @@ impl Db {
                     total_messages, imported_messages, imported_threads, \
                     created_at, updated_at, completed_at \
              FROM channel_import_jobs \
-             WHERE community_id = $1 AND id = $2 \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3 \
              FOR UPDATE",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(job_id)
         .fetch_optional(tx.conn())
         .await?;
@@ -1439,13 +1861,20 @@ impl Db {
             )));
         };
         let current = row_to_session(&row)?;
-        if !auth.allow_operator_override
-            && current.requester_pubkey.as_slice() != auth.requester_pubkey
-        {
+        let is_requester = current.requester_pubkey.as_slice() == auth.requester_pubkey;
+        if target_status == ImportSessionStatus::Completed {
+            if !auth.allow_operator_override && !is_requester {
+                return Err(DbError::AccessDenied(
+                    "import session belongs to another requester".into(),
+                ));
+            }
+        } else if !auth.allow_operator_override && !is_requester && !is_channel_admin {
             return Err(DbError::AccessDenied(
-                "import session belongs to another requester".into(),
+                "only the requester, a channel admin, or a relay operator may abort this session"
+                    .into(),
             ));
         }
+
         if current.status == target_status {
             tx.rollback().await?;
             return Ok(current);
@@ -1454,7 +1883,7 @@ impl Db {
             current.status,
             ImportSessionStatus::WarmingUp | ImportSessionStatus::Active
         ) {
-            return Err(DbError::InvalidData(format!(
+            return Err(DbError::ChannelImportConflict(format!(
                 "cannot transition {} import session to {}",
                 current.status.as_str(),
                 target_status.as_str()
@@ -1465,15 +1894,15 @@ impl Db {
 
         let updated_row = sqlx::query(
             "UPDATE channel_import_jobs \
-             SET status = $3, \
+             SET status = $4, \
                  session_expires_at = NULL, \
                  completed_at = clock_timestamp(), \
                  updated_at = clock_timestamp(), \
                  writer_pinned_until = GREATEST( \
                      COALESCE(writer_pinned_until, '-infinity'::timestamptz), \
-                     clock_timestamp() + make_interval(secs => $4::double precision) \
+                     clock_timestamp() + make_interval(secs => $5::double precision) \
                  ) \
-             WHERE community_id = $1 AND id = $2 \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3 \
              RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
                        source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
@@ -1481,9 +1910,10 @@ impl Db {
                        created_at, updated_at, completed_at",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(job_id)
         .bind(target_status.as_str())
-        .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
+        .bind(IMPORT_PIN_RETENTION_SECS as f64)
         .fetch_one(tx.conn())
         .await?;
 
@@ -1492,16 +1922,17 @@ impl Db {
         Ok(session)
     }
 
-    /// Fetch one channel import session by ID within a community, only when
-    /// `reader_pubkey` currently has fresh primary-DB read access to its target
-    /// channel (no membership cache staleness).
+    /// Fetch one channel import session by `(community_id, channel_id, job_id)`,
+    /// only when `reader_pubkey` currently has fresh primary-DB read access to
+    /// its target channel or `allow_operator_override` is set.
     pub async fn get_channel_import_session_for_reader(
         &self,
         scope: Scope,
         job_id: Uuid,
         reader_pubkey: &[u8],
+        allow_operator_override: bool,
     ) -> Result<Option<ChannelImportSession>> {
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_key()?;
         let row = sqlx::query(
             "SELECT j.community_id, j.id, j.channel_id, j.source_namespace, j.source_channel_id, \
                     j.source_channel_name, j.requester_pubkey, j.require_private_target, j.status, \
@@ -1513,36 +1944,42 @@ impl Db {
                ON c.community_id = j.community_id \
               AND c.id = j.channel_id \
              WHERE j.community_id = $1 \
-               AND j.id = $2 \
+               AND j.channel_id = $2 \
+               AND j.id = $3 \
                AND c.deleted_at IS NULL \
                AND ( \
-                   (c.visibility = 'open' AND NOT c.unlisted) \
+                   $5 \
+                   OR (c.visibility = 'open' AND NOT c.unlisted) \
                    OR EXISTS ( \
                        SELECT 1 FROM channel_members cm \
                        WHERE cm.community_id = c.community_id \
                          AND cm.channel_id = c.id \
-                         AND cm.pubkey = $3 \
+                         AND cm.pubkey = $4 \
                          AND cm.removed_at IS NULL \
                          AND cm.role::text <> 'writer' \
                    ) \
                )",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(job_id)
         .bind(reader_pubkey)
+        .bind(allow_operator_override)
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_session).transpose()
     }
 
-    /// List recent channel import sessions for a community that `reader_pubkey`
-    /// currently has fresh primary-DB read access to, newest first.
+    /// List recent channel import sessions for one channel (`Scope::Channel`)
+    /// that `reader_pubkey` currently has fresh primary-DB read access to (or
+    /// when `allow_operator_override` is set), newest first.
     pub async fn list_channel_import_sessions_for_reader(
         &self,
         scope: Scope,
         reader_pubkey: &[u8],
+        allow_operator_override: bool,
     ) -> Result<Vec<ChannelImportSession>> {
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_key()?;
         let rows = sqlx::query(
             "SELECT j.community_id, j.id, j.channel_id, j.source_namespace, j.source_channel_id, \
                     j.source_channel_name, j.requester_pubkey, j.require_private_target, j.status, \
@@ -1554,14 +1991,16 @@ impl Db {
                ON c.community_id = j.community_id \
               AND c.id = j.channel_id \
              WHERE j.community_id = $1 \
+               AND j.channel_id = $2 \
                AND c.deleted_at IS NULL \
                AND ( \
-                   (c.visibility = 'open' AND NOT c.unlisted) \
+                   $4 \
+                   OR (c.visibility = 'open' AND NOT c.unlisted) \
                    OR EXISTS ( \
                        SELECT 1 FROM channel_members cm \
                        WHERE cm.community_id = c.community_id \
                          AND cm.channel_id = c.id \
-                         AND cm.pubkey = $2 \
+                         AND cm.pubkey = $3 \
                          AND cm.removed_at IS NULL \
                          AND cm.role::text <> 'writer' \
                    ) \
@@ -1569,20 +2008,53 @@ impl Db {
              ORDER BY j.created_at DESC, j.id DESC LIMIT 500",
         )
         .bind(community_id.as_uuid())
+        .bind(channel_id)
         .bind(reader_pubkey)
+        .bind(allow_operator_override)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_session).collect()
     }
 
     /// Find the earliest non-deleted `kind:9` message timestamp (`created_at`,
-    /// Unix seconds) currently stored in `channel_id`.
+    /// Unix seconds) currently stored in `channel_id`, gated on fresh primary-DB
+    /// read access for `reader_pubkey` (or `allow_operator_override`).
     pub async fn earliest_channel_message_ts(
         &self,
         scope: Scope,
-        channel_id: Uuid,
+        reader_pubkey: &[u8],
+        allow_operator_override: bool,
     ) -> Result<Option<i64>> {
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_key()?;
+        let can_read: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM channels c \
+                 WHERE c.community_id = $1 \
+                   AND c.id = $2 \
+                   AND c.deleted_at IS NULL \
+                   AND ( \
+                       $4 \
+                       OR (c.visibility = 'open' AND NOT c.unlisted) \
+                       OR EXISTS ( \
+                           SELECT 1 FROM channel_members cm \
+                           WHERE cm.community_id = c.community_id \
+                             AND cm.channel_id = c.id \
+                             AND cm.pubkey = $3 \
+                             AND cm.removed_at IS NULL \
+                             AND cm.role::text <> 'writer' \
+                       ) \
+                   ) \
+             )",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(reader_pubkey)
+        .bind(allow_operator_override)
+        .fetch_one(&self.pool)
+        .await?;
+        if !can_read {
+            return Err(DbError::AccessDenied("channel not accessible".into()));
+        }
         let ts: Option<DateTime<Utc>> = sqlx::query_scalar(
             "SELECT MIN(created_at) \
              FROM events \
@@ -1604,7 +2076,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_status_round_trip() {
+    fn session_status_round_trips() {
         for status in [
             ImportSessionStatus::WarmingUp,
             ImportSessionStatus::Active,
@@ -1613,19 +2085,7 @@ mod tests {
         ] {
             assert_eq!(ImportSessionStatus::parse(status.as_str()).unwrap(), status);
         }
-        assert!(ImportSessionStatus::parse("running").is_err());
-    }
-
-    #[test]
-    fn warmup_pin_and_idle_invariants_hold() {
-        let staleness_secs = crate::replica_fence::FENCE_STALENESS.as_secs() as i64;
-        let max_proof_age_secs = crate::replica_fence::MAX_ACCEPTED_PROOF_AGE.as_secs() as i64;
-        assert!(max_proof_age_secs > staleness_secs);
-        assert!(IMPORT_WARMUP_SECS > max_proof_age_secs);
-        assert!(IMPORT_POST_COMMIT_PIN_SECS > max_proof_age_secs);
-        assert!(IMPORT_PIN_EXPIRY_GRACE_SECS > max_proof_age_secs);
-        let idle_secs = std::hint::black_box(IMPORT_SESSION_IDLE_SECS);
-        assert!(idle_secs > IMPORT_WARMUP_SECS);
+        assert!(ImportSessionStatus::parse("bogus").is_err());
     }
 }
 
