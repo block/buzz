@@ -75,7 +75,7 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
     tokio::pin!(admitted);
     tokio::select! {
         result = &mut admitted => panic!("admission completed before the lock was released: {result:?}"),
-        () = wait_for_blocked_admission(store.pool(), holder) => {}
+        () = wait_for_blocked_writer(store.pool(), holder) => {}
     }
     tx.commit().await.unwrap();
     assert_eq!(admitted.await.unwrap(), InsertOutcome::Inserted);
@@ -128,7 +128,7 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
     );
 }
 
-async fn wait_for_blocked_admission(pool: &PgPool, holder: i32) {
+async fn wait_for_blocked_writer(pool: &PgPool, holder: i32) {
     tokio::time::timeout(StdDuration::from_secs(5), async {
         loop {
             let waiting: bool = sqlx::query_scalar(
@@ -145,7 +145,178 @@ async fn wait_for_blocked_admission(pool: &PgPool, holder: i32) {
         }
     })
     .await
-    .expect("admission should wait for the integration lock");
+    .expect("writer should wait for the lock");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
+async fn community_deletion_purges_only_the_target_and_allows_reregistration() {
+    use crate::store::{
+        FanoutCommit, FanoutOutcome, MessageGroup, NewMessage, OutboxStore, Registration,
+    };
+    let pool = PgPool::connect(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    PostgresStore::migrate_scratch(&pool).await.unwrap();
+    let store = PostgresStore::new(pool);
+    let now = Utc::now();
+    let target = format!("{}.example.org", Uuid::new_v4());
+    let neighbor = format!("{}.example.org", Uuid::new_v4());
+    let create = |host: &str| Operation {
+        operation_id: Uuid::new_v4(),
+        integration_id: Uuid::new_v4(),
+        revision: 1,
+        mutation: Mutation::CreateIntegration {
+            registration: Some(Registration {
+                owner: nostr::Keys::generate().public_key(),
+                agent: nostr::Keys::generate().public_key(),
+                secret: Some(vec![42]),
+            }),
+            provider: Provider::Github,
+            community_host: host.into(),
+            config: IntegrationConfig::default(),
+        },
+    };
+    let targets = [
+        create(&target),
+        create(&target),
+        create(&target),
+        create(&neighbor),
+    ];
+    let mut deliveries = vec![];
+    for op in &targets {
+        let id = op.integration_id;
+        assert!(matches!(
+            store.apply(op.clone(), now).await.unwrap(),
+            ApplyOutcome::Applied(_)
+        ));
+        for key in ["fanout", "pending"] {
+            let delivery = NewDelivery {
+                integration_id: id,
+                delivery_id: key.into(),
+                secret_id: seed_test_secret(&store, id, now).await,
+                body: b"{}".to_vec(),
+                received_at: now,
+                event_type: "push".into(),
+            };
+            assert_eq!(
+                store.insert_delivery(delivery.clone()).await.unwrap(),
+                InsertOutcome::Inserted
+            );
+            deliveries.push(delivery);
+        }
+        let message = NewMessage {
+            subscription_id: Uuid::new_v4(),
+            channel_id: Uuid::new_v4(),
+            group: Some(MessageGroup {
+                id: id.to_string(),
+                action: Default::default(),
+            }),
+            content: Ok("hello".into()),
+            data: None,
+        };
+        assert_eq!(
+            store
+                .complete_fanout(
+                    id,
+                    "fanout",
+                    0,
+                    FanoutOutcome::Fanned {
+                        messages: vec![message]
+                    },
+                    now
+                )
+                .await
+                .unwrap(),
+            FanoutCommit::Settled
+        );
+    }
+
+    // History is still attributable through the journal after owner deletion.
+    let retired = &targets[2];
+    assert!(store
+        .delete_owned_integration(
+            retired.integration_id,
+            &target,
+            retired.verified_owner().unwrap().owner,
+            now
+        )
+        .await
+        .unwrap());
+
+    // A second instance must wait for an in-flight admission on the parent.
+    let mut tx = store.pool().begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM webhook_gateway_integrations WHERE id = $1 FOR KEY SHARE",
+    )
+    .bind(targets[0].integration_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let deletion = store.delete_community(&target);
+    tokio::pin!(deletion);
+    tokio::select! {
+        result = &mut deletion => panic!("deletion skipped admission: {result:?}"),
+        () = wait_for_blocked_writer(store.pool(), holder) => {}
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        deletion.await.unwrap(),
+        CommunityDeletionCounts {
+            integrations: 2,
+            integration_secrets: 2,
+            agent_bindings: 2,
+            applied_operations: 3,
+            deliveries: 6,
+            messages: 3,
+            message_groups: 3,
+        }
+    );
+    assert_eq!(
+        store.delete_community(&target).await.unwrap(),
+        CommunityDeletionCounts::default()
+    );
+    assert_eq!(
+        store.insert_delivery(deliveries[0].clone()).await.unwrap(),
+        InsertOutcome::MissingIntegration
+    );
+    assert_eq!(
+        store
+            .complete_fanout(
+                targets[0].integration_id,
+                "pending",
+                0,
+                FanoutOutcome::Failed("late".into()),
+                now
+            )
+            .await
+            .unwrap(),
+        FanoutCommit::Lost
+    );
+    for (i, created) in targets.iter().enumerate() {
+        let id = created.integration_id;
+        let counts: Vec<i64> = sqlx::query_scalar(
+            "SELECT count(*) FROM webhook_gateway_integrations WHERE id = $1
+             UNION ALL SELECT count(*) FROM webhook_gateway_integration_secrets WHERE integration_id = $1
+             UNION ALL SELECT count(*) FROM webhook_gateway_agent_bindings WHERE integration_id = $1
+             UNION ALL SELECT count(*) FROM webhook_gateway_applied_operations WHERE integration_id = $1
+             UNION ALL SELECT count(*) FROM webhook_gateway_deliveries WHERE integration_id = $1
+             UNION ALL SELECT count(*) FROM webhook_gateway_messages WHERE integration_id = $1
+             UNION ALL SELECT count(*) FROM webhook_gateway_message_groups WHERE id = $1::uuid::text")
+            .bind(id).fetch_all(store.pool()).await.unwrap();
+        assert_eq!(
+            counts,
+            if i == 3 {
+                vec![1, 1, 1, 1, 2, 1, 1]
+            } else {
+                vec![0; 7]
+            }
+        );
+    }
+    assert!(matches!(
+        store.apply(create(&target), now).await.unwrap(),
+        ApplyOutcome::Applied(_)
+    ));
 }
 
 #[tokio::test]

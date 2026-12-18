@@ -127,7 +127,7 @@ struct CreateIntegration {
     group_key_action: Option<GroupKeyAction>,
 }
 
-fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+pub(super) fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     let authority = uri.authority().map(|a| a.as_str());
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = hosts.next().map(|h| h.to_str()).transpose().ok()?;
@@ -142,7 +142,7 @@ fn request_origin(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     ))
 }
 
-fn user_proof(
+pub(super) fn user_proof(
     headers: &HeaderMap,
     url: &Url,
     method: HttpMethod,

@@ -34,8 +34,20 @@ pub struct SharedSources {
     pub admins: HashSet<PublicKey>,
 }
 
+/// Dedicated deletion job identity and the HTTPS origin it signs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionAuthority {
+    /// Canonical HTTPS origin of the private listener.
+    pub origin: String,
+    /// Only this job key may purge a community.
+    pub pubkey: PublicKey,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Enable the private deletion route only when explicitly configured.
+    pub deletion_authority: Option<DeletionAuthority>,
     /// Public listener for deliveries and owner requests.
     pub listen_addr: SocketAddr,
     /// Private listener for health probes and metrics.
@@ -222,6 +234,17 @@ impl Config {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS"));
             }
         }
+        let deletion_authority: Option<DeletionAuthority> = env
+            .get("BUZZ_WEBHOOK_DELETION_AUTHORITY")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_DELETION_AUTHORITY"))?;
+        if deletion_authority
+            .as_ref()
+            .is_some_and(|a| !valid_origin(&a.origin))
+        {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_DELETION_AUTHORITY"));
+        }
         let management_origins: HashMap<String, String> = env
             .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
             .map(|value| serde_json::from_str(value))
@@ -229,12 +252,7 @@ impl Config {
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"))?
             .unwrap_or_default();
         for (origin, host) in &management_origins {
-            let parsed = nostr::Url::parse(origin)
-                .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"))?;
-            if parsed.scheme() != "https"
-                || parsed.origin().ascii_serialization() != *origin
-                || !valid_community_host(host)
-            {
+            if !valid_origin(origin) || !valid_community_host(host) {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
             }
         }
@@ -260,6 +278,7 @@ impl Config {
             return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"));
         }
         Ok(Self {
+            deletion_authority,
             management_origins,
             shared_sources,
             listen_addr,
@@ -309,9 +328,14 @@ impl Config {
     }
 }
 
+fn valid_origin(origin: &str) -> bool {
+    nostr::Url::parse(origin)
+        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == origin)
+}
+
 const MAX_COMMUNITY_HOST_BYTES: usize = 253;
 
-fn valid_community_host(host: &str) -> bool {
+pub(crate) fn valid_community_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMMUNITY_HOST_BYTES
         && host
@@ -430,6 +454,35 @@ mod tests {
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
         assert!(c.shared_sources.is_empty());
+        assert!(c.deletion_authority.is_none());
+    }
+
+    #[test]
+    fn deletion_requires_a_canonical_https_origin_and_job_key() {
+        let key = "BUZZ_WEBHOOK_DELETION_AUTHORITY";
+        let mut env = base();
+        let job = Keys::generate().public_key();
+        let config = |origin: &str| serde_json::json!({"origin":origin, "pubkey":job}).to_string();
+        for value in [
+            config("http://jobs.example.org"),
+            config("https://jobs.example.org/path"),
+            "{}".into(),
+        ] {
+            env.insert(key.into(), value);
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid(key)
+            );
+        }
+        env.insert(key.into(), config("https://jobs.example.org"));
+        assert_eq!(
+            Config::from_map(&env)
+                .unwrap()
+                .deletion_authority
+                .unwrap()
+                .pubkey,
+            job
+        );
     }
 
     #[test]

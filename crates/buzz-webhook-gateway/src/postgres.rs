@@ -1,14 +1,15 @@
 //! Postgres-backed store: migrations, runtime-role grants, readiness, and
 //! retention for the gateway's own tables.
+mod community;
 mod outbox;
 #[cfg(test)]
 mod postgres_tests;
 
 use crate::store::{
-    transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
-    DeliveryState, DeliverySummary, InsertOutcome, Integration, IntegrationConfig,
-    IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts, Mutation,
-    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError, VerifiedOwner,
+    transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, CommunityDeletionCounts,
+    DeliveryMode, DeliveryPage, DeliveryState, DeliverySummary, InsertOutcome, Integration,
+    IntegrationConfig, IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts,
+    Mutation, NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -342,6 +343,10 @@ impl Store for PostgresStore {
         .collect()
     }
 
+    async fn delete_community(&self, host: &str) -> Result<CommunityDeletionCounts, StoreError> {
+        community::delete(&self.pool, host).await
+    }
+
     async fn delete_owned_integration(
         &self,
         id: Uuid,
@@ -673,7 +678,7 @@ impl Store for PostgresStore {
             .await?;
         let (exists, valid_secret, admitted, inserted): (bool, bool, bool, bool) = sqlx::query_as(
             "WITH integration AS (
-                 SELECT id FROM webhook_gateway_integrations WHERE id = $1
+                 SELECT id FROM webhook_gateway_integrations WHERE id = $1 FOR KEY SHARE
              ), verifying_secret AS (
                  SELECT 1 FROM webhook_gateway_integration_secrets
                  WHERE integration_id = $1 AND id = $6

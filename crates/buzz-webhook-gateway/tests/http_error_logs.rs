@@ -68,7 +68,7 @@ async fn logs_http_errors_on_both_listeners() {
     state.draining.cancel();
     let public = router(state.clone());
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let private = private_router(state, recorder.handle());
+    let private = private_router(state, recorder.handle(), None);
     let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
 
     // Keep the writer shared with the assertion after each request has completed.
