@@ -656,6 +656,8 @@ async fn the_conversion_notice_is_an_ordinary_message_stored_once() {
     let tenant = community(&state, "dm-convert-notice").await;
     let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
     let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    // C's first read starts unread tracking; nothing older is ever unread.
+    activity(&state, &tenant, &c, None).await;
     let mut live = subscribe(
         &state,
         &tenant,
@@ -888,8 +890,9 @@ async fn conversion_notice_fences_refuse() {
         assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
     }
 
-    // A notice already in the DM cannot carry a conversion.
-    let posted = notice(&a, dm, name);
+    // A notice already in the DM cannot carry a conversion. Its own text
+    // keeps it apart from `good`, which would otherwise be the same event.
+    let posted = notice_with(&a, "Posted first", &[h.clone(), named.clone()]);
     let result = send(&state, &tenant, &a, posted.clone())
         .await
         .expect("post");
