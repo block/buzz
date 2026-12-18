@@ -499,11 +499,16 @@ pub(crate) mod route_proof {
         /// is `UUID NOT NULL` — every writer that creates a row passes a
         /// concrete channel (`ThreadMetadataParams.channel_id: Uuid`,
         /// non-Option). Channel-bearing by construction of the join, not by
-        /// query predicate.
-        pub(crate) fn from_thread_metadata_join(community_id: CommunityId) -> Self {
+        /// query predicate; when the caller also binds a specific channel,
+        /// `channel_id` scopes the channel-import pin check to that channel
+        /// rather than the entire community.
+        pub(crate) fn from_thread_metadata_join(
+            community_id: CommunityId,
+            channel_id: Option<Uuid>,
+        ) -> Self {
             ChannelScoped {
                 community_id,
-                channel_id: None,
+                channel_id,
             }
         }
 
@@ -529,7 +534,7 @@ pub(crate) mod route_proof {
         }
     }
 }
-use route_proof::ChannelScoped;
+pub(crate) use route_proof::ChannelScoped;
 
 /// Pauses between proofs of a live-history reader session that has not yet
 /// replayed the heartbeat it needs (see [`Db::route_live_history`]); the
@@ -569,7 +574,12 @@ pub(crate) enum RoutePredicate {
     /// Bounds CONTENT — every row at/below `upper` is present, meaningful
     /// even when the cursor is hours old, where `B`-freshness says nothing.
     /// Sound ONLY on the application floor's domain (channel-bearing rows), hence
-    /// the proof token. `upper` is non-optional: the no-upper-bound
+    /// the proof token. Per-channel historical imports (`store/channel_import.rs`)
+    /// deliberately bypass the `created_at` floor for backdated history; covered
+    /// reads stay sound because [`ReplicaFence::is_channel_import_pinned`] pins
+    /// importing channels (and recently ended imports until the reader proves a
+    /// post-completion writer heartbeat) to the writer in memory with zero extra
+    /// per-read queries. `upper` is non-optional: the no-upper-bound
     /// post-verifying case is [`RoutePredicate::CoveredPostVerified`].
     ///
     /// Bounds INSERT-completeness only — "no missing rows", not "no extra
@@ -2347,7 +2357,7 @@ impl Db {
             None
         };
         match self.proved_reader(read_pool, operation).await {
-            Ok((mut tx, entry)) => {
+            Ok((tx, entry)) => {
                 // Re-evaluate against the entry the session actually proved
                 // (it may be older than the shared newest).
                 let bounded_holds = || {
@@ -2377,23 +2387,19 @@ impl Db {
                 match verdict {
                     Some(reason) => {
                         // Covered reads depend on the channel-event floor; any
-                        // channel with a running or recently-finished backfill
-                        // job stays pinned to the writer on the exact same
-                        // REPEATABLE READ reader snapshot (fail closed on error).
+                        // channel with a running or recently-ended historical
+                        // import stays pinned to the writer via the in-memory
+                        // pin table refreshed by the writer probe (zero extra
+                        // per-read SQL queries).
                         if let Some(proof) = covered_proof {
-                            match crate::channel_import::is_channel_writer_pinned_on(
-                                &mut tx,
+                            if self.fence.is_channel_import_pinned(
                                 proof.community_id(),
                                 proof.channel_id(),
-                            )
-                            .await
-                            {
-                                Ok(false) => {}
-                                Ok(true) | Err(_) => {
-                                    Self::record_route(path, "writer", "channel_import_active");
-                                    Self::record_spill(path, "channel_import_active");
-                                    return Ok(RouteDecision::Writer);
-                                }
+                                &entry,
+                            ) {
+                                Self::record_route(path, "writer", "channel_import_active");
+                                Self::record_spill(path, "channel_import_active");
+                                return Ok(RouteDecision::Writer);
                             }
                         }
                         // Span only: the caller records the metric once the

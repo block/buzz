@@ -1,8 +1,9 @@
 -- Opt-in per-channel historical import sessions for bounded, resumable bulk ingestion.
+-- Keyed by (community_id, channel_id, id) so all session queries stay channel-scoped.
 CREATE TABLE channel_import_jobs (
     community_id UUID NOT NULL,
-    id UUID NOT NULL,
     channel_id UUID NOT NULL,
+    id UUID NOT NULL,
     source_namespace TEXT NOT NULL CHECK (length(source_namespace) BETWEEN 1 AND 128),
     source_channel_id TEXT NOT NULL CHECK (length(source_channel_id) BETWEEN 1 AND 128),
     source_channel_name TEXT NOT NULL CHECK (length(source_channel_name) BETWEEN 1 AND 256),
@@ -21,7 +22,7 @@ CREATE TABLE channel_import_jobs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at TIMESTAMPTZ,
-    PRIMARY KEY (community_id, id)
+    PRIMARY KEY (community_id, channel_id, id)
 );
 
 CREATE UNIQUE INDEX idx_channel_import_jobs_active_channel
@@ -29,5 +30,9 @@ CREATE UNIQUE INDEX idx_channel_import_jobs_active_channel
     WHERE status IN ('warming_up', 'active');
 
 CREATE INDEX idx_channel_import_jobs_writer_pin
-    ON channel_import_jobs (community_id, channel_id)
+    ON channel_import_jobs (writer_pinned_until, community_id, channel_id)
     WHERE status IN ('warming_up', 'active') OR writer_pinned_until IS NOT NULL;
+
+CREATE INDEX idx_channel_import_jobs_private_target
+    ON channel_import_jobs (community_id, channel_id)
+    WHERE require_private_target;

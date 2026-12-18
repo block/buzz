@@ -66,20 +66,23 @@ pub(crate) async fn after_admitted_insert(
     Ok(())
 }
 
-/// Follow-up for a historical imported event row inserted in an admitted
+/// Follow-up for historical imported event rows inserted in an admitted
 /// channel-import batch transaction.
 ///
-/// Enqueues the `search_outbox` row so full-text search indexes imported
-/// history, while deliberately skipping push-notification wakes, live channel
-/// activity bumps, and ephemeral TTL refreshes.
+/// Enqueues `search_outbox` rows in a single batch statement so full-text
+/// search indexes imported history, while deliberately skipping
+/// push-notification wakes, live channel activity bumps, and ephemeral TTL
+/// refreshes.
 pub(crate) async fn after_admitted_import_insert(
     tx: &mut CommunityTx,
-    event_id: &[u8],
-    created_at: DateTime<Utc>,
-    kind: i32,
+    event_ids: &[Vec<u8>],
+    created_ats: &[DateTime<Utc>],
     _channel_id: Option<Uuid>,
 ) -> Result<()> {
-    crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
+    if event_ids.is_empty() {
+        return Ok(());
+    }
+    crate::search_outbox::enqueue_events_in_transaction(tx, event_ids, created_ats).await?;
     Ok(())
 }
 
