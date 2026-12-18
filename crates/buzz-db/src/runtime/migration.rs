@@ -1597,6 +1597,7 @@ mod postgres_tests {
             "artifact_heads",
             "artifact_revisions",
             "channel_members",
+            "push_leases",
             "communities",
             "entity_deletion_stage_history",
             "user_deletion_fences",

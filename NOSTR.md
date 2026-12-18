@@ -558,9 +558,10 @@ group mentions are off, and on every other kind, the relay leaves `g` tags
 alone: they mention nobody. Global kinds keep `g` for other uses, such as
 a NIP-52 geohash.
 
-Push (NIP-PL) treats each current member of a mentionable group that an
-event tags with `g`, except the event's author, as `p`-tagged (see
-docs/buzz-push.md, Channel access): `#p` lease filters match them, a group
+For opted-in leases (`groups: true`, advertised as `buzz-push-groups`; see
+docs/buzz-push.md, Group mentions), push (NIP-PL) treats each current
+member of a mentionable group that an event tags with `g`, except the
+event's author, as `p`-tagged: `#p` lease filters match them, a group
 member who is not in a listed channel is woken there as a mentioned
 non-member is, and each member the group adds counts once toward
 `p_tags_max`, beside the event's own `p` tags. Members are read when the

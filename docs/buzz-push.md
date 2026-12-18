@@ -71,6 +71,14 @@ subscription that matched. Each `groups` subscription must also set
 `suppress.p_tags_max` to at most 20. A relay that does not advertise
 `buzz-push-groups` refuses `groups`; clients send it only where advertised.
 
+The relay does not store the opt-in in the lease's subscriptions: it records
+the lease generation that opted in (`push_leases.groups_generation`) and
+counts the opt-in only while that equals the lease's current generation.
+Stored subscriptions stay in the shape every relay version parses, so a
+rollback or an older pod keeps matching the lease's ordinary alerts. An older
+relay that rewrites the lease bumps its generation without the opt-in, so the
+lease falls back to literal matching until the client opts in again.
+
 A lease without `groups` keeps today's matching exactly: literal `p` tags for
 `#p` and ignore filters, for the non-member exception, and for the
 `p_tags_max` count. A `g` tag never wakes it or counts against it, so installed
@@ -91,7 +99,13 @@ eligibility (mentionable, unarchived, undeleted) in the same statement, and
 only when some lease opted in. Because a `groups` subscription's
 `p_tags_max` is at most 20, a group that fills those 22 exceeds it even
 without the author, so a large group costs no more to match than a small one.
-If that read fails, only the jobs that tag a group wait for a retry. Members
+The read reads only active non-writer members, from an index that holds just
+them, so a group's former members cost nothing. It has a 2 s deadline,
+covering both getting a connection and running. If it fails or times out,
+every lease that did not opt in is matched and woken at once, a direct `p`
+included, and only the opted-in leases wait for the job's retry. On the job's
+last attempt the opted-in leases are matched on literal `p` tags instead, so a
+direct mention is never lost to the group read. Members
 are read when the event is matched, usually within seconds of it being stored,
 so someone who joins the group in that gap can be woken. A non-member's wake
 is delivered only while its lease opted into groups and they are still in a

@@ -78,8 +78,12 @@ pub struct ActiveLease<'a> {
     pub endpoint_grant: &'a str,
     /// Highest delivery class this lease permits.
     pub max_class: &'a str,
-    /// Validated subscription array stored for matching.
+    /// Validated subscription array stored for matching, without the
+    /// `groups` opt-in (a relay that predates it refuses unknown keys there).
     pub subscriptions: &'a Value,
+    /// Whether the lease opted into group mentions (`buzz-push-groups`),
+    /// stored as `groups_generation`.
+    pub groups: bool,
 }
 
 /// Result of applying a lease replacement.
@@ -171,6 +175,8 @@ pub struct MatchLease {
     pub generation: i64,
     /// Validated restricted subscription array.
     pub subscriptions: Value,
+    /// Whether this generation of the lease opted into group mentions.
+    pub groups: bool,
     /// Lease expiry as a Unix timestamp.
     pub expires_at: i64,
 }
@@ -376,31 +382,34 @@ pub async fn accept_lease_event(
     )
     .await?;
 
-    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = active
-        .map_or((false, None, None, None, None), |active| {
+    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = active
+        .map_or((false, None, None, None, None, false), |active| {
             (
                 true,
                 Some(active.endpoint_hash),
                 Some(active.endpoint_grant),
                 Some(active.max_class),
                 Some(active.subscriptions),
+                active.groups,
             )
         });
     if let Err(error) = sqlx::query(
         r#"INSERT INTO push_leases (community_id,author,installation_id,source_event_id,
             source_created_at,generation,active,endpoint_hash,endpoint_grant,max_class,
-            subscriptions,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            subscriptions,expires_at,groups_generation)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $13 THEN $6 END)
         ON CONFLICT (community_id,author,installation_id) DO UPDATE SET
             source_event_id=EXCLUDED.source_event_id, source_created_at=EXCLUDED.source_created_at,
             generation=EXCLUDED.generation, active=EXCLUDED.active, endpoint_enabled=true,
             endpoint_hash=EXCLUDED.endpoint_hash,
             endpoint_grant=EXCLUDED.endpoint_grant, max_class=EXCLUDED.max_class,
-            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at, updated_at=now()"#,
+            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at,
+            groups_generation=EXCLUDED.groups_generation, updated_at=now()"#,
     )
     .bind(community.as_uuid()).bind(author).bind(installation_id)
     .bind(version.source_event_id).bind(version.source_created_at).bind(version.generation)
     .bind(is_active).bind(endpoint_hash).bind(endpoint_grant)
-    .bind(max_class).bind(subscriptions).bind(version.expires_at)
+    .bind(max_class).bind(subscriptions).bind(version.expires_at).bind(groups)
     .execute(tx.conn()).await
     {
         if let Some(outcome) = constraint_acceptance_outcome(&error) {
@@ -474,15 +483,17 @@ async fn replace_lease(
     version: LeaseVersion<'_>,
     active: Option<ActiveLease<'_>>,
 ) -> Result<ReplaceLeaseOutcome> {
-    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = match active {
+    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = match active
+    {
         Some(active) => (
             true,
             Some(active.endpoint_hash),
             Some(active.endpoint_grant),
             Some(active.max_class),
             Some(active.subscriptions),
+            active.groups,
         ),
-        None => (false, None, None, None, None),
+        None => (false, None, None, None, None, false),
     };
 
     // T1b: an activating replacement can flip the community from "no eligible
@@ -507,8 +518,8 @@ async fn replace_lease(
         INSERT INTO push_leases (
             community_id, author, installation_id, source_event_id,
             source_created_at, generation, active, endpoint_hash,
-            endpoint_grant, max_class, subscriptions, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            endpoint_grant, max_class, subscriptions, expires_at, groups_generation
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN $13 THEN $6 END)
         ON CONFLICT (community_id, author, installation_id) DO UPDATE SET
             source_event_id = EXCLUDED.source_event_id,
             source_created_at = EXCLUDED.source_created_at,
@@ -520,6 +531,7 @@ async fn replace_lease(
             max_class = EXCLUDED.max_class,
             subscriptions = EXCLUDED.subscriptions,
             expires_at = EXCLUDED.expires_at,
+            groups_generation = EXCLUDED.groups_generation,
             updated_at = now()
         WHERE (
                 EXCLUDED.source_created_at > push_leases.source_created_at
@@ -544,6 +556,7 @@ async fn replace_lease(
     .bind(max_class)
     .bind(subscriptions)
     .bind(version.expires_at)
+    .bind(groups)
     .fetch_optional(tx.conn())
     .await?;
 
@@ -1042,7 +1055,8 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
     let rows = sqlx::query(
-        "SELECT author, installation_id, generation, subscriptions, expires_at \
+        "SELECT author, installation_id, generation, subscriptions, expires_at, \
+         groups_generation IS NOT DISTINCT FROM generation AS groups \
          FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
          AND expires_at > EXTRACT(EPOCH FROM now())::bigint",
     )
@@ -1057,6 +1071,7 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
                 generation: row.try_get("generation")?,
                 subscriptions: row.try_get("subscriptions")?,
                 expires_at: row.try_get("expires_at")?,
+                groups: row.try_get("groups")?,
             })
         })
         .collect()
@@ -1184,7 +1199,7 @@ pub async fn claim_due_wakes(
           AND l.endpoint_hash = o.endpoint_hash
         RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
-                  l.endpoint_grant, l.subscriptions @> '[{"groups": true}]'::jsonb AS lease_groups,
+                  l.endpoint_grant, l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
                   o.class, o.expires_at, o.created_at AS queued_at,
                   o.attempts
         "#,
@@ -1218,7 +1233,7 @@ pub async fn revalidate_wake_for_send(
         r#"
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
-               l.endpoint_grant, l.subscriptions @> '[{"groups": true}]'::jsonb AS lease_groups,
+               l.endpoint_grant, l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
                   o.class, o.expires_at, o.created_at AS queued_at,
                o.attempts
         FROM push_wake_outbox o
@@ -1924,6 +1939,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    groups: false,
                 },
             )
             .await
@@ -1954,6 +1970,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    groups: false,
                 }),
             ),
             (&inactive, 2, None),
@@ -2029,6 +2046,7 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "not-a-class",
                 subscriptions: &subscriptions,
+                groups: false,
             }),
             16,
         )
@@ -2082,6 +2100,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    groups: false,
                 }),
                 16,
             )
@@ -2107,6 +2126,7 @@ mod postgres_tests {
                 endpoint_grant: "replacement-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                groups: false,
             }),
             16,
         )
@@ -2155,6 +2175,7 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                groups: false,
             },
         )
         .await
@@ -2216,6 +2237,7 @@ mod postgres_tests {
                     endpoint_grant: "grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    groups: false,
                 },
             )
             .await
@@ -3208,6 +3230,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions: &serde_json::json!([]),
+                        groups: false,
                     },
                 )
                 .await

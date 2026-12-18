@@ -52,8 +52,10 @@ pub struct Subscription {
     /// Opt-in to group mentions (`buzz-push-groups`): members of a
     /// mentionable group the event tags with `g` count as `p`-tagged. It is
     /// the lease's: set on every subscription or none, since a queued wake
-    /// records its lease, not the subscription that matched. Without it,
-    /// matching reads only literal `p` tags.
+    /// records its lease, not the subscription that matched. Accepted on the
+    /// wire only; the relay stores it as the lease's `groups_generation`,
+    /// never in the stored subscriptions. Without it, matching reads only
+    /// literal `p` tags.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub groups: bool,
 }
@@ -197,6 +199,26 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
         return Err(format!("unknown field: {key}"));
     }
     serde_json::from_value(value).map_err(|e| format!("invalid lease schema: {e}"))
+}
+
+/// The subscriptions a lease stores for matching, and its group opt-in. The
+/// stored form never carries `groups`: a relay that predates the opt-in
+/// parses stored subscriptions with unknown keys refused, so it must find
+/// only keys it knows after a rollback or beside newer pods.
+pub(crate) fn stored_subscriptions(
+    subscriptions: &[Subscription],
+) -> Result<(Value, bool), String> {
+    let groups = subscriptions.iter().any(|sub| sub.groups);
+    let stored: Vec<Subscription> = subscriptions
+        .iter()
+        .cloned()
+        .map(|sub| Subscription {
+            groups: false,
+            ..sub
+        })
+        .collect();
+    let stored = serde_json::to_value(stored).map_err(|_| "invalid subscriptions".to_string())?;
+    Ok((stored, groups))
 }
 
 /// Validate a parsed v1 plaintext against the server-resolved descriptor policy.
@@ -547,13 +569,17 @@ pub async fn accept(
             .max_by_key(|class| class_rank(class))
             .ok_or_else(|| "active lease has no subscriptions".to_string())?;
         capability = endpoint.to_owned();
-        subscriptions = serde_json::to_value(body_subscriptions)
-            .map_err(|_| "invalid subscriptions".to_string())?;
+        // The opt-in is stored in its own column, never in `subscriptions`:
+        // a relay that predates it refuses unknown keys there, so a rollback
+        // would fail every job that reached the lease.
+        let groups;
+        (subscriptions, groups) = stored_subscriptions(body_subscriptions)?;
         Some(buzz_db::push::ActiveLease {
             endpoint_hash: &endpoint_hash,
             endpoint_grant: &capability,
             max_class,
             subscriptions: &subscriptions,
+            groups,
         })
     } else {
         None
@@ -664,6 +690,39 @@ mod tests {
             .unwrap_err(),
             "unknown field: endpoint"
         );
+    }
+
+    /// The stored subscriptions of an opted-in lease carry no `groups` key,
+    /// so they parse under the subscription schema of a relay that predates
+    /// it (unknown keys refused); the opt-in comes back separately.
+    /// Mutation: store the subscriptions as received → RED.
+    #[test]
+    fn stored_subscriptions_leave_the_opt_in_out() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderSubscription {
+            filter: Map<String, Value>,
+            class: String,
+            #[serde(default)]
+            ignore: Vec<Map<String, Value>>,
+            suppress: Option<Suppress>,
+        }
+        let received: Vec<Subscription> = serde_json::from_value(serde_json::json!([{
+            "filter": {"kinds": [9]}, "class": "default",
+            "groups": true, "suppress": {"p_tags_max": 20},
+        }]))
+        .unwrap();
+        let (stored, groups) = stored_subscriptions(&received).unwrap();
+        assert!(groups);
+        assert!(!stored.to_string().contains("groups"), "{stored}");
+        serde_json::from_value::<Vec<OlderSubscription>>(stored).expect("an older relay reads it");
+        let (_, groups) = stored_subscriptions(&[Subscription {
+            groups: false,
+            ..received[0].clone()
+        }])
+        .unwrap();
+        assert!(!groups);
     }
 
     /// `groups` is accepted only where the relay advertises
