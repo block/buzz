@@ -1,7 +1,10 @@
 use anyhow::Result;
 use buzz_db::partition::{
-    GinIndexTuneOptions, GinIndexTuneReport, EVENTS_TAGS_GIN_INDEX_NAME,
-    MAX_GIN_PENDING_LIST_LIMIT_KB, MIN_GIN_PENDING_LIST_LIMIT_KB,
+    GinIndexTuneOptions, GinIndexTuneReport, DEFAULT_GIN_LOCK_RETRIES,
+    DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS, DEFAULT_GIN_LOCK_TIMEOUT_MS, EVENTS_TAGS_GIN_INDEX_NAME,
+    MAX_GIN_LOCK_RETRIES, MAX_GIN_LOCK_RETRY_BACKOFF_MS, MAX_GIN_LOCK_TIMEOUT_MS,
+    MAX_GIN_PENDING_LIST_LIMIT_KB, MIN_GIN_LOCK_RETRY_BACKOFF_MS, MIN_GIN_LOCK_TIMEOUT_MS,
+    MIN_GIN_PENDING_LIST_LIMIT_KB,
 };
 use clap::Args;
 use serde::Serialize;
@@ -38,9 +41,29 @@ pub(crate) struct TuneGinArgs {
     /// Apply the requested GIN storage parameters to matched leaf indexes.
     #[arg(long, conflicts_with = "dry_run")]
     apply: bool,
-    /// Per-leaf `lock_timeout` in seconds (1..=30).
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=30))]
-    lock_timeout_secs: u64,
+    /// Per-attempt `lock_timeout` in milliseconds (10..=30000).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_GIN_LOCK_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(MIN_GIN_LOCK_TIMEOUT_MS..=MAX_GIN_LOCK_TIMEOUT_MS)
+    )]
+    lock_timeout_ms: u64,
+    /// Maximum retries after a `55P03` lock timeout on a leaf `ALTER INDEX` (0..=20).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_GIN_LOCK_RETRIES,
+        value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_GIN_LOCK_RETRIES))
+    )]
+    lock_retries: u32,
+    /// Base backoff in milliseconds for bounded jittered lock-timeout retries (1..=5000).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS,
+        value_parser = clap::value_parser!(u64).range(
+            MIN_GIN_LOCK_RETRY_BACKOFF_MS..=MAX_GIN_LOCK_RETRY_BACKOFF_MS
+        )
+    )]
+    lock_retry_backoff_ms: u64,
     /// Per-leaf `statement_timeout` in seconds (1..=600).
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=600))]
     statement_timeout_secs: u64,
@@ -56,7 +79,9 @@ impl From<TuneGinArgs> for GinIndexTuneOptions {
             reset: args.reset,
             clean_pending_lists: !args.no_clean_pending_lists,
             dry_run: !args.apply,
-            lock_timeout_secs: args.lock_timeout_secs,
+            lock_timeout_ms: args.lock_timeout_ms,
+            max_lock_retries: args.lock_retries,
+            lock_retry_backoff_ms: args.lock_retry_backoff_ms,
             statement_timeout_secs: args.statement_timeout_secs,
         }
     }
@@ -97,7 +122,12 @@ mod tests {
         assert_eq!(opts.index, EVENTS_TAGS_GIN_INDEX_NAME);
         assert!(opts.dry_run);
         assert!(opts.clean_pending_lists);
-        assert_eq!(opts.lock_timeout_secs, 2);
+        assert_eq!(opts.lock_timeout_ms, DEFAULT_GIN_LOCK_TIMEOUT_MS);
+        assert_eq!(opts.max_lock_retries, DEFAULT_GIN_LOCK_RETRIES);
+        assert_eq!(
+            opts.lock_retry_backoff_ms,
+            DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS
+        );
         assert_eq!(opts.statement_timeout_secs, 60);
 
         let cli = crate::Cli::try_parse_from([
@@ -111,8 +141,12 @@ mod tests {
             "events_p2026_12",
             "--no-clean-pending-lists",
             "--apply",
-            "--lock-timeout-secs",
+            "--lock-timeout-ms",
+            "150",
+            "--lock-retries",
             "5",
+            "--lock-retry-backoff-ms",
+            "200",
             "--statement-timeout-secs",
             "120",
         ])
@@ -126,7 +160,9 @@ mod tests {
         assert_eq!(opts.fastupdate, Some(true));
         assert_eq!(opts.partition.as_deref(), Some("events_p2026_12"));
         assert!(!opts.clean_pending_lists);
-        assert_eq!(opts.lock_timeout_secs, 5);
+        assert_eq!(opts.lock_timeout_ms, 150);
+        assert_eq!(opts.max_lock_retries, 5);
+        assert_eq!(opts.lock_retry_backoff_ms, 200);
         assert_eq!(opts.statement_timeout_secs, 120);
 
         for bad in [
@@ -144,8 +180,21 @@ mod tests {
                 "--pending-list-limit-kb",
                 "32",
             ],
-            vec!["buzz-admin", "tune-gin-index", "--lock-timeout-secs", "0"],
-            vec!["buzz-admin", "tune-gin-index", "--lock-timeout-secs", "31"],
+            vec!["buzz-admin", "tune-gin-index", "--lock-timeout-ms", "9"],
+            vec!["buzz-admin", "tune-gin-index", "--lock-timeout-ms", "30001"],
+            vec!["buzz-admin", "tune-gin-index", "--lock-retries", "21"],
+            vec![
+                "buzz-admin",
+                "tune-gin-index",
+                "--lock-retry-backoff-ms",
+                "0",
+            ],
+            vec![
+                "buzz-admin",
+                "tune-gin-index",
+                "--lock-retry-backoff-ms",
+                "5001",
+            ],
         ] {
             assert!(
                 crate::Cli::try_parse_from(bad.clone()).is_err(),

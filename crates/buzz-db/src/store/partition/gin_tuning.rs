@@ -9,7 +9,7 @@
 //! PostgreSQL's 4 MiB default pending list.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use buzz_datastore_tracing::datastore_span;
 use serde::Serialize;
@@ -30,8 +30,30 @@ pub const MIN_GIN_PENDING_LIST_LIMIT_KB: u32 = 64;
 /// Maximum operator-accepted value for `gin_pending_list_limit` (in KiB, 64 MiB).
 pub const MAX_GIN_PENDING_LIST_LIMIT_KB: u32 = 65_536;
 
-const MIN_LOCK_TIMEOUT_SECS: u64 = 1;
-const MAX_LOCK_TIMEOUT_SECS: u64 = 30;
+/// Default per-attempt `lock_timeout` in milliseconds for leaf `ALTER INDEX`.
+pub const DEFAULT_GIN_LOCK_TIMEOUT_MS: u64 = 250;
+
+/// Minimum accepted `lock_timeout` in milliseconds.
+pub const MIN_GIN_LOCK_TIMEOUT_MS: u64 = 10;
+
+/// Maximum accepted `lock_timeout` in milliseconds (30 seconds).
+pub const MAX_GIN_LOCK_TIMEOUT_MS: u64 = 30_000;
+
+/// Default number of retries after a `55P03` lock timeout on a leaf `ALTER INDEX`.
+pub const DEFAULT_GIN_LOCK_RETRIES: u32 = 3;
+
+/// Maximum operator-accepted retry count after a `55P03` lock timeout.
+pub const MAX_GIN_LOCK_RETRIES: u32 = 20;
+
+/// Default base backoff in milliseconds for bounded jittered lock-timeout retries.
+pub const DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS: u64 = 100;
+
+/// Minimum accepted base backoff in milliseconds for lock-timeout retries.
+pub const MIN_GIN_LOCK_RETRY_BACKOFF_MS: u64 = 1;
+
+/// Maximum accepted backoff ceiling in milliseconds for lock-timeout retries.
+pub const MAX_GIN_LOCK_RETRY_BACKOFF_MS: u64 = 5_000;
+
 const MIN_STATEMENT_TIMEOUT_SECS: u64 = 1;
 const MAX_STATEMENT_TIMEOUT_SECS: u64 = 600;
 
@@ -111,6 +133,47 @@ impl GinIndexTuning {
         }
         (!tuning.is_empty()).then_some(tuning)
     }
+
+    pub(crate) fn matches_reloptions(&self, options: &[String]) -> bool {
+        let current = Self::from_reloptions(options).unwrap_or_default();
+        self.fastupdate
+            .is_none_or(|want| current.fastupdate == Some(want))
+            && self
+                .pending_list_limit_kb
+                .is_none_or(|want| current.pending_list_limit_kb == Some(want))
+    }
+
+    pub(crate) fn has_tunable_reloptions(options: &[String]) -> bool {
+        options.iter().any(|entry| {
+            matches!(
+                entry.split_once('=').map(|(key, _)| key.trim()),
+                Some("fastupdate" | "gin_pending_list_limit")
+            )
+        })
+    }
+}
+
+fn needs_alter(reset: bool, tuning: GinIndexTuning, reloptions: &[String]) -> bool {
+    if reset {
+        GinIndexTuning::has_tunable_reloptions(reloptions)
+    } else if !tuning.is_empty() {
+        !tuning.matches_reloptions(reloptions)
+    } else {
+        false
+    }
+}
+
+fn jittered_retry_delay_ms(base_ms: u64, retry_index: u32) -> u64 {
+    let cap = base_ms
+        .saturating_mul(1u64 << retry_index.min(10))
+        .min(MAX_GIN_LOCK_RETRY_BACKOFF_MS);
+    let floor = cap / 2;
+    let span = cap.saturating_sub(floor);
+    if span == 0 {
+        cap
+    } else {
+        floor + (rand::random::<u64>() % (span + 1))
+    }
 }
 
 /// Options for tuning GIN leaf storage parameters across a partitioned or standalone index.
@@ -130,8 +193,12 @@ pub struct GinIndexTuneOptions {
     pub clean_pending_lists: bool,
     /// Inspect current `reloptions` without mutating any leaf index.
     pub dry_run: bool,
-    /// Per-leaf `lock_timeout` in seconds (`1..=30`).
-    pub lock_timeout_secs: u64,
+    /// Per-attempt `lock_timeout` in milliseconds (`10..=30000`).
+    pub lock_timeout_ms: u64,
+    /// Maximum number of retries after a `55P03` lock timeout (`0..=20`).
+    pub max_lock_retries: u32,
+    /// Base backoff in milliseconds for bounded jittered lock-timeout retries (`1..=5000`).
+    pub lock_retry_backoff_ms: u64,
     /// Per-leaf `statement_timeout` in seconds (`1..=600`).
     pub statement_timeout_secs: u64,
 }
@@ -146,7 +213,9 @@ impl Default for GinIndexTuneOptions {
             reset: false,
             clean_pending_lists: true,
             dry_run: true,
-            lock_timeout_secs: 2,
+            lock_timeout_ms: DEFAULT_GIN_LOCK_TIMEOUT_MS,
+            max_lock_retries: DEFAULT_GIN_LOCK_RETRIES,
+            lock_retry_backoff_ms: DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS,
             statement_timeout_secs: 60,
         }
     }
@@ -163,11 +232,15 @@ pub struct GinIndexTuneLeaf {
     pub table_name: String,
     /// `pg_class.reloptions` before the run.
     pub reloptions_before: Vec<String>,
-    /// `pg_class.reloptions` after the run (same as before on dry run).
+    /// `pg_class.reloptions` after the run (same as before on dry run or skipped alter).
     pub reloptions_after: Vec<String>,
+    /// Whether `ALTER INDEX` was skipped because the leaf already had the requested settings.
+    pub alter_skipped: bool,
+    /// Number of `ALTER INDEX` attempts executed for this leaf (`0` on dry run or no-op skip).
+    pub alter_attempts: u32,
     /// Pending pages merged after tuning (0 on dry run or when cleaning is skipped).
     pub pages_cleaned: u64,
-    /// Elapsed time for this leaf's transaction in milliseconds.
+    /// Elapsed time for this leaf's processing in milliseconds.
     pub duration_ms: u64,
     /// Failure for this leaf; absent on success or dry run.
     pub error: Option<String>,
@@ -182,9 +255,13 @@ pub struct GinIndexTuneReport {
     pub index: String,
     /// Number of leaf GIN indexes matched in the catalog.
     pub indexes_matched: usize,
-    /// Number of leaf GIN indexes successfully updated.
+    /// Number of leaf GIN indexes altered and committed.
     pub indexes_updated: usize,
-    /// Total pending pages merged across updated leaves (PostgreSQL's native unit).
+    /// Number of leaf GIN indexes whose `ALTER INDEX` was skipped as already matching.
+    pub indexes_skipped: usize,
+    /// Whether the run stopped early after the first `ALTER INDEX` failure.
+    pub stopped_on_error: bool,
+    /// Total pending pages merged across processed leaves (PostgreSQL's native unit).
     pub total_pages_cleaned: u64,
     /// Per-leaf results ordered by schema and index name.
     pub indexes: Vec<GinIndexTuneLeaf>,
@@ -195,8 +272,11 @@ impl Db {
     /// of a GIN index, one bounded transaction per leaf.
     ///
     /// Uses OID-based recursive catalog expansion identical to
-    /// [`Db::clean_gin_pending_lists`]. A failure on one leaf is recorded
-    /// without hiding earlier completed leaves.
+    /// [`Db::clean_gin_pending_lists`]. Leaves that already match the requested
+    /// settings skip `ALTER INDEX` (avoiding `AccessExclusiveLock`) while still
+    /// allowing pending-list cleanup to run. Lock timeouts (`55P03`) retry with
+    /// bounded jittered backoff; the run stops on the first `ALTER INDEX`
+    /// failure without hiding earlier completed leaves.
     #[datastore_span(name = "tune_gin_index", system = "postgresql")]
     pub async fn tune_gin_index(&self, opts: GinIndexTuneOptions) -> Result<GinIndexTuneReport> {
         self.tune_gin_index_with_cleaner(opts, |oid, lock_timeout, stmt_timeout| async move {
@@ -215,9 +295,22 @@ impl Db {
         F: FnMut(Oid, String, String) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,
     {
-        if !(MIN_LOCK_TIMEOUT_SECS..=MAX_LOCK_TIMEOUT_SECS).contains(&opts.lock_timeout_secs) {
+        if !(MIN_GIN_LOCK_TIMEOUT_MS..=MAX_GIN_LOCK_TIMEOUT_MS).contains(&opts.lock_timeout_ms) {
             return Err(DbError::InvalidData(format!(
-                "lock_timeout_secs must be between {MIN_LOCK_TIMEOUT_SECS} and {MAX_LOCK_TIMEOUT_SECS}"
+                "lock_timeout_ms must be between {MIN_GIN_LOCK_TIMEOUT_MS} and {MAX_GIN_LOCK_TIMEOUT_MS}"
+            )));
+        }
+        if opts.max_lock_retries > MAX_GIN_LOCK_RETRIES {
+            return Err(DbError::InvalidData(format!(
+                "max_lock_retries must be at most {MAX_GIN_LOCK_RETRIES}"
+            )));
+        }
+        if !(MIN_GIN_LOCK_RETRY_BACKOFF_MS..=MAX_GIN_LOCK_RETRY_BACKOFF_MS)
+            .contains(&opts.lock_retry_backoff_ms)
+        {
+            return Err(DbError::InvalidData(format!(
+                "lock_retry_backoff_ms must be between {MIN_GIN_LOCK_RETRY_BACKOFF_MS} \
+                 and {MAX_GIN_LOCK_RETRY_BACKOFF_MS}"
             )));
         }
         if !(MIN_STATEMENT_TIMEOUT_SECS..=MAX_STATEMENT_TIMEOUT_SECS)
@@ -253,7 +346,7 @@ impl Db {
             None
         };
 
-        let lock_timeout = format!("{}s", opts.lock_timeout_secs);
+        let lock_timeout = format!("{}ms", opts.lock_timeout_ms);
         let stmt_timeout = format!("{}s", opts.statement_timeout_secs);
 
         let mut discovery = self.pool.begin().await?;
@@ -330,6 +423,8 @@ impl Db {
             index: opts.index,
             indexes_matched: rows.len(),
             indexes_updated: 0,
+            indexes_skipped: 0,
+            stopped_on_error: false,
             total_pages_cleaned: 0,
             indexes: Vec::with_capacity(rows.len()),
         };
@@ -348,77 +443,143 @@ impl Db {
                 table_name,
                 reloptions_after: reloptions_before.clone(),
                 reloptions_before,
+                alter_skipped: false,
+                alter_attempts: 0,
                 pages_cleaned: 0,
                 duration_ms: 0,
                 error: None,
             };
 
+            let mut alter_failed = false;
             if !opts.dry_run {
                 let Some(action) = alter_action.as_deref() else {
                     return Err(DbError::InvalidData(
                         "missing ALTER INDEX action for non-dry-run tune".into(),
                     ));
                 };
-                let alter_sql = format!(
-                    "ALTER INDEX {} {action}",
-                    qualified_relation_name(&schema_name, &index_name)
-                );
-                let alter_result: Result<Vec<String>> = async {
-                    let mut tx = self.pool.begin().await?;
-                    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
-                        .bind(&lock_timeout)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, true)")
-                        .bind(&stmt_timeout)
-                        .execute(&mut *tx)
-                        .await?;
-                    execute_gin_ddl(&mut tx, alter_sql).await?;
-                    let after: Vec<String> = sqlx::query_scalar(
-                        "SELECT COALESCE(reloptions, ARRAY[]::text[]) \
-                         FROM pg_catalog.pg_class WHERE oid = $1::oid",
-                    )
-                    .bind(oid)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    Ok(after)
-                }
-                .await;
-
-                match alter_result {
-                    Ok(after) => {
-                        leaf.reloptions_after = after;
-                        report.indexes_updated += 1;
-                        if opts.clean_pending_lists {
-                            match clean_pending_list(
-                                oid,
-                                lock_timeout.clone(),
-                                stmt_timeout.clone(),
-                            )
+                if !needs_alter(opts.reset, tuning, &leaf.reloptions_before) {
+                    leaf.alter_skipped = true;
+                    report.indexes_skipped += 1;
+                    if opts.clean_pending_lists {
+                        match clean_pending_list(oid, lock_timeout.clone(), stmt_timeout.clone())
                             .await
-                            {
-                                Ok(pages) => {
-                                    leaf.pages_cleaned = pages;
-                                    report.total_pages_cleaned += pages;
-                                }
-                                Err(error) => {
-                                    leaf.error = Some(format!(
-                                        "ALTER INDEX committed, but gin_clean_pending_list failed: {error}"
-                                    ));
-                                }
+                        {
+                            Ok(pages) => {
+                                leaf.pages_cleaned = pages;
+                                report.total_pages_cleaned += pages;
+                            }
+                            Err(error) => {
+                                leaf.error = Some(format!(
+                                    "ALTER INDEX skipped (already at requested settings), \
+                                     but gin_clean_pending_list failed: {error}"
+                                ));
                             }
                         }
                     }
-                    Err(error) => leaf.error = Some(error.to_string()),
+                } else {
+                    let alter_sql = format!(
+                        "ALTER INDEX {} {action}",
+                        qualified_relation_name(&schema_name, &index_name)
+                    );
+                    let (attempts, alter_result) = self
+                        .alter_gin_leaf_with_retry(
+                            oid,
+                            &alter_sql,
+                            &lock_timeout,
+                            &stmt_timeout,
+                            opts.max_lock_retries,
+                            opts.lock_retry_backoff_ms,
+                        )
+                        .await;
+                    leaf.alter_attempts = attempts;
+
+                    match alter_result {
+                        Ok(after) => {
+                            leaf.reloptions_after = after;
+                            report.indexes_updated += 1;
+                            if opts.clean_pending_lists {
+                                match clean_pending_list(
+                                    oid,
+                                    lock_timeout.clone(),
+                                    stmt_timeout.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(pages) => {
+                                        leaf.pages_cleaned = pages;
+                                        report.total_pages_cleaned += pages;
+                                    }
+                                    Err(error) => {
+                                        leaf.error = Some(format!(
+                                            "ALTER INDEX committed, but gin_clean_pending_list failed: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            leaf.error = Some(error.to_string());
+                            alter_failed = true;
+                            report.stopped_on_error = true;
+                        }
+                    }
                 }
             }
 
             leaf.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             report.indexes.push(leaf);
+            if alter_failed {
+                break;
+            }
         }
 
         Ok(report)
+    }
+
+    async fn alter_gin_leaf_with_retry(
+        &self,
+        oid: Oid,
+        alter_sql: &str,
+        lock_timeout: &str,
+        stmt_timeout: &str,
+        max_lock_retries: u32,
+        backoff_ms: u64,
+    ) -> (u32, Result<Vec<String>>) {
+        let total_attempts = max_lock_retries.saturating_add(1);
+        for attempt in 1..=total_attempts {
+            let outcome: Result<Vec<String>> = async {
+                let mut tx = self.pool.begin().await?;
+                sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
+                    .bind(lock_timeout)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, true)")
+                    .bind(stmt_timeout)
+                    .execute(&mut *tx)
+                    .await?;
+                execute_gin_ddl(&mut tx, alter_sql.to_owned()).await?;
+                let after: Vec<String> = sqlx::query_scalar(
+                    "SELECT COALESCE(reloptions, ARRAY[]::text[]) \
+                     FROM pg_catalog.pg_class WHERE oid = $1::oid",
+                )
+                .bind(oid)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(after)
+            }
+            .await;
+
+            match outcome {
+                Ok(after) => return (attempt, Ok(after)),
+                Err(error) if error.is_lock_timeout() && attempt < total_attempts => {
+                    let delay_ms = jittered_retry_delay_ms(backoff_ms, attempt - 1);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Err(error) => return (attempt, Err(error)),
+            }
+        }
+        unreachable!("total_attempts is at least 1")
     }
 
     async fn clean_gin_pending_list(
@@ -654,6 +815,85 @@ mod tests {
                 pending_list_limit_kb: Some(256),
             })
         );
+    }
+
+    #[test]
+    fn needs_alter_skips_matching_settings_and_empty_resets() {
+        let want_limit = GinIndexTuning {
+            fastupdate: None,
+            pending_list_limit_kb: Some(512),
+        };
+        assert!(needs_alter(false, want_limit, &[]));
+        assert!(!needs_alter(
+            false,
+            want_limit,
+            &["gin_pending_list_limit=512".into()]
+        ));
+        assert!(!needs_alter(
+            false,
+            want_limit,
+            &["fastupdate=off".into(), "gin_pending_list_limit=512".into()]
+        ));
+        assert!(needs_alter(
+            false,
+            want_limit,
+            &["gin_pending_list_limit=256".into()]
+        ));
+
+        let want_both = GinIndexTuning {
+            fastupdate: Some(true),
+            pending_list_limit_kb: Some(512),
+        };
+        assert!(needs_alter(
+            false,
+            want_both,
+            &["gin_pending_list_limit=512".into()]
+        ));
+        assert!(!needs_alter(
+            false,
+            want_both,
+            &["fastupdate=on".into(), "gin_pending_list_limit=512".into()]
+        ));
+
+        assert!(!needs_alter(true, GinIndexTuning::default(), &[]));
+        assert!(!needs_alter(
+            true,
+            GinIndexTuning::default(),
+            &["fillfactor=90".into()]
+        ));
+        assert!(needs_alter(
+            true,
+            GinIndexTuning::default(),
+            &["gin_pending_list_limit=512".into()]
+        ));
+        assert!(needs_alter(
+            true,
+            GinIndexTuning::default(),
+            &["fastupdate=off".into()]
+        ));
+    }
+
+    #[test]
+    fn jittered_retry_delay_stays_within_bounded_exponential_window() {
+        for base_ms in [
+            MIN_GIN_LOCK_RETRY_BACKOFF_MS,
+            DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS,
+            MAX_GIN_LOCK_RETRY_BACKOFF_MS,
+        ] {
+            for retry_index in 0..=15 {
+                let cap = base_ms
+                    .saturating_mul(1u64 << retry_index.min(10))
+                    .min(MAX_GIN_LOCK_RETRY_BACKOFF_MS);
+                let floor = cap / 2;
+                for _ in 0..16 {
+                    let delay = jittered_retry_delay_ms(base_ms, retry_index);
+                    assert!(
+                        (floor..=cap).contains(&delay),
+                        "delay {delay} outside [{floor}, {cap}] for base={base_ms} retry={retry_index}"
+                    );
+                }
+            }
+        }
     }
 }
 
