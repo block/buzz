@@ -2,7 +2,8 @@
 //! how long the oldest change has waited. Only the relay that holds the
 //! indexer lease samples them, so the fleet reads the queue once per
 //! interval, not once per relay, over the indexer's own pool
-//! ([`buzz_db::SearchIndexerPool`]).
+//! ([`buzz_db::SearchIndexerPool`]). A relay that loses the lease sets them
+//! to 0, so it does not keep exporting a stale queue.
 //!
 //! - `buzz_search_outbox_depth`: queued rows, counted up to
 //!   [`DEPTH_COUNT_CAP`] so a long outage cannot make the count itself slow;
@@ -16,6 +17,12 @@ use buzz_db::search_outbox::SearchOutboxStore;
 use buzz_db::DbError;
 
 pub use buzz_db::search_outbox::OutboxStats;
+
+/// Gauge of queued rows, counted up to [`DEPTH_COUNT_CAP`].
+pub const OUTBOX_DEPTH_GAUGE: &str = "buzz_search_outbox_depth";
+
+/// Gauge of the oldest queued row's age, in seconds.
+pub const INDEX_LAG_GAUGE: &str = "buzz_search_index_lag_seconds";
 
 /// Rows counted at most; a deeper queue reports this value.
 pub const DEPTH_COUNT_CAP: i64 = 100_000;
@@ -31,7 +38,7 @@ pub async fn read(outbox: &SearchOutboxStore) -> Result<OutboxStats, DbError> {
 /// Read the queue and publish its gauges.
 pub async fn record(outbox: &SearchOutboxStore) -> Result<OutboxStats, DbError> {
     let stats = read(outbox).await?;
-    metrics::gauge!("buzz_search_outbox_depth").set(stats.depth as f64);
-    metrics::gauge!("buzz_search_index_lag_seconds").set(stats.lag.as_secs_f64());
+    metrics::gauge!(OUTBOX_DEPTH_GAUGE).set(stats.depth as f64);
+    metrics::gauge!(INDEX_LAG_GAUGE).set(stats.lag.as_secs_f64());
     Ok(stats)
 }
