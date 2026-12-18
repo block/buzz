@@ -57,16 +57,15 @@ pub(super) async fn list(
                 Ok::<_, Error>(bytes)
             })
             .transpose()?;
-        // A verified NIP-FI agent assertion supplies an owner independently of
-        // NIP-OA. Shadow mode does not use assertion owners for admission.
-        let delegation_enabled = principal.has_enforced_assertion || state.config.allow_nip_oa_auth;
+        let relay_delegation_enabled =
+            state.config.allow_nip_oa_auth || crate::nip_fi_http::request_supports_jwt_delegation();
         let mut agents = state
             .db
             .list_owner_linked_agents(
                 Scope::Home(principal.tenant.community()),
                 principal.actor.as_bytes(),
                 state.config.require_relay_membership,
-                delegation_enabled,
+                relay_delegation_enabled,
                 after.as_ref().map(|bytes| bytes.as_slice()),
                 limit + 1,
             )

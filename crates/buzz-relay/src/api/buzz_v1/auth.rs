@@ -80,7 +80,6 @@ pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
 pub(super) struct Principal {
     pub(super) tenant: TenantContext,
     pub(super) actor: nostr::PublicKey,
-    pub(super) has_enforced_assertion: bool,
     signed_at: Option<u64>,
     token_owner: Option<crate::nip_fi_http::TokenOwner>,
 }
@@ -137,7 +136,6 @@ pub(super) async fn authorize(
             bridge_error((response.status(), Json(Value::Null)))
         }
     })?;
-    let has_enforced_assertion = admission.assertion().is_some();
     let mut caller = bridge::ProvenCaller::new(admission, slot, &tenant);
     caller
         .rate_limit_and_replay(state, &tenant)
@@ -146,7 +144,6 @@ pub(super) async fn authorize(
     let principal = Principal {
         tenant,
         actor: caller.pubkey,
-        has_enforced_assertion,
         signed_at: caller.signed_at,
         token_owner: caller.token_owner,
     };

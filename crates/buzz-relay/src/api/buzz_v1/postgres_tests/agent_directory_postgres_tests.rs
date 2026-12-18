@@ -11,6 +11,69 @@ use tower::ServiceExt;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn owner_linked_agent_directory_uses_the_community_allowlist_policy() {
+    use crate::nip_fi_core::tests::postgres_tests::Fixture;
+
+    let relay = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("requires Postgres and Redis");
+    let fixture = Fixture::new(relay.db.pool().clone()).await;
+    let mut state = (*relay).clone();
+    let config = Arc::make_mut(&mut state.config);
+    config.allow_nip_oa_auth = false;
+    config.require_relay_membership = true;
+    config.buzz_v1_enabled = true;
+    config.nip_fi.mode = buzz_auth::NipFiMode::Off;
+    let state = Arc::new(state);
+
+    fixture.edit(&fixture.owner, true).await;
+    let agent = Keys::generate();
+    let host = fixture.host();
+    let admission_path = "/buzz/v1/me/mentions";
+    let mut admission = Request::get(admission_path)
+        .header("host", host)
+        .header(
+            "authorization",
+            proof(&agent, host, admission_path, "GET", None),
+        )
+        .body(Body::empty())
+        .unwrap();
+    admission
+        .headers_mut()
+        .extend(fixture.carrier(&agent, Some(&fixture.owner)));
+    let admitted = crate::router::build_router(state.clone())
+        .oneshot(admission)
+        .await
+        .unwrap();
+    assert_eq!(admitted.status(), StatusCode::OK);
+
+    let path = "/buzz/v1/community/agents";
+    let auth = proof(&fixture.owner, host, path, "GET", None);
+    let (status, page) = request(state.clone(), host, path, "GET", Some(&auth), b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(page["agents"][0]["pubkey"], agent.public_key().to_hex());
+    assert_eq!(
+        page["agents"][0]["owner_pubkey"],
+        fixture.owner.public_key().to_hex()
+    );
+
+    fixture.edit(&fixture.owner, false).await;
+    let auth = proof(&fixture.owner, host, path, "GET", None);
+    let (status, page) = request(state.clone(), host, path, "GET", Some(&auth), b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["agents"], json!([]));
+
+    fixture.edit(&fixture.owner, true).await;
+    fixture.set_enabled(host, false).await;
+    let auth = proof(&fixture.owner, host, path, "GET", None);
+    let (status, page) = request(state, host, path, "GET", Some(&auth), b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["agents"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn owner_linked_agent_directory_enforces_current_community_authority() {
     let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await

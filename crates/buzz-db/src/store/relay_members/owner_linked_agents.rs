@@ -24,15 +24,16 @@ impl Db {
     ///
     /// A missing result means the actor is unauthorized. Open communities and
     /// communities without an owner-delegation mechanism return empty pages.
-    /// The roster, both parties' current bans, and the page share one writer
-    /// snapshot. The link is ownership evidence, not an authentication log.
+    /// The roster, both parties' current bans, virtual issuer policy and the
+    /// page share one writer snapshot. The link is ownership evidence, not
+    /// an authentication log.
     /// Scope: [`Scope::Home`].
     pub async fn list_owner_linked_agents(
         &self,
         scope: Scope,
         actor: &[u8],
         globally_members_only: bool,
-        delegation_enabled: bool,
+        relay_delegation_enabled: bool,
         after: Option<&[u8]>,
         limit: i64,
     ) -> Result<Option<Vec<OwnerLinkedAgent>>> {
@@ -41,7 +42,8 @@ impl Db {
         let rows: Option<Json<Vec<OwnerLinkedAgent>>> = sqlx::query_scalar(
             r#"
             WITH authority AS (
-                SELECT c.require_relay_membership OR $3 AS members_only
+                SELECT c.require_relay_membership OR $3 AS members_only,
+                       c.nip_fi_allowlist_enabled
                 FROM communities c
                 JOIN relay_members actor
                   ON actor.community_id = $1 AND actor.pubkey = encode($2, 'hex')
@@ -74,7 +76,12 @@ impl Db {
                     JOIN users owner_profile
                       ON owner_profile.community_id = agent.community_id
                      AND owner_profile.pubkey = agent.agent_owner_pubkey
-                    WHERE authority.members_only AND $6 AND agent.community_id = $1
+                    WHERE authority.members_only AND agent.community_id = $1
+                      AND ($6 OR (authority.nip_fi_allowlist_enabled AND EXISTS (
+                          SELECT 1 FROM nip_fi_virtual_grants vg
+                          WHERE vg.community_id = $1 AND vg.pubkey = agent.agent_owner_pubkey
+                            AND vg.generation IS NOT NULL
+                      )))
                       AND agent.deactivated_at IS NULL AND owner_profile.deactivated_at IS NULL
                       AND ($4::bytea IS NULL OR agent.pubkey > $4)
                       AND NOT EXISTS (
@@ -101,7 +108,7 @@ impl Db {
         .bind(globally_members_only)
         .bind(after)
         .bind(limit)
-        .bind(delegation_enabled)
+        .bind(relay_delegation_enabled)
         .fetch_optional(&mut *conn)
         .await?;
         Ok(rows.map(|Json(items)| items))

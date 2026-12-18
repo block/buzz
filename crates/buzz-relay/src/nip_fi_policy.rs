@@ -78,6 +78,13 @@ pub(crate) fn request_mode(global: NipFiMode) -> NipFiMode {
         .unwrap_or(global)
 }
 
+/// Whether this community requires NIP-FI independently of the presented evidence.
+pub(crate) fn request_requires_assertion() -> bool {
+    REQUEST_POLICY
+        .try_with(|policy| policy.required)
+        .unwrap_or_default()
+}
+
 pub(crate) async fn with_policy<F: std::future::Future>(policy: Policy, next: F) -> F::Output {
     REQUEST_POLICY.scope(policy, next).await
 }
