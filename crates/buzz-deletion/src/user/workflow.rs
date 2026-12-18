@@ -79,6 +79,13 @@ const RULES: &[Rule] = &[
         allowed: &[Decision::CommunityComplete],
         decide: |_| Ok(Decision::CommunityComplete),
     },
+    // Deployment-wide rows: operator roles, listener registrations, feedback.
+    Rule {
+        name: "purge_global",
+        community_scope: false,
+        allowed: &[Decision::Stage("delete_account")],
+        decide: |_| Ok(Decision::Stage("delete_account")),
+    },
     Rule {
         name: "delete_account",
         community_scope: false,
@@ -310,6 +317,9 @@ impl Progress {
                     None => Ok(Some(Step {
                         name: if self.legacy_cleanup {
                             "global_cleanup"
+                        } else if inventory.global_cleanup {
+                            // Only plans approved as workflow version 4 include it.
+                            "purge_global"
                         } else {
                             "delete_account"
                         },
@@ -353,6 +363,16 @@ mod tests {
         ] {
             assert!((content.decide)(&incomplete).is_err());
         }
+    }
+
+    #[test]
+    fn global_cleanup_is_request_wide_and_precedes_account_deletion() {
+        let global = rule("purge_global").unwrap();
+        assert!(!global.community_scope);
+        assert_eq!(
+            (global.decide)(&serde_json::json!({})).unwrap(),
+            Decision::Stage("delete_account")
+        );
     }
 
     #[test]

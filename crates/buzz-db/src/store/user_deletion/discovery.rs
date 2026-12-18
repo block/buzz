@@ -113,7 +113,8 @@ pub(super) async fn generate_inventory_on(
         .collect::<Vec<_>>();
     Ok(json!({
         "communities": communities,
-        "workflow_version": 2,
+        // Version 4 adds the request-wide purge_global stage.
+        "workflow_version": 4,
     }))
 }
 

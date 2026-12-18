@@ -371,7 +371,7 @@ async fn advance_cleanup_fixture(f: &Fixture) {
         .unwrap();
     let transitions = UserDeletionTransition::new(&f.store);
     let mut previous = None;
-    for name in ["wait_for_draining", "purge_media"] {
+    for name in ["wait_for_draining", "purge_media", "purge_global"] {
         let NextStage::Stage(row) = transitions.get_next_stage(&lease, previous).await.unwrap()
         else {
             panic!("missing {name}")
