@@ -181,36 +181,43 @@ pub struct MentionableGroupPublication {
 // scope-lint: fleet: relay maintenance scan over groups of every active community
 // The bare flag is the tag `["mentionable"]` exactly: containment
 // (`@> '[["mentionable"]]'`) would also match `["handle", "mentionable"]`.
+// A group that is neither stored nor published as mentionable has nothing to
+// reconcile, so it is left out of the page; the probe still runs once per
+// such group, which is why this is an operator-run pass and not a startup one.
 const LIST_MENTIONABLE_GROUP_PUBLICATION_SQL: &str = "
     SELECT * FROM (
         SELECT ch.community_id, community.host, ch.id,
                ch.archived_at IS NOT NULL AS archived, ch.mentionable,
-               EXISTS (
-                   SELECT 1 FROM events e, jsonb_array_elements(e.tags) AS tag
-                   WHERE e.community_id = ch.community_id
-                     AND e.kind = 39000
-                     AND e.pubkey = $2
-                     AND e.channel_id = ch.id
-                     AND e.deleted_at IS NULL
-                     AND e.created_at >= ch.created_at - INTERVAL '1 hour'
-                     AND tag = '[\"mentionable\"]'::jsonb
-               ) AS published
+               published.published
         FROM channels ch
         JOIN communities community
           ON community.id = ch.community_id
          AND community.archived_at IS NULL
          AND community.deleted_at IS NULL
          AND community.deletion_state = 'active'
+        CROSS JOIN LATERAL (
+            SELECT EXISTS (
+                SELECT 1 FROM events e, jsonb_array_elements(e.tags) AS tag
+                WHERE e.community_id = ch.community_id
+                  AND e.kind = 39000
+                  AND e.pubkey = $2
+                  AND e.channel_id = ch.id
+                  AND e.deleted_at IS NULL
+                  AND e.created_at >= ch.created_at - INTERVAL '1 hour'
+                  AND tag = '[\"mentionable\"]'::jsonb
+            ) AS published
+        ) published
         WHERE ch.channel_type = 'group' AND ch.deleted_at IS NULL
           AND (ch.community_id, ch.id) > ($1, $3)
+          AND (ch.mentionable OR published.published)
         ORDER BY ch.community_id, ch.id
         LIMIT $4
     ) page";
 
 /// One page, in `(community_id, id)` order after `after`, of undeleted groups
-/// in active communities, each with whether it is stored as mentionable and
-/// whether its live kind:39000 publishes the `mentionable` flag. An internal
-/// cross-community maintenance read.
+/// in active communities that are stored as mentionable or whose live
+/// kind:39000 publishes the `mentionable` flag, each with both. Groups that
+/// are neither are not listed. An internal cross-community maintenance read.
 pub async fn list_mentionable_group_publication(
     pool: &PgPool,
     relay_pubkey: &[u8],

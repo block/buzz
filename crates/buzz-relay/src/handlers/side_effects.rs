@@ -1910,6 +1910,50 @@ async fn dispatch_group_members_event(
     }
 }
 
+/// Publish only `channel_id`'s kind:39000 (metadata) again, from the channel's
+/// current state and the relay's current `mentionable_groups` switch: the
+/// `mentionable` flag is set when the event is written, so a switch change
+/// leaves stale snapshots that this rewrites. Kind:39001 and kind:39002 do not
+/// carry the flag and are left alone.
+pub async fn emit_group_metadata_event(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    emit_metadata(tenant, state, channel_id, false)
+        .await
+        .map(drop)
+}
+
+async fn emit_metadata(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    awaited: bool,
+) -> anyhow::Result<bool> {
+    let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
+    emit_addressable_discovery_event(
+        tenant,
+        state,
+        channel_id,
+        KIND_NIP29_GROUP_METADATA,
+        &relay_pubkey_hex,
+        awaited,
+        |channel, members| {
+            // A group is published as mentionable only while the relay routes
+            // its mentions (the builder also leaves out archived groups).
+            let channel = channel
+                .clone()
+                .publishing_mentionable(state.config.mentionable_groups);
+            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
+                .into_iter()
+                .map(Tag::parse)
+                .collect::<Result<Vec<_>, _>>()?)
+        },
+    )
+    .await
+}
+
 /// Emit NIP-29 group discovery events (39000, 39001, 39002) signed by the relay keypair.
 /// Called after group creation, metadata changes, or membership changes.
 /// Events are stored channel-scoped (`channel_id = Some(...)`) so that existing
@@ -1948,26 +1992,7 @@ async fn emit_discovery(
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
-    let metadata = emit_addressable_discovery_event(
-        tenant,
-        state,
-        channel_id,
-        KIND_NIP29_GROUP_METADATA,
-        &relay_pubkey_hex,
-        awaited,
-        |channel, members| {
-            // A group is published as mentionable only while the relay routes
-            // its mentions (the builder also leaves out archived groups).
-            let channel = channel
-                .clone()
-                .publishing_mentionable(state.config.mentionable_groups);
-            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()?)
-        },
-    )
-    .await?;
+    let metadata = emit_metadata(tenant, state, channel_id, awaited).await?;
 
     let admins = emit_addressable_discovery_event(
         tenant,

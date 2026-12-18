@@ -644,8 +644,9 @@ async fn kind_39000_publishes_mentionable_only_while_the_switch_is_on() {
 /// `mentionable` is not the flag. Every group in the database is refreshed,
 /// so this asserts on its own groups only.
 /// Mutation: drop the comparison or the switch from
-/// `reconcile_mentionable_group_flags`, or match the flag by containment →
-/// RED.
+/// `reconcile_mentionable_group_flags`, match the flag by containment, or
+/// publish through `emit_group_discovery_events` (which also rewrites the
+/// roster events) instead of `emit_group_metadata_event` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_startup_refresh_follows_the_switch() {
@@ -673,11 +674,43 @@ async fn the_startup_refresh_follows_the_switch() {
         let tenant = tenant.clone();
         async move { metadata_event_id(&on, &tenant, id).await }
     };
+    // The group's other discovery events (roster, admins): a refresh must
+    // not rewrite them, only the kind:39000 that carries the flag.
+    let others = |id: Uuid| {
+        let on = on.clone();
+        let tenant = tenant.clone();
+        async move {
+            let mut found: Vec<String> = on
+                .db
+                .query_events(
+                    buzz_db::Scope::Community(tenant.community()),
+                    &buzz_db::EventQuery {
+                        kinds: Some(vec![39001, 39002, 39003]),
+                        d_tag: Some(id.to_string()),
+                        ..buzz_db::EventQuery::for_community(tenant.community())
+                    },
+                )
+                .await
+                .expect("query roster events")
+                .into_iter()
+                .map(|stored| stored.event.id.to_hex())
+                .collect();
+            found.sort();
+            found
+        }
+    };
     let word_before = snapshot(word).await;
+    let others_before = others(group).await;
+    assert!(!others_before.is_empty(), "the group has roster events");
     assert!(published_mentionable(&on, &tenant, group).await);
 
     refresh(&off).await;
     assert!(!published_mentionable(&on, &tenant, group).await);
+    assert_eq!(
+        others(group).await,
+        others_before,
+        "the refresh rewrites kind:39000 only"
+    );
     assert_eq!(
         snapshot(word).await,
         word_before,
