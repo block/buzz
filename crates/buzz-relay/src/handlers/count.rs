@@ -563,6 +563,14 @@ mod tests {
                 me_hex.clone(),
             ),
             (
+                "a channel in upper case",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+            (
                 "a channel in braces",
                 Filter::new()
                     .kind(members)

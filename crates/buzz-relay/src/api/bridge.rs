@@ -888,6 +888,18 @@ fn resolve_read_route(raw: &Value) -> Result<ReadRoute, ()> {
     }
 }
 
+/// True when a raw `/count` filter has no key beyond the self-membership
+/// shape's (`kinds`, `#d`, `#p`, `limit`). The parsed `nostr::Filter` drops
+/// multi-letter tags such as `#buzz-channel` and the bridge's extension flags,
+/// which the ordinary path applies, so the shortcut must not answer a filter
+/// carrying one.
+fn only_self_count_keys(raw: &Value) -> bool {
+    raw.as_object().is_some_and(|keys| {
+        keys.keys()
+            .all(|key| matches!(key.as_str(), "kinds" | "#d" | "#p" | "limit"))
+    })
+}
+
 fn extract_buzz_channel(raw: &Value) -> Option<&str> {
     raw.get("#buzz-channel")
         .and_then(Value::as_array)
@@ -2825,8 +2837,9 @@ async fn count_member_events(
 
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
-        if let Some(channel) =
-            crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex)
+        if let Some(channel) = only_self_count_keys(raw)
+            .then(|| crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex))
+            .flatten()
         {
             let n = crate::handlers::count::self_membership_count(
                 state,
@@ -5022,6 +5035,40 @@ pub(crate) mod postgres_tests {
             extract_buzz_channel(&serde_json::json!({"#buzz-channel": [42]})),
             None
         );
+    }
+
+    #[test]
+    fn only_the_exact_self_count_keys_take_the_shortcut() {
+        let shape = || {
+            serde_json::json!({
+                "kinds": [39002],
+                "#d": ["00000000-0000-4000-8000-000000000000"],
+                "#p": ["ab"],
+            })
+        };
+        assert!(only_self_count_keys(&shape()));
+        let mut limited = shape();
+        limited["limit"] = serde_json::json!(1);
+        assert!(only_self_count_keys(&limited), "limit is allowed");
+        for extra in [
+            "#buzz-channel",
+            "consistency",
+            "before_id",
+            "top_level",
+            "#unknown-tag",
+            "since",
+        ] {
+            let mut filter = shape();
+            filter[extra] = serde_json::json!(["x"]);
+            assert!(!only_self_count_keys(&filter), "{extra}");
+        }
+        for not_an_object in [
+            serde_json::json!(null),
+            serde_json::json!([39002]),
+            serde_json::json!("kinds"),
+        ] {
+            assert!(!only_self_count_keys(&not_an_object), "{not_an_object}");
+        }
     }
 
     #[test]
