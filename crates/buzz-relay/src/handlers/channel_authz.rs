@@ -225,8 +225,11 @@ pub enum RemoveOtherDecision {
     /// An active non-elevated member. The caller checks whether they own the
     /// target agent or have an active admin delegation.
     CheckAgentOwner,
-    /// Not an active member, a writer (who may only leave), or a non-owner
-    /// removing an owner. Denied even when the actor owns the target agent.
+    /// An admin or member removing an owner. Allowed only when the actor is
+    /// the target agent's verified owner; an admin delegation is not enough.
+    CheckOwnsOwnerAgent,
+    /// Not an active member, a writer (who may only leave), or a guest or bot
+    /// removing an owner.
     Deny,
 }
 
@@ -243,7 +246,10 @@ pub fn classify_remove_other(
                     .iter()
                     .any(|m| m.pubkey == target && m.role == "owner") =>
         {
-            RemoveOtherDecision::Deny
+            match m.role.as_str() {
+                "admin" | "member" => RemoveOtherDecision::CheckOwnsOwnerAgent,
+                _ => RemoveOtherDecision::Deny,
+            }
         }
         Some(m) if m.role == "owner" || m.role == "admin" => RemoveOtherDecision::Allow,
         // A writer may leave, not remove anyone, even an agent it owns.
@@ -988,7 +994,7 @@ mod tests {
     /// database read the caller performs.
     #[test]
     fn remove_other_table() {
-        use RemoveOtherDecision::{Allow, CheckAgentOwner, Deny};
+        use RemoveOtherDecision::{Allow, CheckAgentOwner, CheckOwnsOwnerAgent, Deny};
 
         let cases: &[RemoveOtherCase] = &[
             // Owners manage any target; admins manage non-owners.
@@ -996,9 +1002,15 @@ mod tests {
             (&[(1, "owner"), (2, "admin")], 1, 2, Allow),
             (&[(1, "admin"), (2, "member")], 1, 2, Allow),
             (&[(1, "admin"), (2, "admin")], 1, 2, Allow),
-            // Owner targets never fall through to the agent-owner exception.
-            (&[(1, "admin"), (2, "owner"), (3, "owner")], 1, 2, Deny),
-            (&[(1, "member"), (2, "owner")], 1, 2, Deny),
+            // An admin or member may remove an owner only as its agent's
+            // owner; a guest or bot never may.
+            (
+                &[(1, "admin"), (2, "owner"), (3, "owner")],
+                1,
+                2,
+                CheckOwnsOwnerAgent,
+            ),
+            (&[(1, "member"), (2, "owner")], 1, 2, CheckOwnsOwnerAgent),
             (&[(1, "guest"), (2, "owner")], 1, 2, Deny),
             (&[(1, "bot"), (2, "owner")], 1, 2, Deny),
             // A writer may leave, not remove anyone, even an agent it owns.

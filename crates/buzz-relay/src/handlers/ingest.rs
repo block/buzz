@@ -4429,6 +4429,7 @@ async fn ingest_event_in_mode(
     let mut dm_snapshots = Vec::new();
     let mut message = String::new();
     let mut repo_reservation = None;
+    let mut co_owner = None;
     let (stored_event, was_inserted) = if let Some(create) = channel_create.as_ref() {
         let creator = event.pubkey.to_bytes();
         let channel = buzz_db::channel::NewChannel {
@@ -4466,7 +4467,8 @@ async fn ingest_event_in_mode(
                 }
                 _ => IngestError::Internal(format!("error: {}", e.kind())),
             })? {
-            buzz_db::channel::ChannelCreate::Created(stored) => {
+            buzz_db::channel::ChannelCreate::Created(stored, added_co_owner) => {
+                co_owner = added_co_owner;
                 metrics::counter!(
                     "buzz_channels_created_total",
                     "community" => tenant.host().to_owned(),
@@ -4780,7 +4782,8 @@ async fn ingest_event_in_mode(
         || kind_u32 == KIND_SOLO_MEMBER_ROLE;
     if !persisted_atomically && crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
         use super::side_effects::handle_side_effects;
-        if let Err(e) = handle_side_effects(tenant, kind_u32, &event, state, repo_reservation).await
+        if let Err(e) =
+            handle_side_effects(tenant, kind_u32, &event, state, repo_reservation, co_owner).await
         {
             // error!, not warn!: the event was accepted but its side effects
             // (channel creation, git repo seeding, …) did not run — the relay

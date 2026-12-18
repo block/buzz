@@ -88,6 +88,19 @@ Clients SHOULD display provenance only when the `auth` tag verifies successfully
 Clients SHOULD ignore an invalid `auth` tag for protocol purposes.
 Clients MUST NOT display owner provenance when the `auth` tag is invalid.
 
+## Removal
+
+A relay that records an agent's owner from this tag uses the first verified owner it recorded for the agent in that community, never a delegate, profile text or a tag in the request.
+That owner MAY remove the agent from a channel with kind `9001` when the owner is an active owner, admin or member of that channel, even when the agent holds the owner role there.
+A guest or `writer` owner MAY NOT remove an agent that holds the owner role.
+When the agent is the channel's last owner, the relay MUST make the signer an owner and remove the agent in the same write, after rechecking both roles under the channel's membership serialization.
+The relay makes no one an owner in a channel whose membership a membership authority signs ([NIP-MA](NIP-MA.md)); there the kind `9001` is only a request.
+The agent itself still cannot leave as the last owner.
+A banned or revoked signer is refused; the agent being banned does not prevent its removal.
+
+When an agent with a recorded owner creates a stream or forum channel with kind `9007`, the relay adds that owner as a co-owner in the same write, so the owner can always remove the agent.
+It does not do so for DMs, groups or channels with a membership authority.
+
 ## Delegation
 
 A relay MAY let an agent's recorded owner delegate a role on the agent to a group.
@@ -216,7 +229,7 @@ The destination channel's normal access rules still apply.
 
 Removal does not depend on the channel-add policy.
 An owner, admin or member on the `admin` group's roster MAY remove the agent with kind `9001` from a channel they are an active member of, whatever the agent's policy and even when the agent is a channel admin there, as the owner may.
-Only a channel owner may remove the agent when it is a channel owner, and no one may remove the last owner.
+Only a channel owner, or the agent's owner as in [Removal](#removal), may remove the agent when it is a channel owner, and no one else may remove the last owner.
 The admin group never removes the agent from a DM.
 
 The relay reads the current `admin` grant, its group and the actor's roster row inside the membership write's transaction, and holds them until the write commits.
