@@ -48,6 +48,41 @@ impl ReadState {
     }
 }
 
+/// Whether the person follows a thread, set with `set_follow`.
+///
+/// Waits on product answers (see `docs/buzz-v1-activity.md`, "Thread
+/// follows"): an unfollowed thread is stored as `muted`, so it is never unread
+/// but a mention in it still counts; and `auto` exists to hand a thread back to
+/// the engagement rule.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Follow {
+    /// Listed, and unread when its newest reply is someone else's and after
+    /// the read position, with no 30-day engagement window.
+    Followed,
+    /// Never unread; mentions are still counted. Stored as `muted`. `invalid`
+    /// on a DM thread, since an unfollow never silences a DM.
+    Unfollowed,
+    /// Back to the default: listed and unread while the person is part of it.
+    Auto,
+}
+
+impl Follow {
+    /// The stored state.
+    pub fn stored(self) -> &'static str {
+        match self {
+            Follow::Followed => FOLLOWED,
+            Follow::Unfollowed => ReadState::Muted.as_str(),
+            Follow::Auto => ReadState::Default.as_str(),
+        }
+    }
+}
+
+/// The stored state of a followed thread. Only `set_follow` writes it, and
+/// the list reports it as state `default` with `follow: "followed"`, so a
+/// client that predates follows never meets an unknown state.
+pub const FOLLOWED: &str = "followed";
+
 /// Fixed operands make retries converge without a server operation journal.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -85,19 +120,29 @@ pub enum ReadIntent {
     /// The one-time carryover of NIP-RS unread state at the switch to
     /// `/buzz/v1`: flag a context unread, as `MarkUnread` without a message
     /// does, but only while the person has made no mark or unread here; a
-    /// `set_state` of any kind leaves it open. After their first mark or
+    /// `set_state` or `set_follow` of any kind leaves it open. After their first mark or
     /// unread it changes nothing, so a carryover retried late cannot undo what
     /// they did since.
     CarryUnread {
         /// Channel or canonical thread unread under NIP-RS.
         target: ReadTarget,
     },
-    /// Follow, mute or reset a context.
+    /// Mute or reset a context. On a followed thread either one ends the
+    /// follow.
     SetState {
         /// Channel or canonical thread.
         target: ReadTarget,
         /// The new state.
         state: ReadState,
+    },
+    /// Follow, unfollow or reset a thread. A channel target is `invalid`, and
+    /// so is an unfollow of a DM thread.
+    /// Advertised as `buzz-v1-thread-follow` in NIP-11 `supported_extensions`.
+    SetFollow {
+        /// Canonical thread; `root_id` is required.
+        target: ReadTarget,
+        /// The new follow.
+        follow: Follow,
     },
 }
 
@@ -109,13 +154,14 @@ impl ReadIntent {
             | ReadIntent::MarkRead { target, .. }
             | ReadIntent::MarkUnread { target, .. }
             | ReadIntent::CarryUnread { target }
-            | ReadIntent::SetState { target, .. } => target,
+            | ReadIntent::SetState { target, .. }
+            | ReadIntent::SetFollow { target, .. } => target,
         }
     }
 }
 
 /// Outcome for one independent transaction, never acknowledged before commit.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntentOutcome {
     /// The intent committed.
@@ -124,6 +170,41 @@ pub enum IntentOutcome {
     Blocked,
     /// Invalid operands; no changes committed for this intent.
     Invalid,
+}
+
+/// What one intent did: its wire outcome, and whether it changed read state
+/// another device can observe. The wire outcome says only `applied` for a
+/// repeat that left everything as it was, so a caller that tells the person's
+/// other devices uses `changed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntentResult {
+    /// What the wire reports.
+    pub outcome: IntentOutcome,
+    /// Whether the intent left read state different from before: a position,
+    /// state or unread flag, or a mention's read state. Always false unless
+    /// `outcome` is `Applied`.
+    pub changed: bool,
+}
+
+impl IntentResult {
+    /// A blocked intent, which changed nothing.
+    pub const BLOCKED: Self = Self {
+        outcome: IntentOutcome::Blocked,
+        changed: false,
+    };
+    /// An invalid intent, which changed nothing.
+    pub const INVALID: Self = Self {
+        outcome: IntentOutcome::Invalid,
+        changed: false,
+    };
+
+    /// A committed intent.
+    pub const fn applied(changed: bool) -> Self {
+        Self {
+            outcome: IntentOutcome::Applied,
+            changed,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,5 +240,16 @@ mod tests {
             Ok(ReadIntent::CarryUnread { .. })
         ));
         assert!(parse(json!({"type":"carry_unread","target":target,"message_id":"ab"})).is_err());
+        assert!(matches!(
+            parse(json!({"type":"set_follow","target":target,"follow":"followed"})),
+            Ok(ReadIntent::SetFollow {
+                follow: Follow::Followed,
+                ..
+            })
+        ));
+        assert!(parse(json!({"type":"set_follow","target":target,"follow":"on"})).is_err());
+        assert!(parse(json!({"type":"set_follow","target":target})).is_err());
+        // The follow is not a state: `set_state` keeps its two values.
+        assert!(parse(json!({"type":"set_state","target":target,"state":"followed"})).is_err());
     }
 }

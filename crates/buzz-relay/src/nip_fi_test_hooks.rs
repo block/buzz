@@ -174,6 +174,11 @@ make_hook!(search_query_hook, before_search_query);
 // flight prevents pairing bookkeeping from being reached.
 make_hook!(audio_auth_verify_hook, before_auth_verify);
 
+// `after_virtual_verify`: fires in HTTP admission after a virtual-issuer event
+// verified and its `verified` trace step was recorded, immediately before the
+// grant and stored-owner recheck. Removing a grant here must still refuse.
+make_hook!(virtual_verify_hook, after_virtual_verify);
+
 // ── Audio B1 hooks ─────────────────────────────────────────────────────────
 // `before_membership_check`: fires between NIP-42 pairing and the membership
 // DB read inside `check_membership_for_admission`. Arms expiry here → proves
