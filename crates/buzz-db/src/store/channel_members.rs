@@ -795,6 +795,29 @@ pub async fn put_first_member(
     put_first_member_with_pending(pool, community_id, channel_id, pubkey, None).await
 }
 
+/// The transaction of a first join. An ordinary join writes one channel and
+/// reads nothing of the roster, so it is admitted for that channel's scope
+/// key alone. A pending default-channel join also reads the member's roster
+/// row (the fence below), which is home state outside the channel, so it
+/// keeps the community-wide scope.
+async fn begin_first_member_transaction(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    pending: Option<Uuid>,
+) -> Result<crate::CommunityTx> {
+    let scope = match pending {
+        Some(_) => crate::WriteScope::Community(community_id),
+        None => crate::WriteScope::Channel(community_id, channel_id),
+    };
+    crate::begin_community_event_write_transaction(
+        pool,
+        scope,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+}
+
 async fn put_first_member_with_pending(
     pool: &PgPool,
     community_id: CommunityId,
@@ -802,15 +825,19 @@ async fn put_first_member_with_pending(
     pubkey: &[u8],
     pending: Option<Uuid>,
 ) -> Result<Option<MemberRecord>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community_id,
-        crate::observability::WriterOperation::EventWrite,
-    )
-    .await?;
+    let mut tx = begin_first_member_transaction(pool, community_id, channel_id, pending).await?;
+    lock_channel_for_member_put(&mut tx, channel_id).await?;
     let admitted_at = if let Some(pending) = pending {
-        // Fence removal/re-admission and completion against an older worker.
-        // Keep this lock through the channel write, on the same connection.
+        // Deliberate cross-scope read: the roster row is home state, and this
+        // fence is what makes a removal or re-admission that commits after the
+        // pass read its token win over this write. Taken after the channel
+        // membership lock, as the governance lock order puts channel locks
+        // before roster rows, and held through the channel write on the same
+        // connection. Removal takes the roster row FOR UPDATE and no channel
+        // lock, so the two cannot wait on each other in a cycle.
+        //
+        // Sharding replaces it with a per-member token on `channel_members`
+        // and a cleanup fan-out from the removal.
         let current = sqlx::query_scalar::<_, DateTime<Utc>>(
             "SELECT created_at FROM relay_members \
              WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending = $3 FOR SHARE",
@@ -828,7 +855,6 @@ async fn put_first_member_with_pending(
     } else {
         None
     };
-    lock_channel_for_member_put(&mut tx, channel_id).await?;
     let history: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
         "SELECT removed_at FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
@@ -3428,6 +3454,31 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    /// An ordinary first join is admitted for its channel's scope key alone; only a
+    /// pending default-channel join, which reads the member's roster row, is
+    /// community-wide. Broadening the ordinary join fails this test.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn first_join_transactions_are_scoped_to_what_they_read() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = Uuid::new_v4();
+        let ordinary = begin_first_member_transaction(&pool, community, channel, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary.scope(),
+            crate::WriteScope::Channel(community, channel)
+        );
+        ordinary.rollback().await.unwrap();
+        let pending =
+            begin_first_member_transaction(&pool, community, channel, Some(Uuid::new_v4()))
+                .await
+                .unwrap();
+        assert_eq!(pending.scope(), crate::WriteScope::Community(community));
+        pending.rollback().await.unwrap();
     }
 
     #[tokio::test]

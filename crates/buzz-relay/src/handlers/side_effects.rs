@@ -3375,16 +3375,31 @@ pub(crate) async fn auto_join_default_channels(
     pubkey_hex: &str,
     gate: Option<&Arc<crate::nip_fi_gate::SessionAdmissionGate>>,
 ) {
-    if let Err(e) = finish_default_channel_joins(tenant, state, pubkey_hex, gate).await {
+    if let Err(e) = finish_default_channel_joins(tenant, state, pubkey_hex, None, gate).await {
         warn!(member = %pubkey_hex, error = %e, "default-channel joins remain pending");
         metrics::counter!("buzz_auto_join_failures_total").increment(1);
     }
 }
 
-async fn finish_default_channel_joins(
+/// One idempotent pass over the default-channel work of a member's current
+/// roster admission: a home read of the admission, then one channel
+/// transaction per channel, then a home step that finishes it. Each channel
+/// transaction re-checks the admission token under a roster fence (see
+/// `put_pending_default_member`), so a removal or re-admission that commits
+/// after the read wins over this pass. It runs from
+/// three triggers (the admitting request, the member's next AUTH, and the
+/// durable `relay_member.default_channels` outbox item), so every step must
+/// tolerate running again and late.
+///
+/// `expected` is the admission token a queued item was made for. The pass
+/// reads the current admission itself and does nothing when its token
+/// differs, so an item that outlived its admission (a removal, then a
+/// re-admission) can never run the new admission's pass.
+pub(crate) async fn finish_default_channel_joins(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     pubkey_hex: &str,
+    expected: Option<uuid::Uuid>,
     gate: Option<&Arc<crate::nip_fi_gate::SessionAdmissionGate>>,
 ) -> anyhow::Result<()> {
     // A socket's AUTH retry runs on every admission, so it reads the replica
@@ -3407,6 +3422,9 @@ async fn finish_default_channel_joins(
     let Some(admission) = pending else {
         return Ok(());
     };
+    if expected.is_some_and(|expected| expected != admission.token) {
+        return Ok(());
+    }
     let pubkey = hex::decode(pubkey_hex)?;
     // Use the persisted original actor even when a retry comes from the member.
     let actor = admission
@@ -3444,9 +3462,7 @@ async fn finish_default_channel_joins(
     let mut failure = None;
     for channel in channels {
         #[cfg(test)]
-        if gate.is_some() {
-            crate::nip_fi_test_hooks::before_auto_join_channel(tenant.community()).await;
-        }
+        crate::nip_fi_test_hooks::before_auto_join_channel(tenant.community()).await;
         let _permit = match gate {
             Some(gate) => match gate.acquire_effect().await {
                 Ok(permit) => Some(permit),
