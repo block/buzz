@@ -555,6 +555,15 @@ pub(crate) async fn nip11_document(
             .get_or_insert_default()
             .push("buzz-groups".to_string());
     }
+    // Group mentions (NOSTR.md, Mentionable groups): mentionable groups are
+    // published and found by `#t:["mentionable"]`, `g` tags are checked,
+    // pushed and read by `#g`. A client offers group mentions only where it
+    // is advertised.
+    if state.config.mentionable_groups {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push("buzz-mentionable-groups".to_string());
+    }
     info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
@@ -613,7 +622,10 @@ pub(crate) async fn nip11_document(
             info.supported_extensions
                 .get_or_insert_default()
                 .push(crate::addressed::EXTENSION.to_string());
-            info.live_mentions = Some(crate::addressed::descriptor(state.config.send_buffer_size));
+            info.live_mentions = Some(crate::addressed::descriptor(
+                state.config.send_buffer_size,
+                state.config.mentionable_groups,
+            ));
         }
         info.read_state_snapshot = Some(serde_json::json!({
             "version": 1,
@@ -904,6 +916,40 @@ mod tests {
                 advertised,
                 push_enabled && mentionable_groups,
                 "push {push_enabled}, groups {mentionable_groups}"
+            );
+        }
+    }
+
+    // Clients offer group mentions only where the relay advertises
+    // `buzz-mentionable-groups`: exactly when `BUZZ_MENTIONABLE_GROUPS` is on.
+    #[tokio::test]
+    async fn buzz_mentionable_groups_is_advertised_only_while_the_switch_is_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for mentionable_groups in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.mentionable_groups = mentionable_groups;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert_eq!(
+                extensions.contains(&serde_json::json!("buzz-mentionable-groups")),
+                mentionable_groups
             );
         }
     }

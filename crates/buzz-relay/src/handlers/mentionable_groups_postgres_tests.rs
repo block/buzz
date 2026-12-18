@@ -638,3 +638,60 @@ async fn kind_39000_publishes_mentionable_only_while_the_switch_is_on() {
     );
     assert!(!discovery(&tags), "{tags:?}");
 }
+
+/// The startup refresh brings a group's kind:39000 in line with the switch
+/// after it changes: off drops the flag, on restores it. A handle spelled
+/// `mentionable` is not the flag. Every group in the database is refreshed,
+/// so this asserts on its own groups only.
+/// Mutation: drop the comparison or the switch from
+/// `reconcile_mentionable_group_flags`, or match the flag by containment →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_startup_refresh_follows_the_switch() {
+    let base = state().await;
+    let (off, on) = (with_switch(&base, false), with_switch(&base, true));
+    let tenant = community(&base, "group-mentionable-refresh").await;
+    let owner = Keys::generate();
+    let group = create_group(&on, &tenant, &owner, "Refresh", &[&["mentionable", "true"]])
+        .await
+        .expect("mentionable group");
+    // Not mentionable, but its handle is the word.
+    let word = create_group(&on, &tenant, &owner, "Word", &[&["handle", "mentionable"]])
+        .await
+        .expect("handle group");
+    let refresh = |state: &Arc<AppState>| {
+        let state = state.clone();
+        async move {
+            crate::handlers::discovery_repair::reconcile_mentionable_group_flags(&state)
+                .await
+                .expect("refresh")
+        }
+    };
+    let snapshot = |id: Uuid| {
+        let on = on.clone();
+        let tenant = tenant.clone();
+        async move { metadata_event_id(&on, &tenant, id).await }
+    };
+    let word_before = snapshot(word).await;
+    assert!(published_mentionable(&on, &tenant, group).await);
+
+    refresh(&off).await;
+    assert!(!published_mentionable(&on, &tenant, group).await);
+    assert_eq!(
+        snapshot(word).await,
+        word_before,
+        "the handle is not the flag"
+    );
+
+    refresh(&on).await;
+    assert!(published_mentionable(&on, &tenant, group).await);
+    let group_after = snapshot(group).await;
+    refresh(&on).await;
+    assert_eq!(snapshot(group).await, group_after, "already in line");
+    assert_eq!(
+        snapshot(word).await,
+        word_before,
+        "the handle is not the flag"
+    );
+}

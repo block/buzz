@@ -10,6 +10,7 @@ use tracing::debug;
 use crate::connection::ConnectionState;
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
+use crate::subscription::ConnId;
 use crate::subscription::{FanoutMatch, SubscriptionScope};
 
 /// Handle a CLOSE command — remove the subscription and send CLOSED acknowledgement.
@@ -464,31 +465,46 @@ pub(crate) async fn close_addressed_subscriptions_before(
     #[cfg(test)]
     test_seam::pause_at(&test_seam::SWEEP_PAUSE).await;
     for (conn_id, sub_id, generation) in listed {
-        let Some(subscriptions) = state.conn_manager.subscriptions_for(conn_id) else {
-            continue;
-        };
-        let mut subs = subscriptions.lock().await;
-        let Some(removed) = state
-            .sub_registry
-            .remove_holder(conn_id, &sub_id, generation)
-        else {
-            continue;
-        };
-        release_scope_topic_keys(state, removed.community_id, &removed.scope).await;
-        if subs.get(&sub_id).is_some_and(|held| !held.claimed) {
-            continue;
-        }
-        subs.remove(&sub_id);
-        // Queued while the lifecycle lock is held, so a same-ID REQ that takes
-        // the ID next cannot have anything of its own ahead of this CLOSED.
-        // If it cannot be queued the connection ends instead, and the client
-        // resubscribes.
-        if !state
-            .conn_manager
-            .send_to(conn_id, RelayMessage::closed(&sub_id, reason))
-        {
-            state.conn_manager.cancel_conn(conn_id);
-        }
+        close_addressed_holder(state, conn_id, &sub_id, generation, reason).await;
+    }
+}
+
+/// Close live mention subscription `sub_id` of `conn_id` with `CLOSED reason`,
+/// only while registration `generation` still holds it: retired under the
+/// connection's lifecycle lock, so a same-ID REQ that took the ID since is
+/// left alone. A holder that a pending same-ID REQ is replacing is only
+/// retired, as for a revoked channel.
+pub(crate) async fn close_addressed_holder(
+    state: &AppState,
+    conn_id: ConnId,
+    sub_id: &str,
+    generation: u64,
+    reason: &str,
+) {
+    let Some(subscriptions) = state.conn_manager.subscriptions_for(conn_id) else {
+        return;
+    };
+    let mut subs = subscriptions.lock().await;
+    let Some(removed) = state
+        .sub_registry
+        .remove_holder(conn_id, sub_id, generation)
+    else {
+        return;
+    };
+    release_scope_topic_keys(state, removed.community_id, &removed.scope).await;
+    if subs.get(sub_id).is_some_and(|held| !held.claimed) {
+        return;
+    }
+    subs.remove(sub_id);
+    // Queued while the lifecycle lock is held, so a same-ID REQ that takes
+    // the ID next cannot have anything of its own ahead of this CLOSED.
+    // If it cannot be queued the connection ends instead, and the client
+    // resubscribes.
+    if !state
+        .conn_manager
+        .send_to(conn_id, RelayMessage::closed(sub_id, reason))
+    {
+        state.conn_manager.cancel_conn(conn_id);
     }
 }
 

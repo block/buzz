@@ -3394,6 +3394,32 @@ impl AppState {
         Ok(open.ids.contains(&channel_id))
     }
 
+    /// The groups the reader is a member of (any role but `writer`, which a
+    /// group never gives), from the cached member half that every REQ's
+    /// channel access already reads: a reconnecting reader's live `#g`
+    /// subscription adds no read of its own, however many groups it names.
+    pub async fn member_groups_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+    ) -> Result<HashSet<Uuid>, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
+        let (member, _) = self
+            .member_channels(
+                (community_id, pubkey.to_vec()),
+                self.db.get_member_channels_read_at(user),
+            )
+            .await?;
+        Ok(member
+            .named_only
+            .iter()
+            .filter(|(_, channel_type)| {
+                buzz_core::channel::ChannelType::Group.as_str() == channel_type
+            })
+            .map(|(id, _)| *id)
+            .collect())
+    }
+
     /// Re-reads `access`'s member half from the database, skipping the cached
     /// entry, and rebuilds its implicit set. The open half is kept. A member
     /// half this request already read itself (a cache miss) is kept as is.

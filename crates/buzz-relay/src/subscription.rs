@@ -248,13 +248,22 @@ struct GlobalSelectorIndexKey {
     selector: GlobalSelector,
 }
 
-/// Addressed index key: the community, a mention kind, and a `#p` recipient.
-/// Independent of the global selector index and its budget.
+/// Addressed index key: the community, a mention kind, and a `#p` recipient
+/// or a `#g` group. Independent of the global selector index and its budget.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AddressedIndexKey {
     community_id: CommunityId,
     kind: Kind,
-    p: String,
+    selector: AddressedSelector,
+}
+
+/// What an addressed filter selects mentions by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AddressedSelector {
+    /// A `#p` recipient.
+    P(String),
+    /// A `#g` group (NOSTR.md, Mentionable groups).
+    G(String),
 }
 
 /// One fan-out index entry a subscription occupies. All slots of one
@@ -334,6 +343,9 @@ pub struct FanoutMatch {
     /// Whether the match went through an addressed scope, which proves nothing
     /// about the channel.
     pub addressed: bool,
+    /// For a match through an addressed `#g` filter, the groups of the event
+    /// it matched by. Delivery requires the reader to still be in one.
+    pub groups: Vec<Uuid>,
     /// Whether the matched subscription is a live mention subscription, by
     /// whichever of its filters matched. Separate from `addressed`: a
     /// channel-less event matches it through its global scope, which says
@@ -368,13 +380,22 @@ impl LiveSubscription {
     }
 
     /// Whether some filter both matches `event` and has its channel in scope
-    /// for `route`; `Some(true)` when one does through an addressed scope.
-    fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<bool> {
-        let mut matched = None;
+    /// for `route`; `Some((true, groups))` when one does through an
+    /// addressed scope, with the event's groups an addressed `#g` filter
+    /// matched by.
+    fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<(bool, Vec<Uuid>)> {
+        let mut matched: Option<(bool, Vec<Uuid>)> = None;
         for (filter, scope) in &self.filters {
             if let Some(addressed) = scope.matches_channel(event.channel_id, route) {
                 if filters_match(std::slice::from_ref(filter), event) {
-                    matched = Some(matched.unwrap_or(false) | addressed);
+                    let entry = matched.get_or_insert((false, Vec::new()));
+                    entry.0 |= addressed;
+                    // A live mention filter's group selection holds only
+                    // while the reader is in the group, whichever scope
+                    // matched (a channel member's too).
+                    if scope.addressed.is_some() {
+                        entry.1.extend(matched_groups(filter, event));
+                    }
                 }
             }
         }
@@ -1123,13 +1144,14 @@ impl SubscriptionRegistry {
                 if subscription.community_id != community_id {
                     return;
                 }
-                if let Some(addressed) = subscription.matches(event, route) {
+                if let Some((addressed, groups)) = subscription.matches(event, route) {
                     let key = (conn_id, sub_id.to_string());
                     if seen.insert(key.clone()) {
                         results.push(FanoutMatch {
                             key,
                             generation: subscription.generation,
                             addressed,
+                            groups,
                             holder_addressed: subscription.is_addressed(),
                         });
                     }
@@ -1343,27 +1365,90 @@ fn extract_global_selector_index_keys<'a>(
 /// a filter over it, so the registry never indexes more.
 pub const MAX_ADDRESSED_P_VALUES: usize = 256;
 
+/// Most `#g` groups one addressed filter may name: the most groups one event
+/// may mention.
+pub const MAX_ADDRESSED_G_VALUES: usize = 32;
+
+/// Whether an addressed filter selecting by `selector` may name `kind`: the
+/// live mention kinds for `#p`, the kinds that mention groups for `#g`.
+fn selector_takes_kind(selector: &AddressedSelector, kind: Kind) -> bool {
+    match selector {
+        AddressedSelector::P(_) => is_addressed_kind(kind),
+        AddressedSelector::G(_) => {
+            crate::handlers::groups::mentions_groups(u32::from(kind.as_u16()))
+        }
+    }
+}
+
+fn g_tag() -> SingleLetterTag {
+    SingleLetterTag::lowercase(Alphabet::G)
+}
+
+/// The groups among `event`'s `g` tags that `filter`'s `#g` names, read as
+/// `filters_match` reads tags.
+fn matched_groups(filter: &Filter, event: &StoredEvent) -> Vec<Uuid> {
+    if filter.generic_tags.contains_key(&p_tag()) {
+        // A `#p` filter's `#g` is an ordinary constraint, not a selection.
+        return Vec::new();
+    }
+    let Some(wanted) = filter.generic_tags.get(&g_tag()) else {
+        return Vec::new();
+    };
+    let mut groups = Vec::new();
+    for tag in event.event.tags.iter() {
+        if tag.kind().to_string() != "g" {
+            continue;
+        }
+        if let Some(value) = tag.content().filter(|value| wanted.contains(*value)) {
+            if let Ok(id) = Uuid::parse_str(value) {
+                if !groups.contains(&id) {
+                    groups.push(id);
+                }
+            }
+        }
+    }
+    groups
+}
+
 /// Addressed index keys for `filter`: each addressed kind it names, crossed
 /// with each `#p` recipient. A kind outside [`ADDRESSED_KINDS`] adds none.
 fn addressed_index_keys(
     community_id: CommunityId,
     filter: &Filter,
 ) -> impl Iterator<Item = IndexSlot> + '_ {
+    // A filter selects by `#p`, or by `#g` when it has no `#p` (see
+    // `crate::addressed::selects_groups`); each on the kinds it may name.
     let recipients = filter.generic_tags.get(&p_tag());
+    let selectors: Vec<AddressedSelector> = match recipients {
+        Some(recipients) => recipients
+            .iter()
+            .map(|p| AddressedSelector::P(p.clone()))
+            .collect(),
+        None => filter
+            .generic_tags
+            .get(&g_tag())
+            .into_iter()
+            .flatten()
+            .map(|g| AddressedSelector::G(g.clone()))
+            .collect(),
+    };
     filter
         .kinds
         .iter()
         .flatten()
         .copied()
-        .filter(|&kind| is_addressed_kind(kind))
         .flat_map(move |kind| {
-            recipients.into_iter().flatten().map(move |p| {
-                IndexSlot::Addressed(AddressedIndexKey {
-                    community_id,
-                    kind,
-                    p: p.clone(),
+            selectors
+                .clone()
+                .into_iter()
+                .filter(move |selector| selector_takes_kind(selector, kind))
+                .map(move |selector| {
+                    IndexSlot::Addressed(AddressedIndexKey {
+                        community_id,
+                        kind,
+                        selector,
+                    })
                 })
-            })
         })
 }
 
@@ -1371,24 +1456,22 @@ fn addressed_index_keys(
 /// each distinct `p` tag. Empty for a kind addressed filters cannot name.
 fn addressed_event_keys(community_id: CommunityId, event: &StoredEvent) -> Vec<AddressedIndexKey> {
     let kind = event.event.kind;
-    if !is_addressed_kind(kind) {
-        return Vec::new();
-    }
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
-    // Must read `p` tags exactly as `buzz_core::filter::filters_match` does.
+    // Must read `p` and `g` tags exactly as `buzz_core::filter::filters_match`
+    // does.
     for tag in event.event.tags.iter() {
-        if tag.kind().to_string() != "p" {
-            continue;
-        }
-        if let Some(value) = tag.content() {
-            if seen.insert(value.to_string()) {
-                keys.push(AddressedIndexKey {
-                    community_id,
-                    kind,
-                    p: value.to_string(),
-                });
-            }
+        let selector = match (tag.kind().to_string().as_str(), tag.content()) {
+            ("p", Some(value)) => AddressedSelector::P(value.to_string()),
+            ("g", Some(value)) => AddressedSelector::G(value.to_string()),
+            _ => continue,
+        };
+        if selector_takes_kind(&selector, kind) && seen.insert(selector.clone()) {
+            keys.push(AddressedIndexKey {
+                community_id,
+                kind,
+                selector,
+            });
         }
     }
     keys
@@ -3614,6 +3697,7 @@ mod tests {
                 key: (conn, "m".to_string()),
                 generation: 0,
                 addressed: false,
+                groups: Vec::new(),
                 holder_addressed: true,
             }],
             "a channel-less mention is delivered as a plain global match"

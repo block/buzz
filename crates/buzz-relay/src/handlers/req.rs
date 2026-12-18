@@ -125,9 +125,46 @@ pub async fn handle_admitted_req(
     // match on the filter without its opt-in marker, which events do not carry.
     let (filters, addressed) = if crate::addressed::any_marker(&filters) {
         let refusal = if state.config.live_mentions_enabled {
-            crate::addressed::parse_req(&filters)
+            crate::addressed::parse_req(&filters, state.config.mentionable_groups)
         } else {
             Err(crate::addressed::NOT_ENABLED.to_string())
+        };
+        // A `#g` live mention filter reads mentions of groups the reader is
+        // in, and only those: refuse rather than narrow.
+        let refusal = match refusal {
+            Ok(filter) => {
+                let mut not_in = None;
+                let groups =
+                    if crate::addressed::selects_groups(&filter, state.config.mentionable_groups) {
+                        crate::addressed::group_ids(&filter)
+                    } else {
+                        Vec::new()
+                    };
+                if !groups.is_empty() {
+                    // The reader must be in every group the filter names
+                    // (see `groups::reader_groups_among`).
+                    match super::groups::reader_groups_among(
+                        &state,
+                        conn.tenant.community(),
+                        &pubkey_bytes,
+                        &groups,
+                    )
+                    .await
+                    {
+                        Ok(mine) if groups.iter().all(|group| mine.contains(group)) => {}
+                        Ok(_) => not_in = Some(crate::addressed::NOT_IN_GROUP.to_string()),
+                        Err(e) => {
+                            warn!(conn_id = %conn_id, error_kind = %e.kind(), "live mention group check failed");
+                            not_in = Some(DATABASE_ERROR_CLOSED.to_string());
+                        }
+                    }
+                }
+                match not_in {
+                    Some(reason) => Err(reason),
+                    None => Ok(filter),
+                }
+            }
+            Err(reason) => Err(reason),
         };
         match refusal {
             Ok(filter) => (
@@ -1653,12 +1690,18 @@ fn filter_to_query_params(
 
     let mut tag_values = group_state_tag_values(filter);
     tag_values.extend(profile_tag_values(filter));
+    tag_values.extend(group_mention_tag_values(filter, &tag_values));
     // NIP-CL: a membership notice's `#t` is its channel type. SQL keeps only
     // the types this filter may see; a filter without `#t` sees legacy types.
     let notice_channel_types = buzz_core::filter::notice_channel_types(filter);
     // NIP-CW: a filter with `#p` is never a plain thread-reply read. Only a
     // single value reaches SQL as `p_tag_hex`, so mark every `#p` filter here.
-    let exact_match = filter.generic_tags.contains_key(&p_tag);
+    // A `#g` read is exact too: the thread-reply projection would read only
+    // indexed replies and miss a matching event (NOSTR.md, Mentionable groups).
+    let exact_match = filter.generic_tags.contains_key(&p_tag)
+        || filter
+            .generic_tags
+            .contains_key(&nostr::SingleLetterTag::lowercase(nostr::Alphabet::G));
 
     EventQuery {
         notice_channel_types,
@@ -1680,6 +1723,28 @@ fn filter_to_query_params(
         tag_values,
         ..EventQuery::for_community(community)
     }
+}
+
+/// `#g` (mentioned groups, NOSTR.md) values to match in SQL before `LIMIT`
+/// on any filter, unless an earlier rule in `already` matches them. Without
+/// this a page of the newest events is read first and `#g` runs after it,
+/// so `{kinds:[9], #g:[<group>], limit:n}` can return fewer than `n`
+/// matches, or none, while older ones exist. The match is exact NIP-01 tag
+/// matching; the caller's post-filter still runs on each event.
+fn group_mention_tag_values(
+    filter: &Filter,
+    already: &[(String, Vec<String>)],
+) -> Option<(String, Vec<String>)> {
+    let values = filter
+        .generic_tags
+        .get(&nostr::SingleLetterTag::lowercase(nostr::Alphabet::G))?;
+    if values.is_empty() || already.iter().any(|(key, _)| key == "g") {
+        return None;
+    }
+    Some((
+        "g".to_owned(),
+        values.iter().map(|v| v.to_string()).collect(),
+    ))
 }
 
 /// `#t` (channel type and labels) and `#P` (creator) values to match in SQL
@@ -2582,6 +2647,33 @@ mod tests {
         community: buzz_core::CommunityId,
     ) -> EventQuery {
         filter_to_query_params(filter, channel_id, community, &test_relay())
+    }
+
+    /// A `#g` read matches its groups in SQL before `LIMIT` and is exact, so
+    /// neither a newer non-match nor the thread-reply projection (with a
+    /// single `#e`) can hide a match; a filter without `#g` keeps both.
+    /// Mutation: drop `group_mention_tag_values` or the `#g` exact flag → RED.
+    #[test]
+    fn group_reads_match_in_sql_and_exactly() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let group = uuid::Uuid::new_v4().to_string();
+        let channel = uuid::Uuid::new_v4();
+        let with_g: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9], "#g": [group], "#e": ["a".repeat(64)], "#h": [channel.to_string()],
+        }))
+        .unwrap();
+        let q = query_params(&with_g, Some(channel), community);
+        assert!(q.exact_match);
+        assert!(q
+            .tag_values
+            .contains(&("g".to_string(), vec![group.clone()])));
+        let without: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9], "#e": ["a".repeat(64)], "#h": [channel.to_string()],
+        }))
+        .unwrap();
+        let q = query_params(&without, Some(channel), community);
+        assert!(!q.exact_match);
+        assert!(!q.tag_values.iter().any(|(key, _)| key == "g"));
     }
 
     /// Each channel pin on a history query maps to the scope that names it.

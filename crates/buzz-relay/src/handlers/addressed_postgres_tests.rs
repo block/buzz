@@ -59,7 +59,7 @@ async fn start_redis_delivery(f: &Fixture) {
 }
 
 /// One frame the relay sent a test connection.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Frame {
     Event { sub: String, id: String },
     Eose,
@@ -1301,4 +1301,257 @@ async fn nip11_advertises_live_mentions_only_when_enabled() {
         );
         assert_eq!(json.get("live_mentions").is_some(), enabled);
     }
+}
+
+/// A relay that serves live mentions with group mentions `on` or off.
+async fn relay_with_groups(on: bool) -> Fixture {
+    let f = relay(None).await;
+    let mut state = (*f.state).clone();
+    Arc::make_mut(&mut state.config).mentionable_groups = on;
+    Fixture {
+        state: Arc::new(state),
+        ..f
+    }
+}
+
+/// `#g` live mentions at parity with `#p` (NOSTR.md, Mentionable groups): a
+/// group member who is not in a listed channel gets a group mention from
+/// it, live and in history; a REQ naming a group the reader is not in is
+/// refused; a member removed from the group stops receiving; and with group
+/// mentions off a `#g` filter is refused as before.
+///
+/// Mutation: drop the membership refusal from `handle_req`, the `g` keys
+/// from `addressed_event_keys`, the group check from
+/// `gate_addressed_recipients`, the database confirmation of a group the
+/// cached member set lacks, or the close of a removed member's subscription
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn group_mentions_reach_current_members_live_and_in_history() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = Uuid::new_v4();
+    publish(
+        &f,
+        &alice,
+        9007,
+        "",
+        &[
+            &["h", &team.to_string()],
+            &["name", &format!("team-{}", team.simple())],
+            &["channel_type", "group"],
+            &["mentionable", "true"],
+            &["p", &bob.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let team_id = team.to_string();
+    let group_mentions = json!({"kinds": [9], "#g": [team_id], "#t": [crate::addressed::MARKER]});
+    let post = |text: &'static str| {
+        let (f, alice, h, g) = (&f, &alice, channel.to_string(), team_id.clone());
+        async move { publish(f, alice, 9, text, &[&["h", &h], &["g", &g]]).await }
+    };
+
+    let earlier = post("before the REQ").await;
+    let mut live = Reader::connect(&f, &bob, None);
+    let opened = live.req(&f, "g", vec![group_mentions.clone()]).await;
+    assert_eq!(ids(&opened), vec![earlier.clone()], "history");
+    assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+    let later = post("after the REQ").await;
+    assert_eq!(live.next_event().await, ("g".to_owned(), later.clone()));
+
+    let mut outsider = Reader::connect(&f, &carol, None);
+    let refused = outsider.req(&f, "g", vec![group_mentions.clone()]).await;
+    assert!(
+        matches!(refused.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::NOT_IN_GROUP),
+        "{refused:?}"
+    );
+    // The refusal cached carol's groups. Added on another pod (written here
+    // with no invalidation), she is confirmed against the database rather
+    // than refused from that stale cache.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'member'::member_role)",
+    )
+    .bind(f.tenant.community().as_uuid())
+    .bind(team)
+    .bind(carol.public_key().to_bytes().to_vec())
+    .execute(f.state.db.pool())
+    .await
+    .expect("add carol behind the cache");
+    let joined = outsider.req(&f, "j", vec![group_mentions.clone()]).await;
+    assert!(matches!(joined.last(), Some(Frame::Eose)), "{joined:?}");
+    // Live delivery gates on the same cached set, so it reaches her too.
+    let welcome = post("after carol joined").await;
+    assert_eq!(
+        outsider.next_event().await,
+        ("j".to_owned(), welcome.clone())
+    );
+    assert_eq!(live.next_event().await, ("g".to_owned(), welcome.clone()));
+    // A channel id is not a group, even for a member of the channel: its
+    // creator is refused.
+    let stream =
+        json!({"kinds": [9], "#g": [channel.to_string()], "#t": [crate::addressed::MARKER]});
+    let mut creator = Reader::connect(&f, &alice, None);
+    let refused = creator.req(&f, "s", vec![stream]).await;
+    assert!(
+        matches!(refused.last(), Some(Frame::Closed { reason }) if reason == crate::addressed::NOT_IN_GROUP),
+        "{refused:?}"
+    );
+
+    // History matches `#g` before its limit: the one group mention behind a
+    // newer message that mentions nobody is still the page.
+    // (The two group mentions may share a second, so either may be newest.)
+    let unrelated = publish(&f, &alice, 9, "unrelated", &[&["h", &channel.to_string()]]).await;
+    let mut pager = Reader::connect(&f, &bob, None);
+    let mut one = group_mentions.clone();
+    one["limit"] = json!(1);
+    let page = ids(&pager.req(&f, "p", vec![one]).await);
+    assert_eq!(page.len(), 1, "{page:?}");
+    assert!(
+        page[0] == later || page[0] == earlier || page[0] == welcome,
+        "{page:?}"
+    );
+    assert_ne!(page[0], unrelated);
+
+    publish(
+        &f,
+        &alice,
+        9001,
+        "",
+        &[&["h", &team_id], &["p", &bob.public_key().to_hex()]],
+    )
+    .await;
+    let after = post("after removal").await;
+    // The removed member gets nothing more, and the next mention of the
+    // group closes the subscription, as its REQ would now be refused.
+    assert_eq!(
+        live.next_frame(Duration::from_secs(5)).await,
+        Some(Frame::Closed {
+            reason: crate::addressed::NOT_IN_GROUP.to_owned()
+        }),
+        "closed, not delivered: {after}"
+    );
+    assert_eq!(live.next_frame(Duration::from_secs(1)).await, None);
+
+    let off = relay_with_groups(false).await;
+    let mut reader = Reader::connect(&off, &bob, None);
+    let closed = reader.req(&off, "g", vec![group_mentions]).await;
+    assert!(
+        matches!(closed.last(), Some(Frame::Closed { reason }) if reason.contains("requires #p")),
+        "{closed:?}"
+    );
+}
+
+/// Membership alone authorizes a `#g` read: once a group stops being
+/// mentionable, its members still subscribe and read the mentions sent while
+/// it was. `mentionable` gates only new sends.
+/// Mutation: require the group to be mentionable at admission → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_member_reads_mentions_of_a_group_no_longer_mentionable() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = Uuid::new_v4();
+    publish(
+        &f,
+        &alice,
+        9007,
+        "",
+        &[
+            &["h", &team.to_string()],
+            &["name", &format!("team-{}", team.simple())],
+            &["channel_type", "group"],
+            &["mentionable", "true"],
+            &["p", &bob.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let (h, g) = (channel.to_string(), team.to_string());
+    let earlier = publish(
+        &f,
+        &alice,
+        9,
+        "while mentionable",
+        &[&["h", &h], &["g", &g]],
+    )
+    .await;
+    publish(
+        &f,
+        &alice,
+        9002,
+        "",
+        &[&["h", &g], &["mentionable", "false"]],
+    )
+    .await;
+    let mut reader = Reader::connect(&f, &bob, None);
+    let opened = reader
+        .req(
+            &f,
+            "g",
+            vec![json!({"kinds": [9], "#g": [g], "#t": [crate::addressed::MARKER]})],
+        )
+        .await;
+    assert_eq!(ids(&opened), vec![earlier], "{opened:?}");
+    assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+}
+
+/// A reader who is in the channel as well as the group stops receiving the
+/// group's mentions through a `#g` live mention subscription once removed
+/// from the group: the group selection holds only while they are in it,
+/// whichever scope matched.
+/// Mutation: collect the matched groups only for addressed scopes → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_channel_member_removed_from_the_group_stops_receiving_its_mentions() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = private_channel(&f, &alice).await;
+    add_member(&f, &alice, channel, &bob).await;
+    let team = Uuid::new_v4();
+    publish(
+        &f,
+        &alice,
+        9007,
+        "",
+        &[
+            &["h", &team.to_string()],
+            &["name", &format!("team-{}", team.simple())],
+            &["channel_type", "group"],
+            &["mentionable", "true"],
+            &["p", &bob.public_key().to_hex()],
+        ],
+    )
+    .await;
+    let (h, g) = (channel.to_string(), team.to_string());
+    let mut live = Reader::connect(&f, &bob, None);
+    live.req(
+        &f,
+        "g",
+        vec![json!({"kinds": [9], "#g": [g], "#t": [crate::addressed::MARKER]})],
+    )
+    .await;
+    let before = publish(&f, &alice, 9, "while in", &[&["h", &h], &["g", &g]]).await;
+    assert_eq!(live.next_event().await, ("g".to_owned(), before));
+    publish(
+        &f,
+        &alice,
+        9001,
+        "",
+        &[&["h", &g], &["p", &bob.public_key().to_hex()]],
+    )
+    .await;
+    let after = publish(&f, &alice, 9, "after removal", &[&["h", &h], &["g", &g]]).await;
+    assert_eq!(
+        live.next_frame(Duration::from_secs(5)).await,
+        Some(Frame::Closed {
+            reason: crate::addressed::NOT_IN_GROUP.to_owned()
+        }),
+        "closed, not delivered: {after}"
+    );
 }
