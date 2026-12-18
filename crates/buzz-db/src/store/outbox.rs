@@ -46,6 +46,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::observability::WriterOperation;
+use crate::store::backfill::BackfillTx;
 use crate::{CommunityTx, DbError, Result, Scope, WriteScope, HOME_CHANNEL_ID};
 
 /// Longest `kind`, in characters. The table checks the same bound.
@@ -468,6 +469,29 @@ pub async fn enqueue_in_transaction(
             tx.scope()
         )));
     }
+    insert_item(tx.conn(), community, item).await
+}
+
+/// [`enqueue_in_transaction`] for a batch of a backfill, which has no
+/// [`CommunityTx`]. The batch must have admitted `community` with
+/// [`BackfillTx::admit_community`] in the same transaction and found it
+/// active: that takes the same shared deletion lock a writer's admission
+/// takes. Any channel is allowed, because a backfill batch reads rows across
+/// channels.
+pub(crate) async fn enqueue_in_backfill(
+    tx: &mut BackfillTx,
+    community: CommunityId,
+    item: &NewOutboxItem<'_>,
+) -> Result<bool> {
+    validate(item)?;
+    insert_item(tx.conn(), community, item).await
+}
+
+async fn insert_item(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    item: &NewOutboxItem<'_>,
+) -> Result<bool> {
     let inserted = sqlx::query(
         "INSERT INTO outbox \
          (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
@@ -484,7 +508,7 @@ pub async fn enqueue_in_transaction(
     .bind(item.max_attempts)
     .bind(interval(item.run_after))
     .bind(item.expires_after.map(interval))
-    .execute(tx.conn())
+    .execute(conn)
     .await?
     .rows_affected();
     Ok(inserted == 1)
