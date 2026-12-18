@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-use crate::{observability, Db, DbError, Result, Scope};
+use crate::{observability, Db, DbError, GatePermit, Result, Scope};
 
 /// Maximum number of events in a complete snapshot; overflow is an error.
 pub const MAX_SNAPSHOT_EVENTS: usize = 4096;
@@ -112,6 +112,7 @@ where
 }
 
 async fn build_read_state_snapshot_offloaded<I>(
+    permit: GatePermit,
     community: CommunityId,
     author: nostr::PublicKey,
     expected_count: usize,
@@ -121,6 +122,8 @@ where
     I: IntoIterator<Item = Result<Option<nostr::Event>>> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
+        // Dropping the awaiting request detaches the job, including any buffered rows.
+        let _permit = permit;
         build_read_state_snapshot_from_events(community, author, expected_count, decoded_events)
     })
     .await
@@ -144,9 +147,18 @@ impl Db {
     /// the author's kind:30078 events in every channel and in Home.
     pub async fn read_state_snapshot(&self, scope: Scope) -> Result<ReadStateSnapshot> {
         let (community, author) = scope.user_key()?;
-        let mut conn = observability::acquire_writer(
+        // Bound buffered rows before checkout. Admission spends the same budget as checkout.
+        let wait = self.acquire_timeout();
+        let deadline = tokio::time::Instant::now() + wait;
+        let permit = self
+            .read_state_snapshots
+            .admit(wait)
+            .await
+            .ok_or(sqlx::Error::PoolTimedOut)?;
+        let mut conn = observability::acquire_writer_until(
             &self.pool,
             observability::WriterOperation::SubscriptionHistory,
+            deadline,
         )
         .await?;
         // Select only bounded metadata first. A left join retains the budget
@@ -202,6 +214,7 @@ impl Db {
         }
         let expected_count = count as usize;
         build_read_state_snapshot_offloaded(
+            permit,
             community,
             author,
             expected_count,
@@ -543,80 +556,105 @@ mod unit_tests {
             panic!("simulated blocking worker panic")
         });
 
-        let err = build_read_state_snapshot_offloaded(community, keys.public_key(), 1, panicking)
-            .await
-            .expect_err("panicking blocking task must return an error");
+        let gate = crate::ConcurrencyGate::new(1);
+        let permit = gate.admit(Duration::ZERO).await.unwrap();
+        let err =
+            build_read_state_snapshot_offloaded(permit, community, keys.public_key(), 1, panicking)
+                .await
+                .expect_err("panicking blocking task must return an error");
 
+        assert_eq!(gate.available(), 1);
         assert!(
             matches!(err, DbError::TaskFailed(_)),
             "JoinError must map to DbError::TaskFailed, not DbError::InvalidData: {err:?}"
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn snapshot_build_offloaded_does_not_stall_tokio_worker() {
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_admission_precedes_checkout_across_clones() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let scope = Scope::User(
+            CommunityId::from_uuid(uuid::Uuid::new_v4()),
+            Keys::generate().public_key(),
+        );
+        let permit = db.read_state_snapshots.admit(Duration::ZERO).await.unwrap();
+        let err = db
+            .clone()
+            .read_state_snapshot(scope.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err.driver(), Some(sqlx::Error::PoolTimedOut)));
+
+        drop(permit);
+        let err = db.read_state_snapshot(scope).await.unwrap_err();
+        assert!(matches!(err.driver(), Some(sqlx::Error::PoolClosed)));
+        assert_eq!(db.read_state_snapshots.available(), 1);
+    }
+
+    #[test]
+    fn cancelled_snapshot_keeps_permit_until_queued_job_finishes() {
+        use futures_util::FutureExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = crate::ConcurrencyGate::new(1);
+        runtime.block_on(async {
+            let permit = gate.admit(Duration::ZERO).await.unwrap();
+            let worker_gate = gate.clone();
+            // Occupy the only blocking thread while submitting and dropping the request.
+            tokio::task::spawn_blocking(move || {
+                let request = build_read_state_snapshot_offloaded(
+                    permit,
+                    CommunityId::from_uuid(uuid::Uuid::new_v4()),
+                    Keys::generate().public_key(),
+                    0,
+                    std::iter::empty(),
+                );
+                assert!(request.now_or_never().is_none());
+                assert_eq!(worker_gate.available(), 0);
+            })
+            .await
+            .unwrap();
+        });
+        drop(runtime); // Wait for detached blocking work to finish.
+        assert_eq!(gate.available(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_build_runs_off_worker_with_permit() {
         let keys = Keys::generate();
         let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
-        let events: Vec<Event> = (0..64)
-            .map(|i| {
-                EventBuilder::new(Kind::Custom(30078), format!(r#"{{"c":"ch-{i}","ts":{i}}}"#))
-                    .tags([Tag::identifier(format!("read-state:{i}"))])
-                    .custom_created_at(Timestamp::from(1_789_090_000 + i as u64))
-                    .sign_with_keys(&keys)
-                    .unwrap()
-            })
-            .collect();
-
-        let author = keys.public_key();
-        let expected_len = events.len();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_flag = done.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let probe = tokio::spawn(async move {
-            let _ = ready_tx.send(());
-            let mut max_gap = Duration::ZERO;
-            let mut ticks = 0usize;
-            let mut last = Instant::now();
-            while !done_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                let now = Instant::now();
-                let gap = now.duration_since(last);
-                if gap > max_gap {
-                    max_gap = gap;
-                }
-                ticks += 1;
-                last = now;
-            }
-            (ticks, max_gap)
+        let event = EventBuilder::new(Kind::Custom(30078), "snapshot")
+            .tags([Tag::identifier("read-state:test")])
+            .sign_with_keys(&keys)
+            .unwrap();
+        let expected = event.clone();
+        let caller = std::thread::current().id();
+        let gate = crate::ConcurrencyGate::new(1);
+        let permit = gate.admit(Duration::ZERO).await.unwrap();
+        let worker_gate = gate.clone();
+        let events = std::iter::once_with(move || {
+            assert_ne!(std::thread::current().id(), caller);
+            assert_eq!(worker_gate.available(), 0);
+            Ok(Some(event))
         });
-        ready_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(2)).await;
-
-        let snap = tokio::spawn(async move {
-            build_read_state_snapshot_offloaded(
-                community,
-                author,
-                expected_len,
-                events.into_iter().enumerate().map(|(idx, e)| {
-                    if idx == 0 {
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    Ok(Some(e))
-                }),
-            )
-            .await
-        })
-        .await
-        .unwrap()
-        .unwrap();
-
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (ticks, max_gap) = probe.await.unwrap();
-        assert_eq!(snap.events.len(), expected_len);
-        assert!(ticks > 0, "probe task never ran during snapshot build");
-        assert!(
-            max_gap < Duration::from_millis(100),
-            "Tokio worker stalled for {max_gap:?}"
+        let snapshot =
+            build_read_state_snapshot_offloaded(permit, community, keys.public_key(), 1, events)
+                .await
+                .unwrap();
+        assert_eq!(gate.available(), 1);
+        assert_eq!(snapshot.events.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Event>(snapshot.events[0].get()).unwrap(),
+            expected
         );
     }
 
@@ -692,9 +730,14 @@ mod unit_tests {
         });
         tokio::time::sleep(Duration::from_millis(5)).await;
 
+        let permit = crate::ConcurrencyGate::new(1)
+            .admit(Duration::ZERO)
+            .await
+            .unwrap();
         let (after_snap, after_wall) = tokio::spawn(async move {
             let start = Instant::now();
             let snap = build_read_state_snapshot_offloaded(
+                permit,
                 community,
                 author,
                 events.len(),
