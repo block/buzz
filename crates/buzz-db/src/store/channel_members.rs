@@ -2216,6 +2216,33 @@ pub async fn listed_channels_among(
         .await?)
 }
 
+/// The channels in `channel_ids` that a message may mention with a `g` tag:
+/// groups with `mentionable` on that are neither archived nor deleted. It
+/// does not read the relay's `mentionable_groups` switch; the caller does.
+pub async fn mentionable_groups_among(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    if channel_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) \
+         AND channel_type = 'group' AND mentionable \
+         AND archived_at IS NULL AND deleted_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_ids)
+    .fetch_all(&mut *connection)
+    .await?)
+}
+
 /// A large channel whose canonical active-member count may need its legacy
 /// discovery snapshot repaired.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2340,7 +2367,7 @@ async fn get_channel_tx(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -2440,7 +2467,7 @@ pub async fn get_accessible_channels(
                c.topic, c.topic_set_by, c.topic_set_at,
                c.purpose, c.purpose_set_by, c.purpose_set_at,
                c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.auto_join,
-               c.admin_adds,
+               c.admin_adds, c.mentionable, c.handle,
                (cm.channel_id IS NOT NULL) AS is_member
         FROM channels c
         LEFT JOIN channel_members cm
@@ -3258,6 +3285,17 @@ impl Db {
     pub async fn listed_channels_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         listed_channels_among(&self.pool, community_id, channel_ids).await
+    }
+
+    /// The channels in `channel_ids` that a message may mention with a `g`
+    /// tag: unarchived, undeleted groups with `mentionable` on. The caller
+    /// checks the relay's `mentionable_groups` switch.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "mentionable_groups_among", system = "postgresql")]
+    pub async fn mentionable_groups_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        mentionable_groups_among(&self.pool, community_id, channel_ids).await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.

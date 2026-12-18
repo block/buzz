@@ -308,6 +308,7 @@ async fn verify_schema(pool: &sqlx::PgPool) {
         include_str!("../../../schema/tables/public/webhook_gateway_integration_secrets.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_applied_operations.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_deliveries.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_delivery_quotas.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_messages.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_message_groups.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_user_proofs.sql"),

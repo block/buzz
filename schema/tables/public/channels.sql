@@ -44,6 +44,10 @@ CREATE TABLE channels (
     auto_join       BOOLEAN NOT NULL DEFAULT false,
     -- Only owners and admins may add people; nobody may join on their own.
     admin_adds      BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Groups only: whether a message may mention the group with a `g` tag,
+    -- and the lowercase `[a-z0-9-]` handle people type after `@`.
+    mentionable     BOOLEAN NOT NULL DEFAULT FALSE,
+    handle          VARCHAR(64),
     -- Last access gain (opened, listed, or TTL cleared). Artifact sync replays
     -- the channel's current artifacts to readers after it moves.
     artifact_access_modified_at TIMESTAMPTZ NOT NULL DEFAULT 'epoch',
@@ -89,6 +93,12 @@ CREATE UNIQUE INDEX idx_channels_listed_name ON channels (community_id, lower(na
 -- GroupNameTaken (GROUP_NAME_INDEX in crates/buzz-db/src/store/channel.rs).
 CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(name))
     WHERE channel_type = 'group' AND deleted_at IS NULL;
+-- Two groups in a community never share a handle; an archived group keeps
+-- its handle. Handles are stored lowercase. Created by migration
+-- 20261215152500; the relay maps a refused write to GroupHandleTaken
+-- (GROUP_HANDLE_INDEX in crates/buzz-db/src/store/channel.rs).
+CREATE UNIQUE INDEX idx_channels_group_handle ON channels (community_id, handle)
+    WHERE channel_type = 'group' AND handle IS NOT NULL AND deleted_at IS NULL;
 -- Effective default channels (open, unarchived, flagged streams without
 -- admin_adds), read on every AUTH to a community that does not require relay
 -- membership. Partial, so it holds only flagged rows. Created by migration

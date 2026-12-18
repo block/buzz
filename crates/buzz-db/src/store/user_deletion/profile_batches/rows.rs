@@ -65,6 +65,51 @@ pub(super) const CHILDREN: &[Table] = &[
     Table { name:"operator_listener_outbox", key:"jsonb_build_object('id',t.id)", identity:"id=($2->>'id')::uuid", selector:"t.event_id=ANY($3::bytea[])" },
 ];
 
+/// For each `CHILDREN` table, the event ids a row depends on.
+pub(super) const CHILD_SOURCES: &[&str] = &[
+    "ARRAY[t.event_id]",
+    "array_remove(ARRAY[t.event_id, t.reaction_event_id], NULL)",
+    "ARRAY[t.event_id]",
+    "ARRAY[t.event_id]",
+    "ARRAY[t.event_id]",
+];
+
+/// Like [`collect`], but returns each row with the event ids it depends on
+/// instead of adding it to the plan.
+pub(super) async fn collect_sourced(
+    conn: &mut PgConnection,
+    plan: &Plan,
+    table: &'static Table,
+    sources: &'static str,
+    ids: &[Vec<u8>],
+    max: u32,
+) -> Result<Vec<(Operation, Vec<Vec<u8>>)>> {
+    // scope-lint: manual: table names and sources are fixed consts; template has WHERE community_id = $1
+    let sql = format!("SELECT {} AS key, encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') AS fingerprint, {} AS sources FROM {} t \
+        WHERE community_id=$1 AND ({}) AND cardinality($2::bytea[])>=0 AND cardinality($3::bytea[])>=0 \
+        ORDER BY {} LIMIT $4", table.key, sources, table.name, table.selector, table.key);
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(plan.scope.community)
+        .bind(&plan.scope.bytes)
+        .bind(ids)
+        .bind((i64::from(max).saturating_sub(plan.ops.len() as i64) + 1).min(65_537))
+        .fetch_all(conn)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                Operation {
+                    table,
+                    key: row.try_get("key")?,
+                    fingerprint: row.try_get("fingerprint")?,
+                    snapshot: None,
+                },
+                row.try_get("sources")?,
+            ))
+        })
+        .collect()
+}
+
 pub(super) async fn collect(
     conn: &mut PgConnection,
     plan: &mut Plan,
