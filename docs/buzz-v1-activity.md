@@ -20,9 +20,10 @@ Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
 NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
-[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served, and
-[`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
-it on ([Rollout](#read-state-signal-rollout)). Version 1
+[`buzz-v1-thread-follow`](#thread-follows) and
+[`buzz-v1-community-agents`](community-agent-directory.md), wherever `/buzz/v1`
+is served, and [`buzz-v1-read-state-signal`](#read-state-signal), once the
+operator has turned it on ([Rollout](#read-state-signal-rollout)). Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
 finds a version other than 2 shows no read state. Use the requesting origin
 plus this relative prefix. Discovery is a configured

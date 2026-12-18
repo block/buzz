@@ -1,5 +1,6 @@
 //! Private accessory API. Conversation authority remains signed Nostr events.
 
+mod agents;
 mod auth;
 mod handlers;
 mod signal;
@@ -28,12 +29,18 @@ pub const VERSION: u32 = 2;
 /// `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set.
 pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 
+/// The `supported_extensions` name of the owner-linked agent directory, an
+/// addition to version 2 (`docs/community-agent-directory.md`). Discovery lists
+/// it wherever `buzz_v1` is served, since the route is mounted with it.
+pub const COMMUNITY_AGENTS_EXTENSION: &str = "buzz-v1-community-agents";
+
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/me/activity", get(handlers::activity))
         .route("/me/mentions", get(handlers::mentions))
         .route("/me/read-state", post(handlers::write))
+        .route("/community/agents", get(agents::list))
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })
         .with_state(state)
 }
