@@ -53,11 +53,26 @@ pub(super) async fn lookup(
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     tokio::time::timeout_at(deadline, async {
-        let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
+        let principal = auth::authorize_with_deadline(
+            &state,
+            &slot,
+            &headers,
+            &uri,
+            "POST",
+            Some(&body),
+            Some(deadline),
+        )
+        .await?;
         let request: Candidates = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
         let ids = request.ids()?;
         let scope = Scope::User(principal.tenant.community(), principal.actor);
-        if !crate::push_runtime::push_reader_admitted(&state, scope.clone())
+        if !state
+            .db
+            .push_preview_admitted(
+                scope.clone(),
+                crate::push_runtime::push_admission(&state),
+                deadline,
+            )
             .await
             .map_err(|_| Error::unavailable())?
         {

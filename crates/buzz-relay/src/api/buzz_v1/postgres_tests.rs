@@ -1902,6 +1902,43 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
     );
     assert_eq!(lookup(&room.other, body("phone")).await, empty);
     assert_eq!(lookup(&room.actor, body("other")).await, empty);
+    // Force expiry between the two reads without racing a wall clock.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let reader = Scope::User(room.community, room.actor.public_key());
+    assert!(room
+        .state
+        .db
+        .push_preview_admitted(
+            reader.clone(),
+            crate::push_runtime::push_admission(&room.state),
+            deadline
+        )
+        .await
+        .unwrap());
+    let set_expiry = |expires: i64| {
+        sqlx::query(
+        "UPDATE push_leases SET expires_at=$3 WHERE community_id=$1 AND author=$2 AND installation_id='phone'"
+    ).bind(room.community.as_uuid()).bind(author.as_slice()).bind(expires).execute(pool)
+    };
+    assert_eq!(set_expiry(2).await.unwrap().rows_affected(), 1);
+    assert!(room
+        .state
+        .db
+        .push_preview_candidates(reader, "phone", &ids, false, deadline)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        set_expiry(version(1).expires_at)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert_eq!(
+        lookup(&room.actor, body("phone")).await,
+        json!({"eligible_event_ids":[plain,mention]})
+    );
     let wrong = proof(&room.actor, &room.host, path, "POST", Some(&body("other")));
     assert_eq!(
         request(
@@ -2068,7 +2105,7 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
 
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn eligible_pushes_release_the_writer_while_events_stays_locked() {
+async fn eligible_pushes_release_the_writer_under_table_locks() {
     use tokio::time::{timeout, Duration};
     let mut room = Accessory::new().await;
     let pool = room.state.db.pool().clone();
@@ -2097,11 +2134,28 @@ async fn eligible_pushes_release_the_writer_while_events_stays_locked() {
         .connect_with((*pool.connect_options()).clone())
         .await
         .unwrap();
-    for mutes in [false, true] {
+    sqlx::query(
+        "INSERT INTO pubkey_allowlist (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+    )
+    .bind(room.community.as_uuid())
+    .bind(room.actor.public_key().to_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (mutes, lock_sql) in [
+        (
+            false,
+            "LOCK TABLE pubkey_allowlist IN ACCESS EXCLUSIVE MODE",
+        ),
+        (false, "LOCK TABLE events IN ACCESS EXCLUSIVE MODE"),
+        (true, "LOCK TABLE events IN ACCESS EXCLUSIVE MODE"),
+        (true, "LOCK TABLE community_bans IN ACCESS EXCLUSIVE MODE"),
+    ] {
         let state = Arc::make_mut(&mut room.state);
         state.db = buzz_db::Db::from_pool(writer.clone());
         let config = Arc::make_mut(&mut state.config);
         config.push_enabled = true;
+        config.pubkey_allowlist_enabled = true;
         config.push_v1_mutes_enabled = mutes;
         let path = "/buzz/v1/push/eligible";
         let body =
@@ -2120,17 +2174,14 @@ async fn eligible_pushes_release_the_writer_while_events_stays_locked() {
         };
         assert_eq!(lookup().await, StatusCode::OK);
         let mut lock = pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *lock)
-            .await
-            .unwrap();
+        sqlx::query(lock_sql).execute(&mut *lock).await.unwrap();
         assert_eq!(lookup().await, StatusCode::SERVICE_UNAVAILABLE);
         timeout(
             Duration::from_secs(1),
             sqlx::query("SELECT 1").execute(&writer),
         )
         .await
-        .expect("preview query retained the only writer after the HTTP deadline")
+        .unwrap_or_else(|_| panic!("writer still busy after HTTP timeout under {lock_sql}"))
         .unwrap();
         lock.rollback().await.unwrap();
     }

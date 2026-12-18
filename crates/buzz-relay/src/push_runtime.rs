@@ -565,7 +565,7 @@ fn push_filter_reads_channel(
     filter_channel_scope(filter, &[], named_only).contains(&channel)
 }
 
-fn push_admission(state: &AppState) -> buzz_db::operator_listener::DeliveryAdmission {
+pub(crate) fn push_admission(state: &AppState) -> buzz_db::operator_listener::DeliveryAdmission {
     buzz_db::operator_listener::DeliveryAdmission {
         require_membership: state.config.require_relay_membership,
         allow_owner_membership: state.config.allow_nip_oa_auth,
@@ -580,21 +580,20 @@ async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
 ) -> buzz_db::Result<bool> {
-    if !push_reader_admitted(state, author_scope(wake.community, &wake.author)?).await? {
+    if !state
+        .db
+        .push_author_admitted(
+            author_scope(wake.community, &wake.author)?,
+            push_admission(state),
+        )
+        .await?
+    {
         return Ok(false);
     }
     let Some(channel) = wake.channel_id else {
         return Ok(true);
     };
     channel_wake_authorized(state, wake, channel).await
-}
-
-/// Use the same connection gate for delivery and preview selection.
-pub(crate) async fn push_reader_admitted(state: &AppState, scope: Scope) -> buzz_db::Result<bool> {
-    state
-        .db
-        .push_author_admitted(scope, push_admission(state))
-        .await
 }
 
 /// Membership permits a channel wake. A nonmember needs a direct

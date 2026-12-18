@@ -80,6 +80,58 @@ pub struct PreviewCandidate {
 }
 
 impl Db {
+    /// Bound the initial and final accessory ban reads by the preview deadline.
+    ///
+    /// Scope: [`Scope::Home`]. Checks the actor and their recorded owner.
+    #[datastore_span(name = "push_preview_restrictions", system = "postgresql")]
+    pub async fn push_preview_restrictions(
+        &self,
+        scope: Scope,
+        actor: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::store::moderation::RestrictionState> {
+        use sqlx::Connection as _;
+        let community = scope.home_key()?;
+        let mut connection = acquire_operation_connection(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let mut tx = connection.begin().await?;
+        set_mute_timeout(&mut tx, deadline).await?;
+        let restrictions =
+            crate::store::moderation::restriction_state_on(&mut tx, community, actor).await?;
+        tx.commit().await?;
+        Ok(restrictions)
+    }
+
+    /// Check the same connection gate as dispatch within the preview budget.
+    /// Keep selection in its own transaction so lease expiry is evaluated
+    /// after admission, even if admission waits for a lock.
+    ///
+    /// Scope: [`Scope::User`]. Reads allowlist, ban and membership for the
+    /// author and the applicable restrictions for their recorded owner.
+    #[datastore_span(name = "push_preview_admitted", system = "postgresql")]
+    pub async fn push_preview_admitted(
+        &self,
+        scope: Scope,
+        admission: crate::operator_listener::DeliveryAdmission,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool> {
+        use sqlx::Connection as _;
+        let (community, author) = scope.user_key()?;
+        let mut connection = acquire_operation_connection(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let mut tx = connection.begin().await?;
+        set_mute_timeout(&mut tx, deadline).await?;
+        let allowed = author_admitted_on(&mut tx, community, author.as_bytes(), admission).await?;
+        tx.commit().await?;
+        Ok(allowed)
+    }
+
     /// Find current delivery candidates in request order for one installation.
     ///
     /// Scope: [`Scope::User`]. Cross-scope read of the user's current lease,

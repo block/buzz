@@ -78,6 +78,7 @@ pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
 }
 
 pub(super) struct Principal {
+    deadline: Option<tokio::time::Instant>,
     pub(super) tenant: TenantContext,
     pub(super) actor: nostr::PublicKey,
     signed_at: Option<u64>,
@@ -91,6 +92,18 @@ pub(super) async fn authorize(
     uri: &Uri,
     method: &'static str,
     body: Option<&[u8]>,
+) -> Result<Principal, Error> {
+    authorize_with_deadline(state, slot, headers, uri, method, body, None).await
+}
+
+pub(super) async fn authorize_with_deadline(
+    state: &Arc<AppState>,
+    slot: &crate::access::AccessSlot,
+    headers: &HeaderMap,
+    uri: &Uri,
+    method: &'static str,
+    body: Option<&[u8]>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Principal, Error> {
     let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
         .await
@@ -132,6 +145,7 @@ pub(super) async fn authorize(
         .await
         .map_err(bridge_error)?;
     let principal = Principal {
+        deadline,
         tenant,
         actor: caller.pubkey,
         signed_at: caller.signed_at,
@@ -193,24 +207,28 @@ async fn admission_checks(
     };
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(principal.tenant.community()).await;
-    let restrictions = state
-        .db
-        .moderation_restriction_state(
-            Scope::Home(principal.tenant.community()),
-            &principal.actor.to_bytes(),
+    let scope = Scope::Home(principal.tenant.community());
+    let actor = principal.actor.to_bytes();
+    let restrictions = match principal.deadline {
+        Some(deadline) => {
+            state
+                .db
+                .push_preview_restrictions(scope, &actor, deadline)
+                .await
+        }
+        None => state.db.moderation_restriction_state(scope, &actor).await,
+    }
+    .map_err(|_| {
+        crate::nip_fi_http::owner_refused(
+            DenialClass::AuthorizationUnavailable,
+            "owner_ban_unavailable",
+        );
+        refuse(
+            DenialClass::AuthorizationUnavailable,
+            Error::unavailable(),
+            crate::access::AuthReason::BanCheckUnavailable,
         )
-        .await
-        .map_err(|_| {
-            crate::nip_fi_http::owner_refused(
-                DenialClass::AuthorizationUnavailable,
-                "owner_ban_unavailable",
-            );
-            refuse(
-                DenialClass::AuthorizationUnavailable,
-                Error::unavailable(),
-                crate::access::AuthReason::BanCheckUnavailable,
-            )
-        })?;
+    })?;
     if restrictions.banned {
         if !restrictions.own_banned {
             crate::nip_fi_http::owner_refused(DenialClass::AuthorizationDenied, "owner_banned");
