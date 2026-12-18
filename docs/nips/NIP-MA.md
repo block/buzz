@@ -238,9 +238,10 @@ The authority doesn't need to be a channel member, or a member of the
 channel's community. It still authenticates with NIP-42. The relay MUST let
 the key named in a channel's `membership_authority` publish that channel's
 kind:39002 lists and kind:9023 decisions. It MUST also let it read that
-channel's pending requests (kinds 9000, 9001, 9021 and 9022), its kind:39000
-and its kind:39002 (unless its own current list names it a `writer`), in open
-and private channels alike, whether or not the key is in the community. The
+channel's pending requests (kinds 9000, 9001, 9021 and 9022), the
+kind:9023 decisions it signed there, its kind:39000 and its kind:39002
+(unless its own current list names it a `writer`), in open and private
+channels alike, whether or not the key is in the community. The
 authority needs the kind:39000 for the `t`, `P` and `community` it signs into
 a list, and it can read back the list it published. The grant follows the
 channel's current authority: a handoff or upgrade moves it to the next key
