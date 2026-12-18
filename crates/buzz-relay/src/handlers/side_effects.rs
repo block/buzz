@@ -1557,7 +1557,6 @@ async fn emit_typed_membership_notification(
         actor_pubkey,
         notification_kind,
         extra_tags,
-        None,
     )
     .await?;
 
@@ -1575,9 +1574,7 @@ async fn emit_typed_membership_notification(
     Ok(())
 }
 
-/// A relay-signed kind:44100 or 44101 for `target_pubkey`, unsent, dated
-/// `created_at` or now.
-#[allow(clippy::too_many_arguments)]
+/// A relay-signed kind:44100 or 44101 for `target_pubkey`, unsent.
 pub(crate) async fn sign_typed_membership_notification(
     state: &Arc<AppState>,
     channel_id: Uuid,
@@ -1586,7 +1583,6 @@ pub(crate) async fn sign_typed_membership_notification(
     actor_pubkey: &[u8],
     notification_kind: u32,
     extra_tags: &[Tag],
-    created_at: Option<nostr::Timestamp>,
 ) -> anyhow::Result<Event> {
     let target_hex = hex::encode(target_pubkey);
     let actor_hex = hex::encode(actor_pubkey);
@@ -1622,10 +1618,6 @@ pub(crate) async fn sign_typed_membership_notification(
     let builder = EventBuilder::new(Kind::Custom(notification_kind as u16), content)
         .tags([p_tag, h_tag, type_tag])
         .tags(extra_tags.iter().cloned());
-    let builder = match created_at {
-        Some(at) => builder.custom_created_at(at),
-        None => builder,
-    };
     #[cfg(test)]
     let builder = match notice_barrier::pinned_created_at(target_pubkey) {
         Some(at) => builder.custom_created_at(nostr::Timestamp::from(at)),
