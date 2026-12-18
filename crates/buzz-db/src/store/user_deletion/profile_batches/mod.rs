@@ -498,7 +498,6 @@ fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'
 /// lock. Planning and the history read keep the connection's 30s limit; they
 /// hold no community lock, so nobody waits on them.
 async fn locked_limits(conn: &mut PgConnection) -> Result<()> {
-    // scope-lint: manual: transaction-local settings read no table
     sqlx::query(
         "SELECT set_config('statement_timeout',$1,true), set_config('lock_timeout','3s',true),
             set_config('TimeZone','UTC',true)",
