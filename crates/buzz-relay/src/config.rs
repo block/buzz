@@ -118,9 +118,9 @@ impl std::fmt::Debug for KlipyConfig {
 /// both unset to resolve credentials via the default AWS chain (IRSA/IAM role).
 #[derive(Clone)]
 pub struct ChannelImportConfig {
-    /// S3 bucket containing `index.json`, `users.json`, and `channels/<name>.json.gz`.
+    /// S3 bucket containing per-community archives under `{s3_prefix}/{community_id}/`.
     pub s3_bucket: String,
-    /// Optional key prefix inside `s3_bucket`.
+    /// Optional key prefix inside `s3_bucket`; each community lives under `{s3_prefix}/{community_id}/`.
     pub s3_prefix: String,
     /// Optional custom S3 endpoint URL (e.g. MinIO/LocalStack).
     pub s3_endpoint: Option<String>,
@@ -141,6 +141,20 @@ impl ChannelImportConfig {
     /// Return the static S3 secret key if configured.
     pub(crate) fn s3_secret_key(&self) -> Option<&str> {
         self.s3_secret_key.as_deref()
+    }
+
+    /// Construct a test-only configuration with static dummy credentials.
+    #[cfg(test)]
+    pub(crate) fn for_test(s3_bucket: &str, s3_prefix: &str) -> Self {
+        Self {
+            s3_bucket: s3_bucket.to_string(),
+            s3_prefix: s3_prefix.to_string(),
+            s3_endpoint: Some("http://127.0.0.1:9000".to_string()),
+            s3_region: "us-east-1".to_string(),
+            s3_path_style: true,
+            s3_access_key: Some("test-access-key".to_string()),
+            s3_secret_key: Some("test-secret-key".to_string()),
+        }
     }
 }
 

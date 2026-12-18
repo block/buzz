@@ -206,7 +206,7 @@ Read once at startup.
 | Env var | Default | Description |
 | --- | --- | --- |
 | `BUZZ_CHANNEL_IMPORT_S3_BUCKET` | `not set` | S3 bucket holding pre-staged per-channel export archives; unset disables channel import. |
-| `BUZZ_CHANNEL_IMPORT_S3_PREFIX` | `not set` | Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET. |
+| `BUZZ_CHANNEL_IMPORT_S3_PREFIX` | `not set` | Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET; each community's archive lives under {prefix}/{community_id}/. |
 | `BUZZ_CHANNEL_IMPORT_S3_ENDPOINT` | `not set` | Optional custom S3 endpoint URL (e.g. MinIO/LocalStack) for channel import archives. |
 | `BUZZ_CHANNEL_IMPORT_S3_REGION` | `not set` | AWS region for BUZZ_CHANNEL_IMPORT_S3_BUCKET (defaults to us-east-1). |
 | `BUZZ_CHANNEL_IMPORT_S3_ACCESS_KEY` | secret | Optional static S3 access key for channel import; unset uses the default AWS credential chain. |

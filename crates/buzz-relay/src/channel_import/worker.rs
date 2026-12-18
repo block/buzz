@@ -4,32 +4,46 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use buzz_core::tenant::TenantContext;
+use buzz_core::CommunityId;
 use buzz_db::channel::{ChannelType, ChannelVisibility};
 use buzz_db::channel_import::{ChannelImportJob, ImportTargetMode, MAX_IMPORT_BATCH_SIZE};
 use buzz_db::channel_members::MemberRole;
-use buzz_db::Scope;
+use buzz_db::{DbError, Scope};
 use chrono::Utc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 use crate::channel_import::archive::S3ImportArchive;
 use crate::channel_import::slack::{build_imported_events, TransformContext};
+use crate::config::ChannelImportConfig;
+use crate::handlers::discovery_repair::republish_missing_discovery;
 use crate::state::AppState;
 
 /// Poll interval when no channel import jobs are queued.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum sleep chunk during replica warm-up and lease-renewal cadence.
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
+
+enum JobError {
+    /// Another worker reclaimed this job's lease; stop cleanly without failing the job.
+    LeaseLost,
+    /// Graceful worker shutdown; let the lease expire so another worker resumes idempotently.
+    Shutdown,
+    /// Genuine non-lease failure; mark the job failed under our lease token.
+    Failed(String),
+}
 
 /// Spawn the background channel-import worker loop when S3 import is configured.
 pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) -> Option<JoinHandle<()>> {
-    let config = state.config.channel_import.as_ref()?;
-    let archive = match S3ImportArchive::from_config(config) {
-        Ok(archive) => archive,
-        Err(error) => {
-            error!(%error, "channel import worker not started: invalid S3 configuration");
-            return None;
-        }
-    };
+    let config = state.config.channel_import.clone()?;
+    if let Err(error) = S3ImportArchive::for_community(&config, CommunityId::from_uuid(Uuid::nil()))
+    {
+        error!(%error, "channel import worker not started: invalid S3 configuration");
+        return None;
+    }
 
     info!(
         bucket = %config.s3_bucket,
@@ -38,11 +52,15 @@ pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) -> Option<JoinHa
     );
 
     Some(tokio::spawn(async move {
-        run_loop(state, archive, shutdown).await;
+        run_loop(state, config, shutdown).await;
     }))
 }
 
-async fn run_loop(state: Arc<AppState>, archive: S3ImportArchive, shutdown: CancellationToken) {
+async fn run_loop(
+    state: Arc<AppState>,
+    import_cfg: ChannelImportConfig,
+    shutdown: CancellationToken,
+) {
     loop {
         if shutdown.is_cancelled() {
             return;
@@ -50,24 +68,68 @@ async fn run_loop(state: Arc<AppState>, archive: S3ImportArchive, shutdown: Canc
 
         match state.db.claim_next_channel_import_job().await {
             Ok(Some(job)) => {
-                if let Err(err) = execute_job(&state, &archive, &job, &shutdown).await {
-                    warn!(
+                let Some(lease_token) = job.lease_token else {
+                    error!(
                         job_id = %job.id,
                         community_id = %job.community_id,
-                        source_channel = %job.source_channel_name,
-                        error = %err,
-                        "channel import job failed"
+                        "claimed channel import job is missing lease_token; skipping"
                     );
-                    if let Err(mark_err) = state
-                        .db
-                        .fail_channel_import_job(Scope::Community(job.community_id), job.id, &err)
-                        .await
-                    {
-                        error!(
+                    continue;
+                };
+
+                match execute_job(&state, &import_cfg, &job, lease_token, &shutdown).await {
+                    Ok(()) => {}
+                    Err(JobError::LeaseLost) => {
+                        warn!(
                             job_id = %job.id,
-                            error = %mark_err,
-                            "failed to mark channel import job as failed"
+                            community_id = %job.community_id,
+                            source_channel = %job.source_channel_name,
+                            "channel import job lease lost; yielding to reclaiming worker"
                         );
+                    }
+                    Err(JobError::Shutdown) => {
+                        info!(
+                            job_id = %job.id,
+                            community_id = %job.community_id,
+                            source_channel = %job.source_channel_name,
+                            "channel import worker shutting down mid-job; another worker will resume after lease expiry"
+                        );
+                        return;
+                    }
+                    Err(JobError::Failed(err)) => {
+                        warn!(
+                            job_id = %job.id,
+                            community_id = %job.community_id,
+                            source_channel = %job.source_channel_name,
+                            error = %err,
+                            "channel import job failed"
+                        );
+                        match state
+                            .db
+                            .fail_channel_import_job(
+                                Scope::Community(job.community_id),
+                                job.id,
+                                lease_token,
+                                &err,
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                warn!(
+                                    job_id = %job.id,
+                                    community_id = %job.community_id,
+                                    "channel import lease already lost while marking job failed"
+                                );
+                            }
+                            Err(mark_err) => {
+                                error!(
+                                    job_id = %job.id,
+                                    error = %mark_err,
+                                    "failed to mark channel import job as failed"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -88,18 +150,43 @@ async fn run_loop(state: Arc<AppState>, archive: S3ImportArchive, shutdown: Canc
     }
 }
 
-async fn execute_job(
+async fn renew_lease(
     state: &AppState,
-    archive: &S3ImportArchive,
+    community: CommunityId,
+    job_id: Uuid,
+    lease_token: Uuid,
+) -> Result<(), JobError> {
+    match state
+        .db
+        .renew_channel_import_lease(Scope::Community(community), job_id, lease_token)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(JobError::LeaseLost),
+        Err(e) => Err(JobError::Failed(format!(
+            "failed to renew channel import lease: {e}"
+        ))),
+    }
+}
+
+async fn execute_job(
+    state: &Arc<AppState>,
+    import_cfg: &ChannelImportConfig,
     job: &ChannelImportJob,
+    lease_token: Uuid,
     shutdown: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), JobError> {
     let community = job.community_id;
+    let archive = S3ImportArchive::for_community(import_cfg, community)
+        .map_err(|e| JobError::Failed(format!("invalid S3 archive configuration: {e}")))?;
+    let mut last_lease_renew = tokio::time::Instant::now();
 
     // 1. Resolve or create the target channel.
+    //    If a `New` job already has `target_channel_id` (resumed after a crash),
+    //    reuse the existing channel rather than creating a duplicate.
     let (target_channel_id, warm_until) = match (job.target_mode, job.target_channel_id) {
         (ImportTargetMode::Existing, Some(ch_id)) => (ch_id, job.warm_until),
-        (ImportTargetMode::New, Some(ch_id)) => (ch_id, job.warm_until),
+        (ImportTargetMode::New, Some(existing_ch_id)) => (existing_ch_id, job.warm_until),
         (ImportTargetMode::New, None) => {
             let desc = format!(
                 "Imported Slack history from #{} ({})",
@@ -117,7 +204,7 @@ async fn execute_job(
                     None,
                 )
                 .await
-                .map_err(|e| format!("failed to create target channel: {e}"))?;
+                .map_err(|e| JobError::Failed(format!("failed to create target channel: {e}")))?;
             state
                 .db
                 .add_member(
@@ -127,49 +214,88 @@ async fn execute_job(
                     None,
                 )
                 .await
-                .map_err(|e| format!("failed to add requester as channel owner: {e}"))?;
-            state
+                .map_err(|e| {
+                    JobError::Failed(format!("failed to add requester as channel owner: {e}"))
+                })?;
+            let updated = state
                 .db
-                .set_channel_import_target_channel(Scope::Community(community), job.id, channel.id)
+                .set_channel_import_target_channel(
+                    Scope::Community(community),
+                    job.id,
+                    lease_token,
+                    channel.id,
+                )
                 .await
-                .map_err(|e| format!("failed to record target channel on job: {e}"))?;
-            let refreshed = state
-                .db
-                .get_channel_import_job(Scope::Community(community), job.id)
-                .await
-                .map_err(|e| format!("failed to reload job after channel creation: {e}"))?
-                .and_then(|j| j.warm_until);
-            (channel.id, refreshed)
+                .map_err(|e| match e {
+                    DbError::ChannelImportLeaseLost => JobError::LeaseLost,
+                    other => {
+                        JobError::Failed(format!("failed to record target channel on job: {other}"))
+                    }
+                })?;
+            (channel.id, updated.warm_until)
         }
         (ImportTargetMode::Existing, None) => {
-            return Err("existing target mode job is missing target_channel_id".to_string());
+            return Err(JobError::Failed(
+                "existing target mode job is missing target_channel_id".to_string(),
+            ));
         }
     };
+
+    // Ensure NIP-29 discovery events (kinds 39000–39002) exist for newly created
+    // archive channels, including jobs resumed after a crash before discovery published.
+    if job.target_mode == ImportTargetMode::New {
+        let host = state
+            .db
+            .lookup_community_host(Scope::Fleet, community)
+            .await
+            .map_err(|e| JobError::Failed(format!("failed to look up community host: {e}")))?
+            .ok_or_else(|| {
+                JobError::Failed(format!("community {community} has no configured host"))
+            })?;
+        let tenant = TenantContext::resolved(community, host);
+        republish_missing_discovery(&tenant, state, target_channel_id, "channel_import")
+            .await
+            .map_err(|e| {
+                JobError::Failed(format!(
+                    "failed to publish discovery events for channel {target_channel_id}: {e}"
+                ))
+            })?;
+    }
 
     // 2. Load archive metadata & channel JSON from S3 while warm-up elapses.
     let index = archive
         .load_index()
         .await
-        .map_err(|e| format!("failed to load archive index.json: {e}"))?;
+        .map_err(|e| JobError::Failed(format!("failed to load archive index.json: {e}")))?;
     let entry = index
         .channels
         .iter()
         .find(|c| c.source_channel_id == job.source_channel_id)
         .ok_or_else(|| {
-            format!(
+            JobError::Failed(format!(
                 "source channel {} not found in archive index.json",
                 job.source_channel_id
-            )
+            ))
         })?;
 
     let users = archive
         .load_users()
         .await
-        .map_err(|e| format!("failed to load archive users.json: {e}"))?;
+        .map_err(|e| JobError::Failed(format!("failed to load archive users.json: {e}")))?;
     let messages = archive
         .load_channel_messages(&entry.s3_key)
         .await
-        .map_err(|e| format!("failed to load channel archive {}: {e}", entry.s3_key))?;
+        .map_err(|e| {
+            JobError::Failed(format!(
+                "failed to load channel archive {}: {e}",
+                entry.s3_key
+            ))
+        })?;
+
+    if last_lease_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+        renew_lease(state, community, job.id, lease_token).await?;
+        last_lease_renew = tokio::time::Instant::now();
+    }
 
     // 3. Build transform lookup tables, resolving emails to verified community pubkeys.
     let mut ctx = TransformContext::default();
@@ -178,6 +304,13 @@ async fn execute_job(
             .insert(ch.source_channel_id.clone(), ch.name.clone());
     }
     for user in &users {
+        if shutdown.is_cancelled() {
+            return Err(JobError::Shutdown);
+        }
+        if last_lease_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+            renew_lease(state, community, job.id, lease_token).await?;
+            last_lease_renew = tokio::time::Instant::now();
+        }
         ctx.user_names
             .insert(user.id.clone(), user.best_display_name());
         if !user.is_bot {
@@ -202,74 +335,113 @@ async fn execute_job(
         messages,
         &ctx,
         job.cutoff_before_ts,
-    )?;
+    )
+    .map_err(JobError::Failed)?;
 
-    // 4. Wait until the replica warm-up barrier elapses before writing backdated rows.
+    // 4. Wait until the replica warm-up barrier elapses before writing backdated rows,
+    //    renewing our lease every <=20s so the job cannot be reclaimed mid-wait.
     if let Some(until) = warm_until {
+        let deadline = until + chrono::Duration::seconds(1);
         let now = Utc::now();
-        if until > now {
-            let wait = (until - now)
+        if deadline > now {
+            let total_wait = (deadline - now)
                 .to_std()
-                .unwrap_or_else(|_| Duration::from_secs(0))
-                + Duration::from_secs(1);
+                .unwrap_or_else(|_| Duration::from_secs(0));
             info!(
                 job_id = %job.id,
-                wait_secs = wait.as_secs(),
+                wait_secs = total_wait.as_secs(),
                 "waiting for replica warm-up before writing backdated import batches"
             );
-            tokio::select! {
-                () = shutdown.cancelled() => {
-                    return Err("worker shut down during warm-up".to_string());
+            loop {
+                let remaining = (deadline - Utc::now())
+                    .to_std()
+                    .unwrap_or_else(|_| Duration::from_secs(0));
+                if remaining.is_zero() {
+                    break;
                 }
-                () = tokio::time::sleep(wait) => {}
+                let step = remaining.min(LEASE_RENEW_INTERVAL);
+                tokio::select! {
+                    () = shutdown.cancelled() => {
+                        return Err(JobError::Shutdown);
+                    }
+                    () = tokio::time::sleep(step) => {}
+                }
+                renew_lease(state, community, job.id, lease_token).await?;
+                last_lease_renew = tokio::time::Instant::now();
             }
         }
     }
 
     // 5. Persist in bounded transactions directly into Postgres (0 live WS fan-out).
-    let mut imported_messages: i32 = 0;
+    //    Count total processed items (including idempotently skipped duplicates on
+    //    crash-resume) so resumed jobs report accurate cumulative progress.
+    let mut processed_messages: i32 = 0;
+    let mut newly_inserted_messages: i32 = 0;
+    let imported_threads = i32::try_from(transformed.thread_count).unwrap_or(i32::MAX);
+
     for chunk in transformed.items.chunks(MAX_IMPORT_BATCH_SIZE) {
         if shutdown.is_cancelled() {
-            return Err("worker shut down mid-import; retry is idempotent".to_string());
+            return Err(JobError::Shutdown);
+        }
+        if last_lease_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+            renew_lease(state, community, job.id, lease_token).await?;
+            last_lease_renew = tokio::time::Instant::now();
         }
         let inserted = state
             .db
             .insert_imported_events_batch(
                 Scope::Community(community),
                 job.id,
+                lease_token,
                 target_channel_id,
                 chunk,
             )
             .await
-            .map_err(|e| format!("failed to persist import batch: {e}"))?;
-        imported_messages = imported_messages.saturating_add(inserted as i32);
-        let _ = state
+            .map_err(|e| match e {
+                DbError::ChannelImportLeaseLost => JobError::LeaseLost,
+                other => JobError::Failed(format!("failed to persist import batch: {other}")),
+            })?;
+        newly_inserted_messages =
+            newly_inserted_messages.saturating_add(i32::try_from(inserted).unwrap_or(i32::MAX));
+        processed_messages =
+            processed_messages.saturating_add(i32::try_from(chunk.len()).unwrap_or(i32::MAX));
+        let updated = state
             .db
             .update_channel_import_progress(
                 Scope::Community(community),
                 job.id,
-                imported_messages,
-                transformed.thread_count as i32,
+                lease_token,
+                processed_messages,
+                imported_threads,
             )
-            .await;
+            .await
+            .map_err(|e| JobError::Failed(format!("failed to update import progress: {e}")))?;
+        if !updated {
+            return Err(JobError::LeaseLost);
+        }
     }
 
-    state
+    let completed = state
         .db
         .complete_channel_import_job(
             Scope::Community(community),
             job.id,
-            imported_messages,
-            transformed.thread_count as i32,
+            lease_token,
+            processed_messages,
+            imported_threads,
         )
         .await
-        .map_err(|e| format!("failed to mark import job completed: {e}"))?;
+        .map_err(|e| JobError::Failed(format!("failed to mark import job completed: {e}")))?;
+    if !completed {
+        return Err(JobError::LeaseLost);
+    }
 
     info!(
         job_id = %job.id,
         community_id = %community,
         target_channel_id = %target_channel_id,
-        imported_messages,
+        imported_messages = processed_messages,
+        newly_inserted_messages,
         imported_threads = transformed.thread_count,
         orphan_roots_created = transformed.orphan_roots_created,
         "channel import job completed"
