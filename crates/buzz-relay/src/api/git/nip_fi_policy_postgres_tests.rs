@@ -383,6 +383,8 @@ impl Fixture {
             .tags([
                 Tag::parse(["u", url]).unwrap(),
                 Tag::parse(["method", method]).unwrap(),
+                // Like the carriers, distinguish identical requests signed in the same second.
+                Tag::parse(["nonce", &uuid::Uuid::new_v4().to_string()]).unwrap(),
             ])
             .sign_with_keys(signer)
             .expect("sign nip98");
