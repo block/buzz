@@ -1641,6 +1641,13 @@ process!(
     "Reconcile every channel at startup (dev and CI)."
 );
 process!(
+    RECONCILE_MENTIONABLE_GROUPS,
+    "BUZZ_RECONCILE_MENTIONABLE_GROUPS",
+    bool,
+    pe::opt_in,
+    "Once at startup, republish kind:39000 of groups whose mentionable flag disagrees with BUZZ_MENTIONABLE_GROUPS. Run it once, after old pods have drained, when turning that switch on or off."
+);
+process!(
     REAPER_INTERVAL_SECS,
     "BUZZ_REAPER_INTERVAL_SECS",
     u64,
@@ -1922,6 +1929,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GIT_PROBE_WRITERS,
     &GIT_PROBE_ROUNDS,
     &RECONCILE_CHANNELS,
+    &RECONCILE_MENTIONABLE_GROUPS,
     &REAPER_INTERVAL_SECS,
     &REMINDER_SCHEDULER_INTERVAL_SECS,
     &REMINDER_SCHEDULER_BATCH_LIMIT,

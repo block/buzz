@@ -17,7 +17,9 @@ use chrono::{DateTime, Utc};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use super::side_effects::{emit_group_discovery_events, ReconcileSummary};
+use super::side_effects::{
+    emit_group_discovery_events, emit_group_metadata_event, ReconcileSummary,
+};
 use crate::state::AppState;
 
 /// Channels the startup sweep reads per statement.
@@ -164,9 +166,15 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
 /// most [`RECONCILE_MAX_PASSES`] passes. Each pass re-reads which groups are
 /// still out of line from the database, so a group whose refresh failed is
 /// retried by the next pass and one fixed meanwhile by an edit is skipped.
-/// A group that keeps failing is left to the next restart or edit, which
-/// read the same database record, rather than swept for as long as the relay
-/// runs.
+/// A group that keeps failing is left to the next operator run or edit,
+/// which read the same database record, rather than swept for as long as the
+/// relay runs.
+///
+/// An operator runs it on purpose (`BUZZ_RECONCILE_MENTIONABLE_GROUPS`, see
+/// `docs/relay-settings.md`), once, after the old pods of a rollout have
+/// drained, when `BUZZ_MENTIONABLE_GROUPS` is turned on or back off. It is
+/// not part of ordinary startup: a pod still running the old setting would
+/// publish the old flag again after a sweep.
 pub async fn reconcile_mentionable_group_flags_until_clean(state: &Arc<AppState>) {
     let clean = retry_until_clean(RECONCILE_MAX_PASSES, || async {
         reconcile_mentionable_group_flags(state)
@@ -177,7 +185,7 @@ pub async fn reconcile_mentionable_group_flags_until_clean(state: &Arc<AppState>
     if !clean {
         error!(
             passes = RECONCILE_MAX_PASSES,
-            "mentionable group discovery refresh gave up; the next restart or edit retries"
+            "mentionable group discovery refresh gave up; a later operator run or an edit retries"
         );
     }
 }
@@ -215,7 +223,7 @@ where
 const RECONCILE_RETRY_START: Duration = Duration::from_secs(5);
 /// The longest wait between its retries.
 const RECONCILE_RETRY_MAX: Duration = Duration::from_secs(300);
-/// How many passes it makes before leaving the rest to the next restart:
+/// How many passes it makes before leaving the rest to the next run:
 /// six backoff steps to the cap, then three passes at the cap (about 25
 /// minutes in all).
 const RECONCILE_MAX_PASSES: usize = 10;
@@ -224,14 +232,16 @@ fn next_reconcile_delay(delay: Duration) -> Duration {
     (delay * 2).min(RECONCILE_RETRY_MAX)
 }
 
-/// Republish kind:39000 for every group whose live snapshot disagrees with
-/// what the relay publishes now: the `mentionable` flag while the group is
-/// stored as mentionable, is not archived and the relay has group mentions
-/// on, none otherwise. The flag is set when kind:39000 is written, so turning
-/// the switch on or off, an emitter that does not read it (account deletion,
-/// `buzz-admin`), and a failed emission after an opt-out leave stale
-/// snapshots until this runs at startup. Reads every group, a page at a
-/// time; only disagreeing ones are written.
+/// Republish kind:39000 (and only kind:39000) for every group that is stored
+/// as mentionable or published as mentionable and whose live snapshot
+/// disagrees with what the relay publishes now: the `mentionable` flag while
+/// the group is stored as mentionable, is not archived and the relay has group
+/// mentions on, none otherwise. The flag is set when kind:39000 is written, so
+/// turning the switch on or off, an emitter that does not read it (account
+/// deletion, `buzz-admin`), and a failed emission after an opt-out leave stale
+/// snapshots until this runs. Groups that are neither stored nor published
+/// as mentionable are not read into the page; only disagreeing ones are
+/// written.
 pub async fn reconcile_mentionable_group_flags(
     state: &Arc<AppState>,
 ) -> anyhow::Result<ReconcileSummary> {
@@ -249,7 +259,7 @@ pub async fn reconcile_mentionable_group_flags(
                 continue;
             }
             let tenant = TenantContext::resolved(group.community_id, group.host.clone());
-            match emit_group_discovery_events(&tenant, state, group.channel_id).await {
+            match emit_group_metadata_event(&tenant, state, group.channel_id).await {
                 Ok(()) => summary.repaired += 1,
                 Err(error) => {
                     summary.failed += 1;
