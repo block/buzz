@@ -177,25 +177,62 @@ async fn execute_job(
     shutdown: &CancellationToken,
 ) -> Result<(), JobError> {
     let community = job.community_id;
+    let nip_fi_modes = crate::handlers::scheduled_send::deferred_disconnect_modes(state);
+    if state
+        .db
+        .is_channel_import_nip_fi_fenced(Scope::Community(community), job, nip_fi_modes)
+        .await
+        .map_err(|e| JobError::Failed(format!("failed to check NIP-FI disconnect fence: {e}")))?
+    {
+        return Err(JobError::Failed(
+            "requester disconnected under NIP-FI".to_string(),
+        ));
+    }
+
     let archive = S3ImportArchive::for_community(import_cfg, community)
         .map_err(|e| JobError::Failed(format!("invalid S3 archive configuration: {e}")))?;
     let mut last_lease_renew = tokio::time::Instant::now();
 
-    // 1. Resolve or create the target channel.
-    //    If a `New` job already has `target_channel_id` (resumed after a crash),
-    //    reuse the existing channel rather than creating a duplicate.
+    // 1. Reserve/create or resolve the target channel.
+    //    For `New` targets, reserve `target_channel_id` on the job row BEFORE
+    //    calling idempotent `create_channel_with_id` so a crash at any point
+    //    between reservation and channel creation reuses the exact same UUID
+    //    rather than colliding on `idx_channels_listed_name`.
     let (target_channel_id, warm_until) = match (job.target_mode, job.target_channel_id) {
         (ImportTargetMode::Existing, Some(ch_id)) => (ch_id, job.warm_until),
-        (ImportTargetMode::New, Some(existing_ch_id)) => (existing_ch_id, job.warm_until),
-        (ImportTargetMode::New, None) => {
+        (ImportTargetMode::New, maybe_ch_id) => {
+            let (ch_id, warm_until) = match maybe_ch_id {
+                Some(existing_ch_id) => (existing_ch_id, job.warm_until),
+                None => {
+                    let reserved = state
+                        .db
+                        .reserve_channel_import_target_channel(
+                            Scope::Community(community),
+                            job.id,
+                            lease_token,
+                            Uuid::new_v4(),
+                        )
+                        .await
+                        .map_err(|e| match e {
+                            DbError::ChannelImportLeaseLost => JobError::LeaseLost,
+                            other => JobError::Failed(format!(
+                                "failed to reserve target channel on job: {other}"
+                            )),
+                        })?;
+                    let reserved_id = reserved.target_channel_id.ok_or_else(|| {
+                        JobError::Failed("reserved job is missing target_channel_id".to_string())
+                    })?;
+                    (reserved_id, reserved.warm_until)
+                }
+            };
             let desc = format!(
                 "Imported Slack history from #{} ({})",
                 job.source_channel_name, job.source_channel_id
             );
-            let channel = state
+            state
                 .db
-                .create_channel(
-                    Scope::Home(community),
+                .create_channel_with_id(
+                    Scope::Channel(community, ch_id),
                     &job.target_channel_name,
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -208,7 +245,7 @@ async fn execute_job(
             state
                 .db
                 .add_member(
-                    Scope::Channel(community, channel.id),
+                    Scope::Channel(community, ch_id),
                     &job.requester_pubkey,
                     MemberRole::Owner,
                     None,
@@ -217,22 +254,7 @@ async fn execute_job(
                 .map_err(|e| {
                     JobError::Failed(format!("failed to add requester as channel owner: {e}"))
                 })?;
-            let updated = state
-                .db
-                .set_channel_import_target_channel(
-                    Scope::Community(community),
-                    job.id,
-                    lease_token,
-                    channel.id,
-                )
-                .await
-                .map_err(|e| match e {
-                    DbError::ChannelImportLeaseLost => JobError::LeaseLost,
-                    other => {
-                        JobError::Failed(format!("failed to record target channel on job: {other}"))
-                    }
-                })?;
-            (channel.id, updated.warm_until)
+            (ch_id, warm_until)
         }
         (ImportTargetMode::Existing, None) => {
             return Err(JobError::Failed(
@@ -297,36 +319,69 @@ async fn execute_job(
         last_lease_renew = tokio::time::Instant::now();
     }
 
-    // 3. Build transform lookup tables, resolving emails to verified community pubkeys.
+    // 3. Build transform lookup tables, reusing a frozen attribution map on
+    //    lease-recovery retries or resolving & freezing emails -> pubkeys before
+    //    the first batch so deterministic event IDs never drift across resumes.
     let mut ctx = TransformContext::default();
     for ch in &index.channels {
         ctx.channel_names
             .insert(ch.source_channel_id.clone(), ch.name.clone());
     }
     for user in &users {
-        if shutdown.is_cancelled() {
-            return Err(JobError::Shutdown);
-        }
-        if last_lease_renew.elapsed() >= LEASE_RENEW_INTERVAL {
-            renew_lease(state, community, job.id, lease_token).await?;
-            last_lease_renew = tokio::time::Instant::now();
-        }
         ctx.user_names
             .insert(user.id.clone(), user.best_display_name());
-        if !user.is_bot {
-            if let Some(email) = user.best_email() {
-                if let Some((local_part, domain)) = email.split_once('@') {
-                    if let Ok(Some(profile)) = state
-                        .db
-                        .get_user_by_nip05(Scope::Home(community), local_part, domain)
-                        .await
-                    {
-                        ctx.user_pubkeys
-                            .insert(user.id.clone(), hex::encode(&profile.pubkey));
+    }
+
+    if let Some(ref frozen_json) = job.attribution_map {
+        ctx.user_pubkeys = serde_json::from_value(frozen_json.clone()).map_err(|e| {
+            JobError::Failed(format!("failed to deserialize frozen attribution map: {e}"))
+        })?;
+    } else {
+        for user in &users {
+            if shutdown.is_cancelled() {
+                return Err(JobError::Shutdown);
+            }
+            if last_lease_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+                renew_lease(state, community, job.id, lease_token).await?;
+                last_lease_renew = tokio::time::Instant::now();
+            }
+            if !user.is_bot {
+                if let Some(email) = user.best_email() {
+                    if let Some((local_part, domain)) = email.split_once('@') {
+                        if let Ok(Some(profile)) = state
+                            .db
+                            .get_user_by_nip05(Scope::Home(community), local_part, domain)
+                            .await
+                        {
+                            ctx.user_pubkeys
+                                .insert(user.id.clone(), hex::encode(&profile.pubkey));
+                        }
                     }
                 }
             }
         }
+        let serialized = serde_json::to_value(&ctx.user_pubkeys)
+            .map_err(|e| JobError::Failed(format!("failed to serialize attribution map: {e}")))?;
+        let canonical = state
+            .db
+            .freeze_channel_import_attribution_map(
+                Scope::Community(community),
+                job.id,
+                lease_token,
+                &serialized,
+            )
+            .await
+            .map_err(|e| match e {
+                DbError::ChannelImportLeaseLost => JobError::LeaseLost,
+                other => {
+                    JobError::Failed(format!("failed to freeze attribution map on job: {other}"))
+                }
+            })?;
+        ctx.user_pubkeys = serde_json::from_value(canonical).map_err(|e| {
+            JobError::Failed(format!(
+                "failed to deserialize canonical attribution map: {e}"
+            ))
+        })?;
     }
 
     let transformed = build_imported_events(
@@ -394,11 +449,15 @@ async fn execute_job(
                 job.id,
                 lease_token,
                 target_channel_id,
+                nip_fi_modes,
                 chunk,
             )
             .await
             .map_err(|e| match e {
                 DbError::ChannelImportLeaseLost => JobError::LeaseLost,
+                DbError::ChannelImportDisconnected => {
+                    JobError::Failed("requester disconnected under NIP-FI".to_string())
+                }
                 other => JobError::Failed(format!("failed to persist import batch: {other}")),
             })?;
         newly_inserted_messages =
