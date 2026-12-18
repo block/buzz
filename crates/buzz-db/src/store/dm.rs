@@ -298,6 +298,7 @@ pub async fn create_dm(
         created_by,
         by_people,
         policy,
+        false,
     )
     .await?;
     tx.commit().await?;
@@ -325,6 +326,35 @@ pub async fn create_dm_if_missing(
     .await
 }
 
+async fn create_dm_with_policy(
+    pool: &PgPool,
+    community_id: CommunityId,
+    participants: &[&[u8]],
+    created_by: &[u8],
+    by_people: bool,
+    policy: AgentAddPolicy<'_>,
+    members_only: bool,
+) -> Result<(ChannelRecord, bool)> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    let found = find_or_create_dm(
+        tx.conn(),
+        community_id,
+        participants,
+        created_by,
+        by_people,
+        policy,
+        members_only,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(found)
+}
+
 /// [`create_dm`] on the caller's transaction, so a caller holding a DM's lock
 /// makes the new DM without another connection.
 async fn find_or_create_dm(
@@ -334,6 +364,7 @@ async fn find_or_create_dm(
     created_by: &[u8],
     by_people: bool,
     policy: AgentAddPolicy<'_>,
+    members_only: bool,
 ) -> Result<(ChannelRecord, bool)> {
     if participants.len() < 2 {
         return Err(DbError::InvalidData(
@@ -366,6 +397,21 @@ async fn find_or_create_dm(
     let direct = participants.len() == 2 && participants.contains(&created_by);
     if !direct {
         check_joining_agents(conn, community_id, created_by, participants, policy).await?;
+    }
+
+    if members_only {
+        let admitted = crate::relay_members::lock_channel_add_candidates(
+            &mut *conn,
+            community_id,
+            participants.iter().copied(),
+        )
+        .await?;
+        if participants
+            .iter()
+            .any(|key| !admitted.contains(&hex::encode(key)))
+        {
+            return Err(DbError::AccessDenied("target is not a relay member".into()));
+        }
     }
 
     // Name the DM based on participant count.
@@ -606,6 +652,7 @@ pub async fn open_dm(
     created_by: &[u8],
     by_people: bool,
     policy: AgentAddPolicy<'_>,
+    members_only: bool,
 ) -> Result<(ChannelRecord, bool)> {
     let mut all: Vec<&[u8]> = vec![created_by];
     for pk in pubkeys {
@@ -629,8 +676,16 @@ pub async fn open_dm(
         return reopen_dm(pool, community_id, existing, created_by).await;
     }
 
-    let (channel, created) =
-        create_dm(pool, community_id, &all, created_by, by_people, policy).await?;
+    let (channel, created) = create_dm_with_policy(
+        pool,
+        community_id,
+        &all,
+        created_by,
+        by_people,
+        policy,
+        members_only,
+    )
+    .await?;
     if created {
         Ok((channel, true))
     } else {
@@ -725,6 +780,7 @@ pub enum DmGrowMode {
 /// serialized against every other membership write and archive of the DM.
 ///
 /// [`put_members`]: crate::channel_members::put_members
+#[allow(clippy::too_many_arguments)]
 pub async fn grow_dm(
     pool: &PgPool,
     community_id: CommunityId,
@@ -733,6 +789,7 @@ pub async fn grow_dm(
     additions: &[&[u8]],
     policy: AgentAddPolicy<'_>,
     mode: DmGrowMode,
+    members_only: bool,
 ) -> Result<DmGrowth> {
     for pk in additions {
         if pk.len() != 32 {
@@ -749,6 +806,9 @@ pub async fn grow_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    if members_only {
+        require_admitted_dm_additions(&mut tx, additions).await?;
+    }
     crate::channel_members::lock_channel_for_member_put(&mut tx, channel_id).await?;
 
     let members = locked_dm_members(tx.conn(), community_id, channel_id, actor).await?;
@@ -869,6 +929,7 @@ pub async fn grow_dm(
 /// agents it lacks are the caller's to add.
 ///
 /// Returns `(channel, was_created, participants)`.
+#[allow(clippy::too_many_arguments)]
 pub async fn fork_dm(
     pool: &PgPool,
     community_id: CommunityId,
@@ -877,6 +938,7 @@ pub async fn fork_dm(
     additions: &[&[u8]],
     by_people: bool,
     policy: AgentAddPolicy<'_>,
+    members_only: bool,
 ) -> Result<(ChannelRecord, bool, Vec<Vec<u8>>)> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -884,6 +946,9 @@ pub async fn fork_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    if members_only {
+        require_admitted_dm_additions(&mut tx, additions).await?;
+    }
     crate::channel_members::lock_channel_for_member_put(&mut tx, source).await?;
     let source_members = locked_dm_members(tx.conn(), community_id, source, actor).await?;
     let source_refs: Vec<&[u8]> = source_members.iter().map(Vec::as_slice).collect();
@@ -911,6 +976,7 @@ pub async fn fork_dm(
         actor,
         by_people && people_join,
         policy,
+        false,
     )
     .await?;
     if !created {
@@ -932,6 +998,26 @@ pub async fn fork_dm(
     }
     tx.commit().await?;
     Ok((channel, created, members))
+}
+
+async fn require_admitted_dm_additions(
+    tx: &mut crate::CommunityTx,
+    additions: &[&[u8]],
+) -> Result<()> {
+    let community = tx.community();
+    let admitted = crate::relay_members::lock_channel_add_candidates(
+        tx.conn(),
+        community,
+        additions.iter().copied(),
+    )
+    .await?;
+    if additions
+        .iter()
+        .any(|key| !admitted.contains(&hex::encode(key)))
+    {
+        return Err(DbError::AccessDenied("target is not a relay member".into()));
+    }
+    Ok(())
 }
 
 /// The active members of `channel_id`, read under its membership lock, after
@@ -1478,6 +1564,7 @@ impl Db {
         created_by: &[u8],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
+        members_only: bool,
     ) -> Result<(ChannelRecord, bool)> {
         let community_id = scope.home_key()?;
         crate::dm::open_dm(
@@ -1487,6 +1574,7 @@ impl Db {
             created_by,
             by_people,
             policy,
+            members_only,
         )
         .await
     }
@@ -1502,6 +1590,7 @@ impl Db {
         additions: &[&[u8]],
         policy: AgentAddPolicy<'_>,
         mode: DmGrowMode,
+        members_only: bool,
     ) -> Result<DmGrowth> {
         let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::grow_dm(
@@ -1512,6 +1601,7 @@ impl Db {
             additions,
             policy,
             mode,
+            members_only,
         )
         .await
     }
@@ -1528,6 +1618,7 @@ impl Db {
         additions: &[&[u8]],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
+        members_only: bool,
     ) -> Result<(ChannelRecord, bool, Vec<Vec<u8>>)> {
         let (community_id, source) = scope.channel_key()?;
         crate::dm::fork_dm(
@@ -1538,6 +1629,7 @@ impl Db {
             additions,
             by_people,
             policy,
+            members_only,
         )
         .await
     }

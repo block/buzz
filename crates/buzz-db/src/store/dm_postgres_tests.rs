@@ -63,7 +63,16 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
             .expect("block inserts, allow lookups");
         let first_pool = first.clone();
         let first_task = tokio::spawn(async move {
-            open_dm(&first_pool, community, &[&recipient], &author, false, ALLOW).await
+            open_dm(
+                &first_pool,
+                community,
+                &[&recipient],
+                &author,
+                false,
+                ALLOW,
+                false,
+            )
+            .await
         });
         let second_pool = second.clone();
         let second_task = tokio::spawn(async move {
@@ -75,6 +84,7 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
                     &author,
                     false,
                     ALLOW,
+                    false,
                 )
                 .await
             } else {
@@ -139,7 +149,14 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
             .expect("hidden DMs")
             .contains(&reused.id));
         let (reopened, created) = db
-            .open_dm(Scope::Home(community), &[&recipient], &author, false, ALLOW)
+            .open_dm(
+                Scope::Home(community),
+                &[&recipient],
+                &author,
+                false,
+                ALLOW,
+                false,
+            )
             .await
             .expect("interactive reuse");
         assert_eq!(reopened.id, reused.id);

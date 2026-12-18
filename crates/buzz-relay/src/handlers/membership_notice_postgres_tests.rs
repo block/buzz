@@ -473,6 +473,7 @@ async fn dm_message_from_someone_else_unhides_it() {
             &reader.public_key().to_bytes(),
             false,
             &|_: &str, _: &[u8]| Ok(()),
+            false,
         )
         .await
         .expect("open dm");
@@ -616,6 +617,7 @@ async fn dm_hide_racing_a_message_lands_after_it() {
             &reader.public_key().to_bytes(),
             false,
             &|_: &str, _: &[u8]| Ok(()),
+            false,
         )
         .await
         .expect("open dm");
