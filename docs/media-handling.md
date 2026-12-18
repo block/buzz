@@ -200,10 +200,12 @@ other tag.
   client wants zoom to be instant. Start it once the photo has settled, not
   for photos passed on the way, and keep the smaller copy showing until the
   original draws.
-- **Respect data saver.** When the device asks to save data (iOS Low Data
-  Mode, Android Data Saver or a Wi-Fi network marked metered), use medium
-  for timeline images, preload nothing, and zoom into large rather than the
-  original. An original already saved can still show.
+- **Respect data saver.** When the device asks to save data (such as iOS
+  Low Data Mode or Android Data Saver), prefer smaller variants and skip
+  downloads the user didn't ask for, such as preloading originals. How far
+  to go is up to the client: for example, medium for timeline images and
+  large rather than the original on zoom. Copies already saved can still
+  show.
 - **Load only relay URLs as variants.** Images hosted elsewhere load as
   given.
 - **Cache by variant.** Thumbnail, emoji and medium are read often and
