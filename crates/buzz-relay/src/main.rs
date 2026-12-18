@@ -1174,7 +1174,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let action_sink = Arc::new(buzz_relay::workflow_sink::RelayActionSink::new(&state));
     workflow_engine.set_action_sink(action_sink);
 
-    // Start the cron loop AFTER the action sink is wired.
+    // Start the schedule sweep AFTER the action sink is wired. It queues the
+    // `workflow.schedule` items that are missing; the worker below fires them.
     let wf_cron = Arc::clone(&workflow_engine);
     tokio::spawn(async move { wf_cron.run().await });
 
@@ -1408,6 +1409,17 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }),
         ));
     }
+
+    // Schedule workflows: each stored cron or interval workflow queued a
+    // `workflow.schedule` item due at its next fire, and the worker is the only
+    // code that fires one and queues the next.
+    outbox_workers.push((
+        "workflow schedule worker",
+        tokio::spawn(buzz_relay::handlers::workflow_schedule::run_worker(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
 
     // NIP-SL: release due schedules and publish cancellation statuses only when
     // this process meets Send Later's process-level prerequisites (configured
