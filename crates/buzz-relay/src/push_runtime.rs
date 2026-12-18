@@ -227,9 +227,9 @@ fn requeue_uncounted(job: &buzz_db::push::BatchedMatch, context: &MatchContext) 
 /// How long a job requeued on full group capacity waits: an eighth of its
 /// event's age, between 2 s and 60 s, then ±20% by `jitter` in [0, 1). The
 /// attempt is refunded, so the event's age is what grows the wait: while
-/// capacity stays full, each job comes back less often, never more than
-/// once a minute, and jobs requeued together spread out instead of
-/// returning as one wave.
+/// capacity stays full, each job comes back less often, down to about once
+/// a minute (48-72 s apart at the cap), and jobs requeued together spread
+/// out instead of returning as one wave.
 fn requeue_delay(job: &buzz_db::push::BatchedMatch, jitter: f64) -> TimeDelta {
     let age_ms = (Utc::now().timestamp() - job.event.event.created_at.as_secs() as i64)
         .max(0)

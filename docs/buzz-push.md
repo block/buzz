@@ -109,9 +109,10 @@ ordinary wakes need. If the capacity stays full for the whole deadline, the
 deferred group work goes back to the queue without spending an attempt (while
 the event can still wake anyone), so a burst only delays group wakes and never
 pushes a job to the literal fallback below. Each such requeue waits an eighth
-of the event's age, between 2 s and 60 s with ±20% jitter, so sustained
-saturation brings jobs back less often instead of adding load. If the read fails or times out,
-every lease that did not opt in
+of the event's age, between 2 s and 60 s with ±20% jitter (so about once a
+minute at most once the cap is reached), and sustained saturation brings jobs
+back less often instead of adding load. If the read fails or times out, every
+lease that did not opt in
 is matched and woken at once, a direct `p` included, and only the opted-in
 leases a group could wake (the author is in the channel, or the channel is
 listed) wait for the job's retry; an opted-in outsider in a DM or private
