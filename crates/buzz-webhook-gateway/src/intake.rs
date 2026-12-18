@@ -14,11 +14,11 @@
 use crate::http::{error, AppState};
 use crate::metrics::{record_intake, IntakeOutcome};
 use crate::providers::{adapter, VerificationSecret, VerifyError};
-use crate::store::{InsertOutcome, NewDelivery};
+use crate::store::{InsertOutcome, NewDelivery, Provider};
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::{header::HOST, HeaderMap, StatusCode},
+    http::{header::HOST, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Json, Response},
     routing::post,
     Extension, Router,
@@ -50,6 +50,7 @@ fn reply(outcome: IntakeOutcome, status: StatusCode, code: &'static str) -> Resp
 async fn receive(
     State(state): State<AppState>,
     Path(integration_id): Path<Uuid>,
+    uri: Uri,
     headers: HeaderMap,
     Extension(permits): Extension<Arc<Semaphore>>,
     body: Bytes,
@@ -76,6 +77,12 @@ async fn receive(
     };
     if request_host(&headers).as_deref()
         != Some(state.delivery_host(integration.provider, &integration.community_host))
+    {
+        return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
+    }
+    // Path<Uuid> decodes escapes and accepts aliases that a literal edge rule may miss.
+    if integration.provider == Provider::Internal
+        && uri.path() != format!("/v1/webhooks/{integration_id}")
     {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
@@ -205,9 +212,7 @@ mod tests {
     use super::*;
     use crate::http::IntakeLimits;
     use crate::secrets::{SecretKey, SecretKeyring};
-    use crate::store::{
-        DeliveryState, IntegrationConfig, MemoryStore, Mutation, Operation, Provider, Store,
-    };
+    use crate::store::{DeliveryState, IntegrationConfig, MemoryStore, Mutation, Operation, Store};
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use chrono::Utc;
@@ -387,6 +392,29 @@ mod tests {
         assert_eq!(stored.delivery.body, body.to_vec());
         assert_eq!(stored.delivery.event_type, "pull_request.opened");
         assert_eq!(stored.next_attempt_at, Some(stored.delivery.received_at));
+    }
+
+    #[tokio::test]
+    async fn internal_delivery_requires_the_literal_canonical_id() {
+        let fx = fixture(Provider::Internal, 100).await;
+        // A pending secret means the request reached the signature gate.
+        for (id, expected) in [
+            (fx.id.to_string(), StatusCode::CONFLICT),
+            (fx.id.simple().to_string(), StatusCode::NOT_FOUND),
+            (fx.id.urn().to_string(), StatusCode::NOT_FOUND),
+            (fx.id.braced().to_string(), StatusCode::NOT_FOUND),
+            (
+                fx.id.to_string().replacen('-', "%2D", 1),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let req = Request::post(format!("/v1/webhooks/{id}"))
+                .header("host", HOST_NAME)
+                .body(Body::empty())
+                .unwrap();
+            let response = fx.public.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{id}");
+        }
     }
 
     #[tokio::test]
