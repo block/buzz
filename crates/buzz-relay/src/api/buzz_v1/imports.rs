@@ -13,6 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use buzz_core::kind::KIND_STREAM_MESSAGE;
+use buzz_core::CommunityId;
 use buzz_db::channel_import::{
     ChannelImportJob, EnqueueChannelImportParams, ImportSourceType, ImportTargetMode,
 };
@@ -21,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::auth::{self, Error};
-use crate::channel_import::archive::{ArchiveChannelEntry, S3ImportArchive};
+use crate::channel_import::archive::{ArchiveChannelEntry, ArchiveError, S3ImportArchive};
+use crate::handlers::ingest::{enforce_write_restriction, BanRefusal, IngestError};
 use crate::state::AppState;
 
 /// Maximum JSON request body accepted by `POST /buzz/v1/imports/jobs`.
@@ -135,11 +138,102 @@ fn no_store_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     response
 }
 
-fn require_archive(state: &AppState) -> Result<S3ImportArchive, Error> {
+fn require_import_configured(state: &AppState) -> Result<(), Error> {
+    if state.config.channel_import.is_none() {
+        return Err(Error::new(StatusCode::NOT_FOUND, "not_found"));
+    }
+    Ok(())
+}
+
+fn require_archive(state: &AppState, community: CommunityId) -> Result<S3ImportArchive, Error> {
     let Some(cfg) = state.config.channel_import.as_ref() else {
         return Err(Error::new(StatusCode::NOT_FOUND, "not_found"));
     };
-    S3ImportArchive::from_config(cfg).map_err(|_| Error::unavailable())
+    S3ImportArchive::for_community(cfg, community).map_err(map_archive_error)
+}
+
+fn map_archive_error(err: ArchiveError) -> Error {
+    match err {
+        ArchiveError::NotFound { .. } => Error::new(StatusCode::NOT_FOUND, "not_found"),
+        _ => Error::unavailable(),
+    }
+}
+
+fn map_write_restriction_error(err: IngestError) -> Error {
+    match err {
+        IngestError::Ban {
+            refusal: BanRefusal::Unavailable,
+            ..
+        }
+        | IngestError::Internal(_)
+        | IngestError::Migration(_) => Error::unavailable(),
+        IngestError::Ban {
+            refusal: BanRefusal::Banned(_),
+            ..
+        }
+        | IngestError::AuthFailed(_)
+        | IngestError::NipFiDenied(_)
+        | IngestError::Rejected(_)
+        | IngestError::CanvasConflict(_) => Error::new(StatusCode::FORBIDDEN, "forbidden"),
+    }
+}
+
+/// Whether an import job without a `target_channel_id` yet is readable by
+/// authenticated community members.
+///
+/// Pending `new`-channel jobs will create an open channel, so they are readable.
+/// An `existing`-channel job without a target ID is unexpected and fails closed.
+fn can_view_unassigned_target_mode(target_mode: ImportTargetMode) -> bool {
+    matches!(target_mode, ImportTargetMode::New)
+}
+
+/// Whether `actor_bytes` is allowed to read metadata for `job`.
+///
+/// Jobs with a `target_channel_id` require read access to that channel so
+/// private channel UUIDs and names are never exposed to non-members.
+async fn can_view_import_job(
+    state: &AppState,
+    community: CommunityId,
+    actor_bytes: &[u8],
+    job: &ChannelImportJob,
+) -> Result<bool, Error> {
+    let Some(ch_id) = job.target_channel_id else {
+        return Ok(can_view_unassigned_target_mode(job.target_mode));
+    };
+    state
+        .can_read_channel_cached(community, actor_bytes, ch_id)
+        .await
+        .map_err(|_| Error::unavailable())
+}
+
+/// Filter import jobs to those `actor_bytes` is allowed to see, deduplicating
+/// per-channel read checks within a single request.
+async fn filter_viewable_import_jobs(
+    state: &AppState,
+    community: CommunityId,
+    actor_bytes: &[u8],
+    jobs: Vec<ChannelImportJob>,
+) -> Result<Vec<ChannelImportJob>, Error> {
+    let mut channel_access: HashMap<Uuid, bool> = HashMap::new();
+    let mut visible = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let allowed = match job.target_channel_id {
+            Some(ch_id) => {
+                if let Some(&cached) = channel_access.get(&ch_id) {
+                    cached
+                } else {
+                    let readable = can_view_import_job(state, community, actor_bytes, &job).await?;
+                    channel_access.insert(ch_id, readable);
+                    readable
+                }
+            }
+            None => can_view_import_job(state, community, actor_bytes, &job).await?,
+        };
+        if allowed {
+            visible.push(job);
+        }
+    }
+    Ok(visible)
 }
 
 /// Validate a user-supplied name for a new archive channel.
@@ -161,27 +255,28 @@ fn role_may_import_existing(role: Option<&str>) -> bool {
 
 /// `GET /buzz/v1/imports/catalog`
 ///
-/// Lists channels available in the pre-staged S3 `index.json`, annotated with
-/// this community's most recent import job per source channel (if any).
+/// Lists channels available in the community's pre-staged S3 `index.json`,
+/// annotated with the requester's most recent visible import job per source
+/// channel (if any).
 pub(super) async fn catalog(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, Error> {
-    let archive = require_archive(&state)?;
+    require_import_configured(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
+    let actor_bytes = principal.actor.to_bytes();
+    let archive = require_archive(&state, community)?;
 
-    let index = archive
-        .load_index()
-        .await
-        .map_err(|_| Error::unavailable())?;
+    let index = archive.load_index().await.map_err(map_archive_error)?;
     let jobs = state
         .db
         .list_channel_import_jobs(Scope::Community(community))
         .await
         .map_err(|_| Error::unavailable())?;
+    let jobs = filter_viewable_import_jobs(&state, community, &actor_bytes, jobs).await?;
 
     // list_channel_import_jobs is ordered newest-first; keep the newest non-failed
     // job per source_channel_id (falling back to newest failed job if none active).
@@ -232,22 +327,26 @@ pub(super) async fn catalog(
 
 /// `GET /buzz/v1/imports/jobs`
 ///
-/// Lists recent opt-in channel import jobs for the authenticated community.
+/// Lists recent opt-in channel import jobs visible to the authenticated requester.
 pub(super) async fn list_jobs(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, Error> {
-    let _archive = require_archive(&state)?;
+    require_import_configured(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
+    let actor_bytes = principal.actor.to_bytes();
+    let _archive = require_archive(&state, community)?;
 
     let jobs = state
         .db
         .list_channel_import_jobs(Scope::Community(community))
         .await
-        .map_err(|_| Error::unavailable())?
+        .map_err(|_| Error::unavailable())?;
+    let jobs = filter_viewable_import_jobs(&state, community, &actor_bytes, jobs)
+        .await?
         .into_iter()
         .map(JobResponse::from)
         .collect();
@@ -257,7 +356,7 @@ pub(super) async fn list_jobs(
 
 /// `GET /buzz/v1/imports/jobs/{id}`
 ///
-/// Returns live status and progress for one import job in the community.
+/// Returns live status and progress for one import job visible to the requester.
 pub(super) async fn get_job(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
@@ -265,9 +364,11 @@ pub(super) async fn get_job(
     OriginalUri(uri): OriginalUri,
     Path(job_id): Path<Uuid>,
 ) -> Result<Response, Error> {
-    let _archive = require_archive(&state)?;
+    require_import_configured(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
+    let actor_bytes = principal.actor.to_bytes();
+    let _archive = require_archive(&state, community)?;
 
     let job = state
         .db
@@ -276,14 +377,18 @@ pub(super) async fn get_job(
         .map_err(|_| Error::unavailable())?
         .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
 
+    if !can_view_import_job(&state, community, &actor_bytes, &job).await? {
+        return Err(Error::new(StatusCode::NOT_FOUND, "not_found"));
+    }
+
     Ok(no_store_json(StatusCode::OK, &JobResponse::from(job)))
 }
 
 /// `POST /buzz/v1/imports/jobs`
 ///
-/// Enqueues an opt-in server-side import job for one channel from the S3 catalog.
-/// Existing-channel imports require the requester to be an `owner` or `admin`
-/// of the target channel.
+/// Enqueues an opt-in server-side import job for one channel from the community's
+/// S3 catalog. Existing-channel imports require the requester to be an `owner`
+/// or `admin` of the target channel.
 pub(super) async fn create_job(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
@@ -291,12 +396,22 @@ pub(super) async fn create_job(
     OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<Response, Error> {
-    let archive = require_archive(&state)?;
+    require_import_configured(&state)?;
     if body.len() > MAX_REQUEST_BYTES {
         return Err(Error::invalid());
     }
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
+    enforce_write_restriction(
+        &state,
+        &principal.tenant,
+        KIND_STREAM_MESSAGE,
+        &principal.actor,
+    )
+    .await
+    .map_err(map_write_restriction_error)?;
+
     let community = principal.tenant.community();
+    let archive = require_archive(&state, community)?;
     let actor_bytes = principal.actor.to_bytes().to_vec();
 
     let req: CreateImportJobRequest =
@@ -313,11 +428,8 @@ pub(super) async fn create_job(
         }
     }
 
-    // Verify source channel exists in the S3 archive catalog.
-    let index = archive
-        .load_index()
-        .await
-        .map_err(|_| Error::unavailable())?;
+    // Verify source channel exists in the community's S3 archive catalog.
+    let index = archive.load_index().await.map_err(map_archive_error)?;
     let entry = index
         .channels
         .into_iter()
@@ -452,5 +564,90 @@ mod tests {
         let parsed: CreateImportJobRequest = serde_json::from_str(good).unwrap();
         assert_eq!(parsed.source_type, "slack");
         assert_eq!(parsed.target_channel_name.as_deref(), Some("team-slack"));
+    }
+
+    #[test]
+    fn write_restriction_error_maps_denials_to_403_and_outage_to_503() {
+        let timeout_err = map_write_restriction_error(IngestError::AuthFailed(
+            "restricted: you are timed out until 1700000000".to_string(),
+        ));
+        assert!(matches!(
+            timeout_err,
+            Error::Application {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+            }
+        ));
+
+        let own_ban_err = map_write_restriction_error(IngestError::Ban {
+            refusal: BanRefusal::Banned(crate::handlers::auth::BanSource::Own),
+            legacy: Box::new(IngestError::AuthFailed(
+                "blocked: you are banned from this community".to_string(),
+            )),
+        });
+        assert!(matches!(
+            own_ban_err,
+            Error::Application {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+            }
+        ));
+
+        let owner_ban_err = map_write_restriction_error(IngestError::Ban {
+            refusal: BanRefusal::Banned(crate::handlers::auth::BanSource::Owner),
+            legacy: Box::new(IngestError::AuthFailed(
+                "blocked: you are banned from this community".to_string(),
+            )),
+        });
+        assert!(matches!(
+            owner_ban_err,
+            Error::Application {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+            }
+        ));
+
+        let unavailable_err = map_write_restriction_error(IngestError::Ban {
+            refusal: BanRefusal::Unavailable,
+            legacy: Box::new(IngestError::Internal(
+                "error: internal error checking restriction state".to_string(),
+            )),
+        });
+        assert!(matches!(
+            unavailable_err,
+            Error::Application {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+            }
+        ));
+
+        let internal_err = map_write_restriction_error(IngestError::Internal(
+            "error: unexpected storage fault".to_string(),
+        ));
+        assert!(matches!(
+            internal_err,
+            Error::Application {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+            }
+        ));
+    }
+
+    #[test]
+    fn unassigned_target_mode_visibility_allows_new_and_fails_closed_for_existing() {
+        assert!(can_view_unassigned_target_mode(ImportTargetMode::New));
+        assert!(!can_view_unassigned_target_mode(ImportTargetMode::Existing));
+    }
+
+    #[test]
+    fn archive_error_mapping_maps_config_failure_to_503() {
+        let err = map_archive_error(ArchiveError::Config("bad region".to_string()));
+        assert!(matches!(
+            err,
+            Error::Application {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+            }
+        ));
     }
 }
