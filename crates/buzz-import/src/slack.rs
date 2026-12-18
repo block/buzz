@@ -119,6 +119,10 @@ pub struct SlackMessage {
     /// Thread root timestamp when this message is a reply (or root with replies).
     #[serde(default)]
     pub thread_ts: Option<String>,
+    /// Original message timestamp on Slack edit/delete log records
+    /// (`message_changed` / `message_deleted`).
+    #[serde(default)]
+    pub original_ts: Option<String>,
     /// Author's Slack user ID.
     #[serde(default)]
     pub user: Option<String>,
@@ -240,6 +244,19 @@ pub enum SlackConvertError {
         /// Maximum allowed characters.
         limit: usize,
     },
+    /// Selected channel contains Slack edit/delete log records (`message_changed`
+    /// / `message_deleted` / `original_ts`), which cannot be imported safely
+    /// without folding edits and removals into their original messages.
+    #[error(
+        "channel contains unsupported Slack edit/delete log record ({subtype} at ts={ts:?}); \
+         export without edit/delete logs or fold edits and deletions before importing"
+    )]
+    UnsupportedEditDeleteLog {
+        /// Observed subtype (or `"original_ts"`).
+        subtype: String,
+        /// Slack message timestamp.
+        ts: String,
+    },
 }
 
 /// Maximum UTF-8 bytes used for any resolved user or channel display name.
@@ -256,6 +273,40 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Strip control characters, trim whitespace, and cap at `max_bytes` on a UTF-8
+/// character boundary so wire identifier validation never rejects an entire
+/// channel over one messy filename, MIME type, or bot username.
+fn sanitize_identifier(raw: &str, max_bytes: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8(trimmed, max_bytes).trim();
+    (!bounded.is_empty()).then(|| bounded.to_string())
+}
+
+/// Sanitize an optional Slack MIME type: drop empty strings, control chars, or
+/// values containing whitespace/exceeding `MAX_MIME_TYPE_CHARS`.
+fn sanitize_mime_type(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    let cleaned = sanitize_identifier(s, crate::wire::MAX_MIME_TYPE_CHARS)?;
+    if cleaned.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(cleaned)
+}
+
 /// Noise subtypes skipped during historical import.
 fn is_ignored_subtype(subtype: Option<&str>) -> bool {
     matches!(
@@ -268,6 +319,9 @@ fn is_ignored_subtype(subtype: Option<&str>) -> bool {
                 | "channel_name"
                 | "channel_archive"
                 | "channel_unarchive"
+                | "channel_convert_to_private"
+                | "channel_convert_to_public"
+                | "channel_posting_permissions"
                 | "group_join"
                 | "group_leave"
                 | "group_topic"
@@ -277,6 +331,7 @@ fn is_ignored_subtype(subtype: Option<&str>) -> bool {
                 | "group_unarchive"
                 | "pinned_item"
                 | "unpinned_item"
+                | "reminder_add"
                 | "bot_add"
                 | "bot_remove"
                 | "tombstone"
@@ -412,7 +467,11 @@ fn convert_mrkdwn_bounded(
                 "channel" => push_checked(&mut out, "@channel")?,
                 "everyone" => push_checked(&mut out, "@everyone")?,
                 _ if !label.is_empty() => {
-                    push_checked(&mut out, truncate_utf8(label, MAX_DISPLAY_NAME_BYTES))?;
+                    let clean_label = unescape_slack_entities(label);
+                    push_checked(
+                        &mut out,
+                        truncate_utf8(&clean_label, MAX_DISPLAY_NAME_BYTES),
+                    )?;
                 }
                 _ => {
                     push_checked(&mut out, "@")?;
@@ -446,7 +505,112 @@ fn convert_mrkdwn_bounded(
     }
 
     push_checked(&mut out, &unescape_slack_entities(rest))?;
-    Ok(out)
+    let styled = convert_slack_emphasis(&out);
+    let styled_chars = styled.chars().count();
+    if styled_chars > max_chars {
+        return Err(styled_chars);
+    }
+    Ok(styled)
+}
+
+/// Translate Slack `*bold*` -> `**bold**` and `~strike~` -> `~~strike~~` while
+/// skipping fenced code blocks (`` ```...``` ``) and inline code spans (`` `...` ``).
+fn convert_slack_emphasis(text: &str) -> String {
+    if !text.contains('*') && !text.contains('~') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+
+    while i < len {
+        if text[i..].starts_with("```") {
+            out.push_str(&convert_inline_emphasis(&text[seg_start..i]));
+            let fence_start = i;
+            i += 3;
+            if let Some(rel_end) = text[i..].find("```") {
+                i += rel_end + 3;
+            } else {
+                i = len;
+            }
+            out.push_str(&text[fence_start..i]);
+            seg_start = i;
+        } else if bytes[i] == b'`' {
+            out.push_str(&convert_inline_emphasis(&text[seg_start..i]));
+            let tick_start = i;
+            i += 1;
+            if let Some(rel_end) = text[i..].find('`') {
+                i += rel_end + 1;
+            } else {
+                i = len;
+            }
+            out.push_str(&text[tick_start..i]);
+            seg_start = i;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+    }
+    out.push_str(&convert_inline_emphasis(&text[seg_start..]));
+    out
+}
+
+fn is_emphasis_boundary(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => !c.is_alphanumeric(),
+    }
+}
+
+fn convert_inline_emphasis(seg: &str) -> String {
+    let chars: Vec<char> = seg.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(seg.len() + 8);
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        if (c == '*' || c == '~')
+            && (i == 0 || chars[i - 1] != c)
+            && (i + 1 < n && chars[i + 1] != c && !chars[i + 1].is_whitespace())
+            && is_emphasis_boundary(i.checked_sub(1).and_then(|p| chars.get(p).copied()))
+        {
+            // Look for matching single closing delimiter on the same line.
+            let mut j = i + 1;
+            let mut matched = None;
+            while j < n {
+                if chars[j] == '\n' {
+                    break;
+                }
+                if chars[j] == c {
+                    let prev_ok = !chars[j - 1].is_whitespace();
+                    let next_is_same = j + 1 < n && chars[j + 1] == c;
+                    let after_ok = is_emphasis_boundary(chars.get(j + 1).copied());
+                    if prev_ok && !next_is_same && after_ok {
+                        matched = Some(j);
+                        break;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = matched {
+                out.push(c);
+                out.push(c);
+                for ch in &chars[i + 1..end] {
+                    out.push(*ch);
+                }
+                out.push(c);
+                out.push(c);
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn resolve_author(
@@ -590,10 +754,24 @@ pub fn convert_slack_messages(
         if !msg.msg_type.is_empty() && msg.msg_type != "message" {
             continue;
         }
+        if matches!(
+            msg.subtype.as_deref(),
+            Some("message_changed" | "message_deleted")
+        ) || msg.original_ts.is_some()
+        {
+            return Err(SlackConvertError::UnsupportedEditDeleteLog {
+                subtype: msg
+                    .subtype
+                    .clone()
+                    .unwrap_or_else(|| "original_ts".to_string()),
+                ts: msg.ts.clone(),
+            });
+        }
         if is_ignored_subtype(msg.subtype.as_deref()) {
             continue;
         }
-        let Some((secs, ms)) = parse_slack_ts(&msg.ts) else {
+        let clean_ts = msg.ts.trim().to_string();
+        let Some((secs, ms)) = parse_slack_ts(&clean_ts) else {
             continue;
         };
         if let Some(cutoff) = options.cutoff_before_ts {
@@ -601,10 +779,18 @@ pub fn convert_slack_messages(
                 continue;
             }
         }
-        if !seen_ts.insert(msg.ts.clone()) {
+        if !seen_ts.insert(clean_ts.clone()) {
             continue;
         }
-        parsed.push((secs, ms, msg));
+        let mut normalized = msg;
+        normalized.ts = clean_ts;
+        normalized.thread_ts = normalized
+            .thread_ts
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        parsed.push((secs, ms, normalized));
     }
 
     parsed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.ts.cmp(&b.2.ts)));
@@ -620,12 +806,12 @@ pub fn convert_slack_messages(
             &msg,
             user_names,
             channel_names,
-            crate::wire::MAX_CONTENT_CHARS,
+            crate::wire::MAX_WIRE_CONTENT_CHARS,
         )
         .map_err(|chars| SlackConvertError::MessageTooLarge {
             ts: msg.ts.clone(),
             chars,
-            limit: crate::wire::MAX_CONTENT_CHARS,
+            limit: crate::wire::MAX_WIRE_CONTENT_CHARS,
         })?;
 
         let mut attachments = Vec::new();
@@ -633,17 +819,20 @@ pub fn convert_slack_messages(
             let name = file
                 .name
                 .as_deref()
-                .or(file.title.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("attachment")
-                .to_string();
+                .and_then(|s| sanitize_identifier(s, 256))
+                .or_else(|| {
+                    file.title
+                        .as_deref()
+                        .and_then(|s| sanitize_identifier(s, 256))
+                })
+                .unwrap_or_else(|| "attachment".to_string());
+            let mime_type = sanitize_mime_type(file.mimetype.as_deref());
             if let Some(ref url) = file.uploaded_url {
                 attachments.push(ImportAttachment {
                     name,
                     url: Some(url.clone()),
                     sha256: file.uploaded_sha256.clone(),
-                    mime_type: file.mimetype.clone(),
+                    mime_type,
                     size: file.size,
                 });
             } else {
@@ -652,7 +841,7 @@ pub fn convert_slack_messages(
                         name,
                         url: None,
                         sha256: None,
-                        mime_type: file.mimetype.clone(),
+                        mime_type,
                         size: file.size,
                     }),
                     MissingMediaPolicy::Omit => {}
@@ -669,10 +858,15 @@ pub fn convert_slack_messages(
         let reactions: Vec<ImportReaction> = msg
             .reactions
             .iter()
-            .filter(|r| !r.name.trim().is_empty() && r.count > 0)
-            .map(|r| ImportReaction {
-                name: r.name.trim().to_string(),
-                count: r.count,
+            .filter_map(|r| {
+                if r.count == 0 {
+                    return None;
+                }
+                let name = sanitize_identifier(&r.name, 64)?;
+                Some(ImportReaction {
+                    name,
+                    count: r.count,
+                })
             })
             .collect();
 
@@ -688,8 +882,10 @@ pub fn convert_slack_messages(
         };
         let broadcast = msg.subtype.as_deref() == Some("thread_broadcast");
         let mut author = resolve_author(&msg, user_names, &options.trusted_actor_pubkeys);
-        author.display_name =
-            truncate_utf8(&author.display_name, MAX_DISPLAY_NAME_BYTES).to_string();
+        author.source_id =
+            sanitize_identifier(&author.source_id, 128).unwrap_or_else(|| "unknown".to_string());
+        author.display_name = sanitize_identifier(&author.display_name, MAX_DISPLAY_NAME_BYTES)
+            .unwrap_or_else(|| author.source_id.clone());
         let source_message_id = msg.ts.clone();
         retained_ts.insert(source_message_id.clone());
 
@@ -1185,13 +1381,13 @@ mod tests {
         assert_eq!(out[1].content, "PagerDuty incident triggered & assigned");
         assert_eq!(out[2].content, "Heads up:\n\nRelease 1.2 is live");
 
-        // Oversized attachment text must still enforce MAX_CONTENT_CHARS.
+        // Oversized attachment text must still enforce MAX_WIRE_CONTENT_CHARS.
         let huge_att = SlackMessage {
             msg_type: "message".into(),
             ts: "1700000104.000000".into(),
             bot_id: Some("B1".into()),
             attachments: vec![SlackAttachment {
-                text: Some("x".repeat(crate::wire::MAX_CONTENT_CHARS + 1)),
+                text: Some("x".repeat(crate::wire::MAX_WIRE_CONTENT_CHARS + 1)),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1204,5 +1400,94 @@ mod tests {
         )
         .expect_err("oversized attachment text must fail closed");
         assert!(matches!(err, SlackConvertError::MessageTooLarge { .. }));
+    }
+
+    #[test]
+    fn refuses_edit_delete_logs_sanitizes_messy_metadata_and_translates_emphasis() {
+        // Edit/delete log records MUST fail closed rather than republishing deleted text.
+        let edit_log = SlackMessage {
+            msg_type: "message".into(),
+            subtype: Some("message_changed".into()),
+            ts: "1700000200.000000".into(),
+            original_ts: Some("1700000100.000000".into()),
+            text: "edited text".into(),
+            ..Default::default()
+        };
+        let err = convert_slack_messages(
+            vec![edit_log],
+            &HashMap::new(),
+            &HashMap::new(),
+            &SlackConvertOptions::default(),
+        )
+        .expect_err("message_changed edit log must fail closed");
+        assert!(matches!(
+            err,
+            SlackConvertError::UnsupportedEditDeleteLog { .. }
+        ));
+
+        let delete_log = SlackMessage {
+            msg_type: "message".into(),
+            subtype: Some("message_deleted".into()),
+            ts: "1700000201.000000".into(),
+            original_ts: Some("1700000100.000000".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            convert_slack_messages(
+                vec![delete_log],
+                &HashMap::new(),
+                &HashMap::new(),
+                &SlackConvertOptions::default(),
+            ),
+            Err(SlackConvertError::UnsupportedEditDeleteLog { .. })
+        ));
+
+        // Messy attachment filename/mimetype/bot username must sanitize cleanly and
+        // pass canonical wire validation (`validate_batch_request`).
+        let messy = SlackMessage {
+            msg_type: "message".into(),
+            ts: "1700000300.000000".into(),
+            bot_id: Some("B1".into()),
+            username: Some("Alert\x07Bot\nName".into()),
+            text: "Check *bold* and ~strike~ keep `*code*` and ```\n*fenced*\n``` <!subteam^S1|@eng &amp; ops>"
+                .into(),
+            files: vec![SlackFile {
+                name: Some(format!("{}\x00.pdf", "é".repeat(200))),
+                title: None,
+                mimetype: Some(String::new()), // empty mimetype must drop to None
+                size: Some(12),
+                uploaded_url: None,
+                uploaded_sha256: None,
+            }],
+            ..Default::default()
+        };
+        let noise = SlackMessage {
+            msg_type: "message".into(),
+            subtype: Some("channel_convert_to_private".into()),
+            ts: "1700000301.000000".into(),
+            text: "converted channel".into(),
+            ..Default::default()
+        };
+        let converted = convert_slack_messages(
+            vec![messy, noise],
+            &HashMap::new(),
+            &HashMap::new(),
+            &SlackConvertOptions::default(),
+        )
+        .expect("messy metadata sanitizes cleanly");
+        assert_eq!(converted.len(), 1);
+        assert_eq!(
+            converted[0].content,
+            "Check **bold** and ~~strike~~ keep `*code*` and ```\n*fenced*\n``` @eng & ops"
+        );
+        assert!(converted[0].attachments[0].mime_type.is_none());
+        assert!(converted[0].attachments[0].name.len() <= 256);
+        assert!(
+            crate::wire::validate_batch_request(&crate::wire::CommitImportBatchRequest {
+                seq: 1,
+                messages: converted,
+            })
+            .is_ok()
+        );
     }
 }
