@@ -644,8 +644,11 @@ async fn a_conversion_whose_snapshot_fails_changes_nothing() {
 /// unread preview, and find the conversion that carried it by `#e` and `#h`.
 /// A resend of the conversion is a duplicate and stores the notice once.
 ///
-/// Mutation: skip the notice's fan-out after commit, or store it outside the
-/// conversion's transaction → RED.
+/// The 39000 that says the DM is a channel reaches a member's connection
+/// before the notice, since clients alert by the channel's type at arrival.
+///
+/// Mutation: skip the notice's fan-out after commit, dispatch it apart from
+/// the 39000, or store it outside the conversion's transaction → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_conversion_notice_is_an_ordinary_message_stored_once() {
@@ -657,7 +660,7 @@ async fn the_conversion_notice_is_an_ordinary_message_stored_once() {
         &state,
         &tenant,
         &c,
-        serde_json::json!({"kinds": [9], "#h": [dm.to_string()]}),
+        serde_json::json!({"kinds": [9, 39000]}),
         Some(dm),
     );
 
@@ -670,20 +673,51 @@ async fn the_conversion_notice_is_an_ordinary_message_stored_once() {
     assert!(result.accepted, "{:?}", result.message);
     let notice_id = notice.id.to_hex();
 
-    let mut delivered = Vec::new();
-    while let Ok(frame) = live.try_recv() {
+    // Delivery runs after commit; wait for the notice, then for any late
+    // frame, so a second copy would show.
+    let mut delivered: Vec<(u64, String)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let wait = if delivered.iter().any(|(_, id)| *id == notice_id) {
+            std::time::Duration::from_millis(200)
+        } else {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+        let Ok(Some(frame)) = tokio::time::timeout(wait, live.recv()).await else {
+            break;
+        };
         let axum::extract::ws::Message::Text(text) = frame else {
             continue;
         };
         let message: serde_json::Value = serde_json::from_str(&text).expect("relay frame");
         if message[0] == "EVENT" {
-            delivered.push(message[2]["id"].as_str().expect("id").to_owned());
+            delivered.push((
+                message[2]["kind"].as_u64().expect("kind"),
+                message[2]["id"].as_str().expect("id").to_owned(),
+            ));
         }
     }
+    let notices: Vec<usize> = delivered
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _))| *kind == 9)
+        .map(|(at, _)| at)
+        .collect();
     assert_eq!(
-        delivered,
-        std::slice::from_ref(&notice_id),
-        "C gets the notice live once"
+        notices.len(),
+        1,
+        "C gets the notice live once: {delivered:?}"
+    );
+    assert_eq!(delivered[notices[0]].1, notice_id);
+    // C's app decides how to alert by the channel's type when the notice
+    // arrives, so the 39000 saying it is a channel comes first.
+    let metadata = delivered
+        .iter()
+        .position(|(kind, _)| *kind == 39000)
+        .expect("C gets the new 39000 live");
+    assert!(
+        metadata < notices[0],
+        "the 39000 arrives before the notice: {delivered:?}"
     );
 
     let messages = serde_json::json!({"kinds": [9], "#h": [dm.to_string()]});
