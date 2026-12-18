@@ -520,8 +520,6 @@ async fn refused_commands_change_nothing() {
         .execute(f.state.db.pool())
         .await
         .expect("archive");
-    f.state
-        .invalidate_channel_write_meta_local(f.tenant.community(), channel);
     let archived = command(&owner, KIND_UNPIN_MESSAGE, channel, &message);
     assert_eq!(
         refusal(f.send(&owner, archived.clone()).await),

@@ -1706,10 +1706,10 @@ async fn refusal(
     }
     let row = match state
         .db
-        .get_channel_write_meta_read_at(buzz_db::Scope::Channel(community, channel))
+        .get_channel_write_meta(buzz_db::Scope::Channel(community, channel), &author)
         .await
     {
-        Ok(read) => read.value,
+        Ok(row) => row,
         Err(DbError::ChannelNotFound(_)) => return Ok(Refusal::ChannelDeleted),
         Err(e) => return Err(db_err(e)),
     };

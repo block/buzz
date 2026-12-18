@@ -2679,39 +2679,6 @@ pub async fn get_member_counts_bulk(
     Ok(map)
 }
 
-/// Get the active role of a pubkey in a channel, **including `writer`**,
-/// stamped with connection checkout time for fenced caching.
-///
-/// Returns `None` if the pubkey is not an active member. This is write
-/// authority's source: a writer row is active here and nowhere in the read
-/// membership queries above. Do not use `role.is_some()` as "may read".
-pub async fn get_member_role_read_at(
-    pool: &PgPool,
-    community_id: CommunityId,
-    channel_id: Uuid,
-    pubkey: &[u8],
-) -> Result<ReadAt<Option<String>>> {
-    let mut connection = crate::observability::acquire_writer(
-        pool,
-        crate::observability::WriterOperation::Authorization,
-    )
-    .await?;
-    let read_at = std::time::Instant::now();
-    // scope-lint: roster: the role lookup behind the write gate must see writers
-    let row = sqlx::query(
-        "SELECT cm.role::text AS role FROM channel_members cm \
-         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL",
-    )
-    .bind(community_id.as_uuid())
-    .bind(channel_id)
-    .bind(pubkey)
-    .fetch_optional(&mut *connection)
-    .await?;
-    let value = row.map(|r| r.try_get("role")).transpose()?;
-    Ok(ReadAt { value, read_at })
-}
-
 /// Get the active role of a pubkey in a channel, **including `writer`**.
 ///
 /// Returns `None` if the pubkey is not an active member. This is write
@@ -2723,9 +2690,23 @@ pub async fn get_member_role(
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<Option<String>> {
-    get_member_role_read_at(pool, community_id, channel_id, pubkey)
-        .await
-        .map(|read| read.value)
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    // scope-lint: roster: the role lookup behind the write gate must see writers
+    let row = sqlx::query(
+        "SELECT cm.role::text AS role FROM channel_members cm \
+         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(pubkey)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(row.map(|r| r.try_get("role")).transpose()?)
 }
 
 impl Db {
@@ -3420,20 +3401,6 @@ impl Db {
     ) -> Result<std::collections::HashMap<Uuid, i64>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         get_member_counts_bulk(&self.pool, community_id, channel_ids).await
-    }
-
-    /// Get the active role of a pubkey in a channel, stamped with connection
-    /// checkout time for fenced caching.
-    ///
-    /// Scope: [`Scope::Channel`].
-    #[datastore_span(name = "get_member_role", system = "postgresql")]
-    pub async fn get_member_role_read_at(
-        &self,
-        scope: Scope,
-        pubkey: &[u8],
-    ) -> Result<ReadAt<Option<String>>> {
-        let (community_id, channel_id) = scope.channel_key()?;
-        get_member_role_read_at(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Get the active role of a pubkey in a channel.

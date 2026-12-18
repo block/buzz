@@ -7,7 +7,6 @@ use buzz_auth::Scope as AuthScope;
 use buzz_core::{CommunityId, TenantContext};
 use buzz_db::channel::{ChannelType, ChannelVisibility, MemberRole};
 use buzz_db::{migration, Scope};
-use buzz_pubsub::cache_invalidation::CacheInvalidation;
 use chrono::{DateTime, Utc};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use sqlx::postgres::PgPoolOptions;
@@ -359,9 +358,10 @@ fn kind9_event(keys: &Keys, channel_id: Uuid, body: &str) -> nostr::Event {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
+async fn write_path_observes_remote_edits_without_invalidation() {
     let tmp = TempRelayDb::create().await;
     let state = build_state(&tmp.direct_url).await;
+    let editor = build_state(&tmp.direct_url).await;
 
     let community_uuid = Uuid::new_v4();
     let community = CommunityId::from_uuid(community_uuid);
@@ -408,38 +408,16 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .await
         .expect("warmup kind:9 must succeed");
     assert!(res.accepted);
-    assert!(
-        state
-            .channel_write_meta_cache
-            .entry(&(community, channel.id))
-            .is_some(),
-        "channel_write_meta_cache must be populated after live write"
-    );
-    assert_eq!(
-        state
-            .member_role_cache
-            .entry(&(community, channel.id, member_bytes.to_vec()))
-            .map(|(v, _)| v),
-        Some(Some("member".to_owned())),
-        "member_role_cache must be populated after live write"
-    );
 
     let enable_ttl = EventBuilder::new(Kind::Custom(9002), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["ttl", "3600"]).expect("ttl"))
         .sign_with_keys(&owner)
         .expect("sign ttl edit");
-    let res = ingest_event(&state, &tenant, enable_ttl, auth_for(&owner))
+    let res = ingest_event(&editor, &tenant, enable_ttl, auth_for(&owner))
         .await
         .expect("ttl edit must succeed");
     assert!(res.accepted);
-    assert!(
-        state
-            .channel_write_meta_cache
-            .entry(&(community, channel.id))
-            .is_none(),
-        "kind:9002 must invalidate channel_write_meta_cache immediately"
-    );
 
     let rewound = Utc::now() + chrono::Duration::seconds(300);
     sqlx::query("UPDATE channels SET ttl_deadline = $3 WHERE community_id = $1 AND id = $2")
@@ -473,7 +451,7 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .tag(Tag::parse(["archived", "true"]).expect("archived"))
         .sign_with_keys(&owner)
         .expect("sign archive");
-    let res = ingest_event(&state, &tenant, archive_ev, auth_for(&owner))
+    let res = ingest_event(&editor, &tenant, archive_ev, auth_for(&owner))
         .await
         .expect("archive edit must succeed");
     assert!(res.accepted);
@@ -496,7 +474,7 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .tag(Tag::parse(["archived", "false"]).expect("unarchived"))
         .sign_with_keys(&owner)
         .expect("sign unarchive");
-    let res = ingest_event(&state, &tenant, unarchive_ev, auth_for(&owner))
+    let res = ingest_event(&editor, &tenant, unarchive_ev, auth_for(&owner))
         .await
         .expect("unarchive edit must succeed");
     assert!(res.accepted);
@@ -512,17 +490,10 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .tag(Tag::parse(["p", &member.public_key().to_hex(), "guest"]).expect("p guest"))
         .sign_with_keys(&owner)
         .expect("sign demote");
-    let res = ingest_event(&state, &tenant, demote, auth_for(&owner))
+    let res = ingest_event(&editor, &tenant, demote, auth_for(&owner))
         .await
         .expect("demote to guest must succeed");
     assert!(res.accepted);
-    assert!(
-        state
-            .member_role_cache
-            .entry(&(community, channel.id, member_bytes.to_vec()))
-            .is_none(),
-        "role change must invalidate member_role_cache immediately"
-    );
 
     let guest_post = kind9_event(&member, channel.id, "guest cannot post");
     let err = match ingest_event(&state, &tenant, guest_post, auth_for(&member)).await {
@@ -542,7 +513,7 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         .tag(Tag::parse(["p", &member.public_key().to_hex(), "member"]).expect("p member"))
         .sign_with_keys(&owner)
         .expect("sign promote");
-    ingest_event(&state, &tenant, promote, auth_for(&owner))
+    ingest_event(&editor, &tenant, promote, auth_for(&owner))
         .await
         .expect("promote");
     ingest_event(
@@ -553,26 +524,15 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
     )
     .await
     .expect("re-promoted member writes");
-    assert!(state
-        .member_role_cache
-        .entry(&(community, channel.id, member_bytes.to_vec()))
-        .is_some());
 
     let remove = EventBuilder::new(Kind::Custom(9001), "")
         .tag(Tag::parse(["h", &channel.id.to_string()]).expect("h"))
         .tag(Tag::parse(["p", &member.public_key().to_hex()]).expect("p remove"))
         .sign_with_keys(&owner)
         .expect("sign remove");
-    ingest_event(&state, &tenant, remove, auth_for(&owner))
+    ingest_event(&editor, &tenant, remove, auth_for(&owner))
         .await
         .expect("remove member");
-    assert!(
-        state
-            .member_role_cache
-            .entry(&(community, channel.id, member_bytes.to_vec()))
-            .is_none(),
-        "member removal must invalidate member_role_cache immediately"
-    );
     let removed_post = kind9_event(&member, channel.id, "removed member cannot post");
     assert!(
         ingest_event(&state, &tenant, removed_post, auth_for(&member))
@@ -581,45 +541,7 @@ async fn write_path_cache_invalidation_on_edit_archive_ttl_and_role_change() {
         "removed member must be rejected immediately"
     );
 
-    let _ = state
-        .channel_write_meta_cached(community, channel.id)
-        .await
-        .expect("refill write meta cache");
-    let _ = state
-        .member_role_cached(community, channel.id, &owner_bytes)
-        .await
-        .expect("refill owner role cache");
-    assert!(state
-        .channel_write_meta_cache
-        .entry(&(community, channel.id))
-        .is_some());
-    assert!(state
-        .member_role_cache
-        .entry(&(community, channel.id, owner_bytes.to_vec()))
-        .is_some());
-
-    state.apply_cache_invalidation(
-        community,
-        CacheInvalidation::ChannelWriteMeta {
-            channel_id: channel.id,
-        },
-    );
-    state.apply_cache_invalidation(
-        community,
-        CacheInvalidation::Membership {
-            channel_id: channel.id,
-            pubkey: owner_bytes.to_vec(),
-        },
-    );
-    assert!(state
-        .channel_write_meta_cache
-        .entry(&(community, channel.id))
-        .is_none());
-    assert!(state
-        .member_role_cache
-        .entry(&(community, channel.id, owner_bytes.to_vec()))
-        .is_none());
-
+    editor.db.pool().close().await;
     state.db.pool().close().await;
     tmp.drop_db().await;
 }
@@ -724,12 +646,7 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         .expect("baseline floor select");
         let (_stored, inserted) = state
             .db
-            .insert_event_with_thread_metadata_with_ttl_refresh(
-                Scope::Channel(community, channel.id),
-                ev,
-                None,
-                true,
-            )
+            .insert_event_with_thread_metadata(Scope::Channel(community, channel.id), ev, None)
             .await
             .expect("baseline insert");
         assert!(inserted);
@@ -748,34 +665,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         .map(|i| kind9_event(&author, channel.id, &format!("warm ingest message {i}")))
         .collect();
 
-    async fn rewarm_write_caches(
-        state: &AppState,
-        community: CommunityId,
-        channel_id: Uuid,
-        author_bytes: &[u8],
-    ) {
-        state.invalidate_channel_write_meta_local(community, channel_id);
-        state.invalidate_membership_local(community, channel_id, author_bytes);
-        state.invalidate_restrictions_local(community);
-        let _ = state
-            .channel_write_meta_cached(community, channel_id)
-            .await
-            .expect("warm write meta");
-        let _ = state
-            .member_role_cached(community, channel_id, author_bytes)
-            .await
-            .expect("warm role");
-        let _ = state
-            .restriction_state_cached(community, author_bytes)
-            .await
-            .expect("warm restriction");
-        let _ = state
-            .is_member_cached(community, channel_id, author_bytes)
-            .await
-            .expect("warm membership");
-    }
-
-    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     for ev in &warm_opt_db_events {
         let active = deletion_store
@@ -784,30 +673,20 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
             .expect("is_serving_active");
         assert!(active);
         let ch = state
-            .channel_write_meta_cached(community, channel.id)
+            .db
+            .get_channel_write_meta(Scope::Channel(community, channel.id), &author_bytes)
             .await
-            .expect("channel_write_meta_cached");
-        assert!(ch.archived_at.is_none());
-        let role = state
-            .member_role_cached(community, channel.id, &author_bytes)
-            .await
-            .expect("member_role_cached");
-        assert!(role.is_some());
+            .expect("get_channel_write_meta");
+        assert!(ch.archived_at.is_none() && ch.sender_role.is_some());
         let (_stored, inserted) = state
             .db
-            .insert_event_with_thread_metadata_with_ttl_refresh(
-                Scope::Channel(community, channel.id),
-                ev,
-                None,
-                ch.ttl_seconds.is_some(),
-            )
+            .insert_event_with_thread_metadata(Scope::Channel(community, channel.id), ev, None)
             .await
             .expect("warm optimized insert");
         assert!(inserted);
     }
     let (warm_opt_db_stmts, _, warm_opt_db_savepoints) = counters.snapshot();
 
-    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     let t_opt_db = Instant::now();
     for ev in &optimized_db_events {
@@ -817,23 +696,14 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
             .expect("is_serving_active");
         assert!(active);
         let ch = state
-            .channel_write_meta_cached(community, channel.id)
+            .db
+            .get_channel_write_meta(Scope::Channel(community, channel.id), &author_bytes)
             .await
-            .expect("channel_write_meta_cached");
-        assert!(ch.archived_at.is_none());
-        let role = state
-            .member_role_cached(community, channel.id, &author_bytes)
-            .await
-            .expect("member_role_cached");
-        assert!(role.is_some());
+            .expect("get_channel_write_meta");
+        assert!(ch.archived_at.is_none() && ch.sender_role.is_some());
         let (_stored, inserted) = state
             .db
-            .insert_event_with_thread_metadata_with_ttl_refresh(
-                Scope::Channel(community, channel.id),
-                ev,
-                None,
-                ch.ttl_seconds.is_some(),
-            )
+            .insert_event_with_thread_metadata(Scope::Channel(community, channel.id), ev, None)
             .await
             .expect("optimized insert");
         assert!(inserted);
@@ -841,7 +711,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     let opt_db_elapsed = t_opt_db.elapsed();
     let (opt_db_stmts, opt_db_rtts, opt_db_savepoints) = counters.snapshot();
 
-    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     counters.set_trace(true);
     let probe = kind9_event(&author, channel.id, "sql trace probe");
@@ -861,7 +730,11 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         println!("  {:02}. {}", idx + 1, compact);
     }
 
-    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
+    state.invalidate_restrictions_local(community);
+    state
+        .restriction_state_cached(community, &author_bytes)
+        .await
+        .expect("warm restriction");
     counters.reset();
     for ev in warm_ingest_events {
         let res = ingest_event(&state, &tenant, ev, auth_for(&author))
@@ -871,7 +744,6 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     }
     let (warm_ingest_stmts, _, warm_ingest_savepoints) = counters.snapshot();
 
-    rewarm_write_caches(&state, community, channel.id, &author_bytes).await;
     counters.reset();
     let t_ingest = Instant::now();
     for ev in ingest_events {
@@ -942,22 +814,10 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
         base_savepoints, N,
         "baseline must execute 1 SAVEPOINT per write"
     );
-    assert_eq!(
-        warm_opt_db_savepoints, 0,
-        "warmed optimized write path must execute ZERO SAVEPOINTs"
-    );
-    assert_eq!(
-        warm_ingest_savepoints, 0,
-        "warmed optimized ingest_event must execute ZERO SAVEPOINTs"
-    );
-    assert_eq!(
-        opt_db_savepoints, 0,
-        "optimized write path must execute ZERO SAVEPOINTs"
-    );
-    assert_eq!(
-        ingest_savepoints, 0,
-        "optimized ingest_event must execute ZERO SAVEPOINTs"
-    );
+    assert_eq!(warm_opt_db_savepoints, WARM_N);
+    assert_eq!(warm_ingest_savepoints, WARM_N);
+    assert_eq!(opt_db_savepoints, N);
+    assert_eq!(ingest_savepoints, N);
     assert_eq!(
         base_stmts,
         N * 13,
@@ -965,21 +825,21 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     );
     assert_eq!(
         warm_opt_db_stmts,
-        WARM_N * 8,
-        "freshly warmed optimized write path must execute 8 SQL statements per write"
+        WARM_N * 11,
+        "freshly warmed optimized write path must execute 11 SQL statements per write"
     );
     assert_eq!(
         warm_ingest_stmts,
-        WARM_N * 8,
-        "freshly warmed permanent-channel ingest_event must execute 8 SQL statements per write"
+        WARM_N * 11,
+        "freshly warmed permanent-channel ingest_event must execute 11 SQL statements per write"
     );
     assert!(
-        (N * 8..N * 9).contains(&opt_db_stmts),
-        "optimized write path must stay near 8 SQL statements per write even if caches refill under slow CI: got {opt_db_stmts}"
+        (N * 11..N * 12).contains(&opt_db_stmts),
+        "optimized write path must stay near 11 SQL statements per write even if caches refill under slow CI: got {opt_db_stmts}"
     );
     assert!(
-        (N * 8..N * 9).contains(&ingest_stmts),
-        "optimized permanent-channel ingest_event must stay near 8 SQL statements per write even if caches refill under slow CI: got {ingest_stmts}"
+        (N * 11..N * 12).contains(&ingest_stmts),
+        "optimized permanent-channel ingest_event must stay near 11 SQL statements per write even if caches refill under slow CI: got {ingest_stmts}"
     );
     assert!(
         opt_db_rtts < base_rtts && ingest_rtts < base_rtts,

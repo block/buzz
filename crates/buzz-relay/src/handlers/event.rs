@@ -1652,7 +1652,7 @@ async fn publish_channel_ephemeral(
 ) -> Result<(), IngestError> {
     // The membership gate reads this row anyway, so fetching it here costs
     // no extra query on the per-pulse typing path.
-    let channel = super::ingest::load_channel_for_write(tenant, state, ch_id).await?;
+    let channel = super::ingest::load_channel_for_write(tenant, state, ch_id, pubkey_bytes).await?;
     publish_channel_ephemeral_read(state, tenant, event, ch_id, pubkey_bytes, channel).await
 }
 

@@ -85,21 +85,12 @@ pub(crate) fn ttl_refresh_channel(channel_id: Option<Uuid>, kind: i32) -> Option
 /// logged, and counted, and the event still commits, as with the trigger's
 /// `EXCEPTION WHEN OTHERS`. A cancelled statement (`57014`) still rejects the
 /// transaction, because plpgsql never caught it either.
-///
-/// A channel in `presumed_permanent` skips the savepoint when
-/// [`confirm_still_permanent`] proves it permanent under the SHARED lock.
 pub(crate) async fn refresh_channel_ttls(
     conn: &mut PgConnection,
     community: CommunityId,
     channels: &BTreeSet<Uuid>,
-    presumed_permanent: &BTreeSet<Uuid>,
 ) -> Result<()> {
     for &channel in channels {
-        if presumed_permanent.contains(&channel)
-            && confirm_still_permanent(conn, community, channel).await?
-        {
-            continue;
-        }
         sqlx::query("SAVEPOINT channel_ttl_refresh")
             .execute(&mut *conn)
             .await?;
@@ -172,57 +163,11 @@ async fn refresh_channel_ttl(
     Ok(())
 }
 
-/// Whether `channel` still needs no deadline refresh, read under the SHARED
-/// TTL lock held through COMMIT, so a TTL change either committed before the
-/// read below or waits for this transaction. The lock is a try-lock: a
-/// contended lock returns `false` and the caller falls back to the savepointed
-/// refresh, so a `lock_timeout` cannot reject the event here.
-async fn confirm_still_permanent(
-    conn: &mut PgConnection,
-    community: CommunityId,
-    channel: Uuid,
-) -> Result<bool> {
-    let locked: bool =
-        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))")
-            .bind(crate::channel::channel_ttl_lock_key(community, channel))
-            .fetch_one(&mut *conn)
-            .await?;
-    if !locked {
-        return Ok(false);
-    }
-    // A separate statement, so its snapshot is taken after the lock is held.
-    let needs_refresh: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM channels \
-         WHERE community_id = $1 AND id = $2 \
-           AND ttl_seconds IS NOT NULL \
-           AND archived_at IS NULL \
-           AND deleted_at IS NULL)",
-    )
-    .bind(community.as_uuid())
-    .bind(channel)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(!needs_refresh)
-}
-
 fn sqlstate(error: &DbError) -> Option<String> {
     match error.driver() {
         Some(sqlx::Error::Database(database_error)) => {
             database_error.code().map(|code| code.into_owned())
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ttl_refresh_channel_skips_channel_create() {
-        let ch = Uuid::new_v4();
-        assert_eq!(ttl_refresh_channel(Some(ch), 9), Some(ch));
-        assert_eq!(ttl_refresh_channel(Some(ch), KIND_CHANNEL_CREATE), None);
-        assert_eq!(ttl_refresh_channel(None, 9), None);
     }
 }

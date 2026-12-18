@@ -426,7 +426,7 @@ impl ActionSink for RelayActionSink {
                 tenant.community(),
                 channel_uuid,
                 &author_pubkey_bytes,
-                &channel.write_meta(),
+                &channel,
                 is_member,
                 crate::handlers::ingest::ChannelWrite::Post,
             )
@@ -594,7 +594,6 @@ impl ActionSink for RelayActionSink {
             });
 
             // As in ingest, a DM message commits with the hides it clears.
-            let refresh_channel_ttl = channel.ttl_seconds.is_some();
             let (stored_event, was_inserted, dm_snapshots) = if channel.channel_type == "dm" {
                 crate::handlers::side_effects::persist_dm_message(
                     &tenant,
@@ -602,18 +601,16 @@ impl ActionSink for RelayActionSink {
                     &event,
                     channel_uuid,
                     thread_meta,
-                    refresh_channel_ttl,
                 )
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?
             } else {
                 let (stored_event, inserted) = state
                     .db
-                    .insert_event_with_thread_metadata_with_ttl_refresh(
+                    .insert_event_with_thread_metadata(
                         Scope::Channel(tenant.community(), channel_uuid),
                         &event,
                         thread_meta,
-                        refresh_channel_ttl,
                     )
                     .await
                     .map_err(|e| ActionSinkError::Database(e.to_string()))?;

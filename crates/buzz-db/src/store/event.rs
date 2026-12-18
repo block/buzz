@@ -3559,24 +3559,6 @@ impl Db {
         event: &nostr::Event,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
     ) -> Result<(StoredEvent, bool)> {
-        self.insert_event_with_thread_metadata_with_ttl_refresh(scope, event, thread_meta, true)
-            .await
-    }
-
-    /// Atomically insert an event and its thread metadata, optionally skipping
-    /// the channel TTL refresh savepoint/update when the caller knows the
-    /// channel is permanent (`ttl_seconds IS NULL`).
-    ///
-    /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
-    /// event with no channel.
-    #[datastore_span(name = "insert_event_with_thread_metadata", system = "postgresql")]
-    pub async fn insert_event_with_thread_metadata_with_ttl_refresh(
-        &self,
-        scope: Scope,
-        event: &nostr::Event,
-        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
-        refresh_channel_ttl: bool,
-    ) -> Result<(StoredEvent, bool)> {
         let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
@@ -3585,11 +3567,6 @@ impl Db {
         )
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
-        if !refresh_channel_ttl {
-            if let Some(ch) = channel_id {
-                tx.presume_channel_permanent(ch);
-            }
-        }
         let result = crate::event::insert_event_with_thread_metadata_in_transaction(
             &mut tx,
             event,

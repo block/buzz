@@ -1118,7 +1118,7 @@ async fn assert_async_isolation(db: &Db, community: CommunityId, keys: &Keys) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() {
+async fn channel_write_refreshes_expiry_and_preserves_thread_and_search_metadata() {
     use crate::channel::{ChannelType, ChannelVisibility};
     use nostr::Timestamp;
 
@@ -1162,11 +1162,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .expect("sign permanent event");
 
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &perm_event,
             None,
-            false,
         )
         .await
         .expect("insert permanent event");
@@ -1195,12 +1194,7 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .sign_with_keys(&keys)
         .expect("sign expiring event");
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
-            Scope::Channel(community, expiring.id),
-            &exp_event,
-            None,
-            true,
-        )
+        .insert_event_with_thread_metadata(Scope::Channel(community, expiring.id), &exp_event, None)
         .await
         .expect("insert expiring event");
     assert!(inserted);
@@ -1236,11 +1230,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         broadcast: false,
     };
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &reply_event,
             Some(meta),
-            false,
         )
         .await
         .expect("insert direct reply");
@@ -1265,11 +1258,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .sign_with_keys(&keys)
         .expect("sign fresh searchable");
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &fresh_search_event,
             None,
-            false,
         )
         .await
         .expect("insert fresh searchable");
@@ -1288,11 +1280,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
     );
 
     let (_stored, dup_inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &fresh_search_event,
             None,
-            false,
         )
         .await
         .expect("duplicate insert");
@@ -1314,11 +1305,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .sign_with_keys(&keys)
         .expect("sign stale");
     let stale_res = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &stale_event,
             None,
-            false,
         )
         .await;
     assert!(
@@ -1356,7 +1346,7 @@ async fn read_ttl_deadline(
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn presumed_permanent_write_refreshes_ttl_enabled_after_the_callers_read() {
+async fn write_racing_ttl_activation_refreshes_new_deadline() {
     use crate::channel::{ChannelType, ChannelVisibility};
 
     let db = connect(false).await;
@@ -1389,28 +1379,6 @@ async fn presumed_permanent_write_refreshes_ttl_enabled_after_the_callers_read()
     let enable_ttl = "UPDATE channels SET ttl_seconds = 3600, ttl_deadline = $3 \
                       WHERE community_id = $1 AND id = $2";
 
-    let committed_before = create("ttl-enabled-before-commit").await;
-    sqlx::query(enable_ttl)
-        .bind(community.as_uuid())
-        .bind(committed_before.id)
-        .bind(stale_deadline)
-        .execute(db.pool())
-        .await
-        .expect("enable ttl");
-    db.insert_event_with_thread_metadata_with_ttl_refresh(
-        Scope::Channel(community, committed_before.id),
-        &message(committed_before.id, "stale permanent hint"),
-        None,
-        false,
-    )
-    .await
-    .expect("insert with stale permanent hint");
-    let refreshed = read_ttl_deadline(&db, community, committed_before.id).await;
-    assert!(
-        refreshed.is_some_and(|deadline| deadline > stale_deadline + chrono::Duration::seconds(2400)),
-        "a TTL enabled before commit must be refreshed despite the permanent hint: got {refreshed:?}"
-    );
-
     let concurrent = create("ttl-enabled-concurrently").await;
     let mut ttl_change = db.pool().begin().await.expect("begin ttl change");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1429,15 +1397,14 @@ async fn presumed_permanent_write_refreshes_ttl_enabled_after_the_callers_read()
         .await
         .expect("enable ttl in open transaction");
 
-    let event = message(concurrent.id, "racing permanent hint");
+    let event = message(concurrent.id, "racing ttl activation");
     let writer = tokio::spawn({
         let db = db.clone();
         async move {
-            db.insert_event_with_thread_metadata_with_ttl_refresh(
+            db.insert_event_with_thread_metadata(
                 Scope::Channel(community, concurrent.id),
                 &event,
                 None,
-                false,
             )
             .await
         }
@@ -1445,7 +1412,7 @@ async fn presumed_permanent_write_refreshes_ttl_enabled_after_the_callers_read()
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !writer.is_finished(),
-        "a write presumed permanent must wait for an in-flight TTL change before committing"
+        "a write must wait for an in-flight TTL change before committing"
     );
     ttl_change.commit().await.expect("commit ttl change");
     timeout(Duration::from_secs(5), writer)
@@ -1459,6 +1426,76 @@ async fn presumed_permanent_write_refreshes_ttl_enabled_after_the_callers_read()
             .is_some_and(|deadline| deadline > stale_deadline + chrono::Duration::seconds(2400)),
         "a write committing after a TTL change must refresh the new deadline: got {refreshed:?}"
     );
+
+    db.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn channels_table_exclusive_lock_timeout_still_commits_event() {
+    use crate::channel::{ChannelType, ChannelVisibility};
+
+    let db = connect(false).await;
+    let community = create_community(db.pool()).await;
+    let keys = Keys::generate();
+    let pubkey = keys.public_key().to_bytes();
+    let permanent = db
+        .create_channel(
+            Scope::Home(community),
+            "ddl-locked-permanent",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &pubkey,
+            None,
+        )
+        .await
+        .expect("create permanent channel");
+
+    let mut ddl = db.pool().begin().await.expect("begin ddl tx");
+    sqlx::query("LOCK TABLE channels IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *ddl)
+        .await
+        .expect("lock channels exclusively");
+
+    let event = EventBuilder::new(Kind::Custom(9), "survives ddl lock timeout")
+        .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
+        .sign_with_keys(&keys)
+        .expect("sign event");
+    let mut tx = crate::begin_community_event_write_transaction(
+        db.pool(),
+        crate::WriteScope::Channel(community, permanent.id),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .expect("begin write tx");
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        .execute(tx.conn())
+        .await
+        .expect("set lock_timeout");
+    let (_stored, inserted) = crate::event::insert_event_with_thread_metadata_in_transaction(
+        &mut tx,
+        &event,
+        Some(permanent.id),
+        None,
+    )
+    .await
+    .expect("insert event");
+    assert!(inserted);
+    tx.commit()
+        .await
+        .expect("savepoint must absorb channels 55P03 and commit the event");
+
+    ddl.rollback().await.expect("release ddl lock");
+
+    let stored_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .expect("count stored event");
+    assert_eq!(stored_count, 1);
 
     db.pool().close().await;
 }
