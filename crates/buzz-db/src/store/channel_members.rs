@@ -2251,72 +2251,71 @@ pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
     mentionable_group!()
 );
 
-// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
-const IN_MENTIONABLE_GROUP_SQL: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM channels c JOIN channel_members cm \
-       ON cm.community_id = c.community_id AND cm.channel_id = c.id \
-     WHERE c.community_id = $1 AND c.id = ANY($2) AND cm.pubkey = $3 \
-       AND cm.removed_at IS NULL AND cm.role <> 'writer' AND ",
-    mentionable_group!(),
-    ")"
-);
-
 /// Up to `per_group` active members (writers excluded) of each group in
 /// `channel_ids` that may be mentioned now, read with that eligibility in
 /// one statement. Each group is read from `idx_channel_members_active`, which
 /// holds only active non-writers, in key order and stops at the cap, so a
 /// group of any size or history costs at most `per_group` index rows; a
-/// group that returns `per_group` members may have more. A group that may not be mentioned
-/// returns none. It does not read the relay's switch; the caller does.
+/// group that returns `per_group` members may have more. A group that may
+/// not be mentioned returns none. It does not read the relay's switch; the
+/// caller does.
+///
+/// The whole read, connection checkout included, fits in `budget`: the
+/// statement runs under a transaction-local `statement_timeout` of what is
+/// left, and a read cut off here closes its connection instead of returning
+/// it to the pool, so a slow read never holds a writer connection past it.
 pub async fn mentionable_group_members_capped(
     pool: &PgPool,
     community_id: CommunityId,
     channel_ids: &[Uuid],
     per_group: i64,
+    budget: std::time::Duration,
 ) -> Result<Vec<(Uuid, Vec<u8>)>> {
     if channel_ids.is_empty() || per_group <= 0 {
         return Ok(Vec::new());
     }
-    let mut connection = crate::observability::acquire_writer(
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut connection = crate::observability::acquire_writer_until(
         pool,
         crate::observability::WriterOperation::Authorization,
+        deadline,
     )
     .await?;
-    let rows = sqlx::query(MENTIONABLE_GROUP_MEMBERS_SQL)
-        .bind(community_id.as_uuid())
-        .bind(channel_ids)
-        .bind(per_group)
-        .fetch_all(&mut *connection)
-        .await?;
-    rows.into_iter()
-        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
-        .collect()
-}
-
-/// Whether `pubkey` is an active member (not a writer) of a group in
-/// `channel_ids` that may be mentioned now, read with that eligibility in
-/// one statement: "is this person in these groups" for a group mention. It
-/// does not read the relay's switch; the caller does.
-pub async fn in_mentionable_group(
-    pool: &PgPool,
-    community_id: CommunityId,
-    channel_ids: &[Uuid],
-    pubkey: &[u8],
-) -> Result<bool> {
-    if channel_ids.is_empty() {
-        return Ok(false);
+    let read = async {
+        let mut tx = sqlx::Connection::begin(&mut *connection).await?;
+        // The statement stops at the database too, not only here.
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .max(1);
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{left}ms"))
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(MENTIONABLE_GROUP_MEMBERS_SQL)
+            .bind(community_id.as_uuid())
+            .bind(channel_ids)
+            .bind(per_group)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
+            .collect::<Result<Vec<_>>>()
+    };
+    match tokio::time::timeout_at(deadline, read).await {
+        Ok(result) => result,
+        Err(_) => {
+            // Its protocol state is unknown: close it rather than hand it to
+            // the next writer.
+            drop(connection.detach());
+            Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "group member read exceeded its budget",
+            ))
+            .into())
+        }
     }
-    let mut connection = crate::observability::acquire_writer(
-        pool,
-        crate::observability::WriterOperation::Authorization,
-    )
-    .await?;
-    Ok(sqlx::query_scalar(IN_MENTIONABLE_GROUP_SQL)
-        .bind(community_id.as_uuid())
-        .bind(channel_ids)
-        .bind(pubkey)
-        .fetch_one(&mut *connection)
-        .await?)
 }
 
 /// The channels in `channel_ids` that a message may mention with a `g` tag:
@@ -3406,19 +3405,11 @@ impl Db {
         &self,
         scope: Scope,
         per_group: i64,
+        budget: std::time::Duration,
     ) -> Result<Vec<(Uuid, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
-        mentionable_group_members_capped(&self.pool, community_id, channel_ids, per_group).await
-    }
-
-    /// Whether `pubkey` is in one of the mentionable groups, read with their
-    /// eligibility. See [`in_mentionable_group`].
-    ///
-    /// Scope: [`Scope::Channels`].
-    #[datastore_span(name = "in_mentionable_group", system = "postgresql")]
-    pub async fn in_mentionable_group(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
-        let (community_id, channel_ids) = scope.channels_key()?;
-        in_mentionable_group(&self.pool, community_id, channel_ids, pubkey).await
+        mentionable_group_members_capped(&self.pool, community_id, channel_ids, per_group, budget)
+            .await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.

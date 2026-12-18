@@ -100,15 +100,24 @@ only when some lease opted in. Because a `groups` subscription's
 `p_tags_max` is at most 20, a group that fills those 22 exceeds it even
 without the author, so a large group costs no more to match than a small one.
 The read reads only active non-writer members, from an index that holds just
-them, so a group's former members cost nothing. It has a 2 s deadline,
-covering both getting a connection and running. If it fails or times out,
-every lease that did not opt in is matched and woken at once, a direct `p`
-included, and only the opted-in leases wait for the job's retry. On the job's
-last attempt the opted-in leases are matched on literal `p` tags instead, so a
-direct mention is never lost to the group read. Members
-are read when the event is matched, usually within seconds of it being stored,
-so someone who joins the group in that gap can be woken. A non-member's wake
-is delivered only while its lease opted into groups and they are still in a
-mentionable group the event tags, read in one statement; a channel member's
-wake already queued is delivered even if they leave the group first, since
-they can read the channel either way.
+them, so a group's former members cost nothing. Group reads have their own
+small share of the writer pool (two at a time per relay) and a 2 s deadline
+covering the wait for a turn, getting a connection and the statement. The
+statement runs under a matching `statement_timeout`, and a read cut off by the
+deadline closes its connection, so a slow group read never holds a connection
+ordinary wakes need. If it fails or times out, every lease that did not opt in
+is matched and woken at once, a direct `p` included, and only the opted-in
+leases a group could wake (the author is in the channel, or the channel is
+listed) wait for the job's retry; an opted-in outsider in a DM or private
+channel holds nothing back. On the job's last attempt the opted-in leases are
+matched on literal `p` tags instead, so a direct mention is never lost to the
+group read. Members are read when the event is matched, usually within seconds
+of it being stored, so someone who joins the group in that gap can be woken.
+
+Delivery reads no group, just as it reads no roster for `p`. A wake for
+someone not in the channel is delivered while the channel is still listed and
+the stored event mentions them: by `p`, or, for a lease that opted into
+groups, by a `g` tag push reads. So someone removed from the group in the
+seconds before delivery can still get the push, for a listed channel they can
+read either way, and a channel member's queued wake is delivered even if they
+leave the group first.

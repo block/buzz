@@ -567,8 +567,8 @@ non-member is, and each member the group adds counts once toward
 `p_tags_max`, beside the event's own `p` tags. Members are read when the
 event is matched, usually within seconds of it being stored, so someone
 who joins the group later is not woken for earlier messages unless they
-join in that gap. A mentioned non-member's wake is delivered only while
-they are still in the group.
+join in that gap. As for `p`, a mentioned non-member's wake is delivered
+while the channel is still listed.
 
 ### Community maintainers
 
