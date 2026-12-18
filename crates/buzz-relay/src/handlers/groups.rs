@@ -358,21 +358,21 @@ pub(crate) async fn require_people(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
     /// The kinds whose `g` tags mention groups: the five that `p`-mention
     /// people, and no other.
     /// Mutation: drop any arm of `mentions_groups` → RED.
     #[test]
     fn mentions_groups_covers_the_p_mention_kinds() {
         for kind in [9, 40002, 40003, 45001, 45003] {
-            assert!(super::mentions_groups(kind), "{kind}");
+            assert!(mentions_groups(kind), "{kind}");
         }
         for kind in [1, 5, 7, 9000, 9002, 9007, 30023, 45002, 46010] {
-            assert!(!super::mentions_groups(kind), "{kind}");
+            assert!(!mentions_groups(kind), "{kind}");
         }
     }
-
-    use super::*;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
 
     fn event(tags: &[&[&str]]) -> Event {
         let tags = tags
