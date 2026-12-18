@@ -55,8 +55,15 @@ so it requires a batch size of at least two. `--max-items` defaults to 100,000;
 exceeding it fails before deletion. Additional memory limits cap a plan at 65,536
 operations and candidate tags at 32 MiB (64 KiB per event); archive snapshots
 support up to 10,000 retained identities. Exceeding any limit is an error, never
-a successful partial preview. SQL statements have a 30-second timeout and locks
-a three-second timeout; large accounts can require a separately reviewed plan.
+a successful partial preview. Planning, which holds no community lock, gives
+each SQL statement 30 seconds. Each batch and the final check hold the
+community's exclusive deletion lock, so they get 3 seconds per statement and 3
+seconds in total from taking the lock to starting the commit. When the total
+runs out, the command ends that transaction's database session, which rolls it
+back and releases the lock at once. A smaller `--batch-size` shortens a batch;
+the final check's size does not depend on it.
+Locks have a three-second wait timeout. Large accounts can require a separately
+reviewed plan.
 
 Before deleting profiles, the handler checks for remaining credentials, memberships,
 owned workflows, unresolved archive references and other authored content.
