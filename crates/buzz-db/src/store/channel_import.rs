@@ -190,6 +190,59 @@ pub struct ChannelImportAuth<'a> {
     pub nip_fi_modes: &'a [NipFiDisconnectMode],
 }
 
+/// Optional transaction-scoped callback invoked immediately before committing a
+/// channel-import mutation, receiving the active [`CommunityTx`] and `job_id`.
+///
+/// Used by the relay to append durable operator audit rows atomically with the
+/// import state change so a closed channel or audit error rolls back the
+/// mutation rather than dropping the audit record.
+pub type ImportCommitHook<'a> = Box<
+    dyn for<'tx> FnOnce(
+            &'tx mut CommunityTx,
+            Uuid,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<()>> + Send + 'tx>,
+        > + Send
+        + 'a,
+>;
+
+async fn run_commit_hook(
+    on_commit: Option<ImportCommitHook<'_>>,
+    tx: &mut CommunityTx,
+    job_id: Uuid,
+) -> Result<()> {
+    if let Some(hook) = on_commit {
+        hook(tx, job_id).await?;
+    }
+    Ok(())
+}
+
+/// Serialize community-wide open-session capacity checks and enforce
+/// [`MAX_OPEN_SESSIONS_PER_COMMUNITY`] across concurrent channel starts and
+/// expired-session reactivations.
+async fn enforce_community_import_capacity(tx: &mut CommunityTx) -> Result<()> {
+    let community_id = tx.community();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_import_capacity:{community_id}"))
+        .execute(tx.conn())
+        .await?;
+    let open_in_community: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM channel_import_jobs \
+         WHERE community_id = $1 \
+           AND status IN ('warming_up', 'active') \
+           AND session_expires_at > clock_timestamp()",
+    )
+    .bind(community_id.as_uuid())
+    .fetch_one(tx.conn())
+    .await?;
+    if open_in_community >= MAX_OPEN_SESSIONS_PER_COMMUNITY {
+        return Err(DbError::ChannelImportConflict(format!(
+            "community already has {open_in_community} active import session(s) (max {MAX_OPEN_SESSIONS_PER_COMMUNITY})"
+        )));
+    }
+    Ok(())
+}
+
 /// Input parameters for starting or resuming a channel import session.
 #[derive(Debug, Clone)]
 pub struct StartImportSessionParams {
@@ -1103,7 +1156,8 @@ impl Db {
     /// - Enforces serialized NIP-FI disconnect/grant checks, transactional
     ///   community moderation under the shared admission lock, channel
     ///   membership locking, active permanent `stream` validation,
-    ///   per-community open session caps, and `owner`/`admin` role (unless
+    ///   serialized per-community open session caps (including expired-session
+    ///   reactivations), and `owner`/`admin` role (unless
     ///   `allow_operator_override`).
     /// - When creating a session or resuming one that expired, has an
     ///   unanchored placeholder `warm_until`, or is within
@@ -1118,6 +1172,20 @@ impl Db {
         scope: Scope,
         auth: &ChannelImportAuth<'_>,
         params: StartImportSessionParams,
+    ) -> Result<ChannelImportSession> {
+        self.start_or_resume_channel_import_session_with_hook(scope, auth, params, None)
+            .await
+    }
+
+    /// Variant of [`Self::start_or_resume_channel_import_session`] that runs an
+    /// optional transaction-scoped commit hook (e.g. durable operator audit
+    /// append) immediately before committing the state change.
+    pub async fn start_or_resume_channel_import_session_with_hook(
+        &self,
+        scope: Scope,
+        auth: &ChannelImportAuth<'_>,
+        params: StartImportSessionParams,
+        on_commit: Option<ImportCommitHook<'_>>,
     ) -> Result<ChannelImportSession> {
         let (community_id, scope_channel_id) = scope.channel_key()?;
         if scope_channel_id != params.channel_id {
@@ -1196,6 +1264,14 @@ impl Db {
                 ));
             }
 
+            // If this resume reactivates an expired session, it increases the
+            // community's live open-session count and must pass the serialized
+            // community capacity check before renewing its lease.
+            let was_expired = current.session_expires_at.is_none_or(|exp| exp <= db_now);
+            if was_expired {
+                enforce_community_import_capacity(&mut tx).await?;
+            }
+
             // Re-arm warm-up when the session expired, is near expiry, or was
             // left with an unanchored 1-hour placeholder from a crashed step 2.
             let unanchored_placeholder = current.status == ImportSessionStatus::WarmingUp
@@ -1229,6 +1305,7 @@ impl Db {
                 .execute(tx.conn())
                 .await?;
                 recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
+                run_commit_hook(on_commit, &mut tx, job_id).await?;
                 tx.commit().await?;
                 return self
                     .anchor_post_commit_warmup(community_id, params.channel_id, job_id)
@@ -1262,6 +1339,7 @@ impl Db {
 
             recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
             let session = row_to_session(&updated_row)?;
+            run_commit_hook(on_commit, &mut tx, job_id).await?;
             tx.commit().await?;
             return Ok(session);
         }
@@ -1289,21 +1367,9 @@ impl Db {
         .execute(tx.conn())
         .await?;
 
-        // Cap concurrently open non-expired import sessions per community.
-        let open_in_community: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM channel_import_jobs \
-             WHERE community_id = $1 \
-               AND status IN ('warming_up', 'active') \
-               AND session_expires_at > clock_timestamp()",
-        )
-        .bind(community_id.as_uuid())
-        .fetch_one(tx.conn())
-        .await?;
-        if open_in_community >= MAX_OPEN_SESSIONS_PER_COMMUNITY {
-            return Err(DbError::ChannelImportConflict(format!(
-                "community already has {open_in_community} active import session(s) (max {MAX_OPEN_SESSIONS_PER_COMMUNITY})"
-            )));
-        }
+        // Serialize and cap concurrently open non-expired import sessions across
+        // all channels in this community.
+        enforce_community_import_capacity(&mut tx).await?;
 
         let job_id = Uuid::new_v4();
         let insert_res = sqlx::query(
@@ -1343,6 +1409,7 @@ impl Db {
         }
 
         recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
+        run_commit_hook(on_commit, &mut tx, job_id).await?;
         tx.commit().await?;
         self.anchor_post_commit_warmup(community_id, params.channel_id, job_id)
             .await
@@ -1623,6 +1690,32 @@ impl Db {
         batch_digest: [u8; 32],
         prepared: PreparedImportBatch,
     ) -> Result<BatchCommitOutcome> {
+        self.commit_channel_import_batch_with_hook(
+            scope,
+            job_id,
+            auth,
+            batch_seq,
+            batch_digest,
+            prepared,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::commit_channel_import_batch`] that runs an optional
+    /// transaction-scoped commit hook immediately before committing new batch
+    /// writes (not called on idempotent duplicate acks).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_channel_import_batch_with_hook(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+        auth: &ChannelImportAuth<'_>,
+        batch_seq: i64,
+        batch_digest: [u8; 32],
+        prepared: PreparedImportBatch,
+        on_commit: Option<ImportCommitHook<'_>>,
+    ) -> Result<BatchCommitOutcome> {
         if batch_seq <= 0 {
             return Err(DbError::InvalidData("batch_seq must be positive".into()));
         }
@@ -1772,6 +1865,7 @@ impl Db {
         .await?;
 
         let updated = row_to_session(&updated_row)?;
+        run_commit_hook(on_commit, &mut tx, job_id).await?;
         tx.commit().await?;
         Ok(BatchCommitOutcome::Committed {
             session: updated,
@@ -1795,6 +1889,21 @@ impl Db {
         job_id: Uuid,
         auth: &ChannelImportAuth<'_>,
         target_status: ImportSessionStatus,
+    ) -> Result<ChannelImportSession> {
+        self.finish_channel_import_session_with_hook(scope, job_id, auth, target_status, None)
+            .await
+    }
+
+    /// Variant of [`Self::finish_channel_import_session`] that runs an optional
+    /// transaction-scoped commit hook immediately before committing the status
+    /// transition (not called on idempotent no-op finishes).
+    pub async fn finish_channel_import_session_with_hook(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+        auth: &ChannelImportAuth<'_>,
+        target_status: ImportSessionStatus,
+        on_commit: Option<ImportCommitHook<'_>>,
     ) -> Result<ChannelImportSession> {
         if !matches!(
             target_status,
@@ -1918,6 +2027,7 @@ impl Db {
         .await?;
 
         let session = row_to_session(&updated_row)?;
+        run_commit_hook(on_commit, &mut tx, job_id).await?;
         tx.commit().await?;
         Ok(session)
     }
