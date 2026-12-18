@@ -340,6 +340,7 @@ async fn a_dm_conversion_queues_its_notice_for_push() {
         convert_dm: Some(crate::channel::DmConversionRequest {
             relay_keys: Keys::generate(),
             notice: notice.clone(),
+            mentionable_groups: false,
         }),
         ..Default::default()
     };

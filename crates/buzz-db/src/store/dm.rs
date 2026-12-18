@@ -1114,6 +1114,11 @@ pub struct DmConversion {
     /// The converter's notice, stored with the conversion, for the caller to
     /// fan out once it commits.
     pub notice: Option<buzz_core::StoredEvent>,
+    /// The relay-signed kind:39000, 39001 and 39002, in that order, stored
+    /// with the conversion so no read can see the channel converted while
+    /// its group lists still describe a DM. The caller fans them out once it
+    /// commits, before the notice.
+    pub group_state: Vec<buzz_core::StoredEvent>,
 }
 
 /// Make the group DM `channel_id` a private stream, in place: same id, members
@@ -1186,7 +1191,7 @@ pub(crate) async fn convert_dm_in_transaction(
     .execute(&mut *conn)
     .await?;
     // scope-lint: roster: DMs refuse the writer role, so every DM member reads
-    let unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
+    let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         "UPDATE channel_members SET hidden_at = NULL \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
            AND hidden_at IS NOT NULL \
@@ -1196,11 +1201,15 @@ pub(crate) async fn convert_dm_in_transaction(
     .bind(channel_id)
     .fetch_all(&mut *conn)
     .await?;
+    // Sorted, as `unhide_dm_for_recipients` does: the caller takes each
+    // viewer's visibility lock in this order, the order a DM send takes them.
+    unhidden.sort();
     Ok(DmConversion {
         members,
         unhidden,
         snapshots: Vec::new(),
         notice: None,
+        group_state: Vec::new(),
     })
 }
 

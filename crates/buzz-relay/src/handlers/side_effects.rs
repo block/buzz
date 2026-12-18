@@ -1757,12 +1757,24 @@ async fn validate_dm_conversion(
     if (notice.created_at.as_secs() as i64 - now).abs() > super::ingest::MAX_TIMESTAMP_DRIFT_SECS {
         anyhow::bail!("the conversion notice's created_at is too far from now");
     }
+    let scope = Scope::Community(tenant.community());
     if state
         .db
-        .get_event_by_id_for_event_write(Scope::Community(tenant.community()), notice.id.as_bytes())
+        .get_event_by_id_for_event_write(scope.clone(), notice.id.as_bytes())
         .await?
         .is_some()
     {
+        // An exact resend can read the channel as a DM just before the first
+        // copy commits, then find the notice it stored: it is a duplicate,
+        // which the insert reports, not a reused notice.
+        if state
+            .db
+            .get_event_by_id_for_event_write(scope, event.id.as_bytes())
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         anyhow::bail!("the conversion notice is already stored");
     }
     let actor = event.pubkey.to_bytes();
@@ -1890,7 +1902,6 @@ async fn emit_addressable_discovery_event(
     channel_id: Uuid,
     kind: u32,
     relay_pubkey_hex: &str,
-    held: Option<&mut Vec<buzz_core::StoredEvent>>,
     build_tags: impl FnOnce(
         &buzz_db::channel::ChannelRecord,
         &[MemberRecord],
@@ -1932,14 +1943,8 @@ async fn emit_addressable_discovery_event(
         .await
         .map_err(|e| anyhow::anyhow!("channel state write failed: {}", e.kind()))?;
     if was_inserted {
-        match held {
-            Some(held) => held.push(stored),
-            None => {
-                let kind_u32 = event_kind_u32(&stored.event);
-                dispatch_persistent_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, None)
-                    .await;
-            }
-        }
+        let kind_u32 = event_kind_u32(&stored.event);
+        dispatch_persistent_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, None).await;
     }
     Ok(())
 }
@@ -2013,18 +2018,6 @@ pub async fn emit_group_discovery_events(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<()> {
-    store_group_discovery_events(tenant, state, channel_id, None).await
-}
-
-/// Store 39000, 39001 and 39002 for `channel_id`. Each is dispatched as it is
-/// stored, unless `held` is given: then each is pushed there, in that order,
-/// for the caller to deliver ahead of what must follow them.
-async fn store_group_discovery_events(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    channel_id: Uuid,
-    mut held: Option<&mut Vec<buzz_core::StoredEvent>>,
-) -> anyhow::Result<()> {
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
@@ -2034,7 +2027,6 @@ async fn store_group_discovery_events(
         channel_id,
         KIND_NIP29_GROUP_METADATA,
         &relay_pubkey_hex,
-        held.as_deref_mut(),
         |channel, members| {
             // A group is published as mentionable only while the relay routes
             // its mentions (the builder also leaves out archived groups).
@@ -2055,7 +2047,6 @@ async fn store_group_discovery_events(
         channel_id,
         KIND_NIP29_GROUP_ADMINS,
         &relay_pubkey_hex,
-        held.as_deref_mut(),
         |channel, members| {
             Ok(buzz_db::channel::group_admins_tags(
                 &group_id,
@@ -2078,12 +2069,7 @@ async fn store_group_discovery_events(
         .await?;
     let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
     member_snapshot.release().await?;
-    match held {
-        Some(held) => held.extend(stored_members),
-        None => {
-            dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await
-        }
-    }
+    dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
 
     Ok(())
 }
@@ -2839,6 +2825,7 @@ pub(crate) async fn persist_edit_metadata(
                 edit.convert_dm = Some(buzz_db::channel::DmConversionRequest {
                     relay_keys: state.relay_keypair.clone(),
                     notice: dm_conversion_notice(event, channel_id, name)?,
+                    mentionable_groups: state.config.mentionable_groups,
                 });
             }
             _ => {}
@@ -2975,24 +2962,22 @@ pub(crate) async fn persist_edit_metadata(
     if unarchived {
         resubscribe_members_after_unarchive(tenant, state, channel_id, &actor_bytes).await;
     }
-    let notice = write.converted.as_ref().and_then(|c| c.notice.clone());
-    let emitted = match notice {
-        // A client decides how to alert on a message by the channel's type
-        // when the message arrives, so the converter's notice must follow
-        // the 39000 that says the DM is now a channel. One task delivers
-        // them in order; the notice is still an ordinary channel message.
-        Some(notice) => {
-            let mut ordered = Vec::new();
-            let emitted =
-                store_group_discovery_events(tenant, state, channel_id, Some(&mut ordered)).await;
-            ordered.push(notice);
+    match write.converted {
+        // The conversion stored its 39000-39002 and the converter's notice
+        // in its own transaction. A client decides how to alert on a message
+        // by the channel's type when the message arrives, so the notice must
+        // follow the 39000 that says the DM is now a channel: one task
+        // delivers them in order. The notice is still an ordinary message.
+        Some(converted) => {
+            let mut ordered = converted.group_state;
+            ordered.extend(converted.notice);
             super::event::dispatch_persistent_events_in_order(tenant, state, ordered).await;
-            emitted
         }
-        None => emit_group_discovery_events(tenant, state, channel_id).await,
-    };
-    if let Err(e) = emitted {
-        warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+        None => {
+            if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+                warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+            }
+        }
     }
 
     Ok((write.stored, true))

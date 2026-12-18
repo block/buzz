@@ -639,6 +639,108 @@ async fn a_conversion_whose_snapshot_fails_changes_nothing() {
     assert!(snapshot_hides(&state, &tenant, &b).await.is_empty());
 }
 
+/// The channel type the live relay-signed kind:39000 of `channel` publishes:
+/// its first `t` tag.
+async fn stored_group_type(state: &AppState, channel: Uuid) -> String {
+    let tags: serde_json::Value = sqlx::query_scalar(
+        "SELECT tags FROM events WHERE channel_id = $1 AND kind = 39000 \
+         AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(channel)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("stored 39000");
+    tags.as_array()
+        .into_iter()
+        .flatten()
+        .find(|tag| tag[0] == "t")
+        .and_then(|tag| tag[1].as_str())
+        .expect("a t tag")
+        .to_owned()
+}
+
+/// How many copies of `notice` are stored.
+async fn stored_copies(state: &AppState, notice: &Event) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = $1 AND deleted_at IS NULL")
+        .bind(notice.id.as_bytes().as_slice())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("count notice")
+}
+
+/// The 39000-39002 are stored in the conversion's transaction, so a
+/// committed conversion never leaves the stored 39000 saying DM. If one of
+/// them cannot be stored, nothing commits: the DM stays a DM with no notice,
+/// and a resend converts it, with one notice and a 39000 that says stream.
+///
+/// Mutation: store the group lists after the conversion commits → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_conversion_whose_group_metadata_fails_changes_nothing() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-metadata").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    assert_eq!(stored_group_type(&state, dm).await, "dm");
+
+    // The trigger skips this channel's 39000 insert, so its replacement
+    // reports it did not land.
+    let refuse = format!("refuse_dm_metadata_{}", Uuid::new_v4().simple());
+    let pool = state.db.pool();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {refuse}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN NULL; END $$; \
+         CREATE TRIGGER {refuse} BEFORE INSERT ON events FOR EACH ROW \
+         WHEN (NEW.kind = 39000 AND NEW.channel_id = '{dm}') \
+         EXECUTE FUNCTION {refuse}();"
+    )))
+    .execute(pool)
+    .await
+    .expect("install metadata refusal");
+    let conversion = convert(&a, dm, "Launch planning");
+    let notice = Event::from_json(&conversion.content).expect("notice");
+    let failed = send(&state, &tenant, &a, conversion.clone()).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {refuse} ON events; DROP FUNCTION {refuse}();"
+    )))
+    .execute(pool)
+    .await
+    .expect("remove metadata refusal");
+    assert!(
+        !matches!(&failed, Ok(result) if result.accepted),
+        "converted without its 39000"
+    );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
+    assert_eq!(stored_group_type(&state, dm).await, "dm");
+    assert_eq!(
+        stored_copies(&state, &notice).await,
+        0,
+        "notice without a conversion"
+    );
+
+    let resent = send(&state, &tenant, &a, conversion.clone())
+        .await
+        .expect("resend");
+    assert!(
+        resent.accepted && !resent.message.starts_with("duplicate"),
+        "resend: {}",
+        resent.message
+    );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
+    assert_eq!(stored_group_type(&state, dm).await, "stream");
+    assert_eq!(stored_copies(&state, &notice).await, 1);
+
+    let again = send(&state, &tenant, &a, conversion)
+        .await
+        .expect("second resend");
+    assert!(
+        again.message.starts_with("duplicate"),
+        "second resend: {}",
+        again.message
+    );
+    assert_eq!(stored_copies(&state, &notice).await, 1);
+}
+
 /// The converter's notice is an ordinary channel message, stored with the
 /// conversion: members get it live, read it back, see it as the channel's
 /// unread preview, and find the conversion that carried it by `#e` and `#h`.
