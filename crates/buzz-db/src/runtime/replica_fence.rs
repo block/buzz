@@ -116,11 +116,11 @@ pub(crate) async fn guard_event_created_at_floor(
 /// Replica-fence gate for historical per-channel import batch transactions.
 ///
 /// Backdated channel events are admitted ONLY when `job_id` is currently
-/// active (`warming_up` or `active`) for `(tx.community(), channel_id)` with
-/// an unexpired `session_expires_at` and its `warm_until` barrier has elapsed
-/// on the database clock, guaranteeing that every replica snapshot capable of
-/// proving a valid fence entry observes the active session and routes covered
-/// reads for `channel_id` to the writer.
+/// active (`warming_up` or `active`) for `(tx.community(), channel_id)`,
+/// `session_expires_at` still has at least
+/// [`crate::channel_import::IMPORT_EXPIRY_COMMIT_MARGIN_SECS`] remaining on the
+/// database clock (leaving the full reader grace window untouched for lagging
+/// replicas), and its post-commit `warm_until` barrier has elapsed.
 pub(crate) async fn guard_event_created_at_floor_for_channel_import(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
@@ -131,7 +131,7 @@ pub(crate) async fn guard_event_created_at_floor_for_channel_import(
              (channel_id = $3) AS channel_matches, \
              COALESCE( \
                  status IN ('warming_up', 'active') \
-                     AND session_expires_at > clock_timestamp(), \
+                     AND session_expires_at > clock_timestamp() + make_interval(secs => $4::double precision), \
                  false \
              ) AS session_live, \
              (warm_until <= clock_timestamp()) AS warmed \
@@ -143,6 +143,7 @@ pub(crate) async fn guard_event_created_at_floor_for_channel_import(
     .bind(tx.community().as_uuid())
     .bind(job_id)
     .bind(channel_id)
+    .bind(crate::channel_import::IMPORT_EXPIRY_COMMIT_MARGIN_SECS as f64)
     .fetch_optional(tx.conn())
     .await?;
 

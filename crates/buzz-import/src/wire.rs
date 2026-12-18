@@ -161,6 +161,10 @@ pub struct ImportSessionResponse {
     pub session_expires_at: Option<i64>,
     /// Highest committed batch sequence number (`0` before batch 1).
     pub last_batch_seq: i64,
+    /// Lowercase 64-char hex SHA-256 digest of the last committed batch, used by
+    /// clients on `--resume` to verify local input parity before skipping committed batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_batch_digest: Option<String>,
     /// Informational total expected messages.
     pub total_messages: i32,
     /// Cumulative messages processed across committed batches.

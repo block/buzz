@@ -2,20 +2,24 @@
 //!
 //! Converts source-agnostic [`buzz_import::ImportMessage`] batches into
 //! deterministic, relay-signed NIP-29 `kind:9` events carrying original
-//! historical timestamps, NIP-10 thread tags resolved via
-//! `channel_import_event_map`, optional Blossom `imeta` tags, and explicit
+//! historical timestamps, native NIP-10 thread ancestry tags resolved via
+//! `channel_import_event_map`, authorized Blossom `imeta` tags, and explicit
 //! import provenance.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_db::channel_import::{
-    ChannelImportSession, ImportedThreadMeta, MappedImportEvent, PreparedImportItem,
+    ChannelImportSession, ImportedThreadMeta, MappedImportEvent, PreparedImportBatch,
+    PreparedImportItem, IMPORT_MAX_FUTURE_SECS,
 };
 use buzz_db::DbError;
 use buzz_import::{ImportAttachment, ImportMessage, ImportReaction};
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+
+/// Maximum thread nesting depth matching live ingest (`handlers/ingest.rs`).
+const MAX_IMPORT_THREAD_DEPTH: i32 = 100;
 
 /// Policy governing one relay-side batch signing pass.
 #[derive(Debug, Clone)]
@@ -24,41 +28,72 @@ pub struct SigningPolicy {
     /// to mint relay-signed `["actor", pubkey]` tags. True ONLY for callers
     /// explicitly allowlisted in `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS`.
     pub allow_trusted_actor_attribution: bool,
-    /// Optional canonical media origin (e.g. `https://relay.example.org`) that
-    /// `ImportAttachment.url` must match when present, preventing arbitrary
-    /// external tracking URLs from being attested as relay media.
-    pub allowed_media_origin: Option<String>,
+    /// Canonical tenant media base URL (e.g. `https://relay.example.org/media`)
+    /// derived from `media_base_url_for_tenant(RELAY_URL, tenant.host())`.
+    pub media_base_url: String,
+    /// Whether every local Blossom hash referenced by the batch must appear in
+    /// `authorized_media_hashes` (true under `BUZZ_MEDIA_READ_MODE=enforce`).
+    pub enforce_media_authorization: bool,
+    /// Local Blossom SHA-256 hashes pre-authorized for the authenticated
+    /// importer via `media_storage.get_sidecar` + `db.media_access`.
+    pub authorized_media_hashes: HashSet<String>,
+    /// Reference Unix-second timestamp for the future-skew upper bound
+    /// (`now_secs + IMPORT_MAX_FUTURE_SECS`).
+    pub now_secs: i64,
 }
 
-/// Normalize an HTTP/HTTPS URL into its `scheme://authority` origin (lowercased).
-pub fn url_origin(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return None;
+/// Validate one attachment URL against the tenant's canonical Blossom media
+/// base (`https://<tenant>/media/<64-hex>[.<ext>]`) and return its 64-char
+/// lowercase SHA-256 hash.
+pub fn validate_canonical_attachment_url(
+    att: &ImportAttachment,
+    url: &str,
+    media_base_url: &str,
+) -> buzz_db::Result<String> {
+    let base = media_base_url.trim_end_matches('/');
+    if base.is_empty() || (!base.starts_with("https://") && !base.starts_with("http://")) {
+        return Err(DbError::AccessDenied(
+            "relay media base URL is not configured".into(),
+        ));
     }
-    let host = parsed.host_str()?;
-    let origin = match parsed.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    };
-    Some(origin.to_ascii_lowercase())
-}
-
-fn validate_attachment_url(url: &str, allowed_media_origin: Option<&str>) -> buzz_db::Result<()> {
-    let Some(origin) = url_origin(url) else {
+    let expected_prefix = format!("{base}/");
+    if !url.starts_with(&expected_prefix) {
+        return Err(DbError::AccessDenied(
+            "attachment url must match the tenant's canonical media base".into(),
+        ));
+    }
+    let Some(hash) = buzz_core::media::local_hash(url, base) else {
         return Err(DbError::InvalidData(
-            "attachment url must be a valid http(s) URL".into(),
+            "attachment url is not a canonical local media reference".into(),
         ));
     };
-    if let Some(expected) = allowed_media_origin {
-        if origin != expected.to_ascii_lowercase() {
-            return Err(DbError::AccessDenied(
-                "attachment url must match the relay's configured media origin".into(),
+    if let Some(ref declared) = att.sha256 {
+        if !declared.eq_ignore_ascii_case(&hash) {
+            return Err(DbError::InvalidData(
+                "attachment sha256 does not match URL hash".into(),
             ));
         }
     }
-    Ok(())
+    Ok(hash)
+}
+
+/// Collect and validate every canonical local Blossom SHA-256 hash referenced
+/// by `messages[].attachments[].url` so the HTTP handler can authorize them
+/// against the authenticated importer before opening the batch transaction.
+pub fn extract_batch_attachment_hashes(
+    messages: &[ImportMessage],
+    media_base_url: &str,
+) -> buzz_db::Result<BTreeSet<String>> {
+    let mut hashes = BTreeSet::new();
+    for msg in messages {
+        for att in &msg.attachments {
+            if let Some(ref url) = att.url {
+                let hash = validate_canonical_attachment_url(att, url, media_base_url)?;
+                hashes.insert(hash);
+            }
+        }
+    }
+    Ok(hashes)
 }
 
 fn format_reactions(reactions: &[ImportReaction]) -> Option<String> {
@@ -89,16 +124,18 @@ fn format_metadata_only_attachments(attachments: &[ImportAttachment]) -> Vec<Str
         .collect()
 }
 
-fn build_imeta_tag(att: &ImportAttachment, url: &str) -> Result<Tag, DbError> {
+fn build_imeta_tag(
+    att: &ImportAttachment,
+    url: &str,
+    canonical_hash: &str,
+) -> Result<Tag, DbError> {
     let mut parts = vec!["imeta".to_string(), format!("url {url}")];
     if let Some(ref mime) = att.mime_type {
         if !mime.trim().is_empty() {
             parts.push(format!("m {}", mime.trim()));
         }
     }
-    if let Some(ref sha) = att.sha256 {
-        parts.push(format!("x {sha}"));
-    }
+    parts.push(format!("x {canonical_hash}"));
     if let Some(size) = att.size {
         parts.push(format!("size {size}"));
     }
@@ -122,23 +159,25 @@ fn sign_deterministic_event(
         .map_err(|e| DbError::InvalidData(format!("failed to sign imported event: {e}")))
 }
 
-/// Convert one validated batch of [`ImportMessage`]s into relay-signed
-/// [`PreparedImportItem`]s using `persisted_parents` from
-/// `channel_import_event_map` plus an in-batch lookup for parents that appear
-/// earlier in the same batch.
+/// Convert one validated batch of [`ImportMessage`]s into a relay-signed
+/// [`PreparedImportBatch`] using `persisted_parents` from
+/// `channel_import_event_map` + `thread_metadata` plus an in-batch lookup for
+/// parents appearing earlier in the same batch.
 pub fn prepare_import_batch(
     relay_keys: &Keys,
     session: &ChannelImportSession,
     messages: &[ImportMessage],
     persisted_parents: &HashMap<String, MappedImportEvent>,
     policy: &SigningPolicy,
-) -> buzz_db::Result<Vec<PreparedImportItem>> {
+) -> buzz_db::Result<PreparedImportBatch> {
     let channel_id_str = session.channel_id.to_string();
     let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
+    let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
 
     let mut in_batch_parents: HashMap<String, MappedImportEvent> =
         HashMap::with_capacity(messages.len());
     let mut prepared = Vec::with_capacity(messages.len());
+    let mut media_publications: BTreeSet<String> = BTreeSet::new();
 
     for msg in messages {
         if msg.author.trusted_actor_pubkey.is_some() && !policy.allow_trusted_actor_attribution {
@@ -162,11 +201,16 @@ pub fn prepare_import_batch(
         };
 
         // Clamp reply created_at to >= parent created_at so thread timeline
-        // ordering remains monotonic even with sub-second source jitter.
+        // ordering remains monotonic, then enforce the future-skew upper bound.
         let effective_secs = match &parent_ref {
             Some(parent) => msg.created_at.max(parent.created_at.timestamp()),
             None => msg.created_at,
         };
+        if effective_secs > max_future_secs {
+            return Err(DbError::InvalidData(
+                "message created_at is too far in the future".into(),
+            ));
+        }
         let created_dt = DateTime::from_timestamp(effective_secs, 0)
             .ok_or(DbError::InvalidTimestamp(effective_secs))?;
 
@@ -197,8 +241,16 @@ pub fn prepare_import_batch(
         let mut imeta_tags: Vec<Tag> = Vec::new();
         for att in &msg.attachments {
             if let Some(ref url) = att.url {
-                validate_attachment_url(url, policy.allowed_media_origin.as_deref())?;
-                imeta_tags.push(build_imeta_tag(att, url)?);
+                let hash = validate_canonical_attachment_url(att, url, &policy.media_base_url)?;
+                if policy.enforce_media_authorization
+                    && !policy.authorized_media_hashes.contains(&hash)
+                {
+                    return Err(DbError::AccessDenied(
+                        "attachment is not accessible to the authenticated importer".into(),
+                    ));
+                }
+                media_publications.insert(hash.clone());
+                imeta_tags.push(build_imeta_tag(att, url, &hash)?);
                 body_sections.push(format!("[{}]({})", att.name.trim(), url));
             }
         }
@@ -238,44 +290,76 @@ pub fn prepare_import_batch(
                 .map_err(|e| DbError::InvalidData(format!("invalid import-author tag: {e}")))?,
         );
 
-        let thread_meta = if let Some(ref parent) = parent_ref {
-            let parent_hex = hex::encode(parent.event_id);
-            tags.push(
-                Tag::parse(["e", parent_hex.as_str(), "", "root"])
-                    .map_err(|e| DbError::InvalidData(format!("invalid root e tag: {e}")))?,
-            );
-            tags.push(
-                Tag::parse(["e", parent_hex.as_str(), "", "reply"])
-                    .map_err(|e| DbError::InvalidData(format!("invalid reply e tag: {e}")))?,
-            );
-            if msg.broadcast {
+        let (thread_meta, mapped_root_id, mapped_root_ts, mapped_depth) =
+            if let Some(ref parent) = parent_ref {
+                let effective_root_id = parent.root_event_id.unwrap_or(parent.event_id);
+                let effective_root_ts = parent.root_created_at.unwrap_or(parent.created_at);
+                let depth = parent.depth.saturating_add(1);
+                if depth > MAX_IMPORT_THREAD_DEPTH {
+                    return Err(DbError::InvalidData("thread depth limit exceeded".into()));
+                }
+                let root_hex = hex::encode(effective_root_id);
                 tags.push(
-                    Tag::parse(["broadcast", "true"])
-                        .map_err(|e| DbError::InvalidData(format!("invalid broadcast tag: {e}")))?,
+                    Tag::parse(["e", root_hex.as_str(), "", "root"])
+                        .map_err(|e| DbError::InvalidData(format!("invalid root e tag: {e}")))?,
                 );
-            }
-            Some(ImportedThreadMeta {
-                parent_event_id: Some(parent.event_id.to_vec()),
-                parent_event_created_at: Some(parent.created_at),
-                root_event_id: Some(parent.event_id.to_vec()),
-                root_event_created_at: Some(parent.created_at),
-                depth: 1,
-                broadcast: msg.broadcast,
-            })
-        } else {
-            None
-        };
+                if effective_root_id != parent.event_id {
+                    let parent_hex = hex::encode(parent.event_id);
+                    tags.push(
+                        Tag::parse(["e", parent_hex.as_str(), "", "reply"]).map_err(|e| {
+                            DbError::InvalidData(format!("invalid reply e tag: {e}"))
+                        })?,
+                    );
+                }
+                if msg.broadcast {
+                    tags.push(Tag::parse(["broadcast", "1"]).map_err(|e| {
+                        DbError::InvalidData(format!("invalid broadcast tag: {e}"))
+                    })?);
+                }
+                (
+                    Some(ImportedThreadMeta {
+                        parent_event_id: Some(parent.event_id.to_vec()),
+                        parent_event_created_at: Some(parent.created_at),
+                        root_event_id: Some(effective_root_id.to_vec()),
+                        root_event_created_at: Some(effective_root_ts),
+                        depth,
+                        broadcast: msg.broadcast,
+                    }),
+                    Some(effective_root_id),
+                    Some(effective_root_ts),
+                    depth,
+                )
+            } else {
+                (None, None, None, 0)
+            };
 
         tags.extend(imeta_tags);
 
         let ts = Timestamp::from(effective_secs as u64);
         let event = sign_deterministic_event(relay_keys, kind, ts, tags, final_content)?;
+
+        // Defense-in-depth: verify every local media hash visible to Buzz's
+        // publication/reference scanner was authorized for this importer.
+        let event_pub_hashes = buzz_core::media::publication_hashes(&event, &policy.media_base_url);
+        for hash in event_pub_hashes {
+            if policy.enforce_media_authorization && !policy.authorized_media_hashes.contains(&hash)
+            {
+                return Err(DbError::AccessDenied(
+                    "attachment is not accessible to the authenticated importer".into(),
+                ));
+            }
+            media_publications.insert(hash);
+        }
+
         let event_id: [u8; 32] = *event.id.as_bytes();
         in_batch_parents.insert(
             msg.source_message_id.clone(),
             MappedImportEvent {
                 event_id,
                 created_at: created_dt,
+                root_event_id: mapped_root_id,
+                root_created_at: mapped_root_ts,
+                depth: mapped_depth,
             },
         );
         prepared.push(PreparedImportItem {
@@ -285,7 +369,15 @@ pub fn prepare_import_batch(
         });
     }
 
-    Ok(prepared)
+    Ok(PreparedImportBatch {
+        items: prepared,
+        media_publication_hashes: media_publications.into_iter().collect(),
+    })
+}
+
+/// Convenience helper returning current UTC Unix seconds for [`SigningPolicy::now_secs`].
+pub fn current_unix_secs() -> i64 {
+    Utc::now().timestamp()
 }
 
 #[cfg(test)]
@@ -294,7 +386,6 @@ mod tests {
     use buzz_core::CommunityId;
     use buzz_db::channel_import::ImportSessionStatus;
     use buzz_import::ImportAuthor;
-    use chrono::Utc;
     use uuid::Uuid;
 
     fn sample_session() -> ChannelImportSession {
@@ -322,6 +413,16 @@ mod tests {
         }
     }
 
+    fn base_policy(media_base: &str, authorized: &[&str]) -> SigningPolicy {
+        SigningPolicy {
+            allow_trusted_actor_attribution: true,
+            media_base_url: media_base.to_string(),
+            enforce_media_authorization: true,
+            authorized_media_hashes: authorized.iter().map(|s| s.to_string()).collect(),
+            now_secs: 1_750_000_000,
+        }
+    }
+
     #[test]
     fn rejects_trusted_actor_pubkey_for_non_operator_caller() {
         let keys = Keys::generate();
@@ -342,23 +443,25 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let policy = SigningPolicy {
-            allow_trusted_actor_attribution: false,
-            allowed_media_origin: None,
-        };
+        let mut policy = base_policy("https://relay.example.org/media", &[]);
+        policy.allow_trusted_actor_attribution = false;
         let err = prepare_import_batch(&keys, &session, &[msg], &HashMap::new(), &policy)
             .expect_err("non-operator must not forge actor tag");
         assert!(matches!(err, DbError::AccessDenied(_)));
     }
 
     #[test]
-    fn resolves_in_batch_and_persisted_parents_and_enforces_media_origin() {
+    fn resolves_nested_ancestry_canonical_broadcast_and_media_authorization() {
         let keys = Keys::generate();
         let session = sample_session();
-        let policy = SigningPolicy {
-            allow_trusted_actor_attribution: true,
-            allowed_media_origin: Some("https://relay.example.org".to_string()),
-        };
+        let media_base = crate::api::media::media_base_url_for_tenant(
+            "wss://relay.example.org",
+            "relay.example.org",
+        );
+        assert_eq!(media_base, "https://relay.example.org/media");
+
+        let blob_hash = "c".repeat(64);
+        let policy = base_policy(&media_base, &[&blob_hash]);
 
         let root = ImportMessage {
             source_message_id: "m1".to_string(),
@@ -374,8 +477,8 @@ mod tests {
             broadcast: false,
             attachments: vec![ImportAttachment {
                 name: "diagram.png".to_string(),
-                url: Some("https://relay.example.org/media/abc.png".to_string()),
-                sha256: Some("c".repeat(64)),
+                url: Some(format!("{media_base}/{blob_hash}.png")),
+                sha256: Some(blob_hash.clone()),
                 mime_type: Some("image/png".to_string()),
                 size: Some(1024),
             }],
@@ -385,40 +488,23 @@ mod tests {
             }],
             is_synthetic_stub: false,
         };
-        let reply = ImportMessage {
+        let reply1 = ImportMessage {
             source_message_id: "m2".to_string(),
-            created_at: 1_700_000_050, // intentionally earlier than root to verify clamping
+            created_at: 1_700_000_050, // clamped to root
             created_at_ms: None,
             author: ImportAuthor {
                 source_id: "U2".to_string(),
                 display_name: "Bob".to_string(),
                 trusted_actor_pubkey: None,
             },
-            content: "Reply text".to_string(),
+            content: "Direct reply".to_string(),
             parent_source_message_id: Some("m1".to_string()),
             broadcast: true,
             attachments: Vec::new(),
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-
-        let items = prepare_import_batch(&keys, &session, &[root, reply], &HashMap::new(), &policy)
-            .expect("prepare batch");
-        assert_eq!(items.len(), 2);
-        assert!(items[0].thread_meta.is_none());
-        let reply_meta = items[1].thread_meta.as_ref().expect("reply metadata");
-        assert_eq!(
-            reply_meta.root_event_id.as_deref(),
-            Some(items[0].event.id.as_bytes().as_slice())
-        );
-        assert!(reply_meta.broadcast);
-        assert_eq!(items[1].event.created_at.as_secs(), 1_700_000_100);
-        assert!(items[1].event.content.starts_with("**Bob**: Reply text"));
-
-        // External untrusted URL must be rejected.
-        let mut bad = items;
-        let _ = bad.pop();
-        let bad_msg = ImportMessage {
+        let reply2 = ImportMessage {
             source_message_id: "m3".to_string(),
             created_at: 1_700_000_200,
             created_at_ms: None,
@@ -427,21 +513,95 @@ mod tests {
                 display_name: "Carol".to_string(),
                 trusted_actor_pubkey: None,
             },
-            content: "Evil tracker".to_string(),
+            content: "Nested reply".to_string(),
+            parent_source_message_id: Some("m2".to_string()),
+            broadcast: false,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: false,
+        };
+
+        let batch = prepare_import_batch(
+            &keys,
+            &session,
+            &[root, reply1, reply2],
+            &HashMap::new(),
+            &policy,
+        )
+        .expect("prepare batch");
+        assert_eq!(batch.items.len(), 3);
+        assert_eq!(batch.media_publication_hashes, vec![blob_hash.clone()]);
+
+        // Direct reply emits canonical ["broadcast", "1"] and depth 1.
+        let r1_meta = batch.items[1].thread_meta.as_ref().expect("r1 meta");
+        assert_eq!(r1_meta.depth, 1);
+        assert!(r1_meta.broadcast);
+        assert!(batch.items[1]
+            .event
+            .tags
+            .iter()
+            .any(|t| t.as_slice() == ["broadcast", "1"]));
+        assert_eq!(batch.items[1].event.created_at.as_secs(), 1_700_000_100);
+
+        // Nested reply points root -> m1, parent -> m2, depth -> 2.
+        let r2_meta = batch.items[2].thread_meta.as_ref().expect("r2 meta");
+        assert_eq!(r2_meta.depth, 2);
+        assert_eq!(
+            r2_meta.root_event_id.as_deref(),
+            Some(batch.items[0].event.id.as_bytes().as_slice())
+        );
+        assert_eq!(
+            r2_meta.parent_event_id.as_deref(),
+            Some(batch.items[1].event.id.as_bytes().as_slice())
+        );
+
+        // Unauthorized private Blossom blob must be rejected under enforce mode.
+        let unauth_hash = "d".repeat(64);
+        let unauth_msg = ImportMessage {
+            source_message_id: "m4".to_string(),
+            created_at: 1_700_000_300,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "U4".to_string(),
+                display_name: "Mallory".to_string(),
+                trusted_actor_pubkey: None,
+            },
+            content: "Private blob".to_string(),
             parent_source_message_id: None,
             broadcast: false,
             attachments: vec![ImportAttachment {
-                name: "track.gif".to_string(),
-                url: Some("https://evil.example.net/pixel.gif".to_string()),
-                sha256: None,
-                mime_type: None,
-                size: None,
+                name: "secret.pdf".to_string(),
+                url: Some(format!("{media_base}/{unauth_hash}.pdf")),
+                sha256: Some(unauth_hash),
+                mime_type: Some("application/pdf".to_string()),
+                size: Some(42),
             }],
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(&keys, &session, &[bad_msg], &HashMap::new(), &policy)
-            .expect_err("external media URL must be denied");
+        let err = prepare_import_batch(&keys, &session, &[unauth_msg], &HashMap::new(), &policy)
+            .expect_err("unauthorized local media blob must be rejected");
         assert!(matches!(err, DbError::AccessDenied(_)));
+
+        // Far-future message timestamp must be rejected.
+        let future_msg = ImportMessage {
+            source_message_id: "m5".to_string(),
+            created_at: policy.now_secs + IMPORT_MAX_FUTURE_SECS + 1,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "U5".to_string(),
+                display_name: "Future".to_string(),
+                trusted_actor_pubkey: None,
+            },
+            content: "From tomorrow".to_string(),
+            parent_source_message_id: None,
+            broadcast: false,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: false,
+        };
+        let err = prepare_import_batch(&keys, &session, &[future_msg], &HashMap::new(), &policy)
+            .expect_err("far-future message must be rejected");
+        assert!(matches!(err, DbError::InvalidData(_)));
     }
 }

@@ -112,10 +112,6 @@ impl std::fmt::Debug for KlipyConfig {
     }
 }
 
-/// Optional S3 archive configuration for opt-in server-side channel imports.
-///
-/// Static credentials stay private and are redacted in [`Debug`] output; leave
-/// both unset to resolve credentials via the default AWS chain (IRSA/IAM role).
 /// Configuration for the opt-in `/buzz/v1/imports` historical channel import API.
 #[derive(Debug, Clone, Default)]
 pub struct ChannelImportConfig {
