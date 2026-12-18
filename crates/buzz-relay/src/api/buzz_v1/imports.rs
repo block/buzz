@@ -750,12 +750,14 @@ pub(super) async fn commit_batch(
         // republishes deleted text (or duplicates a live reply) under a new
         // top-level event ID, then detect any soft-deleted deterministic
         // in-batch parents (roots AND nested replies) in a fixed-point loop.
-        let batch_source_ids: Vec<String> = req
-            .messages
-            .iter()
-            .filter(|m| m.parent_source_message_id.is_some())
-            .map(|m| m.source_message_id.clone())
-            .collect();
+        let mut prior_lookup_set: HashSet<String> = HashSet::new();
+        for m in &req.messages {
+            if let Some(ref parent_id) = m.parent_source_message_id {
+                prior_lookup_set.insert(m.source_message_id.clone());
+                prior_lookup_set.insert(parent_id.clone());
+            }
+        }
+        let batch_source_ids: Vec<String> = prior_lookup_set.into_iter().collect();
         let prior_source_ids = state
             .db
             .lookup_prior_source_message_ids(
