@@ -8482,4 +8482,88 @@ mod postgres_tests {
             "mention row must be committed atomically alongside the thread event"
         );
     }
+
+    /// The group side of a mentions-through-my-groups read (`#g` matched in
+    /// SQL over at most 32 of the reader's groups, bounded by `since`) reads
+    /// the `tags` GIN index and tests `created_at`, rather than walking the
+    /// community's events. Run with sequential scans off so the tiny test
+    /// table plans as a large one would.
+    /// Mutation: drop the `g` tag pushdown (`tag_values`) or the `since` from
+    /// the group-side query → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_group_side_of_a_mentions_read_uses_the_tags_index_and_since() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = make_test_channel(&pool, *community.as_uuid(), None).await;
+        let keys = Keys::generate();
+        let groups: Vec<String> = (0..32).map(|_| Uuid::new_v4().to_string()).collect();
+        for group in &groups[..3] {
+            let event = EventBuilder::new(Kind::Custom(9), group.as_str())
+                .tags([Tag::parse(["g", group]).unwrap()])
+                .sign_with_keys(&keys)
+                .unwrap();
+            insert_event(&pool, community, &event, Some(channel))
+                .await
+                .expect("insert a group mention");
+        }
+        // Ordinary channel traffic the group predicate must not walk.
+        for n in 0..800 {
+            let event = EventBuilder::new(Kind::Custom(9), format!("chatter {n}"))
+                .sign_with_keys(&keys)
+                .unwrap();
+            insert_event(&pool, community, &event, Some(channel))
+                .await
+                .expect("insert chatter");
+        }
+        sqlx::query("ANALYZE events").execute(&pool).await.unwrap();
+        let q = EventQuery {
+            kinds: Some(vec![9]),
+            since: Some(Utc::now() - chrono::Duration::days(7)),
+            limit: Some(200),
+            exact_match: true,
+            tag_values: vec![("g".to_owned(), groups.clone())],
+            channel_ids: Some(vec![channel]),
+            channel_ids_include_global: false,
+            ..EventQuery::for_community(community)
+        };
+        let mut tx = pool.begin().await.unwrap();
+        // Tiny tables plan as seq/btree scans; take those off the table so
+        // the plan shows which index the group predicate can use.
+        for setting in ["enable_seqscan", "enable_indexscan", "enable_indexonlyscan"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL {setting} = off")))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        use sqlx::Execute as _;
+        let mut builder = build_query_events_sql(&q, Range::All, 200);
+        let mut statement = builder.build();
+        let args = statement.take_arguments().unwrap().unwrap();
+        let sql = format!("EXPLAIN (COSTS OFF) {}", statement.sql().as_str());
+        // Only the production QueryBuilder SQL is prefixed; all values stay bound.
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let plan = rows
+            .iter()
+            .map(|row| sqlx::Row::get::<String, _>(row, 0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("Bitmap Index Scan on")
+                && plan
+                    .lines()
+                    .any(|line| line.contains("Bitmap Index Scan on") && line.contains("tags")),
+            "the tags GIN index is not used: {plan}"
+        );
+        assert!(
+            plan.contains("created_at >="),
+            "since is not applied in the plan: {plan}"
+        );
+        // And the three mentions are what that statement returns.
+        let found = query_events(&pool, &q).await.expect("group side read");
+        assert_eq!(found.len(), 3);
+    }
 }

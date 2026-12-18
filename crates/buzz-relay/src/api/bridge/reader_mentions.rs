@@ -1,0 +1,141 @@
+//! `POST /query` for mentions of me through my groups: the history-only form
+//! of the `buzz:mentions` plus `buzz:mentions-groups` pair (see
+//! [`crate::reader_groups`] and NIP-LM).
+//!
+//! The filter is validated exactly as a WebSocket REQ's is, and read the same
+//! way: the `p` side from `event_mentions`, the group side from the `tags`
+//! index over the reader's cached groups, merged into one page ordered
+//! `created_at DESC, id ASC`, so `until` plus `before_id` paging works. There
+//! is no live delivery here.
+
+use axum::{http::StatusCode, Json};
+use buzz_core::filter::filters_match;
+use buzz_core::TenantContext;
+use serde_json::Value;
+
+use crate::api::{api_error, db_read_error, internal_error};
+use crate::state::AppState;
+
+use super::{event_in_accessible_channel, extract_before_id, BeforeId};
+
+/// Whether a filter of the request carries `buzz:mentions-groups`.
+pub(super) fn requested(filters: &[Value]) -> bool {
+    filters.iter().any(|filter| {
+        filter
+            .get("#t")
+            .and_then(Value::as_array)
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|value| value.as_str() == Some(crate::addressed::GROUPS_MARKER))
+            })
+    })
+}
+
+pub(crate) async fn query(
+    state: &AppState,
+    tenant: &TenantContext,
+    pubkey: &nostr::PublicKey,
+    raw_filters: &[Value],
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let bad = |message: &str| api_error(StatusCode::BAD_REQUEST, message);
+    if !state.config.live_mentions_enabled {
+        return Err(bad(crate::addressed::NOT_ENABLED));
+    }
+    let filters: Vec<nostr::Filter> = raw_filters
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| bad(&format!("invalid filters: {e}")))?;
+    let filter =
+        crate::addressed::parse_req(&filters, state.config.mentionable_groups, &pubkey.to_hex())
+            .map_err(|reason| bad(&reason))?;
+    let filter = crate::addressed::clamp_history_limit(filter, state.config.send_buffer_size);
+    let before_id = match extract_before_id(&raw_filters[0]) {
+        BeforeId::Absent => None,
+        BeforeId::Malformed => return Err(bad("before_id must be a 64-char hex event id")),
+        BeforeId::Valid(id) if filter.until.is_some() => Some(id),
+        BeforeId::Valid(_) => return Err(bad("before_id requires until to be set")),
+    };
+
+    let community = tenant.community();
+    let pubkey_bytes = pubkey.to_bytes();
+    let groups = state
+        .member_groups_cached(community, &pubkey_bytes)
+        .await
+        .map_err(|e| internal_error(&format!("group membership lookup: {e}")))?;
+    if groups.len() > crate::reader_groups::MAX_READER_GROUPS {
+        return Err(bad(crate::reader_groups::TOO_MANY_GROUPS));
+    }
+    let side = crate::reader_groups::GroupSide::new(&filter, &groups, nostr::Timestamp::now());
+    let p_filter = crate::reader_groups::p_side(&filter);
+
+    let mut access = state
+        .get_channel_access_cached(community, &pubkey_bytes)
+        .await
+        .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
+    let accessible = std::mem::take(&mut access.implicit);
+
+    let before = before_id.as_ref();
+    let own = build_query(
+        state,
+        community,
+        &pubkey_bytes,
+        &accessible,
+        before,
+        &p_filter,
+    )
+    .await;
+    let mut group_queries = Vec::new();
+    for read in side.iter().flat_map(|side| side.read_filters()) {
+        let mut query =
+            build_query(state, community, &pubkey_bytes, &accessible, before, &read).await;
+        // A channel-less event is never a group mention.
+        query.channel_ids_include_global = false;
+        group_queries.push(query);
+    }
+
+    let db = state.db.clone();
+    let own_read = db.query_events_routed(own.scope(), "bridge_query", &own);
+    let group_read = crate::reader_groups::read_branches(group_queries, |query| {
+        let db = db.clone();
+        async move {
+            db.query_events_routed(query.scope(), "bridge_query", &query)
+                .await
+        }
+    });
+    let (own, groups) = tokio::join!(own_read, group_read);
+    let mut branches = groups.map_err(|e| db_read_error("query error", &e))?;
+    branches.push(own.map_err(|e| db_read_error("query error", &e))?);
+    let page = crate::reader_groups::merge(branches, filter.limit);
+
+    let events = page
+        .iter()
+        .filter(|se| event_in_accessible_channel(se, &accessible))
+        .filter(|se| {
+            filters_match(std::slice::from_ref(&p_filter), se)
+                || side.as_ref().is_some_and(|side| side.matches(se))
+        })
+        .filter(|se| crate::handlers::req::event_visible_to_reader(&se.event, &pubkey_bytes))
+        .filter_map(|se| serde_json::to_value(&se.event).ok())
+        .collect();
+    Ok(Json(Value::Array(events)))
+}
+
+/// The stored read of `filter` for `reader`, in `accessible` channels.
+async fn build_query(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8; 32],
+    accessible: &[uuid::Uuid],
+    before_id: Option<&Vec<u8>>,
+    filter: &nostr::Filter,
+) -> buzz_db::EventQuery {
+    let mut query =
+        crate::handlers::req::build_event_query_from_filter(filter, reader, None, state, community)
+            .await;
+    crate::handlers::req::apply_channel_scope_to_query(&mut query, filter, None, accessible);
+    query.reader = Some(reader.to_vec());
+    query.before_id = before_id.cloned();
+    query
+}

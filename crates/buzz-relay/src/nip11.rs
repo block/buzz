@@ -920,6 +920,55 @@ mod tests {
         }
     }
 
+    // `live_mentions.reader_groups` is the opt-in for reading the mentions of
+    // the reader's groups. Clients build against this exact shape: it is
+    // present only while group mentions are on, and `buzz-live-mentions`
+    // stays listed either way.
+    // Mutation: emit it with the switch off, change the marker value or the
+    // kinds, or drop `buzz-live-mentions` → RED.
+    #[tokio::test]
+    async fn live_mentions_reader_groups_is_advertised_only_while_the_switch_is_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for mentionable_groups in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.live_mentions_enabled = true;
+            config.mentionable_groups = mentionable_groups;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert!(extensions.contains(&serde_json::json!("buzz-live-mentions")));
+            let live = &document["live_mentions"];
+            assert!(live.get("max_g_values").is_none());
+            if mentionable_groups {
+                assert_eq!(
+                    live["reader_groups"],
+                    serde_json::json!({
+                        "marker": {"tag": "t", "value": "buzz:mentions-groups"},
+                        "kinds": [9, 40002, 40003, 45001, 45003],
+                    })
+                );
+            } else {
+                assert!(live.get("reader_groups").is_none(), "{live}");
+            }
+        }
+    }
+
     // Clients offer group mentions only where the relay advertises
     // `buzz-mentionable-groups`: exactly when `BUZZ_MENTIONABLE_GROUPS` is on.
     #[tokio::test]

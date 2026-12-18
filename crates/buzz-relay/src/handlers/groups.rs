@@ -205,15 +205,17 @@ pub(crate) const GROUP_MENTION_INVALID: &str =
 /// comments). Every other kind keeps `g` for its own uses, such as a NIP-52
 /// geohash or a NIP-PMA generation.
 pub(crate) fn mentions_groups(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_STREAM_MESSAGE
-            | KIND_STREAM_MESSAGE_V2
-            | KIND_STREAM_MESSAGE_EDIT
-            | KIND_FORUM_POST
-            | KIND_FORUM_COMMENT
-    )
+    MENTIONS_GROUPS_KINDS.contains(&kind)
 }
+
+/// The kinds [`mentions_groups`] names, for a NIP-11 descriptor.
+pub(crate) const MENTIONS_GROUPS_KINDS: [u32; 5] = [
+    KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_V2,
+    KIND_STREAM_MESSAGE_EDIT,
+    KIND_FORUM_POST,
+    KIND_FORUM_COMMENT,
+];
 
 /// The distinct group ids `event`'s `g` tags name, or why they are refused:
 /// a `g` tag whose value is not a UUID in its canonical lowercase,
@@ -347,68 +349,29 @@ pub(crate) async fn require_person_joining(
     Ok(put_error(None, owner))
 }
 
-/// Which of `groups` `pubkey` is a member of: the one group-membership check
-/// behind every `#g` read, live admission and live delivery alike.
+/// Which of `groups` `pubkey` is a member of now, from the reader's cached
+/// member set (any role but `writer`, which a group never gives; see
+/// `AppState::member_groups_cached`): the one group-membership check behind a
+/// live mention delivery through the reader's groups.
 ///
-/// A group in the reader's cached member set (any role but `writer`, which a
-/// group never gives) is a member. A group the cache lacks is confirmed
-/// against the database (active membership and group type, one batch for all
-/// of them) before it is reported as not a member, since the cache may
-/// predate the reader joining it on another pod: the same rule as
-/// `req::confirm_requested_channel_access` for channels. A group confirmed
-/// that way drops the stale cached set on this pod, so later checks agree.
-pub(crate) async fn reader_groups_among(
+/// It never confirms a miss against the database. A reader is checked for
+/// every event that names a group, so a confirm for each reader who is not in
+/// it would turn one group mention into one database read per subscribed
+/// non-member. The cache bounds a join's delay (10 seconds at most, less when
+/// the invalidation arrives), and a leave takes effect at the next event
+/// after the cache drops the group.
+pub(crate) async fn reader_groups_cached(
     state: &AppState,
     community: CommunityId,
     pubkey: &[u8],
     groups: &[uuid::Uuid],
 ) -> Result<std::collections::HashSet<uuid::Uuid>, buzz_db::DbError> {
     let cached = state.member_groups_cached(community, pubkey).await?;
-    let mut found: std::collections::HashSet<uuid::Uuid> = groups
+    Ok(groups
         .iter()
         .filter(|group| cached.contains(group))
         .copied()
-        .collect();
-    let mut missing: Vec<uuid::Uuid> = groups
-        .iter()
-        .filter(|group| !cached.contains(group))
-        .copied()
-        .collect();
-    missing.sort_unstable();
-    missing.dedup();
-    if missing.is_empty() {
-        return Ok(found);
-    }
-    let members: std::collections::HashSet<uuid::Uuid> = state
-        .db
-        .membership_pairs(
-            buzz_db::Scope::Channels(community, missing.clone()),
-            &[pubkey.to_vec()],
-        )
-        .await?
-        .into_iter()
-        .map(|(channel_id, _)| channel_id)
-        .collect();
-    if members.is_empty() {
-        return Ok(found);
-    }
-    let group_type = ChannelType::Group.as_str();
-    let confirmed: Vec<uuid::Uuid> = state
-        .db
-        .named_only_channels_among(buzz_db::Scope::Channels(
-            community,
-            members.into_iter().collect(),
-        ))
-        .await?
-        .into_iter()
-        .filter(|(_, channel_type)| channel_type == group_type)
-        .map(|(id, _)| id)
-        .collect();
-    if let Some(&first) = confirmed.first() {
-        state.invalidate_membership_local(community, first, pubkey);
-    }
-    found.extend(confirmed);
-    Ok(found)
+        .collect())
 }
 
 /// Refuses a group create whose creator or initial members include an agent.

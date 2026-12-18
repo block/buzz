@@ -15,18 +15,22 @@
 //! Each delivery re-checks that access for its recipient (see
 //! `handlers::event::check_fanout_access`).
 //!
-//! While the relay has group mentions on (`BUZZ_MENTIONABLE_GROUPS`), the
-//! filter may select by `#g` instead of `#p`: mentions of groups the reader
-//! is in (NOSTR.md, Mentionable groups). The REQ is refused when it names a
-//! group the reader is not in, and each delivery re-checks that the reader is
-//! still in a group the event mentions.
+//! While the relay has group mentions on (`BUZZ_MENTIONABLE_GROUPS`), a second
+//! `#t` value, `buzz:mentions-groups`, beside the first asks for the mentions
+//! of the reader's groups as well: the events that `g`-tag a group the reader
+//! is in, whether or not the reader is in the event's channel's other
+//! audience (see [`crate::reader_groups`] and NOSTR.md, Mentionable groups).
 
 use nostr::{Alphabet, Filter, SingleLetterTag};
 
-use crate::subscription::{ADDRESSED_KINDS, MAX_ADDRESSED_G_VALUES, MAX_ADDRESSED_P_VALUES};
+use crate::subscription::{ADDRESSED_KINDS, MAX_ADDRESSED_P_VALUES};
 
 /// The `#t` value that opts a filter in.
 pub const MARKER: &str = "buzz:mentions";
+
+/// The second `#t` value, valid only beside [`MARKER`] and only while the
+/// relay has group mentions on: also read the mentions of the reader's groups.
+pub const GROUPS_MARKER: &str = "buzz:mentions-groups";
 
 /// The NIP-11 `supported_extensions` entry.
 pub const EXTENSION: &str = "buzz-live-mentions";
@@ -65,8 +69,9 @@ pub fn clamp_history_limit(mut filter: Filter, send_buffer_size: usize) -> Filte
 }
 
 /// The NIP-11 `live_mentions` descriptor for a relay whose outbound buffer
-/// holds `send_buffer_size` frames. `max_g_values` is present only while the
-/// relay has group mentions on (`mentionable_groups`).
+/// holds `send_buffer_size` frames. `reader_groups` (the second marker and the
+/// kinds it reads) is present only while the relay has group mentions on
+/// (`mentionable_groups`).
 pub fn descriptor(send_buffer_size: usize, mentionable_groups: bool) -> serde_json::Value {
     let mut descriptor = serde_json::json!({
         "version": 1,
@@ -77,7 +82,10 @@ pub fn descriptor(send_buffer_size: usize, mentionable_groups: bool) -> serde_js
         "max_history_limit": history_limit(send_buffer_size),
     });
     if mentionable_groups {
-        descriptor["max_g_values"] = serde_json::json!(MAX_ADDRESSED_G_VALUES);
+        descriptor["reader_groups"] = serde_json::json!({
+            "marker": { "tag": "t", "value": GROUPS_MARKER },
+            "kinds": crate::handlers::groups::MENTIONS_GROUPS_KINDS,
+        });
     }
     descriptor
 }
@@ -121,74 +129,90 @@ pub fn is_addressed_event(event: &nostr::Event, mentionable_groups: bool) -> boo
     })
 }
 
-/// Whether an accepted live mention filter selects by `#g` (groups) rather
-/// than `#p`: group mentions are on and it has `#g` and no `#p`. A `#p`
-/// filter's `#g`, if any, is an ordinary tag constraint.
-pub fn selects_groups(filter: &Filter, mentionable_groups: bool) -> bool {
-    let has = |letter| {
-        filter
-            .generic_tags
-            .get(&SingleLetterTag::lowercase(letter))
-            .is_some_and(|values| !values.is_empty())
-    };
-    mentionable_groups && has(Alphabet::G) && !has(Alphabet::P)
+/// Whether `filter` carries the reader-groups marker.
+pub fn has_groups_marker(filter: &Filter) -> bool {
+    marker_values(filter).is_some_and(|values| values.contains(GROUPS_MARKER))
 }
 
-/// The canonical group ids among `filter`'s `#g` values, the form ingest
-/// accepts on a `g` tag.
-pub fn group_ids(filter: &Filter) -> Vec<uuid::Uuid> {
-    filter
-        .generic_tags
-        .get(&SingleLetterTag::lowercase(Alphabet::G))
-        .into_iter()
-        .flatten()
-        .filter_map(|value| {
-            uuid::Uuid::parse_str(value)
-                .ok()
-                .filter(|id| id.to_string() == *value)
-        })
-        .collect()
+/// Whether any of `filters` asks for the mentions of the reader's groups.
+pub fn wants_reader_groups(filters: &[Filter]) -> bool {
+    filters.iter().any(has_groups_marker)
 }
 
-/// The CLOSED reason for a `#g` naming a group the reader is not in.
-pub const NOT_IN_GROUP: &str = "restricted: buzz:mentions #g names a group you are not in";
-
-/// Whether any of `filters` carries the opt-in marker.
+/// Whether any of `filters` carries either marker. A lone
+/// [`GROUPS_MARKER`] counts, so that [`parse_req`] refuses it instead of the
+/// relay reading it as an ordinary `#t` constraint.
 pub fn any_marker(filters: &[Filter]) -> bool {
-    filters.iter().any(has_marker)
+    filters
+        .iter()
+        .any(|f| has_marker(f) || has_groups_marker(f))
 }
 
 /// Validate a REQ that carries the marker and return its single filter with
-/// the marker removed, ready to match events. `Err` is the CLOSED reason.
+/// the markers removed, ready to match events. `Err` is the CLOSED reason.
 ///
 /// Refuses, rather than quietly narrowing: a REQ that mixes the addressed
 /// filter with others; kinds other than [`ADDRESSED_KINDS`]; a `#h`, `ids`,
 /// `search`, or no `#p`; and more than [`MAX_ADDRESSED_P_VALUES`] recipients.
-/// While the relay has group mentions on (`mentionable_groups`), `#g` may
-/// stand in for `#p`: up to [`MAX_ADDRESSED_G_VALUES`] canonical group ids,
-/// never beside `#p`. Whether the reader is in each group is checked by the
-/// caller ([`group_ids`]).
-pub fn parse_req(filters: &[Filter], mentionable_groups: bool) -> Result<Filter, String> {
+///
+/// [`GROUPS_MARKER`] asks for the mentions of the reader's groups too. It must
+/// sit beside [`MARKER`] and works only while the relay has group mentions on
+/// (`mentionable_groups`). It requires `#p` to be exactly `reader` (the
+/// authenticated pubkey, hex) and forbids `#g`; `kinds` may then also name the
+/// kinds that mention groups, and each side reads only its own kinds (see
+/// [`crate::reader_groups`]).
+pub fn parse_req(
+    filters: &[Filter],
+    mentionable_groups: bool,
+    reader: &str,
+) -> Result<Filter, String> {
     let [filter] = filters else {
         return Err(
             "invalid: a buzz:mentions filter must be the only filter in its REQ".to_string(),
         );
     };
-    let by_groups = selects_groups(filter, mentionable_groups);
+    let by_groups = has_groups_marker(filter);
+    if by_groups {
+        if !has_marker(filter) {
+            return Err(format!(
+                "invalid: {GROUPS_MARKER} is only valid beside {MARKER}"
+            ));
+        }
+        if !mentionable_groups {
+            return Err(format!(
+                "unsupported: {GROUPS_MARKER} needs group mentions, which are not enabled"
+            ));
+        }
+        if filter
+            .generic_tags
+            .contains_key(&SingleLetterTag::lowercase(Alphabet::G))
+        {
+            return Err(format!("invalid: {GROUPS_MARKER} cannot name groups (#g)"));
+        }
+        let own = filter
+            .generic_tags
+            .get(&SingleLetterTag::lowercase(Alphabet::P))
+            .is_some_and(|values| values.len() == 1 && values.contains(reader));
+        if !own {
+            return Err(format!(
+                "invalid: {GROUPS_MARKER} requires #p to be exactly your own pubkey"
+            ));
+        }
+    }
     let kinds_ok = filter.kinds.as_ref().is_some_and(|kinds| {
         !kinds.is_empty()
             && kinds.iter().all(|k| {
-                if by_groups {
-                    crate::handlers::groups::mentions_groups(u32::from(k.as_u16()))
-                } else {
-                    ADDRESSED_KINDS.contains(&k.as_u16())
-                }
+                ADDRESSED_KINDS.contains(&k.as_u16())
+                    || (by_groups
+                        && crate::handlers::groups::mentions_groups(u32::from(k.as_u16())))
             })
     });
     if !kinds_ok {
         return Err(if by_groups {
-            "invalid: buzz:mentions #g requires kinds within [9, 40002, 40003, 45001, 45003]"
-                .to_string()
+            format!(
+                "invalid: {GROUPS_MARKER} requires kinds within {ADDRESSED_KINDS:?} or {:?}",
+                crate::handlers::groups::MENTIONS_GROUPS_KINDS
+            )
         } else {
             format!("invalid: buzz:mentions requires kinds within {ADDRESSED_KINDS:?}")
         });
@@ -206,23 +230,7 @@ pub fn parse_req(filters: &[Filter], mentionable_groups: bool) -> Result<Filter,
         .generic_tags
         .get(&SingleLetterTag::lowercase(Alphabet::P))
         .map_or(0, |values| values.len());
-    let groups = filter
-        .generic_tags
-        .get(&SingleLetterTag::lowercase(Alphabet::G))
-        .map_or(0, |values| values.len());
-    if mentionable_groups && groups > 0 {
-        if recipients > 0 {
-            return Err("invalid: buzz:mentions takes #p or #g, not both".to_string());
-        }
-        if groups > MAX_ADDRESSED_G_VALUES {
-            return Err(format!(
-                "restricted: buzz:mentions allows at most {MAX_ADDRESSED_G_VALUES} #g values"
-            ));
-        }
-        if group_ids(filter).len() != groups {
-            return Err("invalid: buzz:mentions #g values must be group ids".to_string());
-        }
-    } else if recipients == 0 {
+    if recipients == 0 {
         return Err("invalid: buzz:mentions requires #p".to_string());
     }
     if recipients > MAX_ADDRESSED_P_VALUES {
@@ -235,6 +243,7 @@ pub fn parse_req(filters: &[Filter], mentionable_groups: bool) -> Result<Filter,
     let t = SingleLetterTag::lowercase(Alphabet::T);
     if let Some(values) = stripped.generic_tags.get_mut(&t) {
         values.remove(MARKER);
+        values.remove(GROUPS_MARKER);
         if values.is_empty() {
             stripped.generic_tags.remove(&t);
         }
@@ -250,10 +259,15 @@ mod tests {
         serde_json::from_value(json).expect("filter")
     }
 
+    /// The authenticated reader of the groups tests: `p(1)`'s one pubkey.
+    fn reader() -> String {
+        p(1).remove(0)
+    }
+
     /// `parse_req` on a relay with group mentions on; `#p` filters parse the
     /// same either way.
     fn parse_req_on(filters: &[Filter]) -> Result<Filter, String> {
-        parse_req(filters, true)
+        parse_req(filters, true, &reader())
     }
 
     fn p(n: usize) -> Vec<String> {
@@ -355,52 +369,106 @@ mod tests {
         }
     }
 
-    /// With group mentions on, `#g` (canonical group ids, up to the cap)
-    /// stands in for `#p`, never beside it; with them off it is refused as a
-    /// missing `#p`.
-    /// Mutation: accept `#g` with the switch off, beside `#p`, non-canonical
-    /// or over the cap → RED.
-    #[test]
-    fn g_stands_in_for_p_only_while_group_mentions_are_on() {
-        let g = |n: usize| -> Vec<String> {
-            (0..n).map(|_| uuid::Uuid::new_v4().to_string()).collect()
-        };
-        let groups = serde_json::json!({"kinds": [9], "#g": g(2), "#t": [MARKER]});
-        let parsed = parse_req(&[filter(groups.clone())], true).expect("accepted");
-        assert_eq!(group_ids(&parsed).len(), 2);
-        let err = parse_req(&[filter(groups)], false).expect_err("switch off");
-        assert!(err.contains("requires #p"), "{err}");
-
-        let both = serde_json::json!({"kinds": [9], "#g": g(1), "#p": p(1), "#t": [MARKER]});
-        let err = parse_req(&[filter(both)], true).expect_err("both");
-        assert!(err.contains("not both"), "{err}");
-
-        let upper = uuid::Uuid::new_v4().to_string().to_uppercase();
-        for bad in [vec!["team".to_string()], vec![upper]] {
-            let f = serde_json::json!({"kinds": [9], "#g": bad, "#t": [MARKER]});
-            let err = parse_req(&[filter(f)], true).expect_err("not a group id");
-            assert!(err.contains("group ids"), "{err}");
+    fn groups_filter(extra: serde_json::Value) -> serde_json::Value {
+        let mut base = serde_json::json!({
+            "kinds": [9], "#p": [reader()], "#t": [MARKER, GROUPS_MARKER],
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            base[key] = value;
         }
+        base
+    }
 
-        // A group selector takes the kinds that mention groups, not the
-        // reminder or approval kinds.
-        let forum =
-            serde_json::json!({"kinds": [9, 40002, 45001, 45003], "#g": g(1), "#t": [MARKER]});
-        assert!(parse_req(&[filter(forum)], true).is_ok());
-        let reminder = serde_json::json!({"kinds": [40007], "#g": g(1), "#t": [MARKER]});
-        assert!(parse_req(&[filter(reminder)], true).is_err());
-        // With group mentions off a `#p` filter's `#g` stays a plain constraint.
-        let constrained =
-            filter(serde_json::json!({"kinds": [9], "#p": p(1), "#g": g(1), "#t": [MARKER]}));
-        assert!(!selects_groups(&constrained, false));
-        assert!(parse_req(&[constrained], false).is_ok());
+    /// `buzz:mentions-groups` is valid only beside `buzz:mentions`, only while
+    /// group mentions are on, only with `#p` exactly the reader and no `#g`.
+    /// Both markers are stripped, other `#t` values stay.
+    /// Mutations: drop the pairing, the switch, the own-pubkey, the one-value
+    /// or the no-`#g` check, or keep a marker in the stripped filter → RED.
+    #[test]
+    fn the_groups_marker_is_validated() {
+        let ok = |json| parse_req(&[filter(json)], true, &reader());
+        let parsed = ok(groups_filter(
+            serde_json::json!({"#t": [MARKER, GROUPS_MARKER, "x"]}),
+        ))
+        .expect("accepted");
+        let t = parsed
+            .generic_tags
+            .get(&SingleLetterTag::lowercase(Alphabet::T))
+            .unwrap();
+        assert_eq!(t.iter().collect::<Vec<_>>(), ["x"]);
 
-        let at = serde_json::json!({"kinds": [9], "#g": g(MAX_ADDRESSED_G_VALUES), "#t": [MARKER]});
-        assert!(parse_req(&[filter(at)], true).is_ok());
-        let over =
-            serde_json::json!({"kinds": [9], "#g": g(MAX_ADDRESSED_G_VALUES + 1), "#t": [MARKER]});
-        let err = parse_req(&[filter(over)], true).expect_err("over the cap");
-        assert!(err.starts_with("restricted:"), "{err}");
+        // Alone, without `buzz:mentions`.
+        let err = ok(groups_filter(serde_json::json!({"#t": [GROUPS_MARKER]}))).expect_err("alone");
+        assert!(
+            err.starts_with("invalid:") && err.contains("beside"),
+            "{err}"
+        );
+        // Switch off: unsupported.
+        let err = parse_req(
+            &[filter(groups_filter(serde_json::json!({})))],
+            false,
+            &reader(),
+        )
+        .expect_err("switch off");
+        assert!(err.starts_with("unsupported:"), "{err}");
+        // `#p` someone else, two values, or beside the reader.
+        for bad in [p(2).remove(1), format!("{:064x}", 99)] {
+            let err = ok(groups_filter(serde_json::json!({"#p": [bad]}))).expect_err("p");
+            assert!(err.contains("own pubkey"), "{err}");
+        }
+        let err = ok(groups_filter(
+            serde_json::json!({"#p": [reader(), format!("{:064x}", 99)]}),
+        ))
+        .expect_err("two p");
+        assert!(err.contains("own pubkey"), "{err}");
+        // `#g` is forbidden.
+        let err = ok(groups_filter(
+            serde_json::json!({"#g": [uuid::Uuid::new_v4().to_string()]}),
+        ))
+        .expect_err("g");
+        assert!(err.contains("#g"), "{err}");
+        // Without the marker `#g` stays an ordinary constraint.
+        let plain = serde_json::json!({
+            "kinds": [9], "#p": [reader()], "#g": [uuid::Uuid::new_v4().to_string()], "#t": [MARKER],
+        });
+        assert!(ok(plain).is_ok());
+    }
+
+    /// With the groups marker `kinds` may be the union of the `p` kinds and
+    /// the group kinds; without it only the `p` kinds are taken.
+    /// Mutation: take the group kinds without the marker, or refuse them with
+    /// it → RED.
+    #[test]
+    fn the_groups_marker_widens_kinds_to_the_union() {
+        let with = |kinds: serde_json::Value| {
+            parse_req(
+                &[filter(groups_filter(serde_json::json!({"kinds": kinds})))],
+                true,
+                &reader(),
+            )
+        };
+        assert!(with(serde_json::json!([
+            9, 40002, 40003, 40007, 45001, 45003, 46010
+        ]))
+        .is_ok());
+        assert!(
+            with(serde_json::json!([45001])).is_ok(),
+            "group kinds alone"
+        );
+        let err = with(serde_json::json!([9, 1])).expect_err("outside both");
+        assert!(err.contains("kinds"), "{err}");
+        let plain = serde_json::json!({"kinds": [45001], "#p": [reader()], "#t": [MARKER]});
+        assert!(parse_req_on(&[filter(plain)]).is_err());
+    }
+
+    /// Either marker makes a REQ a mentions REQ, so a lone second marker is
+    /// refused rather than read as an ordinary constraint.
+    #[test]
+    fn a_lone_groups_marker_is_seen() {
+        let lone = filter(serde_json::json!({"kinds": [9], "#t": [GROUPS_MARKER]}));
+        assert!(any_marker(std::slice::from_ref(&lone)));
+        assert!(wants_reader_groups(std::slice::from_ref(&lone)));
+        assert!(!has_marker(&lone));
     }
 
     /// A `g`-tagged mention kind is published to the addressed topic only
@@ -431,10 +499,15 @@ mod tests {
 
     #[test]
     fn the_descriptor_states_what_the_relay_enforces() {
+        assert!(descriptor(1_000, false).get("reader_groups").is_none());
         assert!(descriptor(1_000, false).get("max_g_values").is_none());
+        assert!(descriptor(1_000, true).get("max_g_values").is_none());
+        let groups = &descriptor(1_000, true)["reader_groups"];
+        assert_eq!(groups["marker"]["value"], GROUPS_MARKER);
+        assert_eq!(groups["marker"]["tag"], "t");
         assert_eq!(
-            descriptor(1_000, true)["max_g_values"],
-            MAX_ADDRESSED_G_VALUES
+            groups["kinds"],
+            serde_json::json!([9, 40002, 40003, 45001, 45003])
         );
         let d = descriptor(1_000, false);
         assert_eq!(d["max_history_limit"], ADDRESSED_HISTORY_LIMIT);
