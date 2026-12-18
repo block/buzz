@@ -198,6 +198,15 @@ pub enum DbError {
     /// disconnect record or withdrawn virtual grant.
     #[error("channel import requester disconnected")]
     ChannelImportDisconnected,
+
+    /// A channel import request was refused by community moderation (ban or active timeout).
+    #[error("channel import requester restricted")]
+    ChannelImportRestricted {
+        /// Whether the refusal is a community ban (`false` indicates a temporary timeout).
+        banned: bool,
+        /// Whether the requester's own key (rather than an agent owner) is banned.
+        own_banned: bool,
+    },
 }
 
 impl DbError {
@@ -486,6 +495,7 @@ impl DatastoreSpanError for DbError {
             E::CreatedAtFloorRejected => "created_at_floor_rejected",
             E::LastOperator => "last_operator",
             E::ChannelImportDisconnected => "channel_import_disconnected",
+            E::ChannelImportRestricted { .. } => "channel_import_restricted",
         }
     }
 
@@ -509,6 +519,7 @@ impl DbError {
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
             E::ChannelImportDisconnected => "channel_import_disconnected",
+            E::ChannelImportRestricted { .. } => "channel_import_restricted",
             _ => "other",
         };
         kind.to_owned()
