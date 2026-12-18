@@ -53,7 +53,7 @@ const WARM_WINDOW_HOURS: i64 = 24;
 /// its outbox row's time, so a notice retried or delayed by an outage can
 /// arrive later than this. Repair can miss such a notice only when its
 /// hand-off to the writer was lost too.
-const LATE_ARRIVAL: &str = "interval '900 seconds'";
+pub(super) const LATE_ARRIVAL: &str = "interval '900 seconds'";
 
 /// A channel row `h` of channel `c` that is missing, behind the log, or names
 /// a deleted message or edit. "Behind" is one index probe, pruned to the

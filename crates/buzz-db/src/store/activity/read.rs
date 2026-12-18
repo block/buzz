@@ -5,7 +5,12 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{attention::earns_attention_sql, fill, model::*};
+use super::{
+    attention::earns_attention_sql,
+    fill,
+    groups::{self, Groups, Source},
+    model::*,
+};
 use crate::store::personal_read::FOLLOWED;
 use crate::{
     observability,
@@ -19,18 +24,29 @@ const MAX_NAMED: usize = 200;
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
 /// floor. Stops counting one past the largest total reported.
-fn unread_mentions_sql() -> String {
-    format!(
-        r#"SELECT count(*) FROM (
-    SELECT 1
-    FROM (
-        SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
+pub(super) fn unread_mentions_sql(groups: &Groups) -> String {
+    let people = r#"SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3
             AND received_at > GREATEST(COALESCE($4::timestamptz, 'infinity'), $6::timestamptz)
             AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
             AND event_kind = ANY($5)
-        ORDER BY received_at DESC, event_id LIMIT $7
+        ORDER BY received_at DESC, event_id LIMIT $7"#;
+    let source = Source {
+        actor: "$2",
+        actor_hex: "$3",
+        floor: "GREATEST(COALESCE($4::timestamptz, 'infinity'), $6::timestamptz)",
+        kinds: "$5",
+        cursor: None,
+        scan: "$7",
+        first_free: 19,
+    }
+    .union(people, groups);
+    format!(
+        r#"SELECT count(*) FROM (
+    SELECT 1
+    FROM (
+        {source}
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -154,7 +170,25 @@ fn threads_sql() -> String {
 /// `$10` of them, so a page costs a bounded scan however few rows pass the
 /// joins and the unread filter (`$11`). The caller continues from the last
 /// mention scanned.
-fn mentions_sql() -> String {
+pub(super) fn mentions_sql(groups: &Groups) -> String {
+    let people = r#"SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
+        FROM event_mentions
+        WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $5::timestamptz
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($6)
+            AND received_at <= COALESCE($7::timestamptz, 'infinity')
+            AND ($7::timestamptz IS NULL OR received_at < $7 OR event_id > $8)
+        ORDER BY received_at DESC, event_id LIMIT $10"#;
+    let source = Source {
+        actor: "$2",
+        actor_hex: "$3",
+        floor: "$5::timestamptz",
+        kinds: "$6",
+        cursor: Some(("$7", "$8")),
+        scan: "$10",
+        first_free: 13,
+    }
+    .union(people, groups);
     format!(
         r#"SELECT 'mention' AS kind, encode(m.event_id, 'hex') AS id,
         m.channel_id, m.root_id, m.received_at AS sort_at,
@@ -166,14 +200,7 @@ fn mentions_sql() -> String {
         NULL::timestamptz AS read_through_at, NULL::bytea AS read_through_id,
         NULL::bytea AS unread_from_id
     FROM (
-        SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
-        FROM event_mentions
-        WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $5::timestamptz
-            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
-            AND event_kind = ANY($6)
-            AND received_at <= COALESCE($7::timestamptz, 'infinity')
-            AND ($7::timestamptz IS NULL OR received_at < $7 OR event_id > $8)
-        ORDER BY received_at DESC, event_id LIMIT $10
+        {source}
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -193,15 +220,35 @@ fn mentions_sql() -> String {
     )
 }
 
-/// The last mention the scan of [`MENTIONS`] reached, when it ran to its
-/// bound: where the next page continues, whatever the page returned.
-const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentions
+// scope-lint: manual: event_mentions and the group branches' events, cm, r bind community_id = $1
+/// The last mention the scan of [`mentions_sql`] reached, when it ran to its
+/// bound: where the next page continues, whatever the page returned. `$7` is
+/// the bound less one. With group branches `$8` is the person's key, bytes,
+/// and their values follow.
+fn mentions_scanned_sql(groups: &Groups) -> String {
+    let people = r#"SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
+    FROM event_mentions
     WHERE community_id = $1 AND pubkey_hex = $2 AND received_at > $3::timestamptz
         AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
         AND event_kind = ANY($4)
         AND received_at <= COALESCE($5::timestamptz, 'infinity')
         AND ($5::timestamptz IS NULL OR received_at < $5 OR event_id > $6)
-    ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"#;
+    ORDER BY received_at DESC, event_id LIMIT ($7 + 1)"#;
+    let source = Source {
+        actor: "$8",
+        actor_hex: "$2",
+        floor: "$3::timestamptz",
+        kinds: "$4",
+        cursor: Some(("$5", "$6")),
+        scan: "($7 + 1)",
+        first_free: 9,
+    }
+    .union(people, groups);
+    format!(
+        "SELECT received_at, event_id FROM ({source}) scanned
+    ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"
+    )
+}
 
 // scope-lint: manual: m, cm, c all bind community_id = $1; legacy adds a constant type list
 /// Whether a message tagged the person since the marker, in a channel the
@@ -212,14 +259,29 @@ const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentio
 /// person's own post, one already read) still asks for a recount. That only
 /// costs a count; a new tag it counts is never missed. A counted mention
 /// whose message is deleted is not a new tag, and it asks for none.
-fn mentioned_since_sql() -> String {
+fn mentioned_since_sql(groups: &Groups) -> String {
+    let arrived = Source {
+        actor: "$4",
+        actor_hex: "$2",
+        floor: "$3",
+        kinds: "$5",
+        cursor: None,
+        scan: "1",
+        first_free: 6,
+    }
+    .arrived_since("$3", groups);
+    let or_groups = if arrived.is_empty() {
+        String::new()
+    } else {
+        format!("\n    OR {arrived}")
+    };
     format!(
         r#"SELECT EXISTS (SELECT 1 FROM event_mentions m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
         AND cm.pubkey = $4 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
-    WHERE m.community_id = $1 AND m.pubkey_hex = $2 AND m.received_at >= $3::timestamptz)"#,
+    WHERE m.community_id = $1 AND m.pubkey_hex = $2 AND m.received_at >= $3::timestamptz){or_groups}"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
     )
 }
@@ -297,6 +359,16 @@ fn totals_sql(base: &str) -> String {
     )
 }
 
+/// Which page of the mention feed a read wants.
+struct FeedPage<'a> {
+    /// Resume after this row.
+    before: Option<&'a Cursor>,
+    /// Rows wanted.
+    limit: usize,
+    /// Only mentions not yet read.
+    unread: bool,
+}
+
 /// What every query of one read binds, in `$n` order.
 struct Binds<'a> {
     community: Uuid,
@@ -308,6 +380,8 @@ struct Binds<'a> {
     kinds: Vec<&'static str>,
     cursor: Option<(DateTime<Utc>, i32, &'a str)>,
     since: Option<Since>,
+    /// The person's groups, when `g` tags count as mentions: empty otherwise.
+    groups: &'a Groups,
 }
 
 /// Where a `since` read resumes: the person's sequence when the client last
@@ -354,6 +428,20 @@ impl Binds<'_> {
             .bind(scope.channels)
             .bind(scope.roots)
             .bind(scope.limit)
+    }
+}
+
+impl Binds<'_> {
+    /// The unread mention total: [`Binds::bind`], then the groups' values,
+    /// planned with those values. A cached generic plan cannot see them, and
+    /// without them the planner chooses a plan that reads far more events.
+    fn bind_mentions<'q>(
+        &'q self,
+        sql: String,
+        scope: Scope<'q>,
+    ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+        let query = self.groups.bind(self.bind(sql, scope));
+        query.persistent(self.groups.branches() == 0)
     }
 }
 
@@ -588,6 +676,23 @@ impl Db {
         retention_seconds: u32,
         query: &Query,
     ) -> Result<Page> {
+        self.activity_with_groups(community, actor, retention_seconds, query, false)
+            .await
+    }
+
+    /// [`Db::activity`], and with `group_mentions` a message that tags a
+    /// group the person is in now counts as a mention of them, as a `p` tag
+    /// does: in the mention feed, the unread total and a `since` read's check
+    /// for a new mention. This is the relay's `mentionable_groups` switch.
+    /// Off, it is what [`Db::activity`] reads.
+    pub async fn activity_with_groups(
+        &self,
+        community: CommunityId,
+        actor: &nostr::PublicKey,
+        retention_seconds: u32,
+        query: &Query,
+        group_mentions: bool,
+    ) -> Result<Page> {
         if let Some(what) = invalid(query) {
             return Err(DbError::InvalidData(what.into()));
         }
@@ -602,9 +707,12 @@ impl Db {
                     community,
                     actor,
                     retention_seconds,
-                    before.as_ref(),
-                    *limit,
-                    *unread,
+                    FeedPage {
+                        before: before.as_ref(),
+                        limit: *limit,
+                        unread: *unread,
+                    },
+                    group_mentions,
                 )
                 .await;
         }
@@ -647,6 +755,13 @@ impl Db {
         let marker = Marker {
             seq: snapshot.seq,
             micros: snapshot.now.timestamp_micros(),
+        };
+        // Only a read that counts mentions needs the person's groups.
+        let reader_groups = match &query.select {
+            Select::Page { before: None, .. } | Select::Since(_) if group_mentions => {
+                groups::of_reader(&mut tx, community, &actor_bytes).await?
+            }
+            _ => Groups::default(),
         };
         let horizon = snapshot.now - chrono::Duration::seconds(HORIZON_SECONDS);
         let since = match &query.select {
@@ -697,6 +812,7 @@ impl Db {
             kinds: query.kinds.iter().map(|kind| kind.as_str()).collect(),
             cursor,
             since,
+            groups: &reader_groups,
         };
         let conversations = conversations_sql();
         let threads = threads_sql();
@@ -783,17 +899,18 @@ impl Db {
         let counted = match (&query.select, since) {
             (Select::Page { .. }, _) => first,
             (Select::Since(_), Some(Since { at, .. })) => {
-                // scope-lint: manual: mentioned_since_sql() binds community_id = $1 on every table
                 !page.rows.is_empty()
                     || !page.removed.is_empty()
                     || changed.as_ref().is_some_and(|changed| !changed.is_empty())
-                    || sqlx::query_scalar(sqlx::AssertSqlSafe(mentioned_since_sql()))
-                        .bind(community.as_uuid())
-                        .bind(&actor_hex)
-                        .bind(at)
-                        .bind(actor_bytes.as_slice())
-                        .fetch_one(&mut *tx)
-                        .await?
+                    || mentioned_since(
+                        &mut tx,
+                        community,
+                        &actor_hex,
+                        &actor_bytes,
+                        at,
+                        &reader_groups,
+                    )
+                    .await?
             }
             _ => false,
         };
@@ -886,10 +1003,14 @@ impl Db {
         community: CommunityId,
         actor: &nostr::PublicKey,
         retention_seconds: u32,
-        before: Option<&Cursor>,
-        limit: usize,
-        unread: bool,
+        page: FeedPage<'_>,
+        group_mentions: bool,
     ) -> Result<Page> {
+        let FeedPage {
+            before,
+            limit,
+            unread,
+        } = page;
         let actor_bytes = actor.to_bytes();
         let actor_hex = hex::encode(actor_bytes);
         let before = match before {
@@ -924,20 +1045,29 @@ impl Db {
             Some(started) if unread => floor.max(started),
             _ => floor,
         };
+        let groups = if group_mentions {
+            groups::of_reader(&mut tx, community, &actor_bytes).await?
+        } else {
+            Groups::default()
+        };
         // scope-lint: manual: mentions_sql() binds community_id = $1 on every table
-        let found = sqlx::query(sqlx::AssertSqlSafe(mentions_sql()))
-            .bind(community.as_uuid())
-            .bind(actor_bytes.as_slice())
-            .bind(&actor_hex)
-            .bind(snapshot.started_at)
-            .bind(floor)
-            .bind(ELIGIBLE_KINDS.to_vec())
-            .bind(before.as_ref().map(|before| before.0))
-            .bind(before.as_ref().map(|before| before.1.as_slice()))
-            .bind(PREVIEW_CHARS as i32)
-            .bind(MENTION_SCAN)
-            .bind(unread)
-            .bind(limit as i64 + 1)
+        let found = groups
+            .bind(
+                sqlx::query(sqlx::AssertSqlSafe(mentions_sql(&groups)))
+                    .bind(community.as_uuid())
+                    .bind(actor_bytes.as_slice())
+                    .bind(&actor_hex)
+                    .bind(snapshot.started_at)
+                    .bind(floor)
+                    .bind(ELIGIBLE_KINDS.to_vec())
+                    .bind(before.as_ref().map(|before| before.0))
+                    .bind(before.as_ref().map(|before| before.1.as_slice()))
+                    .bind(PREVIEW_CHARS as i32)
+                    .bind(MENTION_SCAN)
+                    .bind(unread)
+                    .bind(limit as i64 + 1),
+            )
+            .persistent(groups.branches() == 0)
             .fetch_all(&mut *tx)
             .await?;
         let mut rows = found.iter().map(row).collect::<Result<Vec<_>>>()?;
@@ -947,14 +1077,24 @@ impl Db {
         } else {
             // The page holds every row the scan passed. When the scan ran to
             // its bound there may be more beyond it: continue from there.
-            sqlx::query(MENTIONS_SCANNED)
+            // scope-lint: manual: mentions_scanned_sql() binds community_id = $1 on every table
+            let scanned = sqlx::query(sqlx::AssertSqlSafe(mentions_scanned_sql(&groups)))
                 .bind(community.as_uuid())
                 .bind(&actor_hex)
                 .bind(floor)
                 .bind(ELIGIBLE_KINDS.to_vec())
                 .bind(before.as_ref().map(|before| before.0))
                 .bind(before.as_ref().map(|before| before.1.as_slice()))
-                .bind(MENTION_SCAN - 1)
+                .bind(MENTION_SCAN - 1);
+            // The group branches also name the person's key, then their values.
+            let scanned = if groups.branches() == 0 {
+                scanned
+            } else {
+                groups
+                    .bind(scanned.bind(actor_bytes.as_slice()))
+                    .persistent(false)
+            };
+            scanned
                 .fetch_optional(&mut *tx)
                 .await?
                 .map(|last| -> Result<Cursor> {
@@ -1010,6 +1150,32 @@ impl Db {
     }
 }
 
+/// Whether a message tagged the person, or one of their groups, since `at`:
+/// the unread mention total may have changed though no row did.
+async fn mentioned_since(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor_hex: &str,
+    actor: &[u8; 32],
+    at: DateTime<Utc>,
+    groups: &Groups,
+) -> Result<bool> {
+    // scope-lint: manual: mentioned_since_sql() binds community_id = $1 on every table
+    let query = sqlx::query(sqlx::AssertSqlSafe(mentioned_since_sql(groups)))
+        .bind(community.as_uuid())
+        .bind(actor_hex)
+        .bind(at)
+        .bind(actor.as_slice());
+    let query = if groups.branches() == 0 {
+        query
+    } else {
+        groups
+            .bind(query.bind(ELIGIBLE_KINDS.to_vec()))
+            .persistent(false)
+    };
+    Ok(query.fetch_one(&mut *conn).await?.try_get(0)?)
+}
+
 async fn snapshot(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -1059,7 +1225,7 @@ async fn totals(
         ..Scope::default()
     };
     let unread: i64 = binds
-        .bind(unread_mentions_sql(), scope)
+        .bind_mentions(unread_mentions_sql(binds.groups), scope)
         .fetch_one(&mut *conn)
         .await?
         .try_get(0)?;

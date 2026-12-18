@@ -203,6 +203,9 @@ struct Account<'a> {
     seq: i64,
     /// Whether their NIP-RS carryover is still open.
     carry_open: bool,
+    /// Whether a `g` tag naming a group they are in counts as a mention of
+    /// them: the relay's `mentionable_groups` switch.
+    group_mentions: bool,
 }
 
 /// What an intent changes: a channel's timeline, or one thread of it (`root`
@@ -440,7 +443,31 @@ async fn before(
     .await?
     .rows_affected()
         > 0;
-    Ok(row_changed || mentions_changed)
+    // The same for group mentions read on their own: their marker goes, as
+    // the `p` mention's `read_at` does.
+    let group_mentions_changed = sqlx::query(
+        "DELETE FROM group_mention_reads r
+         WHERE r.community_id=$1 AND r.actor=$2 AND r.received_at >= $3
+            AND r.channel_id=$4
+            AND CASE WHEN $5 = ''::bytea
+                THEN r.root_id IS NULL OR EXISTS (
+                    SELECT 1 FROM thread_metadata tm
+                    WHERE tm.community_id=r.community_id
+                        AND tm.event_created_at=r.event_created_at
+                        AND tm.event_id=r.event_id AND tm.channel_id=r.channel_id
+                        AND tm.depth=1 AND tm.broadcast)
+                ELSE r.root_id=$5 OR r.event_id=$5 END",
+    )
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(msg.received_at)
+    .bind(context.channel)
+    .bind(context.root)
+    .execute(tx.conn())
+    .await?
+    .rows_affected()
+        > 0;
+    Ok(row_changed || mentions_changed || group_mentions_changed)
 }
 
 /// Read one mention of the person on its own. Whether anything changed: the
@@ -449,7 +476,17 @@ async fn before(
 /// the position already covers is stamped read all the same, a change no
 /// read can see. So is one with no `received_at` (written before 0118 and
 /// never backfilled): the feed does not list it.
-async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message) -> Result<bool> {
+///
+/// A message that tags the person with `p` is read on its `event_mentions`
+/// row. One that tags a group they are in (with the switch on) has no row, so
+/// the read writes the person's own marker, `group_mention_reads`, under the
+/// same test. A message that tags both is the `p` mention and nothing else.
+async fn read_mention(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    channel: Uuid,
+    msg: &Message,
+) -> Result<bool> {
     let was_unread: Option<bool> = sqlx::query_scalar(
         "UPDATE event_mentions m SET read_at=now()
          WHERE m.community_id=$1 AND m.pubkey_hex=$2 AND m.event_id=$3 AND m.read_at IS NULL
@@ -464,6 +501,68 @@ async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message)
     .bind(hex::encode(account.actor))
     .bind(msg.id.as_slice())
     .bind(account.actor)
+    .fetch_optional(tx.conn())
+    .await?;
+    if was_unread.is_some() || !account.group_mentions {
+        return Ok(was_unread == Some(true));
+    }
+    read_group_mention(tx, account, channel, msg).await
+}
+
+/// Write the person's read marker for a message that mentions them through a
+/// group, if it does: an eligible, live message of someone else, in `channel`,
+/// with a `g` tag naming a group they are a current member of. Whether
+/// anything changed, as for [`read_mention`]. A message that has a `p`
+/// mention row of theirs is that mention, and is left to it.
+async fn read_group_mention(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    channel: Uuid,
+    msg: &Message,
+) -> Result<bool> {
+    let has_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM event_mentions
+         WHERE community_id=$1 AND pubkey_hex=$2 AND event_id=$3 AND received_at IS NOT NULL)",
+    )
+    .bind(account.community.as_uuid())
+    .bind(hex::encode(account.actor))
+    .bind(msg.id.as_slice())
+    .fetch_one(tx.conn())
+    .await?;
+    if has_row {
+        return Ok(false);
+    }
+    let was_unread: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO group_mention_reads AS r
+            (community_id, actor, event_id, event_created_at, channel_id, received_at, root_id, read_at)
+         SELECT $1, $4, e.id, e.created_at, e.channel_id, e.received_at,
+            CASE WHEN tm.depth >= 1 THEN tm.root_event_id END, now()
+         FROM events e
+         LEFT JOIN thread_metadata tm ON tm.community_id=e.community_id
+            AND tm.event_created_at=e.created_at AND tm.event_id=e.id
+         WHERE e.community_id=$1 AND e.id=$3 AND e.channel_id=$5 AND e.kind=ANY($6)
+            AND e.deleted_at IS NULL AND e.pubkey <> $4
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag
+                WHERE tag->>0 = 'g' AND tag->>1 IN (
+                    SELECT cm.channel_id::text FROM channel_members cm
+                    JOIN channels c ON c.community_id=$1 AND c.id=cm.channel_id
+                        AND c.channel_type = 'group' AND c.deleted_at IS NULL
+                    WHERE cm.community_id=$1 AND cm.pubkey=$4 AND cm.removed_at IS NULL
+                        AND cm.role::text <> 'writer'))
+         ON CONFLICT (community_id, actor, event_id) DO NOTHING
+         RETURNING r.received_at > GREATEST(
+             COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f
+                 WHERE f.community_id=$1 AND f.actor=$4 AND f.channel_id=r.channel_id
+                   AND f.root_id=COALESCE(r.root_id, ''::bytea)), '-infinity'),
+             COALESCE((SELECT a.started_at FROM personal_read_accounts a
+                 WHERE a.community_id=$1 AND a.actor=$4), 'infinity'))",
+    )
+    .bind(account.community.as_uuid())
+    .bind(hex::encode(account.actor))
+    .bind(msg.id.as_slice())
+    .bind(account.actor)
+    .bind(channel)
+    .bind(ELIGIBLE_KINDS.to_vec())
     .fetch_optional(tx.conn())
     .await?;
     Ok(was_unread == Some(true))
@@ -551,7 +650,7 @@ async fn mark_read(
     context: Context<'_>,
     msg: &Message,
 ) -> Result<IntentResult> {
-    if !read_mention(tx, account, msg).await? {
+    if !read_mention(tx, account, context.channel, msg).await? {
         return Ok(IntentResult::applied(false));
     }
     let stamped = if context.root.is_empty() || thread_listed(tx, account, context).await? {
@@ -631,6 +730,21 @@ impl Db {
         scope: Scope,
         intent: &ReadIntent,
     ) -> Result<IntentResult> {
+        self.apply_personal_read_intent_with_groups(scope, intent, false)
+            .await
+    }
+
+    /// [`Db::apply_personal_read_intent`]; with `group_mentions`, the relay's
+    /// `mentionable_groups` switch, reading a message that tags one of the
+    /// person's groups writes the person's read marker for it. Off, such a
+    /// message has nothing of its own to read. "Mark unread from here" takes
+    /// markers back whatever the switch says, as it does a `p` mention's.
+    pub async fn apply_personal_read_intent_with_groups(
+        &self,
+        scope: Scope,
+        intent: &ReadIntent,
+        group_mentions: bool,
+    ) -> Result<IntentResult> {
         let (community, actor) = scope.user_key()?;
         let Some(operands) = operands(intent) else {
             return Ok(IntentResult::INVALID);
@@ -649,6 +763,7 @@ impl Db {
             actor: &actor,
             seq,
             carry_open,
+            group_mentions,
         };
         let result = apply(&mut tx, account, intent, &operands).await?;
         match result.outcome {
@@ -813,6 +928,7 @@ mod lock_probe_postgres_tests {
             actor: &actor,
             seq,
             carry_open,
+            group_mentions: false,
         };
         let intent = make(probe.channel, &probe.message);
         let ops = operands(&intent).expect("operands");
