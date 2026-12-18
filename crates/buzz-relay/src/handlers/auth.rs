@@ -58,40 +58,6 @@ fn classify_relay_membership(
     }
 }
 
-fn final_admission_from_membership(
-    membership: PolicyCheck<Option<nostr::PublicKey>>,
-) -> FinalAdmissionCheck {
-    match membership {
-        PolicyCheck::Allowed(owner) => FinalAdmissionCheck {
-            denial: None,
-            membership_via_owner: owner.is_some(),
-            owner_was_relay_member_at_admission: false,
-        },
-        PolicyCheck::Denied => FinalAdmissionCheck {
-            denial: Some(AdmissionDenial {
-                metric: "not_relay_member",
-                reason: "restricted: not a relay member",
-                outcome: AuthOutcome::NotRelayMember,
-                class: buzz_auth::DenialClass::AuthorizationDenied,
-                owner_reason: None,
-            }),
-            membership_via_owner: false,
-            owner_was_relay_member_at_admission: false,
-        },
-        PolicyCheck::DependencyError => FinalAdmissionCheck {
-            denial: Some(AdmissionDenial {
-                metric: "relay_membership_check_error",
-                reason: "error: internal error checking relay membership",
-                outcome: AuthOutcome::RelayMembershipCheckError,
-                class: buzz_auth::DenialClass::AuthorizationUnavailable,
-                owner_reason: None,
-            }),
-            membership_via_owner: false,
-            owner_was_relay_member_at_admission: false,
-        },
-    }
-}
-
 /// Community-ban verdict for an authenticating principal: shared by every
 /// socket auth seam (root and audio) so they cannot drift.
 ///
@@ -339,16 +305,25 @@ pub(crate) fn ban_admission_denial(ban: BanOutcome) -> Option<AdmissionDenial> {
     })
 }
 
-/// Final admission result, including whether relay membership depended on the
-/// agent's owner. Live revalidation must apply the same policy path that
-/// admitted the socket.
-pub(crate) struct FinalAdmissionCheck {
-    pub(crate) denial: Option<AdmissionDenial>,
-    pub(crate) membership_via_owner: bool,
-    /// Whether the socket's captured owner was a relay member at admission.
-    /// This detects later owner removal without granting direct sessions the
-    /// owner's membership.
+/// Facts from a successful final writer check. A stored owner is not a credential.
+pub(crate) struct FinalAdmission {
+    can_delegate: bool,
     pub(crate) owner_was_relay_member_at_admission: bool,
+}
+
+impl FinalAdmission {
+    pub(crate) fn owner_grant(
+        &self,
+        proven: Option<nostr::PublicKey>,
+        token: Option<nostr::PublicKey>,
+    ) -> crate::state::OwnerGrant {
+        use crate::state::OwnerGrant;
+        match (self.can_delegate, proven, token) {
+            (true, Some(owner), Some(token_owner)) if owner == token_owner => OwnerGrant::Token,
+            (true, Some(_), None) => OwnerGrant::Tag,
+            _ => OwnerGrant::None,
+        }
+    }
 }
 
 /// Final ban and relay-membership verdict for an authenticating socket.
@@ -367,7 +342,8 @@ pub(crate) async fn final_admission_check(
     signed_auth_created_at: Option<u64>,
     token_owner: Option<nostr::PublicKey>,
     admitted_owner: Option<[u8; 32]>,
-) -> FinalAdmissionCheck {
+) -> Result<FinalAdmission, AdmissionDenial> {
+    use crate::api::relay_members::MembershipDecision;
     let ban = community_ban_verdict(
         state,
         community,
@@ -379,11 +355,7 @@ pub(crate) async fn final_admission_check(
     )
     .await;
     if let Some(denial) = ban_verdict_denial(ban) {
-        return FinalAdmissionCheck {
-            denial: Some(denial),
-            membership_via_owner: false,
-            owner_was_relay_member_at_admission: false,
-        };
+        return Err(denial);
     }
     let membership = crate::api::relay_members::check_relay_membership_authoritative(
         state,
@@ -394,54 +366,53 @@ pub(crate) async fn final_admission_check(
         token_owner,
     )
     .await;
-    if let Err(error) = &membership {
-        warn!(pubkey = %pubkey.to_hex(), error, "relay membership recheck failed, denying (fail-closed)");
-    }
-    let mut final_check = final_admission_from_membership(classify_relay_membership(membership));
-    if final_check.denial.is_some() {
-        return final_check;
-    }
-
-    final_check.owner_was_relay_member_at_admission =
-        match (admitted_owner, final_check.membership_via_owner) {
-            (None, false) => false,
-            (Some(_), true) => true,
-            (Some(owner), false) => match state
-                .db
-                .is_relay_member_writer(buzz_db::Scope::Home(community), &hex::encode(owner))
-                .await
-            {
-                Ok(is_member) => is_member,
-                Err(error) => {
-                    warn!(
-                        community = %community,
-                        pubkey = %pubkey.to_hex(),
-                        error_class = error.authorization_failure_class(),
-                        "captured-owner membership writer check failed at admission; denying"
-                    );
-                    final_check.denial = Some(AdmissionDenial {
-                        metric: "owner_membership_check_error",
-                        reason: "error: internal error checking relay membership",
-                        outcome: AuthOutcome::RelayMembershipCheckError,
-                        class: buzz_auth::DenialClass::AuthorizationUnavailable,
-                        owner_reason: None,
-                    });
-                    return final_check;
-                }
-            },
-            (None, true) => {
-                warn!("owner-derived membership admission has no captured owner; denying");
-                final_check.denial = Some(AdmissionDenial {
-                    metric: "owner_membership_check_error",
-                    reason: "error: internal error checking relay membership",
-                    outcome: AuthOutcome::RelayMembershipCheckError,
-                    class: buzz_auth::DenialClass::AuthorizationUnavailable,
-                    owner_reason: None,
-                });
-                return final_check;
+    let unavailable = |metric| AdmissionDenial {
+        metric,
+        reason: "error: internal error checking relay membership",
+        outcome: AuthOutcome::RelayMembershipCheckError,
+        class: buzz_auth::DenialClass::AuthorizationUnavailable,
+        owner_reason: None,
+    };
+    let can_delegate = match membership.map_err(|error| {
+        warn!(%community, error, "relay membership recheck failed; denying");
+        unavailable("relay_membership_check_error")
+    })? {
+        MembershipDecision::Denied => {
+            return Err(AdmissionDenial {
+                metric: "not_relay_member",
+                reason: "restricted: not a relay member",
+                outcome: AuthOutcome::NotRelayMember,
+                class: buzz_auth::DenialClass::AuthorizationDenied,
+                owner_reason: None,
+            })
+        }
+        MembershipDecision::ViaOwner(owner) => {
+            if admitted_owner != Some(owner.to_bytes()) {
+                return Err(unavailable("owner_membership_check_error"));
             }
-        };
-    final_check
+            // The final writer check already established this owner's membership.
+            return Ok(FinalAdmission {
+                can_delegate: true,
+                owner_was_relay_member_at_admission: true,
+            });
+        }
+        // If this community later closes, honor the credential the socket actually
+        // presented. A directly admitted member still relies on its own roster row.
+        MembershipDecision::OpenRelay => true,
+        MembershipDecision::Member => false,
+    };
+    let owner_was_relay_member_at_admission = match admitted_owner {
+        None => false,
+        Some(owner) => state.db.is_relay_member_writer(Scope::Home(community), &hex::encode(owner))
+            .await.map_err(|e| {
+                warn!(%community, error_class = e.authorization_failure_class(), "captured-owner membership check failed; denying");
+                unavailable("owner_membership_check_error")
+            })?,
+    };
+    Ok(FinalAdmission {
+        can_delegate,
+        owner_was_relay_member_at_admission,
+    })
 }
 
 /// Owner to record on an admitted socket: the proven NIP-OA owner, else the
@@ -1067,7 +1038,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 }
             }
             let final_check_started_at = tokio::time::Instant::now();
-            let final_check = final_admission_check(
+            let final_check = match final_admission_check(
                 &state,
                 conn.tenant.community(),
                 pubkey,
@@ -1076,19 +1047,27 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 token_owner,
                 admitted_owner,
             )
-            .await;
-            let denial = match final_check.denial {
-                None if conn.cancel.is_cancelled() => Some(AdmissionDenial {
-                    metric: "revoked_during_auth",
-                    reason: "blocked: access revoked",
-                    outcome: AuthOutcome::Banned,
-                    class: buzz_auth::DenialClass::AuthorizationDenied,
-                    owner_reason: None,
-                }),
-                denial => denial,
+            .await
+            {
+                Ok(admission) => admission,
+                Err(denial) => {
+                    deny_admission(&conn, &attempt, &event_id_hex, denial);
+                    return;
+                }
             };
-            if let Some(denial) = denial {
-                deny_admission(&conn, &attempt, &event_id_hex, denial);
+            if conn.cancel.is_cancelled() {
+                deny_admission(
+                    &conn,
+                    &attempt,
+                    &event_id_hex,
+                    AdmissionDenial {
+                        metric: "revoked_during_auth",
+                        reason: "blocked: access revoked",
+                        outcome: AuthOutcome::Banned,
+                        class: buzz_auth::DenialClass::AuthorizationDenied,
+                        owner_reason: None,
+                    },
+                );
                 return;
             }
 
@@ -1156,8 +1135,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 pubkey.to_bytes(),
                 admitted_owner,
                 final_check.owner_was_relay_member_at_admission,
-                final_check.membership_via_owner,
-                token_owner.is_some(),
+                final_check.owner_grant(nip_oa_owner, token_owner),
                 crate::nip_fi_session::NipFiWsRoute::Root,
                 final_check_started_at,
             );
@@ -1231,7 +1209,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
 mod tests {
     use super::{
         ban_denial, classify_allowlist, classify_relay_membership, extract_auth_tag_json,
-        final_admission_from_membership, handle_auth, nip42_denial_class, BanOutcome, PolicyCheck,
+        handle_auth, nip42_denial_class, BanOutcome, FinalAdmission, PolicyCheck,
     };
     use crate::api::relay_members::MembershipDecision;
     use crate::connection::{tests::test_conn_with_auth, AuthState};
@@ -5564,21 +5542,24 @@ mod tests {
             PolicyCheck::DependencyError
         );
 
-        let open = final_admission_from_membership(PolicyCheck::Allowed(None));
-        assert!(open.denial.is_none());
-        assert!(!open.membership_via_owner);
-        let via_owner = final_admission_from_membership(PolicyCheck::Allowed(Some(owner)));
-        assert!(via_owner.denial.is_none());
-        assert!(via_owner.membership_via_owner);
-        let denied = final_admission_from_membership(PolicyCheck::Denied);
+        use crate::state::OwnerGrant;
+        let open = FinalAdmission {
+            can_delegate: true,
+            owner_was_relay_member_at_admission: true,
+        };
+        assert_eq!(open.owner_grant(None, None), OwnerGrant::None);
+        assert_eq!(open.owner_grant(Some(owner), None), OwnerGrant::Tag);
         assert_eq!(
-            denied.denial.as_ref().map(|denial| denial.class),
-            Some(buzz_auth::DenialClass::AuthorizationDenied)
+            open.owner_grant(Some(owner), Some(owner)),
+            OwnerGrant::Token
         );
-        let unavailable = final_admission_from_membership(PolicyCheck::DependencyError);
+        let direct = FinalAdmission {
+            can_delegate: false,
+            ..open
+        };
         assert_eq!(
-            unavailable.denial.as_ref().map(|denial| denial.class),
-            Some(buzz_auth::DenialClass::AuthorizationUnavailable)
+            direct.owner_grant(Some(owner), Some(owner)),
+            OwnerGrant::None
         );
     }
 

@@ -261,96 +261,35 @@ Slow clients: `ConnectionState::send()` uses `try_send` — if the send buffer i
 
 ### Live Community Authorization Revalidation
 
-Authenticated root and huddle/audio sockets retain their server-resolved
-community, principal, admission-captured owner, admission route, whether that
-owner was a relay member at admission, and whether closed-relay membership was
-granted through that owner. A relay-local worker checks
-these records against batched writer-authoritative snapshots every 5 seconds. It
-keeps the immediate local disconnect and Redis fan-out paths; this scan is the
-durable backstop when a pod misses fan-out.
+Removal and ban still close sockets locally and publish a disconnect to other pods.
+One worker on each pod independently rechecks **admitted root and huddle sockets**
+against the writer every 5 seconds. It owns periodic roster, owner and ban checks;
+community archive and NIP-FI policy changes have a separate lifecycle sweep. An
+operator's switch to members-only still checks local connections immediately.
 
-The maximum authorization-staleness budget is 30 seconds. A database failure
-may preserve the last successful decision for 5 seconds plus a stable per-socket
-offset below 9 seconds, measured from the
-start of that session's last successful authoritative check; repeated failures
-never extend the cutoff. The offset comes from the server-generated connection
-UUID, spreading outage closes across scans without a timer per socket. The worker handles up to 500 distinct
-`(community, principal, captured owner)`
-targets per query, runs at most 4 queries at a time, gives each query 1 second,
-and starts one shared 5-second lookup deadline before it snapshots and groups
-the live-session registry. No database batch starts after that deadline;
-unresolved targets are treated as lookup failures. Closing decisions are then applied in one
-bounded sweep over the connection snapshot. Each query runs in a transaction used only for the read with a server-side statement
-limit of at most 900 ms, below the shared 1-second client deadline; a tighter
-operator limit is preserved. Rollback restores the writer session's limit.
-Cancelled or failed lookups close the checked-out connection under SQLx's
-bounded close path rather than waiting on its return-to-pool ping. The server
-limit also stops work when PostgreSQL has not yet noticed a disconnect.
-The conservative staleness bound is 5 seconds of base grace, 9 seconds of jitter,
-one 5-second cadence, two 5-second scan windows, and one 1-second query deadline:
-30 seconds, matching the budget. The relay's shared
-`BUZZ_MAX_CONNECTIONS` semaphore caps root and audio sockets together at
-10,000 by default; that is at most 20 batches and five query waves. The worker
-creates no per-socket timers or per-connection revalidation queries. A scan
-that exceeds its deadline treats unreturned targets as lookup failures and
-closes their sessions when their existing grace has expired. If a result batch
-is incomplete or malformed, every target in
-that batch is treated as a lookup failure; no partial rows refresh
-authorization.
+The writer snapshot decides access in the socket's community: a committed removal
+or ban applies; a re-add or unban committed before the snapshot is visible too.
+A stored owner link is not a membership credential. An open community becoming
+members-only honors the owner proof the socket actually presented. Direct roster
+admission still depends on the principal's own row. Admission also records whether
+its captured owner was a member, so later owner removal is distinguishable from
+ordinary open-community nonmembership. Bans apply to the principal, captured
+owner and current owner; a moderation timeout restricts writes, not the socket.
 
-Membership is required only when `require_relay_membership` is enabled. An
-open-relay nonmember remains allowed unless directly or through its current
-recorded owner it has an active community ban. An owner-derived member remains
-allowed only while the relay, owner-delegation setting, and current owner
-membership still permit that path. Removal of the admission-captured owner
-revokes its session even if the agent's stored owner changed; captured-owner
-membership never grants access to a directly admitted principal. The first
-stored owner link also invalidates sessions admitted without one, matching the
-existing reconnect path when NIP-OA materializes ownership; the durable check
-detects that transition if its disconnect fan-out is missed. A directly
-admitted member with a stable owner link still relies on its own membership,
-and a change between already-recorded owners alone does not create a new
-membership requirement for that principal. An active ban on the captured owner
-also revokes that session. On open relays, an owner who was already a nonmember
-at admission does not become a membership requirement. Moderation timeouts are
-not read by this worker because they restrict writes, not an established
-socket. All membership, ownership, and ban predicates include the bound
-community. When the delegation check did not already establish the captured
-owner's membership, admission makes a writer-authoritative membership
-read to record whether that owner was already a relay member. This adds a writer
-dependency to admission; a failed point read refuses the socket with an
-authorization-unavailable AUTH response. The baseline distinguishes a later
-membership removal from pre-existing open-relay nonmembership.
+The maximum stale-authorization budget is **30 seconds**. Scans group identical
+`(community, principal, captured owner)` targets oldest-check first; batches of
+500 share four query slots and a 5-second scan deadline. Each query has a 1-second
+deadline and a server-side statement cap of at most 900 ms. An incomplete batch
+or failed read never refreshes a session's lease. A confirmed denial closes the
+socket; an unavailable writer closes it after 5 seconds of grace plus a fixed
+per-socket offset below 9 seconds from its last good check. Including the cadence,
+two scan windows and a query deadline gives the 30-second budget. At the default
+10,000-connection limit that is at most 20 batches, not 10,000 timers.
 
-Each batch snapshot is the revalidation ordering point. A removal or ban
-committed before that snapshot closes the session; a re-add or unban committed
-before it keeps the session authorized. A later concurrent change is observed
-on the next scan, and a close based on an earlier snapshot can be recovered by
-reconnecting against current state. Admission binds the authenticated identity
-before its final writer read and only publishes an admitted live record after
-that check, so admission racing a removal is either cancelled by the immediate
-path or rejected by the final read / next durable scan.
-
-If the writer remains unavailable past the grace, the relay fails closed and
-cancels the socket. NIP-FI root and audio sockets receive their existing
-route-specific `authorization_denied` or `authorization_unavailable` terminal
-response; other sockets receive the normal access-revoked or unavailable close
-reason. This trades connection availability during a prolonged database
-outage for a bounded authorization window. Reconnecting after the database
-recovers performs the ordinary admission checks. The worker shares graceful
-shutdown cancellation and has no migration or rollout flag; all relay pods
-must run this code for the bound to hold deployment-wide.
-
-Targets are ordered within each scan by the oldest last-successful-check time
-among their sessions, then by community, principal, and captured owner. A target
-missed at a deadline therefore gets priority on the next scan while it remains
-live. Under sustained writer saturation, deadlines can still leave targets
-unresolved. Each unresolved socket closes at its own grace-plus-offset cutoff.
-The five-second scan cadence spreads closes over two or three sweeps rather
-than continuously. Compared with the former ten-second grace, a six-to-ten-second
-blip can now close some sockets; the stable offsets reduce the peak reconnect
-load while preserving the thirty-second bound. Confirmed revocations still
-close immediately when an authoritative snapshot denies access.
+An extended writer outage can disconnect otherwise eligible sessions, including
+huddles. Reconnect uses normal admission. Root and audio keep their established
+NIP-FI denied/unavailable responses. There is no migration or rollout flag; the
+bound only applies fleet-wide once every serving relay runs this code.
 
 ### Step 5: Cleanup
 

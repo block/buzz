@@ -1220,7 +1220,7 @@ async fn run_active_audio_connection(
         }
     };
     let final_check_started_at = tokio::time::Instant::now();
-    let final_check = crate::handlers::auth::final_admission_check(
+    let final_check = match crate::handlers::auth::final_admission_check(
         &state,
         tenant.community(),
         pubkey,
@@ -1229,28 +1229,31 @@ async fn run_active_audio_connection(
         token_owner,
         admitted_owner,
     )
-    .await;
-    if let Some(denial) = final_check.denial {
-        crate::handlers::auth::record_enforce_refusal(
-            &control,
-            Some(&denial),
-            nip_fi_assertion.as_ref(),
-        );
-        auth_line.finish(AuthResult::from_outcome(denial.outcome));
-        shadow_attempt.refused();
-        let (class, message) = (denial.class, denial.reason);
-        warn!(channel_id = %channel_id, pubkey = %pubkey_hex, reason = message, "audio: denied at final admission check");
-        exit_authorization_refusal(
-            &mut ws_send,
-            &control,
-            &mut terminal_ctrl_rx,
-            nip_fi_assertion.is_some(),
-            class,
-            serde_json::json!({"type": "error", "message": message}),
-        )
-        .await;
-        return;
-    }
+    .await
+    {
+        Ok(admission) => admission,
+        Err(denial) => {
+            crate::handlers::auth::record_enforce_refusal(
+                &control,
+                Some(&denial),
+                nip_fi_assertion.as_ref(),
+            );
+            auth_line.finish(AuthResult::from_outcome(denial.outcome));
+            shadow_attempt.refused();
+            let (class, message) = (denial.class, denial.reason);
+            warn!(channel_id = %channel_id, pubkey = %pubkey_hex, reason = message, "audio: denied at final admission check");
+            exit_authorization_refusal(
+                &mut ws_send,
+                &control,
+                &mut terminal_ctrl_rx,
+                nip_fi_assertion.is_some(),
+                class,
+                serde_json::json!({"type": "error", "message": message}),
+            )
+            .await;
+            return;
+        }
+    };
     check_cancel!(cancel, terminal_ctrl_rx, disconnect_reason, ws_send,
         cleanup: auth_line.abort_reason(abort_cause()));
 
@@ -1258,8 +1261,7 @@ async fn run_active_audio_connection(
         pubkey.to_bytes(),
         admitted_owner,
         final_check.owner_was_relay_member_at_admission,
-        final_check.membership_via_owner,
-        token_owner.is_some(),
+        final_check.owner_grant(nip_oa_owner, token_owner),
         crate::nip_fi_session::NipFiWsRoute::Audio,
         final_check_started_at,
     );
