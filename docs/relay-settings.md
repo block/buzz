@@ -249,7 +249,6 @@ Read once at startup.
 | `BUZZ_GIT_PROBE_WRITERS` | `32` | Concurrent writers in the git probe race. |
 | `BUZZ_GIT_PROBE_ROUNDS` | `3` | Rounds in the git probe race. |
 | `BUZZ_RECONCILE_CHANNELS` | `false` | Reconcile every channel at startup (dev and CI). |
-| `BUZZ_RECONCILE_MENTIONABLE_GROUPS` | `false` | Once at startup, republish kind:39000 of groups whose mentionable flag disagrees with BUZZ_MENTIONABLE_GROUPS. Run it once, after old pods have drained, when turning that switch on or off. |
 | `BUZZ_REAPER_INTERVAL_SECS` | `60` | Ephemeral channel reaper interval. |
 | `SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS` | `10` | Reminder scheduler interval. |
 | `SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT` | `100` | Reminders released per scheduler pass. |

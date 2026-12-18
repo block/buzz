@@ -182,8 +182,11 @@ pub struct MentionableGroupPublication {
 // The bare flag is the tag `["mentionable"]` exactly: containment
 // (`@> '[["mentionable"]]'`) would also match `["handle", "mentionable"]`.
 // A group that is neither stored nor published as mentionable has nothing to
-// reconcile, so it is left out of the page; the probe still runs once per
-// such group, which is why this is an operator-run pass and not a startup one.
+// reconcile, so it is left out of the page, but the published-flag probe is
+// evaluated for every group of every active community before that filter
+// applies, so a pass costs one probe per group in the fleet. That is why this
+// is the operator-run `buzz-admin reconcile-mentionable-groups`, run once, and
+// not a pass any relay makes at startup.
 const LIST_MENTIONABLE_GROUP_PUBLICATION_SQL: &str = "
     SELECT * FROM (
         SELECT ch.community_id, community.host, ch.id,

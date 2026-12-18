@@ -1824,17 +1824,22 @@ async fn dispatch_group_members_event(
     }
 }
 
-/// Publish only `channel_id`'s kind:39000 (metadata) again, from the channel's
-/// current state and the relay's current `mentionable_groups` switch: the
-/// `mentionable` flag is set when the event is written, so a switch change
-/// leaves stale snapshots that this rewrites. Kind:39001 and kind:39002 do not
-/// carry the flag and are left alone.
-pub async fn emit_group_metadata_event(
+/// Emit NIP-29 group discovery events (39000, 39001, 39002) signed by the relay keypair.
+/// Called after group creation, metadata changes, or membership changes.
+/// Events are stored channel-scoped (`channel_id = Some(...)`) so that existing
+/// access control applies — private channel member lists are only visible to members.
+///
+/// NOTE: Channel-scoped storage means live global subscriptions (e.g. `{kinds:[39000]}`)
+/// won't receive these events via fan-out. Clients discover groups via historical REQ
+/// queries. Live push for open-channel discovery is a future enhancement.
+pub async fn emit_group_discovery_events(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<()> {
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
+    let group_id = channel_id.to_string();
+
     emit_addressable_discovery_event(
         tenant,
         state,
@@ -1853,26 +1858,7 @@ pub async fn emit_group_metadata_event(
                 .collect::<Result<Vec<_>, _>>()?)
         },
     )
-    .await
-}
-
-/// Emit NIP-29 group discovery events (39000, 39001, 39002) signed by the relay keypair.
-/// Called after group creation, metadata changes, or membership changes.
-/// Events are stored channel-scoped (`channel_id = Some(...)`) so that existing
-/// access control applies — private channel member lists are only visible to members.
-///
-/// NOTE: Channel-scoped storage means live global subscriptions (e.g. `{kinds:[39000]}`)
-/// won't receive these events via fan-out. Clients discover groups via historical REQ
-/// queries. Live push for open-channel discovery is a future enhancement.
-pub async fn emit_group_discovery_events(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    channel_id: Uuid,
-) -> anyhow::Result<()> {
-    let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
-    let group_id = channel_id.to_string();
-
-    emit_group_metadata_event(tenant, state, channel_id).await?;
+    .await?;
 
     emit_addressable_discovery_event(
         tenant,
