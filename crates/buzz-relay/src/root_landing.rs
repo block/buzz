@@ -19,8 +19,8 @@ const DEFAULT_RELAY_NAME: &str = "Buzz Relay";
 const LANDING_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src https: http:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
 /// Returns `true` when the `Accept` header explicitly asks for `text/html`
-/// (with a positive quality value) and does not prefer `application/nostr+json`
-/// or `application/json` equally or higher.
+/// (with a positive quality value), does not accept `application/nostr+json`
+/// (any positive `q`), and does not prefer `application/json` equally or higher.
 ///
 /// Wildcards (`*/*`, `text/*`) and missing headers return `false` so existing
 /// machine clients keep receiving the NIP-11 JSON document at `/`.

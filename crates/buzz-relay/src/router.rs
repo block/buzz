@@ -852,10 +852,12 @@ async fn nip11_or_ws_handler(
         .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
     let client_ip = crate::access::client_ip(&headers, state.config.client_ip_header.as_ref());
 
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let accept: String = headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let raw_host = headers
         .get(axum::http::header::HOST)
@@ -866,11 +868,37 @@ async fn nip11_or_ws_handler(
     // Short-circuit the exact admin authority here and never let it serve the
     // public web bundle, NIP-11 document, or WebSocket endpoint.
     if api::admin::is_admin_host(&state, &headers) {
-        return with_admin_csp(admin_spa_document(&state, accept).await);
+        return with_admin_csp(admin_spa_document(&state, &accept).await);
     }
 
-    if accept.contains("application/nostr+json") {
-        return with_vary_accept(nip11_response(&state, raw_host).await);
+    let is_h1_ws_upgrade = headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false)
+        && headers
+            .get(axum::http::header::CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                // Connection header is a comma-separated token list; per RFC 7230
+                // each token is case-insensitive. A genuine WS upgrade carries
+                // "Upgrade" (or "keep-alive, Upgrade") as a Connection token.
+                v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            })
+            .unwrap_or(false);
+    // HTTP/2 extended-CONNECT (RFC 8441), latent until Axum's `http2` is
+    // enabled. Gated here too so an unmapped Host gets 503 before the
+    // tenant lookup's 404, matching h1 and audio. [F3-H2-GATE]
+    let is_h2_ws_connect =
+        req.version() == axum::http::Version::HTTP_2 && req.method() == axum::http::Method::CONNECT;
+
+    // Non-WebSocket plain HTTP `GET /` requests negotiate HTML landing / SPA vs
+    // NIP-11 directly ahead of `bind_for_upgrade`, so unknown hosts and NIP-FI
+    // policy lookup failures fail closed identically to NIP-11 (with Vary: Accept
+    // and Cache-Control: no-store).
+    if !(is_h1_ws_upgrade || is_h2_ws_connect) {
+        return serve_root_http(&state, raw_host, &accept).await;
     }
 
     // NIP-FI assertion gate at WebSocket upgrade.
@@ -911,27 +939,6 @@ async fn nip11_or_ws_handler(
         mut nip_fi_deadline,
         mut shadow_line,
     ) = {
-        let is_h1_ws_upgrade = headers
-            .get(axum::http::header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("websocket"))
-            .unwrap_or(false)
-            && headers
-                .get(axum::http::header::CONNECTION)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| {
-                    // Connection header is a comma-separated token list; per RFC 7230
-                    // each token is case-insensitive. A genuine WS upgrade carries
-                    // "Upgrade" (or "keep-alive, Upgrade") as a Connection token.
-                    v.split(',')
-                        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
-                })
-                .unwrap_or(false);
-        // HTTP/2 extended-CONNECT (RFC 8441), latent until Axum's `http2` is
-        // enabled. Gated here too so an unmapped Host gets 503 before the
-        // tenant lookup's 404, matching h1 and audio. [F3-H2-GATE]
-        let is_h2_ws_connect = req.version() == axum::http::Version::HTTP_2
-            && req.method() == axum::http::Method::CONNECT;
         if is_h1_ws_upgrade || is_h2_ws_connect {
             use crate::nip_fi_session::NipFiWsRoute::Root;
             use crate::nip_fi_upgrade::check_nip_fi_at_upgrade;
@@ -1122,24 +1129,35 @@ async fn nip11_or_ws_handler(
                 })
                 .into_response()
         }
-        Err(_) => {
-            if crate::root_landing::wants_html(accept) {
-                // Browser requesting HTML and Git web GUI is enabled → serve SPA.
-                if state.config.serve_git_web_gui {
-                    if let Some(ref dir) = state.config.web_dir {
-                        let index = dir.join("index.html");
-                        if let Ok(body) = tokio::fs::read(&index).await {
-                            return with_vary_accept(axum::response::Html(body).into_response());
-                        }
-                    }
-                }
-                // Otherwise serve the built-in HTML landing page for this relay.
-                return with_vary_accept(crate::root_landing::response(&state, raw_host).await);
-            }
-            // Not a WS upgrade request — serve NIP-11 as fallback.
-            with_vary_accept(nip11_response(&state, raw_host).await)
-        }
+        Err(_) => serve_root_http(&state, raw_host, &accept).await,
     }
+}
+
+async fn serve_root_http(
+    state: &AppState,
+    raw_host: &str,
+    accept: &str,
+) -> axum::response::Response {
+    if crate::root_landing::wants_html(accept) {
+        if state.config.serve_git_web_gui {
+            if let Some(ref dir) = state.config.web_dir {
+                let index = dir.join("index.html");
+                if let Err(mut err_resp) =
+                    crate::nip11::resolve_nip11_document(state, raw_host).await
+                {
+                    err_resp
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    return with_vary_accept(err_resp);
+                }
+                if let Ok(body) = tokio::fs::read(&index).await {
+                    return with_vary_accept(axum::response::Html(body).into_response());
+                }
+            }
+        }
+        return with_vary_accept(crate::root_landing::response(state, raw_host).await);
+    }
+    with_vary_accept(nip11_response(state, raw_host).await)
 }
 
 fn limit_relay_websocket<F>(
@@ -2469,6 +2487,7 @@ mod tests {
         for accept in [
             "text/html",
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "text/html, application/nostr+json;q=0",
         ] {
             let resp = get_root(state.clone(), "community.example.org", Some(accept)).await;
             assert_eq!(resp.status(), StatusCode::OK, "accept={accept}");
@@ -2532,6 +2551,14 @@ mod tests {
                 ct.starts_with("application/json"),
                 "expected application/json for accept={accept:?}, got {ct}"
             );
+            assert!(
+                resp.headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|v| v.eq_ignore_ascii_case("accept")),
+                "expected Vary: Accept for accept={accept:?}"
+            );
             let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
                 .await
                 .expect("read body");
@@ -2543,9 +2570,96 @@ mod tests {
             );
         }
 
-        // 3. Unknown/unmapped host fails closed with 404 even for Accept: text/html.
+        // 2b. Split Accept headers (text/html + application/nostr+json) still serve NIP-11 JSON.
+        let split_resp = build_router(state.clone())
+            .oneshot(
+                Request::get("/")
+                    .header(header::HOST, "community.example.org")
+                    .header(header::ACCEPT, "text/html")
+                    .header(header::ACCEPT, "application/nostr+json")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(split_resp.status(), StatusCode::OK);
+        assert!(split_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/json"));
+        assert!(split_resp
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.eq_ignore_ascii_case("accept")));
+
+        // 3. Unknown/unmapped host fails closed with 404 + Vary: Accept + Cache-Control: no-store.
         let resp = get_root(state.clone(), "unknown.example.org", Some("text/html")).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.eq_ignore_ascii_case("accept")));
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // 3b. Under NipFiMode::Enforce, valid cached policy serves 200 HTML while a
+        //     community binding lookup failure fails closed with 503 + Vary + no-store.
+        let mut enforce_ok = (*state).clone();
+        let mut enforce_ok_cfg = (*enforce_ok.config).clone();
+        enforce_ok_cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+        enforce_ok_cfg.nip_fi.communities =
+            crate::nip_fi_core::test_support::any_host("https://community.example.org");
+        enforce_ok.config = Arc::new(enforce_ok_cfg);
+        let resp = get_root(
+            Arc::new(enforce_ok),
+            "community.example.org",
+            Some("text/html"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("text/html"));
+
+        let mut enforce_fail = (*state).clone();
+        let mut enforce_fail_cfg = (*enforce_fail.config).clone();
+        enforce_fail_cfg.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+        enforce_fail_cfg.nip_fi.source = crate::nip_fi_config::CommunitySource::Database;
+        enforce_fail.config = Arc::new(enforce_fail_cfg);
+        enforce_fail.nip_fi_policy = Arc::new(enforce_fail.db.clone());
+        enforce_fail.nip_fi_resolver = None;
+        let resp = get_root(
+            Arc::new(enforce_fail),
+            "uncached.example.org",
+            Some("text/html"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.eq_ignore_ascii_case("accept")));
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
 
         // 4. When both serve_git_web_gui and web_dir are enabled, browser requests
         //    at `/` still receive the SPA index.html.
