@@ -1,0 +1,6 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"enable","community":"community-b","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-b","principal":"principal","role":"admin","command":"cmd-2","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"verified","session":"s1","transport":"ws","community":"community-a"}}
+{"schema_version":1,"action":{"type":"admit","session":"s1","transport":"ws","community":"community-b","aud":"community-b","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}

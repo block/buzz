@@ -93,7 +93,7 @@ Read once at startup.
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
-| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. |
+| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 
@@ -207,6 +207,7 @@ Read once at startup.
 | --- | --- | --- |
 | `BUZZ_V1_ENABLED` | `false` | Serve the Buzz v1 protocol (exactly true). |
 | `BUZZ_V1_RETENTION_SECONDS` | `not set` | Personal read retention in seconds; read only when v1 is enabled. |
+| `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` | `false` | Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled. |
 | `BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED` | `false` | Publish membership snapshots (exactly true). |
 | `BUZZ_MEMBERSHIP_PUBLIC_ENABLED` | `false` | Make membership public (exactly true). |
 
