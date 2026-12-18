@@ -33,7 +33,7 @@ CREATE UNIQUE INDEX idx_channel_import_jobs_active_channel
 
 CREATE INDEX idx_channel_import_jobs_writer_pin
     ON channel_import_jobs (writer_pinned_until, community_id, channel_id)
-    WHERE status IN ('warming_up', 'active') OR writer_pinned_until IS NOT NULL;
+    WHERE writer_pinned_until IS NOT NULL;
 
 CREATE INDEX idx_channel_import_jobs_private_target
     ON channel_import_jobs (community_id, channel_id)
@@ -50,3 +50,6 @@ CREATE TABLE channel_import_event_map (
     event_created_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (community_id, channel_id, job_id, source_message_id)
 );
+
+CREATE INDEX idx_channel_import_event_map_source
+    ON channel_import_event_map (community_id, channel_id, source_message_id);

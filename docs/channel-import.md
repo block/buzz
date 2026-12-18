@@ -54,6 +54,11 @@ import session runs**:
 3. **Rollback:** Set `BUZZ_CHANNEL_IMPORT_ENABLED=false` on all pods first, then
    wait until all active sessions finish (or idle-expire after 300 s) plus
    `IMPORT_PIN_RETENTION_SECS` (1800 s) before rolling back relay binaries.
+   **Privacy constraint:** any rollback target binary must retain the
+   `private -> open` visibility guard in `update_channel_on` (refusing
+   visibility changes for channels with `require_private_target = true` jobs),
+   or operators must verify that no `require_private_target = true` channels
+   exist in `channel_import_jobs` before downgrading past it.
 
 ## Endpoints & Session Lifecycle
 
