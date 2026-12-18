@@ -1482,14 +1482,14 @@ pub async fn submit_event(
     // Everything after auth — admission, replay, membership, parse, ingest —
     // runs inside the helper; the caller's access line is the request's one
     // line, covering every outcome including a refused login.
-    let outcome = submit_event_authed(
+    let outcome = Box::pin(submit_event_authed(
         &state,
         &tenant,
         &headers,
         &body,
         &mut caller,
         event_type.as_ref().map(|extension| &extension.0),
-    )
+    ))
     .await;
     caller.complete(outcome.fields());
     Ok(outcome.into_response().into_response())
@@ -1685,8 +1685,10 @@ async fn submit_event_authed(
         )
     } else {
         let deferred = caller.deferred_event_admission(kind_u32, auth_tag);
-        crate::handlers::ingest::ingest_event_with_deferred_admission(
-            state, tenant, event, auth, deferred,
+        Box::pin(
+            crate::handlers::ingest::ingest_event_with_deferred_admission(
+                state, tenant, event, auth, deferred,
+            ),
         )
         .await
     };
@@ -1888,7 +1890,14 @@ pub async fn query_events(
     // Admission, replay, membership, and filter execution all run inside the
     // helper; the caller's access line is the request's one line, covering
     // every outcome including a refused login.
-    let result = query_events_authed(&state, &tenant, &headers, &body, &mut caller).await;
+    let result = Box::pin(query_events_authed(
+        &state,
+        &tenant,
+        &headers,
+        &body,
+        &mut caller,
+    ))
+    .await;
     // Ordinary reads return events. Incremental and summary reads wrap rows.
     let returned = match &result {
         Ok(QueryPayload::Json(Json(Value::Array(events)))) => Some(events.len()),
@@ -1956,7 +1965,7 @@ async fn query_events_authed(
         .admit_member(membership)
         .map_err(IntoResponse::into_response)?;
 
-    query_member_events(state, tenant, body, caller)
+    Box::pin(query_member_events(state, tenant, body, caller))
         .await
         .map_err(IntoResponse::into_response)
 }

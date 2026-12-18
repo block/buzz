@@ -60,6 +60,9 @@ impl RelayProcess {
             .env("BUZZ_GIT_PACK_CACHE_PATH", scratch_dir.join("pack-cache"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(min_stack) = std::env::var_os("RUST_MIN_STACK") {
+            command.env("RUST_MIN_STACK", min_stack);
+        }
         for (name, value) in environment {
             command.env(name, value);
         }
