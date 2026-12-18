@@ -28,6 +28,7 @@ mod communities;
 mod deletions;
 mod media_backfill;
 mod membership_policy;
+mod mentionable_groups;
 mod nip_fi;
 mod nip_fi_policy;
 mod search_index;
@@ -192,6 +193,26 @@ enum Command {
         #[arg(long)]
         relay_key: Option<String>,
     },
+    /// Bring every group's kind:39000 `mentionable` flag in line with the
+    /// relay's `BUZZ_MENTIONABLE_GROUPS` switch.
+    ///
+    /// Run it once, after the old relay pods of a rollout have drained, when
+    /// the switch is turned on or back off: the flag is written into
+    /// kind:39000 when the event is written, so earlier snapshots keep the old
+    /// value until then. It rewrites only kind:39000, and only for groups
+    /// whose snapshot disagrees, so running it again repairs just what a
+    /// failed run left. Exits non-zero if any group could not be rewritten.
+    ReconcileMentionableGroups {
+        /// The value the relay runs with now: `true` publishes stored
+        /// mentionable groups as mentionable, `false` publishes none.
+        #[arg(long, action = clap::ArgAction::Set)]
+        mentionable_groups: bool,
+
+        /// Relay private key (hex) for signing events. Falls back to the
+        /// BUZZ_RELAY_PRIVATE_KEY env var; one of them is required.
+        #[arg(long)]
+        relay_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -301,6 +322,10 @@ async fn run(cli: Cli) -> Result<i32> {
             reconcile_channels(channel, relay_key).await?;
             Ok(0)
         }
+        Command::ReconcileMentionableGroups {
+            mentionable_groups,
+            relay_key,
+        } => reconcile_mentionable_groups(mentionable_groups, relay_key).await,
     }
 }
 
@@ -893,6 +918,29 @@ async fn resolve_admin_tenant(db: &Db) -> Result<TenantContext> {
             )
         })?;
     Ok(TenantContext::resolved(record.id, record.host))
+}
+
+/// Exit code 0 when every group is in line, 1 when some rewrite failed.
+async fn reconcile_mentionable_groups(
+    mentionable_groups: bool,
+    relay_key_arg: Option<String>,
+) -> Result<i32> {
+    let key_hex = relay_key_arg
+        .or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "reconcile-mentionable-groups requires --relay-key or BUZZ_RELAY_PRIVATE_KEY"
+            )
+        })?;
+    let relay_keys =
+        Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?;
+    let db = connect_db().await?;
+    let summary = mentionable_groups::run(&db, &relay_keys, mentionable_groups).await?;
+    println!(
+        "kind:39000 rewritten for {} group(s); {} failed",
+        summary.repaired, summary.failed
+    );
+    Ok(i32::from(summary.failed > 0))
 }
 
 async fn reconcile_channels(

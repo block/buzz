@@ -1122,24 +1122,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         log_discovery_repair_result(discovery_lookback_hours, Ok(Default::default()));
     }
 
-    // Bring the kind:39000 of every group that is, or is published as,
-    // mentionable in line with the mentionable-groups switch, which may have
-    // changed since it was written. Opt-in and run once by an operator, after
-    // the old pods of a rollout have drained, when the switch is turned on or
-    // back off (BUZZ_RECONCILE_MENTIONABLE_GROUPS): not on every start, and
-    // never from a pod that may still run the previous setting. Background;
-    // replicas that race on one group are fenced by its replacement locks. A
-    // pass that cannot refresh every group is retried with backoff.
-    if process_setting(&env, &settings::RECONCILE_MENTIONABLE_GROUPS) {
-        let refresh_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            buzz_relay::handlers::discovery_repair::reconcile_mentionable_group_flags_until_clean(
-                &refresh_state,
-            )
-            .await;
-        });
-    }
-
     // Republish discovery events (kinds 39000–39002) for every channel in the
     // deployment's community that lacks any of them (e.g. seeded via direct
     // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
