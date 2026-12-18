@@ -270,3 +270,50 @@ fn community_requirements_follow_relay_mode() {
         );
     }
 }
+
+#[test]
+fn virtual_evidence_is_enforced_in_every_mode_but_repair() {
+    use NipFiMode::*;
+    for mode in [Off, Shadow, Enforce, DenyProtected] {
+        assert_eq!(mode.with_virtual_evidence(false), mode, "{mode:?}");
+        let presented = if mode == DenyProtected { mode } else { Enforce };
+        assert_eq!(mode.with_virtual_evidence(true), presented, "{mode:?}");
+    }
+}
+
+#[test]
+fn allow_empty_registry_accepts_empty_enforce_and_shadow_without_jwks() {
+    let empty = IssuerRegistry::new();
+    assert!(validate_nip_fi_config_allow_empty_registry(NipFiMode::Enforce, &empty, &[]).is_ok());
+    assert!(validate_nip_fi_config_allow_empty_registry(NipFiMode::Shadow, &empty, &[]).is_ok());
+    assert!(validate_nip_fi_config_allow_empty_registry(NipFiMode::Off, &empty, &[]).is_ok());
+}
+
+#[test]
+fn allow_empty_registry_rejects_stray_jwks_and_delegates_non_empty() {
+    let empty = IssuerRegistry::new();
+    let issuer = "https://idp.example.com";
+    assert_eq!(
+        validate_nip_fi_config_allow_empty_registry(
+            NipFiMode::Enforce,
+            &empty,
+            &[make_jwks_config(issuer)]
+        )
+        .unwrap_err(),
+        NipFiStartupError::UnmatchedJwksConfig
+    );
+
+    let mut registry = IssuerRegistry::new();
+    registry.insert(make_offline_policy(issuer));
+    assert_eq!(
+        validate_nip_fi_config_allow_empty_registry(NipFiMode::Enforce, &registry, &[])
+            .unwrap_err(),
+        NipFiStartupError::MissingJwksConfig
+    );
+    assert!(validate_nip_fi_config_allow_empty_registry(
+        NipFiMode::Enforce,
+        &registry,
+        &[make_jwks_config(issuer)]
+    )
+    .is_ok());
+}
