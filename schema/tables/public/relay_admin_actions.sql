@@ -50,6 +50,9 @@ CREATE TABLE relay_admin_actions (
     -- (migration 20261218212639); NULL when they had no seat.
     grant_prior_role TEXT
         CHECK (grant_prior_role IS NULL OR grant_prior_role IN ('admin', 'member', 'guest', 'bot', 'writer')),
+    -- The name a by-name grant request gave, so its retry replays after a
+    -- rename; NULL for a by-id request.
+    grant_channel_name TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Report-scoped idempotency: one action per (report, request_id).

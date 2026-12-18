@@ -8,10 +8,18 @@ SET LOCAL lock_timeout = '5s';
 --
 -- grant_prior_role: the receiver's active role before the grant, replayed on
 --   retry; NULL when they had no seat.
+-- grant_channel_name: the name a by-name request gave, so its retry still
+--   replays after a rename; NULL for a by-id request.
+--
+-- The checks are added NOT VALID, so no table is scanned under these
+-- write-blocking locks; the next migration validates them.
 
 ALTER TABLE relay_admin_actions
-    ADD COLUMN grant_prior_role TEXT
-        CHECK (grant_prior_role IS NULL OR grant_prior_role IN ('admin', 'member', 'guest', 'bot', 'writer')),
+    ADD COLUMN grant_prior_role TEXT,
+    ADD COLUMN grant_channel_name TEXT,
+    ADD CONSTRAINT relay_admin_actions_grant_prior_role_check
+        CHECK (grant_prior_role IS NULL OR grant_prior_role IN ('admin', 'member', 'guest', 'bot', 'writer'))
+        NOT VALID,
     DROP CONSTRAINT relay_admin_actions_direct_shape,
     ADD CONSTRAINT relay_admin_actions_direct_shape CHECK (
         report_id IS NOT NULL
@@ -25,7 +33,7 @@ ALTER TABLE relay_admin_actions
         OR (action = 'channel_owner_grant' AND enforcement_target_pubkey IS NOT NULL
             AND enforcement_channel_id IS NOT NULL
             AND timeout_secs IS NULL AND timeout_until IS NULL)
-    );
+    ) NOT VALID;
 
 ALTER TABLE moderation_actions
     DROP CONSTRAINT moderation_actions_action_check,
@@ -33,4 +41,4 @@ ALTER TABLE moderation_actions
         'delete_message', 'kick', 'ban', 'unban',
         'timeout', 'untimeout', 'dismiss_report', 'escalate',
         'resolve:delete', 'resolve:kick', 'resolve:ban',
-        'resolve:timeout', 'channel_owner_grant'));
+        'resolve:timeout', 'channel_owner_grant')) NOT VALID;

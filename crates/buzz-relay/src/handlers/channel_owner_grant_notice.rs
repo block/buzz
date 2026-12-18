@@ -2,11 +2,12 @@
 //!
 //! The grant commits a [`GRANT_NOTICE_KIND`] outbox item with the roster
 //! write. This worker refreshes the channel's relay-signed discovery and
-//! roster events, drops cached membership, sends the member-added
-//! notification to a receiver who was added, and posts the kind:40099
-//! channel notice. The notice is dated by the item's `created_at` and names
-//! the action, so a redelivery after a crash stores the same event again
-//! rather than a second notice. The grant itself is never repeated.
+//! roster events, drops cached membership, posts the kind:40099 channel
+//! notice and sends the receiver a kind:44100 member-added notification, so a
+//! client that was not subscribed to the channel learns of its new seat. Both
+//! events are dated by the item's `created_at` and name the action, so a
+//! redelivery after a crash stores the same events again rather than second
+//! ones. The grant itself is never repeated.
 
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use buzz_outbox::{ClaimedItem, Handler, Outcome, Policy, Worker};
 use tokio_util::sync::CancellationToken;
 
 use super::side_effects::{
-    emit_group_discovery_events, emit_membership_notification, emit_system_message,
+    emit_group_discovery_events, emit_membership_notification_tagged, emit_system_message,
 };
 use crate::state::AppState;
 
@@ -32,7 +33,6 @@ struct Payload {
     action_id: uuid::Uuid,
     actor: String,
     receiver: String,
-    added: bool,
 }
 
 fn retry(error: impl std::fmt::Display) -> Outcome {
@@ -73,8 +73,13 @@ impl Handler for GrantNoticeHandler {
             .await
         {
             Ok(Some(host)) => host,
-            // An archived or deleted community publishes nothing.
-            Ok(None) => return Outcome::Done,
+            // Archived (reversible) or being deleted (its purge removes this
+            // item): wait without spending an attempt.
+            Ok(None) => {
+                return Outcome::Defer {
+                    after: std::time::Duration::from_secs(600),
+                }
+            }
             Err(e) => return retry(e),
         };
         let tenant = TenantContext::resolved(item.community, host);
@@ -94,19 +99,27 @@ impl Handler for GrantNoticeHandler {
         {
             return retry(e);
         }
-        if payload.added {
-            if let Err(e) = emit_membership_notification(
-                &tenant,
-                state,
-                channel_id,
-                &receiver,
-                &actor,
-                KIND_MEMBER_ADDED_NOTIFICATION,
-            )
-            .await
-            {
-                return retry(e);
+        let action_tag = match nostr::Tag::parse(["action_id", &payload.action_id.to_string()]) {
+            Ok(tag) => tag,
+            Err(e) => {
+                return Outcome::Fail {
+                    error: e.to_string(),
+                }
             }
+        };
+        if let Err(e) = emit_membership_notification_tagged(
+            &tenant,
+            state,
+            channel_id,
+            &receiver,
+            &actor,
+            KIND_MEMBER_ADDED_NOTIFICATION,
+            &[action_tag],
+            Some(nostr::Timestamp::from(item.created_at.timestamp() as u64)),
+        )
+        .await
+        {
+            return retry(e);
         }
         Outcome::Done
     }

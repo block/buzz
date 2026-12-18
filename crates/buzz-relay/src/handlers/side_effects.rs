@@ -1497,13 +1497,17 @@ pub async fn emit_membership_notification(
         actor_pubkey,
         notification_kind,
         &[],
+        None,
     )
     .await
 }
 
 /// [`emit_membership_notification`] with `extra_tags` after the standard
 /// ones. A tag that differs per cause, such as a moderation source, keeps two
-/// notices in the same second from sharing one event id.
+/// notices in the same second from sharing one event id. With `created_at`,
+/// the event is dated then instead of now, so a redelivery of the same cause
+/// stores the same event again rather than a second one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit_membership_notification_tagged(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1512,6 +1516,7 @@ pub(crate) async fn emit_membership_notification_tagged(
     actor_pubkey: &[u8],
     notification_kind: u32,
     extra_tags: &[Tag],
+    created_at: Option<nostr::Timestamp>,
 ) -> anyhow::Result<()> {
     // No channel row means no type to tag. Send nothing rather than an
     // untagged notice, which every client would treat as a legacy type.
@@ -1532,6 +1537,7 @@ pub(crate) async fn emit_membership_notification_tagged(
         actor_pubkey,
         notification_kind,
         extra_tags,
+        created_at,
     )
     .await
 }
@@ -1548,6 +1554,7 @@ async fn emit_typed_membership_notification(
     actor_pubkey: &[u8],
     notification_kind: u32,
     extra_tags: &[Tag],
+    created_at: Option<nostr::Timestamp>,
 ) -> anyhow::Result<()> {
     let target_hex = hex::encode(target_pubkey);
     let actor_hex = hex::encode(actor_pubkey);
@@ -1583,6 +1590,10 @@ async fn emit_typed_membership_notification(
     let builder = EventBuilder::new(Kind::Custom(notification_kind as u16), content)
         .tags([p_tag, h_tag, type_tag])
         .tags(extra_tags.iter().cloned());
+    let builder = match created_at {
+        Some(at) => builder.custom_created_at(at),
+        None => builder,
+    };
     #[cfg(test)]
     let builder = match notice_barrier::pinned_created_at(target_pubkey) {
         Some(at) => builder.custom_created_at(nostr::Timestamp::from(at)),
@@ -2403,6 +2414,7 @@ pub(crate) async fn persist_put_user(
                 &actor_bytes,
                 KIND_MEMBER_ADDED_NOTIFICATION,
                 &[],
+                None,
             )
             .await
             {
@@ -3211,6 +3223,7 @@ async fn handle_delete_group(
                         &actor_bytes,
                         KIND_MEMBER_REMOVED_NOTIFICATION,
                         &[],
+                        None,
                     )
                     .await
                     {

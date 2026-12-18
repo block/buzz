@@ -603,8 +603,10 @@ anyone else MUST be added as `owner`. The grant MUST NOT change any other
 member's role. The relay MUST publish the updated kind:39000, 39001 and
 39002 events and a kind:40099 notice in the channel,
 `{"type":"owner_granted","actor":<operator>,"target":<receiver>,"action_id":<id>}`,
-and send kind:44100 to a receiver who was added. A retry of the same request
-MUST NOT grant again or post a second notice.
+and send the receiver kind:44100 tagged `["action_id",<id>]`. A retry of the
+same request, by the same channel id or name it gave, MUST return the
+original result, even after the channel or receiver changed, and MUST NOT
+grant again or publish a second notice or kind:44100.
 
 ### Group Discovery
 

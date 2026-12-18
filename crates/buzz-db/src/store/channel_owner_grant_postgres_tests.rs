@@ -5,7 +5,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::channel_owner_grant::{
-    OwnerGrant, OwnerGrantInput, OwnerGrantReceipt, OwnerGrantRefusal, GRANT_NOTICE_KIND,
+    ChannelSelector, GrantRequest, OwnerGrant, OwnerGrantInput, OwnerGrantReceipt,
+    OwnerGrantRefusal, GRANT_NOTICE_KIND,
 };
 use crate::moderation::ban_member;
 use crate::relay_admin_actions::claim_stranded_action_batch;
@@ -98,6 +99,29 @@ impl Fixture {
         .expect("read role")
     }
 
+    fn request<'a>(
+        &self,
+        request_id: Uuid,
+        receiver: &'a [u8],
+        channel: ChannelSelector<'a>,
+    ) -> GrantRequest<'a> {
+        GrantRequest {
+            community_id: self.community,
+            request_id,
+            actor_pubkey: &OPERATOR,
+            receiver,
+            reason: None,
+            channel,
+        }
+    }
+
+    async fn find(&self, request: GrantRequest<'_>) -> Option<OwnerGrant> {
+        self.db
+            .find_channel_owner_grant(Scope::Community(self.community), &request)
+            .await
+            .expect("find")
+    }
+
     async fn grant(
         &self,
         request_id: Uuid,
@@ -109,12 +133,15 @@ impl Fixture {
             .grant_channel_owner(
                 Scope::Channel(self.community, channel),
                 &OwnerGrantInput {
-                    community_id: self.community,
-                    request_id,
-                    actor_pubkey: &OPERATOR,
+                    request: GrantRequest {
+                        community_id: self.community,
+                        request_id,
+                        actor_pubkey: &OPERATOR,
+                        receiver,
+                        reason,
+                        channel: ChannelSelector::Id(channel),
+                    },
                     channel_id: channel,
-                    receiver,
-                    reason,
                 },
             )
             .await
@@ -183,7 +210,6 @@ async fn a_person_outside_the_channel_is_added_as_owner_with_one_notice() {
         .iter()
         .find(|n| n["action_id"] == serde_json::json!(added.action_id))
         .expect("the added grant's notice");
-    assert_eq!(first["added"], true);
     assert_eq!(first["receiver"], hex::encode(&outsider));
 }
 
@@ -279,7 +305,23 @@ async fn only_a_person_with_a_user_record_who_is_not_banned_may_receive() {
         .await
         .expect("set agent owner");
 
+    let operator = OPERATOR.to_vec();
+    ensure_user(&f.db.pool, f.community, &operator)
+        .await
+        .expect("operator user record");
+    let staff = f.person().await;
+    sqlx::query(
+        "INSERT INTO relay_operators (pubkey, role, added_by) VALUES ($1, 'moderator', $2)",
+    )
+    .bind(&staff)
+    .bind(OPERATOR.as_slice())
+    .execute(&f.db.pool)
+    .await
+    .expect("roster staff");
+
     for (receiver, refusal) in [
+        (&operator, OwnerGrantRefusal::Staff),
+        (&staff, OwnerGrantRefusal::Staff),
         (&unknown, OwnerGrantRefusal::NoUserRecord),
         (&agent, OwnerGrantRefusal::Agent),
         (&agent_of_banned, OwnerGrantRefusal::Agent),
@@ -292,6 +334,53 @@ async fn only_a_person_with_a_user_record_who_is_not_banned_may_receive() {
         );
     }
     assert!(f.notices(channel).await.is_empty());
+}
+
+/// A by-name request replays by the name it gave, even after a rename;
+/// a different selector under the same request id conflicts.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_by_name_request_replays_after_a_rename() {
+    let f = fixture().await;
+    let name = format!("rename-{}", Uuid::new_v4());
+    let channel = f.channel(&name, "stream", &[]).await;
+    let person = f.person().await;
+    let request_id = Uuid::new_v4();
+    let request = f.request(request_id, &person, ChannelSelector::Name(&name));
+    let receipt = granted(
+        f.db.grant_channel_owner(
+            Scope::Channel(f.community, channel),
+            &OwnerGrantInput {
+                request,
+                channel_id: channel,
+            },
+        )
+        .await
+        .expect("grant"),
+    );
+    assert_eq!(receipt.channel_id, channel);
+    sqlx::query("UPDATE channels SET name = 'renamed' WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(channel)
+        .execute(&f.db.pool)
+        .await
+        .expect("rename");
+
+    assert_eq!(f.find(request).await, Some(OwnerGrant::Replayed(receipt)));
+    for other in [
+        ChannelSelector::Name("renamed"),
+        ChannelSelector::Id(channel),
+    ] {
+        assert_eq!(
+            f.find(f.request(request_id, &person, other)).await,
+            Some(OwnerGrant::RequestIdReused)
+        );
+    }
+    assert_eq!(
+        f.find(f.request(Uuid::new_v4(), &person, ChannelSelector::Name(&name)))
+            .await,
+        None
+    );
 }
 
 #[tokio::test]
