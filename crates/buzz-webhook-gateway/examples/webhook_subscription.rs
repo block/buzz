@@ -44,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string(&Content {
             version: 1,
             filter: filter.clone(),
+            expires_at: None,
             transform: expressions.get(1).cloned(),
         })?
     } else {
