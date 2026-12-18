@@ -1,0 +1,381 @@
+//! Mentions of me through my groups (`buzz:mentions-groups`).
+//!
+//! A mentions filter that carries the second marker beside `buzz:mentions`
+//! (see [`crate::addressed`]) reads two sources at once:
+//!
+//! - the events that `p`-tag the reader, as the plain mentions filter does;
+//! - the events that `g`-tag a group the reader is a member of now, from the
+//!   channels the reader can read, whether or not the group is mentionable
+//!   today, so mentions already received stay when mentionable is turned off.
+//!
+//! Nothing is written per member when a message is sent: the relay resolves
+//! `g` when somebody reads.
+//!
+//! **Stored.** The `p` side is the existing `event_mentions` read. The group
+//! side reads the `tags` GIN index with `tags @> ANY(...)` over the reader's
+//! cached groups, always inside a time window ([`DEFAULT_WINDOW`] when the
+//! client sends no `since`), at most [`MAX_GROUPS_PER_STATEMENT`] groups per
+//! statement. The branches are merged into one page ordered
+//! `created_at DESC, id ASC` and cut at the limit ([`merge`]), so `until` plus
+//! `before_id` paging works on the union as on a single read.
+//!
+//! **Live.** The group side registers one community-wide key per kind (see
+//! `subscription::AddressedSelector::AnyGroup`). Every `g`-tagged event
+//! reaches the community's mention subscriptions, and each delivery is gated
+//! on the reader being in one of the event's groups, from the same cached
+//! membership.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use buzz_core::StoredEvent;
+use nostr::{Alphabet, Filter, Kind, SingleLetterTag, Timestamp};
+use uuid::Uuid;
+
+/// The window a groups read covers when the client sends no `since`: the
+/// group side is always bounded in time, because its cost grows with how many
+/// events mention the reader's groups in the window rather than with the page
+/// size. A client that wants older group mentions sends its own `since`.
+pub const DEFAULT_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Most groups one statement of the group side names. With hundreds of
+/// groups in one statement the planner can leave the `tags` index for a scan
+/// of the whole community, so a reader in more groups gets several
+/// statements, merged by [`merge`].
+pub const MAX_GROUPS_PER_STATEMENT: usize = 32;
+
+/// Most groups a reader may have for one read: [`STATEMENT_CAP`] statements.
+/// A reader in more is refused rather than read partially.
+pub const MAX_READER_GROUPS: usize = MAX_GROUPS_PER_STATEMENT * STATEMENT_CAP;
+
+/// Most statements one groups read issues.
+const STATEMENT_CAP: usize = 32;
+
+/// Statements of one read that run at the same time.
+pub const STATEMENT_CONCURRENCY: usize = 4;
+
+/// The reason for a reader in more than [`MAX_READER_GROUPS`] groups.
+pub const TOO_MANY_GROUPS: &str =
+    "restricted: buzz:mentions-groups covers at most 1024 groups, and you are in more";
+
+/// The reason for a channel-scoped token asking for group mentions: which
+/// groups the token's owner is in is not something a channel-scoped
+/// credential may learn.
+pub const SCOPED_TOKEN: &str =
+    "restricted: buzz:mentions-groups is not available to a channel-scoped token";
+
+/// The `p` side of an accepted groups filter: `filter` (markers already
+/// removed) restricted to the kinds the plain mentions filter takes.
+pub fn p_side(filter: &Filter) -> Filter {
+    let mut side = filter.clone();
+    side.kinds = side.kinds.map(|kinds| {
+        kinds
+            .into_iter()
+            .filter(|kind| crate::subscription::is_addressed_kind(*kind))
+            .collect()
+    });
+    side
+}
+
+/// The group side of an accepted groups filter, for one reader.
+#[derive(Debug, Clone)]
+pub struct GroupSide {
+    kinds: Vec<Kind>,
+    /// The reader's groups when the read began, sorted.
+    groups: Vec<Uuid>,
+    member_of: HashSet<Uuid>,
+    since: Timestamp,
+    until: Option<Timestamp>,
+    limit: Option<usize>,
+}
+
+impl GroupSide {
+    /// The group side of `filter` (markers already removed) for a reader in
+    /// `groups`, read at `now`. `None` when the filter names no kind that
+    /// mentions groups. A reader in no group still has a group side: it reads
+    /// nothing now ([`Self::read_filters`] is empty) but is registered for
+    /// live delivery, so a group joined while subscribed delivers from the
+    /// next membership refresh.
+    pub fn new(filter: &Filter, groups: &HashSet<Uuid>, now: Timestamp) -> Option<Self> {
+        let kinds: Vec<Kind> = filter
+            .kinds
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|kind| crate::handlers::groups::mentions_groups(u32::from(kind.as_u16())))
+            .collect();
+        if kinds.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<Uuid> = groups.iter().copied().collect();
+        sorted.sort_unstable();
+        Some(Self {
+            kinds,
+            groups: sorted,
+            member_of: groups.clone(),
+            since: filter
+                .since
+                .unwrap_or_else(|| now - DEFAULT_WINDOW.as_secs()),
+            until: filter.until,
+            limit: filter.limit,
+        })
+    }
+
+    /// One filter per chunk of at most [`MAX_GROUPS_PER_STATEMENT`] groups:
+    /// the filters whose stored reads make up the group side. Each carries
+    /// the window and the limit, so each chunk's page is enough for the merge
+    /// to cut the union at the limit.
+    pub fn read_filters(&self) -> Vec<Filter> {
+        self.groups
+            .chunks(MAX_GROUPS_PER_STATEMENT)
+            .map(|chunk| {
+                let mut filter = Filter::new()
+                    .kinds(self.kinds.iter().copied())
+                    .since(self.since)
+                    .custom_tags(
+                        SingleLetterTag::lowercase(Alphabet::G),
+                        chunk.iter().map(Uuid::to_string),
+                    );
+                filter.until = self.until;
+                filter.limit = self.limit;
+                filter
+            })
+            .collect()
+    }
+
+    /// The filter the live subscription registers for this side: its kinds
+    /// and nothing else. Which group an event names is checked on delivery.
+    pub fn live_filter(&self) -> Filter {
+        Filter::new().kinds(self.kinds.iter().copied())
+    }
+
+    /// Whether `event` belongs to the group side: a channel event of one of
+    /// its kinds, in its window, that names a group the reader was in when
+    /// the read began.
+    pub fn matches(&self, event: &StoredEvent) -> bool {
+        let created = event.event.created_at;
+        self.kinds.contains(&event.event.kind)
+            && created >= self.since
+            && self.until.is_none_or(|until| created <= until)
+            && crate::handlers::groups::mentioned_groups_lenient(event)
+                .iter()
+                .any(|group| self.member_of.contains(group))
+    }
+}
+
+/// Reads every query of the group side, [`STATEMENT_CONCURRENCY`] at a time,
+/// and returns each statement's rows; the first failure fails the read.
+pub async fn read_branches<F, Fut>(
+    queries: Vec<buzz_db::EventQuery>,
+    read: F,
+) -> Result<Vec<Vec<StoredEvent>>, buzz_db::DbError>
+where
+    F: Fn(buzz_db::EventQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<StoredEvent>, buzz_db::DbError>>,
+{
+    use futures_util::StreamExt as _;
+    futures_util::stream::iter(queries.into_iter().map(read))
+        .buffer_unordered(STATEMENT_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect()
+}
+
+/// One page from the branches of a groups read: the events of every branch,
+/// each event once, newest first (`created_at DESC, id ASC`, the order of
+/// every stored read), cut at `limit`.
+///
+/// Each branch must already hold its own newest `limit` events, as a SQL
+/// `LIMIT` gives. The newest `limit` of the union are then among those, so the
+/// cut is the page a single `UNION` statement would return, and the last row
+/// is a valid `until` plus `before_id` cursor for the next one.
+pub fn merge(
+    branches: impl IntoIterator<Item = Vec<StoredEvent>>,
+    limit: Option<usize>,
+) -> Vec<StoredEvent> {
+    let mut all: Vec<StoredEvent> = branches.into_iter().flatten().collect();
+    all.sort_by(|a, b| {
+        b.event
+            .created_at
+            .cmp(&a.event.created_at)
+            .then_with(|| a.event.id.as_bytes().cmp(b.event.id.as_bytes()))
+    });
+    all.dedup_by(|a, b| a.event.id == b.event.id);
+    if let Some(limit) = limit {
+        all.truncate(limit);
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(secs: u64, id_byte: u8) -> StoredEvent {
+        // Ids come from content, so craft distinct events and read their ids.
+        let keys = nostr::Keys::generate();
+        let built = nostr::EventBuilder::new(Kind::Custom(9), format!("{id_byte}"))
+            .custom_created_at(Timestamp::from(secs))
+            .sign_with_keys(&keys)
+            .unwrap();
+        StoredEvent::new(built, Some(Uuid::new_v4()))
+    }
+
+    fn group_event(group: Uuid, secs: u64) -> StoredEvent {
+        let keys = nostr::Keys::generate();
+        let built = nostr::EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(nostr::Tag::parse(["g", &group.to_string()]).unwrap())
+            .custom_created_at(Timestamp::from(secs))
+            .sign_with_keys(&keys)
+            .unwrap();
+        StoredEvent::new(built, Some(Uuid::new_v4()))
+    }
+
+    fn filter(json: serde_json::Value) -> Filter {
+        serde_json::from_value(json).expect("filter")
+    }
+
+    fn groups(n: usize) -> HashSet<Uuid> {
+        (0..n).map(|_| Uuid::new_v4()).collect()
+    }
+
+    /// The `p` side keeps the kinds the plain mentions filter takes, and the
+    /// group side the kinds that mention groups; a kind both take is on both
+    /// sides.
+    /// Mutation: drop the kind filter on either side → RED.
+    #[test]
+    fn each_side_reads_only_its_own_kinds() {
+        let f = filter(serde_json::json!({"kinds": [9, 40002, 40007, 46010, 45001], "#p": ["a"]}));
+        let p = p_side(&f);
+        let mut p_kinds: Vec<u16> = p.kinds.unwrap().iter().map(|k| k.as_u16()).collect();
+        p_kinds.sort_unstable();
+        assert_eq!(p_kinds, [9, 40007, 46010]);
+        let side = GroupSide::new(&f, &groups(1), Timestamp::from(1_000_000)).unwrap();
+        let mut g_kinds: Vec<u16> = side.kinds.iter().map(|k| k.as_u16()).collect();
+        g_kinds.sort_unstable();
+        assert_eq!(g_kinds, [9, 40002, 45001]);
+        // A filter naming no group kind has no group side.
+        let only_p = filter(serde_json::json!({"kinds": [40007, 46010], "#p": ["a"]}));
+        assert!(GroupSide::new(&only_p, &groups(1), Timestamp::from(1)).is_none());
+        // A reader in no group has the side (live delivery) but reads nothing.
+        let none = GroupSide::new(&f, &HashSet::new(), Timestamp::from(1)).unwrap();
+        assert!(none.read_filters().is_empty());
+    }
+
+    /// The group side always has a `since`: the client's, or the default
+    /// window before now.
+    /// Mutation: leave `since` unset when the client sends none → RED.
+    #[test]
+    fn the_group_side_is_always_windowed() {
+        let now = Timestamp::from(10_000_000);
+        let none = filter(serde_json::json!({"kinds": [9], "#p": ["a"]}));
+        let side = GroupSide::new(&none, &groups(2), now).unwrap();
+        for read in side.read_filters() {
+            assert_eq!(read.since, Some(now - DEFAULT_WINDOW.as_secs()));
+        }
+        let sent = filter(
+            serde_json::json!({"kinds": [9], "#p": ["a"], "since": 123, "until": 9_000_000, "limit": 7}),
+        );
+        let side = GroupSide::new(&sent, &groups(2), now).unwrap();
+        for read in side.read_filters() {
+            assert_eq!(read.since, Some(Timestamp::from(123)));
+            assert_eq!(read.until, Some(Timestamp::from(9_000_000)));
+            assert_eq!(read.limit, Some(7));
+        }
+    }
+
+    /// A reader's groups are split into statements of at most 32, every group
+    /// once.
+    /// Mutation: chunk by 33 or drop a chunk → RED.
+    #[test]
+    fn groups_are_chunked_by_thirty_two() {
+        let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"]}));
+        let mine = groups(70);
+        let side = GroupSide::new(&f, &mine, Timestamp::from(1_000_000)).unwrap();
+        let reads = side.read_filters();
+        assert_eq!(
+            reads.iter().map(|r| g_values(r).len()).collect::<Vec<_>>(),
+            [32, 32, 6]
+        );
+        let all: HashSet<Uuid> = reads
+            .iter()
+            .flat_map(g_values)
+            .map(|v| Uuid::parse_str(&v).unwrap())
+            .collect();
+        assert_eq!(all, mine);
+    }
+
+    fn g_values(filter: &Filter) -> Vec<String> {
+        filter
+            .generic_tags
+            .get(&SingleLetterTag::lowercase(Alphabet::G))
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The merged page is the newest `limit` of every branch together, each
+    /// event once, in `created_at DESC, id ASC` order.
+    /// Mutations: skip the sort, the dedup or the cut → RED.
+    #[test]
+    fn merge_orders_dedupes_and_cuts() {
+        let (a, b, c, d) = (event(50, 1), event(40, 2), event(30, 3), event(20, 4));
+        let page = merge(
+            [
+                vec![b.clone(), d.clone()],
+                vec![a.clone(), b.clone(), c.clone()],
+            ],
+            Some(3),
+        );
+        let ids: Vec<_> = page.iter().map(|e| e.event.id).collect();
+        assert_eq!(ids, [a.event.id, b.event.id, c.event.id]);
+        assert_eq!(merge([vec![d.clone(), a.clone()]], None).len(), 2);
+    }
+
+    /// Events of one second order by id, so a cursor of `until` plus
+    /// `before_id` neither repeats nor skips.
+    /// Mutation: drop the id tiebreak → RED.
+    #[test]
+    fn merge_breaks_ties_by_id() {
+        let mut same: Vec<StoredEvent> = (0..6).map(|n| event(100, n)).collect();
+        let mut expected: Vec<_> = same.iter().map(|e| e.event.id).collect();
+        expected.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        same.reverse();
+        let page = merge([same], None);
+        assert_eq!(
+            page.iter().map(|e| e.event.id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// An event counts for the group side only when it is in a channel, has a
+    /// kind of the side, is inside the window and names a group the reader is
+    /// in.
+    /// Mutations: drop any of the four checks → RED.
+    #[test]
+    fn matches_needs_a_channel_a_kind_a_window_and_my_group() {
+        let mine = Uuid::new_v4();
+        let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"], "since": 100, "until": 200}));
+        let side = GroupSide::new(&f, &HashSet::from([mine]), Timestamp::from(1_000)).unwrap();
+        assert!(side.matches(&group_event(mine, 150)));
+        assert!(
+            !side.matches(&group_event(Uuid::new_v4(), 150)),
+            "other group"
+        );
+        assert!(!side.matches(&group_event(mine, 99)), "before since");
+        assert!(!side.matches(&group_event(mine, 201)), "after until");
+        let mut no_channel = group_event(mine, 150);
+        no_channel.channel_id = None;
+        assert!(!side.matches(&no_channel), "no channel");
+        let other_kind = {
+            let keys = nostr::Keys::generate();
+            let built = nostr::EventBuilder::new(Kind::Custom(40007), "x")
+                .tag(nostr::Tag::parse(["g", &mine.to_string()]).unwrap())
+                .custom_created_at(Timestamp::from(150))
+                .sign_with_keys(&keys)
+                .unwrap();
+            StoredEvent::new(built, Some(Uuid::new_v4()))
+        };
+        assert!(!side.matches(&other_kind), "kind");
+    }
+}
