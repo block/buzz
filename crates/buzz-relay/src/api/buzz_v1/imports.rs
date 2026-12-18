@@ -16,8 +16,10 @@ use axum::{
 use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_core::CommunityId;
 use buzz_db::channel_import::{
-    ChannelImportJob, EnqueueChannelImportParams, ImportSourceType, ImportTargetMode,
+    ChannelImportJob, EnqueueChannelImportNipFi, EnqueueChannelImportParams, ImportSourceType,
+    ImportTargetMode,
 };
+use buzz_db::scheduled_send::NipFiAdmissionTime;
 use buzz_db::{DbError, Scope};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -500,6 +502,32 @@ pub(super) async fn create_job(
         }
     };
 
+    let nip_fi = match principal.deferred_nip_fi.as_ref() {
+        Some(nf) => {
+            let admission = if let Some((secs, nanos)) = nf.admitted_at_storage {
+                NipFiAdmissionTime::Exact(secs, nanos)
+            } else if let Some(mono) = nf.admitted_at_mono {
+                NipFiAdmissionTime::Monotonic(mono)
+            } else {
+                return Err(Error::unavailable());
+            };
+            Some(EnqueueChannelImportNipFi {
+                issuer: nf.issuer.clone(),
+                owner: nf
+                    .owner
+                    .or_else(|| principal.token_owner.map(|k| k.to_bytes())),
+                iat_secs: nf.iat_secs,
+                iat_nanos: nf.iat_nanos,
+                admission,
+                disconnect_modes: crate::handlers::scheduled_send::deferred_disconnect_modes(
+                    &state,
+                )
+                .to_vec(),
+            })
+        }
+        None => None,
+    };
+
     let job = state
         .db
         .enqueue_channel_import_job(
@@ -514,11 +542,15 @@ pub(super) async fn create_job(
                 cutoff_before_ts,
                 requester_pubkey: actor_bytes,
                 total_messages: entry.message_count,
+                nip_fi,
             },
         )
         .await
         .map_err(|err| match err {
             DbError::Conflict(_) => Error::new(StatusCode::CONFLICT, "already_imported"),
+            DbError::ChannelImportDisconnected => Error::Admission(Box::new(
+                crate::nip_fi_core::http_denial(buzz_auth::DenialClass::AuthorizationDenied),
+            )),
             DbError::InvalidData(_) => Error::invalid(),
             _ => Error::unavailable(),
         })?;
