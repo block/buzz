@@ -189,6 +189,7 @@ fn skips_apply_only_to_leases_that_say_they_can_take_them() {
 
     let job = channel_job(channel, &[]);
     let batch = buzz_db::push::ClaimedMatchBatch {
+        retry_targets: Default::default(),
         community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
         claim_id: uuid::Uuid::nil(),
         jobs: vec![job.clone()],
@@ -363,6 +364,7 @@ fn read_state_is_probed_only_for_matches_that_wait_on_it() {
     let alice_hex = alice.public_key().to_hex();
     let plain = channel_job(channel, &[]);
     let batch = buzz_db::push::ClaimedMatchBatch {
+        retry_targets: Default::default(),
         community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
         claim_id: uuid::Uuid::nil(),
         jobs: vec![

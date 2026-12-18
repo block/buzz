@@ -184,7 +184,12 @@ pub(super) fn match_batch(
     batch
         .jobs
         .iter()
-        .map(|job| match_job(job, context).map(|wakes| context.split_matches(job, wakes, pending)))
+        .map(|job| {
+            match_job(job, context).map(|mut wakes| {
+                wakes.retain(|wake| batch.still_pending(wake));
+                context.split_matches(job, wakes, pending)
+            })
+        })
         .collect()
 }
 
@@ -210,9 +215,11 @@ pub(super) async fn resolve_mutes(
             if tokio::time::Instant::now() >= deadline {
                 break 'chunks;
             }
-            let lookup = state
-                .db
-                .push_read_state(Scope::Channels(community, channels.clone()), chunk);
+            let lookup = state.db.push_read_state(
+                Scope::Channels(community, channels.clone()),
+                chunk,
+                deadline,
+            );
             match tokio::time::timeout_at(deadline, lookup).await {
                 Ok(Ok(read)) => {
                     for probe in chunk {
@@ -280,6 +287,7 @@ fn is_thread_title(kind: u16, tags: &nostr::Tags) -> bool {
 pub(super) fn final_wake_check(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
+    deadline: tokio::time::Instant,
 ) -> Option<WakeCheck> {
     if wake.channel_id.is_none() || !send_suppression_applies(state, wake) {
         return Some(WakeCheck::Plain);
@@ -291,7 +299,7 @@ pub(super) fn final_wake_check(
         &hex::encode(&wake.author),
     ) {
         Some(Verdict::Quiet(_)) => None,
-        None if state.config.push_v1_mutes_enabled => Some(WakeCheck::Mutes),
+        None if state.config.push_v1_mutes_enabled => Some(WakeCheck::Mutes(deadline)),
         _ => Some(WakeCheck::Plain),
     }
 }

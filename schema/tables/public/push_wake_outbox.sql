@@ -12,6 +12,7 @@ CREATE TABLE push_wake_outbox (
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     stalled_claims INTEGER NOT NULL DEFAULT 0,
     dispatch_claim UUID,
+    gateway_failures INTEGER,
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     lease_until TIMESTAMPTZ,
     claim_id UUID,
