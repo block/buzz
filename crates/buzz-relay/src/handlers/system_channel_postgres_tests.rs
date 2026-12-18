@@ -2367,3 +2367,31 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
         "/query two #p values"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn local_delivery_observes_remote_privacy_change_without_invalidation() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let outsider = Keys::generate();
+    let channel = create_channel(&f.state, &f.tenant, &owner, &[&["visibility", "open"]]).await;
+    let h = channel.to_string();
+    let filters = json!([{"kinds": [9], "#h": [h]}]);
+    let mut member = LiveReq::open(&f, &owner, filters.clone()).await;
+    let mut viewer = LiveReq::open(&f, &outsider, filters).await;
+    let open = publish(&f, &owner, 9, "open", &[&["h", &h]]).await;
+    assert_eq!(member.next_event().await.2, open);
+    assert_eq!(viewer.next_event().await.2, open);
+
+    sqlx::query("UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2")
+        .bind(f.tenant.community().as_uuid())
+        .bind(channel)
+        .execute(f.state.db.pool())
+        .await
+        .expect("make private");
+    let private = publish(&f, &owner, 9, "private", &[&["h", &h]]).await;
+    assert_eq!(member.next_event().await.2, private);
+    viewer.assert_quiet("nonmember after privacy change").await;
+    viewer.close(&f).await;
+    member.close(&f).await;
+}

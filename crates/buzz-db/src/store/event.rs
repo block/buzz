@@ -541,31 +541,70 @@ async fn insert_event_on(
     let not_before = extract_not_before(event);
     crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
         .await?;
-    let result = sqlx::query(
-        r#"
-        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT DO NOTHING
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(id_bytes.as_slice())
-    .bind(pubkey_bytes.as_slice())
-    .bind(created_at)
-    .bind(kind_i32)
-    .bind(&tags_json)
-    .bind(&event.content)
-    .bind(sig_bytes.as_slice())
-    .bind(received_at)
-    .bind(crate::channel_to_db(channel_id))
-    .bind(d_tag.as_deref())
-    .bind(not_before)
-    .execute(tx.conn())
-    .await?;
+    let inline_search_outbox = crate::search_outbox::is_enabled_for_kind(kind_i32);
+    let below_floor: Option<bool> = if inline_search_outbox {
+        sqlx::query_scalar(
+            r#"
+            WITH inserted AS (
+                INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT DO NOTHING
+                RETURNING id, created_at
+            ), queued AS (
+                INSERT INTO search_outbox (community_id, event_id, event_created_at)
+                SELECT $1, id, created_at FROM inserted
+            )
+            SELECT ($4::timestamptz < clock_timestamp() - make_interval(secs => $13::double precision))
+            FROM inserted
+            "#,
+        )
+        .bind(community_id.as_uuid())
+        .bind(id_bytes.as_slice())
+        .bind(pubkey_bytes.as_slice())
+        .bind(created_at)
+        .bind(kind_i32)
+        .bind(&tags_json)
+        .bind(&event.content)
+        .bind(sig_bytes.as_slice())
+        .bind(received_at)
+        .bind(crate::channel_to_db(channel_id))
+        .bind(d_tag.as_deref())
+        .bind(not_before)
+        .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS as f64)
+        .fetch_optional(tx.conn())
+        .await?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT DO NOTHING
+            RETURNING ($4::timestamptz < clock_timestamp() - make_interval(secs => $13::double precision))
+            "#,
+        )
+        .bind(community_id.as_uuid())
+        .bind(id_bytes.as_slice())
+        .bind(pubkey_bytes.as_slice())
+        .bind(created_at)
+        .bind(kind_i32)
+        .bind(&tags_json)
+        .bind(&event.content)
+        .bind(sig_bytes.as_slice())
+        .bind(received_at)
+        .bind(crate::channel_to_db(channel_id))
+        .bind(d_tag.as_deref())
+        .bind(not_before)
+        .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS as f64)
+        .fetch_optional(tx.conn())
+        .await?
+    };
 
-    let was_inserted = result.rows_affected() > 0;
-    if was_inserted {
-        crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
+    let was_inserted = below_floor.is_some();
+    if let Some(below_floor) = below_floor {
+        crate::replica_fence::check_event_created_at_floor(channel_id, below_floor)?;
+        if inline_search_outbox {
+            tx.mark_search_outbox_enqueued(*id_bytes);
+        }
         crate::store::event_follow_up::after_admitted_insert(
             tx,
             id_bytes.as_slice(),
@@ -2251,27 +2290,63 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
         .await?;
 
-    let result = sqlx::query(
-        r#"
-        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT DO NOTHING
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(id_bytes.as_slice())
-    .bind(pubkey_bytes.as_slice())
-    .bind(created_at)
-    .bind(kind_i32)
-    .bind(&tags_json)
-    .bind(&event.content)
-    .bind(sig_bytes.as_slice())
-    .bind(received_at)
-    .bind(crate::channel_to_db(channel_id))
-    .bind(d_tag.as_deref())
-    .bind(not_before)
-    .execute(tx.conn())
-    .await?;
+    let inline_search_outbox = crate::search_outbox::is_enabled_for_kind(kind_i32);
+    let below_floor: Option<bool> = if inline_search_outbox {
+        sqlx::query_scalar(
+            r#"
+            WITH inserted AS (
+                INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT DO NOTHING
+                RETURNING id, created_at
+            ), queued AS (
+                INSERT INTO search_outbox (community_id, event_id, event_created_at)
+                SELECT $1, id, created_at FROM inserted
+            )
+            SELECT ($4::timestamptz < clock_timestamp() - make_interval(secs => $13::double precision))
+            FROM inserted
+            "#,
+        )
+        .bind(community_id.as_uuid())
+        .bind(id_bytes.as_slice())
+        .bind(pubkey_bytes.as_slice())
+        .bind(created_at)
+        .bind(kind_i32)
+        .bind(&tags_json)
+        .bind(&event.content)
+        .bind(sig_bytes.as_slice())
+        .bind(received_at)
+        .bind(crate::channel_to_db(channel_id))
+        .bind(d_tag.as_deref())
+        .bind(not_before)
+        .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS as f64)
+        .fetch_optional(tx.conn())
+        .await?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT DO NOTHING
+            RETURNING ($4::timestamptz < clock_timestamp() - make_interval(secs => $13::double precision))
+            "#,
+        )
+        .bind(community_id.as_uuid())
+        .bind(id_bytes.as_slice())
+        .bind(pubkey_bytes.as_slice())
+        .bind(created_at)
+        .bind(kind_i32)
+        .bind(&tags_json)
+        .bind(&event.content)
+        .bind(sig_bytes.as_slice())
+        .bind(received_at)
+        .bind(crate::channel_to_db(channel_id))
+        .bind(d_tag.as_deref())
+        .bind(not_before)
+        .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS as f64)
+        .fetch_optional(tx.conn())
+        .await?
+    };
 
     // The relay resolves ancestry before opening this transaction. A bulk
     // deletion may commit while that write waits for community admission, so
@@ -2301,10 +2376,13 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
         }
     }
 
-    let was_inserted = result.rows_affected() > 0;
+    let was_inserted = below_floor.is_some();
 
-    if was_inserted {
-        crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
+    if let Some(below_floor) = below_floor {
+        crate::replica_fence::check_event_created_at_floor(channel_id, below_floor)?;
+        if inline_search_outbox {
+            tx.mark_search_outbox_enqueued(*id_bytes);
+        }
         crate::store::event_follow_up::after_admitted_insert(
             tx,
             id_bytes.as_slice(),
@@ -2410,30 +2488,46 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
                         }
                     }
 
-                    sqlx::query(
-                        r#"
-                        UPDATE thread_metadata
-                        SET reply_count = reply_count + 1, last_reply_at = NOW()
-                        WHERE community_id = $1 AND event_id = $2
-                        "#,
-                    )
-                    .bind(community_id.as_uuid())
-                    .bind(pid)
-                    .execute(tx.conn())
-                    .await?;
-
-                    if let Some(root_id) = meta.root_event_id {
+                    if meta.root_event_id == Some(pid) {
                         sqlx::query(
                             r#"
                             UPDATE thread_metadata
-                            SET descendant_count = descendant_count + 1
+                            SET reply_count = reply_count + 1,
+                                descendant_count = descendant_count + 1,
+                                last_reply_at = NOW()
                             WHERE community_id = $1 AND event_id = $2
                             "#,
                         )
                         .bind(community_id.as_uuid())
-                        .bind(root_id)
+                        .bind(pid)
                         .execute(tx.conn())
                         .await?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            UPDATE thread_metadata
+                            SET reply_count = reply_count + 1, last_reply_at = NOW()
+                            WHERE community_id = $1 AND event_id = $2
+                            "#,
+                        )
+                        .bind(community_id.as_uuid())
+                        .bind(pid)
+                        .execute(tx.conn())
+                        .await?;
+
+                        if let Some(root_id) = meta.root_event_id {
+                            sqlx::query(
+                                r#"
+                                UPDATE thread_metadata
+                                SET descendant_count = descendant_count + 1
+                                WHERE community_id = $1 AND event_id = $2
+                                "#,
+                            )
+                            .bind(community_id.as_uuid())
+                            .bind(root_id)
+                            .execute(tx.conn())
+                            .await?;
+                        }
                     }
                 }
             }

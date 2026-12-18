@@ -3644,7 +3644,7 @@ impl AppState {
         &self,
         community_id: CommunityId,
         channel_id: Uuid,
-        prefetched: Option<&buzz_db::channel::ChannelRecord>,
+        prefetched_visibility: Option<&str>,
     ) -> Result<String, buzz_db::DbError> {
         if let Some(cached) = self
             .channel_visibility_cache
@@ -3652,8 +3652,8 @@ impl AppState {
         {
             return Ok(cached);
         }
-        let visibility = match prefetched {
-            Some(row) => row.visibility.clone(),
+        let visibility = match prefetched_visibility {
+            Some(visibility) => visibility.to_owned(),
             None => {
                 self.db
                     .get_channel(Scope::Channel(community_id, channel_id))
