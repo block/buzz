@@ -18,18 +18,22 @@ use crate::state::AppState;
 
 use super::{event_in_accessible_channel, extract_before_id, BeforeId};
 
-/// Whether a filter of the request carries `buzz:mentions-groups`.
-pub(super) fn requested(filters: &[Value]) -> bool {
-    filters.iter().any(|filter| {
-        filter
-            .get("#t")
-            .and_then(Value::as_array)
-            .is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|value| value.as_str() == Some(crate::addressed::GROUPS_MARKER))
-            })
-    })
+/// Whether a filter of the request carries `buzz:mentions-groups`, which counts
+/// only while group mentions are on (`mentionable_groups`): with the switch off
+/// the value is an ordinary `#t` constraint, as on a relay without this
+/// feature.
+pub(super) fn requested(filters: &[Value], mentionable_groups: bool) -> bool {
+    mentionable_groups
+        && filters.iter().any(|filter| {
+            filter
+                .get("#t")
+                .and_then(Value::as_array)
+                .is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|value| value.as_str() == Some(crate::addressed::GROUPS_MARKER))
+                })
+        })
 }
 
 pub(crate) async fn query(
@@ -67,7 +71,12 @@ pub(crate) async fn query(
     if groups.len() > crate::reader_groups::MAX_READER_GROUPS {
         return Err(bad(crate::reader_groups::TOO_MANY_GROUPS));
     }
-    let side = crate::reader_groups::GroupSide::new(&filter, &groups, nostr::Timestamp::now());
+    let side = crate::reader_groups::GroupSide::new(
+        &filter,
+        &groups,
+        &pubkey_bytes,
+        nostr::Timestamp::now(),
+    );
     let p_filter = crate::reader_groups::p_side(&filter);
 
     let mut access = state
@@ -87,12 +96,14 @@ pub(crate) async fn query(
     )
     .await;
     let mut group_queries = Vec::new();
-    for read in side.iter().flat_map(|side| side.read_filters()) {
-        let mut query =
-            build_query(state, community, &pubkey_bytes, &accessible, before, &read).await;
-        // A channel-less event is never a group mention.
-        query.channel_ids_include_global = false;
-        group_queries.push(query);
+    if let Some(side) = &side {
+        for read in side.read_filters() {
+            let mut query =
+                build_query(state, community, &pubkey_bytes, &accessible, before, &read).await;
+            // Channel-less events and the reader's own are not group mentions.
+            side.narrow(&mut query);
+            group_queries.push(query);
+        }
     }
 
     let db = state.db.clone();

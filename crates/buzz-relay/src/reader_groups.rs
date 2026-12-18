@@ -84,6 +84,9 @@ pub struct GroupSide {
     /// The reader's groups when the read began, sorted.
     groups: Vec<Uuid>,
     member_of: HashSet<Uuid>,
+    /// The reader's pubkey: a message does not mention its own author, so the
+    /// reader's own events are never part of the group side.
+    reader: Vec<u8>,
     since: Timestamp,
     until: Option<Timestamp>,
     limit: Option<usize>,
@@ -96,7 +99,12 @@ impl GroupSide {
     /// nothing now ([`Self::read_filters`] is empty) but is registered for
     /// live delivery, so a group joined while subscribed delivers from the
     /// next membership refresh.
-    pub fn new(filter: &Filter, groups: &HashSet<Uuid>, now: Timestamp) -> Option<Self> {
+    pub fn new(
+        filter: &Filter,
+        groups: &HashSet<Uuid>,
+        reader: &[u8],
+        now: Timestamp,
+    ) -> Option<Self> {
         let kinds: Vec<Kind> = filter
             .kinds
             .iter()
@@ -113,6 +121,7 @@ impl GroupSide {
             kinds,
             groups: sorted,
             member_of: groups.clone(),
+            reader: reader.to_vec(),
             since: filter
                 .since
                 .unwrap_or_else(|| now - DEFAULT_WINDOW.as_secs()),
@@ -143,6 +152,16 @@ impl GroupSide {
             .collect()
     }
 
+    /// Narrow one of [`Self::read_filters`]' stored queries to the group side:
+    /// never a channel-less event (those do not count as group mentions), and
+    /// never the reader's own events. Both apply in SQL, before `LIMIT`, so
+    /// neither can take a page slot (a busy author's own posts would
+    /// otherwise empty their own page).
+    pub fn narrow(&self, query: &mut buzz_db::EventQuery) {
+        query.channel_ids_include_global = false;
+        query.exclude_author = Some(self.reader.clone());
+    }
+
     /// The filter the live subscription registers for this side: its kinds
     /// and nothing else. Which group an event names is checked on delivery.
     pub fn live_filter(&self) -> Filter {
@@ -150,11 +169,12 @@ impl GroupSide {
     }
 
     /// Whether `event` belongs to the group side: a channel event of one of
-    /// its kinds, in its window, that names a group the reader was in when
-    /// the read began.
+    /// its kinds, in its window, written by someone else, that names a group the
+    /// reader was in when the read began.
     pub fn matches(&self, event: &StoredEvent) -> bool {
         let created = event.event.created_at;
-        self.kinds.contains(&event.event.kind)
+        self.reader.as_slice() != event.event.pubkey.to_bytes().as_slice()
+            && self.kinds.contains(&event.event.kind)
             && created >= self.since
             && self.until.is_none_or(|until| created <= until)
             && crate::handlers::groups::mentioned_groups_lenient(event)
@@ -232,6 +252,9 @@ mod tests {
         StoredEvent::new(built, Some(Uuid::new_v4()))
     }
 
+    /// The reader every test side is built for.
+    const READER: &[u8] = &[7; 32];
+
     fn filter(json: serde_json::Value) -> Filter {
         serde_json::from_value(json).expect("filter")
     }
@@ -251,15 +274,15 @@ mod tests {
         let mut p_kinds: Vec<u16> = p.kinds.unwrap().iter().map(|k| k.as_u16()).collect();
         p_kinds.sort_unstable();
         assert_eq!(p_kinds, [9, 40007, 46010]);
-        let side = GroupSide::new(&f, &groups(1), Timestamp::from(1_000_000)).unwrap();
+        let side = GroupSide::new(&f, &groups(1), READER, Timestamp::from(1_000_000)).unwrap();
         let mut g_kinds: Vec<u16> = side.kinds.iter().map(|k| k.as_u16()).collect();
         g_kinds.sort_unstable();
         assert_eq!(g_kinds, [9, 40002, 45001]);
         // A filter naming no group kind has no group side.
         let only_p = filter(serde_json::json!({"kinds": [40007, 46010], "#p": ["a"]}));
-        assert!(GroupSide::new(&only_p, &groups(1), Timestamp::from(1)).is_none());
+        assert!(GroupSide::new(&only_p, &groups(1), READER, Timestamp::from(1)).is_none());
         // A reader in no group has the side (live delivery) but reads nothing.
-        let none = GroupSide::new(&f, &HashSet::new(), Timestamp::from(1)).unwrap();
+        let none = GroupSide::new(&f, &HashSet::new(), READER, Timestamp::from(1)).unwrap();
         assert!(none.read_filters().is_empty());
     }
 
@@ -270,14 +293,14 @@ mod tests {
     fn the_group_side_is_always_windowed() {
         let now = Timestamp::from(10_000_000);
         let none = filter(serde_json::json!({"kinds": [9], "#p": ["a"]}));
-        let side = GroupSide::new(&none, &groups(2), now).unwrap();
+        let side = GroupSide::new(&none, &groups(2), READER, now).unwrap();
         for read in side.read_filters() {
             assert_eq!(read.since, Some(now - DEFAULT_WINDOW.as_secs()));
         }
         let sent = filter(
             serde_json::json!({"kinds": [9], "#p": ["a"], "since": 123, "until": 9_000_000, "limit": 7}),
         );
-        let side = GroupSide::new(&sent, &groups(2), now).unwrap();
+        let side = GroupSide::new(&sent, &groups(2), READER, now).unwrap();
         for read in side.read_filters() {
             assert_eq!(read.since, Some(Timestamp::from(123)));
             assert_eq!(read.until, Some(Timestamp::from(9_000_000)));
@@ -292,7 +315,7 @@ mod tests {
     fn groups_are_chunked_by_thirty_two() {
         let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"]}));
         let mine = groups(70);
-        let side = GroupSide::new(&f, &mine, Timestamp::from(1_000_000)).unwrap();
+        let side = GroupSide::new(&f, &mine, READER, Timestamp::from(1_000_000)).unwrap();
         let reads = side.read_filters();
         assert_eq!(
             reads.iter().map(|r| g_values(r).len()).collect::<Vec<_>>(),
@@ -349,14 +372,15 @@ mod tests {
     }
 
     /// An event counts for the group side only when it is in a channel, has a
-    /// kind of the side, is inside the window and names a group the reader is
-    /// in.
-    /// Mutations: drop any of the four checks → RED.
+    /// kind of the side, is inside the window, names a group the reader is in
+    /// and was written by someone else.
+    /// Mutations: drop any of the five checks → RED.
     #[test]
     fn matches_needs_a_channel_a_kind_a_window_and_my_group() {
         let mine = Uuid::new_v4();
         let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"], "since": 100, "until": 200}));
-        let side = GroupSide::new(&f, &HashSet::from([mine]), Timestamp::from(1_000)).unwrap();
+        let side =
+            GroupSide::new(&f, &HashSet::from([mine]), READER, Timestamp::from(1_000)).unwrap();
         assert!(side.matches(&group_event(mine, 150)));
         assert!(
             !side.matches(&group_event(Uuid::new_v4(), 150)),
@@ -377,5 +401,39 @@ mod tests {
             StoredEvent::new(built, Some(Uuid::new_v4()))
         };
         assert!(!side.matches(&other_kind), "kind");
+        // The reader's own message names the group but does not mention them.
+        let me = nostr::Keys::generate();
+        let own_side = GroupSide::new(
+            &f,
+            &HashSet::from([mine]),
+            &me.public_key().to_bytes(),
+            Timestamp::from(1_000),
+        )
+        .unwrap();
+        let own = {
+            let built = nostr::EventBuilder::new(Kind::Custom(9), "mine")
+                .tag(nostr::Tag::parse(["g", &mine.to_string()]).unwrap())
+                .custom_created_at(Timestamp::from(150))
+                .sign_with_keys(&me)
+                .unwrap();
+            StoredEvent::new(built, Some(Uuid::new_v4()))
+        };
+        assert!(!own_side.matches(&own), "own message");
+        assert!(side.matches(&own), "someone else's reader still matches it");
+    }
+
+    /// The group side's stored queries leave out channel-less events and the
+    /// reader's own, in SQL (before `LIMIT`).
+    /// Mutation: drop either assignment in `narrow` → RED.
+    #[test]
+    fn narrow_excludes_the_reader_and_channel_less_events_in_sql() {
+        let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"]}));
+        let side = GroupSide::new(&f, &groups(1), READER, Timestamp::from(1_000_000)).unwrap();
+        let mut query =
+            buzz_db::EventQuery::for_community(buzz_core::CommunityId::from_uuid(Uuid::nil()));
+        assert!(query.channel_ids_include_global);
+        side.narrow(&mut query);
+        assert!(!query.channel_ids_include_global);
+        assert_eq!(query.exclude_author.as_deref(), Some(READER));
     }
 }
