@@ -509,8 +509,13 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   `mentionable` label, so a client lists a channel as a mentionable group
   only when its first `t` is `group` and it has the bare flag. A read
   returns at most the relay's NIP-11 `max_limit` events, so a client pages
-  with `until` to list them all. A group's label stored as `mentionable` is
-  not published; a stream or forum keeps publishing it.
+  with `until` plus `before_id` (the last event's `created_at` and `id`) to
+  list them all; `until` alone can skip events that share a second. A
+  group's label stored as `mentionable` is not published; a stream or forum
+  keeps publishing it. A kind:9007 or kind:9002 that sends
+  `["t", "mentionable"]` for a group, as a client that reads every `t` after
+  the first as a label does, has it dropped before labels are counted; sent
+  alone, it clears the group's labels, like `["t", ""]`.
 - A connection whose token is limited to some channels may still read the
   stored kind:39000 of every mentionable group, as it may look up a profile
   to `p` someone: a filter whose only kind is 39000 and that has
@@ -527,12 +532,29 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   changes unless an owner or admin changes it.
 
 An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
-they are off by default. While they are off the relay refuses to turn
+they are off by default. Turn them on only after a Stable desktop with group
+mentions has shipped: an older Stable desktop's Retry can resend a group
+mention under a stale label. While they are off the relay refuses to turn
 `mentionable` on (`invalid: mentionable groups are turned off on this
 relay`) and publishes no group as mentionable; handles, and turning
 `mentionable` off, still work. The flag is evaluated when kind:39000 is
 written, so a group's snapshot written before the switch changed keeps its
 old flag until the group's next edit.
+
+While group mentions are on, a message (kind:9 and kind:40002), an edit
+(kind:40003), a forum post (kind:45001) or a forum comment (kind:45003) in a
+channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
+a mentionable, unarchived group of the same community by its id in
+canonical lowercase hyphenated form; like a `p` mention, this does not
+depend on a channel-scoped token's channels. Anything else is refused
+before the event is stored with
+`invalid: g tag must name a mentionable group in this community`, the same
+reason whether the group is missing, private, archived, not mentionable
+or in another community; more than 32 groups is refused
+with `invalid: at most 32 groups may be mentioned in one event`. While
+group mentions are off, and on every other kind, the relay leaves `g` tags
+alone: they mention nobody. Global kinds keep `g` for other uses, such as
+a NIP-52 geohash.
 
 ### Community maintainers
 
