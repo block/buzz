@@ -256,10 +256,11 @@ async fn build_import_auth<'a>(
 /// log entry atomically inside the channel-import DB transaction whenever a
 /// relay Operator exercises operator privileges.
 ///
-/// If audit persistence fails, the import transaction rolls back rather than
-/// committing an unaudited operator mutation.
+/// Always persists directly to `audit_log` via `AuditService::log_in_transaction`
+/// (even when the background async audit worker is disabled) so operator
+/// overrides can never commit without a durable audit record. If audit
+/// persistence fails, the import transaction rolls back.
 fn build_operator_import_audit_hook(
-    state: &AppState,
     community_id: CommunityId,
     actor_bytes: [u8; 32],
     operator_source: Option<&AdminSource>,
@@ -269,16 +270,6 @@ fn build_operator_import_audit_hook(
 ) -> Option<ImportCommitHook<'static>> {
     let source = operator_source?;
     let source_label = admin_source_label(source);
-    if state.audit.is_none() {
-        tracing::info!(
-            community_id = %community_id.as_uuid(),
-            channel_id = %channel_id,
-            operation,
-            operator_source = source_label,
-            "operator channel import action (audit service disabled)"
-        );
-        return None;
-    }
     Some(Box::new(move |tx, job_id| {
         Box::pin(async move {
             let detail = json!({
@@ -489,7 +480,6 @@ pub(super) async fn start_or_resume_job(
         build_import_auth(&state, &principal, &actor_bytes).await?;
 
     let audit_hook = build_operator_import_audit_hook(
-        &state,
         community,
         actor_bytes,
         operator_source.as_ref(),
@@ -755,10 +745,28 @@ pub(super) async fn commit_batch(
             now_secs: current_unix_secs(),
         };
 
-        // Step 3: Detect any previously soft-deleted deterministic in-batch
-        // parents (top-level roots AND nested replies) BEFORE signing their
-        // same-batch children, iterating to a fixed point if degrading a nested
-        // parent yields another candidate ID.
+        // Step 3: Load previously imported source_message_ids for this
+        // channel+source so re-importing a reply whose parent was deleted never
+        // republishes deleted text (or duplicates a live reply) under a new
+        // top-level event ID, then detect any soft-deleted deterministic
+        // in-batch parents (roots AND nested replies) in a fixed-point loop.
+        let batch_source_ids: Vec<String> = req
+            .messages
+            .iter()
+            .filter(|m| m.parent_source_message_id.is_some())
+            .map(|m| m.source_message_id.clone())
+            .collect();
+        let prior_source_ids = state
+            .db
+            .lookup_prior_source_message_ids(
+                scope.clone(),
+                &session.source_namespace,
+                &session.source_channel_id,
+                &batch_source_ids,
+            )
+            .await
+            .map_err(|err| map_db_error(err, has_token_owner))?;
+
         let mut checked_parent_ids: HashSet<[u8; 32]> = HashSet::new();
         let mut tombstoned_ids: HashSet<[u8; 32]> = HashSet::new();
         loop {
@@ -768,6 +776,7 @@ pub(super) async fn commit_batch(
                 &req.messages,
                 &parent_map,
                 &tombstoned_ids,
+                &prior_source_ids,
                 &policy,
             )
             .map_err(|err| map_db_error(err, has_token_owner))?;
@@ -801,6 +810,7 @@ pub(super) async fn commit_batch(
                 &messages_for_sign,
                 &parent_map,
                 &tombstoned_ids,
+                &prior_source_ids,
                 &policy,
             )
         })
@@ -810,7 +820,6 @@ pub(super) async fn commit_batch(
 
         let batch_item_count = prepared.items.len();
         let audit_hook = build_operator_import_audit_hook(
-            &state,
             community,
             actor_bytes,
             operator_source.as_ref(),
@@ -953,7 +962,6 @@ async fn finish_job_with_status(
         build_import_auth(&state, &principal, &actor_bytes).await?;
 
     let audit_hook = build_operator_import_audit_hook(
-        &state,
         community,
         actor_bytes,
         operator_source.as_ref(),
