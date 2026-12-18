@@ -1,6 +1,10 @@
 //! NIP-01 client/relay message parsing and formatting.
 
+use std::borrow::Cow;
+
 use nostr::{Event, Filter};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::error::{RelayError, Result};
@@ -68,29 +72,34 @@ fn reject_artifact_query_filters(filters: &[serde_json::Value]) -> Result<()> {
 impl ClientMessage {
     /// Parse a raw JSON WebSocket frame into a [`ClientMessage`].
     pub fn parse(raw: &str) -> Result<Self> {
-        let value: Value = serde_json::from_str(raw)
-            .map_err(|e| RelayError::InvalidMessage(format!("JSON parse error: {e}")))?;
-
-        let arr = value
-            .as_array()
-            .ok_or_else(|| RelayError::InvalidMessage("expected JSON array".to_string()))?;
+        let arr: Vec<&RawValue> = match serde_json::from_str(raw) {
+            Ok(arr) => arr,
+            Err(e) => {
+                if serde_json::from_str::<&RawValue>(raw).is_ok() {
+                    return Err(RelayError::InvalidMessage(
+                        "expected JSON array".to_string(),
+                    ));
+                }
+                return Err(RelayError::InvalidMessage(format!("JSON parse error: {e}")));
+            }
+        };
 
         if arr.is_empty() {
             return Err(RelayError::InvalidMessage("empty array".to_string()));
         }
 
-        let msg_type = arr[0].as_str().ok_or_else(|| {
+        let msg_type: Cow<'_, str> = serde_json::from_str(arr[0].get()).map_err(|_| {
             RelayError::InvalidMessage("first element must be a string".to_string())
         })?;
 
-        match msg_type {
+        match msg_type.as_ref() {
             "EVENT" => {
                 if arr.len() < 2 {
                     return Err(RelayError::InvalidMessage(
                         "EVENT requires event object".to_string(),
                     ));
                 }
-                let event: Event = serde_json::from_value(arr[1].clone())
+                let event: Event = serde_json::from_str(arr[1].get())
                     .map_err(|e| RelayError::InvalidMessage(format!("invalid event: {e}")))?;
                 Ok(ClientMessage::Event(event))
             }
@@ -100,12 +109,9 @@ impl ClientMessage {
                         "REQ requires sub_id".to_string(),
                     ));
                 }
-                let sub_id = arr[1]
-                    .as_str()
-                    .ok_or_else(|| {
-                        RelayError::InvalidMessage("REQ sub_id must be a string".to_string())
-                    })?
-                    .to_string();
+                let sub_id: String = serde_json::from_str(arr[1].get()).map_err(|_| {
+                    RelayError::InvalidMessage("REQ sub_id must be a string".to_string())
+                })?;
                 if sub_id.is_empty() {
                     return Err(RelayError::InvalidMessage(
                         "REQ sub_id must not be empty".to_string(),
@@ -117,18 +123,26 @@ impl ClientMessage {
                         "REQ sub_id exceeds maximum length of {MAX_SUB_ID_LENGTH} bytes"
                     )));
                 }
-                let filter_values = &arr[2..];
+                let raw_filters = &arr[2..];
+                let filter_values: Vec<Value> = raw_filters
+                    .iter()
+                    .map(|rv| {
+                        serde_json::from_str(rv.get()).map_err(|e| {
+                            RelayError::InvalidMessage(format!("JSON parse error: {e}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 if filter_values
                     .iter()
                     .any(buzz_core::artifact_sync::is_sync_filter)
                 {
-                    let filter = match filter_values {
+                    let filter = match filter_values.as_slice() {
                         [filter] => buzz_core::artifact_sync::parse_sync(filter),
                         _ => Err("sync requires exactly one filter"),
                     };
                     return Ok(ClientMessage::ArtifactSync { sub_id, filter });
                 }
-                reject_artifact_query_filters(filter_values)?;
+                reject_artifact_query_filters(&filter_values)?;
 
                 // Enforce NIP-11 advertised max_filters: 10
                 if filter_values.len() > MAX_FILTERS_PER_REQ {
@@ -140,7 +154,7 @@ impl ClientMessage {
                 let filters: Vec<Filter> = filter_values
                     .iter()
                     .map(|v| {
-                        serde_json::from_value(v.clone())
+                        Filter::deserialize(v)
                             .map_err(|e| RelayError::InvalidMessage(format!("invalid filter: {e}")))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -185,12 +199,9 @@ impl ClientMessage {
                         "COUNT requires sub_id".to_string(),
                     ));
                 }
-                let sub_id = arr[1]
-                    .as_str()
-                    .ok_or_else(|| {
-                        RelayError::InvalidMessage("COUNT sub_id must be a string".to_string())
-                    })?
-                    .to_string();
+                let sub_id: String = serde_json::from_str(arr[1].get()).map_err(|_| {
+                    RelayError::InvalidMessage("COUNT sub_id must be a string".to_string())
+                })?;
                 if sub_id.is_empty() {
                     return Err(RelayError::InvalidMessage(
                         "COUNT sub_id must not be empty".to_string(),
@@ -201,8 +212,16 @@ impl ClientMessage {
                         "COUNT sub_id exceeds maximum length of {MAX_SUB_ID_LENGTH} bytes"
                     )));
                 }
-                let filter_values = &arr[2..];
-                reject_artifact_query_filters(filter_values)?;
+                let raw_filters = &arr[2..];
+                let filter_values: Vec<Value> = raw_filters
+                    .iter()
+                    .map(|rv| {
+                        serde_json::from_str(rv.get()).map_err(|e| {
+                            RelayError::InvalidMessage(format!("JSON parse error: {e}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                reject_artifact_query_filters(&filter_values)?;
 
                 if filter_values.len() > MAX_FILTERS_PER_REQ {
                     return Err(RelayError::InvalidMessage(format!(
@@ -213,7 +232,7 @@ impl ClientMessage {
                 let filters: Vec<Filter> = filter_values
                     .iter()
                     .map(|v| {
-                        serde_json::from_value(v.clone())
+                        Filter::deserialize(v)
                             .map_err(|e| RelayError::InvalidMessage(format!("invalid filter: {e}")))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -225,12 +244,9 @@ impl ClientMessage {
                         "CLOSE requires sub_id".to_string(),
                     ));
                 }
-                let sub_id = arr[1]
-                    .as_str()
-                    .ok_or_else(|| {
-                        RelayError::InvalidMessage("CLOSE sub_id must be a string".to_string())
-                    })?
-                    .to_string();
+                let sub_id: String = serde_json::from_str(arr[1].get()).map_err(|_| {
+                    RelayError::InvalidMessage("CLOSE sub_id must be a string".to_string())
+                })?;
                 Ok(ClientMessage::Close(sub_id))
             }
             "AUTH" => {
@@ -239,7 +255,7 @@ impl ClientMessage {
                         "AUTH requires event object".to_string(),
                     ));
                 }
-                let event: Event = serde_json::from_value(arr[1].clone())
+                let event: Event = serde_json::from_str(arr[1].get())
                     .map_err(|e| RelayError::InvalidMessage(format!("invalid auth event: {e}")))?;
                 Ok(ClientMessage::Auth(event))
             }
@@ -261,9 +277,8 @@ impl RelayMessage {
 
     /// Format an EVENT message delivering an event to a subscriber.
     pub fn event(sub_id: &str, event: &Event) -> String {
-        let event_json = serde_json::to_value(event)
-            .expect("SAFETY: nostr::Event serialization is infallible for well-formed events");
-        serde_json::json!(["EVENT", sub_id, event_json]).to_string()
+        serde_json::to_string(&("EVENT", sub_id, event))
+            .expect("SAFETY: nostr::Event tuple serialization is infallible for well-formed events")
     }
 
     /// Format a NOTICE message with a human-readable string.
@@ -483,21 +498,30 @@ mod tests {
     #[test]
     fn parse_invalid_messages() {
         let cases = [
-            ("not json", "JSON"),
+            ("not json", "JSON parse error"),
+            ("{}", "expected JSON array"),
+            ("123", "expected JSON array"),
             ("[]", "empty"),
+            (r#"[123]"#, "first element must be a string"),
             (r#"["UNKNOWN", "data"]"#, "unknown"),
             (r#"["EVENT"]"#, "EVENT requires"),
+            (
+                r#"["EVENT", {"content":"a","content":"b"}]"#,
+                "invalid event: duplicate field",
+            ),
             (r#"["REQ"]"#, "REQ requires"),
             (r#"["REQ", ""]"#, "must not be empty"),
         ];
 
         for (raw, hint) in cases {
             let err = ClientMessage::parse(raw).unwrap_err();
-            assert!(
-                matches!(err, RelayError::InvalidMessage(_)),
-                "expected InvalidMessage for {raw:?}, got {err:?}"
-            );
-            let _ = hint; // used for readability only
+            match err {
+                RelayError::InvalidMessage(msg) => assert!(
+                    msg.contains(hint),
+                    "expected InvalidMessage containing {hint:?} for {raw:?}, got {msg:?}"
+                ),
+                other => panic!("expected InvalidMessage for {raw:?}, got {other:?}"),
+            }
         }
     }
 
@@ -631,6 +655,26 @@ mod tests {
         for (name, check) in cases {
             let _ = name;
             check();
+        }
+    }
+
+    #[test]
+    fn event_escapes_special_characters_in_sub_id() {
+        let event = make_event(Kind::TextNote);
+        for sub_id in [
+            r#"sub"quote"#,
+            r#"sub\slash"#,
+            "sub\nnewline\t\x08",
+            r#"inject",{"evil":true},"x"#,
+        ] {
+            let direct = RelayMessage::event(sub_id, &event);
+            let parsed: Value = serde_json::from_str(&direct)
+                .expect("escaped sub_id must produce valid JSON frame");
+            let arr = parsed.as_array().expect("3-element JSON array");
+            assert_eq!(arr.len(), 3);
+            assert_eq!(arr[0], "EVENT");
+            assert_eq!(arr[1].as_str(), Some(sub_id));
+            assert_eq!(arr[2]["id"], event.id.to_hex());
         }
     }
 }

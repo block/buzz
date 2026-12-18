@@ -1951,6 +1951,25 @@ mod postgres_tests {
         assert_eq!(replies[0].stored_event.event.id.to_hex(), good_id);
         assert_eq!(replies[0].stored_event.event.content, "good");
 
+        // Restore valid sig, then corrupt `tags` to valid JSONB that cannot
+        // deserialize into `Vec<nostr::Tag>`, exercising the `ColumnDecode`
+        // `serde_json::Error` skip branch in `row_to_stored_event`.
+        sqlx::query("UPDATE events SET sig = $1, tags = '[123]'::jsonb WHERE id = $2")
+            .bind(bad.sig.serialize().as_slice())
+            .bind(bad.id.as_bytes())
+            .execute(&pool)
+            .await
+            .expect("corrupt bad reply tags");
+        let replies_after_bad_tags =
+            get_thread_replies(&pool, community, root.id.as_bytes(), Some(10), 10, None)
+                .await
+                .expect("fetch thread replies must skip row with undecodable tags");
+        assert_eq!(replies_after_bad_tags.len(), 1);
+        assert_eq!(
+            replies_after_bad_tags[0].stored_event.event.id.to_hex(),
+            good_id
+        );
+
         let tail = EventBuilder::new(Kind::Custom(9), "tail")
             .custom_created_at(nostr::Timestamp::from(root.created_at.as_secs() + 3))
             .sign_with_keys(&author)
