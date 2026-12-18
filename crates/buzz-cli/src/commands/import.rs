@@ -7,7 +7,7 @@ use std::time::Duration;
 use buzz_import::slack::{convert_slack_messages, MissingMediaPolicy, SlackConvertOptions};
 use buzz_import::slack_zip::SlackExportZip;
 use buzz_import::{
-    compute_batch_digest, validate_batch_request, CommitImportBatchRequest,
+    compute_batch_digest, validate_batch_request, validate_start_request, CommitImportBatchRequest,
     CommitImportBatchResponse, ImportMessage, ImportSessionResponse, StartImportSessionRequest,
     MAX_BATCH_BYTES, MAX_BATCH_MESSAGES,
 };
@@ -232,7 +232,8 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
             .map_err(|e| CliError::Other(format!("failed to convert Slack messages: {e}")))?;
 
             let batches = chunk_messages(&converted, MAX_BATCH_MESSAGES, CLIENT_BATCH_BYTE_BUDGET)?;
-            // Validate every canonical batch locally before creating any channel or session.
+            // Validate every canonical batch and the session-start request locally
+            // BEFORE creating any channel or starting a remote session.
             for (idx, batch_msgs) in batches.iter().enumerate() {
                 let probe = CommitImportBatchRequest {
                     seq: (idx as i64) + 1,
@@ -246,9 +247,27 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 })?;
             }
 
+            let source_namespace = match workspace_id.as_deref().map(str::trim) {
+                Some(ws) if !ws.is_empty() => format!("slack:{ws}"),
+                _ => "slack".to_string(),
+            };
+            let total_messages = i32::try_from(converted.len()).unwrap_or(i32::MAX);
+            let require_private_target = source_channel.is_private && !allow_private_to_open;
+            let start_probe = StartImportSessionRequest {
+                channel_id: channel.unwrap_or_else(Uuid::new_v4),
+                resume_job_id: resume,
+                source_namespace: source_namespace.clone(),
+                source_channel_id: source_channel.id.clone(),
+                source_channel_name: source_channel.name.clone(),
+                total_messages,
+                require_private_target,
+            };
+            validate_start_request(&start_probe)
+                .map_err(|e| CliError::Usage(format!("invalid import session parameters: {e}")))?;
+
             let target_channel_id = match (channel, create_channel) {
                 (Some(id), None) => {
-                    if source_channel.is_private && !allow_private_to_open {
+                    if require_private_target {
                         ensure_existing_channel_is_private(client, id).await?;
                     }
                     id
@@ -290,12 +309,6 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 _ => unreachable!("validated above"),
             };
 
-            let source_namespace = match workspace_id.as_deref().map(str::trim) {
-                Some(ws) if !ws.is_empty() => format!("slack:{ws}"),
-                _ => "slack".to_string(),
-            };
-            let total_messages = i32::try_from(converted.len()).unwrap_or(i32::MAX);
-
             let mut session = start_or_resume_session(
                 client,
                 &StartImportSessionRequest {
@@ -305,6 +318,7 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                     source_channel_id: source_channel.id.clone(),
                     source_channel_name: source_channel.name.clone(),
                     total_messages,
+                    require_private_target,
                 },
             )
             .await?;
@@ -344,6 +358,7 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                     &source_channel.id,
                     &source_channel.name,
                     total_messages,
+                    require_private_target,
                     &batch_req,
                 )
                 .await?;
@@ -498,6 +513,7 @@ async fn start_or_resume_session(
         .map_err(|e| CliError::Other(format!("invalid session response: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_batch_with_retry(
     client: &BuzzClient,
     session: &mut ImportSessionResponse,
@@ -505,6 +521,7 @@ async fn commit_batch_with_retry(
     source_channel_id: &str,
     source_channel_name: &str,
     total_messages: i32,
+    require_private_target: bool,
     req: &CommitImportBatchRequest,
 ) -> Result<CommitImportBatchResponse, CliError> {
     let val = serde_json::to_value(req).map_err(|e| CliError::Other(e.to_string()))?;
@@ -549,6 +566,7 @@ async fn commit_batch_with_retry(
                         source_channel_id: source_channel_id.to_string(),
                         source_channel_name: source_channel_name.to_string(),
                         total_messages,
+                        require_private_target,
                     },
                 )
                 .await?;
@@ -686,6 +704,7 @@ mod tests {
             source_channel_id: "C1".into(),
             source_channel_name: "eng".into(),
             status: "active".into(),
+            require_private_target: false,
             warm_until: 0,
             retry_after_secs: 0,
             session_expires_at: None,

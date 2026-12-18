@@ -181,23 +181,21 @@ impl<R: Read + Seek> SlackExportZip<R> {
         Ok(Some(buf))
     }
 
-    /// List public channels from `channels.json` (`is_private = false`) and
-    /// optionally private channels from `groups.json` (`is_private = true`)
-    /// when `include_private_groups` is true. Never reads `dms.json` or `mpims.json`.
+    /// List channels from `channels.json` (preserving any explicit `is_private: true`
+    /// flag in the JSON) and optionally private channels from `groups.json`
+    /// (`is_private = true` forced) when `include_private_groups` is true.
+    /// Never reads `dms.json` or `mpims.json`.
     pub fn list_channels(
         &mut self,
         include_private_groups: bool,
     ) -> Result<Vec<SlackChannel>, SlackZipError> {
         let mut channels = Vec::new();
         if let Some(bytes) = self.read_entry_bounded("channels.json")? {
-            let mut parsed: Vec<SlackChannel> =
+            let parsed: Vec<SlackChannel> =
                 serde_json::from_slice(&bytes).map_err(|source| SlackZipError::Json {
                     entry: "channels.json".to_string(),
                     source,
                 })?;
-            for ch in &mut parsed {
-                ch.is_private = false;
-            }
             channels.extend(parsed);
         }
         if include_private_groups {
@@ -330,7 +328,7 @@ mod tests {
         let zip_buf = build_test_zip(&[
             (
                 "channels.json",
-                r#"[{"id":"C1","name":"engineering","is_archived":false}]"#,
+                r#"[{"id":"C1","name":"engineering","is_archived":false},{"id":"C2","name":"private-in-channels","is_private":true}]"#,
             ),
             (
                 "groups.json",
@@ -353,11 +351,13 @@ mod tests {
 
         let mut export = SlackExportZip::new(zip_buf, DEFAULT_MAX_ZIP_ENTRY_BYTES).unwrap();
         let channels = export.list_channels(true).unwrap();
-        assert_eq!(channels.len(), 2);
+        assert_eq!(channels.len(), 3);
         assert_eq!(channels[0].name, "engineering");
         assert!(!channels[0].is_private);
-        assert_eq!(channels[1].name, "secret-ops");
+        assert_eq!(channels[1].name, "private-in-channels");
         assert!(channels[1].is_private);
+        assert_eq!(channels[2].name, "secret-ops");
+        assert!(channels[2].is_private);
 
         let maps = export.load_lookup_maps(false).unwrap();
         let raw = export.load_channel_messages("engineering").unwrap();
