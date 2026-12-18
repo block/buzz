@@ -198,3 +198,226 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     }
     assert!(claim(retry_at).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn thread_replies_memory() {
+    let store = Arc::new(MemoryStore::default());
+    exercise_thread_replies(
+        store.clone(),
+        async || store.expire_groups(),
+        async |key| {
+            let row = store.message(key).unwrap();
+            (row.state.as_str().to_owned(), row.last_error)
+        },
+    )
+    .await;
+}
+
+/// A delivery whose `thread_key_expr` names a group replies under that group's
+/// root whatever the group action is, waits for the root, carries its mentions,
+/// and fails with `NO_THREAD_GROUP` when no live group can supply a root.
+pub(crate) async fn exercise_thread_replies(
+    store: Arc<dyn Store>,
+    expire_groups: impl AsyncFn(),
+    message_state: impl AsyncFn(&MessageKey) -> (String, Option<String>),
+) {
+    let id = Uuid::new_v4();
+    let channel = Uuid::new_v4();
+    let agent = Keys::generate().public_key();
+    let who = Keys::generate().public_key();
+    let now = Utc::now().with_nanosecond(0).unwrap();
+    store
+        .apply(
+            Operation {
+                operation_id: Uuid::new_v4(),
+                integration_id: id,
+                revision: 1,
+                mutation: Mutation::CreateIntegration {
+                    registration: None,
+                    community_host: "relay.example.org".into(),
+                    provider: Provider::Pagerduty,
+                    config: IntegrationConfig {
+                        expressions: IntegrationExpressions {
+                            group_key_expr: Some("payload.id".into()),
+                            thread_key_expr: Some(
+                                r#"has(payload.parent) ? payload.parent : """#.into(),
+                            ),
+                            mentions_expr: Some("has(payload.who) ? [payload.who] : []".into()),
+                            ..Default::default()
+                        },
+                        group_key_action: GroupKeyAction::UpdateMessage,
+                        ..Default::default()
+                    },
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let secret_id = seed_test_secret(store.as_ref(), id, now).await;
+    let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
+    let rule = subscriptions.add(id, agent, channel, "true").await;
+    let fanout = Fanout {
+        store: store.clone(),
+        subscriptions: Arc::new(subscriptions),
+        concurrency: 8,
+        retry_max_age: TimeDelta::hours(1),
+        now: Utc::now,
+    };
+    let deliver = |delivery_id: &str, payload: serde_json::Value, age: i64| {
+        let store = store.clone();
+        let delivery_id = delivery_id.to_owned();
+        async move {
+            store
+                .insert_delivery(NewDelivery {
+                    integration_id: id,
+                    secret_id,
+                    delivery_id,
+                    event_type: "update".into(),
+                    body: serde_json::to_vec(&payload).unwrap(),
+                    received_at: now - TimeDelta::seconds(age),
+                })
+                .await
+                .unwrap();
+        }
+    };
+    deliver("card", serde_json::json!({"id": "c1"}), 3).await;
+    deliver(
+        "reply",
+        serde_json::json!({"id": "r1", "parent": "c1", "who": who.to_hex()}),
+        2,
+    )
+    .await;
+    deliver(
+        "orphan",
+        serde_json::json!({"id": "r2", "parent": "nope"}),
+        1,
+    )
+    .await;
+    while fanout.run_once().await.unwrap() > 0 {}
+
+    let lease = TimeDelta::milliseconds(100);
+    let roots = store.claim_due_messages(now, lease, 8).await.unwrap();
+    assert_eq!(roots.len(), 1, "the reply waits for its root");
+    let root = &roots[0];
+    assert_eq!(root.key.delivery_id, "card");
+    assert!(root.follow_up.is_none() && root.mentions.is_empty());
+    assert!(store
+        .claim_due_messages(now, lease, 8)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let signer: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
+    let root_id = build_message_event(&signer, root)
+        .await
+        .unwrap()
+        .id
+        .to_hex();
+    let later = now + lease;
+    assert!(store
+        .complete_message(
+            root,
+            ForwardOutcome::Accepted {
+                event_id: root_id.clone()
+            },
+            later,
+        )
+        .await
+        .unwrap());
+    let replies = store.claim_due_messages(later, lease, 8).await.unwrap();
+    assert_eq!(replies.len(), 1, "the skipped reply is never claimed");
+    let reply = &replies[0];
+    assert_eq!(reply.key.delivery_id, "reply");
+    assert_eq!(
+        reply.follow_up,
+        Some(FollowUp {
+            action: GroupKeyAction::ReplyInThread,
+            root_event_id: root_id.clone()
+        })
+    );
+    assert_eq!(reply.mentions, vec![who]);
+    let event = build_message_event(&signer, reply).await.unwrap();
+    assert_eq!(event.kind.as_u16(), 9);
+    let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.clone().to_vec()).collect();
+    assert!(tags.contains(&vec!["e".into(), root_id, "".into(), "reply".into()]));
+    assert!(tags.contains(&vec!["p".into(), who.to_hex()]));
+    assert!(store
+        .complete_message(
+            reply,
+            ForwardOutcome::Accepted {
+                event_id: event.id.to_hex()
+            },
+            later,
+        )
+        .await
+        .unwrap());
+
+    deliver("dead", serde_json::json!({"id": "d1"}), 0).await;
+    deliver(
+        "dead-reply",
+        serde_json::json!({"id": "d2", "parent": "d1"}),
+        0,
+    )
+    .await;
+    while fanout.run_once().await.unwrap() > 0 {}
+    let roots = store.claim_due_messages(later, lease, 8).await.unwrap();
+    assert_eq!(roots.len(), 1, "the reply waits for its root");
+    assert_eq!(roots[0].key.delivery_id, "dead");
+    assert!(store
+        .complete_message(
+            &roots[0],
+            ForwardOutcome::Failed {
+                event_id: None,
+                error: "refused".into()
+            },
+            later,
+        )
+        .await
+        .unwrap());
+    let key = |delivery_id: &str| MessageKey {
+        integration_id: id,
+        delivery_id: delivery_id.into(),
+        subscription_id: rule,
+    };
+    assert_eq!(message_state(&key("dead-reply")).await.0, "queued");
+    deliver(
+        "dead-late",
+        serde_json::json!({"id": "d3", "parent": "d1"}),
+        0,
+    )
+    .await;
+    while fanout.run_once().await.unwrap() > 0 {}
+    assert_eq!(
+        message_state(&key("dead-late")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+        "a reply to a failed root fails without waiting for the sweep"
+    );
+    assert!(store
+        .claim_due_messages(later + lease, lease, 8)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        message_state(&key("dead-reply")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+        "the sweep fails a reply whose root failed"
+    );
+    assert_eq!(
+        message_state(&key("orphan")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+    );
+
+    expire_groups().await;
+    deliver("late", serde_json::json!({"id": "c9", "parent": "c1"}), 0).await;
+    while fanout.run_once().await.unwrap() > 0 {}
+    assert!(store
+        .claim_due_messages(later + lease, lease, 8)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        message_state(&key("late")).await,
+        ("failed".to_owned(), Some(NO_THREAD_GROUP.to_owned())),
+    );
+}

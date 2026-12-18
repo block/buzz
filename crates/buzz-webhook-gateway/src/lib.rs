@@ -10,6 +10,7 @@ pub mod forwarder;
 pub mod http;
 pub mod intake;
 pub mod management;
+pub mod mentions;
 pub mod metrics;
 pub mod postgres;
 pub mod providers;

@@ -349,6 +349,8 @@ async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
     let messages = vec![
         NewMessage {
             group: None,
+            thread_group: None,
+            mentions: vec![],
             subscription_id: sub_a,
             channel_id: channel,
             content: Ok("hello".into()),
@@ -356,6 +358,8 @@ async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
         },
         NewMessage {
             group: None,
+            thread_group: None,
+            mentions: vec![],
             subscription_id: sub_b,
             channel_id: channel,
             content: Err("filter failed".into()),

@@ -17,7 +17,7 @@ pub use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
     storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
-    NewMessage, OutboxStore,
+    NewMessage, OutboxStore, NO_THREAD_GROUP,
 };
 
 use async_trait::async_trait;
@@ -124,7 +124,7 @@ pub enum Mutation {
         provider: Provider,
         config: IntegrationConfig,
     },
-    /// Replace only the four CEL expressions on an existing integration.
+    /// Replace only the CEL expressions on an existing integration.
     ReplaceExpressions {
         binding: Option<OwnerEdit>,
         expressions: IntegrationExpressions,
