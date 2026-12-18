@@ -382,7 +382,7 @@ async fn publish_addressed_copy(
     let EventTopic::Channel(channel_id) = topic else {
         return;
     };
-    if !crate::addressed::is_addressed_event(event) {
+    if !crate::addressed::is_addressed_event(event, state.config.mentionable_groups) {
         return;
     }
     state.mark_local_addressed_event(tenant.community(), &event.id);

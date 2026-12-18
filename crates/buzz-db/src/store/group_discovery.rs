@@ -161,6 +161,87 @@ pub async fn list_channels_missing_discovery(
         .collect()
 }
 
+/// A group stored as mentionable or published as mentionable, with both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionableGroupPublication {
+    /// Community that owns the group.
+    pub community_id: CommunityId,
+    /// Canonical host for the owning community.
+    pub host: String,
+    /// The group.
+    pub channel_id: Uuid,
+    /// Whether the group is archived.
+    pub archived: bool,
+    /// Whether the group is stored as mentionable.
+    pub mentionable: bool,
+    /// Whether its live relay-signed kind:39000 carries `["mentionable"]`.
+    pub published: bool,
+}
+
+// scope-lint: fleet: relay maintenance scan over groups of every active community
+// The bare flag is the tag `["mentionable"]` exactly: containment
+// (`@> '[["mentionable"]]'`) would also match `["handle", "mentionable"]`.
+const LIST_MENTIONABLE_GROUP_PUBLICATION_SQL: &str = "
+    SELECT * FROM (
+        SELECT ch.community_id, community.host, ch.id,
+               ch.archived_at IS NOT NULL AS archived, ch.mentionable,
+               EXISTS (
+                   SELECT 1 FROM events e, jsonb_array_elements(e.tags) AS tag
+                   WHERE e.community_id = ch.community_id
+                     AND e.kind = 39000
+                     AND e.pubkey = $2
+                     AND e.channel_id = ch.id
+                     AND e.deleted_at IS NULL
+                     AND e.created_at >= ch.created_at - INTERVAL '1 hour'
+                     AND tag = '[\"mentionable\"]'::jsonb
+               ) AS published
+        FROM channels ch
+        JOIN communities community
+          ON community.id = ch.community_id
+         AND community.archived_at IS NULL
+         AND community.deleted_at IS NULL
+         AND community.deletion_state = 'active'
+        WHERE ch.channel_type = 'group' AND ch.deleted_at IS NULL
+          AND (ch.community_id, ch.id) > ($1, $3)
+        ORDER BY ch.community_id, ch.id
+        LIMIT $4
+    ) page";
+
+/// One page, in `(community_id, id)` order after `after`, of undeleted groups
+/// in active communities, each with whether it is stored as mentionable and
+/// whether its live kind:39000 publishes the `mentionable` flag. An internal
+/// cross-community maintenance read.
+pub async fn list_mentionable_group_publication(
+    pool: &PgPool,
+    relay_pubkey: &[u8],
+    after: Option<(CommunityId, Uuid)>,
+    limit: i64,
+) -> Result<Vec<MentionableGroupPublication>> {
+    let mut connection =
+        observability::acquire_writer(pool, observability::WriterOperation::Maintenance).await?;
+    let (after_community, after_id) =
+        after.map_or((Uuid::nil(), Uuid::nil()), |(c, id)| (*c.as_uuid(), id));
+    let rows = sqlx::query(LIST_MENTIONABLE_GROUP_PUBLICATION_SQL)
+        .bind(after_community)
+        .bind(relay_pubkey)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(MentionableGroupPublication {
+                community_id: CommunityId::from_uuid(row.try_get("community_id")?),
+                host: row.try_get("host")?,
+                channel_id: row.try_get("id")?,
+                archived: row.try_get("archived")?,
+                mentionable: row.try_get("mentionable")?,
+                published: row.try_get("published")?,
+            })
+        })
+        .collect()
+}
+
 impl Db {
     /// Whether a live channel lacks any of its relay-signed discovery events.
     /// See [`channel_missing_discovery`].
@@ -200,5 +281,21 @@ impl Db {
             limit,
         )
         .await
+    }
+
+    /// One page of groups stored as mentionable and whether their kind:39000
+    /// says so. See [`list_mentionable_group_publication`].
+    ///
+    /// Scope: [`Scope::Fleet`]; the page spans every community.
+    #[datastore_span(name = "list_mentionable_group_publication", system = "postgresql")]
+    pub async fn list_mentionable_group_publication(
+        &self,
+        scope: Scope,
+        relay_pubkey: &[u8],
+        after: Option<(CommunityId, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<MentionableGroupPublication>> {
+        scope.fleet_key()?;
+        list_mentionable_group_publication(&self.pool, relay_pubkey, after, limit).await
     }
 }
