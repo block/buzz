@@ -33,6 +33,8 @@ fn active(table: &str) -> &'static str {
         "push_wake_outbox" | "operator_listener_outbox" => {
             "t.state='sending' OR COALESCE(t.lease_until>clock_timestamp(),false)"
         }
+        // A claimed item holds its lease until `next_attempt_at`.
+        "outbox" => live_outbox_claim!("t."),
         _ => "false",
     }
 }
@@ -184,10 +186,13 @@ async fn children(
 ) -> Result<()> {
     // scope-lint: manual: outer query reads temp table; every dependent EXISTS has community_id=$1
     let dependent = match table {
-        "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')",
+        "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')
+            OR EXISTS(SELECT 1 FROM outbox WHERE community_id=$1 AND kind='push.wake' AND payload->>'author'=w.row_key->>'author' AND payload->>'installation_id'=w.row_key->>'installation_id')",
         "events" => "EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_match_queue WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
+            OR EXISTS(SELECT 1 FROM outbox o JOIN content_batch_work e ON e.table_name='events' AND e.batch=$3
+                AND e.row_key->>'id'=o.payload->>'event_id' WHERE o.community_id=$1 AND o.kind='push.wake')
             OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))",
         "workflows" => workflows::DEFINITION_CHILDREN,
         "scheduled_workflow_fires" => workflows::FIRE_HISTORY,
@@ -481,6 +486,8 @@ pub(in crate::store::user_deletion) async fn remains(
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
+        OR EXISTS(SELECT 1 FROM outbox WHERE community_id=$1 AND kind='push.wake'
+            AND payload->>'author'=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k))
         OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))
         OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
