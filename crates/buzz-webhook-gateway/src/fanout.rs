@@ -372,7 +372,7 @@ async fn fan_out(
             } else if class != "queued" {
                 tracing::warn!(%integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
             } else {
-                tracing::info!(%integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
+                tracing::info!(target: "buzz_webhook_gateway::delivery_outcome", %integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
             }
         }
         FanoutCommit::Lost => {}

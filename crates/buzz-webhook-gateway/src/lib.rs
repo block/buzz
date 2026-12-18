@@ -22,3 +22,12 @@ pub mod store;
 pub mod subscription_artifact;
 mod worker;
 pub use http::{private_router, router, AppState};
+
+/// Select the gateway log filter, including delivery outcomes by default.
+pub fn log_env_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(
+        rust_log.unwrap_or(
+            "error,buzz_webhook_gateway=warn,buzz_webhook_gateway::delivery_outcome=info",
+        ),
+    )
+}

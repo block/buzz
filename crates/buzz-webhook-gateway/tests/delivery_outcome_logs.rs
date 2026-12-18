@@ -5,6 +5,7 @@
 
 use buzz_webhook_gateway::{
     fanout::run_test_batch,
+    log_env_filter,
     store::{
         seed_test_secret, DeliveryMode, IntegrationConfig, MemoryStore, Mutation, NewDelivery,
         Operation, Provider, Registration, Store,
@@ -30,7 +31,7 @@ async fn settled_delivery_logs_outcomes_without_payloads() {
     let logs = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
-        .with_max_level(tracing::Level::INFO)
+        .with_env_filter(log_env_filter(None))
         .with_writer(LogWriter(logs.clone()))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
