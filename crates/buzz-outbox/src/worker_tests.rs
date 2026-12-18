@@ -456,6 +456,37 @@ async fn a_batch_runs_at_once_and_finishes_before_its_lease_ends() {
     }
 }
 
+/// With `timeout_defer` a handler abandoned at the batch deadline defers its
+/// item for that long and keeps the attempt, where without it the item is
+/// retried (`a_batch_runs_at_once_and_finishes_before_its_lease_ends`).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_abandoned_handler_defers_when_the_policy_says_so() {
+    let queue = FakeQueue::serving(vec![slow("done", 1, 120_000), item("done", 1)]);
+    let policy = Policy {
+        timeout_defer: Some(Duration::from_secs(7)),
+        ..policy()
+    };
+    let mut worker = worker(&queue, policy.clone());
+    let deadline = Instant::now() + Duration::from_secs(55);
+
+    let report = worker.tick(&CancellationToken::new()).await.expect("tick");
+
+    assert_eq!((report.done, report.retried, report.deferred), (1, 0, 1));
+    let finishes = queue.finishes.lock().expect("finishes").clone();
+    let abandoned: Vec<_> = finishes
+        .iter()
+        .filter(|(_, finish, _)| !matches!(finish, Finish::Done { .. }))
+        .collect();
+    assert_eq!(abandoned.len(), 1);
+    assert_eq!(
+        abandoned[0].1,
+        Finish::Release {
+            after: Duration::from_secs(7)
+        }
+    );
+    assert_eq!(abandoned[0].2, deadline);
+}
+
 /// A shutdown while handlers run lets them finish as usual.
 /// `a_cancelled_worker_starts_no_new_claim_or_prune_round` covers the items
 /// of a claim that returns after shutdown.

@@ -9,6 +9,7 @@ use buzz_core::CommunityId;
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 async fn connect() -> Db {
@@ -1370,4 +1371,296 @@ async fn claim_reads_home_documents_as_channel_less() {
         .find(|doc| doc.event_id == *message.id.as_bytes())
         .expect("home document");
     assert_eq!(doc.channel_id, None);
+}
+
+/// A message stored in a new community, and the request that indexes it.
+async fn stored_request(db: &Db) -> (CommunityId, Event, search_outbox::IndexRequest) {
+    let community = create_community(db.pool()).await;
+    let author = Keys::generate();
+    let message = signed(&author, 9, "index me", vec![]);
+    event::insert_event(db.pool(), community, &message, None)
+        .await
+        .expect("insert message");
+    let request = search_outbox::IndexRequest {
+        event_id: *message.id.as_bytes(),
+        event_created_at: DateTime::from_timestamp(message.created_at.as_secs() as i64, 0).unwrap(),
+        generation: None,
+    };
+    (community, message, request)
+}
+
+/// An index write reads the current state of its events, reports a deleted one
+/// as removed, and takes a larger version each time.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn index_write_reads_current_state_and_versions() {
+    let db = connect().await;
+    let (community, message, request) = stored_request(&db).await;
+    let store = db.search_outbox_store();
+
+    let write = store
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .expect("admitted");
+    assert_eq!(write.documents.len(), 1);
+    assert_eq!(write.documents[0].content, "index me");
+    assert!(write.removed.is_empty() && write.busy.is_empty());
+    let first = write.version;
+    write.finish(&[]).await.expect("finish");
+
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .expect("delete message");
+    let write = store
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .expect("admitted");
+    assert!(write.documents.is_empty());
+    assert_eq!(write.removed, vec![request.event_id]);
+    assert!(write.version > first);
+}
+
+/// An index write and a legacy claim never hold one event's partition at once,
+/// in either order; the loser is told, not made to wait.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn index_write_and_legacy_claim_exclude_each_other() {
+    let db = connect().await;
+    search_outbox::enable(db.pool()).await.expect("enable");
+    let (community, _, request) = stored_request(&db).await;
+    event::insert_event(
+        db.pool(),
+        community,
+        &signed(&Keys::generate(), 9, "other", vec![]),
+        None,
+    )
+    .await
+    .expect("insert second message");
+    let store = db.search_outbox_store();
+
+    let claim = search_outbox::claim_batch(db.pool(), 10, &[])
+        .await
+        .expect("claim")
+        .expect("a batch");
+    let write = store
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .expect("admitted");
+    assert_eq!(write.busy, vec![request.event_id]);
+    assert!(write.documents.is_empty());
+    write.finish(&[]).await.expect("finish");
+    drop(claim);
+
+    let write = store
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .expect("admitted");
+    assert!(write.busy.is_empty());
+    // The legacy claim finds the partition held and passes over its rows.
+    let claim = search_outbox::claim_batch(db.pool(), 10, &[])
+        .await
+        .expect("claim");
+    assert!(claim.as_ref().is_none_or(|batch| batch
+        .documents
+        .iter()
+        .all(|doc| doc.event_id != request.event_id)));
+    drop(claim);
+    write.finish(&[]).await.expect("finish");
+}
+
+/// Follow-ups are queued by the commit, as pending generic items of the item's
+/// channel, and by nothing else.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn index_write_queues_follow_ups_only_when_it_finishes() {
+    let db = connect().await;
+    let (community, _, request) = stored_request(&db).await;
+    let store = db.search_outbox_store();
+    let tagged = search_outbox::IndexRequest {
+        generation: Some(7),
+        ..request
+    };
+    let follow_up = search_outbox::FollowUp {
+        channel_id: None,
+        request: tagged,
+    };
+    let items = || async {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT payload FROM outbox WHERE community_id = $1 AND kind = $2 \
+               AND state = 'pending' AND channel_id = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(search_outbox::INDEX_ITEM_KIND)
+        .bind(crate::HOME_CHANNEL_ID)
+        .fetch_all(db.pool())
+        .await
+        .expect("items")
+    };
+
+    let write = store
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .expect("admitted");
+    drop(write);
+    assert!(items().await.is_empty());
+
+    let write = store
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .expect("admitted");
+    write.finish(&[follow_up]).await.expect("finish");
+    let queued = items().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        search_outbox::IndexRequest::from_payload(&queued[0]),
+        Some(tagged)
+    );
+}
+
+/// A community whose deletion has started is not written.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn index_write_refuses_a_community_being_deleted() {
+    let db = connect().await;
+    let (community, _, request) = stored_request(&db).await;
+    sqlx::query("UPDATE communities SET deletion_state = 'quiescing' WHERE id = $1")
+        .bind(community.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("quiesce");
+    assert!(db
+        .search_outbox_store()
+        .begin_index_write(community, &[request])
+        .await
+        .expect("begin")
+        .is_none());
+}
+
+/// Whether `pool` ends up with `size` connections, all idle, within `within`.
+/// SQLx returns released connections to the pool asynchronously, so a read
+/// right after a drop can still see them checked out.
+async fn settles_idle(pool: &crate::SearchIndexerPool, size: u32, within: Duration) -> bool {
+    tokio::time::timeout(within, async {
+        loop {
+            let stats = pool.pool_stats();
+            if stats.size == size && stats.idle == size {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// One connection still checked out keeps a pool from settling idle, so the
+/// wait in the handoff test below fails for an old leader that holds one.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_held_checkout_keeps_an_indexer_pool_from_settling_idle() {
+    let config = DbConfig {
+        database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+            .expect("Postgres wrapper must provide an isolated database URL"),
+        ..DbConfig::default()
+    };
+    let pool = crate::SearchIndexerPool::connect(&config, 1).expect("indexer pool");
+    let first = pool.pool.acquire().await.expect("a connection");
+    let second = pool.pool.acquire().await.expect("a second connection");
+    drop(first);
+    assert!(!settles_idle(&pool, 2, Duration::from_millis(300)).await);
+    drop(second);
+    assert!(settles_idle(&pool, 2, Duration::from_secs(10)).await);
+}
+
+/// Every search indexer pool, whatever its relay's main pool, opens no
+/// connection until used and then holds at most workers + 2. A relay that stops
+/// leading keeps its idle ones until the reaper closes them, so while a
+/// handoff overlaps the writer demand beyond the main pools is
+/// (relays + former leaders) x (workers + 2): each relay's handler pool, and
+/// the legacy pool of every current or former leader.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn indexer_pools_cap_at_workers_plus_two_each_through_a_handoff() {
+    const WORKERS: usize = 3;
+    const CAP: u32 = WORKERS as u32 + 2;
+    let config = DbConfig {
+        database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+            .expect("Postgres wrapper must provide an isolated database URL"),
+        max_connections: 2,
+        acquire_timeout_secs: 1,
+        ..DbConfig::default()
+    };
+    let main = Db::new(&config).await.expect("small main pool");
+    let pool = || crate::SearchIndexerPool::connect(&config, WORKERS).expect("indexer pool");
+    // Two relays, each with a legacy pool and a handler pool.
+    let (leader_legacy, leader_handler) = (pool(), pool());
+    let (follower_legacy, follower_handler) = (pool(), pool());
+    for pool in [
+        &leader_legacy,
+        &leader_handler,
+        &follower_legacy,
+        &follower_handler,
+    ] {
+        let stats = pool.pool_stats();
+        assert_eq!(
+            (stats.size, stats.max),
+            (0, CAP),
+            "lazy, and sized from the workers alone"
+        );
+    }
+
+    // The leader's legacy workers and both relays' handlers write at once.
+    let mut held = Vec::new();
+    for pool in [&leader_legacy, &leader_handler, &follower_handler] {
+        for _ in 0..CAP {
+            held.push(
+                pool.pool
+                    .acquire()
+                    .await
+                    .expect("a connection up to the cap"),
+            );
+        }
+        assert!(pool.pool.try_acquire().is_none(), "no more than the cap");
+        assert_eq!(pool.pool_stats().size, CAP);
+    }
+    assert_eq!(
+        follower_legacy.pool_stats().size,
+        0,
+        "a follower opens none"
+    );
+    // Claims and finishes keep using the main pool, which these do not touch.
+    assert!(main.pool().size() <= 2);
+    sqlx::query("SELECT 1")
+        .execute(main.pool())
+        .await
+        .expect("the main pool still serves");
+
+    // Handoff: the old leader stops, its idle connections stay open, and the
+    // follower leads: two legacy pools hold up to the cap each.
+    held.clear();
+    assert!(
+        settles_idle(&leader_legacy, CAP, Duration::from_secs(10)).await,
+        "the old leader keeps its idle connections: {:?}",
+        leader_legacy.pool_stats()
+    );
+    for _ in 0..CAP {
+        held.push(
+            follower_legacy
+                .pool
+                .acquire()
+                .await
+                .expect("the new leader's connection"),
+        );
+    }
+    assert_eq!(follower_legacy.pool_stats().size, CAP);
+    assert_eq!(leader_legacy.pool_stats().size, CAP);
 }

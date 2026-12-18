@@ -32,8 +32,8 @@ pub struct Policy {
     /// run at the same time.
     pub batch: i64,
     /// How long a claim holds its items, at least [`MIN_LEASE`]. The worker
-    /// abandons a batch's handler calls, and retries their items, shortly
-    /// before the lease ends.
+    /// abandons a batch's handler calls shortly before the lease ends, and
+    /// retries their items unless [`Policy::timeout_defer`] is set.
     pub lease: Duration,
     /// How long an idle worker waits before it checks for due items again,
     /// unless woken first. At least [`MIN_INTERVAL`].
@@ -61,6 +61,13 @@ pub struct Policy {
     /// other scopes from the scan. At least [`MIN_INTERVAL`] and twice the
     /// poll interval, so a skip outlasts the idle wait before the next tick.
     pub refused_skip: Duration,
+    /// When set, a handler abandoned at its deadline defers its item for this
+    /// long, keeping the attempt, instead of retrying it. For handlers whose
+    /// slowness is transient load, not a fault of the item: the deadline starts
+    /// before the claim, so a slow claim can reach it before the handler can
+    /// answer, and a retry would use up attempts while the system is only busy.
+    /// Waits at least the poll interval and [`MIN_DEFER`], like any deferral.
+    pub timeout_defer: Option<Duration>,
 }
 
 impl Policy {
@@ -81,6 +88,7 @@ impl Policy {
             prune_interval: Duration::from_secs(600),
             db_backoff_max: Duration::from_secs(60),
             refused_skip: Duration::from_secs(60),
+            timeout_defer: None,
         }
     }
 
