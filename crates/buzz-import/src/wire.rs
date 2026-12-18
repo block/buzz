@@ -135,6 +135,10 @@ pub struct StartImportSessionRequest {
     /// Informational total message count expected for progress reporting.
     #[serde(default)]
     pub total_messages: i32,
+    /// Require the target Buzz channel to remain `private` on start, resume,
+    /// and every batch commit (prevents private-to-open races during warm-up).
+    #[serde(default)]
+    pub require_private_target: bool,
 }
 
 /// Serialized representation of one channel import session.
@@ -152,6 +156,9 @@ pub struct ImportSessionResponse {
     pub source_channel_name: String,
     /// Current session state (`warming_up`, `active`, `completed`, `aborted`).
     pub status: String,
+    /// Whether this session enforces a `private` target channel on every batch.
+    #[serde(default)]
+    pub require_private_target: bool,
     /// Unix-second timestamp when replica warm-up finishes and batches become admissible.
     pub warm_until: i64,
     /// Remaining whole seconds until `warm_until` (`0` when already warmed).
@@ -388,6 +395,7 @@ mod tests {
             source_channel_id: "C01".to_string(),
             source_channel_name: "general".to_string(),
             total_messages: 42,
+            require_private_target: false,
         };
         assert!(validate_start_request(&good).is_ok());
 

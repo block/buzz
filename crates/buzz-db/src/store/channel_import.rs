@@ -146,6 +146,10 @@ pub struct ChannelImportSession {
     pub source_channel_name: String,
     /// 32-byte public key of the requester who initiated the session.
     pub requester_pubkey: Vec<u8>,
+    /// Whether this session requires the target Buzz channel to remain `private`
+    /// on start, resume, and every batch commit (e.g. when importing a private
+    /// Slack group without an explicit disclosure override).
+    pub require_private_target: bool,
     /// Current lifecycle state.
     pub status: ImportSessionStatus,
     /// Idle expiry timestamp for an open session (`None` once terminal).
@@ -203,6 +207,8 @@ pub struct StartImportSessionParams {
     pub source_channel_name: String,
     /// Informational total message count.
     pub total_messages: i32,
+    /// Require the target Buzz channel to remain `private` for the entire session.
+    pub require_private_target: bool,
 }
 
 /// Resolved `(event_id, event_created_at)` and native thread ancestry recorded
@@ -308,6 +314,7 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<ChannelImportSession> {
         source_channel_id: row.try_get("source_channel_id")?,
         source_channel_name: row.try_get("source_channel_name")?,
         requester_pubkey: row.try_get("requester_pubkey")?,
+        require_private_target: row.try_get("require_private_target")?,
         status: ImportSessionStatus::parse(&status)?,
         session_expires_at: row.try_get("session_expires_at")?,
         warm_until: row.try_get("warm_until")?,
@@ -447,14 +454,12 @@ async fn recheck_nip_fi_authority_deadline(
 }
 
 /// Enforce serialized community moderation (bans and active timeouts) inside
-/// the writer transaction under the shared community admission lock.
+/// the writer transaction under the shared community admission lock. Applies
+/// uniformly to all callers, including allowlisted import operators.
 async fn enforce_moderation_in_transaction(
     tx: &mut CommunityTx,
     auth: &ChannelImportAuth<'_>,
 ) -> Result<()> {
-    if auth.allow_operator_override {
-        return Ok(());
-    }
     let community_id = tx.community();
     crate::relay_invite::lock_admission_shared(tx.conn(), community_id).await?;
     let state =
@@ -471,7 +476,9 @@ async fn enforce_moderation_in_transaction(
 
 /// Enforce channel lock order (membership lock -> channel row `FOR NO KEY UPDATE`),
 /// active permanent `stream` channel check, and transactional `owner`/`admin`
-/// authority (unless `auth.allow_operator_override` is set).
+/// authority (unless `auth.allow_operator_override` is set). Returns the locked
+/// channel's `visibility` string (`"open"` or `"private"`) so callers can
+/// enforce `require_private_target` under the exact same channel lock.
 ///
 /// For non-operators, missing, soft-deleted, and unauthorized channels return a
 /// uniform `AccessDenied` error so callers cannot probe private channel UUIDs.
@@ -479,13 +486,14 @@ async fn lock_and_authorize_import_channel(
     tx: &mut CommunityTx,
     channel_id: Uuid,
     auth: &ChannelImportAuth<'_>,
-) -> Result<()> {
+) -> Result<String> {
     let community_id = tx.community();
     let _membership_locks =
         crate::channel_members::lock_channel_memberships_in_transaction(tx, &[channel_id]).await?;
 
     let row = sqlx::query(
-        "SELECT channel_type::text AS channel_type, archived_at, deleted_at, ttl_seconds \
+        "SELECT channel_type::text AS channel_type, visibility::text AS visibility, \
+                archived_at, deleted_at, ttl_seconds \
          FROM channels \
          WHERE community_id = $1 AND id = $2 \
          FOR NO KEY UPDATE",
@@ -505,6 +513,7 @@ async fn lock_and_authorize_import_channel(
         };
     };
     let channel_type: String = row.try_get("channel_type")?;
+    let visibility: String = row.try_get("visibility")?;
     let archived_at: Option<DateTime<Utc>> = row.try_get("archived_at")?;
     let deleted_at: Option<DateTime<Utc>> = row.try_get("deleted_at")?;
     let ttl_seconds: Option<i32> = row.try_get("ttl_seconds")?;
@@ -540,7 +549,7 @@ async fn lock_and_authorize_import_channel(
             "imports are not supported on TTL channels".into(),
         ));
     }
-    Ok(())
+    Ok(visibility)
 }
 
 /// Lock a live `kind:9` message in `channel_id` `FOR SHARE` so concurrent
@@ -894,7 +903,7 @@ impl Db {
                  updated_at = clock_timestamp() \
              WHERE community_id = $1 AND id = $2 AND status = 'warming_up' \
              RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
-                       source_channel_name, requester_pubkey, status, session_expires_at, \
+                       source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                        total_messages, imported_messages, imported_threads, \
                        created_at, updated_at, completed_at",
@@ -937,12 +946,18 @@ impl Db {
 
         enforce_nip_fi_in_transaction(&mut tx, auth).await?;
         enforce_moderation_in_transaction(&mut tx, auth).await?;
-        lock_and_authorize_import_channel(&mut tx, params.channel_id, auth).await?;
+        let channel_visibility =
+            lock_and_authorize_import_channel(&mut tx, params.channel_id, auth).await?;
+        if params.require_private_target && channel_visibility != "private" {
+            return Err(DbError::AccessDenied(
+                "import requires a private target channel".into(),
+            ));
+        }
 
         if let Some(job_id) = params.resume_job_id {
             let existing = sqlx::query(
                 "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
-                        source_channel_name, requester_pubkey, status, session_expires_at, \
+                        source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                         warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                         total_messages, imported_messages, imported_threads, \
                         created_at, updated_at, completed_at, \
@@ -992,6 +1007,13 @@ impl Db {
                         .into(),
                 ));
             }
+            let effective_require_private =
+                current.require_private_target || params.require_private_target;
+            if effective_require_private && channel_visibility != "private" {
+                return Err(DbError::AccessDenied(
+                    "import requires a private target channel".into(),
+                ));
+            }
 
             let needs_rewarm = current.session_expires_at.is_none_or(|exp| {
                 exp <= db_now + chrono::Duration::seconds(IMPORT_RESUME_REWARM_BUFFER_SECS)
@@ -1001,6 +1023,7 @@ impl Db {
                 sqlx::query(
                     "UPDATE channel_import_jobs \
                      SET status = 'warming_up', \
+                         require_private_target = $5, \
                          warm_until = clock_timestamp() + make_interval(secs => $3::double precision), \
                          session_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
                          updated_at = clock_timestamp() \
@@ -1010,6 +1033,7 @@ impl Db {
                 .bind(job_id)
                 .bind(IMPORT_WARMUP_PLACEHOLDER_SECS as f64)
                 .bind(IMPORT_SESSION_IDLE_SECS as f64)
+                .bind(effective_require_private)
                 .execute(tx.conn())
                 .await?;
                 recheck_nip_fi_authority_deadline(&mut tx, auth).await?;
@@ -1021,11 +1045,12 @@ impl Db {
 
             let updated_row = sqlx::query(
                 "UPDATE channel_import_jobs \
-                 SET session_expires_at = clock_timestamp() + make_interval(secs => $3::double precision), \
+                 SET require_private_target = $4, \
+                     session_expires_at = clock_timestamp() + make_interval(secs => $3::double precision), \
                      updated_at = clock_timestamp() \
                  WHERE community_id = $1 AND id = $2 \
                  RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
-                           source_channel_name, requester_pubkey, status, session_expires_at, \
+                           source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                            warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                            total_messages, imported_messages, imported_threads, \
                            created_at, updated_at, completed_at",
@@ -1033,6 +1058,7 @@ impl Db {
             .bind(community_id.as_uuid())
             .bind(job_id)
             .bind(IMPORT_SESSION_IDLE_SECS as f64)
+            .bind(effective_require_private)
             .fetch_one(tx.conn())
             .await?;
 
@@ -1069,13 +1095,13 @@ impl Db {
         sqlx::query(
             "INSERT INTO channel_import_jobs \
                  (community_id, id, channel_id, source_namespace, source_channel_id, \
-                  source_channel_name, requester_pubkey, status, session_expires_at, \
+                  source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                   warm_until, total_messages) \
              VALUES ( \
-                 $1, $2, $3, $4, $5, $6, $7, 'warming_up', \
-                 clock_timestamp() + make_interval(secs => $8::double precision), \
+                 $1, $2, $3, $4, $5, $6, $7, $8, 'warming_up', \
                  clock_timestamp() + make_interval(secs => $9::double precision), \
-                 $10 \
+                 clock_timestamp() + make_interval(secs => $10::double precision), \
+                 $11 \
              )",
         )
         .bind(community_id.as_uuid())
@@ -1085,6 +1111,7 @@ impl Db {
         .bind(&params.source_channel_id)
         .bind(&params.source_channel_name)
         .bind(auth.requester_pubkey.as_slice())
+        .bind(params.require_private_target)
         .bind(IMPORT_SESSION_IDLE_SECS as f64)
         .bind(IMPORT_WARMUP_PLACEHOLDER_SECS as f64)
         .bind(params.total_messages.max(0))
@@ -1146,11 +1173,12 @@ impl Db {
 
         enforce_nip_fi_in_transaction(&mut tx, auth).await?;
         enforce_moderation_in_transaction(&mut tx, auth).await?;
-        lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
+        let channel_visibility =
+            lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
 
         let row = sqlx::query(
             "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
-                    source_channel_name, requester_pubkey, status, session_expires_at, \
+                    source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                     warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                     total_messages, imported_messages, imported_threads, \
                     created_at, updated_at, completed_at, \
@@ -1171,6 +1199,12 @@ impl Db {
         };
         let db_now: DateTime<Utc> = row.try_get("db_now")?;
         let session = row_to_session(&row)?;
+
+        if session.require_private_target && channel_visibility != "private" {
+            return Err(DbError::AccessDenied(
+                "import requires a private target channel".into(),
+            ));
+        }
 
         if !auth.allow_operator_override
             && session.requester_pubkey.as_slice() != auth.requester_pubkey
@@ -1300,7 +1334,7 @@ impl Db {
                  updated_at = clock_timestamp() \
              WHERE community_id = $1 AND id = $2 \
              RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
-                       source_channel_name, requester_pubkey, status, session_expires_at, \
+                       source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                        total_messages, imported_messages, imported_threads, \
                        created_at, updated_at, completed_at",
@@ -1362,11 +1396,12 @@ impl Db {
 
         enforce_nip_fi_in_transaction(&mut tx, auth).await?;
         enforce_moderation_in_transaction(&mut tx, auth).await?;
-        lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
+        let _channel_visibility =
+            lock_and_authorize_import_channel(&mut tx, channel_id, auth).await?;
 
         let existing = sqlx::query(
             "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
-                    source_channel_name, requester_pubkey, status, session_expires_at, \
+                    source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                     warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                     total_messages, imported_messages, imported_threads, \
                     created_at, updated_at, completed_at \
@@ -1421,7 +1456,7 @@ impl Db {
                  ) \
              WHERE community_id = $1 AND id = $2 \
              RETURNING community_id, id, channel_id, source_namespace, source_channel_id, \
-                       source_channel_name, requester_pubkey, status, session_expires_at, \
+                       source_channel_name, requester_pubkey, require_private_target, status, session_expires_at, \
                        warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
                        total_messages, imported_messages, imported_threads, \
                        created_at, updated_at, completed_at",
@@ -1438,46 +1473,84 @@ impl Db {
         Ok(session)
     }
 
-    /// Fetch one channel import session by ID within a community.
-    pub async fn get_channel_import_session(
+    /// Fetch one channel import session by ID within a community, only when
+    /// `reader_pubkey` currently has fresh primary-DB read access to its target
+    /// channel (no membership cache staleness).
+    pub async fn get_channel_import_session_for_reader(
         &self,
         scope: Scope,
         job_id: Uuid,
+        reader_pubkey: &[u8],
     ) -> Result<Option<ChannelImportSession>> {
         let community_id = scope.community_key()?;
         let row = sqlx::query(
-            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
-                    source_channel_name, requester_pubkey, status, session_expires_at, \
-                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
-                    total_messages, imported_messages, imported_threads, \
-                    created_at, updated_at, completed_at \
-             FROM channel_import_jobs \
-             WHERE community_id = $1 AND id = $2",
+            "SELECT j.community_id, j.id, j.channel_id, j.source_namespace, j.source_channel_id, \
+                    j.source_channel_name, j.requester_pubkey, j.require_private_target, j.status, \
+                    j.session_expires_at, j.warm_until, j.writer_pinned_until, j.last_batch_seq, \
+                    j.last_batch_digest, j.total_messages, j.imported_messages, j.imported_threads, \
+                    j.created_at, j.updated_at, j.completed_at \
+             FROM channel_import_jobs j \
+             JOIN channels c \
+               ON c.community_id = j.community_id \
+              AND c.id = j.channel_id \
+             WHERE j.community_id = $1 \
+               AND j.id = $2 \
+               AND c.deleted_at IS NULL \
+               AND ( \
+                   c.visibility = 'open' \
+                   OR EXISTS ( \
+                       SELECT 1 FROM channel_members cm \
+                       WHERE cm.community_id = c.community_id \
+                         AND cm.channel_id = c.id \
+                         AND cm.pubkey = $3 \
+                         AND cm.removed_at IS NULL \
+                         AND cm.role::text <> 'writer' \
+                   ) \
+               )",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
+        .bind(reader_pubkey)
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_session).transpose()
     }
 
-    /// List recent channel import sessions for a community, newest first.
-    pub async fn list_channel_import_sessions(
+    /// List recent channel import sessions for a community that `reader_pubkey`
+    /// currently has fresh primary-DB read access to, newest first.
+    pub async fn list_channel_import_sessions_for_reader(
         &self,
         scope: Scope,
+        reader_pubkey: &[u8],
     ) -> Result<Vec<ChannelImportSession>> {
         let community_id = scope.community_key()?;
         let rows = sqlx::query(
-            "SELECT community_id, id, channel_id, source_namespace, source_channel_id, \
-                    source_channel_name, requester_pubkey, status, session_expires_at, \
-                    warm_until, writer_pinned_until, last_batch_seq, last_batch_digest, \
-                    total_messages, imported_messages, imported_threads, \
-                    created_at, updated_at, completed_at \
-             FROM channel_import_jobs \
-             WHERE community_id = $1 \
-             ORDER BY created_at DESC, id DESC LIMIT 500",
+            "SELECT j.community_id, j.id, j.channel_id, j.source_namespace, j.source_channel_id, \
+                    j.source_channel_name, j.requester_pubkey, j.require_private_target, j.status, \
+                    j.session_expires_at, j.warm_until, j.writer_pinned_until, j.last_batch_seq, \
+                    j.last_batch_digest, j.total_messages, j.imported_messages, j.imported_threads, \
+                    j.created_at, j.updated_at, j.completed_at \
+             FROM channel_import_jobs j \
+             JOIN channels c \
+               ON c.community_id = j.community_id \
+              AND c.id = j.channel_id \
+             WHERE j.community_id = $1 \
+               AND c.deleted_at IS NULL \
+               AND ( \
+                   c.visibility = 'open' \
+                   OR EXISTS ( \
+                       SELECT 1 FROM channel_members cm \
+                       WHERE cm.community_id = c.community_id \
+                         AND cm.channel_id = c.id \
+                         AND cm.pubkey = $2 \
+                         AND cm.removed_at IS NULL \
+                         AND cm.role::text <> 'writer' \
+                   ) \
+               ) \
+             ORDER BY j.created_at DESC, j.id DESC LIMIT 500",
         )
         .bind(community_id.as_uuid())
+        .bind(reader_pubkey)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_session).collect()

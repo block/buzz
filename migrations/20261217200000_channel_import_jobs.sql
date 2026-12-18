@@ -9,6 +9,7 @@ CREATE TABLE channel_import_jobs (
     source_channel_id TEXT NOT NULL CHECK (length(source_channel_id) BETWEEN 1 AND 128),
     source_channel_name TEXT NOT NULL CHECK (length(source_channel_name) BETWEEN 1 AND 256),
     requester_pubkey BYTEA NOT NULL CHECK (length(requester_pubkey) = 32),
+    require_private_target BOOLEAN NOT NULL DEFAULT false,
     status TEXT NOT NULL DEFAULT 'warming_up'
         CHECK (status IN ('warming_up', 'active', 'completed', 'aborted')),
     session_expires_at TIMESTAMPTZ,

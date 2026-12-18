@@ -11029,6 +11029,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                     source_channel_id: "C1".into(),
                     source_channel_name: "general".into(),
                     total_messages: 1,
+                    require_private_target: false,
                 },
             )
             .await
@@ -11094,6 +11095,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 source_channel_id: "C1".into(),
                 source_channel_name: "general".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
