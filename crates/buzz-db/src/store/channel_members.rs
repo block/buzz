@@ -2068,17 +2068,12 @@ pub async fn get_readable_named_only_channels(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    // scope-lint: manual: named_only_channels_sql() filters every arm on community_id = $1
-    let sql = named_only_channels_sql(!named.is_empty());
-    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let rows = sqlx::query(NAMED_ONLY_CHANNELS_SQL)
         .bind(community_id.as_uuid())
-        .bind(pubkey);
-    let query = if named.is_empty() {
-        query
-    } else {
-        query.bind(named)
-    };
-    let rows = query.fetch_all(&mut *connection).await?;
+        .bind(pubkey)
+        .bind(named)
+        .fetch_all(&mut *connection)
+        .await?;
 
     rows.into_iter()
         .map(|r| {
@@ -2092,29 +2087,11 @@ pub async fn get_readable_named_only_channels(
 }
 
 /// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
-/// `$2` the pubkey and, with `with_named`, `$3` the named channel ids.
-fn named_only_channels_sql(with_named: bool) -> String {
-    // scope-lint: manual: every channels and channel_members arm binds community_id = $1
-    let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
-    // Built only from constants.
-    let named_arm = if with_named {
-        "
-          UNION ALL
-          SELECT c.id, c.channel_type::text AS channel_type,
-                 EXISTS (
-                   SELECT 1 FROM channel_members cm
-                   WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
-                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                     AND cm.role::text <> 'writer'
-                 ) AS opt_in
-          FROM channels c
-          WHERE c.community_id = $1 AND c.id = ANY($3)
-            AND c.visibility = 'open' AND c.unlisted AND c.deleted_at IS NULL"
-    } else {
-        ""
-    };
-    format!(
-        r#"
+/// `$2` the pubkey and `$3` the named channel ids (possibly none, which leaves
+/// the third arm empty). The legacy-type predicate is spelled out as
+/// [`crate::store::channel::legacy_channel_type_sql`] gives it, so the partial
+/// indexes still match; `static_sql_pins` pins it.
+const NAMED_ONLY_CHANNELS_SQL: &str = r#"
         SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
         FROM (
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
@@ -2125,17 +2102,28 @@ fn named_only_channels_sql(with_named: bool) -> String {
               WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
                 AND cm.role::text <> 'writer'
             ))
-            AND c.deleted_at IS NULL AND NOT {legacy_types}
+            AND c.deleted_at IS NULL
+            AND NOT c.channel_type IN ('stream', 'forum', 'dm', 'workflow')
           UNION ALL
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
           FROM channels c
           WHERE c.community_id = $1 AND c.visibility = 'open' AND NOT c.unlisted
-            AND c.deleted_at IS NULL AND NOT {legacy_types}{named_arm}
+            AND c.deleted_at IS NULL
+            AND NOT c.channel_type IN ('stream', 'forum', 'dm', 'workflow')
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type,
+                 EXISTS (
+                   SELECT 1 FROM channel_members cm
+                   WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
+                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                     AND cm.role::text <> 'writer'
+                 ) AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.id = ANY($3)
+            AND c.visibility = 'open' AND c.unlisted AND c.deleted_at IS NULL
         ) arms
         GROUP BY arms.id, arms.channel_type
-        "#,
-    )
-}
+        "#;
 
 /// The type of channel `channel_id`, deleted or not, or `None` when no such
 /// channel exists. Membership notices carry it as their `t` tag (NIP-CL).
@@ -2158,6 +2146,12 @@ pub async fn channel_type_of(
     .await?)
 }
 
+/// The SQL of [`named_only_channels_among`]. Spells out
+/// [`crate::store::channel::legacy_channel_type_sql`] (`static_sql_pins`).
+const NAMED_ONLY_CHANNELS_AMONG_SQL: &str = "SELECT id, channel_type::text FROM channels \
+     WHERE community_id = $1 AND id = ANY($2) \
+       AND NOT channel_type IN ('stream', 'forum', 'dm', 'workflow')";
+
 /// The channels in `channel_ids` whose type is not a legacy type
 /// ([`buzz_core::channel::LEGACY_CHANNEL_TYPES`]), deleted or not, each with
 /// its type: system channels and any type added later. A filter reads them
@@ -2175,18 +2169,19 @@ pub async fn named_only_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
-    let sql = format!(
-        "SELECT id, channel_type::text FROM channels \
-         WHERE community_id = $1 AND id = ANY($2) AND NOT {}",
-        crate::store::channel::legacy_channel_type_sql("channel_type")
-    );
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_as(NAMED_ONLY_CHANNELS_AMONG_SQL)
         .bind(community_id.as_uuid())
         .bind(channel_ids)
         .fetch_all(&mut *connection)
         .await?)
 }
+
+/// The SQL of [`listed_channels_among`]. Spells out
+/// [`crate::store::channel::LISTED_CHANNEL_SQL`] (`static_sql_pins`).
+const LISTED_CHANNELS_AMONG_SQL: &str = "SELECT id FROM channels \
+     WHERE community_id = $1 AND id = ANY($2) \
+       AND visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
+       AND deleted_at IS NULL";
 
 /// The channels in `channel_ids` the channel directory lists
 /// ([`crate::store::channel::LISTED_CHANNEL_SQL`]). Push lets a non-member's
@@ -2204,12 +2199,7 @@ pub async fn listed_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
-    let sql = format!(
-        "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) AND {}",
-        crate::store::channel::LISTED_CHANNEL_SQL
-    );
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    Ok(sqlx::query_scalar(LISTED_CHANNELS_AMONG_SQL)
         .bind(community_id.as_uuid())
         .bind(channel_ids)
         .fetch_all(&mut *connection)
@@ -2425,6 +2415,37 @@ pub struct AccessibleChannel {
     pub is_member: bool,
 }
 
+/// The SQL of [`get_accessible_channels`]: `$1` community, `$2` pubkey, `$3` an
+/// optional visibility, `$4` whether only the pubkey's own channels count.
+///
+/// Unless `$4`, an unlisted open channel is listed to its members only. The
+/// legacy-type predicate spells out
+/// [`crate::store::channel::legacy_channel_type_sql`], so the partial indexes
+/// still match (`static_sql_pins`).
+const ACCESSIBLE_CHANNELS_SQL: &str = r#"
+        SELECT c.id, c.name, c.channel_type::text AS channel_type,
+               c.visibility::text AS visibility, c.description, c.canvas,
+               c.created_by, c.created_at, c.updated_at, c.archived_at, c.deleted_at,
+               c.nip29_group_id, c.topic_required, c.max_members,
+               c.topic, c.topic_set_by, c.topic_set_at,
+               c.purpose, c.purpose_set_by, c.purpose_set_at,
+               c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.auto_join,
+               c.admin_adds, c.mentionable, c.handle,
+               (cm.channel_id IS NOT NULL) AS is_member
+        FROM channels c
+        LEFT JOIN channel_members cm
+            ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
+               AND cm.role::text <> 'writer'
+        WHERE c.community_id = $1 AND c.deleted_at IS NULL
+          AND (CASE WHEN $4 THEN cm.channel_id IS NOT NULL
+                    ELSE (c.visibility = 'open' AND NOT c.unlisted) OR cm.channel_id IS NOT NULL END)
+          AND (c.channel_type != 'dm' OR cm.hidden_at IS NULL)
+          AND c.channel_type IN ('stream', 'forum', 'dm', 'workflow')
+          AND ($3::text IS NULL OR c.visibility::text = $3)
+        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name
+        LIMIT 1000
+    "#;
+
 /// Returns full channel records for all channels a user can access:
 /// listed open channels (visible to everyone) plus channels where the user is
 /// an active member. An unlisted open channel is returned only to its members.
@@ -2450,51 +2471,11 @@ pub async fn get_accessible_channels(
     // has an active membership (cm.channel_id IS NOT NULL). This is a strict
     // subset of the default result set and is pushed into SQL so the LIMIT 1000
     // applies to the filtered set, not the pre-filter set.
-    let membership_clause = if member_only == Some(true) {
-        "AND cm.channel_id IS NOT NULL"
-    } else {
-        // Unlisted open channels are listed to their members only.
-        "AND ((c.visibility = 'open' AND NOT c.unlisted) OR cm.channel_id IS NOT NULL)"
-    };
-
-    // scope-lint: manual: channels WHERE c.community_id = $1; cm joined on community_id
-    let base = format!(
-        r#"
-        SELECT c.id, c.name, c.channel_type::text AS channel_type,
-               c.visibility::text AS visibility, c.description, c.canvas,
-               c.created_by, c.created_at, c.updated_at, c.archived_at, c.deleted_at,
-               c.nip29_group_id, c.topic_required, c.max_members,
-               c.topic, c.topic_set_by, c.topic_set_at,
-               c.purpose, c.purpose_set_by, c.purpose_set_at,
-               c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.auto_join,
-               c.admin_adds, c.mentionable, c.handle,
-               (cm.channel_id IS NOT NULL) AS is_member
-        FROM channels c
-        LEFT JOIN channel_members cm
-            ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
-               AND cm.role::text <> 'writer'
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          {membership_clause}
-          AND (c.channel_type != 'dm' OR cm.hidden_at IS NULL)
-          AND {legacy_types}
-    "#,
-        legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
-    );
-
-    let sql = if visibility_filter.is_some() {
-        format!("{base}  AND c.visibility::text = $3\n        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000")
-    } else {
-        format!("{base}        ORDER BY array_position(ARRAY['stream','forum','dm']::text[], c.channel_type::text), c.name\n        LIMIT 1000")
-    };
-
-    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query(ACCESSIBLE_CHANNELS_SQL)
         .bind(community_id.as_uuid())
-        .bind(pubkey);
-    let query = if let Some(vis) = visibility_filter {
-        query.bind(vis)
-    } else {
-        query
-    };
+        .bind(pubkey)
+        .bind(visibility_filter)
+        .bind(member_only == Some(true));
 
     let rows = query.fetch_all(&mut *connection).await?;
     rows.into_iter()
@@ -3410,6 +3391,37 @@ impl Db {
     pub async fn get_member_role(&self, scope: Scope, pubkey: &[u8]) -> Result<Option<String>> {
         let (community_id, channel_id) = scope.channel_key()?;
         get_member_role(&self.pool, community_id, channel_id, pubkey).await
+    }
+}
+
+/// The statements above spell `legacy_channel_type_sql` and `LISTED_CHANNEL_SQL`
+/// out, as static text the scope lint reads; the partial indexes match only
+/// those exact predicates. These tests fail when a spelling drifts from its
+/// owner.
+#[cfg(test)]
+mod static_sql_pins {
+    use super::*;
+    use crate::store::channel::{legacy_channel_type_sql, LISTED_CHANNEL_SQL};
+
+    fn flat(sql: &str) -> String {
+        sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn legacy_type_predicate_is_spelled_as_its_owner_gives_it() {
+        let not_legacy = format!("NOT {}", legacy_channel_type_sql("c.channel_type"));
+        assert_eq!(
+            flat(NAMED_ONLY_CHANNELS_SQL).matches(&not_legacy).count(),
+            2
+        );
+        assert!(flat(NAMED_ONLY_CHANNELS_AMONG_SQL)
+            .contains(&format!("NOT {}", legacy_channel_type_sql("channel_type"))));
+        assert!(flat(ACCESSIBLE_CHANNELS_SQL).contains(&legacy_channel_type_sql("c.channel_type")));
+    }
+
+    #[test]
+    fn listed_predicate_is_spelled_as_its_owner_gives_it() {
+        assert!(flat(LISTED_CHANNELS_AMONG_SQL).contains(&flat(LISTED_CHANNEL_SQL)));
     }
 }
 

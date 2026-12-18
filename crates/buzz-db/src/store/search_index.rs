@@ -81,10 +81,6 @@ pub struct GenerationNames {
     pub write_alias: String,
 }
 
-const COLUMNS: &str = "generation, index_name, write_alias, mapping_version, state, \
-     (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
-     (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms";
-
 fn parse(row: &sqlx::postgres::PgRow) -> Result<IndexGeneration> {
     let created_age_ms: Option<i64> = row.try_get("created_age_ms")?;
     let promoted_age_ms: Option<i64> = row.try_get("promoted_age_ms")?;
@@ -103,57 +99,65 @@ fn parse(row: &sqlx::postgres::PgRow) -> Result<IndexGeneration> {
 
 /// The generation searches read, if one is recorded.
 pub async fn active<'e>(executor: impl PgExecutor<'e>) -> Result<Option<IndexGeneration>> {
-    // scope-lint: manual: search_index_generations is not a tenant table; one global registry
-    let sql = format!("SELECT {COLUMNS} FROM search_index_generations WHERE state = 'active'");
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_optional(executor)
-        .await?
-        .as_ref()
-        .map(parse)
-        .transpose()
+    sqlx::query(
+        "SELECT generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms \
+         FROM search_index_generations WHERE state = 'active'",
+    )
+    .fetch_optional(executor)
+    .await?
+    .as_ref()
+    .map(parse)
+    .transpose()
 }
 
 /// Every generation the indexer writes (`active` and `building`), oldest first.
 pub async fn writable<'e>(executor: impl PgExecutor<'e>) -> Result<Vec<IndexGeneration>> {
-    let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
-        "SELECT {COLUMNS} FROM search_index_generations \
-         WHERE state IN ('active', 'building') ORDER BY generation"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_all(executor)
-        .await?
-        .iter()
-        .map(parse)
-        .collect()
+    sqlx::query(
+        "SELECT generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms \
+         FROM search_index_generations \
+         WHERE state IN ('active', 'building') ORDER BY generation",
+    )
+    .fetch_all(executor)
+    .await?
+    .iter()
+    .map(parse)
+    .collect()
 }
 
 /// Every generation whose index may still exist (all but `retired`), oldest
 /// first. Community deletion purges each.
 pub async fn live(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
-    let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
-        "SELECT {COLUMNS} FROM search_index_generations \
-         WHERE state <> 'retired' ORDER BY generation"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .map(parse)
-        .collect()
+    sqlx::query(
+        "SELECT generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms \
+         FROM search_index_generations \
+         WHERE state <> 'retired' ORDER BY generation",
+    )
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(parse)
+    .collect()
 }
 
 /// Every recorded generation, oldest first.
 pub async fn all(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
-    // scope-lint: manual: search_index_generations is not a tenant table; one global registry
-    let sql = format!("SELECT {COLUMNS} FROM search_index_generations ORDER BY generation");
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .map(parse)
-        .collect()
+    sqlx::query(
+        "SELECT generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms \
+         FROM search_index_generations ORDER BY generation",
+    )
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(parse)
+    .collect()
 }
 
 /// Record the first generation as active, unless one is recorded already,
@@ -301,13 +305,13 @@ pub async fn start(
         .fetch_one(&mut *tx)
         .await?;
     let names = names(next);
-    let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
+    let row = sqlx::query(
         "INSERT INTO search_index_generations \
              (generation, index_name, write_alias, mapping_version, state) \
-         VALUES ($1, $2, $3, $4, 'building') RETURNING {COLUMNS}"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+         VALUES ($1, $2, $3, $4, 'building') RETURNING generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms",
+    )
         .bind(next)
         .bind(&names.index_name)
         .bind(&names.write_alias)
@@ -403,13 +407,13 @@ pub async fn promote(
         .bind(old_active)
         .execute(&mut *tx)
         .await?;
-    let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
+    let row = sqlx::query(
         "UPDATE search_index_generations \
          SET state = 'active', promoted_at = now() \
-         WHERE generation = $1 RETURNING {COLUMNS}"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+         WHERE generation = $1 RETURNING generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms",
+    )
         .bind(building)
         .fetch_one(&mut *tx)
         .await?;
@@ -476,13 +480,13 @@ pub async fn replace(
         .execute(&mut *tx)
         .await?;
     let names = names(next);
-    let sql = format!(
-        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
+    let row = sqlx::query(
         "INSERT INTO search_index_generations \
              (generation, index_name, write_alias, mapping_version, state) \
-         VALUES ($1, $2, $3, $4, 'active') RETURNING {COLUMNS}"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+         VALUES ($1, $2, $3, $4, 'active') RETURNING generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms",
+    )
         .bind(next)
         .bind(&names.index_name)
         .bind(&names.write_alias)
@@ -496,15 +500,18 @@ pub async fn replace(
 
 /// A recorded generation by number.
 pub async fn get(pool: &PgPool, generation: i64) -> Result<Option<IndexGeneration>> {
-    // scope-lint: manual: search_index_generations is not a tenant table; one global registry
-    let sql = format!("SELECT {COLUMNS} FROM search_index_generations WHERE generation = $1");
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(generation)
-        .fetch_optional(pool)
-        .await?
-        .as_ref()
-        .map(parse)
-        .transpose()
+    sqlx::query(
+        "SELECT generation, index_name, write_alias, mapping_version, state, \
+         (EXTRACT(EPOCH FROM now() - index_created_at) * 1000)::bigint AS created_age_ms, \
+         (EXTRACT(EPOCH FROM now() - promoted_at) * 1000)::bigint AS promoted_age_ms \
+         FROM search_index_generations WHERE generation = $1",
+    )
+    .bind(generation)
+    .fetch_optional(pool)
+    .await?
+    .as_ref()
+    .map(parse)
+    .transpose()
 }
 
 /// Mark `retiring` generation `generation` retired. Call only once the

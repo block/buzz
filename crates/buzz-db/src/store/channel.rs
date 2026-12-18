@@ -619,6 +619,11 @@ pub const GROUP_SETTINGS_ONLY: &str = "handle and mentionable are only available
 
 /// SQL that is true for a channel the channel directory lists: the predicate
 /// of [`LISTED_NAME_INDEX`]. An archived channel is still listed.
+///
+/// Statements that must match the partial index spell this text out as a
+/// literal (the scope lint reads only literals); `static_sql_pins` tests keep
+/// each copy equal to this owner.
+#[cfg(test)]
 pub(crate) const LISTED_CHANNEL_SQL: &str =
     "visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
      AND deleted_at IS NULL";
@@ -1565,7 +1570,7 @@ impl ChannelSettingsWriter<'_> {
         self.archived
     }
 
-    /// Whether the channel was listed ([`LISTED_CHANNEL_SQL`]) when the lock
+    /// Whether the channel was listed (`LISTED_CHANNEL_SQL`) when the lock
     /// was taken. The row lock keeps this current until the transaction ends.
     pub(crate) fn listed(&self) -> bool {
         self.listed
@@ -1652,13 +1657,21 @@ async fn lock_channel_for_delete(
     lock_channel_row(tx, channel_id, true, TtlLock::Shared).await
 }
 
+/// The settings writer's read of the channel row it locks. Its third column
+/// spells out [`LISTED_CHANNEL_SQL`] (`static_sql_pins`
+/// pins it), so the statement is static text the scope lint reads.
+const LOCK_CHANNEL_ROW_SQL: &str = "SELECT visibility::text, archived_at IS NOT NULL, \
+     (visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
+      AND deleted_at IS NULL), admin_adds, name, channel_type::text, handle \
+     FROM channels \
+     WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE";
+
 async fn lock_channel_row(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     admission: bool,
     ttl: TtlLock,
 ) -> Result<ChannelSettingsWriter<'_>> {
-    // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {} is a column predicate
     let community_id = tx.community();
     if admission {
         crate::channel_members::acquire_channel_membership_lock(
@@ -1682,17 +1695,12 @@ async fn lock_channel_row(
         String,
         String,
         Option<String>,
-    ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
-             name, channel_type::text, handle \
-             FROM channels \
-             WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
-    )))
-    .bind(community_id.as_uuid())
-    .bind(channel_id)
-    .fetch_optional(tx.conn())
-    .await?
-    .ok_or(DbError::ChannelNotFound(channel_id))?;
+    ) = sqlx::query_as(LOCK_CHANNEL_ROW_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?
+        .ok_or(DbError::ChannelNotFound(channel_id))?;
     Ok(ChannelSettingsWriter {
         tx,
         channel_id,
@@ -2026,7 +2034,7 @@ pub struct ChannelMetadataEdit {
     pub archived: Option<bool>,
     /// Set for a relay operator's name-only rename, whatever the operator's
     /// channel role. It may rename an archived listed channel
-    /// ([`LISTED_CHANNEL_SQL`]), which stays archived. Checked under the row
+    /// (`LISTED_CHANNEL_SQL`), which stays archived. Checked under the row
     /// lock.
     pub operator_rename: bool,
     /// Set when the actor is the channel's owner or admin. An operator rename
@@ -4647,5 +4655,16 @@ mod scope_tests {
                 .await
                 .map(drop),
         );
+    }
+}
+
+#[cfg(test)]
+mod static_sql_pins {
+    use super::*;
+
+    #[test]
+    fn listed_predicate_is_spelled_as_its_owner_gives_it() {
+        let flat = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat(LOCK_CHANNEL_ROW_SQL).contains(&flat(LISTED_CHANNEL_SQL)));
     }
 }
