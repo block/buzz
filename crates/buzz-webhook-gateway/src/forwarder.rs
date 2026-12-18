@@ -25,7 +25,7 @@
 //! ```
 mod event;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use event::{
     build_message_event, message_event_id, message_tag, relay_url, CHANNEL_MESSAGE_KIND,
