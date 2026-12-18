@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::access::AccessSlot;
-use crate::api::operator::{community_policy, membership_policy, TransferIntent};
+use crate::api::operator::{community_policy, membership_policy, nip_fi_allowlist, TransferIntent};
 use crate::state::AppState;
 
 type Error = (StatusCode, Json<Value>);
@@ -89,6 +89,7 @@ pub(crate) enum Action {
     CommunityUnarchive,
     DeletionIntake,
     NipFiPolicy,
+    NipFiAllowlist,
     MembershipPolicy,
     CommunityTransfer,
     InviteMint,
@@ -116,6 +117,7 @@ impl Action {
             | BackfillStart
             | ProvisionOwnerRotation
             | NipFiPolicy
+            | NipFiAllowlist
             | MembershipPolicy
             | CommunityTransfer
             | ServiceOperatorGrant
@@ -186,6 +188,7 @@ enum Kind {
     SignerMode,
     BackfillStart,
     NipFiPolicy,
+    NipFiAllowlist,
     MembershipPolicy,
     CommunityTransfer,
     CommunityDeletionApprove,
@@ -194,7 +197,7 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 12] = [
+    const ALL: [Kind; 13] = [
         Kind::OperatorUpsert,
         Kind::OperatorRemove,
         Kind::ServiceOperatorGrant,
@@ -202,6 +205,7 @@ impl Kind {
         Kind::SignerMode,
         Kind::BackfillStart,
         Kind::NipFiPolicy,
+        Kind::NipFiAllowlist,
         Kind::MembershipPolicy,
         Kind::CommunityTransfer,
         Kind::CommunityDeletionApprove,
@@ -218,6 +222,7 @@ impl Kind {
             Kind::SignerMode => "signer_mode",
             Kind::BackfillStart => "backfill_start",
             Kind::NipFiPolicy => "nip_fi_policy",
+            Kind::NipFiAllowlist => "nip_fi_allowlist",
             Kind::MembershipPolicy => "membership_policy",
             Kind::CommunityTransfer => "community_transfer",
             Kind::CommunityDeletionApprove => "community_deletion_approve",
@@ -240,6 +245,7 @@ impl Kind {
             Kind::SignerMode => Action::SignerMode,
             Kind::BackfillStart => Action::BackfillStart,
             Kind::NipFiPolicy => Action::NipFiPolicy,
+            Kind::NipFiAllowlist => Action::NipFiAllowlist,
             Kind::MembershipPolicy => Action::MembershipPolicy,
             Kind::CommunityTransfer => Action::CommunityTransfer,
             Kind::CommunityDeletionApprove => Action::CommunityDeletionApprove,
@@ -660,6 +666,9 @@ async fn validate_intent(
         Kind::NipFiPolicy => community_policy::command_target(intent)
             .map(|(id, _)| Some(id))
             .ok_or_else(|| invalid("intent must be a nip-fi-policy request body")),
+        Kind::NipFiAllowlist => nip_fi_allowlist::command_target(intent)
+            .map(|(id, _)| Some(id))
+            .ok_or_else(|| invalid("intent must be a nip-fi-allowlist request body")),
         Kind::MembershipPolicy => membership_policy::command_target(intent)
             .map(Some)
             .ok_or_else(|| invalid("intent must be a membership-policy request body")),
@@ -781,6 +790,16 @@ async fn execute(
             effects = Some(json!({ "effect": EFFECT_INVALIDATE_POLICY }));
             receipt
         }
+        Kind::NipFiAllowlist => {
+            let (receipt, switch) =
+                nip_fi_allowlist::execute_command(state, &mut completion, &intent).await?;
+            effects = Some(json!({
+                "effect": EFFECT_ALLOWLIST,
+                "enabled": switch.enabled,
+                "retired": switch.retired.map(|r| json!({ "issuer": r.issuer, "through": r.through })),
+            }));
+            receipt
+        }
         Kind::MembershipPolicy => {
             let (receipt, changed) =
                 membership_policy::execute_command(state, &mut completion, &intent).await?;
@@ -847,6 +866,8 @@ const EFFECT_INVALIDATE_POLICY: &str = "invalidate_policy_cache";
 /// Drop the cached policy when `changed`, and while the community is still
 /// members-only, this pod's live non-member sockets.
 const EFFECT_MEMBERSHIP: &str = "membership_policy";
+/// Trace the allowlist switch and close a retired issuer's sockets.
+const EFFECT_ALLOWLIST: &str = "nip_fi_allowlist";
 /// Publish the renamed channel's discovery events.
 const EFFECT_PUBLISH_DISCOVERY: &str = "publish_discovery";
 
@@ -872,6 +893,23 @@ async fn run_pending_effects(
         Some(EFFECT_MEMBERSHIP) => {
             let changed = effects["changed"].as_bool().unwrap_or(true);
             membership_policy::after_commit(state, receipt, changed, replay).await?;
+            true
+        }
+        Some(EFFECT_ALLOWLIST) => {
+            let Some((_, host)) = nip_fi_allowlist::command_target(&command.intent) else {
+                return Err(internal());
+            };
+            let retired = effects["retired"].as_object().and_then(|r| {
+                Some(buzz_db::nip_fi_virtual::RetiredIssuer {
+                    issuer: r.get("issuer")?.as_str()?.to_owned(),
+                    through: r.get("through")?.as_i64()?,
+                })
+            });
+            let switch = buzz_db::nip_fi_virtual::AllowlistSwitch {
+                enabled: effects["enabled"].as_bool().ok_or_else(internal)?,
+                retired,
+            };
+            nip_fi_allowlist::after_commit(state, &host, &switch);
             true
         }
         Some(EFFECT_PUBLISH_DISCOVERY) => rename::after_commit(state, receipt).await,

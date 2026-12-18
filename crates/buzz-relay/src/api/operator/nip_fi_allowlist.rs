@@ -89,26 +89,83 @@ pub async fn set_community_nip_fi_allowlist(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, Error> {
     authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body)).await?;
+    crate::api::commands::require_single(&state, crate::api::commands::Action::NipFiAllowlist)
+        .await?;
     let change: Change = serde_json::from_slice(&body).map_err(|_| invalid())?;
     let scope = target_scope(change.community_id, &change.expected_host)?;
     let result = state
         .db
         .set_nip_fi_allowlist_enabled(scope, &change.expected_host, change.enabled)
         .await;
-    if let Ok(stored) = &result {
-        crate::conformance::nip_fi::switch(
-            state.fi_tracer.as_ref(),
+    if let Ok(Some(switch)) = &result {
+        after_commit(&state, &change.expected_host, switch);
+    } else if let Ok(None) = &result {
+        trace_switch(&state, &change, false);
+    }
+    respond(change, result)
+}
+
+/// The `nip_fi_allowlist` command: the route's body as `intent`, applied on
+/// `completion`'s transaction. Its effects run in [`after_commit`].
+pub(crate) async fn execute_command(
+    state: &AppState,
+    completion: &mut buzz_db::operator_commands::CommandCompletion,
+    intent: &Value,
+) -> Result<(Value, buzz_db::nip_fi_virtual::AllowlistSwitch), Error> {
+    let change: Change = serde_json::from_value(intent.clone()).map_err(|_| invalid())?;
+    let scope = target_scope(change.community_id, &change.expected_host)?;
+    let result = state
+        .db
+        .set_nip_fi_allowlist_enabled_in_transaction(
+            &mut completion.tx,
+            scope,
             &change.expected_host,
             change.enabled,
-            stored.is_some(),
-        );
+        )
+        .await;
+    let switch = match result {
+        Ok(Some(switch)) => switch,
+        other => return Err(respond(change, other).expect_err("only a stored switch succeeds")),
+    };
+    let receipt = respond(change, Ok(Some(switch.clone())))?.0;
+    Ok((receipt, switch))
+}
+
+/// The `nip_fi_allowlist` command's community and host, from its intent.
+pub(crate) fn command_target(intent: &Value) -> Option<(Uuid, String)> {
+    serde_json::from_value::<Change>(intent.clone())
+        .ok()
+        .map(|change| (change.community_id, change.expected_host))
+}
+
+/// After a switch commits: trace it and close the retired issuer's sockets.
+/// Harmless to repeat.
+pub(crate) fn after_commit(
+    state: &Arc<AppState>,
+    host: &str,
+    switch: &buzz_db::nip_fi_virtual::AllowlistSwitch,
+) {
+    crate::conformance::nip_fi::switch(state.fi_tracer.as_ref(), host, switch.enabled, true);
+    if let Some(retired) = &switch.retired {
+        crate::nip_fi_virtual_trust::revoke_virtual_issuer(state, retired);
     }
-    if let Ok(Some(buzz_db::nip_fi_virtual::AllowlistSwitch {
-        retired: Some(retired),
-        ..
-    })) = &result
-    {
-        crate::nip_fi_virtual_trust::revoke_virtual_issuer(&state, retired);
+}
+
+fn trace_switch(state: &AppState, change: &Change, committed: bool) {
+    crate::conformance::nip_fi::switch(
+        state.fi_tracer.as_ref(),
+        &change.expected_host,
+        change.enabled,
+        committed,
+    );
+}
+
+fn respond(
+    change: Change,
+    result: Result<Option<buzz_db::nip_fi_virtual::AllowlistSwitch>, buzz_db::DbError>,
+) -> Result<Json<Value>, Error> {
+    if let Err(buzz_db::DbError::DualControlRequired) = &result {
+        return Err(crate::api::commands::dual_control_required());
     }
     response(
         Target {

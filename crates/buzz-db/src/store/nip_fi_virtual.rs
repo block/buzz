@@ -52,6 +52,7 @@ pub struct RetiredIssuer {
 }
 
 /// The committed operator switch and the grants it retired.
+#[derive(Clone, Debug)]
 pub struct AllowlistSwitch {
     /// The new value of the switch.
     pub enabled: bool,
@@ -361,14 +362,33 @@ impl Db {
         expected_host: &str,
         enabled: bool,
     ) -> Result<Option<AllowlistSwitch>> {
+        scope.home_key()?;
+        let connection = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        let mut tx = sqlx::Transaction::begin(connection, None).await?;
+        crate::store::operator_commands::require_single_signer(&mut tx).await?;
+        let switch = self
+            .set_nip_fi_allowlist_enabled_in_transaction(&mut tx, scope, expected_host, enabled)
+            .await?;
+        if switch.is_some() {
+            tx.commit().await?;
+        }
+        Ok(switch)
+    }
+
+    /// [`Self::set_nip_fi_allowlist_enabled`] on `tx`, which the caller
+    /// commits (with an operator command's receipt).
+    pub async fn set_nip_fi_allowlist_enabled_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        scope: Scope,
+        expected_host: &str,
+        enabled: bool,
+    ) -> Result<Option<AllowlistSwitch>> {
         let community = scope.home_key()?;
         let community_id = *community.as_uuid();
-        let mut tx = begin_community_write_transaction(
-            &self.pool,
-            community,
-            WriterOperation::Authorization,
-        )
-        .await?;
+        crate::deletion::DeletionStore::new(self.pool.clone())
+            .guard_transaction(tx, community)
+            .await?;
         let Some(row) = sqlx::query(
             "SELECT nip_fi_allowlist_enabled FROM communities
              WHERE id = $1 AND host = $2
@@ -377,7 +397,7 @@ impl Db {
         )
         .bind(community_id)
         .bind(expected_host)
-        .fetch_optional(tx.conn())
+        .fetch_optional(&mut **tx)
         .await?
         else {
             return Ok(None);
@@ -391,14 +411,14 @@ impl Db {
         }
         let mut retired = None;
         let generation = if enabled {
-            Some(next_generation(tx.conn()).await?)
+            Some(next_generation(&mut **tx).await?)
         } else {
             let generations: Vec<i64> = sqlx::query_scalar(
                 "SELECT generation FROM nip_fi_virtual_grants
                  WHERE community_id = $1 AND generation IS NOT NULL FOR UPDATE",
             )
             .bind(community_id)
-            .fetch_all(tx.conn())
+            .fetch_all(&mut **tx)
             .await?;
             retired = generations.into_iter().max().map(|through| RetiredIssuer {
                 issuer: issuer_for_host(expected_host),
@@ -410,7 +430,7 @@ impl Db {
         sqlx::query("UPDATE nip_fi_virtual_grants SET generation = $2 WHERE community_id = $1")
             .bind(community_id)
             .bind(generation)
-            .execute(tx.conn())
+            .execute(&mut **tx)
             .await?;
         let updated = sqlx::query(
             "UPDATE communities SET nip_fi_allowlist_enabled = $2
@@ -420,12 +440,11 @@ impl Db {
         .bind(community_id)
         .bind(enabled)
         .bind(expected_host)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await?;
         if updated.rows_affected() != 1 {
             return Ok(None);
         }
-        tx.commit().await?;
         Ok(Some(AllowlistSwitch { enabled, retired }))
     }
 

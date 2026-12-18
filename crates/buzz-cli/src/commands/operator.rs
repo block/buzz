@@ -170,6 +170,15 @@ enum ProposeKind {
         #[arg(long)]
         request: PathBuf,
     },
+    /// Turn a community's NIP-FI Nostr issuer allowlist on or off.
+    NipFiAllowlist {
+        #[arg(value_enum)]
+        action: Toggle,
+        #[arg(long)]
+        community_id: Uuid,
+        #[arg(long)]
+        host: String,
+    },
     /// Open or close a community to non-members.
     MembershipPolicy {
         #[arg(value_enum)]
@@ -439,6 +448,22 @@ fn intent(kind: &ProposeKind) -> Result<(&'static str, Value), CliError> {
             "nip_fi_policy",
             nip_fi_request(&read_request(request)?, *action)?,
         ),
+        ProposeKind::NipFiAllowlist {
+            action,
+            community_id,
+            host,
+        } => {
+            ensure(!community_id.is_nil(), "--community-id must not be nil")?;
+            canonical_host(host)?;
+            (
+                "nip_fi_allowlist",
+                json!({
+                    "community_id": community_id,
+                    "expected_host": host,
+                    "enabled": *action == Toggle::Enable,
+                }),
+            )
+        }
         ProposeKind::MembershipPolicy {
             action,
             community_id,
