@@ -546,7 +546,9 @@ While group mentions are on, a message (kind:9 and kind:40002), an edit
 channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
 a mentionable, unarchived group of the same community by its id in
 canonical lowercase hyphenated form; like a `p` mention, this does not
-depend on a channel-scoped token's channels. Anything else is refused
+depend on a channel-scoped token's channels. A DM is a channel here, as it is
+for `p`: a group mention there reaches only those of the group's members who
+are in that DM. Anything else is refused
 before the event is stored with
 `invalid: g tag must name a mentionable group in this community`, the same
 reason whether the group is missing, private, archived, not mentionable
