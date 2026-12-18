@@ -152,7 +152,10 @@ store work (`BUZZ_WEBHOOK_INTAKE_CONCURRENCY`, default 32, maximum 1024), taken
 once the body is read so a slow upload holds no slot, and a whole-request deadline
 (`BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS`, default 10000, range 1000–120000).
 Saturation and deadline expiry return HTTP 503 so senders can retry. Confirm
-sender retry budgets before deployment.
+sender retry budgets before deployment. Verified delivery attempts share a
+fixed one-minute quota per integration across gateway replicas
+(`BUZZ_WEBHOOK_RATE_LIMIT_PER_MIN`, default 600); duplicate attempts count.
+Configure the same quota on every replica.
 
 ## Run it locally
 

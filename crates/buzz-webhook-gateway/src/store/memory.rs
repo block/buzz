@@ -77,6 +77,7 @@ struct MemoryState {
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
     operations: HashMap<Uuid, AppliedOperation>,
     deliveries: HashMap<(Uuid, String), StoredDelivery>,
+    quotas: HashMap<Uuid, (i64, u32)>,
     messages: HashMap<MessageKey, StoredMessage>,
 }
 
@@ -218,6 +219,7 @@ impl Store for MemoryStore {
             return Ok(false);
         }
         s.integrations.remove(&id);
+        s.quotas.remove(&id);
         s.secrets.remove(&id);
         s.owners.remove(&id);
         s.bindings.retain(|_, bound| *bound != id);
@@ -336,7 +338,11 @@ impl Store for MemoryStore {
         Ok(ApplyOutcome::Applied(applied))
     }
 
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         if !s.integrations.contains_key(&delivery.integration_id) {
             return Ok(InsertOutcome::MissingIntegration);
@@ -353,6 +359,18 @@ impl Store for MemoryStore {
         if !valid_secret {
             return Ok(InsertOutcome::InvalidSecret);
         }
+        let minute = now.timestamp().div_euclid(60);
+        let quota = s
+            .quotas
+            .entry(delivery.integration_id)
+            .or_insert((minute, 0));
+        if quota.0 != minute {
+            *quota = (minute, 0);
+        }
+        if quota.1 >= per_minute {
+            return Ok(InsertOutcome::RateLimited);
+        }
+        quota.1 += 1;
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {
             return Ok(InsertOutcome::Duplicate);
