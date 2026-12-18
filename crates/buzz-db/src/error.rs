@@ -198,6 +198,11 @@ pub enum DbError {
     /// whose lease has expired or been reclaimed by another worker.
     #[error("channel import lease lost")]
     ChannelImportLeaseLost,
+
+    /// A channel import request or job is fenced by a durable NIP-FI disconnect
+    /// record for its requester or delegated owner.
+    #[error("channel import requester disconnected")]
+    ChannelImportDisconnected,
 }
 
 impl DbError {
@@ -486,6 +491,7 @@ impl DatastoreSpanError for DbError {
             E::CreatedAtFloorRejected => "created_at_floor_rejected",
             E::LastOperator => "last_operator",
             E::ChannelImportLeaseLost => "channel_import_lease_lost",
+            E::ChannelImportDisconnected => "channel_import_disconnected",
         }
     }
 
@@ -509,6 +515,7 @@ impl DbError {
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
             E::ChannelImportLeaseLost => "channel_import_lease_lost",
+            E::ChannelImportDisconnected => "channel_import_disconnected",
             _ => "other",
         };
         kind.to_owned()

@@ -17,7 +17,8 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::event::{extract_d_tag, extract_not_before, ThreadMetadataParams};
-use crate::{CommunityTx, Db, DbError, Result, Scope, WriteScope};
+use crate::store::scheduled_send::{self, NipFiAdmissionTime};
+use crate::{CommunityTx, Db, DbError, NipFiDisconnectMode, Result, Scope, WriteScope};
 
 /// Minimum seconds a running import job must be visible before writing rows
 /// older than [`crate::replica_fence::CREATED_AT_FLOOR_SECS`]. Strictly
@@ -143,6 +144,40 @@ impl ChannelImportStatus {
     }
 }
 
+/// Durable NIP-FI deferred-action provenance persisted on a channel import job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelImportNipFi {
+    /// Issuer (`iss`) that admitted the enqueue request.
+    pub issuer: String,
+    /// Verified delegated owner pubkey (32 bytes), if any.
+    pub owner: Option<[u8; 32]>,
+    /// Verified assertion `iat` (seconds since epoch).
+    pub iat_secs: i64,
+    /// Verified assertion `iat` sub-second nanoseconds (`0..1_000_000_000`).
+    pub iat_nanos: i32,
+    /// Storage-clock admission timestamp (seconds since epoch).
+    pub admitted_at_secs: i64,
+    /// Storage-clock admission sub-second nanoseconds (`0..1_000_000_000`).
+    pub admitted_at_nanos: i32,
+}
+
+/// NIP-FI admission input passed when enqueueing a channel import job.
+#[derive(Debug, Clone)]
+pub struct EnqueueChannelImportNipFi {
+    /// Issuer (`iss`) that admitted the enqueue request.
+    pub issuer: String,
+    /// Verified delegated owner pubkey (32 bytes), if any.
+    pub owner: Option<[u8; 32]>,
+    /// Verified assertion `iat` (seconds since epoch).
+    pub iat_secs: i64,
+    /// Verified assertion `iat` sub-second nanoseconds (`0..1_000_000_000`).
+    pub iat_nanos: i32,
+    /// Admission instant (projected to storage clock inside the enqueue transaction).
+    pub admission: NipFiAdmissionTime,
+    /// Disconnect mode namespaces enforced by this pod.
+    pub disconnect_modes: Vec<NipFiDisconnectMode>,
+}
+
 /// Durable row in `channel_import_jobs`.
 #[derive(Debug, Clone)]
 pub struct ChannelImportJob {
@@ -158,7 +193,7 @@ pub struct ChannelImportJob {
     pub source_channel_name: String,
     /// Whether this job targets an existing channel or creates a new one.
     pub target_mode: ImportTargetMode,
-    /// Target Buzz channel UUID (`Some` for existing targets, or once created for new targets).
+    /// Target Buzz channel UUID (`Some` for existing targets, or once reserved/created for new targets).
     pub target_channel_id: Option<Uuid>,
     /// Target Buzz channel name.
     pub target_channel_name: String,
@@ -172,6 +207,11 @@ pub struct ChannelImportJob {
     pub lease_token: Option<Uuid>,
     /// Timestamp when the active worker lease expires and another worker may reclaim the job.
     pub lease_expires_at: Option<DateTime<Utc>>,
+    /// Frozen source-user -> Buzz pubkey attribution map captured before the first batch,
+    /// ensuring deterministic event IDs across lease recovery retries.
+    pub attribution_map: Option<serde_json::Value>,
+    /// NIP-FI deferred-action provenance recorded when the enqueue request carried a NIP-FI assertion.
+    pub nip_fi: Option<ChannelImportNipFi>,
     /// Earliest DB timestamp at which backdated writes are permitted.
     pub warm_until: Option<DateTime<Utc>>,
     /// Timestamp until which covered replica reads for `target_channel_id` stay on the writer.
@@ -213,6 +253,8 @@ pub struct EnqueueChannelImportParams {
     pub requester_pubkey: Vec<u8>,
     /// Expected message count from the archive manifest.
     pub total_messages: i32,
+    /// Optional NIP-FI deferred-action admission context for disconnect fencing.
+    pub nip_fi: Option<EnqueueChannelImportNipFi>,
 }
 
 /// Owned thread-ancestry fields for one imported message in a batch.
@@ -246,6 +288,44 @@ fn row_to_job(row: &sqlx::postgres::PgRow) -> Result<ChannelImportJob> {
     let source_type: String = row.try_get("source_type")?;
     let target_mode: String = row.try_get("target_mode")?;
     let status: String = row.try_get("status")?;
+    let nip_fi_issuer: Option<String> = row.try_get("nip_fi_issuer")?;
+    let nip_fi = match nip_fi_issuer {
+        Some(issuer) => {
+            let owner_vec: Option<Vec<u8>> = row.try_get("nip_fi_owner")?;
+            let owner = match owner_vec {
+                Some(bytes) => {
+                    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                        DbError::InvalidData("nip_fi_owner must be 32 bytes".into())
+                    })?;
+                    Some(arr)
+                }
+                None => None,
+            };
+            let iat_secs: i64 = row
+                .try_get::<Option<i64>, _>("nip_fi_iat_secs")?
+                .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_secs".into()))?;
+            let iat_nanos: i32 = row
+                .try_get::<Option<i32>, _>("nip_fi_iat_nanos")?
+                .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_nanos".into()))?;
+            let admitted_at_secs: i64 = row
+                .try_get::<Option<i64>, _>("nip_fi_admitted_at_secs")?
+                .ok_or_else(|| {
+                DbError::InvalidData("missing nip_fi_admitted_at_secs".into())
+            })?;
+            let admitted_at_nanos: i32 = row
+                .try_get::<Option<i32>, _>("nip_fi_admitted_at_nanos")?
+                .ok_or_else(|| DbError::InvalidData("missing nip_fi_admitted_at_nanos".into()))?;
+            Some(ChannelImportNipFi {
+                issuer,
+                owner,
+                iat_secs,
+                iat_nanos,
+                admitted_at_secs,
+                admitted_at_nanos,
+            })
+        }
+        None => None,
+    };
     Ok(ChannelImportJob {
         community_id: CommunityId::from_uuid(community_uuid),
         id: row.try_get("id")?,
@@ -260,6 +340,8 @@ fn row_to_job(row: &sqlx::postgres::PgRow) -> Result<ChannelImportJob> {
         status: ChannelImportStatus::parse(&status)?,
         lease_token: row.try_get("lease_token")?,
         lease_expires_at: row.try_get("lease_expires_at")?,
+        attribution_map: row.try_get("attribution_map")?,
+        nip_fi,
         warm_until: row.try_get("warm_until")?,
         writer_pinned_until: row.try_get("writer_pinned_until")?,
         total_messages: row.try_get("total_messages")?,
@@ -326,6 +408,7 @@ pub(crate) async fn insert_imported_events_batch_tx(
     job_id: Uuid,
     lease_token: Uuid,
     channel_id: Uuid,
+    nip_fi_modes: &[NipFiDisconnectMode],
     items: &[ImportedEventItem],
 ) -> Result<usize> {
     if items.is_empty() {
@@ -347,6 +430,69 @@ pub(crate) async fn insert_imported_events_batch_tx(
         lease_token,
     )
     .await?;
+    if !nip_fi_modes.is_empty() {
+        let nip_fi_row = sqlx::query(
+            "SELECT requester_pubkey, nip_fi_issuer, nip_fi_owner, \
+                    nip_fi_iat_secs, nip_fi_iat_nanos, \
+                    nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos \
+             FROM channel_import_jobs \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        if let Some(row) = nip_fi_row {
+            let issuer: Option<String> = row.try_get("nip_fi_issuer")?;
+            if let Some(issuer) = issuer {
+                let requester: Vec<u8> = row.try_get("requester_pubkey")?;
+                let author: [u8; 32] = requester.try_into().map_err(|_| {
+                    DbError::InvalidData("requester_pubkey must be 32 bytes".into())
+                })?;
+                let owner_vec: Option<Vec<u8>> = row.try_get("nip_fi_owner")?;
+                let owner = match owner_vec {
+                    Some(bytes) => {
+                        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                            DbError::InvalidData("nip_fi_owner must be 32 bytes".into())
+                        })?;
+                        Some(arr)
+                    }
+                    None => None,
+                };
+                let iat_secs: i64 = row
+                    .try_get::<Option<i64>, _>("nip_fi_iat_secs")?
+                    .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_secs".into()))?;
+                let iat_nanos: i32 = row
+                    .try_get::<Option<i32>, _>("nip_fi_iat_nanos")?
+                    .ok_or_else(|| DbError::InvalidData("missing nip_fi_iat_nanos".into()))?;
+                let admitted_at_secs: i64 = row
+                    .try_get::<Option<i64>, _>("nip_fi_admitted_at_secs")?
+                    .ok_or_else(|| {
+                        DbError::InvalidData("missing nip_fi_admitted_at_secs".into())
+                    })?;
+                let admitted_at_nanos: i32 = row
+                    .try_get::<Option<i32>, _>("nip_fi_admitted_at_nanos")?
+                    .ok_or_else(|| {
+                        DbError::InvalidData("missing nip_fi_admitted_at_nanos".into())
+                    })?;
+                if scheduled_send::is_admission_fenced(
+                    tx.conn(),
+                    nip_fi_modes,
+                    &issuer,
+                    iat_secs,
+                    iat_nanos,
+                    admitted_at_secs,
+                    admitted_at_nanos,
+                    &author,
+                    owner,
+                )
+                .await?
+                {
+                    return Err(DbError::ChannelImportDisconnected);
+                }
+            }
+        }
+    }
     crate::store::reference_check::require_channel(tx.conn(), community_id, channel_id).await?;
 
     let mut inserted_count = 0usize;
@@ -571,16 +717,54 @@ impl Db {
         if let Some(ch) = params.target_channel_id {
             crate::store::reference_check::require_channel(tx.conn(), community_id, ch).await?;
         }
+        let author_arr: [u8; 32] = params
+            .requester_pubkey
+            .as_slice()
+            .try_into()
+            .map_err(|_| DbError::InvalidData("requester_pubkey must be 32 bytes".into()))?;
+        let nip_fi_stored = if let Some(ref nf) = params.nip_fi {
+            let (admitted_at_secs, admitted_at_nanos) =
+                nf.admission.on_storage_clock(tx.conn()).await?;
+            if scheduled_send::is_admission_fenced(
+                tx.conn(),
+                &nf.disconnect_modes,
+                &nf.issuer,
+                nf.iat_secs,
+                nf.iat_nanos,
+                admitted_at_secs,
+                admitted_at_nanos,
+                &author_arr,
+                nf.owner,
+            )
+            .await?
+            {
+                return Err(DbError::ChannelImportDisconnected);
+            }
+            Some((
+                nf.issuer.as_str(),
+                nf.owner.map(|o| o.to_vec()),
+                nf.iat_secs,
+                nf.iat_nanos,
+                admitted_at_secs,
+                admitted_at_nanos,
+            ))
+        } else {
+            None
+        };
 
         let row = sqlx::query(
             "INSERT INTO channel_import_jobs \
                  (community_id, id, source_type, source_channel_id, source_channel_name, \
                   target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                  requester_pubkey, total_messages) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                  requester_pubkey, total_messages, \
+                  nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, nip_fi_iat_nanos, \
+                  nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
              RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
                        target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
                        requester_pubkey, status, lease_token, lease_expires_at, \
+                       attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
+                       nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
                        warm_until, writer_pinned_until, \
                        total_messages, imported_messages, imported_threads, error_message, \
                        created_at, started_at, completed_at",
@@ -596,6 +780,12 @@ impl Db {
         .bind(params.cutoff_before_ts)
         .bind(&params.requester_pubkey)
         .bind(params.total_messages.max(0))
+        .bind(nip_fi_stored.as_ref().map(|v| v.0))
+        .bind(nip_fi_stored.as_ref().and_then(|v| v.1.as_deref()))
+        .bind(nip_fi_stored.as_ref().map(|v| v.2))
+        .bind(nip_fi_stored.as_ref().map(|v| v.3))
+        .bind(nip_fi_stored.as_ref().map(|v| v.4))
+        .bind(nip_fi_stored.as_ref().map(|v| v.5))
         .fetch_one(tx.conn())
         .await?;
 
@@ -615,6 +805,8 @@ impl Db {
             "SELECT community_id, id, source_type, source_channel_id, source_channel_name, \
                     target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
                     requester_pubkey, status, lease_token, lease_expires_at, \
+                    attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
+                    nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
                     warm_until, writer_pinned_until, \
                     total_messages, imported_messages, imported_threads, error_message, \
                     created_at, started_at, completed_at \
@@ -634,6 +826,8 @@ impl Db {
             "SELECT community_id, id, source_type, source_channel_id, source_channel_name, \
                     target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
                     requester_pubkey, status, lease_token, lease_expires_at, \
+                    attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
+                    nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
                     warm_until, writer_pinned_until, \
                     total_messages, imported_messages, imported_threads, error_message, \
                     created_at, started_at, completed_at \
@@ -710,7 +904,11 @@ impl Db {
                  RETURNING j.community_id, j.id, j.source_type, j.source_channel_id, \
                            j.source_channel_name, j.target_mode, j.target_channel_id, \
                            j.target_channel_name, j.cutoff_before_ts, j.requester_pubkey, \
-                           j.status, j.lease_token, j.lease_expires_at, j.warm_until, \
+                           j.status, j.lease_token, j.lease_expires_at, \
+                           j.attribution_map, j.nip_fi_issuer, j.nip_fi_owner, \
+                           j.nip_fi_iat_secs, j.nip_fi_iat_nanos, \
+                           j.nip_fi_admitted_at_secs, j.nip_fi_admitted_at_nanos, \
+                           j.warm_until, \
                            j.writer_pinned_until, j.total_messages, j.imported_messages, \
                            j.imported_threads, j.error_message, j.created_at, j.started_at, \
                            j.completed_at",
@@ -765,44 +963,47 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Record the newly created target channel ID on a running `new`-mode job,
-    /// refresh the worker lease, and establish `warm_until` so replicas
-    /// observe the channel pin before backdated writes.
+    /// Durably reserve a target channel UUID on a running `new`-mode job BEFORE
+    /// creating the channel with [`Db::create_channel_with_id`], refreshing the
+    /// worker lease and establishing `warm_until`.
+    ///
+    /// Uses `COALESCE(target_channel_id, $4)` so a resumed worker never
+    /// overwrites an already-reserved UUID; paired with idempotent
+    /// `create_channel_with_id`, a crash at any point between reservation and
+    /// creation reuses the exact same channel UUID instead of colliding on
+    /// `idx_channels_listed_name`.
     ///
     /// Returns [`DbError::ChannelImportLeaseLost`] if `lease_token` no longer
     /// owns the running job.
-    pub async fn set_channel_import_target_channel(
+    pub async fn reserve_channel_import_target_channel(
         &self,
         scope: Scope,
         job_id: Uuid,
         lease_token: Uuid,
-        channel_id: Uuid,
+        reserved_channel_id: Uuid,
     ) -> Result<ChannelImportJob> {
         let community_id = scope.community_key()?;
         let mut tx = self
-            .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
+            .begin_event_write_transaction(WriteScope::Community(community_id))
             .await?;
-        crate::store::reference_check::require_channel(tx.conn(), community_id, channel_id).await?;
         let row = sqlx::query(
             "UPDATE channel_import_jobs \
-             SET target_channel_id = $4, \
+             SET target_channel_id = COALESCE(target_channel_id, $4), \
                  lease_expires_at = clock_timestamp() + make_interval(secs => $5::double precision), \
-                 warm_until = CASE \
-                     WHEN target_channel_id IS DISTINCT FROM $4 THEN \
-                         clock_timestamp() + make_interval(secs => $6::double precision) \
-                     ELSE \
-                         COALESCE( \
-                             warm_until, \
-                             clock_timestamp() + make_interval(secs => $6::double precision) \
-                         ) \
-                 END \
+                 warm_until = COALESCE( \
+                     warm_until, \
+                     clock_timestamp() + make_interval(secs => $6::double precision) \
+                 ) \
              WHERE community_id = $1 \
                AND id = $2 \
                AND status = 'running' \
+               AND target_mode = 'new' \
                AND lease_token = $3 \
              RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
                        target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
                        requester_pubkey, status, lease_token, lease_expires_at, \
+                       attribution_map, nip_fi_issuer, nip_fi_owner, nip_fi_iat_secs, \
+                       nip_fi_iat_nanos, nip_fi_admitted_at_secs, nip_fi_admitted_at_nanos, \
                        warm_until, writer_pinned_until, \
                        total_messages, imported_messages, imported_threads, error_message, \
                        created_at, started_at, completed_at",
@@ -810,7 +1011,7 @@ impl Db {
         .bind(community_id.as_uuid())
         .bind(job_id)
         .bind(lease_token)
-        .bind(channel_id)
+        .bind(reserved_channel_id)
         .bind(IMPORT_LEASE_SECS as f64)
         .bind(IMPORT_WARMUP_SECS as f64)
         .fetch_optional(tx.conn())
@@ -821,6 +1022,82 @@ impl Db {
         let job = row_to_job(&row)?;
         tx.commit().await?;
         Ok(job)
+    }
+
+    /// Freeze the resolved source-user attribution map on a running job before
+    /// its first event batch so lease-recovery retries generate identical actor
+    /// tags, content, and deterministic event IDs even if user handles change.
+    ///
+    /// Uses `COALESCE(attribution_map, $4)` so the first frozen snapshot wins
+    /// permanently and returns the canonical stored map.
+    pub async fn freeze_channel_import_attribution_map(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+        lease_token: Uuid,
+        attribution_map: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let community_id = scope.community_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(WriteScope::Community(community_id))
+            .await?;
+        let stored: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+            "UPDATE channel_import_jobs \
+             SET attribution_map = COALESCE(attribution_map, $4), \
+                 lease_expires_at = clock_timestamp() + make_interval(secs => $5::double precision) \
+             WHERE community_id = $1 \
+               AND id = $2 \
+               AND status = 'running' \
+               AND lease_token = $3 \
+             RETURNING attribution_map",
+        )
+        .bind(community_id.as_uuid())
+        .bind(job_id)
+        .bind(lease_token)
+        .bind(attribution_map)
+        .bind(IMPORT_LEASE_SECS as f64)
+        .fetch_optional(tx.conn())
+        .await?;
+        let Some(Some(canonical)) = stored else {
+            return Err(DbError::ChannelImportLeaseLost);
+        };
+        tx.commit().await?;
+        Ok(canonical)
+    }
+
+    /// Check whether a channel import job's stored NIP-FI admission is fenced by
+    /// any durable record in `nip_fi_disconnects` for the active `modes`.
+    pub async fn is_channel_import_nip_fi_fenced(
+        &self,
+        scope: Scope,
+        job: &ChannelImportJob,
+        modes: &[NipFiDisconnectMode],
+    ) -> Result<bool> {
+        let _community_id = scope.community_key()?;
+        let Some(ref nf) = job.nip_fi else {
+            return Ok(false);
+        };
+        if modes.is_empty() {
+            return Ok(false);
+        }
+        let author: [u8; 32] = job
+            .requester_pubkey
+            .as_slice()
+            .try_into()
+            .map_err(|_| DbError::InvalidData("requester_pubkey must be 32 bytes".into()))?;
+        let mut conn = self.pool.acquire().await?;
+        scheduled_send::is_admission_fenced(
+            &mut conn,
+            modes,
+            &nf.issuer,
+            nf.iat_secs,
+            nf.iat_nanos,
+            nf.admitted_at_secs,
+            nf.admitted_at_nanos,
+            &author,
+            nf.owner,
+        )
+        .await
     }
 
     /// Update progress counters and refresh the active lease on a running
@@ -944,22 +1221,29 @@ impl Db {
 
     /// Insert one bounded batch of historical imported events for an active,
     /// warmed channel import job inside a single admitted transaction fenced
-    /// on `lease_token`.
+    /// on `lease_token` and durable NIP-FI disconnect records.
     pub async fn insert_imported_events_batch(
         &self,
         scope: Scope,
         job_id: Uuid,
         lease_token: Uuid,
         channel_id: Uuid,
+        nip_fi_modes: &[NipFiDisconnectMode],
         items: &[ImportedEventItem],
     ) -> Result<usize> {
         let community_id = scope.community_key()?;
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
             .await?;
-        let inserted =
-            insert_imported_events_batch_tx(&mut tx, job_id, lease_token, channel_id, items)
-                .await?;
+        let inserted = insert_imported_events_batch_tx(
+            &mut tx,
+            job_id,
+            lease_token,
+            channel_id,
+            nip_fi_modes,
+            items,
+        )
+        .await?;
         tx.commit().await?;
         Ok(inserted)
     }
