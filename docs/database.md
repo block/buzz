@@ -260,7 +260,7 @@ PR follows this checklist. All in the same PR:
   - **sever:** add the table, its provenance column and the `SET` clause
     that clears it to `PROVENANCE_TABLES`, so `purge_postgres` sets that
     column to `NULL` and checks that no row still names the community, as it
-    does for `product_feedback` and `rate_limit_violations`;
+    does for `product_feedback`;
   - **delete and verify:** add it to `RELAY_ADMIN_TABLES` with a predicate,
     as the `relay_admin_*` tables are; or
   - **retain on purpose:** add no deletion code, and state the reason in a

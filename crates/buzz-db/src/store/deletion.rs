@@ -191,6 +191,9 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
     "community_deletion_approvals",
     "community_serving_write_leases",
     "product_feedback",
+    // Retired: no release writes it and the purge no longer touches it. It is
+    // dropped by a later contract migration, so a database may still have it
+    // (hidden from the catalog here) or not. Remove this entry with that drop.
     "rate_limit_violations",
     "operator_listener_outbox",
 ];
@@ -199,18 +202,11 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
 /// names the source community and the `SET` clause that clears it. The clause
 /// is a literal so the event-floor source scan
 /// (`tests/observability_source.rs`) can read the column it assigns.
-const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
-    (
-        "product_feedback",
-        "community_id",
-        "SET community_id = NULL",
-    ),
-    (
-        "rate_limit_violations",
-        "community_id",
-        "SET community_id = NULL",
-    ),
-];
+const PROVENANCE_TABLES: [(&str, &str, &str); 1] = [(
+    "product_feedback",
+    "community_id",
+    "SET community_id = NULL",
+)];
 
 /// Tables the PostgreSQL purge deletes from, child before parent. No foreign
 /// key needs the order, but the list must stay complete
@@ -1035,8 +1031,8 @@ impl DeletionStore {
                   AND deleted_at IS NULL
             ), inserted AS (
                 INSERT INTO community_deletion_requests
-                    (community_id, community_host, requested_by, reason)
-                SELECT id, host, $2, $3 FROM target
+                    (id, community_id, community_host, requested_by, reason)
+                SELECT $4, id, host, $2, $3 FROM target
                 ON CONFLICT (community_id) WHERE stage <> 'aborted' DO NOTHING
                 RETURNING *
             )
@@ -1054,6 +1050,7 @@ impl DeletionStore {
         .bind(target)
         .bind(requested_by)
         .bind(reason)
+        .bind(buzz_core::new_row_id())
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2329,9 +2326,9 @@ impl DeletionStore {
         // skew is clamped at that boundary; materially future starts are rejected.
         let row: Option<(Uuid, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO storage_taxonomy_sweeps \
-             (started_at, completed_at, listed_objects, unknown_object_count, \
+             (id, started_at, completed_at, listed_objects, unknown_object_count, \
               unknown_key_sample, object_cap) \
-             SELECT LEAST($1, db_now), db_now, $2, $3, $4, $5 \
+             SELECT $6, LEAST($1, db_now), db_now, $2, $3, $4, $5 \
              FROM (SELECT clock_timestamp() AS db_now) clock \
              WHERE $1 <= db_now + interval '5 minutes' \
              RETURNING id, started_at, completed_at",
@@ -2341,6 +2338,7 @@ impl DeletionStore {
         .bind(unknown)
         .bind(sqlx::types::Json(unknown_key_sample))
         .bind(cap)
+        .bind(buzz_core::new_row_id())
         .fetch_optional(&self.pool)
         .await?;
         let (id, started_at, completed_at) = row.ok_or_else(|| {
@@ -3489,8 +3487,8 @@ impl DeletionStore {
             guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
-             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
-             SELECT id, $2, $3, deletion_fence_generation, \
+             (id, community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
+             SELECT $6, id, $2, $3, deletion_fence_generation, \
                     now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
@@ -3501,6 +3499,7 @@ impl DeletionStore {
             .bind(owner)
             .bind(lease_seconds)
             .bind(actor)
+            .bind(buzz_core::new_row_id())
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -5500,22 +5499,30 @@ pub(crate) mod postgres_tests {
     /// `EXCLUDED_SCOPED_TABLES` hides a table from the catalog, so the list is
     /// pinned against control-plane tables written out here, not derived from
     /// either tenant manifest, and each must still exist with community
-    /// provenance.
+    /// provenance. A retired table stays excluded whether or not a database
+    /// still has it, so it is the one exclusion that may be live or absent.
     async fn assert_deletion_catalog_lists_every_tenant_table() {
-        const COMMUNITY_SCOPED_CONTROL_PLANE_TABLES: [&str; 6] = [
+        const COMMUNITY_SCOPED_CONTROL_PLANE_TABLES: [&str; 5] = [
             "community_deletion_approvals",
             "community_deletion_requests",
             "community_serving_write_leases",
             "operator_listener_outbox",
             "product_feedback",
-            "rate_limit_violations",
         ];
+        const RETIRED_EXCLUDED_TABLES: [&str; 1] = ["rate_limit_violations"];
         let control_plane = BTreeSet::from(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES);
         let excluded = EXCLUDED_SCOPED_TABLES
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
-        assert_eq!(excluded, control_plane);
+        assert_eq!(
+            excluded,
+            control_plane
+                .iter()
+                .chain(RETIRED_EXCLUDED_TABLES.iter())
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
         for table in EXPECTED_SCOPED_TABLES.iter().chain(PURGE_SCOPED_TABLES) {
             assert!(
                 !control_plane.contains(table),
@@ -5543,6 +5550,7 @@ pub(crate) mod postgres_tests {
         let accounted = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES.iter())
+            .chain(RETIRED_EXCLUDED_TABLES.iter())
             .map(|table| (*table).to_owned())
             .collect::<BTreeSet<_>>();
         let unlisted = live.difference(&accounted).collect::<Vec<_>>();
@@ -10127,16 +10135,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings removed");
         // Overlap the real purge with a real feedback replay. Park the purge
-        // at its next provenance row, after its feedback batch has cleared
-        // and committed the feedback row, so the replay finishes without
-        // waiting for the rest of the purge.
-        let violation: i64 = sqlx::query_scalar(
-            "INSERT INTO rate_limit_violations (community_id) VALUES ($1) RETURNING id",
-        )
-        .bind(community.as_uuid())
-        .fetch_one(&db.pool)
-        .await
-        .expect("seed next provenance row");
+        // at the unit after the feedback one (the relay admin outbox, whose
+        // batch locks its rows), after its feedback batch has cleared and
+        // committed the feedback row, so the replay finishes without waiting
+        // for the rest of the purge.
+        let admin_action = seed_relay_admin_rows(&db, *community.as_uuid()).await[0];
         let replay_created_at: DateTime<Utc> =
             sqlx::query_scalar("SELECT event_created_at FROM product_feedback WHERE id = $1")
                 .bind(feedback_id)
@@ -10144,11 +10147,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .await
                 .expect("original feedback timestamp");
         let mut blocker = db.pool.begin().await.expect("begin purge pause");
-        sqlx::query("SELECT id FROM rate_limit_violations WHERE id = $1 FOR UPDATE")
-            .bind(violation)
+        sqlx::query("SELECT id FROM relay_admin_outbox WHERE action_id = $1 FOR UPDATE")
+            .bind(admin_action)
             .execute(&mut *blocker)
             .await
-            .expect("pause purge at the next provenance row");
+            .expect("pause purge at the next unit");
         // A second replay replaces a feedback row the purge is about to
         // change: it writes a new row version, keeps the community, and
         // commits while the purge's feedback batch waits on it. The batch
