@@ -75,6 +75,7 @@ async fn reader_group_side(
     Ok(crate::reader_groups::GroupSide::new(
         filter,
         &groups,
+        reader,
         nostr::Timestamp::now(),
     ))
 }
@@ -153,61 +154,71 @@ pub async fn handle_admitted_req(
     // reader's groups: `filters` is then the `p` side only, and `group_side`
     // the group side (see `crate::reader_groups`).
     let mut group_side = None;
-    let (filters, addressed) = if crate::addressed::any_marker(&filters) {
-        let wants_groups = crate::addressed::wants_reader_groups(&filters);
-        let refusal = if state.config.live_mentions_enabled {
-            crate::addressed::parse_req(
-                &filters,
-                state.config.mentionable_groups,
-                &hex::encode(pubkey_bytes.as_slice()),
-            )
-        } else {
-            Err(crate::addressed::NOT_ENABLED.to_string())
-        };
-        // Which groups a token's owner is in is not for a channel-scoped
-        // credential to learn: refuse rather than narrow.
-        let refusal = match refusal {
-            Ok(_) if wants_groups && token_channel_ids.is_some() => {
-                Err(crate::reader_groups::SCOPED_TOKEN.to_string())
-            }
-            other => other,
-        };
-        match refusal {
-            Ok(filter) => {
-                let filter =
-                    crate::addressed::clamp_history_limit(filter, state.config.send_buffer_size);
-                if wants_groups {
-                    match reader_group_side(&state, conn.tenant.community(), &pubkey_bytes, &filter)
+    let (filters, addressed) =
+        if crate::addressed::any_marker(&filters, state.config.mentionable_groups) {
+            let wants_groups =
+                crate::addressed::wants_reader_groups(&filters, state.config.mentionable_groups);
+            let refusal = if state.config.live_mentions_enabled {
+                crate::addressed::parse_req(
+                    &filters,
+                    state.config.mentionable_groups,
+                    &hex::encode(pubkey_bytes.as_slice()),
+                )
+            } else {
+                Err(crate::addressed::NOT_ENABLED.to_string())
+            };
+            // Which groups a token's owner is in is not for a channel-scoped
+            // credential to learn: refuse rather than narrow.
+            let refusal = match refusal {
+                Ok(_) if wants_groups && token_channel_ids.is_some() => {
+                    Err(crate::reader_groups::SCOPED_TOKEN.to_string())
+                }
+                other => other,
+            };
+            match refusal {
+                Ok(filter) => {
+                    let filter = crate::addressed::clamp_history_limit(
+                        filter,
+                        state.config.send_buffer_size,
+                    );
+                    if wants_groups {
+                        match reader_group_side(
+                            &state,
+                            conn.tenant.community(),
+                            &pubkey_bytes,
+                            &filter,
+                        )
                         .await
-                    {
-                        Ok(side) => group_side = side,
-                        Err(reason) => {
-                            super::close::close_if_owner(
-                                &sub_id,
-                                owner,
-                                Some(reason),
-                                &conn,
-                                &state,
-                            )
-                            .await;
-                            access.deny("invalid_live_mentions");
-                            return;
+                        {
+                            Ok(side) => group_side = side,
+                            Err(reason) => {
+                                super::close::close_if_owner(
+                                    &sub_id,
+                                    owner,
+                                    Some(reason),
+                                    &conn,
+                                    &state,
+                                )
+                                .await;
+                                access.deny("invalid_live_mentions");
+                                return;
+                            }
                         }
+                        (vec![crate::reader_groups::p_side(&filter)], true)
+                    } else {
+                        (vec![filter], true)
                     }
-                    (vec![crate::reader_groups::p_side(&filter)], true)
-                } else {
-                    (vec![filter], true)
+                }
+                Err(reason) => {
+                    super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state)
+                        .await;
+                    access.deny("invalid_live_mentions");
+                    return;
                 }
             }
-            Err(reason) => {
-                super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state).await;
-                access.deny("invalid_live_mentions");
-                return;
-            }
-        }
-    } else {
-        (filters, false)
-    };
+        } else {
+            (filters, false)
+        };
 
     let channel_id = extract_channel_id_from_filters(&filters);
     let requested_channel_ids = match extract_channel_ids_from_filters_limited(&filters) {
@@ -771,7 +782,9 @@ pub async fn handle_admitted_req(
             .flat_map(|side| side.read_filters())
             .map(|filter| {
                 let (_, mut params) = build_params(&filter, before_ids.first().cloned().flatten());
-                params.channel_ids_include_global = false;
+                if let Some(side) = &group_side {
+                    side.narrow(&mut params);
+                }
                 params
             })
             .collect();

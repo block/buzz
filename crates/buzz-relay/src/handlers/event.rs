@@ -431,6 +431,7 @@ async fn gate_addressed_recipients(
             .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
             .collect()
             .await;
+    let author = stored_event.event.pubkey.to_bytes();
     let member_groups = reader_group_sets(state, community_id, &readers, &matches).await;
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
@@ -455,9 +456,13 @@ async fn gate_addressed_recipients(
             }
         }
         // A match that came only through the reader's groups is a mention
-        // only while the reader is in one of the groups the event names.
+        // only while the reader is in one of the groups the event names, and
+        // never of the reader's own message.
         if found.groups.is_empty() {
             passed.push(found);
+            continue;
+        }
+        if pubkey.as_slice() == author.as_slice() {
             continue;
         }
         match member_groups.get(pubkey) {

@@ -2017,7 +2017,7 @@ async fn query_member_events(
     }
     // The history-only form of the live mentions filter that also reads the
     // mentions of the caller's groups (NIP-LM).
-    if reader_mentions::requested(&raw_filters) {
+    if reader_mentions::requested(&raw_filters, state.config.mentionable_groups) {
         caller.read_artifact(&raw_filters);
         return reader_mentions::query(state, tenant, &pubkey, &raw_filters).await;
     }

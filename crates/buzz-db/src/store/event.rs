@@ -82,6 +82,10 @@ pub struct EventQuery {
     pub global_only: bool,
     /// Restrict results to events from any of these pubkeys (multi-author `IN` pushdown).
     pub authors: Option<Vec<Vec<u8>>>,
+    /// Leave out events written by this pubkey, before SQL `LIMIT` so the
+    /// reader's own rows cannot take page slots. Used by the group side of a
+    /// mentions read: a message does not mention its own author.
+    pub exclude_author: Option<Vec<u8>>,
     /// Restrict results to events with any of these IDs (multi-id `IN` pushdown).
     pub ids: Option<Vec<Vec<u8>>>,
     /// Restrict results to events with an `e` tag referencing any of these event IDs (hex).
@@ -169,6 +173,7 @@ impl EventQuery {
             before_id: None,
             global_only: false,
             authors: None,
+            exclude_author: None,
             ids: None,
             e_tags: None,
             a_tags: None,
@@ -883,6 +888,11 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         }
     }
 
+    if let Some(ref excluded) = q.exclude_author {
+        qb.push(format!(" AND {col_prefix}pubkey <> "))
+            .push_bind(excluded.clone());
+    }
+
     // Multi-id IN pushdown.
     if let Some(ref ids) = q.ids {
         if !ids.is_empty() {
@@ -996,6 +1006,7 @@ fn thread_reply_root(q: &EventQuery) -> Option<Vec<u8>> {
         && q.p_tag_hex.is_none()
         && q.pubkey.is_none()
         && q.authors.is_none()
+        && q.exclude_author.is_none()
         && q.ids.is_none()
         && !kinds.is_empty()
         && kinds.iter().all(|k| THREAD_REPLY_KINDS.contains(k))
@@ -1768,6 +1779,11 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
             }
             qb.push(")");
         }
+    }
+
+    if let Some(ref excluded) = q.exclude_author {
+        qb.push(format!(" AND {col_prefix}pubkey <> "))
+            .push_bind(excluded.clone());
     }
 
     if let Some(ref ids) = q.ids {
@@ -3733,7 +3749,7 @@ mod e_tag_filter_shape_tests {
         );
 
         type Change = fn(&mut EventQuery);
-        let generic: [(&str, Change); 10] = [
+        let generic: [(&str, Change); 11] = [
             ("two roots", |q| {
                 q.e_tags = Some(vec!["ab".repeat(32), "cd".repeat(32)])
             }),
@@ -3745,6 +3761,9 @@ mod e_tag_filter_shape_tests {
             ("exact match", |q| q.exact_match = true),
             ("authors", |q| q.authors = Some(vec![vec![0xcd; 32]])),
             ("pubkey", |q| q.pubkey = Some(vec![0xcd; 32])),
+            ("exclude author", |q| {
+                q.exclude_author = Some(vec![0xcd; 32])
+            }),
             ("ids", |q| q.ids = Some(vec![vec![0xcd; 32]])),
         ];
         for (label, change) in generic {
