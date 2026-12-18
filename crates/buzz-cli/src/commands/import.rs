@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buzz_import::slack::{convert_slack_messages, MissingMediaPolicy, SlackConvertOptions};
 use buzz_import::slack_zip::SlackExportZip;
 use buzz_import::{
     compute_batch_digest, validate_batch_request, validate_start_request, CommitImportBatchRequest,
-    CommitImportBatchResponse, ImportMessage, ImportSessionResponse, StartImportSessionRequest,
-    MAX_BATCH_BYTES, MAX_BATCH_MESSAGES,
+    CommitImportBatchResponse, ImportMessage, ImportSessionListResponse, ImportSessionResponse,
+    StartImportSessionRequest, MAX_BATCH_BYTES, MAX_BATCH_MESSAGES,
 };
 use clap::{Subcommand, ValueEnum};
 use reqwest::StatusCode;
@@ -701,14 +701,61 @@ pub fn verify_resume_parity(
     Ok(())
 }
 
+fn find_matching_accepted_session(
+    sessions: &[ImportSessionResponse],
+    req: &StartImportSessionRequest,
+    started_at_unix: i64,
+) -> Option<ImportSessionResponse> {
+    sessions
+        .iter()
+        .find(|s| {
+            s.channel_id == req.channel_id
+                && matches!(s.status.as_str(), "warming_up" | "active")
+                && s.source_namespace == req.source_namespace
+                && s.source_channel_id == req.source_channel_id
+                && s.total_messages == req.total_messages
+                && s.require_private_target == req.require_private_target
+                && s.last_batch_seq == 0
+                && s.created_at >= started_at_unix.saturating_sub(15)
+        })
+        .cloned()
+}
+
+async fn try_recover_accepted_session(
+    client: &BuzzClient,
+    req: &StartImportSessionRequest,
+    started_at_unix: i64,
+) -> Option<ImportSessionResponse> {
+    let path = format!("/buzz/v1/imports/channels/{}/jobs", req.channel_id);
+    let body = client.get_authed(&path).await.ok()?;
+    let list: ImportSessionListResponse = serde_json::from_str(&body).ok()?;
+    find_matching_accepted_session(&list.sessions, req, started_at_unix)
+}
+
 async fn start_or_resume_session_with_retry(
     client: &BuzzClient,
     req: &StartImportSessionRequest,
     just_created_channel: bool,
 ) -> Result<ImportSessionResponse, CliError> {
     let val = serde_json::to_value(req).map_err(|e| CliError::Other(e.to_string()))?;
+    let started_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let mut attempts = 0u32;
+    let mut saw_ambiguous_create = false;
     loop {
+        if saw_ambiguous_create && req.resume_job_id.is_none() {
+            if let Some(recovered) =
+                try_recover_accepted_session(client, req, started_at_unix).await
+            {
+                eprintln!(
+                    "Recovered accepted import session {} after transient error.",
+                    recovered.id
+                );
+                return Ok(recovered);
+            }
+        }
         match client
             .post_json_raw_authed("/buzz/v1/imports/jobs", &val)
             .await
@@ -717,12 +764,31 @@ async fn start_or_resume_session_with_retry(
                 return serde_json::from_str(&body)
                     .map_err(|e| CliError::Other(format!("invalid session response: {e}")));
             }
+            Ok((StatusCode::CONFLICT, _, body))
+                if saw_ambiguous_create && req.resume_job_id.is_none() =>
+            {
+                if let Some(recovered) =
+                    try_recover_accepted_session(client, req, started_at_unix).await
+                {
+                    eprintln!(
+                        "Recovered accepted import session {} after 409 conflict.",
+                        recovered.id
+                    );
+                    return Ok(recovered);
+                }
+                return Err(CliError::Other(format!(
+                    "failed to start import session (409 Conflict): {body}"
+                )));
+            }
             Ok((status, retry_after, body))
                 if status == StatusCode::TOO_MANY_REQUESTS
                     || status.is_server_error()
                     || (just_created_channel
                         && matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)) =>
             {
+                if status.is_server_error() && req.resume_job_id.is_none() {
+                    saw_ambiguous_create = true;
+                }
                 attempts += 1;
                 if attempts > MAX_TRANSIENT_RETRIES {
                     return Err(CliError::Other(format!(
@@ -738,6 +804,9 @@ async fn start_or_resume_session_with_retry(
                 )));
             }
             Err(err) if is_transient_cli_error(&err) => {
+                if req.resume_job_id.is_none() {
+                    saw_ambiguous_create = true;
+                }
                 attempts += 1;
                 if attempts > MAX_TRANSIENT_RETRIES {
                     return Err(err);
@@ -1081,5 +1150,46 @@ mod tests {
         );
         assert!(parse_actor_map_json(r#"{"U1":"not-hex"}"#).is_err());
         assert!(!is_transient_cli_error(&CliError::Usage("bad".into())));
+
+        // Ambiguous create recovery matches only freshly created matching sessions.
+        let req = StartImportSessionRequest {
+            channel_id: ch,
+            resume_job_id: None,
+            source_namespace: "slack:T01".into(),
+            source_channel_id: "C1".into(),
+            source_channel_name: "eng".into(),
+            total_messages: 42,
+            require_private_target: true,
+        };
+        let mk_sess =
+            |id: Uuid, created_at: i64, last_seq: i64, status: &str| ImportSessionResponse {
+                id,
+                channel_id: ch,
+                source_namespace: "slack:T01".into(),
+                source_channel_id: "C1".into(),
+                source_channel_name: "eng".into(),
+                status: status.into(),
+                require_private_target: true,
+                warm_until: created_at + 75,
+                retry_after_secs: 75,
+                session_expires_at: Some(created_at + 300),
+                last_batch_seq: last_seq,
+                last_batch_digest: None,
+                total_messages: 42,
+                imported_messages: 0,
+                imported_threads: 0,
+                max_batch_messages: MAX_BATCH_MESSAGES,
+                max_batch_bytes: MAX_BATCH_BYTES,
+                created_at,
+                updated_at: created_at,
+                completed_at: None,
+            };
+        let old = mk_sess(Uuid::new_v4(), 1_700_000_000, 0, "warming_up");
+        let progressed = mk_sess(Uuid::new_v4(), 1_700_001_000, 1, "active");
+        let fresh = mk_sess(Uuid::new_v4(), 1_700_001_002, 0, "warming_up");
+        let recovered =
+            find_matching_accepted_session(&[old, progressed, fresh.clone()], &req, 1_700_001_000)
+                .expect("should recover newly accepted session");
+        assert_eq!(recovered.id, fresh.id);
     }
 }
