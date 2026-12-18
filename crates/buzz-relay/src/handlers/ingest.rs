@@ -3089,6 +3089,23 @@ async fn ingest_event_inner(
     ingest_event_in_mode(state, tracer, tenant, event, auth, IngestMode::Live, None).await
 }
 
+/// Await the future `make` builds, built in a frame of its own. An unoptimised
+/// build keeps every future an `.await` creates in the awaiting function's
+/// poll frame, and the large ones here (a database write, a command, a side
+/// effect: 13 to 20 KiB each) add up to hundreds of KiB for
+/// [`ingest_event_in_mode`], which a scheduled send nests twice on a 2 MiB
+/// worker stack. Building the future inside this function and awaiting it boxed
+/// keeps it off that frame; wrapping the call in `Box::pin` at the call site
+/// would not, as the future is built there first.
+fn boxed<'a, R, F>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = R> + Send + 'a>>
+where
+    F: std::future::Future<Output = R> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 async fn ingest_event_in_mode(
     state: &Arc<AppState>,
     tracer: &Arc<dyn buzz_conformance::Tracer>,
@@ -3107,11 +3124,8 @@ async fn ingest_event_in_mode(
     // external side effects only), so the shared WS/HTTP seam must refuse
     // writes once the community leaves the active lifecycle state. Row churn
     // inside the remaining race window is swept by the destructive DB stage.
-    map_serving_fence_state(
-        buzz_deletion::store(&state.db)
-            .is_serving_active(tenant.community())
-            .await,
-    )?;
+    let deletion = buzz_deletion::store(&state.db);
+    map_serving_fence_state(boxed(|| deletion.is_serving_active(tenant.community())).await)?;
 
     if matches!(
         kind_u32,
@@ -3189,14 +3203,14 @@ async fn ingest_event_in_mode(
     let artifact_channel = extract_channel_id(&event);
     if kind_u32 == buzz_core::kind::KIND_ARTIFACT
         && event.pubkey == *auth.pubkey()
-        && state
-            .db
-            .artifact_accepted(
+        && boxed(|| {
+            state.db.artifact_accepted(
                 buzz_db::Scope::channel_or_home(tenant.community(), artifact_channel),
                 event.id.as_bytes(),
             )
-            .await
-            .map_err(|e| IngestError::Internal(e.to_string()))?
+        })
+        .await
+        .map_err(|e| IngestError::Internal(e.to_string()))?
     {
         emit(
             tracer,
@@ -3308,13 +3322,13 @@ async fn ingest_event_in_mode(
     ) {
         super::media_access::check_media_references_readonly(tenant, state, &event).await?;
     } else if !migration_write {
-        super::media_access::validate_media_references(tenant, state, &event).await?;
+        boxed(|| super::media_access::validate_media_references(tenant, state, &event)).await?;
     }
 
     // Command kinds are routed AFTER signature verification, timestamp check,
     // pubkey/auth match, and scope validation — never before.
     if buzz_core::kind::is_command_kind(kind_u32) {
-        return super::command_executor::handle_command(tenant, state, event, auth).await;
+        return boxed(|| super::command_executor::handle_command(tenant, state, event, auth)).await;
     }
 
     // Product feedback is sidecarred directly into its private deployment table.
@@ -3384,7 +3398,8 @@ async fn ingest_event_in_mode(
     // The handler independently checks the durable ban state before executing
     // any command, which also covers NIP-98 and missed live disconnects.
     if buzz_core::kind::is_moderation_command_kind(kind_u32) {
-        super::moderation_commands::handle_moderation_command(tenant, state, &event).await?;
+        boxed(|| super::moderation_commands::handle_moderation_command(tenant, state, &event))
+            .await?;
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,
@@ -3595,7 +3610,7 @@ async fn ingest_event_in_mode(
     // gate above exempts relay-admin kinds so timed-out admins keep their
     // administrative capability, which leaves bans to the handler.
     if is_relay_admin_kind(event.kind.as_u16() as u32) {
-        crate::handlers::relay_admin::handle_relay_admin_event(tenant, state, &event)
+        boxed(|| crate::handlers::relay_admin::handle_relay_admin_event(tenant, state, &event))
             .await
             .map_err(map_relay_admin_error)?;
         return Ok(IngestResult {
@@ -3688,9 +3703,10 @@ async fn ingest_event_in_mode(
             .await;
 
         // Publish NIP-43 announcements — fire-and-forget.
-        if let Err(e) =
+        if let Err(e) = boxed(|| {
             crate::handlers::side_effects::publish_nip43_member_removed(tenant, state, &sender_hex)
-                .await
+        })
+        .await
         {
             warn!(error = %e, "failed to publish NIP-43 member removed event");
         }
@@ -3837,7 +3853,7 @@ async fn ingest_event_in_mode(
         let base =
             crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
         validate_event_imeta(tenant, state, &event, &base).await?;
-        let result = super::artifact::accept(state, tenant, &event, &auth).await?;
+        let result = boxed(|| super::artifact::accept(state, tenant, &event, &auth)).await?;
         if let Some(ch_id) = channel_id {
             emit(
                 tracer,
@@ -4291,7 +4307,7 @@ async fn ingest_event_in_mode(
         crate::admission::migration::admit_authorized_write(&state.redis_pool, transport)
             .await
             .map_err(IngestError::Migration)?;
-        super::media_access::record_media_publications(tenant, state, hashes).await?;
+        boxed(|| super::media_access::record_media_publications(tenant, state, hashes)).await?;
     }
 
     // Pre-validate kind:0 content before storage so we don't store an event
@@ -4548,13 +4564,15 @@ async fn ingest_event_in_mode(
         // Refusing everyone under the membership lock is the client's error;
         // anything else is ours.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        let (stored, inserted, ok_message) = crate::handlers::side_effects::persist_put_user(
-            tenant,
-            &event,
-            state,
-            plan,
-            thread_params,
-        )
+        let (stored, inserted, ok_message) = boxed(|| {
+            crate::handlers::side_effects::persist_put_user(
+                tenant,
+                &event,
+                state,
+                plan,
+                thread_params,
+            )
+        })
         .await
         .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
             Some(buzz_db::DbError::AccessDenied(reason)) => {
@@ -4573,17 +4591,19 @@ async fn ingest_event_in_mode(
         super::pins::persist(tenant, state, &event).await?
     } else if kind_u32 == KIND_NIP29_REMOVE_USER {
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        crate::handlers::side_effects::persist_remove_user(tenant, &event, state, thread_params)
-            .await
-            .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
-                Some(buzz_db::DbError::AccessDenied(reason)) => {
-                    IngestError::Rejected(format!("invalid: {reason}"))
-                }
-                Some(missing @ buzz_db::DbError::MemberNotFound(_)) => {
-                    IngestError::Rejected(format!("invalid: {missing}"))
-                }
-                _ => IngestError::Internal(format!("error: membership removal failed: {e}")),
-            })?
+        boxed(|| {
+            crate::handlers::side_effects::persist_remove_user(tenant, &event, state, thread_params)
+        })
+        .await
+        .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+            Some(buzz_db::DbError::AccessDenied(reason)) => {
+                IngestError::Rejected(format!("invalid: {reason}"))
+            }
+            Some(missing @ buzz_db::DbError::MemberNotFound(_)) => {
+                IngestError::Rejected(format!("invalid: {missing}"))
+            }
+            _ => IngestError::Internal(format!("error: membership removal failed: {e}")),
+        })?
     } else if kind_u32 == KIND_NIP29_EDIT_METADATA {
         // One commit stores the event and applies its channel changes. A
         // failure stores nothing, so the client is told and can resend it.
@@ -4592,7 +4612,7 @@ async fn ingest_event_in_mode(
         let group = channel_row
             .as_ref()
             .is_some_and(|channel| super::groups::is_group(&channel.channel_type));
-        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state, group)
+        boxed(|| crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state, group))
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
@@ -4715,16 +4735,18 @@ async fn ingest_event_in_mode(
         // One commit stores the message and ends its schedule as sent, and it
         // applies only while the schedule is pending at the released generation.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        let (stored_event, inserted, snapshots) = match super::scheduled_release::store(
-            tenant,
-            state,
-            &event,
-            channel_id,
-            dm_message,
-            thread_params,
-            release,
-            group_refusal,
-        )
+        let (stored_event, inserted, snapshots) = match boxed(|| {
+            super::scheduled_release::store(
+                tenant,
+                state,
+                &event,
+                channel_id,
+                dm_message,
+                thread_params,
+                release,
+                group_refusal,
+            )
+        })
         .await?
         {
             super::scheduled_release::StoreOutcome::Stored(stored_event, inserted, snapshots) => {
@@ -4811,7 +4833,8 @@ async fn ingest_event_in_mode(
         || kind_u32 == KIND_SOLO_MEMBER_ROLE;
     if !persisted_atomically && crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
         use super::side_effects::handle_side_effects;
-        if let Err(e) = handle_side_effects(tenant, kind_u32, &event, state, repo_reservation).await
+        if let Err(e) =
+            boxed(|| handle_side_effects(tenant, kind_u32, &event, state, repo_reservation)).await
         {
             // error!, not warn!: the event was accepted but its side effects
             // (channel creation, git repo seeding, …) did not run — the relay
