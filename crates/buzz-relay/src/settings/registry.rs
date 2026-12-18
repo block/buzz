@@ -300,6 +300,16 @@ impl Registry {
 
     /// A Markdown reference of every setting, grouped as declared.
     pub fn render_reference(&self, title: &str, intro: &str) -> String {
+        self.render_reference_excluding(title, intro, &[])
+    }
+
+    /// Omit startup options specific to a nonstandard build from the operator reference.
+    pub(super) fn render_reference_excluding(
+        &self,
+        title: &str,
+        intro: &str,
+        excluded: &[&str],
+    ) -> String {
         let cell = |text: &str| text.replace('|', "\\|");
         let mut out = format!("# {title}\n\n{intro}\n\n## Live settings\n\n");
         out.push_str(
@@ -326,6 +336,9 @@ impl Registry {
         out.push_str("\n## Startup settings\n\nRead once at startup.\n");
         let mut groups: Vec<(&str, String)> = Vec::new();
         for setting in self.startup {
+            if excluded.contains(&setting.name()) {
+                continue;
+            }
             let (group, default, secret, doc) = setting.doc_row();
             let default = if secret {
                 "secret".to_string()

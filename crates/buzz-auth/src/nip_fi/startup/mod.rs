@@ -116,5 +116,30 @@ pub fn validate_nip_fi_config(
     Ok(())
 }
 
+/// Validate NIP-FI startup configuration when an explicitly empty external JWT
+/// issuer registry is permitted (virtual-only database-sourced deployments
+/// configured with explicit `BUZZ_NIP_FI_ISSUERS=[]`).
+///
+/// An empty registry grants no external JWT access; stray `jwks_configs`
+/// against an empty registry still fail with
+/// [`NipFiStartupError::UnmatchedJwksConfig`]. Any non-empty registry enforces
+/// every check of [`validate_nip_fi_config`].
+pub fn validate_nip_fi_config_allow_empty_registry(
+    mode: NipFiMode,
+    registry: &IssuerRegistry,
+    jwks_configs: &[IssuerJwksConfig],
+) -> Result<(), NipFiStartupError> {
+    if !mode.evaluates() {
+        return Ok(());
+    }
+    if registry.is_empty() {
+        if !jwks_configs.is_empty() {
+            return Err(NipFiStartupError::UnmatchedJwksConfig);
+        }
+        return Ok(());
+    }
+    validate_nip_fi_config(mode, registry, jwks_configs)
+}
+
 #[cfg(test)]
 mod tests;

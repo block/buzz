@@ -59,6 +59,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i types/approval_status.sql
 \i types/channel_add_policy.sql
 \i sequences/search_index_version.sql
+\i sequences/nip_fi_virtual_grant_generation.sql
 
 -- tables
 \i tables/public/communities.sql
@@ -178,6 +179,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/nip_fi_command_replays.sql
 \i tables/public/nip_fi_disconnects.sql
 \i seeds/nip_fi_disconnects.sql
+\i tables/public/nip_fi_virtual_grants.sql
+\i tables/public/nip_fi_virtual_replays.sql
 \i tables/public/backfills.sql
 \i seeds/backfills.sql
 \i tables/public/backfill_audit.sql
