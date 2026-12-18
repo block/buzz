@@ -398,6 +398,7 @@ mod tests {
             source_channel_id: "C01".to_string(),
             source_channel_name: "general".to_string(),
             requester_pubkey: vec![1u8; 32],
+            require_private_target: false,
             status: ImportSessionStatus::Active,
             session_expires_at: Some(now),
             warm_until: now,

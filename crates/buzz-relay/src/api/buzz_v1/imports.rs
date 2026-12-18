@@ -3,7 +3,7 @@
 //! All endpoints require NIP-98 / NIP-FI authentication through [`super::auth::authorize`]
 //! and return `404` when `BUZZ_CHANNEL_IMPORT_ENABLED` is false.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::{
@@ -15,7 +15,6 @@ use axum::{
 };
 use buzz_auth::DenialClass;
 use buzz_core::kind::KIND_STREAM_MESSAGE;
-use buzz_core::CommunityId;
 use buzz_db::channel_import::{
     BatchCommitOutcome, ChannelImportAuth, ChannelImportSession, ImportSessionStatus,
     StartImportSessionParams,
@@ -153,6 +152,7 @@ fn session_to_response(session: ChannelImportSession) -> ImportSessionResponse {
         source_channel_id: session.source_channel_id,
         source_channel_name: session.source_channel_name,
         status: session.status.as_str().to_string(),
+        require_private_target: session.require_private_target,
         warm_until: session.warm_until.timestamp(),
         retry_after_secs,
         session_expires_at: session.session_expires_at.map(|t| t.timestamp()),
@@ -306,48 +306,6 @@ async fn authorize_batch_media(
     Ok(authorized)
 }
 
-/// Every caller (including allowlisted import operators) must have read access
-/// to the target channel before viewing session metadata.
-async fn can_view_session(
-    state: &AppState,
-    community: CommunityId,
-    principal: &Principal,
-    session: &ChannelImportSession,
-) -> Result<bool, Error> {
-    state
-        .can_read_channel_cached(community, &principal.actor.to_bytes(), session.channel_id)
-        .await
-        .map_err(|_| Error::unavailable())
-}
-
-async fn filter_viewable_sessions(
-    state: &AppState,
-    community: CommunityId,
-    principal: &Principal,
-    sessions: Vec<ChannelImportSession>,
-) -> Result<Vec<ChannelImportSession>, Error> {
-    let actor_bytes = principal.actor.to_bytes();
-    let mut cache: HashMap<Uuid, bool> = HashMap::new();
-    let mut visible = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        let allowed = match cache.get(&session.channel_id).copied() {
-            Some(v) => v,
-            None => {
-                let v = state
-                    .can_read_channel_cached(community, &actor_bytes, session.channel_id)
-                    .await
-                    .map_err(|_| Error::unavailable())?;
-                cache.insert(session.channel_id, v);
-                v
-            }
-        };
-        if allowed {
-            visible.push(session);
-        }
-    }
-    Ok(visible)
-}
-
 /// `POST /buzz/v1/imports/jobs`
 ///
 /// Start a new historical import session or resume an existing open session for
@@ -398,6 +356,7 @@ pub(super) async fn start_or_resume_job(
                 source_channel_id: req.source_channel_id.trim().to_string(),
                 source_channel_name: req.source_channel_name.trim().to_string(),
                 total_messages: req.total_messages,
+                require_private_target: req.require_private_target,
             },
         )
         .await
@@ -427,14 +386,15 @@ pub(super) async fn list_jobs(
     require_import_enabled(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
+    let actor_bytes = principal.actor.to_bytes();
 
-    let all_sessions = state
+    // Fresh primary-DB visibility read (never cached membership) so a removed
+    // member cannot read private import metadata after removal.
+    let sessions = state
         .db
-        .list_channel_import_sessions(Scope::Community(community))
+        .list_channel_import_sessions_for_reader(Scope::Community(community), &actor_bytes)
         .await
-        .map_err(|_| Error::unavailable())?;
-    let sessions = filter_viewable_sessions(&state, community, &principal, all_sessions)
-        .await?
+        .map_err(|_| Error::unavailable())?
         .into_iter()
         .map(session_to_response)
         .collect();
@@ -460,17 +420,14 @@ pub(super) async fn get_job(
     require_import_enabled(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
+    let actor_bytes = principal.actor.to_bytes();
 
     let session = state
         .db
-        .get_channel_import_session(Scope::Community(community), job_id)
+        .get_channel_import_session_for_reader(Scope::Community(community), job_id, &actor_bytes)
         .await
         .map_err(|_| Error::unavailable())?
         .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
-
-    if !can_view_session(&state, community, &principal, &session).await? {
-        return Err(Error::new(StatusCode::NOT_FOUND, "not_found"));
-    }
 
     Ok(no_store_json(StatusCode::OK, &session_to_response(session)))
 }
