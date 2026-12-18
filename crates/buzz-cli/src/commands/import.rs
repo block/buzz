@@ -530,6 +530,15 @@ pub fn verify_resume_parity(
             "resumed session reported a negative last_batch_seq".into(),
         ));
     }
+    let local_total_messages =
+        i32::try_from(batches.iter().map(Vec::len).sum::<usize>()).unwrap_or(i32::MAX);
+    if session.total_messages != local_total_messages {
+        return Err(CliError::Other(format!(
+            "local export produced {} messages, which does not match resumed session {} \
+             expected total ({}); the archive or conversion options changed since the session started",
+            local_total_messages, session.id, session.total_messages
+        )));
+    }
     if session.last_batch_seq == 0 {
         return Ok(());
     }
@@ -789,11 +798,16 @@ mod tests {
         let modified = vec![mk_msg("m1-changed", 10)];
         assert!(verify_resume_parity(&session, "slack", "C1", &[modified, b2]).is_err());
 
+        // Shortened export ending right at the committed cursor (same batch 1 digest,
+        // fewer total messages) must fail so resume cannot silently finalize a partial import.
+        assert!(verify_resume_parity(&session, "slack", "C1", std::slice::from_ref(&b1)).is_err());
+
         // Mismatched source channel must fail.
         assert!(verify_resume_parity(&session, "slack", "C2", std::slice::from_ref(&b1)).is_err());
 
         // Fewer batches than cursor must fail.
         session.last_batch_seq = 2;
+        session.total_messages = 1;
         assert!(verify_resume_parity(&session, "slack", "C1", &[b1]).is_err());
     }
 
