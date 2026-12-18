@@ -55,6 +55,10 @@ async fn acquire_push_gate_lock(tx: &mut sqlx::PgConnection, community: Communit
 /// Maximum claims for a malformed matcher job before it is discarded.
 pub const MAX_MATCH_ATTEMPTS: i32 = 8;
 
+/// Wake expiry relative to the signed event timestamp. Also bounds how
+/// long an exhausted matcher can hold content cleanup after a crash.
+pub const EVENT_USEFUL_SECS: i64 = 3600;
+
 /// Bound tenant admission attempts when a due community fences after the
 /// candidate read. A later tick can continue beyond this page if needed.
 const MATCH_CLAIM_COMMUNITY_CANDIDATES: i64 = 16;
@@ -1046,7 +1050,21 @@ where
             LIMIT $4
         )
         UPDATE push_match_queue q
-        SET state='matching', claim_id=$1, lease_until=$2, attempts=q.attempts+1
+        SET state='matching', claim_id=$1, attempts=q.attempts+1,
+            -- Earlier attempts can be reclaimed. Only the last one needs
+            -- protection from exhausted-job sweepers (including older pods)
+            -- while the event can still produce a wake. Missing events keep
+            -- the ordinary deadline. Use event time even for clock skew.
+            lease_until=CASE WHEN q.attempts+1 = $3 THEN
+                GREATEST($2::timestamptz, (
+                    -- Bound even malformed or imported timestamps by the
+                    -- relay's maximum live drift so cleanup can always retry.
+                    SELECT LEAST(e.created_at, now() + interval '15 minutes')
+                           + make_interval(secs => $6)
+                    FROM events e WHERE e.community_id=q.community_id AND e.id=q.event_id
+                    ORDER BY e.created_at DESC LIMIT 1
+                ))
+                ELSE $2 END
         FROM candidates c
         WHERE q.community_id=c.community_id AND q.event_id=c.event_id
         RETURNING q.community_id, q.event_id, q.attempts, q.retry_targets
@@ -1057,6 +1075,7 @@ where
         .bind(MAX_MATCH_ATTEMPTS)
         .bind(limit)
         .bind(community.as_uuid())
+        .bind(EVENT_USEFUL_SECS as f64)
         .fetch_all(tx.conn())
         .await?;
         tx.commit().await?;
@@ -3454,6 +3473,39 @@ mod postgres_tests {
         .execute(pool)
         .await
         .expect("seed matcher row");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn final_match_cannot_hold_cleanup_for_an_arbitrary_future_timestamp() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        seed_matcher_fixture(&pool, community, 7, MAX_MATCH_ATTEMPTS - 1, 1).await;
+        sqlx::query("UPDATE events SET created_at=now()+interval '1 year' WHERE community_id=$1")
+            .bind(community.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let batch = claim_due_match_batch(&pool, 1, before + chrono::Duration::seconds(30))
+            .await
+            .unwrap()
+            .unwrap();
+        let bounded: bool = sqlx::query_scalar(
+            "SELECT lease_until BETWEEN $3::timestamptz + interval '75 minutes'
+               AND now() + interval '75 minutes'
+             FROM push_match_queue WHERE community_id=$1 AND claim_id=$2",
+        )
+        .bind(community.as_uuid())
+        .bind(batch.claim_id)
+        .bind(before)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(bounded);
     }
 
     pub(super) async fn quiesce_test_community(pool: &PgPool, community: CommunityId) {

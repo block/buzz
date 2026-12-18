@@ -60,6 +60,13 @@ Content cleanup also removes signed file-metadata publications (kind 1063),
 without deleting referenced blobs. Mentions and pending delivery rows are
 removed before their source events.
 
+A selected push match with an active lease can stop content cleanup before
+deletion or roll back the current batch. If the worker crashes on its eighth
+and final attempt, the lease can last until one hour after the signed event
+time, capped at 75 minutes from claim. Retry the same request after the lease
+and any scheduled retry delay expire. This check applies to selected content
+batches. Account cleanup uses separate rules.
+
 Workflow cleanup deletes owned definitions with no runs, approvals or linked
 schedule history, removing each definition and its unused schedule claims in the same transaction.
 The complete group must fit `--batch-size` (maximum 100 rows); otherwise planning

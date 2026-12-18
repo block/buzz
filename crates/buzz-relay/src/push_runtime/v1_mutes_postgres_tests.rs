@@ -1852,7 +1852,13 @@ async fn expired_match_claim_keeps_the_last_legacy_attempt() {
     config.push_v1_mutes_enabled = false;
     config.push_skip_agents_only_enabled = false;
     let pool = state.db.pool();
-    let last = room.message(room.open, None, false);
+    let last = EventBuilder::new(Kind::Custom(9), "future")
+        .tag(Tag::parse(["h", &room.open.to_string()]).unwrap())
+        .custom_created_at(nostr::Timestamp::from(
+            (Utc::now().timestamp() + 600) as u64,
+        ))
+        .sign_with_keys(&room.sender)
+        .unwrap();
     let stale = room.message(room.open, None, false);
     for (event, attempts) in [(&last, 7_i32), (&stale, 6)] {
         room.ingest(event.clone()).await;
@@ -1868,13 +1874,25 @@ async fn expired_match_claim_keeps_the_last_legacy_attempt() {
         .unwrap();
     }
     let until = || Utc::now() + TimeDelta::minutes(1);
-    let batch = push::claim_due_match_batch(pool, 2, until())
+    // Pass an elapsed ordinary deadline so the real sweeper can run immediately.
+    let batch = push::claim_due_match_batch(pool, 2, Utc::now() - TimeDelta::seconds(1))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(batch.jobs.len(), 2);
-    sqlx::query("UPDATE push_match_queue SET lease_until=now()-interval '1 second' WHERE community_id=$1 AND claim_id=$2")
-        .bind(room.community.as_uuid()).bind(batch.claim_id).execute(pool).await.unwrap();
+    assert_eq!(push::reap_exhausted_matches(pool).await.unwrap(), 0);
+    let deadline: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT lease_until FROM push_match_queue WHERE community_id=$1 AND event_id=$2",
+    )
+    .bind(room.community.as_uuid())
+    .bind(last.id.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        deadline.timestamp(),
+        last.created_at.as_secs() as i64 + 3600
+    );
     // Only the younger job can be reclaimed. Its successor must survive
     // both the old matcher's enqueue and the old matcher's settlement.
     let next = push::claim_due_match_batch(pool, 2, until())
@@ -1896,10 +1914,17 @@ async fn expired_match_claim_keeps_the_last_legacy_attempt() {
         .unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].event_id, last.id.as_bytes().as_slice());
+    // The successor crashes on its last attempt. Once protection ends
+    // even the old sweep predicate must be able to release retention.
+    assert_eq!(push::reap_exhausted_matches(pool).await.unwrap(), 0);
+    sqlx::query("UPDATE push_match_queue SET lease_until=now()-interval '1 second' WHERE community_id=$1 AND claim_id=$2")
+        .bind(room.community.as_uuid()).bind(next.claim_id).execute(pool).await.unwrap();
+    assert_eq!(push::reap_exhausted_matches(pool).await.unwrap(), 1);
+    // Even if a late worker resumes with its old in-memory batch, a
+    // missing row must never confer permission to enqueue.
     process_match_batch(&state, next, until()).await;
-    let sent = push::claim_due_wakes(pool, room.community, 10, until())
+    assert!(push::claim_due_wakes(pool, room.community, 10, until())
         .await
-        .unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].event_id, stale.id.as_bytes().as_slice());
+        .unwrap()
+        .is_empty());
 }

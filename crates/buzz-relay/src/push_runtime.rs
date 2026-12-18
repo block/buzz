@@ -49,7 +49,6 @@ async fn run_push_task(
 }
 
 const CLAIM_SECS: i64 = 30;
-const EVENT_USEFUL_SECS: i64 = 3600;
 const MAX_ATTEMPTS: i32 = 8;
 /// Upper bound on one claimed matcher batch. Bounded well under
 /// `get_events_by_ids`' 500-id batch-fetch contract.
@@ -479,7 +478,8 @@ fn match_job(
             }
         }
         let Some(class) = class else { continue };
-        let event_deadline = job.event.event.created_at.as_secs() as i64 + EVENT_USEFUL_SECS;
+        let event_deadline =
+            job.event.event.created_at.as_secs() as i64 + buzz_db::push::EVENT_USEFUL_SECS;
         let expires_at = lease.expires_at.min(event_deadline);
         if expires_at <= Utc::now().timestamp() {
             continue;
