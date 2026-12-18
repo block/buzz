@@ -86,6 +86,53 @@ recorded separately; do not truncate them or treat this table as an authority
 to grant access. Before rollout, measure write latency and rows per event on
 representative staging traffic, including events with many distinct bases.
 
+### Historical repair and read-source rollout
+
+`BUZZ_MEDIA_REFERENCE_SOURCE` is read at startup and defaults to `legacy`.
+It only selects the source of candidates; it does not turn on private-media
+revocation or bypass membership, recipient, edit, or event visibility checks.
+Keep reads on `legacy` while bringing up continuous projection coverage:
+deploy the schema, drain old event/erasure executors, then enable the writer
+on **every** serving relay before starting the backfill.
+
+1. Start `media.references.v1` with `buzz-admin backfills --origin <admin-origin> start media.references.v1`.
+   The definition is manual, including when `BUZZ_AUTOMATIC_BACKFILLS=true`.
+   Start it off-peak and monitor database row-lock waits, ingest latency, and
+   pool saturation. A repair batch can hold `FOR SHARE` on up to 5,000 event
+   rows. Empty databases finish through the same start/validation lifecycle.
+2. Verify `completed` using `show media.references.v1`. The repair and
+   historical sweep walk bounded pages in one tenant at a time. Validation
+   persists a separate read-only cursor after each slice and can resume under
+   a new claim without restarting or marking partial checks successful. The
+   five-minute validation deadline applies to a slice, not the whole fleet.
+   Rehearse on representative payloads. The sweep removes reference rows with
+   absent or soft-deleted parents through its recorded bound. Validation
+   checks expected keys for live events and rejects physically missing parents
+   through the projection bound. Normal soft deletion can leave tombstone
+   rows after that sweep; indexed reads always require a live parent.
+3. Set `shadow_compare` on a staging relay and restart. Legacy stays authoritative.
+   At most one comparison per process runs at a time, using spare pool and
+   authorization capacity, with no queue. Watch `capacity` refusals during
+   the rehearsal. If the legacy lookup errors, times out, or exhausts its
+   budget, no comparison is launched; shadow metrics do not show whether
+   the index could have decided those requests. Histograms
+   `buzz_media_reference_shadow_seconds` and
+   `buzz_media_reference_shadow_legacy_seconds` time paired samples, and
+   `buzz_media_reference_shadow_mismatches_total` records both decisions.
+   The lookups use separate repeatable-read snapshots, so concurrent edits,
+   deletes, or membership changes can cause differences. Check mismatches
+   against quiescent fixtures before deciding whether to cut over.
+4. After validation and a satisfactory shadow run, set `index` and restart.
+   Requests fall back to legacy when this relay's writer is off, the backfill
+   is incomplete, or the tenant base is noncanonical. Do not configure `index`
+   early: a relay can switch on its next lookup after completion. Index
+   candidates are point-joined to current events and retain legacy extension
+   and profile eligibility. Restart with `legacy` to roll back reads. If the
+   writer fleet ever stopped maintaining the projection, **do not** reuse a
+   prior completion to re-enable indexed reads: restore writer coverage and
+   run a new repair under a new stable ID. A local enabled flag cannot prove
+   continuous coverage across other processes.
+
 ## Uploads and publication
 
 After the upload pipeline verifies the supplied bytes, the relay records

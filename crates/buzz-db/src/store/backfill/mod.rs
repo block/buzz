@@ -19,6 +19,7 @@
 
 mod definition;
 mod example;
+mod media_references;
 mod types;
 
 #[cfg(test)]
@@ -33,11 +34,12 @@ use sqlx::{PgConnection, PgPool, Row};
 
 pub use definition::{AnyBackfill, Backfill, BackfillTx, BoxFuture, StepResult};
 pub use example::{EventPosition, EventsWalk, EXAMPLE_BACKFILL_ID};
+pub use media_references::{MediaReferences, MEDIA_REFERENCES_BACKFILL_ID};
 pub use types::{
     BackfillId, BackfillRecord, BackfillState, Batch, BatchOutcome, BatchProgress, Claim, Control,
     Disposition, ExecutionLimits, InvalidBackfillId, InvalidLimits, RetryPolicy, StepError,
-    StepErrorKind, Validation, ValidationOutcome, ValidationResult, MAX_DESCRIPTION_CHARS,
-    MAX_DIAGNOSTIC_CHARS, MAX_ID_LEN, MAX_POSITION_BYTES,
+    StepErrorKind, Validation, ValidationOutcome, ValidationPage, ValidationResult,
+    MAX_DESCRIPTION_CHARS, MAX_DIAGNOSTIC_CHARS, MAX_ID_LEN, MAX_POSITION_BYTES,
 };
 
 use types::bounded;
@@ -133,7 +135,7 @@ const CAPTURE_GRACE: Duration = Duration::from_secs(1);
 // Declared after the SQL macros, which it uses.
 mod operator;
 
-use operator::{read_row, try_validation_lock, validate_read_only, Admission};
+use operator::{read_row, try_validation_lock, Admission};
 pub use operator::{Audited, Checked, LatestCheck, OperatorAction, OperatorRequest, Outcome};
 
 impl Db {
@@ -958,8 +960,8 @@ impl BackfillStore {
             self.read_validation(definition, claim, limits),
         )
         .await;
-        let (mut tx, verdict) = match read {
-            Ok(Ok(ValidationRead::Verdict(tx, verdict))) => (tx, verdict),
+        let (mut tx, verdict, cursor) = match read {
+            Ok(Ok(ValidationRead::Verdict(tx, verdict, cursor))) => (tx, verdict, cursor),
             Ok(Ok(ValidationRead::Stale)) => return Ok(ValidationOutcome::Stale),
             Ok(Ok(ValidationRead::Busy)) => return Ok(ValidationOutcome::Busy),
             Ok(Err(error)) => {
@@ -974,6 +976,33 @@ impl BackfillStore {
                     .record_failure(claim, BackfillState::Validating, &error, limits)
                     .await
                     .map(ValidationOutcome::Failed);
+            }
+        };
+        let verdict = match verdict {
+            ValidationPage::Finish(verdict) => verdict,
+            ValidationPage::Advance(next) => {
+                lock_row(&mut tx, &claim.id).await?;
+                let changed = sqlx::query(
+                    "UPDATE backfills SET validation_checkpoint = $4, attempts = 0,
+                         retry_at = NULL, last_error = NULL, updated_at = clock_timestamp()
+                     WHERE id = $1 AND generation = $2 AND claim_owner = $3
+                       AND claim_until > clock_timestamp() AND state = 'validating'
+                       AND validation_checkpoint IS NOT DISTINCT FROM $5",
+                )
+                .bind(claim.id.as_str())
+                .bind(claim.generation)
+                .bind(&claim.owner)
+                .bind(next)
+                .bind(&cursor)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                tx.commit().await?;
+                return Ok(if changed == 1 {
+                    ValidationOutcome::Advanced
+                } else {
+                    ValidationOutcome::Stale
+                });
             }
         };
         let (state, outcome, detail) = match &verdict {
@@ -991,7 +1020,8 @@ impl BackfillStore {
                  completed_at = CASE WHEN $4 = 'completed' THEN clock_timestamp() END, \
                  claim_owner = NULL, claim_until = NULL, updated_at = clock_timestamp() \
              WHERE id = $1 AND generation = $2 AND claim_owner = $3 \
-               AND claim_until > clock_timestamp() AND state = 'validating'",
+               AND claim_until > clock_timestamp() AND state = 'validating' \
+               AND validation_checkpoint IS NOT DISTINCT FROM $7",
         )
         .bind(claim.id.as_str())
         .bind(claim.generation)
@@ -999,6 +1029,7 @@ impl BackfillStore {
         .bind(state.as_str())
         .bind(outcome.as_str())
         .bind(&detail)
+        .bind(&cursor)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1032,8 +1063,32 @@ impl BackfillStore {
             return Ok(ValidationRead::Stale);
         }
         let bound: Option<B::Position> = decode(current.upper_bound.as_ref(), "bound")?;
-        let verdict = validate_read_only(&mut tx, definition, bound.as_ref()).await??;
-        Ok(ValidationRead::Verdict(tx.tx, verdict))
+        let cursor: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT validation_checkpoint FROM backfills WHERE id=$1")
+                .bind(claim.id.as_str())
+                .fetch_one(tx.conn())
+                .await?;
+        sqlx::query("SAVEPOINT backfill_validation")
+            .execute(tx.conn())
+            .await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(tx.conn())
+            .await?;
+        let verdict = definition
+            .validate_page(&mut tx, bound.as_ref(), cursor.as_ref())
+            .await;
+        sqlx::query("ROLLBACK TO SAVEPOINT backfill_validation")
+            .execute(tx.conn())
+            .await?;
+        let verdict = verdict?;
+        if let ValidationPage::Advance(next) = &verdict {
+            if cursor.as_ref() == Some(next) || next.to_string().len() > MAX_POSITION_BYTES {
+                return Err(StepError::blocked(
+                    "validation checkpoint did not advance or exceeded its size bound",
+                ));
+            }
+        }
+        Ok(ValidationRead::Verdict(tx.tx, verdict, cursor))
     }
 }
 
@@ -1044,7 +1099,11 @@ enum ValidationRead {
     /// Another validation holds the lock.
     Busy,
     /// The verdict, with the transaction that holds the validation lock.
-    Verdict(sqlx::Transaction<'static, sqlx::Postgres>, Validation),
+    Verdict(
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        ValidationPage,
+        Option<serde_json::Value>,
+    ),
 }
 
 /// Refuse to run `claim` with another definition: its steps would mutate or

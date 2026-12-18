@@ -93,6 +93,7 @@ Read once at startup.
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_MEDIA_REFERENCE_WRITER_ENABLED` | `false` | Write structured media references for newly admitted events. |
+| `BUZZ_MEDIA_REFERENCE_SOURCE` | `legacy` | Private media reference lookup source: legacy, shadow_compare, or index. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
 | `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |

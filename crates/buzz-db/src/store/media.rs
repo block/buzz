@@ -1,10 +1,16 @@
 //! Fresh media reads use primary-database event and channel state.
 use crate::Scope;
 use crate::{Db, DbError, Result};
-use buzz_core::{kind, media::reference_hashes, CommunityId};
+use buzz_core::{
+    kind,
+    media::{reference_hashes, tenant_url_base},
+    CommunityId,
+};
 use buzz_datastore_tracing::datastore_span;
 use futures_util::TryStreamExt;
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{PgConnection, Postgres, QueryBuilder, Row};
+
+mod reference_index;
 
 // Unqualified tags lets this exact expression serve indexes and aliased probes.
 // Keep DDL/catalog and Rust target parity covered by the PostgreSQL tests.
@@ -46,6 +52,42 @@ pub enum MediaAccess {
     NoReference,
     /// References exist but none is currently readable.
     Restricted,
+}
+
+/// Candidate source for private-media authorization. Visibility is unchanged.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MediaReferenceSource {
+    /// Existing event probes (default and instant rollback).
+    #[default]
+    Legacy,
+    /// Legacy authority plus a best-effort, bounded comparison.
+    ShadowCompare,
+    /// Use the reference projection only after durable validation.
+    Index,
+}
+
+impl std::str::FromStr for MediaReferenceSource {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "shadow_compare" => Ok(Self::ShadowCompare),
+            "index" => Ok(Self::Index),
+            _ => Err("BUZZ_MEDIA_REFERENCE_SOURCE must be legacy, shadow_compare, or index"),
+        }
+    }
+}
+
+impl MediaAccess {
+    fn comparison_label(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::UploaderPreview => "uploader_preview",
+            Self::NoReference => "no_reference",
+            Self::Restricted => "restricted",
+        }
+    }
 }
 
 /// Original message and its latest live edit in one primary-database snapshot.
@@ -188,7 +230,6 @@ impl Db {
     /// messages that reference the hash in every channel and checks the
     /// reader's membership in those channels.
     #[allow(clippy::too_many_arguments)] // Complete tenant/media/reader authority stays explicit.
-    #[datastore_span(name = "media_access", system = "postgresql")]
     pub async fn media_access(
         &self,
         scope: Scope,
@@ -199,8 +240,64 @@ impl Db {
         for_publication: bool,
         visible: fn(&nostr::Event, &[u8]) -> bool,
     ) -> Result<MediaAccess> {
-        let community = scope.whole_community_key()?;
-        let _permit = tokio::time::timeout(
+        self.media_access_with_source(
+            MediaReferenceSource::Legacy,
+            scope,
+            sha256,
+            ext,
+            base,
+            pubkey,
+            for_publication,
+            visible,
+        )
+        .await
+    }
+
+    /// Resolve access with the configured reference source. An incomplete
+    /// backfill or a noncanonical tenant base retains legacy authorization.
+    /// A comparison runs at most one independent, best-effort lookup per
+    /// process and never waits on or changes the legacy result.
+    #[allow(clippy::too_many_arguments)] // The complete authority remains explicit.
+    #[datastore_span(name = "media_access", system = "postgresql")]
+    pub async fn media_access_with_source(
+        &self,
+        source: MediaReferenceSource,
+        scope: Scope,
+        sha256: &str,
+        ext: &str,
+        base: &str,
+        pubkey: &[u8],
+        for_publication: bool,
+        visible: fn(&nostr::Event, &[u8]) -> bool,
+    ) -> Result<MediaAccess> {
+        let lookup = MediaLookup {
+            community: scope.whole_community_key()?,
+            sha256,
+            ext,
+            base,
+            pubkey,
+            for_publication,
+            visible,
+        };
+        // A pod configured not to maintain the index must not enforce it.
+        // Continuous writer coverage across the fleet is a rollout invariant.
+        let source = if super::event_follow_up::media_reference_writer_enabled() {
+            source
+        } else {
+            MediaReferenceSource::Legacy
+        };
+        let canonical = if source == MediaReferenceSource::Legacy {
+            None
+        } else {
+            tenant_url_base(base)
+        };
+        let requested_index = if source == MediaReferenceSource::Index {
+            canonical
+        } else {
+            None
+        };
+        let comparing = source == MediaReferenceSource::ShadowCompare && canonical.is_some();
+        let permit = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             self.media_authorization_slots.acquire(),
         )
@@ -212,81 +309,127 @@ impl Db {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
-        let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        let result = async {
+        let legacy_start = comparing.then(std::time::Instant::now);
+        let result = media_lookup(connection, &lookup, requested_index, false).await?;
+        let access = result
+            .ok_or_else(|| DbError::InvalidData("media lookup did not return a decision".into()))?;
+        drop(permit);
+        if let Some(start) = legacy_start {
+            self.schedule_media_comparison(&lookup, access, start.elapsed());
+        }
+        Ok(access)
+    }
+
+    fn schedule_media_comparison(
+        &self,
+        lookup: &MediaLookup<'_>,
+        authoritative: MediaAccess,
+        legacy_elapsed: std::time::Duration,
+    ) {
+        static SHADOW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let Ok(shadow) = SHADOW.try_acquire() else {
+            return;
+        };
+        let Ok(authorization) = self.media_authorization_slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let Some(connection) = self.pool.try_acquire() else {
+            return;
+        };
+        let (sha256, ext, base, pubkey) = (
+            lookup.sha256.to_owned(),
+            lookup.ext.to_owned(),
+            lookup.base.to_owned(),
+            lookup.pubkey.to_vec(),
+        );
+        let (community, for_publication, visible) =
+            (lookup.community, lookup.for_publication, lookup.visible);
+        tokio::spawn(async move {
+            let (_shadow, _authorization) = (shadow, authorization);
+            let start = std::time::Instant::now();
+            let lookup = MediaLookup {
+                community,
+                sha256: &sha256,
+                ext: &ext,
+                base: &base,
+                pubkey: &pubkey,
+                for_publication,
+                visible,
+            };
+            let result = media_lookup(connection, &lookup, tenant_url_base(&base), true).await;
+            let outcome = match result {
+                Ok(Some(indexed)) => {
+                    if indexed != authoritative {
+                        tracing::debug!(
+                            legacy = authoritative.comparison_label(),
+                            index = indexed.comparison_label(),
+                            "media reference comparison differs"
+                        );
+                        metrics::counter!("buzz_media_reference_shadow_mismatches_total", "legacy" => authoritative.comparison_label(), "index" => indexed.comparison_label()).increment(1);
+                        "mismatch"
+                    } else {
+                        "match"
+                    }
+                }
+                Ok(None) => "incomplete",
+                Err(_) => "error",
+            };
+            metrics::histogram!("buzz_media_reference_shadow_seconds", "outcome" => outcome)
+                .record(start.elapsed().as_secs_f64());
+            metrics::histogram!("buzz_media_reference_shadow_legacy_seconds", "outcome" => outcome)
+                .record(legacy_elapsed.as_secs_f64());
+        });
+    }
+}
+
+struct MediaLookup<'a> {
+    community: CommunityId,
+    sha256: &'a str,
+    ext: &'a str,
+    base: &'a str,
+    pubkey: &'a [u8],
+    for_publication: bool,
+    visible: fn(&nostr::Event, &[u8]) -> bool,
+}
+
+async fn media_lookup(
+    connection: sqlx::pool::PoolConnection<Postgres>,
+    lookup: &MediaLookup<'_>,
+    index_base: Option<&str>,
+    shadow: bool,
+) -> Result<Option<MediaAccess>> {
+    let &MediaLookup {
+        community,
+        sha256,
+        base,
+        pubkey,
+        for_publication,
+        ..
+    } = lookup;
+    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    let result = async {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql(MEDIA_LOOKUP_SETTINGS_SQL)
-            .execute(&mut *tx)
-            .await?;
+            .execute(&mut *tx).await?;
+        sqlx::raw_sql(MEDIA_LOOKUP_SETTINGS_SQL).execute(&mut *tx).await?;
+        let index_base = if let Some(key) = index_base {
+            if reference_index::completed(&mut tx).await? { Some(key) }
+            else if shadow { return Ok(None); }
+            else {
+                metrics::counter!("buzz_media_reference_index_incomplete_total").increment(1);
+                None
+            }
+        } else { None };
         let uploaded: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_uploaders WHERE community_id=$1 AND sha256=$2 AND pubkey=$3)")
             .bind(community.as_uuid()).bind(sha256).bind(pubkey).fetch_one(&mut *tx).await?;
         if uploaded && for_publication {
-            return Ok(MediaAccess::Allowed);
+            return Ok(Some(MediaAccess::Allowed));
         }
-
-        let needles = media_reference_needles(sha256, ext, base);
-        let mut referenced = false;
-        let mut scanned_bytes = 0usize;
-        // Prefer readable live references before counting any inaccessible rows.
-        // The second pass only classifies absence; it can stop at the first real reference.
-        for readable_only in [true, false] {
-            for probe in 0..4 {
-                let mut query = media_reference_query(
-                    community,
-                    sha256,
-                    pubkey,
-                    &needles,
-                    probe,
-                    readable_only,
-                );
-                // Stream candidates: a frequently shared hash must not allocate
-                // 1,025 full message bodies before finding the first readable one.
-                let statement = query.build();
-                let mut rows = statement.fetch(&mut *tx);
-                let mut count = 0;
-                while let Some(row) = rows.try_next().await? {
-                    count += 1;
-                    let content: &str = row.try_get("content")?;
-                    let tags: serde_json::Value = row.try_get("tags")?;
-                    scanned_bytes = scanned_bytes
-                        .saturating_add(content.len())
-                        .saturating_add(tags.to_string().len());
-                    if count > 1024 || scanned_bytes > 16 * 1024 * 1024 {
-                        return Err(DbError::InvalidData(
-                            "media reference work budget exceeded".into(),
-                        ));
-                    }
-                    let readable: bool = row.try_get("readable")?;
-                    let stored = crate::event::row_to_stored_event(row)?.ok_or_else(|| {
-                        DbError::InvalidData("malformed media reference event".into())
-                    })?;
-                    let event = &stored.event;
-                    if !reference_hashes(event, base).contains(sha256) {
-                        continue;
-                    }
-                    referenced = true;
-                    if !readable_only {
-                        break;
-                    }
-                    let kind = event.kind.as_u16() as u32;
-                    let tagged = event.tags.iter().any(|tag| matches!(tag.as_slice(), [name, value, ..] if name == "p" && value == &hex::encode(pubkey)));
-                    let private_ok = (!kind::P_GATED_KINDS.contains(&kind) || tagged)
-                        && (kind != kind::KIND_AGENT_ENGRAM
-                            || event.pubkey.as_bytes() == pubkey
-                            || tagged);
-                    if readable && private_ok && visible(event, pubkey) {
-                        return Ok(MediaAccess::Allowed);
-                    }
-                }
-                if referenced && !readable_only {
-                    break;
-                }
-            }
-            if referenced && !readable_only {
-                break;
-            }
+        let reference = match index_base {
+            Some(tenant) => reference_index::probe(&mut tx, lookup, tenant).await?,
+            None => legacy_probes(&mut tx, lookup).await?,
+        };
+        if reference == Reference::Readable {
+            return Ok(Some(MediaAccess::Allowed));
         }
         // Community icons are current community state; commands validate their
         // structured URLs before updating this row. They grant community access.
@@ -300,7 +443,7 @@ impl Db {
             .as_deref()
             == Some(sha256)
         {
-            return Ok(MediaAccess::Allowed);
+            return Ok(Some(MediaAccess::Allowed));
         }
         let published: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM media_publications WHERE community_id=$1 AND sha256=$2)",
@@ -309,20 +452,128 @@ impl Db {
         .bind(sha256)
         .fetch_one(&mut *tx)
         .await?;
-        if referenced || published {
-            Ok(MediaAccess::Restricted)
+        Ok(Some(if reference == Reference::Restricted || published {
+            MediaAccess::Restricted
         } else if uploaded {
-            Ok(MediaAccess::UploaderPreview)
+            MediaAccess::UploaderPreview
         } else {
-            Ok(MediaAccess::NoReference)
+            MediaAccess::NoReference
+        }))
+    }.await;
+    // Keep the permit until the writer finishes draining its transaction.
+    tx.rollback().await?;
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    Readable,
+    Restricted,
+    None,
+}
+
+async fn legacy_probes(conn: &mut PgConnection, lookup: &MediaLookup<'_>) -> Result<Reference> {
+    let needles = media_reference_needles(lookup.sha256, lookup.ext, lookup.base);
+    let mut scanned_bytes = 0;
+    let mut referenced = false;
+    for readable_only in [true, false] {
+        for probe in 0..4 {
+            let query = media_reference_query(
+                lookup.community,
+                lookup.sha256,
+                lookup.pubkey,
+                &needles,
+                probe,
+                readable_only,
+            );
+            match scan_probe(
+                conn,
+                lookup,
+                query,
+                readable_only,
+                &mut scanned_bytes,
+                &mut ProbeCursor::default(),
+            )
+            .await?
+            {
+                Reference::Readable => return Ok(Reference::Readable),
+                Reference::Restricted => referenced = true,
+                Reference::None => {}
+            }
+            if referenced && !readable_only {
+                return Ok(Reference::Restricted);
+            }
         }
-        }.await;
-        // Dropping a streaming lookup queues rollback asynchronously. Await it
-        // while the permit is held so response completion cannot free capacity
-        // while the writer is still draining the query/transaction.
-        tx.rollback().await?;
-        result
     }
+    Ok(Reference::None)
+}
+
+type CandidateKey = (chrono::DateTime<chrono::Utc>, Vec<u8>);
+
+#[derive(Default)]
+struct ProbeCursor {
+    count: usize,
+    capture_first: bool,
+    first: Option<CandidateKey>,
+}
+
+// scope-lint: manual: the callers build tenant-scoped legacy or index probes and this function executes them unmodified
+async fn scan_probe(
+    conn: &mut PgConnection,
+    lookup: &MediaLookup<'_>,
+    mut query: QueryBuilder<Postgres>,
+    readable_only: bool,
+    scanned_bytes: &mut usize,
+    cursor: &mut ProbeCursor,
+) -> Result<Reference> {
+    let statement = query.build();
+    let mut rows = statement.fetch(conn);
+    let reader = hex::encode(lookup.pubkey);
+    let mut referenced = false;
+    // Stream candidates under the legacy row and aggregate payload budgets.
+    while let Some(row) = rows.try_next().await? {
+        cursor.count += 1;
+        if cursor.capture_first && cursor.count == 1 {
+            cursor.first = Some((row.try_get("created_at")?, row.try_get("id")?));
+        }
+        let content: &str = row.try_get("content")?;
+        let tags: serde_json::Value = row.try_get("tags")?;
+        *scanned_bytes = scanned_bytes
+            .saturating_add(content.len())
+            .saturating_add(tags.to_string().len());
+        if cursor.count > 1024 || *scanned_bytes > 16 * 1024 * 1024 {
+            return Err(DbError::InvalidData(
+                "media reference work budget exceeded".into(),
+            ));
+        }
+        let readable: bool = row.try_get("readable")?;
+        let stored = crate::event::row_to_stored_event(row)?
+            .ok_or_else(|| DbError::InvalidData("malformed media reference event".into()))?;
+        let event = &stored.event;
+        if !reference_hashes(event, lookup.base).contains(lookup.sha256) {
+            continue;
+        }
+        referenced = true;
+        if !readable_only {
+            return Ok(Reference::Restricted);
+        }
+        let kind = event.kind.as_u16() as u32;
+        let tagged = event.tags.iter().any(
+            |tag| matches!(tag.as_slice(), [name, value, ..] if name == "p" && value == &reader),
+        );
+        let private_ok = (!kind::P_GATED_KINDS.contains(&kind) || tagged)
+            && (kind != kind::KIND_AGENT_ENGRAM
+                || event.pubkey.as_bytes() == lookup.pubkey
+                || tagged);
+        if readable && private_ok && (lookup.visible)(event, lookup.pubkey) {
+            return Ok(Reference::Readable);
+        }
+    }
+    Ok(if referenced {
+        Reference::Restricted
+    } else {
+        Reference::None
+    })
 }
 
 pub(super) fn media_reference_query(
@@ -345,18 +596,8 @@ pub(super) fn media_reference_query(
         .push_bind(*community.as_uuid())
         .push(" AND e.deleted_at IS NULL");
     if probe == 2 {
-        // Never scan message bodies. Only profiles and personas have content references;
-        // current profiles are indexed by community/kind/deleted_at.
-        query
-            .push(" AND e.kind IN (0,30175) AND (strpos(e.content, ")
-            .push_bind(sha256)
-            .push(") > 0) AND CASE WHEN e.content IS JSON OBJECT THEN ((e.kind=0 AND ((jsonb_typeof(COALESCE(e.content::jsonb->'picture', e.content::jsonb->'image'))='string' AND strpos(COALESCE(e.content::jsonb->'picture',e.content::jsonb->'image') #>> '{}', ")
-            .push_bind(sha256)
-            .push(") > 0) OR (jsonb_typeof(e.content::jsonb->'banner')='string' AND strpos(e.content::jsonb->>'banner', ")
-            .push_bind(sha256)
-            .push(") > 0))) OR (e.kind=30175 AND jsonb_typeof(e.content::jsonb->'avatar_url')='string' AND strpos(e.content::jsonb->>'avatar_url', ")
-            .push_bind(sha256)
-            .push(") > 0)) ELSE false END");
+        query.push(" AND ");
+        push_profile_match(&mut query, sha256);
     } else {
         let selected: Vec<serde_json::Value> = if probe == 0 {
             needles[..1].to_vec()
@@ -383,147 +624,14 @@ pub(super) fn media_reference_query(
     query.push(if readable_only { "true" } else { "false" });
     query.push(" AS readable FROM matched e WHERE true");
     if readable_only {
-        query.push(
-                " AND (e.deleted_at IS NULL AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
-                     SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
-                     AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
-                         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \
-                         AND m.removed_at IS NULL AND m.role::text <> 'writer' AND m.pubkey="
-            );
-        query
-            .push_bind(pubkey)
-            .push(format!(
-                ")))) AND (e.kind <> 40003 OR EXISTS (SELECT 1 FROM events original \
-                WHERE original.community_id=e.community_id AND original.channel_id=e.channel_id \
-                AND original.deleted_at IS NULL AND original.kind IN ({}) \
-                AND ",
-                edit_governed_kinds_sql(),
-            ))
-            .push(edit_target("e"))
-            .push(
-                "=original.id AND NOT EXISTS (SELECT 1 FROM events newer \
-                    WHERE newer.community_id=e.community_id AND newer.channel_id=e.channel_id \
-                    AND newer.kind=40003 AND newer.deleted_at IS NULL \
-                    AND (newer.created_at,newer.id) > (e.created_at,e.id) AND ",
-            )
-            .push(edit_target("newer"))
-            .push("=original.id))) ");
-        if probe == 3 {
-            // The renderer retains snapshots unless the original or any live
-            // edit suppresses them; later body edits never undo suppression.
-            query.push(format!("AND e.kind IN ({}) AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb) AND EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
-            .push(edit_target("edit")).push("=e.id) AND NOT EXISTS (SELECT 1 FROM events suppressed WHERE suppressed.community_id=e.community_id AND suppressed.channel_id=e.channel_id AND suppressed.kind=40003 AND suppressed.deleted_at IS NULL AND ")
-            .push(edit_target("suppressed")).push("=e.id AND EXISTS (SELECT 1 FROM jsonb_array_elements(suppressed.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb))");
-        } else {
-            query.push(format!("AND (e.kind NOT IN ({}) OR NOT EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
-            .push(edit_target("edit")).push("=e.id))");
-        }
-        query.push(")");
+        push_readable_channel_and_edits(&mut query, pubkey, probe == 3);
     }
     if probe != 2 {
-        query.push(" AND (");
-        let selected = if probe == 0 {
-            &needles[..1]
-        } else {
-            &needles[1..]
-        };
-        for (i, tag) in ["imeta", "picture", "emoji", "link-preview"]
-            .into_iter()
-            .enumerate()
-        {
-            let matching: Vec<serde_json::Value> = selected
-                .iter()
-                .filter(|needle| {
-                    needle[0][0].as_str() == Some(tag) && (probe != 3 || tag == "link-preview")
-                })
-                .cloned()
-                .collect();
-            if i > 0 {
-                query.push(" OR ");
-            }
-            query.push("(");
-            if tag == "picture" {
-                query.push("e.kind=39000 AND ");
-            }
-            if tag == "emoji" {
-                query.push("e.kind IN (10030,30030,30180) AND ");
-            }
-            let preview_urls = (tag == "link-preview").then(|| {
-                matching
-                    .iter()
-                    .filter_map(|needle| needle[0][1].as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()
-            });
-            query
-                .push("e.tags @> ANY(")
-                .push_bind(matching)
-                .push("::jsonb[])");
-            if tag == "imeta" && probe == 0 {
-                // A bare x marker is not a reference. Require the matching URL
-                // in that same tag before charging this row to the work budget.
-                let urls: Vec<serde_json::Value> = needles
-                    .iter()
-                    .filter_map(|needle| needle[0][1].as_str())
-                    .filter(|value| value.starts_with("url "))
-                    .map(|value| serde_json::json!([value]))
-                    .collect();
-                query.push(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS imeta(value) WHERE imeta.value @> ")
-                    .push_bind(serde_json::json!(["imeta", format!("x {sha256}")]))
-                    .push(" AND imeta.value @> ANY(").push_bind(urls).push("::jsonb[]))");
-            }
-            if let Some(urls) = preview_urls {
-                // Containment ignores array positions. Recheck the actual
-                // snapshot fields before non-counting rows consume the budget.
-                query.push(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS preview(value) \
-                    WHERE preview.value->>0='link-preview' AND preview.value->>1='snapshot' \
-                    AND preview.value->>2='1' AND CASE WHEN jsonb_typeof(preview.value)='array' \
-                    THEN jsonb_array_length(preview.value)=11 ELSE false END \
-                    AND (preview.value->>7 = ANY(")
-                    .push_bind(urls.clone()).push("::text[]) OR preview.value->>9 = ANY(")
-                    .push_bind(urls).push("::text[])))");
-            }
-            query.push(")");
-        }
-        query.push(")");
+        query.push(" AND ");
+        push_tag_match(&mut query, sha256, needles, probe);
     }
     if readable_only {
-        // Match the ordinary visibility classes before budgeting candidates.
-        // The relay predicate still performs its authoritative final check.
-        let gated: Vec<i32> = kind::P_GATED_KINDS
-            .iter()
-            .chain(kind::RESULT_GATED_KINDS)
-            .map(|kind| *kind as i32)
-            .collect();
-        let author_only: Vec<i32> = kind::AUTHOR_ONLY_KINDS
-            .iter()
-            .map(|kind| *kind as i32)
-            .collect();
-        let shared: Vec<i32> = kind::SHARED_GATED_KINDS
-            .iter()
-            .map(|kind| *kind as i32)
-            .collect();
-        query
-            .push(" AND (kind <> ALL(")
-            .push_bind(gated)
-            .push(") OR tags @> ")
-            .push_bind(serde_json::json!([["p", hex::encode(pubkey)]]))
-            .push(")");
-        query
-            .push(" AND (kind <> ALL(")
-            .push_bind(author_only)
-            .push(") OR pubkey=")
-            .push_bind(pubkey)
-            .push(")");
-        query
-            .push(" AND (kind <> ")
-            .push_bind(kind::KIND_AGENT_ENGRAM as i32)
-            .push(" OR pubkey=")
-            .push_bind(pubkey)
-            .push(" OR tags @> ")
-            .push_bind(serde_json::json!([["p", hex::encode(pubkey)]]))
-            .push(")");
-        query.push(" AND (kind <> ALL(").push_bind(shared).push(") OR pubkey=").push_bind(pubkey)
-            .push(" OR jsonb_path_query_array(tags, 'strict $[*] ? (@[0] == \"shared\")') = '[[\"shared\",\"true\"]]'::jsonb)");
+        push_visibility(&mut query, pubkey);
     }
     if probe == 2 {
         query
@@ -533,6 +641,183 @@ pub(super) fn media_reference_query(
     }
     query.push(" LIMIT 1025");
     query
+}
+
+// scope-lint: manual: adds only predicates that correlate channels, members and edits to the scoped event
+fn push_readable_channel_and_edits(
+    query: &mut QueryBuilder<Postgres>,
+    pubkey: &[u8],
+    retained_preview: bool,
+) {
+    query.push(
+                " AND (e.deleted_at IS NULL AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
+                     SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id \
+                     AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS ( \
+                         SELECT 1 FROM channel_members m WHERE m.community_id=c.community_id AND m.channel_id=c.id \
+                         AND m.removed_at IS NULL AND m.role::text <> 'writer' AND m.pubkey="
+            );
+    query
+        .push_bind(pubkey)
+        .push(format!(
+            ")))) AND (e.kind <> 40003 OR EXISTS (SELECT 1 FROM events original \
+                WHERE original.community_id=e.community_id AND original.channel_id=e.channel_id \
+                AND original.deleted_at IS NULL AND original.kind IN ({}) \
+                AND ",
+            edit_governed_kinds_sql(),
+        ))
+        .push(edit_target("e"))
+        .push(
+            "=original.id AND NOT EXISTS (SELECT 1 FROM events newer \
+                    WHERE newer.community_id=e.community_id AND newer.channel_id=e.channel_id \
+                    AND newer.kind=40003 AND newer.deleted_at IS NULL \
+                    AND (newer.created_at,newer.id) > (e.created_at,e.id) AND ",
+        )
+        .push(edit_target("newer"))
+        .push("=original.id))) ");
+    if retained_preview {
+        // The renderer retains snapshots unless the original or any live
+        // edit suppresses them; later body edits never undo suppression.
+        query.push(format!("AND e.kind IN ({}) AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb) AND EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
+            .push(edit_target("edit")).push("=e.id) AND NOT EXISTS (SELECT 1 FROM events suppressed WHERE suppressed.community_id=e.community_id AND suppressed.channel_id=e.channel_id AND suppressed.kind=40003 AND suppressed.deleted_at IS NULL AND ")
+            .push(edit_target("suppressed")).push("=e.id AND EXISTS (SELECT 1 FROM jsonb_array_elements(suppressed.tags) marker(value) WHERE marker.value='[\"link-preview\",\"none\"]'::jsonb))");
+    } else {
+        query.push(format!("AND (e.kind NOT IN ({}) OR NOT EXISTS (SELECT 1 FROM events edit WHERE edit.community_id=e.community_id AND edit.channel_id=e.channel_id AND edit.kind=40003 AND edit.deleted_at IS NULL AND ", edit_governed_kinds_sql()))
+            .push(edit_target("edit")).push("=e.id))");
+    }
+    query.push(")");
+}
+
+// scope-lint: manual: tag predicates inspect only the already tenant-scoped event
+fn push_tag_match(
+    query: &mut QueryBuilder<Postgres>,
+    sha256: &str,
+    needles: &[serde_json::Value],
+    probe: usize,
+) {
+    query.push("(");
+    let selected = if probe == 0 {
+        &needles[..1]
+    } else {
+        &needles[1..]
+    };
+    for (i, tag) in ["imeta", "picture", "emoji", "link-preview"]
+        .into_iter()
+        .enumerate()
+    {
+        let matching: Vec<serde_json::Value> = selected
+            .iter()
+            .filter(|needle| {
+                needle[0][0].as_str() == Some(tag) && (probe != 3 || tag == "link-preview")
+            })
+            .cloned()
+            .collect();
+        if i > 0 {
+            query.push(" OR ");
+        }
+        query.push("(");
+        if tag == "picture" {
+            query.push("e.kind=39000 AND ");
+        }
+        if tag == "emoji" {
+            query.push("e.kind IN (10030,30030,30180) AND ");
+        }
+        let preview_urls = (tag == "link-preview").then(|| {
+            matching
+                .iter()
+                .filter_map(|needle| needle[0][1].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        });
+        query
+            .push("e.tags @> ANY(")
+            .push_bind(matching)
+            .push("::jsonb[])");
+        if tag == "imeta" && probe == 0 {
+            // A bare x marker is not a reference. Require the matching URL
+            // in that same tag before charging this row to the work budget.
+            let urls: Vec<serde_json::Value> = needles
+                .iter()
+                .filter_map(|needle| needle[0][1].as_str())
+                .filter(|value| value.starts_with("url "))
+                .map(|value| serde_json::json!([value]))
+                .collect();
+            query.push(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS imeta(value) WHERE imeta.value @> ")
+                    .push_bind(serde_json::json!(["imeta", format!("x {sha256}")]))
+                    .push(" AND imeta.value @> ANY(").push_bind(urls).push("::jsonb[]))");
+        }
+        if let Some(urls) = preview_urls {
+            // Containment ignores array positions. Recheck the actual
+            // snapshot fields before non-counting rows consume the budget.
+            query
+                .push(
+                    " AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS preview(value) \
+                    WHERE preview.value->>0='link-preview' AND preview.value->>1='snapshot' \
+                    AND preview.value->>2='1' AND CASE WHEN jsonb_typeof(preview.value)='array' \
+                    THEN jsonb_array_length(preview.value)=11 ELSE false END \
+                    AND (preview.value->>7 = ANY(",
+                )
+                .push_bind(urls.clone())
+                .push("::text[]) OR preview.value->>9 = ANY(")
+                .push_bind(urls)
+                .push("::text[])))");
+        }
+        query.push(")");
+    }
+    query.push(")");
+}
+
+// scope-lint: manual: visibility predicates inspect only the already tenant-scoped event
+fn push_visibility(query: &mut QueryBuilder<Postgres>, pubkey: &[u8]) {
+    // Match the ordinary visibility classes before budgeting candidates.
+    // The relay predicate still performs its authoritative final check.
+    let gated: Vec<i32> = kind::P_GATED_KINDS
+        .iter()
+        .chain(kind::RESULT_GATED_KINDS)
+        .map(|kind| *kind as i32)
+        .collect();
+    let author_only: Vec<i32> = kind::AUTHOR_ONLY_KINDS
+        .iter()
+        .map(|kind| *kind as i32)
+        .collect();
+    let shared: Vec<i32> = kind::SHARED_GATED_KINDS
+        .iter()
+        .map(|kind| *kind as i32)
+        .collect();
+    query
+        .push(" AND (kind <> ALL(")
+        .push_bind(gated)
+        .push(") OR tags @> ")
+        .push_bind(serde_json::json!([["p", hex::encode(pubkey)]]))
+        .push(")");
+    query
+        .push(" AND (kind <> ALL(")
+        .push_bind(author_only)
+        .push(") OR pubkey=")
+        .push_bind(pubkey)
+        .push(")");
+    query
+        .push(" AND (kind <> ")
+        .push_bind(kind::KIND_AGENT_ENGRAM as i32)
+        .push(" OR pubkey=")
+        .push_bind(pubkey)
+        .push(" OR tags @> ")
+        .push_bind(serde_json::json!([["p", hex::encode(pubkey)]]))
+        .push(")");
+    query.push(" AND (kind <> ALL(").push_bind(shared).push(") OR pubkey=").push_bind(pubkey)
+            .push(" OR jsonb_path_query_array(tags, 'strict $[*] ? (@[0] == \"shared\")') = '[[\"shared\",\"true\"]]'::jsonb)");
+}
+
+// scope-lint: manual: profile predicates inspect only the already tenant-scoped event
+fn push_profile_match(query: &mut QueryBuilder<Postgres>, sha256: &str) {
+    query
+            .push("(e.kind IN (0,30175) AND (strpos(e.content, ")
+            .push_bind(sha256)
+            .push(") > 0) AND CASE WHEN e.content IS JSON OBJECT THEN ((e.kind=0 AND ((jsonb_typeof(COALESCE(e.content::jsonb->'picture', e.content::jsonb->'image'))='string' AND strpos(COALESCE(e.content::jsonb->'picture',e.content::jsonb->'image') #>> '{}', ")
+            .push_bind(sha256)
+            .push(") > 0) OR (jsonb_typeof(e.content::jsonb->'banner')='string' AND strpos(e.content::jsonb->>'banner', ")
+            .push_bind(sha256)
+            .push(") > 0))) OR (e.kind=30175 AND jsonb_typeof(e.content::jsonb->'avatar_url')='string' AND strpos(e.content::jsonb->>'avatar_url', ")
+            .push_bind(sha256)
+            .push(") > 0)) ELSE false END)");
 }
 
 pub(super) fn media_reference_needles(

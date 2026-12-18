@@ -188,6 +188,14 @@ Reaching the upper bound MUST enter `validating`, not `completed`. Validation
 MUST read authoritative PostgreSQL state, cover the postcondition through the
 bound, and be safe to repeat after a crash.
 
+A definition MAY split worker validation into bounded read-only slices. Each
+successful non-terminal slice commits a separate `validation_checkpoint` under
+the same lifecycle, claim, generation, and prior-cursor fence. It MUST NOT
+certify partial progress. The next claim resumes from that cursor, while an
+operator's diagnostic check still starts from the original bound and reports
+an inconclusive result if it exceeds its deadline. Resumable validation
+requires the online writers to preserve the predicate behind the cursor.
+
 Only successful validation MAY transition the row to `completed`. The
 completion transaction MUST verify the lifecycle and generation so a stale
 validator cannot complete a paused or retried run. Operators cannot select

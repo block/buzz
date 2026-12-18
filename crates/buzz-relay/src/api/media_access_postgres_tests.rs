@@ -105,10 +105,23 @@ fn get(
     req.body(Body::empty()).unwrap()
 }
 async fn fixture(endpoint: &str, mode: super::media_access::MediaReadMode) -> Arc<AppState> {
+    fixture_with_source(endpoint, mode, buzz_db::media::MediaReferenceSource::Legacy).await
+}
+
+async fn fixture_with_source(
+    endpoint: &str,
+    mode: super::media_access::MediaReadMode,
+    source: buzz_db::media::MediaReferenceSource,
+) -> Arc<AppState> {
     let mut config = crate::config::Config::for_test();
     config.database_url = crate::test_support::database_url();
     config.require_relay_membership = false;
     config.media_read_mode = mode;
+    config.media_reference_source = source;
+    if source == buzz_db::media::MediaReferenceSource::Index {
+        config.media_reference_writer_enabled = true;
+        buzz_db::set_media_reference_writer_enabled(true);
+    }
     config.media.s3_endpoint = endpoint.to_owned();
     config.media.s3_access_key = "fixture".into();
     config.media.s3_secret_key = "fixture".into();
@@ -278,6 +291,16 @@ async fn shadow_read_evaluates_in_background_within_its_bound() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn private_media_revocation_http_journey() {
+    media_revocation_journey(buzz_db::media::MediaReferenceSource::Legacy).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn indexed_media_revocation_http_journey() {
+    media_revocation_journey(buzz_db::media::MediaReferenceSource::Index).await;
+}
+
+async fn media_revocation_journey(source: buzz_db::media::MediaReferenceSource) {
     let bucket = Bucket::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -287,7 +310,45 @@ async fn private_media_revocation_http_journey() {
     let server = tokio::spawn(async move {
         axum::serve(listener, service).await.unwrap();
     });
-    let state = fixture(&endpoint, super::media_access::MediaReadMode::Enforce).await;
+    let state = fixture_with_source(
+        &endpoint,
+        super::media_access::MediaReadMode::Enforce,
+        source,
+    )
+    .await;
+    if source == buzz_db::media::MediaReferenceSource::Index {
+        use buzz_db::backfill::{
+            Backfill, ExecutionLimits, MediaReferences, OperatorRequest, ValidationOutcome,
+        };
+        let store = state.db.backfill_store();
+        let limits = ExecutionLimits::default();
+        let definition = MediaReferences::new().unwrap();
+        let id = definition.id();
+        store.register(id, definition.description()).await.unwrap();
+        store
+            .start(
+                &definition,
+                &limits,
+                &OperatorRequest {
+                    request_id: Uuid::new_v4(),
+                    actor: [2; 32],
+                },
+            )
+            .await
+            .unwrap();
+        let claim = store
+            .claim(std::slice::from_ref(id), "indexed-http", limits.lease)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .validate_and_complete(&definition, &claim, &limits)
+                .await
+                .unwrap(),
+            ValidationOutcome::Completed
+        );
+    }
     let host = format!("private-media-{}.example", Uuid::new_v4());
     state
         .db

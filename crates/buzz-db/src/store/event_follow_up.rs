@@ -57,6 +57,10 @@ pub fn set_media_reference_writer_enabled(enabled: bool) {
     MEDIA_REFERENCE_WRITER_ENABLED.store(enabled, Ordering::Release);
 }
 
+pub(crate) fn media_reference_writer_enabled() -> bool {
+    MEDIA_REFERENCE_WRITER_ENABLED.load(Ordering::Acquire)
+}
+
 pub(crate) type MediaEventKey = (DateTime<Utc>, Vec<u8>);
 
 /// Remove projection rows for events already deleted on this transaction.
@@ -97,7 +101,7 @@ pub(crate) async fn after_admitted_insert(
 ) -> Result<()> {
     let event_id = event.id.as_bytes().as_slice();
     let kind = i32::from(event.kind.as_u16());
-    if MEDIA_REFERENCE_WRITER_ENABLED.load(Ordering::Acquire) {
+    if media_reference_writer_enabled() {
         upsert_media_references(tx, event, created_at).await?;
     }
     tx.record_push_event(event_id, created_at, kind);

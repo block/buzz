@@ -93,7 +93,8 @@ pub async fn handle_report_event(
                 );
                 let access = state
                     .db
-                    .media_access(
+                    .media_access_with_source(
+                        state.config.media_reference_source,
                         Scope::Community(tenant.community()),
                         &sha_hex,
                         &meta.ext,

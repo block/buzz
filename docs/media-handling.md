@@ -80,7 +80,8 @@ deletes aren't retried.
 Private-media read checks gate a read only in `enforce` mode. In `shadow`
 mode the relay serves the read at once and runs the check in the background;
 reads beyond a per-process cap are not checked. See
-[operator-private-media.md](operator-private-media.md).
+[operator-private-media.md](operator-private-media.md), including the
+separate rollout of the indexed reference lookup.
 
 Two metrics show what clients read and what building costs (uploads are
 counted [by usage](#upload-usage)):
