@@ -31,6 +31,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
+    Buildkite,
     Github,
     Pagerduty,
     Internal,
@@ -40,6 +41,7 @@ impl Provider {
     /// Stable storage and wire name.
     pub fn as_str(self) -> &'static str {
         match self {
+            Provider::Buildkite => "buildkite",
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
             Provider::Internal => "internal",
@@ -49,6 +51,7 @@ impl Provider {
     /// Inverse of [`Provider::as_str`].
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "buildkite" => Some(Provider::Buildkite),
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
             "internal" => Some(Provider::Internal),
@@ -331,6 +334,7 @@ pub enum InsertOutcome {
     Duplicate,
     MissingIntegration,
     InvalidSecret,
+    RateLimited,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -531,7 +535,15 @@ pub trait Store: OutboxStore + Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError>;
     /// Record a delivery exactly once if the verifying secret is still valid at admission.
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError>;
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError>;
+    #[cfg(test)]
+    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+        self.admit_delivery(delivery, u32::MAX).await
+    }
     /// Delivery summaries for one integration, newest first, payloads omitted.
     async fn list_deliveries(
         &self,

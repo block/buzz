@@ -6,6 +6,7 @@ use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
 use super::{attention::earns_attention_sql, fill, model::*};
+use crate::store::personal_read::FOLLOWED;
 use crate::{
     observability,
     store::{channel::legacy_channel_type_sql, personal_read::ELIGIBLE_KINDS},
@@ -109,9 +110,10 @@ fn conversations_sql() -> String {
 }
 
 // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
-/// Threads the person muted, flagged, or was part of within the
+/// Threads the person followed, muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
-/// recent activity rather than by a person's whole history.
+/// recent activity rather than by a person's whole history; a followed thread
+/// is outside it, listed and unread however long ago the person engaged.
 fn threads_sql() -> String {
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
@@ -120,7 +122,7 @@ fn threads_sql() -> String {
         h.activity_pubkey AS preview_pubkey, h.activity_created_at AS preview_created_at,
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
-            OR (f.engaged_at >= $8::timestamptz - make_interval(secs => $9)
+            OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
                 AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
                     GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                         COALESCE($4::timestamptz, 'infinity')))) AS unread,
@@ -417,10 +419,12 @@ fn row(row: &PgRow) -> Result<Row> {
         }),
         None => None,
     };
-    let state = match row.try_get::<&str, _>("state")? {
+    let stored: &str = row.try_get("state")?;
+    let state = match stored {
         "muted" => "muted",
         _ => "default",
     };
+    let follow = (stored == FOLLOWED).then_some(FOLLOWED);
     let anchor = if row.try_get("anchored")? {
         Some(Anchor {
             read_through: row
@@ -446,6 +450,7 @@ fn row(row: &PgRow) -> Result<Row> {
         preview,
         unread: row.try_get("unread")?,
         state,
+        follow,
         anchor,
         sort_at: sort_at.timestamp_micros(),
     })
