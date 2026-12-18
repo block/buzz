@@ -1497,7 +1497,7 @@ impl Db {
                AND j.id = $2 \
                AND c.deleted_at IS NULL \
                AND ( \
-                   c.visibility = 'open' \
+                   (c.visibility = 'open' AND NOT c.unlisted) \
                    OR EXISTS ( \
                        SELECT 1 FROM channel_members cm \
                        WHERE cm.community_id = c.community_id \
@@ -1537,7 +1537,7 @@ impl Db {
              WHERE j.community_id = $1 \
                AND c.deleted_at IS NULL \
                AND ( \
-                   c.visibility = 'open' \
+                   (c.visibility = 'open' AND NOT c.unlisted) \
                    OR EXISTS ( \
                        SELECT 1 FROM channel_members cm \
                        WHERE cm.community_id = c.community_id \
