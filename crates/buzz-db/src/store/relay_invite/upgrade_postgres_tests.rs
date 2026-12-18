@@ -862,10 +862,18 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
 async fn migration_schema_repaired_marker_survives_reconnect_and_timeout_expires_without_revocation(
 ) {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    let community = CommunityId::from_uuid(cases[8].community);
+    let issuer = [1u8; 32];
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'admin')")
+        .bind(community.as_uuid())
+        .bind(hex::encode(issuer))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    migrate_after_moderation_backfill(&pool).await;
     run_invite_repair_script().await;
 
-    let community = CommunityId::from_uuid(cases[8].community);
     let token_hash = [9u8; 32];
     let legacy_admission: bool = sqlx::query_scalar(
         "SELECT legacy_admission FROM relay_invites \
@@ -899,7 +907,6 @@ async fn migration_schema_repaired_marker_survives_reconnect_and_timeout_expires
         "repaired marker is persisted in the database"
     );
 
-    let issuer = [1u8; 32];
     crate::moderation::timeout_member(
         &pool,
         community,
@@ -974,7 +981,7 @@ async fn migration_schema_repaired_marker_survives_reconnect_and_timeout_expires
 #[ignore = "requires Postgres"]
 async fn invite_repair_revokes_new_protocol_invites_for_active_bans() {
     let (pool, community, issuer, claimant) = super::revocation_postgres_tests::fixture().await;
-    let invite = mint_relay_invite(&pool, community, &issuer, 3600, None)
+    let invite = mint_relay_invite(&pool, community, &issuer, InviteExpiry::After(3600), None)
         .await
         .unwrap();
     sqlx::query(
