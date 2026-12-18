@@ -149,8 +149,13 @@ pub struct Row {
     pub preview: Option<Preview>,
     /// Whether the row needs the person's attention.
     pub unread: bool,
-    /// `default` or `muted`.
+    /// `default` or `muted`. A followed thread is `default`.
     pub state: &'static str,
+    /// `followed` on a followed thread, and on a mention in one of its
+    /// replies (not on one in its root message); absent otherwise, so a
+    /// client that predates follows sees nothing new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<&'static str>,
     /// Where the person left off in the row's scope. Conversation and thread
     /// rows only; a mention row omits both of its fields.
     #[serde(flatten)]

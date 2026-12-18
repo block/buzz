@@ -327,6 +327,7 @@ pub async fn set_agent_owner(
         agent_pubkey,
         owner_pubkey,
         crate::observability::WriterOperation::EventWrite,
+        None,
     )
     .await
 }
@@ -337,6 +338,7 @@ async fn set_agent_owner_with_operation(
     agent_pubkey: &[u8],
     owner_pubkey: &[u8],
     operation: crate::observability::WriterOperation,
+    grant: Option<crate::nip_fi_virtual::VirtualGrant>,
 ) -> Result<bool> {
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
     // Ownership is first-write-wins and is never cleared by supported writers.
@@ -361,7 +363,14 @@ async fn set_agent_owner_with_operation(
     drop(connection);
     let mut tx = crate::begin_community_write_transaction(pool, community_id, operation).await?;
     crate::relay_invite::lock_admission(tx.conn(), community_id).await?;
-    // Lock order: admission, then the agent row, then the owner row. The agent
+    // Hold the captured grant until commit. Removal and disablement must
+    // serialize with the first owner association and its reindexing.
+    if let Some(grant) = grant {
+        if !grant.lock_current(&mut tx).await? {
+            return Err(crate::DbError::AccessDenied("retired virtual grant".into()));
+        }
+    }
+    // After admission and any grant, lock the agent row, then the owner row. The agent
     // row is read `FOR NO KEY UPDATE` (the lock the UPDATE below takes), so the
     // outcomes below are decided on a row nothing else can change, and the
     // owner is checked before the UPDATE, so a missing owner is the `NotFound`
@@ -758,6 +767,28 @@ impl Db {
             agent_pubkey,
             owner_pubkey,
             crate::observability::WriterOperation::Authorization,
+            None,
+        )
+        .await
+    }
+
+    /// Record the delegating owner only while its captured grant is current.
+    /// Scope: [`Scope::Home`]. Like [`Self::set_agent_owner_for_authorization`],
+    /// the first association also queues the agent's events for reindexing.
+    #[datastore_span(name = "set_agent_owner_for_virtual_grant", system = "postgresql")]
+    pub async fn set_agent_owner_for_virtual_grant(
+        &self,
+        scope: Scope,
+        agent_pubkey: &[u8],
+        grant: crate::nip_fi_virtual::VirtualGrant,
+    ) -> Result<bool> {
+        set_agent_owner_with_operation(
+            &self.pool,
+            scope.home_key()?,
+            agent_pubkey,
+            &grant.principal,
+            crate::observability::WriterOperation::Authorization,
+            Some(grant),
         )
         .await
     }

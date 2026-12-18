@@ -147,6 +147,13 @@ encoding near 1 s (about 2 ms a frame at 128 px) and the frames held in
 memory at 32 MB; a 2 MB GIF of small frames can hold 12,000 of them. File
 size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 
+## Blossom authorization
+
+Uploads, GET and HEAD use the request’s effective [NIP-FI](nips/NIP-FI.md)
+mode. Virtual evidence requires strict proofs even in Off or Shadow. A
+matching server cannot override a mismatched `x` hash on a read. Off requests
+without virtual evidence retain permissive verification.
+
 ## Upload usage
 
 An upload may say how its image will be displayed with one `usage` tag in its

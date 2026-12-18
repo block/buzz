@@ -180,9 +180,8 @@ pub async fn filter_fanout_by_access(
             holder_addressed: false,
         })
         .collect();
-    check_fanout_access(state, community_id, stored_event, matches, threaded)
+    route_fanout_matches(state, community_id, stored_event, matches, threaded)
         .await
-        .allowed
         .into_iter()
         .map(|found| found.key)
         .collect()
@@ -199,7 +198,7 @@ struct FanoutAccess {
 
 /// The fan-out access gate, also reporting the recipients it dropped only
 /// because a lookup failed.
-async fn check_fanout_access(
+async fn check_non_virtual_fanout_access(
     state: &AppState,
     community_id: CommunityId,
     stored_event: &StoredEvent,
@@ -212,6 +211,150 @@ async fn check_fanout_access(
         check_channel_fanout_access(state, community_id, stored_event, matches, threaded).await;
     access.unverified.extend(unverified_addressed);
     access
+}
+
+/// Partition matches into non-virtual (ordinary/JWT) and virtual-issuer
+/// recipients without touching the database, so ordinary subscribers never
+/// wait behind virtual grant verification.
+fn partition_virtual_matches(
+    state: &AppState,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    let mut ordinary = Vec::with_capacity(matches.len());
+    let mut virtual_matches = Vec::new();
+    for found in matches {
+        if state.conn_manager.virtual_grant(found.conn_id()).is_some() {
+            virtual_matches.push(found);
+        } else {
+            ordinary.push(found);
+        }
+    }
+    (ordinary, virtual_matches)
+}
+
+/// Verify that every matched virtual-issuer subscriber still holds current
+/// live trust before outbound WebSocket delivery, batched by community and
+/// deduplicated by distinct principal through the pod's zero-TTL batcher.
+///
+/// Non-virtual subscribers return `Some(true)` without touching the database.
+/// Revoked virtual subscribers are dropped and disconnected through the NIP-FI
+/// denial transition; on a database read failure, virtual subscribers fail
+/// closed (returned in `unverified` so NIP-AR syncs resync) without closing
+/// their sockets, while non-virtual subscribers still receive the event.
+async fn gate_virtual_fanout_recipients(
+    state: &AppState,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    if matches.is_empty() {
+        return (matches, Vec::new());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(matches.len());
+    let mut distinct = Vec::with_capacity(matches.len());
+    for found in &matches {
+        if seen.insert(found.conn_id()) {
+            distinct.push(found.conn_id());
+        }
+    }
+    let verdicts = crate::nip_fi_virtual_trust::check_virtual_conns(state, &distinct).await;
+
+    let mut allowed = Vec::with_capacity(matches.len());
+    let mut unverified = Vec::new();
+    let mut disconnected = std::collections::HashSet::new();
+    for found in matches {
+        match verdicts.get(&found.conn_id()).copied().flatten() {
+            Some(true) => allowed.push(found),
+            Some(false) => {
+                if disconnected.insert(found.conn_id()) {
+                    state.conn_manager.disconnect_nip_fi_conn(found.conn_id());
+                }
+            }
+            None => unverified.push(found),
+        }
+    }
+    (allowed, unverified)
+}
+
+/// Single production routing seam shared by live delivery and test helpers:
+/// runs non-virtual access checks and NIP-AR sync signals, invokes `on_stage`
+/// immediately for ordinary/JWT matches before any virtual-grant DB query,
+/// and then verifies virtual matches in one batched read per community.
+async fn route_fanout_stages(
+    state: &AppState,
+    community_id: CommunityId,
+    stored: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+    threaded: Option<&crate::state::ThreadedChannelVisibility>,
+    mut on_stage: impl FnMut(Vec<FanoutMatch>),
+) {
+    state.artifact_syncs.signal_access_change(stored, &matches);
+    let access =
+        check_non_virtual_fanout_access(state, community_id, stored, matches, threaded).await;
+    state
+        .artifact_syncs
+        .resync_matches(&access.unverified, "resync: access check failed");
+    let (ordinary, virtual_matches) = partition_virtual_matches(state, access.allowed);
+
+    let mut emit = |stage: Vec<FanoutMatch>| {
+        if stage.is_empty() {
+            return;
+        }
+        let to_send = state.artifact_syncs.divert(stored, stage);
+        if !to_send.is_empty() {
+            on_stage(to_send);
+        }
+    };
+
+    emit(ordinary);
+
+    if !virtual_matches.is_empty() {
+        let (allowed_virtual, unverified_virtual) =
+            gate_virtual_fanout_recipients(state, virtual_matches).await;
+        state
+            .artifact_syncs
+            .resync_matches(&unverified_virtual, "resync: access check failed");
+        emit(allowed_virtual);
+    }
+}
+
+/// Deliver one fan-out batch through [`route_fanout_stages`], serializing the
+/// event lazily once and sending ordinary/JWT frames immediately before any
+/// virtual grant check starts.
+async fn deliver_fanout_matches(
+    state: &AppState,
+    community_id: CommunityId,
+    stored: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+    threaded: Option<&crate::state::ThreadedChannelVisibility>,
+) -> Result<(usize, u32), serde_json::Error> {
+    let mut event_json: Option<String> = None;
+    let mut serialize_err: Option<serde_json::Error> = None;
+    let mut delivered = 0usize;
+    let mut drop_count = 0u32;
+
+    route_fanout_stages(state, community_id, stored, matches, threaded, |to_send| {
+        if serialize_err.is_some() {
+            return;
+        }
+        let json = match event_json.as_deref() {
+            Some(json) => json,
+            None => match serde_json::to_string(&stored.event) {
+                Ok(json) => event_json.insert(json).as_str(),
+                Err(err) => {
+                    serialize_err = Some(err);
+                    return;
+                }
+            },
+        };
+        delivered += to_send.len();
+        let frames = fanout_frame_cache(to_send.iter().map(FanoutMatch::sub_id), json);
+        drop_count += send_fanout_frames(state, &to_send, &frames);
+    })
+    .await;
+
+    if let Some(err) = serialize_err {
+        return Err(err);
+    }
+    Ok((delivered, drop_count))
 }
 
 /// Access lookups [`gate_addressed_recipients`] runs at once.
@@ -492,6 +635,7 @@ async fn check_channel_fanout_access(
 /// receive the event itself. Syncs among the matches get its change signal
 /// instead (NIP-AR rule 5), and each fan-out path calls this, so none of them
 /// can skip a sync.
+#[cfg(test)]
 pub(crate) async fn route_fanout_matches(
     state: &AppState,
     community_id: CommunityId,
@@ -499,14 +643,12 @@ pub(crate) async fn route_fanout_matches(
     matches: Vec<FanoutMatch>,
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
 ) -> Vec<FanoutMatch> {
-    state.artifact_syncs.signal_access_change(stored, &matches);
-    let access = check_fanout_access(state, community_id, stored, matches, threaded).await;
-    // A sync that the gate could not check loses this change, so its copy is
-    // no longer exact. It must not stay open as if it were.
-    state
-        .artifact_syncs
-        .resync_matches(&access.unverified, "resync: access check failed");
-    state.artifact_syncs.divert(stored, access.allowed)
+    let mut passed = Vec::new();
+    route_fanout_stages(state, community_id, stored, matches, threaded, |stage| {
+        passed.extend(stage);
+    })
+    .await;
+    passed
 }
 
 /// Deliver one event to this relay's local subscribers through the access gate.
@@ -530,27 +672,20 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
     stored: &StoredEvent,
 ) {
     let matches = state.sub_registry.fan_out_scoped(community_id, stored);
-    let matches = route_fanout_matches(state, community_id, stored, matches, None).await;
-    metrics::histogram!("buzz_fanout_recipients").record(matches.len() as f64);
-    if matches.is_empty() {
-        return;
-    }
-
-    let event_json = match serde_json::to_string(&stored.event) {
-        Ok(json) => json,
+    match deliver_fanout_matches(state, community_id, stored, matches, None).await {
+        Ok((delivered, drop_count)) => {
+            metrics::histogram!("buzz_fanout_recipients").record(delivered as f64);
+            if drop_count > 0 {
+                tracing::warn!(
+                    event_id = %stored.event.id.to_hex(),
+                    drop_count,
+                    "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
+                );
+            }
+        }
         Err(e) => {
             error!(event_id = %stored.event.id.to_hex(), "Failed to serialize event for fan-out: {e}");
-            return;
         }
-    };
-    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
-    let drop_count = send_fanout_frames(state, &matches, &frames);
-    if drop_count > 0 {
-        tracing::warn!(
-            event_id = %stored.event.id.to_hex(),
-            drop_count,
-            "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
-        );
     }
 }
 
@@ -666,26 +801,20 @@ pub(crate) async fn deliver_pubsub_event(
     let matches = state
         .sub_registry
         .fan_out_routed(community_id, stored, route);
-    let matches = route_fanout_matches(state, community_id, stored, matches, None).await;
     metrics::counter!("buzz_multinode_fanout_total").increment(1);
-    if matches.is_empty() {
-        return;
-    }
-    let event_json = match serde_json::to_string(&stored.event) {
-        Ok(json) => json,
+    match deliver_fanout_matches(state, community_id, stored, matches, None).await {
+        Ok((_, drop_count)) => {
+            if drop_count > 0 {
+                tracing::warn!(
+                    event_id = %stored.event.id.to_hex(),
+                    drop_count,
+                    "multi-node fan-out: {drop_count} connection(s) dropped"
+                );
+            }
+        }
         Err(e) => {
             tracing::error!("Failed to serialize event for multi-node fan-out: {e}");
-            return;
         }
-    };
-    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
-    let drop_count = send_fanout_frames(state, &matches, &frames);
-    if drop_count > 0 {
-        tracing::warn!(
-            event_id = %stored.event.id.to_hex(),
-            drop_count,
-            "multi-node fan-out: {drop_count} connection(s) dropped"
-        );
     }
 }
 
@@ -771,24 +900,32 @@ async fn dispatch_persistent_event_inner(
     let matches = state
         .sub_registry
         .fan_out_scoped(tenant.community(), stored_event);
-    let matches = route_fanout_matches(
+    let match_count = match deliver_fanout_matches(
         state,
         tenant.community(),
         stored_event,
         matches,
         threaded_visibility.as_ref(),
     )
-    .await;
-    metrics::histogram!("buzz_fanout_recipients").record(matches.len() as f64);
-    debug!(
-        event_id = %event_id_hex,
-        channel_id = ?stored_event.channel_id,
-        match_count = matches.len(),
-        "Fan-out"
-    );
-
-    let event_json = match serde_json::to_string(&stored_event.event) {
-        Ok(json) => json,
+    .await
+    {
+        Ok((delivered, drop_count)) => {
+            metrics::histogram!("buzz_fanout_recipients").record(delivered as f64);
+            debug!(
+                event_id = %event_id_hex,
+                channel_id = ?stored_event.channel_id,
+                match_count = delivered,
+                "Fan-out"
+            );
+            if drop_count > 0 {
+                tracing::warn!(
+                    event_id = %event_id_hex,
+                    drop_count,
+                    "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
+                );
+            }
+            delivered
+        }
         Err(e) => {
             error!(event_id = %event_id_hex, "Failed to serialize event for fan-out: {e}");
             metrics::counter!("buzz_post_commit_dispatch_errors_total", "stage" => "serialize")
@@ -796,15 +933,6 @@ async fn dispatch_persistent_event_inner(
             return 0;
         }
     };
-    let frames = fanout_frame_cache(matches.iter().map(FanoutMatch::sub_id), &event_json);
-    let drop_count = send_fanout_frames(state, &matches, &frames);
-    if drop_count > 0 {
-        tracing::warn!(
-            event_id = %event_id_hex,
-            drop_count,
-            "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
-        );
-    }
 
     // Search indexing is no longer a separate worker step: under Postgres FTS
     // the searchable row IS the persisted event row (the `insert_event` write
@@ -864,7 +992,7 @@ async fn dispatch_persistent_event_inner(
         });
     }
 
-    matches.len()
+    match_count
 }
 
 async fn enqueue_event_created_audit(
@@ -976,6 +1104,17 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    if kind_u32 == buzz_core::kind::KIND_NIP_FI_ASSERTION {
+        reject("invalid");
+        write.ok(
+            &conn,
+            &event_id_hex,
+            false,
+            "invalid: NIP-FI assertions cannot be published",
+        );
+        return;
+    }
+
     if kind_u32 == buzz_core::kind::KIND_AUTH {
         reject("invalid");
         write.ok(
@@ -990,6 +1129,13 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
     if let Err(message) = crate::admission::migration::validate_kind(&event) {
         reject("invalid");
         write.ok(&conn, &event_id_hex, false, message);
+        return;
+    }
+
+    // Ingest rejects relay-only kinds, but ephemeral kinds never reach it.
+    if is_ephemeral(kind_u32) && buzz_core::kind::is_relay_only_kind(kind_u32) {
+        reject("invalid");
+        write.ok(&conn, &event_id_hex, false, "restricted: relay-only kind");
         return;
     }
 

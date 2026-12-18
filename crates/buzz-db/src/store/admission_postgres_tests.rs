@@ -684,7 +684,7 @@ async fn personal_read_writer_requires_application_admission() {
         db.apply_personal_read_intent(Scope::User(communities[0], actor.public_key()), &intent)
             .await
             .expect("active personal read succeeds"),
-        super::personal_read::IntentOutcome::Applied
+        super::personal_read::IntentResult::applied(true)
     );
 }
 
