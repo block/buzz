@@ -1143,6 +1143,42 @@ pub async fn retry_match_batch(
     Ok(affected)
 }
 
+/// Release claimed jobs for another try without spending the attempt their
+/// claim took: for work that waited on capacity rather than failed. Each
+/// job's attempts go back to what they were before this claim.
+pub async fn requeue_match_batch(
+    pool: &PgPool,
+    community: CommunityId,
+    claim_id: Uuid,
+    event_ids: &[Vec<u8>],
+    next: DateTime<Utc>,
+) -> Result<u64> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    let affected = sqlx::query(
+        "UPDATE push_match_queue \
+         SET state='pending', claim_id=NULL, lease_until=NULL, next_attempt_at=$4, \
+             attempts=GREATEST(attempts - 1, 0) \
+         WHERE community_id=$1 AND claim_id=$2 AND state='matching' AND event_id = ANY($3)",
+    )
+    .bind(community.as_uuid())
+    .bind(claim_id)
+    .bind(event_ids)
+    .bind(next)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(affected)
+}
+
 /// Claim due jobs for one community, recovering expired worker leases.
 ///
 /// Claiming performs an early lease check, but callers MUST invoke
@@ -1540,6 +1576,22 @@ impl Db {
     ) -> Result<u64> {
         let community = scope.whole_community_key()?;
         crate::push::retry_match_batch(&self.pool, community, claim_id, event_ids, next).await
+    }
+
+    /// Release claimed matcher jobs without spending their attempt. See
+    /// [`crate::push::requeue_match_batch`].
+    ///
+    /// Scope: [`Scope::Community`].
+    #[datastore_span(name = "requeue_push_match_batch", system = "postgresql")]
+    pub async fn requeue_push_match_batch(
+        &self,
+        scope: Scope,
+        claim_id: uuid::Uuid,
+        event_ids: &[Vec<u8>],
+        next: DateTime<Utc>,
+    ) -> Result<u64> {
+        let community = scope.whole_community_key()?;
+        crate::push::requeue_match_batch(&self.pool, community, claim_id, event_ids, next).await
     }
 
     /// Delete exhausted matcher jobs (periodic sweep, off the claim path).
@@ -3048,8 +3100,9 @@ mod postgres_tests {
 
     /// T2b batch contract: one claim returns jobs from exactly ONE community
     /// (so downstream lease/membership loads are single statements), the
-    /// set-wise complete and retry honor the claim fence, and a retried job
-    /// becomes claimable again.
+    /// set-wise complete, retry and requeue honor the claim fence, a retried
+    /// job becomes claimable again, and a requeued one keeps its attempts.
+    /// Mutation: let requeue count the attempt → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn batch_claim_is_single_community_and_setwise_ops_honor_the_fence() {
@@ -3166,15 +3219,44 @@ mod postgres_tests {
         assert_eq!(third.community, community_a);
         assert_eq!(third.jobs.len(), 1);
         assert_eq!(third.jobs[0].attempt, 2);
+
+        // A requeue honors the fence and refunds the attempt its claim took:
+        // claimed again, the job is still on its second attempt.
+        let third_id = vec![third.jobs[0].event.event.id.as_bytes().to_vec()];
         assert_eq!(
-            complete_match_batch(
+            requeue_match_batch(
+                &pool,
+                third.community,
+                Uuid::new_v4(),
+                &third_id,
+                Utc::now()
+            )
+            .await
+            .expect("stale requeue"),
+            0
+        );
+        assert_eq!(
+            requeue_match_batch(
                 &pool,
                 third.community,
                 third.claim_id,
-                &[third.jobs[0].event.event.id.as_bytes().to_vec()]
+                &third_id,
+                Utc::now()
             )
             .await
-            .expect("complete retried job"),
+            .expect("requeue"),
+            1
+        );
+        let fourth = claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
+            .await
+            .expect("claim requeued job")
+            .expect("requeued job present");
+        assert_eq!(fourth.jobs.len(), 1);
+        assert_eq!(fourth.jobs[0].attempt, 2, "a requeue spends no attempt");
+        assert_eq!(
+            complete_match_batch(&pool, fourth.community, fourth.claim_id, &third_id)
+                .await
+                .expect("complete requeued job"),
             1
         );
     }
