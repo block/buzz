@@ -134,11 +134,12 @@ Need a relay for it to connect to? Deploy a hosted one, or follow **Quick start*
 
 ### I want my own hosted relay
 
-To run a relay for your team without managing servers, you can deploy one to Railway in a click:
+To run a hosted relay for your team, choose a deployment option:
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/buzz-relay-block)
+[![Deploy on Weeny Cloud](https://weeny.cloud/deploy-on-weeny-cloud.svg)](https://weeny.cloud/deploy/buzz-relay)
 
-See [here](https://engineering.block.xyz/blog/run-your-own-buzz-relay) for details.
+See [Block’s relay walkthrough](https://engineering.block.xyz/blog/run-your-own-buzz-relay) or the [Weeny Cloud setup guide](https://weeny.cloud/recipes/buzz-relay) for details.
 
 ### I want to run the relay from source
 
