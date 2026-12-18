@@ -4415,6 +4415,10 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
         "workflow definition kind",
     ),
     (
+        "store/workflow/deletion.rs: pub async fn retire_other_workflow_definition_spellings(",
+        "non-searchable workflow definition kind 30620 only",
+    ),
+    (
         "store/user_deletion/account_batches/memberships.rs: pub(super) async fn rebuild(",
         "channel metadata kinds 39000-39002",
     ),
