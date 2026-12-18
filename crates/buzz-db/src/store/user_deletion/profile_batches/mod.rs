@@ -261,62 +261,62 @@ impl UserDeletionStore {
             )?;
             if delete {
                 let mut raw = self.pool.begin().await?;
-                for setting in [
-                    "SET LOCAL statement_timeout='30s'",
-                    "SET LOCAL lock_timeout='3s'",
-                    "SET LOCAL TIME ZONE 'UTC'",
-                ] {
-                    // scope-lint: manual: SET LOCAL session settings read no table
-                    sqlx::query(setting).execute(&mut *raw).await?;
-                }
+                locked_limits(&mut raw).await?;
                 lock(&mut raw, &plan.scope).await?;
-                if let Some((lease, id)) = stage {
-                    super::validate_cleanup_stage(
-                        &mut raw,
-                        lease,
-                        id,
-                        "purge_profile",
-                        Some(plan.scope.community),
-                        &plan.scope.human,
+                let locked_at = std::time::Instant::now();
+                // The exclusive lock blocks every writer in the community, so
+                // the batch must finish within the hold budget or roll back.
+                let tx = super::within_hold_budget(locked_at, async {
+                    if let Some((lease, id)) = stage {
+                        super::validate_cleanup_stage(
+                            &mut raw,
+                            lease,
+                            id,
+                            "purge_profile",
+                            Some(plan.scope.community),
+                            &plan.scope.human,
+                        )
+                        .await?;
+                    }
+                    let mut tx = crate::CommunityTx::admit(
+                        raw,
+                        &crate::deletion::DeletionStore::new(self.pool.clone()),
+                        crate::WriteScope::Community(buzz_core::CommunityId::from_uuid(
+                            plan.scope.community,
+                        )),
                     )
                     .await?;
-                }
-                let mut tx = crate::CommunityTx::admit(
-                    raw,
-                    &crate::deletion::DeletionStore::new(self.pool.clone()),
-                    crate::WriteScope::Community(buzz_core::CommunityId::from_uuid(
-                        plan.scope.community,
-                    )),
-                )
+                    ownership::recheck(tx.conn(), &plan.scope, &remaining_targets).await?;
+                    if !absent_bytes.is_empty() {
+                        let appeared: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=ANY($2::bytea[]))")
+                            .bind(plan.scope.community).bind(&absent_bytes).fetch_one(tx.conn()).await?;
+                        if appeared {
+                            return Err(invalid("an agent named by a planned agent definition now has a user row; retry to re-plan, which skips it"));
+                        }
+                    }
+                    for op in *batch {
+                        rows::apply(&mut tx, &plan.scope, op, &replacements).await?;
+                    }
+                    // Removing an agent's row hides its definitions from later
+                    // plans, so record the ones left in place in the same commit.
+                    let mut found = Skipped::default();
+                    for op in *batch {
+                        if let Some(agent) = removed_agent(op, &plan.scope)? {
+                            found.merge(events::definitions_of(tx.conn(), &plan.scope, agent).await?);
+                        }
+                    }
+                    if !found.is_empty() {
+                        match stage {
+                            Some((_, id)) => skipped = journal_skipped(tx.conn(), id, &found).await?,
+                            None => skipped.merge(found),
+                        }
+                    }
+                    if let Some((lease, _)) = stage {
+                        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+                    }
+                    Ok(tx)
+                })
                 .await?;
-                ownership::recheck(tx.conn(), &plan.scope, &remaining_targets).await?;
-                if !absent_bytes.is_empty() {
-                    let appeared: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=ANY($2::bytea[]))")
-                        .bind(plan.scope.community).bind(&absent_bytes).fetch_one(tx.conn()).await?;
-                    if appeared {
-                        return Err(invalid("an agent named by a planned agent definition now has a user row; retry to re-plan, which skips it"));
-                    }
-                }
-                for op in *batch {
-                    rows::apply(&mut tx, &plan.scope, op, &replacements).await?;
-                }
-                // Removing an agent's row hides its definitions from later
-                // plans, so record the ones left in place in the same commit.
-                let mut found = Skipped::default();
-                for op in *batch {
-                    if let Some(agent) = removed_agent(op, &plan.scope)? {
-                        found.merge(events::definitions_of(tx.conn(), &plan.scope, agent).await?);
-                    }
-                }
-                if !found.is_empty() {
-                    match stage {
-                        Some((_, id)) => skipped = journal_skipped(tx.conn(), id, &found).await?,
-                        None => skipped.merge(found),
-                    }
-                }
-                if let Some((lease, _)) = stage {
-                    crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
-                }
                 tx.commit().await?;
                 for op in *batch {
                     if let Some(agent) = removed_agent(op, &plan.scope)? {
@@ -339,9 +339,14 @@ impl UserDeletionStore {
             // Original proven keys are inspection-only: removed identities must not shrink
             // final verification or become imported authority for a later invocation.
             let mut tx = conn.begin().await?;
+            locked_limits(&mut tx).await?;
             lock(&mut tx, &plan.scope).await?;
-            ownership::recheck(&mut tx, &plan.scope, &remaining_targets).await?;
-            let remaining = plan::inspect(&mut tx, plan.scope.clone(), options.max_items).await?;
+            let locked_at = std::time::Instant::now();
+            let remaining = super::within_hold_budget(locked_at, async {
+                ownership::recheck(&mut tx, &plan.scope, &remaining_targets).await?;
+                plan::inspect(&mut tx, plan.scope.clone(), options.max_items).await
+            })
+            .await?;
             if !remaining.ops.is_empty() || !remaining.blockers.is_empty() {
                 return Err(invalid(
                     "profile rows or dependencies remain; cleanup did not complete",
@@ -487,6 +492,21 @@ fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'
         .and_then(|key| key.strip_prefix("\\x"))
         .ok_or_else(|| invalid("invalid identity key"))?;
     Ok((key != scope.human).then_some(key))
+}
+
+/// Limits for a transaction that will take the exclusive community deletion
+/// lock. Planning and the history read keep the connection's 30s limit; they
+/// hold no community lock, so nobody waits on them.
+async fn locked_limits(conn: &mut PgConnection) -> Result<()> {
+    // scope-lint: manual: transaction-local settings read no table
+    sqlx::query(
+        "SELECT set_config('statement_timeout',$1,true), set_config('lock_timeout','3s',true),
+            set_config('TimeZone','UTC',true)",
+    )
+    .bind(super::LOCKED_STATEMENT_TIMEOUT)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {

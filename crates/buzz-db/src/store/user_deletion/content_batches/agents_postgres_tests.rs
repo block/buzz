@@ -430,7 +430,21 @@ async fn target_discovery_handles_no_agents_and_rejects_overflow_without_output(
             .await
             .unwrap_err();
         assert!(error.to_string().contains("ownership exceeds target limit"));
-        assert!(output.is_empty());
+        // Deletion reports where it stopped, without any row content.
+        let output = String::from_utf8(output).unwrap();
+        match mode {
+            ExecutionMode::ReadOnly => assert!(output.is_empty(), "{output}"),
+            ExecutionMode::Delete => {
+                let lines: Vec<serde_json::Value> = output
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(lines.len(), 1, "{output}");
+                assert_eq!(lines[0]["record"], "phase_failed");
+                assert_eq!(lines[0]["phase"], "planning");
+                assert_eq!(lines[0]["batch"], serde_json::Value::Null);
+            }
+        }
     }
     assert_eq!(snapshot_rows(&pool, community, "users").await.len(), 10001);
 }

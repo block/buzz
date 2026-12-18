@@ -64,6 +64,36 @@ impl UserDeletionStore {
     }
 }
 
+/// Statement timeout inside a transaction holding a community's exclusive
+/// deletion lock, which blocks every writer in that community.
+const LOCKED_STATEMENT_TIMEOUT: &str = "3s";
+/// Longest a cleanup batch may hold a community's exclusive deletion lock
+/// before it starts to commit. Measured from when the lock is granted, so
+/// time spent waiting for it does not count.
+const LOCKED_HOLD_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Run `work`, which starts with the exclusive community deletion lock held,
+/// and fail if it is still running [`LOCKED_HOLD_BUDGET`] after the lock was
+/// granted. A per-statement limit alone does not bound how long a transaction
+/// of many statements holds the lock. Dropping the unfinished work drops its
+/// transaction, which rolls back; a statement still running on the server
+/// ends within its own statement timeout. Commit stays outside, so a commit
+/// is never abandoned with its outcome unknown.
+async fn within_hold_budget<T>(
+    locked_at: std::time::Instant,
+    work: impl std::future::Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    let remaining = LOCKED_HOLD_BUDGET.saturating_sub(locked_at.elapsed());
+    match tokio::time::timeout(remaining, work).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::DbError::DeletionSafety(format!(
+            "held the community deletion lock longer than {}s without finishing; \
+             transaction rolled back; rerun with a smaller --batch-size",
+            LOCKED_HOLD_BUDGET.as_secs()
+        ))),
+    }
+}
+
 /// Verify the worker still owns this running stage for the approved target.
 /// Hold the parent lock through the batch commit.
 async fn validate_cleanup_stage(

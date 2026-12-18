@@ -1,6 +1,25 @@
 //! Execution of an internally generated plan, never an imported JSON manifest.
+//!
+//! # Time limits
+//!
+//! Work that holds no community lock (planning, the stale-preview scan and
+//! the final verification) gets [`UNLOCKED_STATEMENT_TIMEOUT`] per statement:
+//! nobody else waits on it. Work that holds the exclusive community deletion
+//! lock (each batch and each stale-preview chunk) blocks every writer in the
+//! community, so it gets [`LOCKED_STATEMENT_TIMEOUT`] per statement and, in
+//! total, `LOCKED_HOLD_BUDGET` from taking the lock to the start of commit.
+//! A per-statement limit alone does not bound how long a transaction of many
+//! statements holds the lock. Exceeding either rolls the transaction back;
+//! committed batches stay committed and a rerun plans only what is left.
 use super::*;
 use crate::entity_deletion::EntityLease;
+use crate::store::user_deletion::{within_hold_budget, LOCKED_STATEMENT_TIMEOUT};
+use std::time::Instant;
+
+/// Statement timeout for work that holds no community lock.
+pub(super) const UNLOCKED_STATEMENT_TIMEOUT: &str = "30s";
+/// Lock wait limit for every transaction here.
+pub(super) const LOCK_TIMEOUT: &str = "3s";
 
 impl UserDeletionStore {
     /// Shared entry point for direct commands and workflow content cleanup.
@@ -52,17 +71,31 @@ async fn execute_session(
     writer: &mut impl Write,
     stage: Option<(&EntityLease, Uuid)>,
 ) -> Result<ContentBatchSummary> {
-    let mut plan = prepare_session(session, options).await?;
+    let started = Instant::now();
+    let result = prepare_session(session, options).await;
+    let mut plan = failed(writer, "planning", None, started, result)?;
     plan.start["record"] = json!("delete_start");
     plan.start["read_only"] = json!(false);
     plan.start["execution"] =
         json!("print each batch, commit, then print batch_committed; rerun after interruption");
     line(writer, &plan.start)?;
     for batch in &plan.batches {
-        execute_owned_batch(session, options, &plan.start, batch, writer, stage).await?;
+        let started = Instant::now();
+        let result = execute_owned_batch(session, options, &plan.start, batch, writer, stage).await;
+        failed(writer, "batch", Some(batch), started, result)?;
     }
-    forget_stale_previews(session, options, &plan.start, stage).await?;
-    grouped::verify_remaining(&mut *session.acquire().await?, options, &plan.start).await?;
+    let started = Instant::now();
+    let result = forget_stale_previews(session, options, &plan.start, stage).await;
+    failed(writer, "stale_previews", None, started, result)?;
+    let started = Instant::now();
+    let result = async {
+        let mut tx = unlocked(session).await?;
+        grouped::verify_remaining(&mut tx, options, &plan.start).await?;
+        tx.rollback().await?;
+        Ok(())
+    }
+    .await;
+    failed(writer, "verify_remaining", None, started, result)?;
     plan.summary.record = "delete_complete";
     line(writer, &plan.summary)?;
     Ok(plan.summary)
@@ -75,20 +108,13 @@ pub(super) async fn prepare_session(
     options: &ContentBatchOptions,
 ) -> Result<Plan> {
     let mut planning = session.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout='30s'")
-        .execute(&mut *planning)
-        .await?;
-    sqlx::query("SET LOCAL lock_timeout='3s'")
-        .execute(&mut *planning)
-        .await?;
-    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
-        .execute(&mut *planning)
-        .await?;
     // Selection, retention and fingerprints share one snapshot. The temporary
     // worklist belongs to this detached session and disappears on disconnect.
+    // The isolation level must come first: `limits` runs a SELECT.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *planning)
         .await?;
+    limits(&mut planning, UNLOCKED_STATEMENT_TIMEOUT).await?;
     let plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
     if plan.summary.warnings != 0 {
         return Err(invalid("selected records have active-work warnings; nothing deleted; inspect --read-only output"));
@@ -141,11 +167,16 @@ pub(super) async fn execute_owned_batch(
 ) -> Result<()> {
     // A blocked or failed output must never hold a community write lock.
     line(writer, batch)?;
-    let mut tx = admitted(session, options, start, stage).await?;
-    grouped::execute(&mut tx, batch).await?;
-    if let Some((lease, _)) = stage {
-        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
-    }
+    let (raw, locked_at) = lock_community(session, options.community).await?;
+    let tx = within_hold_budget(locked_at, async {
+        let mut tx = admit_locked(raw, session, options, start, stage).await?;
+        grouped::execute(&mut tx, batch).await?;
+        if let Some((lease, _)) = stage {
+            crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+        }
+        Ok(tx)
+    })
+    .await?;
     tx.commit().await?;
     line(
         writer,
@@ -165,44 +196,95 @@ async fn forget_stale_previews(
     stage: Option<(&EntityLease, Uuid)>,
 ) -> Result<()> {
     let targets = grouped::targets(start)?;
-    let stale =
-        grouped::stale_previews(&mut *session.acquire().await?, options.community, &targets)
-            .await?;
-    if stale.is_empty() {
-        return Ok(());
+    let stale = {
+        let mut tx = unlocked(session).await?;
+        let stale = grouped::stale_previews(&mut tx, options.community, &targets).await?;
+        tx.rollback().await?;
+        stale
+    };
+    // The scan can find far more rows than a batch holds; clear them in
+    // chunks of the batch size, one locked transaction each, so no chunk
+    // holds the lock longer than a batch would.
+    for chunk in stale.chunks(usize::from(options.batch_size)) {
+        let (raw, locked_at) = lock_community(session, options.community).await?;
+        let tx = within_hold_budget(locked_at, async {
+            let mut tx = admit_locked(raw, session, options, start, stage).await?;
+            grouped::forget_stale_previews(tx.conn(), options.community, &targets, &chunk).await?;
+            if let Some((lease, _)) = stage {
+                crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
+            }
+            Ok(tx)
+        })
+        .await?;
+        tx.commit().await?;
     }
-    let mut tx = admitted(session, options, start, stage).await?;
-    grouped::forget_stale_previews(tx.conn(), options.community, &targets, &stale).await?;
-    if let Some((lease, _)) = stage {
-        crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
-    }
-    tx.commit().await?;
     Ok(())
 }
 
-/// Begin a transaction holding the community's exclusive deletion lock,
-/// with the plan's ownership and any stage's approved scope rechecked, and
-/// admit it for the community's writes.
-async fn admitted(
+/// Set this transaction's statement and lock-wait limits and time zone.
+/// This is a SELECT, so it takes the transaction's snapshot: set the
+/// isolation level before calling it.
+async fn limits(conn: &mut PgConnection, statement_timeout: &str) -> Result<()> {
+    sqlx::query(
+        "SELECT set_config('statement_timeout',$1,true), set_config('lock_timeout',$2,true),
+            set_config('TimeZone','UTC',true)",
+    )
+    .bind(statement_timeout)
+    .bind(LOCK_TIMEOUT)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// A read-only transaction on the private session for work that holds no
+/// community lock. The session's planning limits ended with its commit, so
+/// these are set again rather than left to the connection's defaults.
+async fn unlocked(session: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = session.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    limits(&mut tx, UNLOCKED_STATEMENT_TIMEOUT).await?;
+    Ok(tx)
+}
+
+/// Record a failed phase as a JSON line, without row content, and pass the
+/// result through. The error itself names the cause but not which phase or
+/// batch it came from, nor how long it ran.
+fn failed<T>(
+    writer: &mut impl Write,
+    phase: &str,
+    batch: Option<&Value>,
+    started: Instant,
+    result: Result<T>,
+) -> Result<T> {
+    if let Err(error) = &result {
+        line(
+            writer,
+            &json!({
+                "record": "phase_failed", "phase": phase,
+                "batch": batch.map(|b| &b["number"]),
+                "items": batch.and_then(|b| b["items"].as_array()).map(Vec::len),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "error_kind": error.kind(),
+            }),
+        )?;
+    }
+    result
+}
+
+/// Begin a transaction on the private session and take the community's
+/// exclusive deletion lock. Returns when the lock was granted, which starts
+/// the hold budget.
+async fn lock_community(
     session: &sqlx::PgPool,
-    options: &ContentBatchOptions,
-    start: &Value,
-    stage: Option<(&EntityLease, Uuid)>,
-) -> Result<crate::CommunityTx> {
-    let community = options.community;
+    community: Uuid,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Instant)> {
     let mut tx = session.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SET LOCAL statement_timeout='3s'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET LOCAL lock_timeout='3s'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
-        .execute(&mut *tx)
-        .await?;
+    limits(&mut tx, LOCKED_STATEMENT_TIMEOUT).await?;
     // Serving writers hold the shared form of this lock, so taking it
     // exclusive keeps every writer out of the community while the batch runs:
     // that is the exclusion in force today. Keep the section short: at most one
@@ -210,13 +292,29 @@ async fn admitted(
     // replies and reactions: their writers lock the event they name
     // `FOR KEY SHARE` and the batch locks it `FOR UPDATE` (`grouped::execute`),
     // which `parent_locks_postgres_tests` proves with this lock bypassed. The
-    // lock still orders the outbox check below against an indexer's first read.
+    // lock still orders the outbox check in `admit_locked` against an
+    // indexer's first read, and keeps an activity-preview rebuild from copying
+    // a message the batch is erasing before the batch commits.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(crate::deletion::community_deletion_lock_key(
             crate::CommunityId::from_uuid(community),
         ))
         .execute(&mut *tx)
         .await?;
+    Ok((tx, Instant::now()))
+}
+
+/// Recheck, under the lock [`lock_community`] took, the community's state,
+/// the plan's ownership and any stage's approved scope, and admit the
+/// transaction for the community's writes.
+async fn admit_locked(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+    start: &Value,
+    stage: Option<(&EntityLease, Uuid)>,
+) -> Result<crate::CommunityTx> {
+    let community = options.community;
     crate::deletion::guard_community_write(&mut tx, crate::CommunityId::from_uuid(community))
         .await?;
     // This runs outside the relay (`buzz-admin user-deletions`), where nothing

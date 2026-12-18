@@ -74,6 +74,8 @@ pub(super) async fn needed(
             .iter()
             .map(|e| (e.id.clone(), e.created_at))
             .collect::<Vec<_>>(),
+        // Planning runs before any batch takes the community lock.
+        legacy_replies::PLANNING,
     )
     .await?;
     let keys: Vec<Value> = selected
