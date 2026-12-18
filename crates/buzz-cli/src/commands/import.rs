@@ -29,6 +29,9 @@ const MAX_BATCH_RETRIES: u32 = 4;
 const MAX_BATCH_WAIT_ATTEMPTS: u32 = 24;
 /// Hard ceiling on any single server-requested sleep duration.
 const MAX_SLEEP_SECS: u64 = 120;
+/// NIP-11 `supported_extensions` token required before creating a channel or
+/// starting an import session.
+const REQUIRED_IMPORT_EXTENSION: &str = "buzz-v1-channel-import";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum MissingMediaArg {
@@ -265,6 +268,12 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
             validate_start_request(&start_probe)
                 .map_err(|e| CliError::Usage(format!("invalid import session parameters: {e}")))?;
 
+            // Pre-flight verify the relay advertises `/buzz/v1/imports` in its
+            // NIP-11 document BEFORE publishing NIP-29 `kind:9007` or mutating
+            // any relay state.
+            ensure_relay_supports_channel_import(client).await?;
+
+            let created_channel = create_channel.is_some();
             let target_channel_id = match (channel, create_channel) {
                 (Some(id), None) => {
                     if require_private_target {
@@ -309,7 +318,7 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 _ => unreachable!("validated above"),
             };
 
-            let mut session = start_or_resume_session(
+            let mut session = match start_or_resume_session(
                 client,
                 &StartImportSessionRequest {
                     channel_id: target_channel_id,
@@ -321,7 +330,18 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                     require_private_target,
                 },
             )
-            .await?;
+            .await
+            {
+                Ok(session) => session,
+                Err(err) if created_channel => {
+                    return Err(CliError::Other(format!(
+                        "{err}; channel {target_channel_id} was already created — retry with: \
+                         buzz import slack <archive> --slack-channel {} --channel {target_channel_id}",
+                        source_channel.name
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
 
             verify_resume_parity(&session, &source_namespace, &source_channel.id, &batches)?;
 
@@ -361,7 +381,14 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                     require_private_target,
                     &batch_req,
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    CliError::Other(format!(
+                        "{err}; resume with: buzz import slack <archive> --slack-channel {} \
+                         --channel {target_channel_id} --resume {}",
+                        source_channel.name, session.id
+                    ))
+                })?;
                 total_newly_inserted += resp.newly_inserted;
                 session = resp.session;
                 eprintln!(
@@ -379,7 +406,10 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 .await?;
             if !status.is_success() {
                 return Err(CliError::Other(format!(
-                    "failed to complete import session ({status}): {body}"
+                    "failed to complete import session ({status}): {body}; resume with: \
+                     buzz import slack <archive> --slack-channel {} --channel {target_channel_id} \
+                     --resume {}",
+                    source_channel.name, session.id
                 )));
             }
             let completed: ImportSessionResponse = serde_json::from_str(&body)
@@ -404,6 +434,39 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
             Ok(())
         }
     }
+}
+
+/// Validate that a decoded NIP-11 document advertises the bulk channel-import
+/// extension and descriptor before mutating relay state.
+pub(crate) fn verify_nip11_channel_import_support(
+    info: &serde_json::Value,
+) -> Result<(), CliError> {
+    let extensions = info
+        .get("supported_extensions")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if !extensions.contains(&REQUIRED_IMPORT_EXTENSION) {
+        return Err(CliError::Other(format!(
+            "this relay does not support channel imports (missing \"{REQUIRED_IMPORT_EXTENSION}\" in NIP-11 supported_extensions)"
+        )));
+    }
+    if !info
+        .get("channel_import")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(CliError::Other(format!(
+            "relay advertises \"{REQUIRED_IMPORT_EXTENSION}\" but has no \"channel_import\" descriptor"
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_relay_supports_channel_import(client: &BuzzClient) -> Result<(), CliError> {
+    let raw = client.get_public("/").await?;
+    let info: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
+    verify_nip11_channel_import_support(&info)
 }
 
 /// Fail closed unless an existing target channel is explicitly `private` when
@@ -732,5 +795,30 @@ mod tests {
         // Fewer batches than cursor must fail.
         session.last_batch_seq = 2;
         assert!(verify_resume_parity(&session, "slack", "C1", &[b1]).is_err());
+    }
+
+    #[test]
+    fn verify_nip11_channel_import_support_requires_extension_and_descriptor() {
+        let valid = json!({
+            "supported_extensions": ["buzz-v1-channel-import"],
+            "channel_import": {
+                "version": 1,
+                "max_batch_messages": 500,
+                "max_batch_bytes": 2_097_152,
+                "warmup_seconds": 30
+            }
+        });
+        assert!(verify_nip11_channel_import_support(&valid).is_ok());
+
+        let missing_ext = json!({
+            "supported_extensions": ["buzz-v1-thread-follow"],
+            "channel_import": { "version": 1 }
+        });
+        assert!(verify_nip11_channel_import_support(&missing_ext).is_err());
+
+        let missing_desc = json!({
+            "supported_extensions": ["buzz-v1-channel-import"]
+        });
+        assert!(verify_nip11_channel_import_support(&missing_desc).is_err());
     }
 }

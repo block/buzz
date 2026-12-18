@@ -294,9 +294,30 @@ pub fn parse_slack_ts(ts: &str) -> Option<(i64, u16)> {
 }
 
 fn unescape_slack_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Convert Slack `mrkdwn` tokens (`<@U>`, `<#C|name>`, `<url|label>`, `<!here>`)
@@ -349,14 +370,21 @@ fn convert_mrkdwn_bounded(
             push_checked(&mut out, "@")?;
             push_checked(&mut out, truncate_utf8(display, MAX_DISPLAY_NAME_BYTES))?;
         } else if let Some(chan_part) = token.strip_prefix('#') {
-            let (cid, fallback) = chan_part.split_once('|').unwrap_or((chan_part, ""));
-            let name = channel_names
+            let (cid, _fallback) = chan_part.split_once('|').unwrap_or((chan_part, ""));
+            // Only expand channel IDs explicitly present in the public
+            // `channel_names` map; never fall back to Slack's embedded `|label`
+            // or raw channel ID, which could leak private channel names/IDs
+            // into open Buzz channels.
+            if let Some(name) = channel_names
                 .get(cid)
                 .map(String::as_str)
-                .or_else(|| (!fallback.is_empty()).then_some(fallback))
-                .unwrap_or(cid);
-            push_checked(&mut out, "#")?;
-            push_checked(&mut out, truncate_utf8(name, MAX_DISPLAY_NAME_BYTES))?;
+                .filter(|s| !s.is_empty())
+            {
+                push_checked(&mut out, "#")?;
+                push_checked(&mut out, truncate_utf8(name, MAX_DISPLAY_NAME_BYTES))?;
+            } else {
+                push_checked(&mut out, "#channel")?;
+            }
         } else if let Some(special) = token.strip_prefix('!') {
             let (cmd, label) = special.split_once('|').unwrap_or((special, ""));
             match cmd {
@@ -668,6 +696,35 @@ mod tests {
             converted,
             "Hi @Alice Example check #engineering & [the doc](https://example.org) @here <ok>"
         );
+    }
+
+    #[test]
+    fn redacts_unknown_channel_labels_and_avoids_double_entity_unescaping() {
+        let mut channels = HashMap::new();
+        channels.insert("C1".to_string(), "public-eng".to_string());
+
+        let redacted = convert_mrkdwn(
+            "See <#C1|ignored-alias>, <#G1|secret-ops>, <#C999|unknown-private>, and <#G2>",
+            &HashMap::new(),
+            &channels,
+        );
+        assert_eq!(
+            redacted,
+            "See #public-eng, #channel, #channel, and #channel"
+        );
+        assert!(!redacted.contains("secret-ops"));
+        assert!(!redacted.contains("unknown-private"));
+        assert!(!redacted.contains("G1"));
+        assert!(!redacted.contains("C999"));
+        assert!(!redacted.contains("G2"));
+
+        // Double-encoded entities must decode in a single pass, not twice.
+        let entities = convert_mrkdwn(
+            "&amp;lt;b&amp;gt; &amp;amp; &lt;ok&gt; &&amp; &unknown;",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(entities, "&lt;b&gt; &amp; <ok> && &unknown;");
     }
 
     #[test]
