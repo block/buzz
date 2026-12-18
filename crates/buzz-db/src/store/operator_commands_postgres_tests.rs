@@ -359,6 +359,10 @@ async fn mode_two_refuses_direct_policy_and_transfer_writes() {
         db.set_community_nip_fi_policy(scope(), &request, Ok(()))
             .await,
     );
+    dual_control_required(
+        db.set_nip_fi_allowlist_enabled(scope(), "a.example.org", true)
+            .await,
+    );
     let keys = nostr::Keys::generate();
     dual_control_required(
         db.transfer_ownership_single_signer(scope(), &"33".repeat(32), &owner, &keys)

@@ -144,6 +144,27 @@ mod postgres_tests {
             .status()
         }
 
+        /// Run the switch as operator command `id` (one signer executes it).
+        async fn switch_command(&self, id: Uuid, enabled: bool) -> StatusCode {
+            let body = serde_json::json!({
+                "kind": "nip_fi_allowlist",
+                "intent": {
+                    "community_id": self.community.to_string(),
+                    "expected_host": self.host,
+                    "enabled": enabled,
+                },
+            });
+            signed_operator_request(
+                self.state.clone(),
+                &self.operator,
+                "POST",
+                &format!("/operator/commands/{id}/propose"),
+                Some(body.to_string()),
+            )
+            .await
+            .status()
+        }
+
         fn take(&self) -> Vec<FiStep> {
             std::mem::take(&mut *self.trace.0.lock().unwrap())
         }
@@ -167,6 +188,40 @@ mod postgres_tests {
             }
             other => panic!("expected an edit step, got {other:?}"),
         }
+    }
+
+    /// Replaying a disable command's outstanding effect after a re-enable
+    /// records no switch, so the owner's next grant still replays as legal.
+    /// Mutation: trace on replay in `nip_fi_allowlist::after_commit` → RED.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_replayed_disable_keeps_the_next_grant_legal() {
+        let f = Fixture::new().await;
+        let disable = Uuid::new_v4();
+        assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
+        assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
+        assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
+        sqlx::query(
+            "UPDATE operator_commands SET effects_pending = \
+             '{\"effect\":\"nip_fi_allowlist\",\"enabled\":false,\"retired\":null}' \
+             WHERE id = $1",
+        )
+        .bind(disable)
+        .execute(f.state.db.pool())
+        .await
+        .expect("owe the disable's effect");
+        assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
+        let listed = Keys::generate();
+        assert_eq!(
+            code(&f.edit(&f.owner, &listed, true).await),
+            (StatusCode::OK, "accepted")
+        );
+        let community = format!("https://{}", f.host);
+        check_fi_trace(
+            &f.take(),
+            &[Expect::at("grant", FiVerdict::Allow, &community)],
+        )
+        .expect("the trace still sees the list on");
     }
 
     #[tokio::test(flavor = "current_thread")]
