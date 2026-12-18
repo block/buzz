@@ -34,6 +34,7 @@ pub enum Provider {
     Buildkite,
     Github,
     Pagerduty,
+    Rootly,
     Internal,
 }
 
@@ -44,6 +45,7 @@ impl Provider {
             Provider::Buildkite => "buildkite",
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
+            Provider::Rootly => "rootly",
             Provider::Internal => "internal",
         }
     }
@@ -54,6 +56,7 @@ impl Provider {
             "buildkite" => Some(Provider::Buildkite),
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
+            "rootly" => Some(Provider::Rootly),
             "internal" => Some(Provider::Internal),
             _ => None,
         }
