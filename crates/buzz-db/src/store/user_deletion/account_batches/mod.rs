@@ -30,7 +30,7 @@ pub(super) fn cleaned_tables() -> Vec<&'static str> {
     OPERATIONS
         .iter()
         .map(|op| op.table)
-        .chain(["user_mentions"])
+        .chain(["user_mentions", "media_references"])
         .collect()
 }
 
@@ -410,6 +410,19 @@ async fn mutate(
             .rows_affected();
         if changed != 1 {
             return Err(invalid("selected row changed; current batch rolled back"));
+        }
+        if op.table == "events" {
+            // Derived from the locked event. Remove in the same batch, not as
+            // an independently paginated operation that could lose its parent.
+            sqlx::query(
+                "DELETE FROM media_references WHERE community_id=$1
+                 AND event_created_at=($2->>'created_at')::timestamptz
+                 AND event_id=decode($2->>'id','hex')",
+            )
+            .bind(options.community)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
         }
     }
     Ok(())

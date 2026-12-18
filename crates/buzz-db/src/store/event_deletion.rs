@@ -263,8 +263,8 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
     Ok(purged > 0 || soft_deleted > 0)
 }
 
-// scope-lint: manual: DELETE events and event_mentions both bind community_id = $1
-/// Purge live retention-free rows matching `$target`, plus their mention rows,
+// scope-lint: manual: all three deletes bind community_id = $1
+/// Purge live retention-free rows matching `$target` and their derived rows,
 /// and return the number of events removed.
 macro_rules! purge_retention_free_sql {
     ($target:literal) => {
@@ -275,8 +275,9 @@ macro_rules! purge_retention_free_sql {
             $target,
             " AND deleted_at IS NULL AND ",
             retention_free_event_predicate!(),
-            " RETURNING id, created_at, channel_id \
-             ), purged_mentions AS ( \
+            " RETURNING id, created_at, channel_id), purged_media AS (",
+            delete_media_references_for!("purged"),
+            "), purged_mentions AS ( \
                  DELETE FROM event_mentions mention USING purged \
                  WHERE mention.community_id = $1 AND mention.event_id = purged.id \
                  RETURNING mention.event_id, mention.pubkey_hex \
@@ -352,7 +353,7 @@ async fn purge_retention_free_events(
             event_id,
             created_at,
         } => {
-            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
+            // scope-lint: manual: purge_retention_free_sql! scopes all three deletes to community_id = $1
             sqlx::query_as(PURGE_KNOWN_EVENT_SQL)
                 .persistent(false)
                 .bind(community_id.as_uuid())
@@ -367,7 +368,7 @@ async fn purge_retention_free_events(
             d_tag,
             created_at_or_before,
         } => {
-            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
+            // scope-lint: manual: purge_retention_free_sql! scopes all three deletes to community_id = $1
             sqlx::query_as(purge_retention_free_sql!(
                 "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
             ))

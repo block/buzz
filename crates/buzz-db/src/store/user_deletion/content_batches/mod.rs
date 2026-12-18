@@ -374,6 +374,7 @@ pub(super) fn cleaned_tables() -> Vec<&'static str> {
         .iter()
         .map(|(table, _)| *table)
         .chain(REPAIRED_TABLES.iter().copied())
+        .chain(["media_references"])
         .collect()
 }
 

@@ -26,6 +26,7 @@ pub(super) fn cleaned_tables() -> Vec<&'static str> {
         .into_iter()
         .chain(rows::CHILDREN)
         .map(|table| table.name)
+        .chain(["media_references"])
         .collect()
 }
 

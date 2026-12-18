@@ -909,7 +909,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A raw `&mut Transaction` or `&mut PgConnection` parameter is not a route:
 /// nothing about its type says the transaction was admitted.
-const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
+const GUARDED_TABLE_WRITE_MARKERS: [&str; 14] = [
     "INSERT INTO events",
     "UPDATE events",
     "DELETE FROM events",
@@ -919,6 +919,10 @@ const GUARDED_TABLE_WRITE_MARKERS: [&str; 12] = [
     "INSERT INTO event_mentions",
     "UPDATE event_mentions",
     "DELETE FROM event_mentions",
+    // Account erasure deletes derived media rows under its fenced batch
+    // transaction; serving projections must use CommunityTx.
+    "INSERT INTO media_references",
+    "UPDATE media_references",
     "INSERT INTO user_mentions",
     "UPDATE user_mentions",
     "DELETE FROM user_mentions",
@@ -2094,13 +2098,17 @@ fn event_insert_hook_inventory_carries_the_insert_timestamp() {
             };
             let compact: String = arguments.chars().filter(|c| !c.is_whitespace()).collect();
             assert!(
-                compact.starts_with("tx,id_bytes.as_slice(),created_at,")
-                    || compact.starts_with("tx,incoming_id,created_at,")
-                    || compact.starts_with("&muttx,event.id.as_bytes().as_slice(),created_at,")
-                    || compact
-                        .starts_with("&mutself.tx,event.id.as_bytes().as_slice(),created_at,")
-                    || compact.starts_with("tx,event.id.as_bytes().as_slice(),created_at,"),
-                "{file}: {} must pass the INSERT's signed created_at",
+                [
+                    "tx,event,",
+                    "tx,&event,",
+                    "&muttx,event,",
+                    "&mutself.tx,event,"
+                ]
+                .iter()
+                .any(|prefix| compact
+                    .strip_prefix(prefix)
+                    .is_some_and(|args| args.starts_with("created_at,"))),
+                "{file}: {} must pass the INSERT's event and signed created_at",
                 function_header(function)
             );
             assert!(
@@ -4419,8 +4427,8 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
         "channel metadata kinds 39000-39002",
     ),
     (
-        "store/user_deletion/profile_batches/events.rs: pub(super) async fn replace_snapshot(",
-        "profile and identity kinds",
+        "store/user_deletion/profile_batches/events.rs: pub(super) async fn delete_profile_event(",
+        "profile and identity kinds restricted by event_kinds::PROFILE",
     ),
 ];
 

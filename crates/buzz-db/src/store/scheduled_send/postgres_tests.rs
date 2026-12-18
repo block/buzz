@@ -755,12 +755,28 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
     // Seed one unpublished and one published cancellation in `active` (older than `T`).
     let active_sched = seed_cancelled(active, 10, Uuid::from_u128(8)).await;
     let published_sched = seed_cancelled(active, 20, Uuid::from_u128(9)).await;
-    let published_status = status_event(&Keys::generate(), &author, &published_sched);
+    let published_status = signed(
+        &Keys::generate(),
+        KIND_SCHEDULE_STATUS,
+        T,
+        &[
+            [
+                "d",
+                &format!("{}:{published_sched}", author.public_key().to_hex()),
+            ],
+            ["p", &author.public_key().to_hex()],
+            ["imeta", &format!("url /media/{}.jpg", "a".repeat(64))],
+        ],
+    );
     assert!(f
         .db
         .store_cancellation_status(active, &author_bytes, &published_sched, &published_status)
         .await
         .expect("store cancellation status"));
+    assert_eq!(
+        crate::test_support::media_reference_count(f.db.pool(), active, &published_status).await,
+        1
+    );
 
     // A stored `kind:30361` status must be discoverable via `#p` (`event_mentions`
     // join), the exact query shape NIP-SL complete reads issue.
@@ -854,6 +870,10 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
     assert_eq!(
         remaining_mentions, 0,
         "expired kind:30361 status must remove its event_mentions index row"
+    );
+    assert_eq!(
+        crate::test_support::media_reference_count(f.db.pool(), active, &published_status).await,
+        0
     );
 
     // Publish the surviving status (proves it remains publishable and leaves no

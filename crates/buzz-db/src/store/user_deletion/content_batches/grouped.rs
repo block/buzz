@@ -283,6 +283,17 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
 
 async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
+    // Scrubbed events lose their media fields just like physically deleted ones.
+    sqlx::query(
+        "DELETE FROM media_references r USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND r.community_id=$1 AND r.event_id=decode(w.row_key->>'id','hex')
+          AND r.event_created_at=(w.row_key->>'created_at')::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
     sqlx::query(
         "DELETE FROM thread_metadata tm USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'

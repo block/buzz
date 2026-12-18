@@ -47,6 +47,35 @@ before an overflow refusal. Candidates stream one at a time rather than allocati
 503; an inaccessible/missing reference returns 404. NIP-FI strict mode keeps
 its existing authorization-unavailable response contract.
 
+## Media reference index: expand and dual-write
+
+`media_references` stores derived reference keys for newly inserted events;
+this release does not read it for authorization or backfill existing events.
+Apply the additive schema before starting the new writer (or let startup
+migration apply it). There is no index build on the `events` table.
+
+Follow the [tenant table rollout rules](database.md#checklist-adding-a-tenant-owned-community_id-table).
+Before enabling new writes, upgrade or suspend and drain all community and
+user deletion executors, including separately run operator commands. Old event
+mutators also do not clean this table on hard delete, supersession, or scrub.
+If the old mutators and new writers would overlap, drain the old mutators
+before restarting writes; do not assume a mixed writer fleet maintains the
+projection. On rollback, keep deletion executors that know the table and do
+not run old erasure tools while it contains rows. Do not enable indexed reads
+until the writer rollout and backfill have been verified.
+
+The writer deduplicates by exact `(hash, base)` and uses one SQL statement with
+three arrays per event with references; an empty projection issues no SQL.
+Each reference needs at least 71 URL bytes (`/media/` and a 64-byte hash). The
+default 512 KiB WebSocket message limit (`BUZZ_MAX_FRAME_BYTES`) therefore
+bounds an event to at most 7,384 such URLs even before JSON and tag overhead.
+The HTTP `/events` body limit is 2 MiB (at most 29,537 at the same minimum).
+The profile parser additionally bounds content-derived candidates to four
+URLs (poster and animation in each of two profile fields). Foreign bases are
+recorded separately; do not truncate them or treat this table as an authority
+to grant access. Before rollout, measure write latency and rows per event on
+representative staging traffic, including events with many distinct bases.
+
 ## Uploads and publication
 
 After the upload pipeline verifies the supplied bytes, the relay records

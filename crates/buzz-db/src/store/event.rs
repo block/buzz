@@ -566,14 +566,8 @@ async fn insert_event_on(
     let was_inserted = result.rows_affected() > 0;
     if was_inserted {
         crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
-        crate::store::event_follow_up::after_admitted_insert(
-            tx,
-            id_bytes.as_slice(),
-            created_at,
-            kind_i32,
-            channel_id,
-        )
-        .await?;
+        crate::store::event_follow_up::after_admitted_insert(tx, event, created_at, channel_id)
+            .await?;
         crate::store::activity::stage(tx, event, created_at, received_at, channel_id, None);
     }
 
@@ -2273,14 +2267,8 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
 
     if was_inserted {
         crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
-        crate::store::event_follow_up::after_admitted_insert(
-            tx,
-            id_bytes.as_slice(),
-            created_at,
-            kind_i32,
-            channel_id,
-        )
-        .await?;
+        crate::store::event_follow_up::after_admitted_insert(tx, event, created_at, channel_id)
+            .await?;
         crate::store::activity::stage(
             tx,
             event,

@@ -324,14 +324,8 @@ async fn replace_parameterized_event_in_transaction_impl(
         .execute(tx.conn())
         .await?;
     if status == ParameterizedReplaceStatus::Inserted {
-        crate::store::event_follow_up::after_admitted_insert(
-            tx,
-            incoming_id,
-            created_at,
-            kind_i32,
-            channel_id,
-        )
-        .await?;
+        crate::store::event_follow_up::after_admitted_insert(tx, event, created_at, channel_id)
+            .await?;
     }
 
     Ok(ParameterizedReplaceResult::new(
@@ -414,7 +408,8 @@ macro_rules! replacement_head_sql {
 
 /// The statement that retires a coordinate's live head: `soft` sets
 /// `deleted_at`, `hard` deletes the row (`hard_deletes_superseded`). Either
-/// way the head's mention rows are deleted with it.
+/// way the head's mention rows are deleted with it. Hard replacement also
+/// purges media references; ordinary soft deletion leaves them on the record.
 macro_rules! replacement_supersede_sql {
     (soft, $scope:tt) => {
         // scope-lint: manual: UPDATE events and event_mentions both pin community_id = $1
@@ -424,11 +419,11 @@ macro_rules! replacement_supersede_sql {
         ))
     };
     (hard, $scope:tt) => {
-        // scope-lint: manual: DELETE events and event_mentions both pin community_id = $1
-        superseded_with_mentions_sql!(concat!(
-            "DELETE FROM events WHERE ",
-            replacement_scope!($scope)
-        ))
+        // scope-lint: manual: all three deletes pin community_id = $1
+        superseded_with_mentions_sql!(
+            concat!("DELETE FROM events WHERE ", replacement_scope!($scope)),
+            delete_media_references_for!("superseded")
+        )
     };
 }
 
@@ -541,7 +536,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
 
     // Retire the old event (if any): soft-delete it, or delete a relay-owned
     // list's head (`hard_deletes_superseded`).
-    // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
+    // scope-lint: manual: replacement_sql supersede pins events, event_mentions and media_references to community_id = $1
     let mut supersede = sqlx::query_as(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
@@ -589,14 +584,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
     // rollback restores the previous head on failure.
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel_id).await?;
 
-    crate::store::event_follow_up::after_admitted_insert(
-        tx,
-        event.id.as_bytes().as_slice(),
-        created_at,
-        kind_i32,
-        channel_id,
-    )
-    .await?;
+    crate::store::event_follow_up::after_admitted_insert(tx, event, created_at, channel_id).await?;
 
     // The replaceable event and its denormalized mention index are one
     // authoritative discovery write. An indexing error must roll back the
@@ -1197,7 +1185,7 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn superseded_heads_drop_their_mention_rows() {
+    async fn superseded_heads_clean_derived_rows() {
         use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
         let (pool, _scratch) = ScratchDb::migrated(&admin_url().await, "superseded_mentions").await;
@@ -1364,6 +1352,12 @@ mod postgres_tests {
                     parts.extend(p.iter().copied());
                     Tag::parse(parts).expect("p tag")
                 }));
+                let hash = "a".repeat(64);
+                if kind == 39000 {
+                    tags.push(Tag::parse(["picture", &format!("/media/{hash}.png")]).unwrap());
+                } else if kind != 39002 {
+                    tags.push(Tag::parse(["imeta", &format!("url /media/{hash}.png")]).unwrap());
+                }
                 EventBuilder::new(Kind::Custom(kind), content)
                     .tags(tags)
                     .custom_created_at(Timestamp::from(base + offset))
@@ -1416,9 +1410,25 @@ mod postgres_tests {
             let old = version(0, "old");
             replace(old.clone()).await;
             assert_eq!(mention_rows(&old).await, indexed, "{case}: head is indexed");
+            let media = i64::from(kind != 39002);
+            assert_eq!(
+                crate::test_support::media_reference_count(&pool, community, &old).await,
+                media,
+                "{case}"
+            );
 
             let new = version(1, "new");
             replace(new.clone()).await;
+            assert_eq!(
+                crate::test_support::media_reference_count(&pool, community, &new).await,
+                media,
+                "{case}: new media remains"
+            );
+            assert_eq!(
+                crate::test_support::media_reference_count(&pool, community, &old).await,
+                if hard_delete { 0 } else { media },
+                "{case}: only hard replacement purges media"
+            );
             assert_eq!(
                 mention_rows(&old).await,
                 0,

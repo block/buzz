@@ -179,6 +179,8 @@ pub(super) async fn apply(
     }
     let changed = if op.snapshot.is_some() {
         events::replace_snapshot(tx, scope, op, replacements).await?
+    } else if op.table.name == "events" {
+        events::delete_profile_event(tx, scope, op).await?
     } else if op.table.name == "event_mentions" {
         // The mentioned user's index row is another key: queue its cleanup
         // in this transaction instead of deleting it.

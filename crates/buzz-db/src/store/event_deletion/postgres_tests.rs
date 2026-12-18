@@ -184,6 +184,7 @@ async fn retention_free_contract() {
                 Tag::parse(["d", d]).expect("d"),
                 Tag::parse(extra).expect("classification"),
                 Tag::parse(["p", &"c".repeat(64)]).expect("mention"),
+                Tag::parse(["imeta", &format!("url /media/{}.jpg", "a".repeat(64))]).unwrap(),
             ];
             let ev = event(kind, secs, tags);
             for (tenant, ch) in [(community, channel), (other, other_channel)] {
@@ -191,6 +192,10 @@ async fn retention_free_contract() {
                 // storing it is the whole replacement.
                 seed(&db, tenant, &ev, ch).await;
                 assert_eq!(counts(&db, tenant, ev.id.as_bytes()).await, (1, 1, 1));
+                assert_eq!(
+                    crate::test_support::media_reference_count(&db.pool, tenant, &ev).await,
+                    1
+                );
             }
             let deletion = event(5, JAN - 1, vec![]);
             let wrong = DeletionTarget {
@@ -211,8 +216,8 @@ async fn retention_free_contract() {
                 [false]
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
-            // A later forbidden target must roll back both the physical purge
-            // and its mention cleanup, including the migration NIP-RS guard.
+            // A later forbidden target must roll back the physical purge and
+            // its derived cleanup, including the migration NIP-RS guard.
             assert!(db
                 .insert_deletion_event(
                     Scope::Home(community),
@@ -224,6 +229,10 @@ async fn retention_free_contract() {
                 .await
                 .is_err());
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
+            assert_eq!(
+                crate::test_support::media_reference_count(&db.pool, community, &ev).await,
+                1
+            );
             assert_eq!(
                 db.insert_deletion_event(
                     Scope::Home(community),
@@ -239,6 +248,14 @@ async fn retention_free_contract() {
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (0, 0, 0));
             assert_eq!(counts(&db, other, ev.id.as_bytes()).await, (1, 1, 1));
+            assert_eq!(
+                crate::test_support::media_reference_count(&db.pool, community, &ev).await,
+                0
+            );
+            assert_eq!(
+                crate::test_support::media_reference_count(&db.pool, other, &ev).await,
+                1
+            );
             assert_eq!(
                 db.insert_deletion_event(
                     Scope::Home(community),

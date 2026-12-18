@@ -541,7 +541,7 @@ impl LockedMemberSnapshot {
         )
         .await?;
         // A superseded roster is deleted, not soft-deleted.
-        // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
+        // scope-lint: manual: replacement_sql supersede pins events, event_mentions and media_references to community_id = $1
         let retired = sqlx::query_as(supersede_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
@@ -568,9 +568,8 @@ impl LockedMemberSnapshot {
         }
         crate::store::event_follow_up::after_admitted_insert(
             &mut self.tx,
-            event.id.as_bytes().as_slice(),
+            event,
             created_at,
-            kind,
             Some(channel_id),
         )
         .await?;
