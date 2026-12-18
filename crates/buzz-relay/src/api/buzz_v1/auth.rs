@@ -81,7 +81,7 @@ pub(super) struct Principal {
     pub(super) tenant: TenantContext,
     pub(super) actor: nostr::PublicKey,
     signed_at: Option<u64>,
-    pub(super) token_owner: Option<nostr::PublicKey>,
+    pub(super) token_owner: Option<crate::nip_fi_http::TokenOwner>,
     pub(super) deferred_nip_fi: Option<crate::handlers::ingest::DeferredNipFi>,
 }
 

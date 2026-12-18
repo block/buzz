@@ -515,7 +515,7 @@ pub(super) async fn create_job(
                 issuer: nf.issuer.clone(),
                 owner: nf
                     .owner
-                    .or_else(|| principal.token_owner.map(|k| k.to_bytes())),
+                    .or_else(|| principal.token_owner.as_ref().map(|k| k.key.to_bytes())),
                 iat_secs: nf.iat_secs,
                 iat_nanos: nf.iat_nanos,
                 admission,
