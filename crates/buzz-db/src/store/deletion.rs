@@ -180,6 +180,7 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
+    "operator_command_requests",
     "thread_agent_reply_counts",
 ];
 
