@@ -31,6 +31,26 @@ Channel import is **disabled by default** (`404 Not Found` on all routes).
 | `BUZZ_CHANNEL_IMPORT_ENABLED` | `false` | Enables `/buzz/v1/imports/*` routes and NIP-11 `buzz-v1-channel-import` discovery (requires `BUZZ_V1_ENABLED=true`). |
 | `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS` | empty | Optional comma-separated 64-char hex pubkeys authorized to push imports across channels without holding per-channel `owner`/`admin` roles and permitted to supply verified `author.trusted_actor_pubkey` bindings. |
 
+## Rolling Deployment & Rollback
+
+Because historical imports write backdated `created_at` timestamps older than
+`CREATED_AT_FLOOR_SECS`, **every relay pod and deletion executor in the
+deployment must enforce the new replica-fence rules before the first import
+session runs**:
+
+1. **Phase 1 — Schema and reader rollout (`BUZZ_CHANNEL_IMPORT_ENABLED=false`):**
+   Apply the `channel_import_jobs` / `channel_import_event_map` migration and
+   roll out the updated `buzz-relay` and deletion-executor binaries across all
+   pods with `BUZZ_CHANNEL_IMPORT_ENABLED=false`. Old relay pods do not inspect
+   `channel_import_jobs` or enforce `MAX_ACCEPTED_PROOF_AGE` (60 s), so mixed
+   versions must never accept backdated writes.
+2. **Phase 2 — Enable writers:** Only after 100% of pods are running the new
+   version, set `BUZZ_CHANNEL_IMPORT_ENABLED=true` where needed.
+3. **Rollback:** Set `BUZZ_CHANNEL_IMPORT_ENABLED=false` on all pods first, then
+   wait at least `IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_EXPIRY_GRACE_SECS`
+   (375 s) — or until all active sessions finish plus
+   `IMPORT_POST_COMMIT_PIN_SECS` (75 s) — before rolling back relay binaries.
+
 ## Session Lifecycle
 
 1. **Create or select a target channel via Nostr.** New channels are created
@@ -76,12 +96,19 @@ Channel import is **disabled by default** (`404 Not Found` on all routes).
   the caller's pubkey is explicitly listed in
   `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS`. Otherwise messages render with bold
   preserved display names and explicit `buzz:import-*` provenance tags.
-- **Attachments:** When `attachments[].url` is set, the relay requires its
-  origin to match the relay's configured media origin (`RELAY_URL`) and emits
-  NIP-94 `imeta` tags. Missing files may be represented as neutral metadata
-  stubs or omitted by the importer.
+- **Attachments:** When `attachments[].url` is set, the relay requires a
+  canonical local Blossom URL under the tenant's media base
+  (`media_base_url_for_tenant`), verifies `sha256` parity, authorizes every
+  referenced blob against the authenticated importer via
+  `media_storage.get_sidecar` + `db.media_access` under `BUZZ_MEDIA_READ_MODE`,
+  emits NIP-94 `imeta` tags, and records `media_publications` transactionally
+  with the batch. Missing files may be represented as neutral metadata stubs or
+  omitted by the importer.
 - **Replica freshness fence:** `ReplicaFence::resolve()` rejects proofs older
-  than `MAX_ACCEPTED_PROOF_AGE` (60 s), strictly shorter than the 75-second
-  session warm-up and post-commit pin windows. Covered replica reads inspect
-  `channel_import_jobs` on their `REPEATABLE READ` snapshot and fail closed to
-  the writer while a session is live or within `writer_pinned_until`.
+  than `MAX_ACCEPTED_PROOF_AGE` (60 s), strictly shorter than the post-commit
+  75-second session warm-up, 75-second expiry grace window, and 75-second
+  post-commit pin window. Covered replica reads inspect `channel_import_jobs`
+  on their `REPEATABLE READ` snapshot and fail closed to the writer while a
+  session is live, within its expiry grace window, or within
+  `writer_pinned_until`. Imports reject TTL-enabled channels to preserve a
+  single lock order with live message persistence.

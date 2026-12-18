@@ -23,7 +23,7 @@ use buzz_db::channel_import::{
 use buzz_db::{DbError, Scope};
 use buzz_import::{
     compute_batch_digest, validate_batch_request, validate_start_request, CommitImportBatchRequest,
-    CommitImportBatchResponse, ImportSessionListResponse, ImportSessionResponse,
+    CommitImportBatchResponse, ImportMessage, ImportSessionListResponse, ImportSessionResponse,
     StartImportSessionRequest, MAX_BATCH_BYTES, MAX_BATCH_MESSAGES,
 };
 use chrono::Utc;
@@ -32,9 +32,17 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::auth::{self, Error, Principal};
-use crate::channel_import::{prepare_import_batch, url_origin, SigningPolicy};
+use crate::api::media_access::MediaReadMode;
+use crate::channel_import::{
+    current_unix_secs, extract_batch_attachment_hashes, prepare_import_batch, SigningPolicy,
+};
+use crate::handlers::auth::BanSource;
 use crate::handlers::ingest::{BanRefusal, IngestError};
 use crate::state::AppState;
+
+/// Maximum distinct local media attachment references permitted per import batch
+/// (matching `handlers/media_access.rs`).
+const MAX_BATCH_MEDIA_REFERENCES: usize = 512;
 
 fn no_store_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     let mut response = (status, Json(payload)).into_response();
@@ -52,8 +60,25 @@ fn require_import_enabled(state: &AppState) -> Result<(), Error> {
     Ok(())
 }
 
-fn map_write_restriction_error(err: IngestError) -> Error {
+fn map_write_restriction_error(err: IngestError, has_token_owner: bool) -> Error {
     match err {
+        IngestError::Ban { refusal, .. } if has_token_owner => {
+            crate::handlers::ingest::reject_with_transport("http", "auth");
+            let class = match refusal {
+                BanRefusal::Banned(_) => DenialClass::AuthorizationDenied,
+                BanRefusal::Unavailable => DenialClass::AuthorizationUnavailable,
+            };
+            match refusal {
+                BanRefusal::Banned(BanSource::Owner) => {
+                    crate::nip_fi_http::owner_refused(class, "owner_banned");
+                }
+                BanRefusal::Unavailable => {
+                    crate::nip_fi_http::owner_refused(class, "owner_ban_unavailable");
+                }
+                BanRefusal::Banned(BanSource::Own) => {}
+            }
+            Error::Admission(Box::new(crate::nip_fi_core::http_denial(class)))
+        }
         IngestError::Ban {
             refusal: BanRefusal::Unavailable,
             ..
@@ -64,17 +89,51 @@ fn map_write_restriction_error(err: IngestError) -> Error {
     }
 }
 
-fn map_db_error(err: DbError) -> Error {
+fn invalid_data_code(message: &str) -> &'static str {
+    if message.contains("parent_source_message_id")
+        || message.contains("reply parent")
+        || message.contains("thread root")
+    {
+        "missing_parent"
+    } else if message.contains("already committed in this import session") {
+        "duplicate_source_id"
+    } else if message.contains("source_namespace") || message.contains("resume_job_id") {
+        "source_mismatch"
+    } else if message.contains("attachment") {
+        "invalid_attachment"
+    } else if message.contains("created_at") || message.contains("future") {
+        "invalid_timestamp"
+    } else if message.contains("depth") {
+        "thread_depth_exceeded"
+    } else {
+        "invalid_request"
+    }
+}
+
+fn map_db_error(err: DbError, has_token_owner: bool) -> Error {
     match err {
         DbError::ChannelImportDisconnected => Error::Admission(Box::new(
             crate::nip_fi_core::http_denial(DenialClass::AuthorizationDenied),
         )),
+        DbError::ChannelImportRestricted { banned, own_banned } if banned && has_token_owner => {
+            crate::handlers::ingest::reject_with_transport("http", "auth");
+            if !own_banned {
+                crate::nip_fi_http::owner_refused(DenialClass::AuthorizationDenied, "owner_banned");
+            }
+            Error::Admission(Box::new(crate::nip_fi_core::http_denial(
+                DenialClass::AuthorizationDenied,
+            )))
+        }
+        DbError::ChannelImportRestricted { .. } => Error::new(StatusCode::FORBIDDEN, "forbidden"),
         DbError::NotFound(_) | DbError::ChannelNotFound(_) => {
             Error::new(StatusCode::NOT_FOUND, "not_found")
         }
         DbError::AccessDenied(_) => Error::new(StatusCode::FORBIDDEN, "forbidden"),
         DbError::Conflict(_) => Error::new(StatusCode::CONFLICT, "active_session_exists"),
-        DbError::InvalidData(_) | DbError::InvalidTimestamp(_) => Error::invalid(),
+        DbError::InvalidData(ref msg) => {
+            Error::new(StatusCode::BAD_REQUEST, invalid_data_code(msg))
+        }
+        DbError::InvalidTimestamp(_) => Error::new(StatusCode::BAD_REQUEST, "invalid_timestamp"),
         DbError::CreatedAtFloorRejected => Error::new(StatusCode::TOO_EARLY, "warming_up"),
         _ => Error::unavailable(),
     }
@@ -98,6 +157,7 @@ fn session_to_response(session: ChannelImportSession) -> ImportSessionResponse {
         retry_after_secs,
         session_expires_at: session.session_expires_at.map(|t| t.timestamp()),
         last_batch_seq: session.last_batch_seq,
+        last_batch_digest: session.last_batch_digest.as_deref().map(hex::encode),
         total_messages: session.total_messages,
         imported_messages: session.imported_messages,
         imported_threads: session.imported_threads,
@@ -133,19 +193,127 @@ fn build_import_auth<'a>(
     })
 }
 
+/// Authorize every local Blossom media attachment referenced by `messages`
+/// against the authenticated importer (`actor_bytes`) — independently of the
+/// relay signing key and any `trusted_actor_pubkey` — matching
+/// `handlers/media_access.rs`.
+async fn authorize_batch_media(
+    state: &AppState,
+    principal: &Principal,
+    actor_bytes: &[u8; 32],
+    media_base_url: &str,
+    messages: &[ImportMessage],
+) -> Result<HashSet<String>, Error> {
+    let has_token_owner = principal.token_owner.is_some();
+    let hashes = extract_batch_attachment_hashes(messages, media_base_url)
+        .map_err(|err| map_db_error(err, has_token_owner))?;
+    if hashes.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mode = state.config.media_read_mode;
+    if hashes.len() > MAX_BATCH_MEDIA_REFERENCES {
+        metrics::counter!(
+            "buzz_media_publication_access_total",
+            "mode" => mode.label(),
+            "reason" => "limit"
+        )
+        .increment(1);
+        if mode == MediaReadMode::Enforce {
+            return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_attachment"));
+        }
+        return Ok(hashes.into_iter().collect());
+    }
+    if mode == MediaReadMode::Off {
+        return Ok(hashes.into_iter().collect());
+    }
+
+    let community = principal.tenant.community();
+    let mut authorized = HashSet::with_capacity(hashes.len());
+    for hash in hashes {
+        let checked: Result<(), (&'static str, Error)> = async {
+            let meta = state
+                .media_storage
+                .get_sidecar(&principal.tenant, &hash)
+                .await
+                .map_err(|error| {
+                    if matches!(error, buzz_media::MediaError::NotFound) {
+                        (
+                            "missing_sidecar",
+                            Error::new(StatusCode::FORBIDDEN, "attachment_not_accessible"),
+                        )
+                    } else {
+                        ("lookup_error", Error::unavailable())
+                    }
+                })?;
+            let access = state
+                .db
+                .media_access(
+                    Scope::Community(community),
+                    &hash,
+                    &meta.ext,
+                    media_base_url,
+                    actor_bytes,
+                    true,
+                    crate::handlers::req::event_visible_to_reader,
+                )
+                .await
+                .map_err(|error| {
+                    (
+                        if matches!(error, DbError::MediaAuthorizationCapacity) {
+                            "capacity"
+                        } else {
+                            "lookup_error"
+                        },
+                        Error::unavailable(),
+                    )
+                })?;
+            if matches!(
+                access,
+                buzz_db::media::MediaAccess::Allowed | buzz_db::media::MediaAccess::UploaderPreview
+            ) {
+                Ok(())
+            } else {
+                Err((
+                    "denied",
+                    Error::new(StatusCode::FORBIDDEN, "attachment_not_accessible"),
+                ))
+            }
+        }
+        .await;
+
+        let reason = checked
+            .as_ref()
+            .err()
+            .map_or("allow", |(reason, _)| *reason);
+        metrics::counter!(
+            "buzz_media_publication_access_total",
+            "mode" => mode.label(),
+            "reason" => reason
+        )
+        .increment(1);
+        match checked {
+            Ok(()) => {
+                authorized.insert(hash);
+            }
+            Err((_, error)) => {
+                if mode == MediaReadMode::Enforce {
+                    return Err(error);
+                }
+                authorized.insert(hash);
+            }
+        }
+    }
+    Ok(authorized)
+}
+
+/// Every caller (including allowlisted import operators) must have read access
+/// to the target channel before viewing session metadata.
 async fn can_view_session(
     state: &AppState,
     community: CommunityId,
     principal: &Principal,
     session: &ChannelImportSession,
 ) -> Result<bool, Error> {
-    if state
-        .config
-        .channel_import
-        .is_operator(&principal.actor.to_hex())
-    {
-        return Ok(true);
-    }
     state
         .can_read_channel_cached(community, &principal.actor.to_bytes(), session.channel_id)
         .await
@@ -158,13 +326,6 @@ async fn filter_viewable_sessions(
     principal: &Principal,
     sessions: Vec<ChannelImportSession>,
 ) -> Result<Vec<ChannelImportSession>, Error> {
-    if state
-        .config
-        .channel_import
-        .is_operator(&principal.actor.to_hex())
-    {
-        return Ok(sessions);
-    }
     let actor_bytes = principal.actor.to_bytes();
     let mut cache: HashMap<Uuid, bool> = HashMap::new();
     let mut visible = Vec::with_capacity(sessions.len());
@@ -190,8 +351,8 @@ async fn filter_viewable_sessions(
 /// `POST /buzz/v1/imports/jobs`
 ///
 /// Start a new historical import session or resume an existing open session for
-/// an active `stream` channel. Returns `202 Accepted` immediately with the
-/// replica warm-up deadline (`warm_until` / `retry_after_secs`).
+/// an active permanent `stream` channel. Returns `202 Accepted` immediately
+/// with the replica warm-up deadline (`warm_until` / `retry_after_secs`).
 pub(super) async fn start_or_resume_job(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
@@ -207,6 +368,7 @@ pub(super) async fn start_or_resume_job(
         ));
     }
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
+    let has_token_owner = principal.token_owner.is_some();
     crate::handlers::ingest::enforce_write_restriction(
         &state,
         &principal.tenant,
@@ -214,7 +376,7 @@ pub(super) async fn start_or_resume_job(
         &principal.actor,
     )
     .await
-    .map_err(map_write_restriction_error)?;
+    .map_err(|err| map_write_restriction_error(err, has_token_owner))?;
 
     let req: StartImportSessionRequest =
         serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
@@ -239,7 +401,7 @@ pub(super) async fn start_or_resume_job(
             },
         )
         .await
-        .map_err(map_db_error)?;
+        .map_err(|err| map_db_error(err, has_token_owner))?;
 
     let response_payload = session_to_response(session);
     let mut response = no_store_json(StatusCode::ACCEPTED, &response_payload);
@@ -333,6 +495,7 @@ pub(super) async fn commit_batch(
         ));
     }
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
+    let has_token_owner = principal.token_owner.is_some();
     crate::handlers::ingest::enforce_write_restriction(
         &state,
         &principal.tenant,
@@ -340,7 +503,7 @@ pub(super) async fn commit_batch(
         &principal.actor,
     )
     .await
-    .map_err(map_write_restriction_error)?;
+    .map_err(|err| map_write_restriction_error(err, has_token_owner))?;
 
     let req: CommitImportBatchRequest =
         serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
@@ -350,6 +513,22 @@ pub(super) async fn commit_batch(
     let community = principal.tenant.community();
     let actor_bytes = principal.actor.to_bytes();
     let import_auth = build_import_auth(&state, &principal, &actor_bytes)?;
+
+    // Derive canonical tenant media base (`wss://` -> `https://<host>/media`)
+    // and authorize every referenced local Blossom blob against the
+    // authenticated importer before signing or persisting.
+    let media_base_url = crate::api::media::media_base_url_for_tenant(
+        &state.config.relay_url,
+        principal.tenant.host(),
+    );
+    let authorized_media_hashes = authorize_batch_media(
+        &state,
+        &principal,
+        &actor_bytes,
+        &media_base_url,
+        &req.messages,
+    )
+    .await?;
 
     // Collect distinct external parent IDs referenced by this batch so the DB
     // loads only the needed rows from `channel_import_event_map`.
@@ -363,7 +542,10 @@ pub(super) async fn commit_batch(
 
     let policy = SigningPolicy {
         allow_trusted_actor_attribution: import_auth.allow_operator_override,
-        allowed_media_origin: url_origin(&state.config.relay_url),
+        media_base_url,
+        enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
+        authorized_media_hashes,
+        now_secs: current_unix_secs(),
     };
     let relay_keys = state.relay_keypair.clone();
     let messages = req.messages;
@@ -382,7 +564,7 @@ pub(super) async fn commit_batch(
             },
         )
         .await
-        .map_err(map_db_error)?;
+        .map_err(|err| map_db_error(err, has_token_owner))?;
 
     match outcome {
         BatchCommitOutcome::Committed {
@@ -487,6 +669,7 @@ async fn finish_job_with_status(
 ) -> Result<Response, Error> {
     require_import_enabled(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", None).await?;
+    let has_token_owner = principal.token_owner.is_some();
     crate::handlers::ingest::enforce_write_restriction(
         &state,
         &principal.tenant,
@@ -494,7 +677,7 @@ async fn finish_job_with_status(
         &principal.actor,
     )
     .await
-    .map_err(map_write_restriction_error)?;
+    .map_err(|err| map_write_restriction_error(err, has_token_owner))?;
 
     let community = principal.tenant.community();
     let actor_bytes = principal.actor.to_bytes();
@@ -509,7 +692,7 @@ async fn finish_job_with_status(
             target_status,
         )
         .await
-        .map_err(map_db_error)?;
+        .map_err(|err| map_db_error(err, has_token_owner))?;
 
     Ok(no_store_json(StatusCode::OK, &session_to_response(session)))
 }
@@ -520,21 +703,38 @@ mod tests {
 
     #[test]
     fn write_restriction_error_maps_denials_to_403_and_outage_to_503() {
-        let timeout_resp = map_write_restriction_error(IngestError::AuthFailed("timed out".into()))
-            .into_response();
+        let timeout_resp =
+            map_write_restriction_error(IngestError::AuthFailed("timed out".into()), false)
+                .into_response();
         assert_eq!(timeout_resp.status(), StatusCode::FORBIDDEN);
 
-        let own_ban_resp = map_write_restriction_error(IngestError::ban(
-            BanRefusal::Banned(crate::handlers::auth::BanSource::Own),
-            IngestError::AuthFailed("banned".into()),
-        ))
+        let own_ban_resp = map_write_restriction_error(
+            IngestError::ban(
+                BanRefusal::Banned(BanSource::Own),
+                IngestError::AuthFailed("banned".into()),
+            ),
+            false,
+        )
         .into_response();
         assert_eq!(own_ban_resp.status(), StatusCode::FORBIDDEN);
 
-        let outage_resp = map_write_restriction_error(IngestError::ban(
-            BanRefusal::Unavailable,
-            IngestError::Internal("db down".into()),
-        ))
+        let agent_owner_ban_resp = map_write_restriction_error(
+            IngestError::ban(
+                BanRefusal::Banned(BanSource::Owner),
+                IngestError::AuthFailed("owner banned".into()),
+            ),
+            true,
+        )
+        .into_response();
+        assert_eq!(agent_owner_ban_resp.status(), StatusCode::FORBIDDEN);
+
+        let outage_resp = map_write_restriction_error(
+            IngestError::ban(
+                BanRefusal::Unavailable,
+                IngestError::Internal("db down".into()),
+            ),
+            false,
+        )
         .into_response();
         assert_eq!(outage_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -542,25 +742,37 @@ mod tests {
     #[test]
     fn db_error_mapping_preserves_http_contract() {
         assert_eq!(
-            map_db_error(DbError::ChannelImportDisconnected)
+            map_db_error(DbError::ChannelImportDisconnected, false)
                 .into_response()
                 .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            map_db_error(DbError::AccessDenied("nope".into()))
+            map_db_error(
+                DbError::ChannelImportRestricted {
+                    banned: true,
+                    own_banned: false,
+                },
+                true,
+            )
+            .into_response()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            map_db_error(DbError::AccessDenied("nope".into()), false)
                 .into_response()
                 .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            map_db_error(DbError::ChannelNotFound(Uuid::new_v4()))
+            map_db_error(DbError::ChannelNotFound(Uuid::new_v4()), false)
                 .into_response()
                 .status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            map_db_error(DbError::CreatedAtFloorRejected)
+            map_db_error(DbError::CreatedAtFloorRejected, false)
                 .into_response()
                 .status(),
             StatusCode::TOO_EARLY
