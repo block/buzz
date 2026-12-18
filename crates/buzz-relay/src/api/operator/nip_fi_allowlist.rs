@@ -98,7 +98,7 @@ pub async fn set_community_nip_fi_allowlist(
         .set_nip_fi_allowlist_enabled(scope, &change.expected_host, change.enabled)
         .await;
     if let Ok(Some(switch)) = &result {
-        after_commit(&state, &change.expected_host, switch);
+        after_commit(&state, &change.expected_host, switch, true);
     } else if let Ok(None) = &result {
         trace_switch(&state, &change, false);
     }
@@ -138,14 +138,18 @@ pub(crate) fn command_target(intent: &Value) -> Option<(Uuid, String)> {
         .map(|change| (change.community_id, change.expected_host))
 }
 
-/// After a switch commits: trace it and close the retired issuer's sockets.
-/// Harmless to repeat.
+/// After a switch commits: trace it when `fresh`, and close the retired
+/// issuer's sockets. Only the socket close is safe to repeat: a replayed
+/// trace could record a switch the community has since reversed.
 pub(crate) fn after_commit(
     state: &Arc<AppState>,
     host: &str,
     switch: &buzz_db::nip_fi_virtual::AllowlistSwitch,
+    fresh: bool,
 ) {
-    crate::conformance::nip_fi::switch(state.fi_tracer.as_ref(), host, switch.enabled, true);
+    if fresh {
+        crate::conformance::nip_fi::switch(state.fi_tracer.as_ref(), host, switch.enabled, true);
+    }
     if let Some(retired) = &switch.retired {
         crate::nip_fi_virtual_trust::revoke_virtual_issuer(state, retired);
     }

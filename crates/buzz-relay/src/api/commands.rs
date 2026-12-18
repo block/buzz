@@ -909,7 +909,7 @@ async fn run_pending_effects(
                 enabled: effects["enabled"].as_bool().ok_or_else(internal)?,
                 retired,
             };
-            nip_fi_allowlist::after_commit(state, &host, &switch);
+            nip_fi_allowlist::after_commit(state, &host, &switch, !replay);
             true
         }
         Some(EFFECT_PUBLISH_DISCOVERY) => rename::after_commit(state, receipt).await,
