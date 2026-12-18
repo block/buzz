@@ -1122,6 +1122,7 @@ fn build_aux_query(
     let mut query = buzz_db::EventQuery::for_community(community);
     query.kinds = Some(kinds.iter().map(|kind| *kind as i32).collect());
     query.e_tags = Some(target_ids);
+    query.reaction_read_model = kinds.contains(&buzz_core::kind::KIND_REACTION);
     query
 }
 
@@ -4028,6 +4029,7 @@ pub(crate) mod postgres_tests {
         let query = build_aux_query(tenant.community(), targets.clone(), &WINDOW_AUX_KINDS);
 
         assert_eq!(query.e_tags, Some(targets));
+        assert!(query.reaction_read_model);
         assert_eq!(
             query.kinds,
             Some(WINDOW_AUX_KINDS.iter().map(|kind| *kind as i32).collect())
@@ -6155,8 +6157,7 @@ pub(crate) mod postgres_tests {
 
         // Ingest's ±900 s clock check and the store's channel-event floor
         // both refuse backdated events, so the backdated aux events are
-        // stored channel-less, as a NIP-09 deletion may be; the aux hops are
-        // community-wide `#e` lookups and still find them. The old row must
+        // stored channel-less, as a NIP-09 deletion may be. The old row must
         // be in the channel, so it is written as historical data would be.
         let now = chrono::Utc::now().timestamp() as u64;
         let day = 86_400;
@@ -6212,6 +6213,24 @@ pub(crate) mod postgres_tests {
         .expect("insert old row");
         let reaction_in = store(KIND_REACTION, old_at - day + 60, &old_row.id).await;
         let reaction_out = store(KIND_REACTION, old_at - day - 60, &old_row.id).await;
+        let unlinked_reaction = store(KIND_REACTION, old_at + 1, &old_row.id).await;
+        let removed_reaction = store(KIND_REACTION, old_at + 2, &old_row.id).await;
+        sqlx::query(
+            "INSERT INTO reactions (community_id, event_id, event_created_at, pubkey, emoji, reaction_event_id, removed_at) \
+             VALUES ($1,$2,to_timestamp($3),$4,'+',$5,NULL), \
+                    ($1,$2,to_timestamp($3),$4,'-',$6,NULL), \
+                    ($1,$2,to_timestamp($3),$4,'x',$7,now())",
+        )
+        .bind(community.id.as_uuid())
+        .bind(old_row.id.to_bytes().to_vec())
+        .bind(old_at as f64)
+        .bind(author.public_key().to_bytes().to_vec())
+        .bind(reaction_in.to_bytes().to_vec())
+        .bind(reaction_out.to_bytes().to_vec())
+        .bind(removed_reaction.to_bytes().to_vec())
+        .execute(&pool)
+        .await
+        .expect("populate reaction read model");
         let delete_in = store(KIND_DELETION, old_at - day + 120, &reaction_in).await;
         let delete_out = store(KIND_DELETION, old_at - day - 120, &reaction_in).await;
 
@@ -6231,7 +6250,21 @@ pub(crate) mod postgres_tests {
                 serde_json::from_slice::<Vec<Value>>(&bytes).expect("event array")
             }
         };
+        let assert_reaction_source = |events: &[Value], page: &str| {
+            let has = |id: nostr::EventId| events.iter().any(|e| e["id"] == id.to_hex());
+            assert!(has(reaction_in), "{page}: linked reaction: {events:?}");
+            assert!(
+                !has(unlinked_reaction),
+                "{page}: unlinked reaction: {events:?}"
+            );
+            assert!(
+                !has(removed_reaction),
+                "{page}: removed reaction: {events:?}"
+            );
+            assert!(has(delete_in), "{page}: second-hop deletion: {events:?}");
+        };
         let assert_old_row_aux = |events: &[Value], page: &str| {
+            assert_reaction_source(events, page);
             let has = |id: &nostr::EventId| {
                 events
                     .iter()
@@ -6274,6 +6307,15 @@ pub(crate) mod postgres_tests {
         paged["until"] = bounds["next_cursor"]["created_at"].clone();
         paged["before_id"] = bounds["next_cursor"]["id"].clone();
         assert_old_row_aux(&query(paged).await, "cursor page");
+
+        let legacy = query(serde_json::json!({
+            "kinds": [9], "#h": [&ch], "#e": [old_row.id.to_hex()],
+            "depth_limit": 10, "include_aux": true,
+        }))
+        .await;
+        assert_reaction_source(&legacy, "legacy thread");
+        assert!(legacy.iter().any(|e| e["id"] == reaction_out.to_hex()));
+        assert!(legacy.iter().any(|e| e["id"] == delete_out.to_hex()));
     }
 
     // ──────────────────────────────────────────────────────────────────────────

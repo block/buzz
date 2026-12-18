@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use buzz_core::kind::{
     event_kind_i32, is_ephemeral, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_AUTH,
-    KIND_CANVAS, KIND_DELETION, KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED, SHARED_GATED_KINDS,
+    KIND_CANVAS, KIND_DELETION, KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED, KIND_REACTION,
+    SHARED_GATED_KINDS,
 };
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
@@ -87,6 +88,10 @@ pub struct EventQuery {
     /// Restrict results to events with an `e` tag referencing any of these event IDs (hex).
     /// Matched positionally, with JSONB containment as the index prefilter.
     pub e_tags: Option<Vec<String>>,
+    /// For bridge auxiliary reads, match kind:7 through the live reactions
+    /// read model instead of the inverse `#e` lookup. Requires `e_tags` and
+    /// explicit kinds; not compatible with a mention or Git visibility join.
+    pub reaction_read_model: bool,
     /// Restrict results to events with an `a` tag referencing any of these
     /// NIP-01 addresses (`<kind>:<pubkey>:<d>`), so references to an
     /// addressable event can be read across its revisions. Matched
@@ -171,6 +176,7 @@ impl EventQuery {
             authors: None,
             ids: None,
             e_tags: None,
+            reaction_read_model: false,
             a_tags: None,
             d_tag_values: None,
             custom_tag: None,
@@ -670,6 +676,18 @@ pub(crate) async fn query_events_on(
 /// connection, so a match-nothing read (a NIP-01 `limit: 0` live REQ, say)
 /// costs no pool acquire.
 pub(crate) fn answer_without_db(q: &EventQuery) -> Option<Result<Vec<StoredEvent>>> {
+    if q.reaction_read_model
+        && (q.e_tags.is_none()
+            || q.kinds.is_none()
+            || q.p_tag_hex.is_some()
+            || q.git_reader.is_some())
+    {
+        return Some(Err(DbError::InvalidData(
+            "reaction_read_model requires e_tags and kinds, without mention or Git joins"
+                .to_string(),
+        )));
+    }
+
     // Composite cursor requires both halves.
     if q.before_id.is_some() && q.until.is_none() {
         return Some(Err(DbError::InvalidData(
@@ -743,7 +761,6 @@ fn build_query_events_sql(
 ) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: both branches bind e.community_id; helpers add only correlated filters
     let offset_val = q.offset.unwrap_or(0);
-
     let reference_tag_fence = reference_tag_fence(q);
     let per_channel = per_channel_scope(q);
     let mut qb: QueryBuilder<sqlx::Postgres> = if let Some(ref p_hex) = q.p_tag_hex {
@@ -784,7 +801,22 @@ fn build_query_events_sql(
 
     // Use unqualified column names when no join, qualified when joined.
     let col_prefix = if q.p_tag_hex.is_some() { "e." } else { "" };
-    push_event_filters(&mut qb, col_prefix, q);
+    let mut raw_refs = None;
+    if q.reaction_read_model
+        && q.kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.contains(&(KIND_REACTION as i32)))
+    {
+        let mut refs = q.clone();
+        if let Some(kinds) = refs.kinds.as_mut() {
+            kinds.retain(|&kind| kind != KIND_REACTION as i32);
+            if kinds.is_empty() {
+                qb.push(" AND FALSE");
+            }
+        }
+        raw_refs = Some(refs);
+    }
+    push_event_filters(&mut qb, col_prefix, raw_refs.as_ref().unwrap_or(q));
     if let Some(reader) = q.git_reader.as_ref() {
         let table = col_prefix.strip_suffix('.').unwrap_or("events");
         crate::git_visibility::push_filter(&mut qb, table, reader);
@@ -820,7 +852,11 @@ fn build_query_events_sql(
     // sorts in memory, which is fine at current scale.  If query performance
     // degrades, add a composite index like `(pubkey, kind, created_at DESC, id ASC)`.
     if reference_tag_fence {
-        qb.push(") SELECT * FROM m ORDER BY created_at DESC, id ASC LIMIT ");
+        qb.push(") SELECT * FROM m");
+        if raw_refs.is_some() {
+            push_aux_reactions(&mut qb, q);
+        }
+        qb.push(" ORDER BY created_at DESC, id ASC LIMIT ");
     } else if per_channel.is_some() {
         qb.push(" ORDER BY created_at DESC, id ASC LIMIT ")
             .push_bind(limit_val)
@@ -833,6 +869,35 @@ fn build_query_events_sql(
     qb.push_bind(limit_val);
     qb.push(" OFFSET ").push_bind(offset_val);
     qb
+}
+
+// scope-lint: manual: reactions binds community_id; the signed event lookup joins on community_id
+fn push_aux_reactions(qb: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery) {
+    // The per-ID lateral lookup keeps the planner on the reaction rows first.
+    // reactions.created_at is the upsert time, not the signed event timestamp.
+    qb.push(
+        " UNION ALL SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, \
+         e.sig, e.received_at, e.channel_id FROM reactions r \
+         CROSS JOIN LATERAL (SELECT e.* FROM events e WHERE e.community_id = r.community_id \
+         AND e.id = r.reaction_event_id AND e.deleted_at IS NULL AND e.kind = ",
+    )
+    .push_bind(KIND_REACTION as i32);
+    push_time_bounds(qb, "e.created_at", "e.id", q);
+    qb.push(" LIMIT 1) e WHERE r.community_id = ")
+        .push_bind(q.community_id.as_uuid())
+        .push(" AND r.removed_at IS NULL AND r.reaction_event_id IS NOT NULL AND r.event_id = ANY(")
+        .push_bind(
+            q.e_tags
+                .iter()
+                .flatten()
+                .filter_map(|target| hex::decode(target).ok())
+                .collect::<Vec<_>>(),
+        )
+        .push(")");
+    let mut reaction = q.clone();
+    reaction.e_tags = None;
+    push_event_filters(qb, "e.", &reaction);
+    push_channel_scope(qb, "e.", q);
 }
 
 // scope-lint: manual: pushes tests on the caller's events row; the artifact_heads subquery joins on community_id
@@ -992,6 +1057,7 @@ fn thread_reply_root(q: &EventQuery) -> Option<Vec<u8>> {
     };
     let kinds = q.kinds.as_deref()?;
     let routable = q.channel_id.is_some()
+        && !q.reaction_read_model
         && !q.exact_match
         && q.p_tag_hex.is_none()
         && q.pubkey.is_none()
@@ -1668,6 +1734,11 @@ async fn count_events_with_probe(
     deadline: ReadDeadline,
     probe_git: bool,
 ) -> Result<(i64, bool)> {
+    if q.reaction_read_model {
+        return Err(DbError::InvalidData(
+            "reaction_read_model is only supported by query_events".to_string(),
+        ));
+    }
     // Empty list means "match nothing" — return 0 immediately.
     if q.kinds.as_deref().is_some_and(|k| k.is_empty()) {
         return Ok((0, false));
