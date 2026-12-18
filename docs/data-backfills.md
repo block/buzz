@@ -546,6 +546,47 @@ nothing, and is never automatic, so an operator can start it to try the
 lifecycle and the admin API. Its validation reads every event through its
 bound, so use it on a small or test deployment.
 
+### Shipped definitions
+
+Neither definition is automatic: an operator starts each one after the release
+that writes the data it repairs is on every relay.
+
+- `moderation.home_channel.v1` stores the home channel id on moderation
+  reports and actions that have none.
+- `channel_metadata.community_tag.v1` adds the `community` tag (NIP-MA) to the
+  kind:39000 metadata of every live channel that lacks it. Releases before
+  NIP-MA did not sign the tag, and nothing replaces an old kind:39000 until its
+  channel next changes. A membership authority copies the community from that
+  event, so keep `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` off until this backfill has
+  completed.
+
+  The backfill re-signs each such kind:39000 with the relay key, with the tag
+  added and every other tag and the content unchanged, through the same
+  replacement lock and writer a channel's metadata publication uses. A batch
+  covers at most 25 channels, and the re-signed events commit with the
+  checkpoint. A channel that was tagged, replaced or deleted since the batch
+  read it is left alone, as are channels of a community that is gone, metadata
+  another key signed, and channels created after the backfill started. There is
+  no live fan-out: connected clients see the tag on their next read of the
+  channel's metadata. Each re-signed event refreshes the channel's TTL
+  deadline, as any event written to a channel does.
+
+  Start it once no relay of an older release can still sign kind:39000, then
+  validate it. Completion is the operator's signal that no live channel through
+  the bound lacks the tag.
+
+  ```sh
+  buzz-admin backfills --origin <admin origin> start channel_metadata.community_tag.v1
+  buzz-admin backfills --origin <admin origin> show channel_metadata.community_tag.v1
+  buzz-admin backfills --origin <admin origin> validate channel_metadata.community_tag.v1
+  ```
+
+  `show` reports the state and progress. `validate` runs the check without
+  changing anything: it succeeds when zero live channels through the bound
+  lack the tag, and otherwise reports how many do. The worker runs the same
+  check itself and moves the row to `completed` when it holds. A channel
+  created by an old writer after the bound needs a new run of a later ID.
+
 ### Relay admin API
 
 The relay serves the admin contract on the deployment admin API,
@@ -651,6 +692,14 @@ shows each method and marks where a real definition repairs rows.
    changes. `false` means the community is gone for good: skip its rows. A
    community that is being deleted returns a retryable error: return it, so
    the batch rolls back and runs again later.
+
+   A definition that must reuse a relay writer taking a `CommunityTx` calls
+   `BackfillTx::with_admitted_scope` for a community it admitted, inside
+   `buzz-db`. The call refuses a community that was not admitted on the
+   transaction, runs the writer on the batch's own transaction, and flushes the
+   channel TTL refresh the write staged. Channel activity and push follow-ups,
+   which a commit normally hands off, are dropped. See
+   `channel_metadata.community_tag.v1`.
 5. Make each batch idempotent. A batch that fails, times out, or loses its
    claim rolls back and runs again.
 6. Add the definition to `buzz_relay::backfill::registrations()`. Set

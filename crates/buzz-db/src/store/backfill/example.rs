@@ -119,7 +119,7 @@ impl Backfill for EventsWalk {
                 "SELECT community_id, created_at, id FROM events \
                  ORDER BY community_id DESC, created_at DESC, id DESC LIMIT 1",
             )
-            .fetch_optional(tx.conn())
+            .fetch_optional(tx.conn()?)
             .await?;
             Ok(row.map(EventPosition::from_row))
         })
@@ -146,7 +146,7 @@ impl Backfill for EventsWalk {
                     .bind(through_created)
                     .bind(&through_id)
                     .bind(limit)
-                    .fetch_all(tx.conn())
+                    .fetch_all(tx.conn()?)
                     .await?
                 }
                 Some((after_community, after_created, after_id)) => {
@@ -164,7 +164,7 @@ impl Backfill for EventsWalk {
                     .bind(through_created)
                     .bind(&through_id)
                     .bind(limit)
-                    .fetch_all(tx.conn())
+                    .fetch_all(tx.conn()?)
                     .await?
                 }
             };
@@ -204,7 +204,7 @@ impl Backfill for EventsWalk {
             .bind(community)
             .bind(created)
             .bind(&id)
-            .fetch_one(tx.conn())
+            .fetch_one(tx.conn()?)
             .await?;
             Ok(if malformed == 0 {
                 Validation::Holds

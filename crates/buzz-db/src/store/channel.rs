@@ -1480,6 +1480,82 @@ impl LockedGroupStateSnapshot {
     }
 }
 
+/// What [`lock_group_state`] read behind the replacement lock.
+pub(crate) struct GroupStateRead {
+    /// The channel.
+    pub(crate) channel: ChannelRecord,
+    /// The members the kind's tags use (see [`LockedGroupStateSnapshot`]).
+    pub(crate) members: Vec<MemberRecord>,
+    /// The coordinate's live event, if it has one.
+    pub(crate) latest: Option<LiveGroupEvent>,
+}
+
+/// The live relay-signed event of a group-state coordinate.
+pub(crate) struct LiveGroupEvent {
+    pub(crate) created_at: u64,
+    pub(crate) tags: Vec<Vec<String>>,
+    pub(crate) content: String,
+}
+
+/// Take the replacement lock of `channel_id`'s relay-signed `kind` event on
+/// `tx`, then read the live channel, the members that kind's tags use and the
+/// live event behind it. The body of [`lock_group_state_snapshot`], shared
+/// with writers that bring their own admitted transaction. A deleted or
+/// unknown channel is [`DbError::ChannelNotFound`].
+pub(crate) async fn lock_group_state(
+    tx: &mut crate::CommunityTx,
+    kind: i32,
+    relay_pubkey: &[u8],
+    channel_id: Uuid,
+) -> Result<GroupStateRead> {
+    if kind != 39000 && kind != 39001 {
+        return Err(DbError::InvalidData(format!(
+            "group-state snapshots cover kind:39000 and kind:39001, not kind:{kind}"
+        )));
+    }
+    let community_id = tx.community();
+    crate::replaceable::take_replacement_lock(tx, kind, relay_pubkey, Some(channel_id)).await?;
+    let channel = select_channel(tx.conn(), community_id, channel_id).await?;
+    let members = if kind == 39001 {
+        crate::channel_members::select_active_members_in_roles(
+            tx.conn(),
+            community_id,
+            channel_id,
+            &GROUP_ADMIN_ROLES,
+        )
+        .await?
+    } else if group_metadata_uses_members(&channel) {
+        crate::channel_members::select_active_members(tx.conn(), community_id, channel_id).await?
+    } else {
+        Vec::new()
+    };
+    let latest: Option<(DateTime<Utc>, String, String)> = sqlx::query_as(
+        "SELECT created_at, tags::text, content FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(community_id.as_uuid())
+    .bind(kind)
+    .bind(relay_pubkey)
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let latest = latest
+        .map(|(created_at, tags, content)| {
+            Ok::<_, DbError>(LiveGroupEvent {
+                created_at: created_at.timestamp() as u64,
+                tags: serde_json::from_str::<Vec<Vec<String>>>(&tags)
+                    .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))?,
+                content,
+            })
+        })
+        .transpose()?;
+    Ok(GroupStateRead {
+        channel,
+        members,
+        latest,
+    })
+}
+
 /// Take the replacement lock of `channel_id`'s relay-signed `kind` event
 /// (39000 or 39001), then read the channel, the members that kind's tags
 /// use and the live event's `created_at` behind it. See
@@ -1507,44 +1583,16 @@ pub async fn lock_group_state_snapshot(
     let timer = crate::observability::TransactionTimer::start(
         crate::observability::TransactionOperation::ReplaceAddressableEvent,
     );
-    crate::replaceable::take_replacement_lock(&mut tx, kind, relay_pubkey, Some(channel_id))
-        .await?;
-    let channel = select_channel(tx.conn(), community_id, channel_id).await?;
-    let members = if kind == 39001 {
-        crate::channel_members::select_active_members_in_roles(
-            tx.conn(),
-            community_id,
-            channel_id,
-            &GROUP_ADMIN_ROLES,
-        )
-        .await?
-    } else if group_metadata_uses_members(&channel) {
-        crate::channel_members::select_active_members(tx.conn(), community_id, channel_id).await?
-    } else {
-        Vec::new()
-    };
-    let latest: Option<(DateTime<Utc>, String)> = sqlx::query_as(
-        "SELECT created_at, tags::text FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(community_id.as_uuid())
-    .bind(kind)
-    .bind(relay_pubkey)
-    .bind(channel_id)
-    .fetch_optional(tx.conn())
-    .await?;
+    let GroupStateRead {
+        channel,
+        members,
+        latest,
+    } = lock_group_state(&mut tx, kind, relay_pubkey, channel_id).await?;
     Ok(LockedGroupStateSnapshot {
         channel,
         members,
-        latest_created_at: latest
-            .as_ref()
-            .map(|(created_at, _)| created_at.timestamp() as u64),
-        latest_tags: latest
-            .map(|(_, tags)| {
-                serde_json::from_str::<Vec<Vec<String>>>(&tags)
-                    .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))
-            })
-            .transpose()?,
+        latest_created_at: latest.as_ref().map(|event| event.created_at),
+        latest_tags: latest.map(|event| event.tags),
         kind,
         relay_pubkey: relay_pubkey.to_vec(),
         tx,
