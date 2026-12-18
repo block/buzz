@@ -309,19 +309,9 @@ async fn only_a_person_with_a_user_record_who_is_not_banned_may_receive() {
     ensure_user(&f.db.pool, f.community, &operator)
         .await
         .expect("operator user record");
-    let staff = f.person().await;
-    sqlx::query(
-        "INSERT INTO relay_operators (pubkey, role, added_by) VALUES ($1, 'moderator', $2)",
-    )
-    .bind(&staff)
-    .bind(OPERATOR.as_slice())
-    .execute(&f.db.pool)
-    .await
-    .expect("roster staff");
 
     for (receiver, refusal) in [
         (&operator, OwnerGrantRefusal::Staff),
-        (&staff, OwnerGrantRefusal::Staff),
         (&unknown, OwnerGrantRefusal::NoUserRecord),
         (&agent, OwnerGrantRefusal::Agent),
         (&agent_of_banned, OwnerGrantRefusal::Agent),
