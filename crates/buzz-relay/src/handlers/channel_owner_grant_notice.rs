@@ -4,10 +4,11 @@
 //! write. This worker refreshes the channel's relay-signed discovery and
 //! roster events, drops cached membership, posts the kind:40099 channel
 //! notice and sends the receiver a kind:44100 member-added notification, so a
-//! client that was not subscribed to the channel learns of its new seat. Both
-//! events are signed at delivery, so a late first delivery stays within the
-//! old-event limit on new channel events, and are stored with their ids on
-//! the grant's action in one transaction. A redelivery after a crash finds
+//! client that was not subscribed to the channel learns of its new seat. The
+//! channel notice is signed at delivery, so a late first delivery stays
+//! within the old-event limit on new channel events; the community-global
+//! notification is exempt and keeps the grant's date. Both are stored with
+//! their ids on the grant's action in one transaction. A redelivery after a crash finds
 //! them there and republishes them instead of signing new ones. The grant
 //! itself is never repeated.
 
@@ -131,6 +132,9 @@ impl Handler for GrantNoticeHandler {
             &actor,
             KIND_MEMBER_ADDED_NOTIFICATION,
             &[action_tag],
+            // Community-global, so exempt from the old-event limit: it keeps
+            // the grant's date.
+            Some(nostr::Timestamp::from(item.created_at.timestamp() as u64)),
         )
         .await
         {
