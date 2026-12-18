@@ -121,6 +121,12 @@ pub mod relay_members;
 pub mod relay_operators;
 /// Event-reminder delivery query, claim, and release persistence.
 pub mod reminder;
+
+#[cfg(test)]
+mod reminder_due_backfill_postgres_tests;
+
+/// Backfill: a due item for each pending reminder that has none.
+pub mod reminder_due_backfill;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
 /// NIP-SL schedule state and its conditional transitions.
