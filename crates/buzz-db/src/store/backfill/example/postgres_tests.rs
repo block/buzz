@@ -234,9 +234,7 @@ async fn a_rerun_batch_reads_the_same_events() {
     let mut runs = Vec::new();
     for _ in 0..2 {
         // A batch that rolls back runs again on a fresh transaction.
-        let mut tx = BackfillTx {
-            tx: pool.begin().await.expect("begin"),
-        };
+        let mut tx = BackfillTx::new(pool.begin().await.expect("begin"), pool.clone());
         let progress = Backfill::run_batch(
             &definition,
             &mut tx,
@@ -248,7 +246,11 @@ async fn a_rerun_batch_reads_the_same_events() {
         )
         .await
         .expect("run batch");
-        tx.tx.rollback().await.expect("roll back");
+        tx.into_txn()
+            .expect("transaction")
+            .rollback()
+            .await
+            .expect("roll back");
         runs.push((progress.last, progress.items));
     }
     assert_eq!(runs[0], (Some(through.clone()), 2));

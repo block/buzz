@@ -27,6 +27,7 @@ use buzz_db::backfill::{
     AnyBackfill, BackfillId, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
     EventsWalk, ExecutionLimits, ValidationOutcome,
 };
+use buzz_db::channel_metadata_community_tag_backfill::ChannelMetadataCommunityTag;
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
 use buzz_db::Db;
 use tokio::time::Instant;
@@ -65,16 +66,34 @@ pub struct Registration {
 /// on is not `automatic`: an operator starts it once that release is on every
 /// relay and the old writers are gone.
 ///
+/// `relay_keys` is the relay's signing key, which the channel metadata
+/// community tag backfill signs the kind:39000 replacements with, and
+/// `mentionable_groups` the relay's switch for advertising a group as
+/// mentionable, which those replacements follow like any other kind:39000.
+///
 /// `example` adds [`EventsWalk`], a read-only template definition, for
 /// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
 /// is never automatic.
-pub fn registrations(example: bool) -> Result<Vec<Registration>> {
-    let mut registrations = vec![Registration {
-        definition: Arc::new(
-            ModerationHomeChannel::new().context("moderation home channel backfill")?,
-        ),
-        automatic: false,
-    }];
+pub fn registrations(
+    example: bool,
+    relay_keys: &nostr::Keys,
+    mentionable_groups: bool,
+) -> Result<Vec<Registration>> {
+    let mut registrations = vec![
+        Registration {
+            definition: Arc::new(
+                ModerationHomeChannel::new().context("moderation home channel backfill")?,
+            ),
+            automatic: false,
+        },
+        Registration {
+            definition: Arc::new(
+                ChannelMetadataCommunityTag::new(relay_keys.clone(), mentionable_groups)
+                    .context("channel metadata community tag backfill")?,
+            ),
+            automatic: false,
+        },
+    ];
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),

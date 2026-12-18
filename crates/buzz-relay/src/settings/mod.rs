@@ -553,7 +553,7 @@ pub static MEMBERSHIP_AUTHORITY_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_AUTHORITY_ENABLED",
     ACCESS,
     strict_bool!("BUZZ_MEMBERSHIP_AUTHORITY_ENABLED", false),
-    "Let a channel be given a membership authority, at creation or by an owner's upgrade (NIP-MA). Keep this off until all old writers have drained and the `channel_metadata_community_tag` backfill has run and validated (zero untagged live channel metadata); this release tags new metadata publications only.",
+    "Let a channel be given a membership authority, at creation or by an owner's upgrade (NIP-MA). Keep this off until all old writers have drained and the `channel_metadata.community_tag.v1` backfill has run and validated (zero untagged live channel metadata): start it with `buzz-admin backfills --origin <admin origin> start channel_metadata.community_tag.v1` and check it with `validate`; see docs/data-backfills.md. This release tags new metadata publications only.",
 );
 pub static MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY: Startup<u32> = startup(
     "BUZZ_MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY",
