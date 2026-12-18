@@ -206,7 +206,6 @@ Read once at startup.
 | Env var | Default | Description |
 | --- | --- | --- |
 | `BUZZ_CHANNEL_IMPORT_ENABLED` | `false` | Enable the opt-in /buzz/v1/imports historical channel import API (requires BUZZ_V1_ENABLED=true; exactly true). |
-| `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS` | `not set` | Optional comma-separated 64-char hex pubkeys authorized to push channel imports and supply verified actor attribution. |
 
 ### Buzz v1
 

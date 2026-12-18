@@ -207,6 +207,12 @@ pub enum DbError {
         /// Whether the requester's own key (rather than an agent owner) is banned.
         own_banned: bool,
     },
+
+    /// A channel import operation conflicted with existing session state
+    /// (e.g. an open session already exists, community session cap exceeded,
+    /// duplicate source message ID, or invalid terminal transition).
+    #[error("channel import conflict: {0}")]
+    ChannelImportConflict(String),
 }
 
 impl DbError {
@@ -496,6 +502,7 @@ impl DatastoreSpanError for DbError {
             E::LastOperator => "last_operator",
             E::ChannelImportDisconnected => "channel_import_disconnected",
             E::ChannelImportRestricted { .. } => "channel_import_restricted",
+            E::ChannelImportConflict(_) => "channel_import_conflict",
         }
     }
 
@@ -520,6 +527,7 @@ impl DbError {
             E::NipFiBindingRequired => "nip_fi_binding_required",
             E::ChannelImportDisconnected => "channel_import_disconnected",
             E::ChannelImportRestricted { .. } => "channel_import_restricted",
+            E::ChannelImportConflict(_) => "channel_import_conflict",
             _ => "other",
         };
         kind.to_owned()

@@ -11020,7 +11020,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         };
         let session = db
             .start_or_resume_channel_import_session(
-                crate::Scope::Community(community),
+                crate::Scope::Channel(community, channel_id),
                 &auth,
                 StartImportSessionParams {
                     channel_id,
@@ -11036,9 +11036,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("start import session");
         sqlx::query(
             "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
-             WHERE community_id = $1 AND id = $2",
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3",
         )
         .bind(community.as_uuid())
+        .bind(channel_id)
         .bind(session.id)
         .execute(db.pool())
         .await
@@ -11050,21 +11051,18 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("sign");
         let outcome = db
             .commit_channel_import_batch(
-                crate::Scope::Community(community),
+                crate::Scope::Channel(community, channel_id),
                 session.id,
                 &auth,
                 1,
                 [7u8; 32],
-                &[],
-                |_, _| {
-                    Ok(PreparedImportBatch {
-                        items: vec![PreparedImportItem {
-                            source_message_id: "1700000000.000100".into(),
-                            event: ev,
-                            thread_meta: None,
-                        }],
-                        media_publication_hashes: Vec::new(),
-                    })
+                PreparedImportBatch {
+                    items: vec![PreparedImportItem {
+                        source_message_id: "1700000000.000100".into(),
+                        event: ev,
+                        thread_meta: None,
+                    }],
+                    media_publication_hashes: Vec::new(),
                 },
             )
             .await
@@ -11086,7 +11084,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
         let generation = store.fence(&claim.lease).await.expect("fence");
         db.start_or_resume_channel_import_session(
-            crate::Scope::Community(community),
+            crate::Scope::Channel(community, channel_id),
             &auth,
             StartImportSessionParams {
                 channel_id,

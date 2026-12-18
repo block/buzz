@@ -11,6 +11,7 @@ use axum::{
     Router,
 };
 use std::sync::Arc;
+use tower_http::limit::RequestBodyLimitLayer;
 
 /// Public accessory prefix, shared by routing and capability discovery.
 pub const BASE_PATH: &str = "/buzz/v1";
@@ -42,12 +43,31 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/me/read-state", post(handlers::write))
         .route(
             "/imports/jobs",
-            get(imports::list_jobs).post(imports::start_or_resume_job),
+            post(imports::start_or_resume_job).route_layer(RequestBodyLimitLayer::new(
+                buzz_import::wire::MAX_START_REQUEST_BYTES,
+            )),
         )
-        .route("/imports/jobs/{id}", get(imports::get_job))
-        .route("/imports/jobs/{id}/batches", post(imports::commit_batch))
-        .route("/imports/jobs/{id}/complete", post(imports::complete_job))
-        .route("/imports/jobs/{id}/abort", post(imports::abort_job))
+        .route(
+            "/imports/channels/{channel_id}/jobs",
+            get(imports::list_jobs),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}",
+            get(imports::get_job),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}/batches",
+            post(imports::commit_batch)
+                .route_layer(RequestBodyLimitLayer::new(buzz_import::MAX_BATCH_BYTES)),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}/complete",
+            post(imports::complete_job).route_layer(RequestBodyLimitLayer::new(1024)),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}/abort",
+            post(imports::abort_job).route_layer(RequestBodyLimitLayer::new(1024)),
+        )
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })
         .with_state(state)
 }
