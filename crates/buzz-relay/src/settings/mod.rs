@@ -543,6 +543,12 @@ pub static GROUPS_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_GROUPS_ENABLED", true),
     "Enable groups.",
 );
+pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
+    "BUZZ_MENTIONABLE_GROUPS",
+    ACCESS,
+    strict_bool!("BUZZ_MENTIONABLE_GROUPS", false),
+    "Let messages mention mentionable groups.",
+);
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
     ACCESS,
@@ -1143,6 +1149,12 @@ pub static V1_RETENTION_SECONDS: Startup<Result<String, std::env::VarError>> = s
     Parse::Custom(Ok),
     "Personal read retention in seconds; read only when v1 is enabled.",
 );
+pub static V1_READ_STATE_SIGNAL_ENABLED: Startup<bool> = startup(
+    "BUZZ_V1_READ_STATE_SIGNAL_ENABLED",
+    V1,
+    Parse::Lenient(false, exactly_true),
+    "Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled.",
+);
 pub static MEMBERSHIP_SNAPSHOT_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED",
     V1,
@@ -1564,6 +1576,21 @@ macro_rules! process {
 }
 
 use crate::process_env as pe;
+#[cfg(feature = "nip-fi-conformance-breakpoint")]
+process!(
+    NIP_FI_CONFORMANCE_BREAKPOINT,
+    "BUZZ_NIP_FI_CONFORMANCE_BREAKPOINT",
+    bool,
+    pe::opt_in,
+    "Arm NIP-FI replay for a closed, initially empty conformance run."
+);
+#[cfg(feature = "nip-fi-conformance-breakpoint")]
+raw!(
+    NIP_FI_CONFORMANCE_SYNTHETIC_FAULT,
+    "BUZZ_NIP_FI_CONFORMANCE_SYNTHETIC_FAULT",
+    NIP_FI,
+    "Inject admit_disabled or impl_bug in an armed conformance run."
+);
 process!(
     AUTO_MIGRATE,
     "BUZZ_AUTO_MIGRATE",
@@ -1793,6 +1820,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
     &GROUPS_ENABLED,
+    &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,
     &MESH_ENABLED,
@@ -1859,12 +1887,17 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &KLIPY_API_KEY,
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
+    &V1_READ_STATE_SIGNAL_ENABLED,
     &MEMBERSHIP_SNAPSHOT_ENABLED,
     &MEMBERSHIP_PUBLIC_ENABLED,
     &LIVE_MENTIONS_ENABLED,
     &FEATURE_FLAGS_PROVIDER,
     &LAUNCHDARKLY_SDK_KEY,
     &LAUNCHDARKLY_RELAY_PROXY_URL,
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    &NIP_FI_CONFORMANCE_BREAKPOINT,
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    &NIP_FI_CONFORMANCE_SYNTHETIC_FAULT,
     &NIP_FI_MODE,
     &NIP_FI_ENFORCE_PERCENT,
     &NIP_FI_COMMUNITY_SOURCE,
@@ -1933,9 +1966,18 @@ mod tests {
     const DOC: &str = "docs/relay-settings.md";
 
     fn reference() -> String {
-        RELAY_SETTINGS.render_reference(
+        // Generate the default binary's reference even in conformance builds.
+        #[cfg(feature = "nip-fi-conformance-breakpoint")]
+        let excluded = [
+            NIP_FI_CONFORMANCE_BREAKPOINT.name,
+            NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name,
+        ];
+        #[cfg(not(feature = "nip-fi-conformance-breakpoint"))]
+        let excluded = [];
+        RELAY_SETTINGS.render_reference_excluding(
             "Relay settings",
             "Generated from `crates/buzz-relay/src/settings/mod.rs` by `just relay-settings-doc`; do not edit.",
+            &excluded,
         )
     }
 

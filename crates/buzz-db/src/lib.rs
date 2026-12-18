@@ -143,6 +143,7 @@ pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::{DueReminder, DueReminderKey};
 pub use search::SearchStore;
 pub use search_outbox::SearchIndexerPool;
+pub use store::nip_fi_virtual;
 pub use store::{ArtifactSnapshot, SnapshotDenied};
 
 /// A value read from the database, with when its reading connection was

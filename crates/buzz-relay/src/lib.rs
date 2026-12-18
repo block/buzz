@@ -73,10 +73,14 @@ pub mod nip_fi_config;
 /// NIP-FI HTTP ingress enforcement: assertion extraction, verification,
 /// key-pairing check, and deny-map gate for every protected HTTP surface.
 pub(crate) mod nip_fi_http;
+/// NIP-FI Nostr issuer policy for host-bound communities.
+pub mod nip_fi_nostr_policy;
 pub(crate) mod nip_fi_policy;
 pub mod nip_fi_resolver;
 /// PostgreSQL-backed NIP-FI command replay guard, disconnect store, and pruner.
 pub mod nip_fi_store;
+/// Live session reconciliation after community allowlist changes.
+pub mod nip_fi_virtual_trust;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
 /// Parsers for env vars read outside `Config`.

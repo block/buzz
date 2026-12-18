@@ -1,0 +1,2 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"nonmember","command":"cmd-1","verdict":"allow"}}
