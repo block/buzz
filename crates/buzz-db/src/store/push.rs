@@ -704,19 +704,34 @@ async fn enqueue_group(
     )
     .await?;
 
-    // For events split across two writes, the first group to commit
-    // checkpoints the other group's original targets in the same transaction.
-    // A crash or an ambiguous commit cannot reopen matching to new leases.
-    if let Some((claim, other)) = other_group.filter(|(_, other)| !other.is_empty()) {
-        let writing: HashSet<_> = requests.iter().map(|r| &r.event_id).collect();
+    // Enqueue and retire each finished message atomically. Another message
+    // may still be waiting on mutes when shutdown interrupts this batch.
+    if let Some((claim, other)) = other_group {
+        let writing: HashSet<_> = requests.iter().map(|r| r.event_id.as_slice()).collect();
         let (events, targets): (Vec<_>, Vec<_>) = other
             .iter()
-            .filter(|r| writing.contains(&r.event_id))
+            .filter(|r| writing.contains(r.event_id.as_slice()))
             .map(|r| (r.event_id.as_slice(), r.target()))
             .unzip();
+        let split: HashSet<_> = events.iter().copied().collect();
+        let finished: Vec<_> = writing.difference(&split).copied().collect();
+        let mut settled = 0;
+        if !finished.is_empty() {
+            settled += sqlx::query(
+                "DELETE FROM push_match_queue
+                 WHERE community_id=$1 AND claim_id=$2 AND state='matching'
+                   AND event_id=ANY($3) AND lease_until > clock_timestamp()",
+            )
+            .bind(community.as_uuid())
+            .bind(claim)
+            .bind(&finished)
+            .execute(tx.conn())
+            .await?
+            .rows_affected();
+        }
+        // Split messages retain only the other group's original generations.
         if !events.is_empty() {
-            let expected = events.iter().collect::<HashSet<_>>().len();
-            let updated = sqlx::query(
+            settled += sqlx::query(
                 "UPDATE push_match_queue q SET retry_targets = t.targets
                  FROM (SELECT event_id, array_agg(target) AS targets
                        FROM unnest($3::bytea[], $4::bytea[]) AS pairs(event_id,target)
@@ -729,12 +744,13 @@ async fn enqueue_group(
             .bind(&events)
             .bind(&targets)
             .execute(tx.conn())
-            .await?;
-            if updated.rows_affected() != expected as u64 {
-                return Err(crate::error::DbError::InvalidData(
-                    "stale push match claim".into(),
-                ));
-            }
+            .await?
+            .rows_affected();
+        }
+        if settled != writing.len() as u64 {
+            return Err(crate::error::DbError::InvalidData(
+                "stale push match claim".into(),
+            ));
         }
     }
 

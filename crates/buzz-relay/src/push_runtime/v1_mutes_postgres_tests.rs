@@ -977,6 +977,19 @@ async fn successful_mute_lookup_rechecks_revoked_membership_before_send() {
     revoked_during_mute_lookup(false).await;
 }
 
+tokio::task_local! {
+    static MATCH_LOOKUP: Arc<tokio::sync::Barrier>;
+}
+
+// Only the scoped matcher pauses. Inspection happens before the lookup
+// starts, so it cannot race the production timeout or the fallback write.
+pub(super) async fn before_match_lookup() {
+    if let Ok(barrier) = MATCH_LOOKUP.try_with(Arc::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+}
+
 async fn wait_for_frontier_reader(pool: &sqlx::PgPool) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1110,8 +1123,9 @@ async fn mute_outage_does_not_rematch_a_renewed_legacy_installation() {
         .execute(&mut *lock)
         .await
         .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let verify_ready = async {
-        wait_for_frontier_reader(pool).await;
+        barrier.wait().await;
         let ready: Vec<String> = sqlx::query_scalar(
             "SELECT installation_id FROM push_wake_outbox WHERE community_id=$1 AND event_id=$2",
         )
@@ -1121,8 +1135,12 @@ async fn mute_outage_does_not_rematch_a_renewed_legacy_installation() {
         .await
         .unwrap();
         assert_eq!(ready, ["legacy"]);
+        barrier.wait().await;
     };
-    let worker = process_match_batch(&state, batch, Utc::now() + TimeDelta::seconds(30));
+    let worker = MATCH_LOOKUP.scope(
+        barrier.clone(),
+        process_match_batch(&state, batch, Utc::now() + TimeDelta::seconds(30)),
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(worker, verify_ready)
     })
@@ -1537,6 +1555,9 @@ async fn blocked_delivery_batch(opted_in: usize, connections: u32) {
         .execute(&mut *lock)
         .await
         .unwrap();
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let start = std::time::Instant::now();
     let batch = async {
         let mut budget = Duration::from_millis(250);
@@ -1545,9 +1566,17 @@ async fn blocked_delivery_batch(opted_in: usize, connections: u32) {
         }
         sqlx::query("SELECT 1").execute(&writer).await.unwrap();
     };
-    let (result, ()) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(6), batch),
-        wait_for_frontier_reader(pool)
+    let result = tokio::time::timeout(Duration::from_secs(6), batch).await;
+    assert!(
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .any(|(key, _, _, value)| {
+                key.key().name() == "buzz_push_read_state_errors_total"
+                    && matches!(value, metrics_util::debugging::DebugValue::Counter(n) if *n > 0)
+            }),
+        "the blocked lookup should use the fallback"
     );
     let elapsed = start.elapsed();
     eprintln!("optional reads {opted_in}, elapsed {elapsed:?}");
@@ -1580,7 +1609,7 @@ async fn mixed_workers_preserve_backoff_after_legacy_retry() {
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn legacy_access_deferrals_still_allow_a_first_send() {
-    mixed_worker_retries(0, 0, MAX_ATTEMPTS - 1).await;
+    mixed_worker_retries(0, 0, MAX_ATTEMPTS).await;
 }
 
 async fn mixed_worker_retries(new_first: i32, old_count: i32, deferred: i32) {
@@ -1602,7 +1631,17 @@ async fn mixed_worker_retries(new_first: i32, old_count: i32, deferred: i32) {
         "/deliver",
         axum::routing::post(move || async move {
             counter.fetch_add(1, Ordering::Relaxed);
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
+            if deferred > 0 {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({"status":"accepted"})),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::Value::Null),
+                )
+            }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1629,8 +1668,22 @@ async fn mixed_worker_retries(new_first: i32, old_count: i32, deferred: i32) {
         .execute(pool)
         .await
         .unwrap();
+        let wake = claim().await.unwrap().pop().unwrap();
+        deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
+        let status: String = sqlx::query_scalar(
+            "SELECT state FROM push_wake_outbox WHERE community_id=$1 AND id=$2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "delivered");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+        return;
     }
-    for n in deferred + 1..=MAX_ATTEMPTS {
+    for n in 1..=MAX_ATTEMPTS {
         let start = Utc::now();
         if n > new_first && n <= new_first + old_count {
             // Legacy worker's claim and retry mutations for the only due row.
@@ -1669,7 +1722,7 @@ async fn mixed_worker_retries(new_first: i32, old_count: i32, deferred: i32) {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(requests.load(Ordering::Relaxed), (n - deferred) as usize);
+        assert_eq!(requests.load(Ordering::Relaxed), n as usize);
         if n == MAX_ATTEMPTS {
             assert_eq!(
                 status, "failed",
@@ -1694,4 +1747,96 @@ async fn mixed_worker_retries(new_first: i32, old_count: i32, deferred: i32) {
     }
     assert!(claim().await.unwrap().is_empty());
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn shutdown_after_ready_enqueue_does_not_replay_a_completed_message() {
+    use buzz_db::push;
+    let room = Room::new().await;
+    room.assert_private_database().await;
+    let mut state = (*room.state).clone();
+    Arc::make_mut(&mut state.config).push_v1_mutes_enabled = true;
+    let pool = state.db.pool();
+    let ready = room.message(room.open, None, true);
+    let waiting = room.message(room.open, None, false);
+    for event in [&ready, &waiting] {
+        room.ingest(event.clone()).await;
+        sqlx::query(
+            "INSERT INTO push_match_queue (community_id,event_id) VALUES ($1,$2)
+            ON CONFLICT (community_id,event_id) DO NOTHING",
+        )
+        .bind(room.community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let until = || Utc::now() + TimeDelta::minutes(1);
+    let batch = push::claim_due_match_batch(pool, 2, until())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.jobs.len(), 2);
+    let claim = batch.claim_id;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut worker =
+        Box::pin(MATCH_LOOKUP.scope(barrier.clone(), process_match_batch(&state, batch, until())));
+    tokio::select! {
+        _ = &mut worker => panic!("matcher finished before the blocked lookup"),
+        result = tokio::time::timeout(Duration::from_secs(5), barrier.wait()) => { result.unwrap(); }
+    }
+    // Suspend the matcher while the delivery worker completes the mention.
+    let sent = push::claim_due_wakes(pool, room.community, 1, until())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(sent.event_id, ready.id.as_bytes().as_slice());
+    assert!(
+        push::complete_wake(pool, room.community, sent.id, sent.claim_id)
+            .await
+            .unwrap()
+    );
+    drop(worker);
+    let subscriptions =
+        serde_json::json!([{"filter":{"kinds":[9],"#h":[room.open]},"class":"default"}]);
+    assert_eq!(
+        push::replace_active_lease(
+            pool,
+            room.community,
+            &room.reader.public_key().to_bytes(),
+            "phone",
+            push::LeaseVersion {
+                source_event_id: &[2; 32],
+                source_created_at: 11,
+                generation: 2,
+                expires_at: i64::MAX / 2
+            },
+            push::ActiveLease {
+                endpoint_hash: &[52; 32],
+                endpoint_grant: "renewed",
+                max_class: "default",
+                subscriptions: &subscriptions,
+                skip_aware: false
+            }
+        )
+        .await
+        .unwrap(),
+        push::ReplaceLeaseOutcome::Accepted
+    );
+    sqlx::query("UPDATE push_match_queue SET lease_until=now()-interval '1 second' WHERE community_id=$1 AND claim_id=$2")
+        .bind(room.community.as_uuid()).bind(claim).execute(pool).await.unwrap();
+    let retry = push::claim_due_match_batch(pool, 2, until())
+        .await
+        .unwrap()
+        .unwrap();
+    process_match_batch(&state, retry, until()).await;
+    let ids: Vec<_> = push::claim_due_wakes(pool, room.community, 10, until())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| w.event_id)
+        .collect();
+    assert_eq!(ids, [waiting.id.as_bytes().to_vec()]);
 }

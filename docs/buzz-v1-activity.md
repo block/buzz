@@ -598,6 +598,9 @@ connection acquisition and one retry per failed batch. If the lookup fails or ti
 it queues unresolved wakes for the send-time mute check. When a message
 has both groups, the first successful write records which installation
 generations still need a wake. A retry can only enqueue those targets.
+The final write for each message deletes its match job in the same transaction.
+If the matcher stops before another message finishes, a renewed phone cannot
+receive the completed message again.
 
 Each delivery batch of up to 16 wakes shares 250 ms of mute lookup time.
 Both workers limit PostgreSQL statement time as well as client wait time.
@@ -674,9 +677,17 @@ while that is still the lease's generation. A lease renewed as v1, by a phone
 that stopped sending v2 or through a node on an older build, wakes for
 everything again.
 
-To roll back to a build without this change, turn
-`BUZZ_PUSH_LEASE_V2_ADVERTISED` off first, then leave the
-`push_leases.skip_aware_generation` column in place and start the older build
+Before starting any older matcher, complete these steps on every node.
+Older matchers ignore saved targets and can duplicate a wake after renewal.
+
+1. Stop advertising v2 and keep serving lookups until all v2 leases drain.
+2. Set `BUZZ_PUSH_V1_MUTES_ENABLED=false` everywhere to stop new split writes.
+   Let every matcher that started with mutes enabled finish or stop.
+3. Keep upgraded matchers running to reclaim interrupted work. Verify that
+   no rows remain in `push_match_queue` with `retry_targets IS NOT NULL`,
+   including expired claims and jobs waiting for retry. Check across all tenants.
+
+Leave the new columns in place and start the older build
 with `BUZZ_AUTO_MIGRATE=false`. That includes any older pod that restarts while
 the rollout is still in progress: with automatic migration on, an older build
 refuses to start on a database with a migration it does not know.

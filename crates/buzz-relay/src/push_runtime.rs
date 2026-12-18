@@ -301,7 +301,7 @@ async fn process_match_batch(
     let mut wakes: Vec<buzz_db::push::WakeRequest> = Vec::new();
     let mut optional = suppression::PendingMutes::new();
     let results = match_batch(&batch, &context, &mut optional);
-    let unresolved: HashSet<_> = optional
+    let mut unresolved: HashSet<_> = optional
         .keys()
         .map(|probe| probe.event_id.clone())
         .collect();
@@ -342,19 +342,28 @@ async fn process_match_batch(
         failed.extend(wakes.iter().map(|wake| wake.event_id.clone()));
     }
     if !optional.is_empty() {
+        #[cfg(test)]
+        v1_mutes_postgres_tests::before_match_lookup().await;
         let resolved = suppression::resolve_mutes(state, community, optional, claim_until).await;
         let remaining = if ready_ok {
             Vec::new()
         } else {
             wakes.iter().collect()
         };
+        // A successful final enqueue retires the job in its transaction.
+        // Only fully muted groups need separate completion below.
+        for wake in &resolved {
+            unresolved.remove(&wake.event_id);
+        }
         if !enqueue_matches(state, community, &resolved, batch.claim_id, &remaining).await {
             failed.extend(resolved.into_iter().map(|wake| wake.event_id));
         }
     }
     for (event_id, attempt) in pending {
         let retry = failed.contains(&event_id);
-        settled.settle(event_id, attempt, retry);
+        if retry || unresolved.contains(&event_id) {
+            settled.settle(event_id, attempt, retry);
+        }
     }
     if let Err(e) = state
         .db
