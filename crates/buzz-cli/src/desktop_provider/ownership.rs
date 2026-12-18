@@ -175,6 +175,16 @@ mod darwin {
         client: u16,
         stop: &AtomicBool,
     ) -> Result<Option<u32>, ()> {
+        scan(stop, all_pids, |pid| holder_uid(pid, server, client))
+    }
+
+    /// The search order and cancellation of `server_side_uid`, over any list
+    /// of processes and any per-process check.
+    pub(super) fn scan(
+        stop: &AtomicBool,
+        pids: impl FnOnce() -> Result<Vec<c_int>, ()>,
+        mut holder: impl FnMut(c_int) -> Option<u32>,
+    ) -> Result<Option<u32>, ()> {
         let stopped = || {
             if stop.load(Ordering::Relaxed) {
                 Err(())
@@ -185,16 +195,16 @@ mod darwin {
         stopped()?;
         let hint = LAST_HOLDER.load(Ordering::Relaxed);
         if hint > 0 {
-            if let Some(uid) = holder_uid(hint, server, client) {
+            if let Some(uid) = holder(hint) {
                 return Ok(Some(uid));
             }
         }
-        for pid in all_pids()? {
+        for pid in pids()? {
             stopped()?;
             if pid == hint {
                 continue;
             }
-            if let Some(uid) = holder_uid(pid, server, client) {
+            if let Some(uid) = holder(pid) {
                 LAST_HOLDER.store(pid, Ordering::Relaxed);
                 return Ok(Some(uid));
             }
@@ -629,6 +639,28 @@ mod tests {
         drop(stop);
         assert!(flag.load(Ordering::Relaxed));
         assert_eq!(darwin::server_side_uid(1, 2, &flag), Err(()));
+    }
+
+    /// A scan already under way stops at the next process once its flag is
+    /// set, rather than finishing the table.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_scan_stops_before_the_next_process() {
+        use std::sync::atomic::AtomicBool;
+        darwin::LAST_HOLDER.store(0, Ordering::Relaxed);
+        let stop = AtomicBool::new(false);
+        let visited = AtomicUsize::new(0);
+        let scanned = darwin::scan(
+            &stop,
+            || Ok(vec![10, 11, 12, 13]),
+            |_| {
+                visited.fetch_add(1, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(scanned, Err(()));
+        assert_eq!(visited.load(Ordering::Relaxed), 1);
     }
 
     #[cfg(target_os = "macos")]
