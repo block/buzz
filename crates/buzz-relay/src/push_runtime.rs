@@ -28,7 +28,7 @@ use crate::{
 };
 
 mod suppression;
-use suppression::{final_wake_check, match_batch, send_suppression_applies, JobMatch};
+use suppression::{final_wake_check, match_batch, send_suppression_applies};
 
 // Dropping a SQLx transaction rolls it back; committed claims remain leased
 // until expiry. Dropping HTTP cannot recall requests already accepted by the
@@ -119,7 +119,7 @@ async fn matcher_loop(state: &AppState) {
         {
             Ok(Some(batch)) => {
                 idle_delay = IDLE_POLL_FLOOR;
-                process_match_batch(state, batch).await;
+                process_match_batch(state, batch, until).await;
             }
             Ok(None) => {
                 tokio::time::sleep(idle_delay).await;
@@ -167,40 +167,6 @@ fn skip_aware_leases(leases: &[buzz_db::push::MatchLease]) -> SkipAwareLeases {
             .insert(lease.installation_id.clone());
     }
     aware
-}
-
-/// What one job's match means for its batch: the metric result, the wakes to
-/// queue (the flush then settles the job), and whether the job goes back for
-/// another try. A failed match retries; a deferred verdict retries even after
-/// its other wakes are queued, so the reader it skipped is decided once their
-/// read state loads (see [`Settled::settle`] for how repeats are absorbed).
-#[derive(Debug)]
-struct JobOutcome {
-    result: &'static str,
-    wakes: Vec<buzz_db::push::WakeRequest>,
-    again: bool,
-}
-
-impl JobOutcome {
-    fn of(matched: anyhow::Result<JobMatch>) -> Self {
-        let Ok(JobMatch { wakes, deferred }) = matched else {
-            return Self {
-                result: "error",
-                wakes: Vec::new(),
-                again: true,
-            };
-        };
-        let result = match (wakes.is_empty(), deferred) {
-            (false, _) => "matched",
-            (true, true) => "deferred",
-            (true, false) => "unmatched",
-        };
-        Self {
-            result,
-            wakes,
-            again: deferred,
-        }
-    }
 }
 
 async fn load_match_context(
@@ -259,9 +225,45 @@ async fn load_match_context(
     })
 }
 
-async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
+async fn enqueue_matches(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    wakes: &[buzz_db::push::WakeRequest],
+) -> bool {
+    if wakes.is_empty() {
+        return true;
+    }
+    match state
+        .db
+        .enqueue_push_wakes(Scope::Community(community), wakes)
+        .await
+    {
+        Ok(outcomes) => {
+            for outcome in outcomes {
+                let result = match outcome {
+                    buzz_db::push::EnqueueWakeOutcome::Enqueued(_) => "enqueued",
+                    buzz_db::push::EnqueueWakeOutcome::Duplicate(_) => "duplicate",
+                    buzz_db::push::EnqueueWakeOutcome::InactiveLease => "inactive_lease",
+                };
+                metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
+            }
+            true
+        }
+        Err(e) => {
+            metrics::counter!("buzz_push_wake_enqueue_errors_total").increment(1);
+            warn!(%community, "push wake batch enqueue failed: {e}");
+            false
+        }
+    }
+}
+
+async fn process_match_batch(
+    state: &AppState,
+    batch: buzz_db::push::ClaimedMatchBatch,
+    claim_until: chrono::DateTime<Utc>,
+) {
     let community = batch.community;
-    let mut context = match load_match_context(state, &batch).await {
+    let context = match load_match_context(state, &batch).await {
         Ok(context) => context,
         Err(e) => {
             // Shared context failed to load, so no job was evaluated: release
@@ -295,7 +297,12 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     // completion is decided by the flush, not by match evaluation.
     let mut pending = Vec::new();
     let mut wakes: Vec<buzz_db::push::WakeRequest> = Vec::new();
-    let results = match_batch(state, &batch, &mut context).await;
+    let mut optional = suppression::PendingMutes::new();
+    let results = match_batch(&batch, &context, &mut optional);
+    let unresolved: HashSet<_> = optional
+        .keys()
+        .map(|probe| probe.event_id.clone())
+        .collect();
     for (job, matched) in batch.jobs.iter().zip(results) {
         let match_queue_seconds = Utc::now()
             .signed_duration_since(job.event.received_at)
@@ -307,44 +314,39 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         let matched = matched.inspect_err(|e| {
             warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
         });
-        let outcome = JobOutcome::of(matched);
-        metrics::counter!("buzz_push_match_jobs_total", "result" => outcome.result).increment(1);
-        if outcome.wakes.is_empty() {
-            settled.settle(event_id, job.attempt, outcome.again);
-        } else {
-            pending.push((event_id, job.attempt, outcome.again));
-            wakes.extend(outcome.wakes);
+        let result = match matched {
+            Err(_) => {
+                settled.settle(event_id, job.attempt, true);
+                "error"
+            }
+            Ok(found) if found.is_empty() && !unresolved.contains(&event_id) => {
+                settled.completed.push(event_id);
+                "unmatched"
+            }
+            Ok(found) => {
+                pending.push((event_id, job.attempt));
+                wakes.extend(found);
+                "matched"
+            }
+        };
+        metrics::counter!("buzz_push_match_jobs_total", "result" => result).increment(1);
+    }
+    // Commit ready installations before any optional I/O. Only a failed
+    // mandatory write can return a matched event to the queue.
+    let ready_ok = enqueue_matches(state, community, &wakes).await;
+    let mut failed = HashSet::new();
+    if !ready_ok {
+        failed.extend(wakes.into_iter().map(|wake| wake.event_id));
+    }
+    if !optional.is_empty() {
+        let resolved = suppression::resolve_mutes(state, community, optional, claim_until).await;
+        if !enqueue_matches(state, community, &resolved).await {
+            failed.extend(resolved.into_iter().map(|wake| wake.event_id));
         }
     }
-    // One transaction for every wake in the batch (T2b). InactiveLease and
-    // Duplicate outcomes are per-request non-errors; only a failed enqueue
-    // transaction sends the contributing jobs back for an idempotent rematch
-    // (the outbox dedup key absorbs any wakes that did commit elsewhere).
-    match state
-        .db
-        .enqueue_push_wakes(Scope::Community(community), &wakes)
-        .await
-    {
-        Ok(outcomes) => {
-            for outcome in outcomes {
-                let result = match outcome {
-                    buzz_db::push::EnqueueWakeOutcome::Enqueued(_) => "enqueued",
-                    buzz_db::push::EnqueueWakeOutcome::Duplicate(_) => "duplicate",
-                    buzz_db::push::EnqueueWakeOutcome::InactiveLease => "inactive_lease",
-                };
-                metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
-            }
-            for (event_id, attempt, deferred) in pending {
-                settled.settle(event_id, attempt, deferred);
-            }
-        }
-        Err(e) => {
-            metrics::counter!("buzz_push_wake_enqueue_errors_total").increment(1);
-            warn!(%community, "push wake batch enqueue failed: {e}");
-            for (event_id, attempt, _) in pending {
-                settled.settle(event_id, attempt, true);
-            }
-        }
+    for (event_id, attempt) in pending {
+        let retry = failed.contains(&event_id);
+        settled.settle(event_id, attempt, retry);
     }
     if let Err(e) = state
         .db
@@ -381,7 +383,7 @@ struct Settled {
 
 impl Settled {
     /// Where a job goes once its wakes, if any, are queued: back for another
-    /// try when `again` (its match failed, was deferred, or its enqueue
+    /// try when `again` (its match failed or its enqueue
     /// failed) and attempts remain, otherwise done. A poison event or lease
     /// must not retry forever or pin delivered outbox retention through the
     /// rematch guard. A retried job's already-queued wakes are absorbed by the
@@ -523,6 +525,14 @@ fn readable_subscriptions(
     }
 }
 
+fn tags_mention_reader(tags: &nostr::Tags, reader: &str) -> bool {
+    tags.iter().any(|tag| {
+        tag.as_slice().first().is_some_and(|name| name == "p")
+            && tag.content() == Some(reader)
+            && !buzz_core::filter::workflow_owner_tag(tags, tag)
+    })
+}
+
 /// Whether `event` mentions `reader_hex`, by the same rule as matching.
 fn mentions_reader(event: &nostr::Event, reader_hex: &str) -> bool {
     mentioned_readers(event).contains(reader_hex)
@@ -590,8 +600,8 @@ async fn channel_wake_authorized(
         return Ok(false);
     }
     let reader = hex::encode(&wake.author);
-    if let Some(event) = &wake.source {
-        return Ok(mentions_reader(event, &reader));
+    if let Some((_, tags)) = &wake.source {
+        return Ok(tags_mention_reader(tags, &reader));
     }
     let stored = state
         .db
@@ -716,14 +726,6 @@ async fn deliver_one(
     let Some(outcome) = prepare_delivery(state, &claimed).await else {
         return;
     };
-    if outcome.attempt == 1 {
-        let wake_queue_seconds = Utc::now()
-            .signed_duration_since(outcome.queued_at)
-            .num_milliseconds()
-            .max(0) as f64
-            / 1_000.0;
-        metrics::histogram!("buzz_push_wake_queue_seconds").record(wake_queue_seconds);
-    }
     let serving_write = match buzz_deletion::acquire_serving_write(
         &state.db,
         outcome.community,
@@ -770,6 +772,35 @@ async fn deliver_one(
         warn!(wake=%outcome.id, %error, "push serving lease lost before delivery");
         record_delivery("suppressed");
         return;
+    }
+    match state
+        .db
+        .begin_push_dispatch(
+            Scope::Community(outcome.community),
+            outcome.id,
+            outcome.claim_id,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            record_delivery("claim_expired");
+            return;
+        }
+        Err(error) => {
+            warn!(wake=%outcome.id, %error, "could not persist push dispatch");
+            record_delivery("worker_error");
+            return;
+        }
+    }
+    let replay = outcome.attempt > 1 || outcome.previously_dispatched;
+    if !replay {
+        let wake_queue_seconds = Utc::now()
+            .signed_duration_since(outcome.queued_at)
+            .num_milliseconds()
+            .max(0) as f64
+            / 1_000.0;
+        metrics::histogram!("buzz_push_wake_queue_seconds").record(wake_queue_seconds);
     }
     metrics::counter!("buzz_push_gateway_requests_total").increment(1);
     let gateway_started = Instant::now();
@@ -853,12 +884,13 @@ async fn deliver_one(
         Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
             record_delivery(retry_or_fail(state, &outcome, 2).await);
         }
-        // A timed-out terminal attempt burns the stable request id. Its replay
+        // A worker can crash after the gateway accepts a wake. As with a
+        // timeout, a terminal attempt burns the stable request id. Its replay
         // is indistinguishable from another invalid-grant 404, but sending a
         // fresh id would double-deliver and defeat the gateway replay fence.
         // A gateway that is still sending the timed-out attempt answers 503
         // retry instead, so a 404 here means that attempt already finished.
-        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && outcome.attempt > 1 => {
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && replay => {
             let _ = state
                 .db
                 .complete_push_wake(
@@ -899,11 +931,53 @@ async fn prepare_delivery(
         WakeCheck::Plain
     };
     let outcome = revalidated(state, claimed, check).await?;
-    match wake_authorized(state, &outcome).await {
+    let Some(check) = final_wake_check(state, &outcome) else {
+        suppress(state, &outcome).await;
+        return None;
+    };
+    finish_delivery_checks(state, &outcome, check).await
+}
+
+async fn finish_delivery_checks(
+    state: &AppState,
+    outcome: &buzz_db::push::ClaimedWake,
+    check: WakeCheck,
+) -> Option<Box<buzz_db::push::ClaimedWake>> {
+    if check == WakeCheck::Mutes {
+        let lookup = state.db.revalidate_push_wake(
+            Scope::Community(outcome.community),
+            outcome.id,
+            outcome.claim_id,
+            check,
+        );
+        match tokio::time::timeout(Duration::from_millis(250), lookup).await {
+            Ok(Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed)) => {
+                suppress(state, outcome).await;
+                return None;
+            }
+            Ok(Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired)) => {
+                record_delivery("claim_expired");
+                return None;
+            }
+            Ok(Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(_))) => {}
+            Ok(Err(_)) | Err(_) => {
+                metrics::counter!("buzz_push_read_state_errors_total").increment(1);
+            }
+        }
+    }
+    // Both a successful read and its fallback can outlive membership.
+    if !authorize_or_settle(state, outcome).await {
+        return None;
+    }
+    revalidated(state, outcome, WakeCheck::Plain).await
+}
+
+async fn authorize_or_settle(state: &AppState, outcome: &buzz_db::push::ClaimedWake) -> bool {
+    match wake_authorized(state, outcome).await {
         Ok(true) => {}
         Ok(false) => {
-            suppress(state, &outcome).await;
-            return None;
+            suppress(state, outcome).await;
+            return false;
         }
         Err(e) => {
             warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
@@ -918,16 +992,10 @@ async fn prepare_delivery(
                 )
                 .await;
             record_delivery("retry");
-            return None;
+            return false;
         }
     }
-    // Membership I/O above can race lease replacement. Re-run the generation
-    // fence as the final database operation before transport.
-    let Some(check) = final_wake_check(state, &outcome) else {
-        suppress(state, &outcome).await;
-        return None;
-    };
-    revalidated(state, &outcome, check).await
+    true
 }
 
 async fn suppress(state: &AppState, wake: &buzz_db::push::ClaimedWake) {
@@ -950,22 +1018,15 @@ async fn revalidated(
     wake: &buzz_db::push::ClaimedWake,
     check: WakeCheck,
 ) -> Option<Box<buzz_db::push::ClaimedWake>> {
-    let validate = |mode| {
-        state.db.revalidate_push_wake(
+    let checked = state
+        .db
+        .revalidate_push_wake(
             Scope::Community(wake.community),
             wake.id,
             wake.claim_id,
-            mode,
+            check,
         )
-    };
-    let mut checked = validate(check).await;
-    if let (WakeCheck::Mutes, Err(error)) = (check, &checked) {
-        // Mutes are best effort. Never reuse a previous authorization or
-        // drop the event, generation, deadline or claim fences on failure.
-        warn!(wake=%wake.id, %error, "retrying final push check without mute state");
-        metrics::counter!("buzz_push_read_state_errors_total").increment(1);
-        checked = validate(WakeCheck::Plain).await;
-    }
+        .await;
     match checked {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => Some(wake),
         Ok(buzz_db::push::RevalidateWakeOutcome::ClaimExpired) => {
@@ -2020,6 +2081,7 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             event_id: job.event.event.id.as_bytes().to_vec(),
             source: None,
+            previously_dispatched: false,
             channel_id: job.event.channel_id,
             author: outsider_bytes.clone(),
             installation_id: "phone".into(),

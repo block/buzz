@@ -10,6 +10,8 @@ CREATE TABLE push_wake_outbox (
     expires_at BIGINT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','sending','delivered','failed')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    stalled_claims INTEGER NOT NULL DEFAULT 0,
+    dispatch_claim UUID,
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     lease_until TIMESTAMPTZ,
     claim_id UUID,

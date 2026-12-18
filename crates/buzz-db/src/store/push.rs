@@ -152,8 +152,10 @@ pub struct ClaimedWake {
     pub queued_at: DateTime<Utc>,
     /// Next transport attempt. Reclaiming an abandoned job costs no retry.
     pub attempt: i32,
-    /// Source event when inspecting tags before send.
-    pub source: Option<nostr::Event>,
+    /// An expired sender may have reached the gateway before losing its claim.
+    pub previously_dispatched: bool,
+    /// Original kind and tags for send-time policy, without message content.
+    pub source: Option<(u16, nostr::Tags)>,
     /// Whether relay-local skips may apply to the lease that queued this wake
     /// (NIP-PL `skip_aware`); the generation fence makes it the same lease.
     pub skip_aware: bool,
@@ -1162,6 +1164,10 @@ pub async fn retry_match_batch(
     Ok(affected)
 }
 
+/// Limit claims lost to worker expiry or authorization deferral independently
+/// of the transport budget. A crash cannot skip the check on the next claim.
+pub const MAX_STALLED_CLAIMS: i32 = 8;
+
 /// Claim due jobs for one community, recovering expired worker leases.
 ///
 /// Claiming performs an early lease check, but callers MUST invoke
@@ -1182,7 +1188,8 @@ pub async fn claim_due_wakes(
     let rows = sqlx::query(
         r#"
         WITH candidates AS (
-            SELECT o.id, e.channel_id
+            SELECT o.id, e.channel_id,
+                   o.stalled_claims + CASE WHEN o.state = 'sending' THEN 1 ELSE 0 END AS stalls
             FROM push_wake_outbox o
             JOIN push_leases l
               ON l.community_id = o.community_id
@@ -1205,9 +1212,12 @@ pub async fn claim_due_wakes(
             ORDER BY o.next_attempt_at, o.created_at, o.id
             FOR UPDATE OF o SKIP LOCKED
             LIMIT $2
-        )
+        ), claimed AS (
         UPDATE push_wake_outbox o
-        SET state = 'sending', claim_id = $3, lease_until = $4
+        SET stalled_claims = c.stalls,
+            state = CASE WHEN c.stalls >= $5 THEN 'failed' ELSE 'sending' END,
+            claim_id = CASE WHEN c.stalls < $5 THEN $3::uuid END,
+            lease_until = CASE WHEN c.stalls < $5 THEN $4::timestamptz END
         FROM candidates c, push_leases l
         WHERE o.community_id = $1
           AND o.id = c.id
@@ -1219,13 +1229,16 @@ pub async fn claim_due_wakes(
         RETURNING o.community_id, o.id AS wake_id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
                   l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-                  o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
+                  o.attempts, o.dispatch_claim, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
+        )
+        SELECT * FROM claimed WHERE claim_id IS NOT NULL
         "#,
     )
     .bind(community.as_uuid())
     .bind(limit)
     .bind(claim_id)
     .bind(lease_until)
+    .bind(MAX_STALLED_CLAIMS)
     .fetch_all(tx.conn())
     .await?;
     tx.commit().await?;
@@ -1272,10 +1285,7 @@ async fn check_wake(
             .await?;
     let (projection, joins) = match check {
         WakeCheck::Plain => ("", ""),
-        WakeCheck::Inspect => (
-            ", e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at",
-            "",
-        ),
+        WakeCheck::Inspect => (", e.kind, e.tags", ""),
         WakeCheck::Mutes => (read_state::MUTE_COLUMNS, read_state::MUTE_JOINS),
     };
     // scope-lint: manual: $1 binds o.community_id and every join, including MUTE_JOINS, matches it.
@@ -1284,7 +1294,7 @@ async fn check_wake(
         SELECT o.community_id, o.id AS wake_id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
                l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
-               o.attempts, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware,
+               o.attempts, o.dispatch_claim, COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware,
                COALESCE(o.lease_until >= now(), false) AS claim_live {projection}
         FROM push_wake_outbox o
         JOIN push_leases l
@@ -1328,10 +1338,13 @@ async fn check_wake(
     let mut wake = row_to_claimed_wake(&row)?;
     match check {
         WakeCheck::Inspect => {
-            let Some(stored) = crate::event::row_to_stored_event(row)? else {
+            let (Ok(kind), Ok(tags)) = (
+                u16::try_from(row.try_get::<i32, _>("kind")?),
+                serde_json::from_value(row.try_get("tags")?),
+            ) else {
                 return Ok(RevalidateWakeOutcome::Suppressed);
             };
-            wake.source = Some(stored.event);
+            wake.source = Some((kind, tags));
         }
         WakeCheck::Mutes if wake.skip_aware && read_state::quiet_at_send(&row)? => {
             return Ok(RevalidateWakeOutcome::Suppressed);
@@ -1437,7 +1450,8 @@ pub async fn retry_wake(
     .await?;
     let result = sqlx::query(
         "UPDATE push_wake_outbox \
-         SET state = 'pending', attempts = attempts + $5, next_attempt_at = $4, claim_id = NULL, lease_until = NULL \
+         SET state = 'pending', attempts = attempts + $5, stalled_claims = stalled_claims + $6, \
+             next_attempt_at = $4, claim_id = NULL, lease_until = NULL \
          WHERE community_id = $1 AND id = $2 AND claim_id = $3 AND state = 'sending'",
     )
     .bind(community.as_uuid())
@@ -1445,6 +1459,7 @@ pub async fn retry_wake(
     .bind(claim_id)
     .bind(next_attempt_at)
     .bind(i32::from(matches!(reason, WakeRetry::Transport)))
+    .bind(i32::from(matches!(reason, WakeRetry::Deferred)))
     .execute(tx.conn())
     .await?;
     tx.commit().await?;
@@ -1559,6 +1574,7 @@ fn row_to_claimed_wake(row: &sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
         attempt: row.try_get::<i32, _>("attempts")? + 1,
+        previously_dispatched: row.try_get::<Option<Uuid>, _>("dispatch_claim")?.is_some(),
         source: None,
         skip_aware: row.try_get("skip_aware")?,
     })
@@ -1732,6 +1748,39 @@ impl Db {
     ) -> Result<bool> {
         let (community, author) = scope.user_key()?;
         crate::push::author_admitted(&self.pool, community, author.as_bytes(), admission).await
+    }
+
+    /// Record the transition from a batch claim to an individual gateway attempt.
+    ///
+    /// Scope: [`Scope::Community`]. The wake belongs to the lease author and
+    /// the worker must still hold the live claim for that wake.
+    #[datastore_span(name = "begin_push_dispatch", system = "postgresql")]
+    pub async fn begin_push_dispatch(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        claim_id: Uuid,
+    ) -> Result<bool> {
+        let community = scope.whole_community_key()?;
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community,
+            crate::observability::WriterOperation::Maintenance,
+        )
+        .await?;
+        let result = sqlx::query(
+            "UPDATE push_wake_outbox SET dispatch_claim = $3
+             WHERE community_id = $1 AND id = $2 AND claim_id = $3 AND state = 'sending'
+               AND lease_until > clock_timestamp() AND dispatch_claim IS DISTINCT FROM $3
+               AND expires_at > EXTRACT(EPOCH FROM clock_timestamp())::bigint",
+        )
+        .bind(community.as_uuid())
+        .bind(id)
+        .bind(claim_id)
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Mark a fenced wake claim delivered.
