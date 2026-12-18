@@ -17,6 +17,7 @@ use buzz_db::DbError;
 use buzz_import::{ImportAttachment, ImportMessage, ImportReaction};
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use sha2::{Digest, Sha256};
 
 /// Fixed server-controlled body emitted for every `is_synthetic_stub` root so
 /// non-operator callers cannot forge unattributed relay-signed system messages.
@@ -30,13 +31,14 @@ const MAX_IMPORT_THREAD_DEPTH: i32 = 100;
 pub struct SigningPolicy {
     /// Whether this caller is allowed to supply `author.trusted_actor_pubkey`
     /// to mint relay-signed `["actor", pubkey]` tags. True ONLY for callers
-    /// explicitly allowlisted in `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS`.
+    /// holding the relay's Operator role (`RELAY_OPERATOR_PUBKEYS`, owner
+    /// fallback, or `relay_operators`).
     pub allow_trusted_actor_attribution: bool,
     /// Canonical tenant media base URL (e.g. `https://relay.example.org/media`)
     /// derived from `media_base_url_for_tenant(RELAY_URL, tenant.host())`.
     pub media_base_url: String,
-    /// Whether every local Blossom hash referenced by the batch must appear in
-    /// `authorized_media_hashes` (true under `BUZZ_MEDIA_READ_MODE=enforce`).
+    /// Whether every local Blossom hash referenced by `attachments[].url` must
+    /// appear in `authorized_media_hashes` (true under `BUZZ_MEDIA_READ_MODE=enforce`).
     pub enforce_media_authorization: bool,
     /// Local Blossom SHA-256 hashes pre-authorized for the authenticated
     /// importer via `media_storage.get_sidecar` + `db.media_access`.
@@ -44,6 +46,20 @@ pub struct SigningPolicy {
     /// Reference Unix-second timestamp for the future-skew upper bound
     /// (`now_secs + IMPORT_MAX_FUTURE_SECS`).
     pub now_secs: i64,
+}
+
+/// Deterministic, privacy-preserving 16-hex-char discriminator for the source
+/// channel included in `["buzz:import-channel", ...]` so identical messages
+/// cross-posted across two external channels imported into the same Buzz
+/// channel never collide on Nostr event IDs, without exposing private slugs.
+fn source_channel_discriminator(session: &ChannelImportSession) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"buzz-channel-import-ch-v1:");
+    hasher.update(session.source_namespace.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(session.source_channel_id.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
 }
 
 /// Validate one attachment URL against the tenant's canonical Blossom media
@@ -83,7 +99,7 @@ pub fn validate_canonical_attachment_url(
 
 /// Collect and validate every canonical local Blossom SHA-256 hash referenced
 /// by `messages[].attachments[].url` so the HTTP handler can authorize them
-/// against the authenticated importer before opening the batch transaction.
+/// against the authenticated importer before signing or persisting.
 pub fn extract_batch_attachment_hashes(
     messages: &[ImportMessage],
     media_base_url: &str,
@@ -147,6 +163,35 @@ fn build_imeta_tag(
     Tag::parse(parts).map_err(|e| DbError::InvalidData(format!("invalid imeta tag: {e}")))
 }
 
+fn estimate_tags_bytes(tags: &[Tag]) -> usize {
+    tags.iter()
+        .map(|tag| {
+            tag.as_slice()
+                .iter()
+                .map(|elem| elem.len() + 3)
+                .sum::<usize>()
+                + 3
+        })
+        .sum()
+}
+
+fn build_unsigned_event_id(
+    relay_keys: &Keys,
+    kind: Kind,
+    created_at: Timestamp,
+    tags: Vec<Tag>,
+    content: String,
+) -> buzz_db::Result<[u8; 32]> {
+    let unsigned = EventBuilder::new(kind, content)
+        .custom_created_at(created_at)
+        .tags(tags)
+        .build(relay_keys.public_key());
+    Ok(unsigned
+        .id
+        .ok_or_else(|| DbError::InvalidData("unsigned event missing id".into()))?
+        .to_bytes())
+}
+
 fn sign_deterministic_event(
     relay_keys: &Keys,
     kind: Kind,
@@ -163,18 +208,265 @@ fn sign_deterministic_event(
         .map_err(|e| DbError::InvalidData(format!("failed to sign imported event: {e}")))
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn materialize_message_parts(
+    session: &ChannelImportSession,
+    channel_id_str: &str,
+    channel_disc: &str,
+    msg: &ImportMessage,
+    parent_ref: Option<&MappedImportEvent>,
+    policy: &SigningPolicy,
+    max_future_secs: i64,
+    media_publications: &mut BTreeSet<String>,
+) -> buzz_db::Result<(
+    i64,
+    DateTime<Utc>,
+    String,
+    Vec<Tag>,
+    Option<ImportedThreadMeta>,
+    Option<[u8; 32]>,
+    Option<DateTime<Utc>>,
+    i32,
+)> {
+    if msg.author.trusted_actor_pubkey.is_some() && !policy.allow_trusted_actor_attribution {
+        return Err(DbError::AccessDenied(
+            "trusted_actor_pubkey requires a relay operator role".into(),
+        ));
+    }
+
+    // Clamp reply created_at to >= parent created_at so thread timeline
+    // ordering remains monotonic, then enforce the future-skew upper bound.
+    let effective_secs = match parent_ref {
+        Some(parent) => msg.created_at.max(parent.created_at.timestamp()),
+        None => msg.created_at,
+    };
+    if effective_secs > max_future_secs {
+        return Err(DbError::InvalidData(
+            "message created_at is too far in the future".into(),
+        ));
+    }
+    let created_dt = DateTime::from_timestamp(effective_secs, 0)
+        .ok_or(DbError::InvalidTimestamp(effective_secs))?;
+
+    let mut body_sections: Vec<String> = Vec::new();
+    let trimmed = msg.content.trim();
+    let has_trusted_actor = msg.author.trusted_actor_pubkey.is_some();
+
+    if has_trusted_actor {
+        if !trimmed.is_empty() {
+            body_sections.push(trimmed.to_string());
+        }
+    } else if msg.is_synthetic_stub {
+        if !msg.attachments.is_empty() || !msg.reactions.is_empty() {
+            return Err(DbError::InvalidData(
+                "synthetic stub messages must not carry attachments or reactions".into(),
+            ));
+        }
+        // Always ignore client-supplied text so a channel owner/admin cannot
+        // use `is_synthetic_stub` to mint arbitrary unattributed relay messages.
+        body_sections.push(SYNTHETIC_STUB_CONTENT.to_string());
+    } else if trimmed.is_empty() {
+        body_sections.push(format!("**{}**", msg.author.display_name.trim()));
+    } else {
+        body_sections.push(format!(
+            "**{}**: {}",
+            msg.author.display_name.trim(),
+            trimmed
+        ));
+    }
+
+    let mut imeta_tags: Vec<Tag> = Vec::new();
+    for att in &msg.attachments {
+        if let Some(ref url) = att.url {
+            let hash = validate_canonical_attachment_url(att, url, &policy.media_base_url)?;
+            if policy.enforce_media_authorization && !policy.authorized_media_hashes.contains(&hash)
+            {
+                return Err(DbError::AccessDenied(
+                    "attachment is not accessible to the authenticated importer".into(),
+                ));
+            }
+            media_publications.insert(hash.clone());
+            imeta_tags.push(build_imeta_tag(att, url, &hash)?);
+            body_sections.push(format!("[{}]({})", att.name.trim(), url));
+        }
+    }
+    body_sections.extend(format_metadata_only_attachments(&msg.attachments));
+    if let Some(rx_line) = format_reactions(&msg.reactions) {
+        body_sections.push(rx_line);
+    }
+    let final_content = body_sections.join("\n\n");
+    if final_content.chars().count() > buzz_import::wire::MAX_CONTENT_CHARS
+        || final_content.len() > buzz_import::wire::MAX_COMPOSED_CONTENT_BYTES
+    {
+        return Err(DbError::InvalidData(
+            "composed event content exceeds maximum ingest limit".into(),
+        ));
+    }
+
+    let mut tags: Vec<Tag> = Vec::with_capacity(9 + imeta_tags.len());
+    tags.push(
+        Tag::parse(["h", channel_id_str])
+            .map_err(|e| DbError::InvalidData(format!("invalid h tag: {e}")))?,
+    );
+    if let Some(ms) = msg.created_at_ms {
+        tags.push(
+            Tag::parse(["ms", &ms.to_string()])
+                .map_err(|e| DbError::InvalidData(format!("invalid ms tag: {e}")))?,
+        );
+    }
+    if let Some(ref actor_pk) = msg.author.trusted_actor_pubkey {
+        tags.push(
+            Tag::parse(["actor", actor_pk.as_str()])
+                .map_err(|e| DbError::InvalidData(format!("invalid actor tag: {e}")))?,
+        );
+    }
+    tags.push(
+        Tag::parse(["buzz:import-source", session.source_namespace.as_str()])
+            .map_err(|e| DbError::InvalidData(format!("invalid import-source tag: {e}")))?,
+    );
+    tags.push(
+        Tag::parse(["buzz:import-channel", channel_disc])
+            .map_err(|e| DbError::InvalidData(format!("invalid import-channel tag: {e}")))?,
+    );
+    tags.push(
+        Tag::parse(["buzz:import-id", msg.source_message_id.as_str()])
+            .map_err(|e| DbError::InvalidData(format!("invalid import-id tag: {e}")))?,
+    );
+    tags.push(
+        Tag::parse(["buzz:import-author", msg.author.source_id.as_str()])
+            .map_err(|e| DbError::InvalidData(format!("invalid import-author tag: {e}")))?,
+    );
+
+    let (thread_meta, mapped_root_id, mapped_root_ts, mapped_depth) =
+        if let Some(parent) = parent_ref {
+            let effective_root_id = parent.root_event_id.unwrap_or(parent.event_id);
+            let effective_root_ts = parent.root_created_at.unwrap_or(parent.created_at);
+            let depth = parent.depth.saturating_add(1);
+            if depth > MAX_IMPORT_THREAD_DEPTH {
+                return Err(DbError::InvalidData("thread depth limit exceeded".into()));
+            }
+            let root_hex = hex::encode(effective_root_id);
+            tags.push(
+                Tag::parse(["e", root_hex.as_str(), "", "root"])
+                    .map_err(|e| DbError::InvalidData(format!("invalid root e tag: {e}")))?,
+            );
+            if effective_root_id != parent.event_id {
+                let parent_hex = hex::encode(parent.event_id);
+                tags.push(
+                    Tag::parse(["e", parent_hex.as_str(), "", "reply"])
+                        .map_err(|e| DbError::InvalidData(format!("invalid reply e tag: {e}")))?,
+                );
+            }
+            if msg.broadcast {
+                tags.push(
+                    Tag::parse(["broadcast", "1"])
+                        .map_err(|e| DbError::InvalidData(format!("invalid broadcast tag: {e}")))?,
+                );
+            }
+            (
+                Some(ImportedThreadMeta {
+                    parent_event_id: Some(parent.event_id.to_vec()),
+                    parent_event_created_at: Some(parent.created_at),
+                    root_event_id: Some(effective_root_id.to_vec()),
+                    root_event_created_at: Some(effective_root_ts),
+                    depth,
+                    broadcast: msg.broadcast,
+                }),
+                Some(effective_root_id),
+                Some(effective_root_ts),
+                depth,
+            )
+        } else {
+            (None, None, None, 0)
+        };
+
+    tags.extend(imeta_tags);
+    if estimate_tags_bytes(&tags) > buzz_import::wire::MAX_EVENT_TAG_BYTES {
+        return Err(DbError::InvalidData(
+            "event tags exceed maximum serialized byte budget".into(),
+        ));
+    }
+
+    Ok((
+        effective_secs,
+        created_dt,
+        final_content,
+        tags,
+        thread_meta,
+        mapped_root_id,
+        mapped_root_ts,
+        mapped_depth,
+    ))
+}
+
+/// Compute the deterministic event IDs of any top-level messages in `messages`
+/// that are referenced as a parent by another message in the same batch.
+///
+/// Called before signing so `Db::lookup_tombstoned_event_ids` can flag any
+/// previously soft-deleted root in the same batch, letting its same-batch
+/// children degrade cleanly to roots instead of rolling back on every retry.
+pub fn compute_in_batch_root_ids(
+    relay_keys: &Keys,
+    session: &ChannelImportSession,
+    messages: &[ImportMessage],
+    policy: &SigningPolicy,
+) -> buzz_db::Result<Vec<[u8; 32]>> {
+    let referenced: HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| m.parent_source_message_id.as_deref())
+        .collect();
+    if referenced.is_empty() {
+        return Ok(Vec::new());
+    }
+    let channel_id_str = session.channel_id.to_string();
+    let channel_disc = source_channel_discriminator(session);
+    let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
+    let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
+    let mut dummy_media = BTreeSet::new();
+    let mut root_ids = Vec::new();
+    for msg in messages {
+        if msg.parent_source_message_id.is_some()
+            || !referenced.contains(msg.source_message_id.as_str())
+        {
+            continue;
+        }
+        let (effective_secs, _, final_content, tags, _, _, _, _) = materialize_message_parts(
+            session,
+            &channel_id_str,
+            &channel_disc,
+            msg,
+            None,
+            policy,
+            max_future_secs,
+            &mut dummy_media,
+        )?;
+        let id = build_unsigned_event_id(
+            relay_keys,
+            kind,
+            Timestamp::from(effective_secs as u64),
+            tags,
+            final_content,
+        )?;
+        root_ids.push(id);
+    }
+    Ok(root_ids)
+}
+
 /// Convert one validated batch of [`ImportMessage`]s into a relay-signed
 /// [`PreparedImportBatch`] using `persisted_parents` from
-/// `channel_import_event_map` + `thread_metadata` plus an in-batch lookup for
-/// parents appearing earlier in the same batch.
+/// `channel_import_event_map` + `thread_metadata`, `tombstoned_event_ids` for
+/// previously soft-deleted deterministic in-batch roots, and an in-batch
+/// lookup for parents appearing earlier in the same batch.
 pub fn prepare_import_batch(
     relay_keys: &Keys,
     session: &ChannelImportSession,
     messages: &[ImportMessage],
     persisted_parents: &HashMap<String, MappedImportEvent>,
+    tombstoned_event_ids: &HashSet<[u8; 32]>,
     policy: &SigningPolicy,
 ) -> buzz_db::Result<PreparedImportBatch> {
     let channel_id_str = session.channel_id.to_string();
+    let channel_disc = source_channel_discriminator(session);
     let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
     let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
 
@@ -184,12 +476,6 @@ pub fn prepare_import_batch(
     let mut media_publications: BTreeSet<String> = BTreeSet::new();
 
     for msg in messages {
-        if msg.author.trusted_actor_pubkey.is_some() && !policy.allow_trusted_actor_attribution {
-            return Err(DbError::AccessDenied(
-                "trusted_actor_pubkey requires an allowlisted import operator key".into(),
-            ));
-        }
-
         let parent_ref = if let Some(ref parent_src_id) = msg.parent_source_message_id {
             let mapped = in_batch_parents
                 .get(parent_src_id)
@@ -199,9 +485,9 @@ pub fn prepare_import_batch(
                         "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
                     ))
                 })?;
-            // If an earlier batch's root/parent was deleted while the import was
-            // running, degrade this orphaned reply to a channel root so the
-            // session advances cleanly instead of stalling forever on the tombstone.
+            // If a cross-batch or in-batch parent was soft-deleted, degrade
+            // this orphaned reply to a channel root so the session advances
+            // cleanly instead of stalling forever on the tombstone.
             if mapped.is_live {
                 Some(mapped.clone())
             } else {
@@ -211,168 +497,31 @@ pub fn prepare_import_batch(
             None
         };
 
-        // Clamp reply created_at to >= parent created_at so thread timeline
-        // ordering remains monotonic, then enforce the future-skew upper bound.
-        let effective_secs = match &parent_ref {
-            Some(parent) => msg.created_at.max(parent.created_at.timestamp()),
-            None => msg.created_at,
-        };
-        if effective_secs > max_future_secs {
-            return Err(DbError::InvalidData(
-                "message created_at is too far in the future".into(),
-            ));
-        }
-        let created_dt = DateTime::from_timestamp(effective_secs, 0)
-            .ok_or(DbError::InvalidTimestamp(effective_secs))?;
-
-        let mut body_sections: Vec<String> = Vec::new();
-        let trimmed = msg.content.trim();
-        let has_trusted_actor = msg.author.trusted_actor_pubkey.is_some();
-
-        if has_trusted_actor {
-            if !trimmed.is_empty() {
-                body_sections.push(trimmed.to_string());
-            }
-        } else if msg.is_synthetic_stub {
-            if !msg.attachments.is_empty() || !msg.reactions.is_empty() {
-                return Err(DbError::InvalidData(
-                    "synthetic stub messages must not carry attachments or reactions".into(),
-                ));
-            }
-            // Always ignore client-supplied text so a channel owner/admin cannot
-            // use `is_synthetic_stub` to mint arbitrary unattributed relay messages.
-            body_sections.push(SYNTHETIC_STUB_CONTENT.to_string());
-        } else if trimmed.is_empty() {
-            body_sections.push(format!("**{}**", msg.author.display_name.trim()));
-        } else {
-            body_sections.push(format!(
-                "**{}**: {}",
-                msg.author.display_name.trim(),
-                trimmed
-            ));
-        }
-
-        let mut imeta_tags: Vec<Tag> = Vec::new();
-        for att in &msg.attachments {
-            if let Some(ref url) = att.url {
-                let hash = validate_canonical_attachment_url(att, url, &policy.media_base_url)?;
-                if policy.enforce_media_authorization
-                    && !policy.authorized_media_hashes.contains(&hash)
-                {
-                    return Err(DbError::AccessDenied(
-                        "attachment is not accessible to the authenticated importer".into(),
-                    ));
-                }
-                media_publications.insert(hash.clone());
-                imeta_tags.push(build_imeta_tag(att, url, &hash)?);
-                body_sections.push(format!("[{}]({})", att.name.trim(), url));
-            }
-        }
-        body_sections.extend(format_metadata_only_attachments(&msg.attachments));
-        if let Some(rx_line) = format_reactions(&msg.reactions) {
-            body_sections.push(rx_line);
-        }
-        let final_content = body_sections.join("\n\n");
-        if final_content.chars().count() > buzz_import::wire::MAX_CONTENT_CHARS
-            || final_content.len() > buzz_import::wire::MAX_COMPOSED_CONTENT_BYTES
-        {
-            return Err(DbError::InvalidData(
-                "composed event content exceeds maximum ingest limit".into(),
-            ));
-        }
-
-        let mut tags: Vec<Tag> = Vec::with_capacity(8 + imeta_tags.len());
-        tags.push(
-            Tag::parse(["h", channel_id_str.as_str()])
-                .map_err(|e| DbError::InvalidData(format!("invalid h tag: {e}")))?,
-        );
-        if let Some(ms) = msg.created_at_ms {
-            tags.push(
-                Tag::parse(["ms", &ms.to_string()])
-                    .map_err(|e| DbError::InvalidData(format!("invalid ms tag: {e}")))?,
-            );
-        }
-        if let Some(ref actor_pk) = msg.author.trusted_actor_pubkey {
-            tags.push(
-                Tag::parse(["actor", actor_pk.as_str()])
-                    .map_err(|e| DbError::InvalidData(format!("invalid actor tag: {e}")))?,
-            );
-        }
-        tags.push(
-            Tag::parse(["buzz:import-source", session.source_namespace.as_str()])
-                .map_err(|e| DbError::InvalidData(format!("invalid import-source tag: {e}")))?,
-        );
-        tags.push(
-            Tag::parse(["buzz:import-id", msg.source_message_id.as_str()])
-                .map_err(|e| DbError::InvalidData(format!("invalid import-id tag: {e}")))?,
-        );
-        tags.push(
-            Tag::parse(["buzz:import-author", msg.author.source_id.as_str()])
-                .map_err(|e| DbError::InvalidData(format!("invalid import-author tag: {e}")))?,
-        );
-
-        let (thread_meta, mapped_root_id, mapped_root_ts, mapped_depth) =
-            if let Some(ref parent) = parent_ref {
-                let effective_root_id = parent.root_event_id.unwrap_or(parent.event_id);
-                let effective_root_ts = parent.root_created_at.unwrap_or(parent.created_at);
-                let depth = parent.depth.saturating_add(1);
-                if depth > MAX_IMPORT_THREAD_DEPTH {
-                    return Err(DbError::InvalidData("thread depth limit exceeded".into()));
-                }
-                let root_hex = hex::encode(effective_root_id);
-                tags.push(
-                    Tag::parse(["e", root_hex.as_str(), "", "root"])
-                        .map_err(|e| DbError::InvalidData(format!("invalid root e tag: {e}")))?,
-                );
-                if effective_root_id != parent.event_id {
-                    let parent_hex = hex::encode(parent.event_id);
-                    tags.push(
-                        Tag::parse(["e", parent_hex.as_str(), "", "reply"]).map_err(|e| {
-                            DbError::InvalidData(format!("invalid reply e tag: {e}"))
-                        })?,
-                    );
-                }
-                if msg.broadcast {
-                    tags.push(Tag::parse(["broadcast", "1"]).map_err(|e| {
-                        DbError::InvalidData(format!("invalid broadcast tag: {e}"))
-                    })?);
-                }
-                (
-                    Some(ImportedThreadMeta {
-                        parent_event_id: Some(parent.event_id.to_vec()),
-                        parent_event_created_at: Some(parent.created_at),
-                        root_event_id: Some(effective_root_id.to_vec()),
-                        root_event_created_at: Some(effective_root_ts),
-                        depth,
-                        broadcast: msg.broadcast,
-                    }),
-                    Some(effective_root_id),
-                    Some(effective_root_ts),
-                    depth,
-                )
-            } else {
-                (None, None, None, 0)
-            };
-
-        tags.extend(imeta_tags);
+        let (
+            effective_secs,
+            created_dt,
+            final_content,
+            tags,
+            thread_meta,
+            mapped_root_id,
+            mapped_root_ts,
+            mapped_depth,
+        ) = materialize_message_parts(
+            session,
+            &channel_id_str,
+            &channel_disc,
+            msg,
+            parent_ref.as_ref(),
+            policy,
+            max_future_secs,
+            &mut media_publications,
+        )?;
 
         let ts = Timestamp::from(effective_secs as u64);
         let event = sign_deterministic_event(relay_keys, kind, ts, tags, final_content)?;
-
-        // Defense-in-depth: verify every local media hash visible to Buzz's
-        // publication/reference scanner was authorized for this importer.
-        let event_pub_hashes = buzz_core::media::publication_hashes(&event, &policy.media_base_url);
-        for hash in event_pub_hashes {
-            if policy.enforce_media_authorization && !policy.authorized_media_hashes.contains(&hash)
-            {
-                return Err(DbError::AccessDenied(
-                    "attachment is not accessible to the authenticated importer".into(),
-                ));
-            }
-            media_publications.insert(hash);
-        }
-
         let event_id: [u8; 32] = *event.id.as_bytes();
+        let is_live = !tombstoned_event_ids.contains(&event_id);
+
         in_batch_parents.insert(
             msg.source_message_id.clone(),
             MappedImportEvent {
@@ -381,7 +530,7 @@ pub fn prepare_import_batch(
                 root_event_id: mapped_root_id,
                 root_created_at: mapped_root_ts,
                 depth: mapped_depth,
-                is_live: true,
+                is_live,
             },
         );
         prepared.push(PreparedImportItem {
@@ -468,8 +617,15 @@ mod tests {
         };
         let mut policy = base_policy("https://relay.example.org/media", &[]);
         policy.allow_trusted_actor_attribution = false;
-        let err = prepare_import_batch(&keys, &session, &[msg], &HashMap::new(), &policy)
-            .expect_err("non-operator must not forge actor tag");
+        let err = prepare_import_batch(
+            &keys,
+            &session,
+            &[msg],
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect_err("non-operator must not forge actor tag");
         assert!(matches!(err, DbError::AccessDenied(_)));
     }
 
@@ -495,7 +651,8 @@ mod tests {
                 display_name: "Alice".to_string(),
                 trusted_actor_pubkey: Some("b".repeat(64)),
             },
-            content: "Thread root".to_string(),
+            // A plain link to a relay media URL in message text must NOT stall enforce mode.
+            content: format!("Thread root linking {media_base}/{}.png", "e".repeat(64)),
             parent_source_message_id: None,
             broadcast: false,
             attachments: vec![ImportAttachment {
@@ -549,6 +706,7 @@ mod tests {
             &session,
             &[root, reply1, reply2],
             &HashMap::new(),
+            &HashSet::new(),
             &policy,
         )
         .expect("prepare batch");
@@ -602,8 +760,15 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(&keys, &session, &[unauth_msg], &HashMap::new(), &policy)
-            .expect_err("unauthorized local media blob must be rejected");
+        let err = prepare_import_batch(
+            &keys,
+            &session,
+            &[unauth_msg],
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect_err("unauthorized local media blob must be rejected");
         assert!(matches!(err, DbError::AccessDenied(_)));
 
         // Far-future message timestamp must be rejected.
@@ -623,15 +788,25 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(&keys, &session, &[future_msg], &HashMap::new(), &policy)
-            .expect_err("far-future message must be rejected");
+        let err = prepare_import_batch(
+            &keys,
+            &session,
+            &[future_msg],
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect_err("far-future message must be rejected");
         assert!(matches!(err, DbError::InvalidData(_)));
     }
 
     #[test]
-    fn synthetic_stub_cannot_forge_text_composed_content_is_bounded_and_deleted_parent_degrades() {
+    fn synthetic_stub_tombstoned_in_batch_root_and_source_channel_discrimination() {
         let keys = Keys::generate();
-        let session = sample_session();
+        let session_a = sample_session();
+        let mut session_b = session_a.clone();
+        session_b.source_channel_id = "C02".to_string();
+
         let mut policy = base_policy("https://relay.example.org/media", &[]);
         policy.allow_trusted_actor_attribution = false;
 
@@ -653,54 +828,50 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: true,
         };
-        let batch = prepare_import_batch(&keys, &session, &[forged_stub], &HashMap::new(), &policy)
-            .expect("stub prepares");
-        assert_eq!(batch.items[0].event.content, SYNTHETIC_STUB_CONTENT);
+        let batch_a = prepare_import_batch(
+            &keys,
+            &session_a,
+            std::slice::from_ref(&forged_stub),
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect("stub prepares");
+        assert_eq!(batch_a.items[0].event.content, SYNTHETIC_STUB_CONTENT);
 
-        // Composed content exceeding MAX_CONTENT_CHARS must be rejected even if
-        // raw `msg.content` was within limits before adding author/attachment text.
-        let oversized_composed = ImportMessage {
-            source_message_id: "big-1".into(),
-            created_at: 1_700_000_101,
+        // Two distinct source channels importing an identical message into the
+        // same Buzz channel must produce distinct event IDs.
+        let batch_b = prepare_import_batch(
+            &keys,
+            &session_b,
+            &[forged_stub],
+            &HashMap::new(),
+            &HashSet::new(),
+            &policy,
+        )
+        .expect("session b prepares");
+        assert_ne!(batch_a.items[0].event.id, batch_b.items[0].event.id);
+
+        // Same-batch root whose deterministic ID is tombstoned degrades its
+        // same-batch child reply cleanly to a top-level root.
+        let root = ImportMessage {
+            source_message_id: "r1".into(),
+            created_at: 1_700_000_100,
             created_at_ms: None,
             author: ImportAuthor {
                 source_id: "U1".into(),
                 display_name: "Alice".into(),
                 trusted_actor_pubkey: None,
             },
-            content: "a".repeat(buzz_import::wire::MAX_CONTENT_CHARS),
+            content: "Previously deleted root".into(),
             parent_source_message_id: None,
             broadcast: false,
             attachments: Vec::new(),
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(
-            &keys,
-            &session,
-            &[oversized_composed],
-            &HashMap::new(),
-            &policy,
-        )
-        .expect_err("composed content exceeding ingest limit must fail");
-        assert!(matches!(err, DbError::InvalidData(_)));
-
-        // Persisted parent deleted between batches (`is_live = false`) degrades
-        // the reply cleanly to a channel root instead of failing the batch.
-        let mut persisted = HashMap::new();
-        persisted.insert(
-            "deleted-root".to_string(),
-            MappedImportEvent {
-                event_id: [9u8; 32],
-                created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
-                root_event_id: None,
-                root_created_at: None,
-                depth: 0,
-                is_live: false,
-            },
-        );
-        let orphan_reply = ImportMessage {
-            source_message_id: "reply-after-delete".into(),
+        let child = ImportMessage {
+            source_message_id: "c1".into(),
             created_at: 1_700_000_200,
             created_at_ms: None,
             author: ImportAuthor {
@@ -708,17 +879,30 @@ mod tests {
                 display_name: "Bob".into(),
                 trusted_actor_pubkey: None,
             },
-            content: "Still importable".into(),
-            parent_source_message_id: Some("deleted-root".into()),
+            content: "Child of tombstoned root".into(),
+            parent_source_message_id: Some("r1".into()),
             broadcast: true,
             attachments: Vec::new(),
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let degraded = prepare_import_batch(&keys, &session, &[orphan_reply], &persisted, &policy)
-            .expect("reply to deleted parent must degrade to root");
-        assert!(degraded.items[0].thread_meta.is_none());
-        assert!(!degraded.items[0].event.tags.iter().any(|t| t
+        let root_ids =
+            compute_in_batch_root_ids(&keys, &session_a, &[root.clone(), child.clone()], &policy)
+                .expect("compute root ids");
+        assert_eq!(root_ids.len(), 1);
+        let tombstones: HashSet<[u8; 32]> = root_ids.into_iter().collect();
+
+        let degraded = prepare_import_batch(
+            &keys,
+            &session_a,
+            &[root, child],
+            &HashMap::new(),
+            &tombstones,
+            &policy,
+        )
+        .expect("child of tombstoned in-batch root degrades cleanly");
+        assert!(degraded.items[1].thread_meta.is_none());
+        assert!(!degraded.items[1].event.tags.iter().any(|t| t
             .as_slice()
             .first()
             .map(String::as_str)

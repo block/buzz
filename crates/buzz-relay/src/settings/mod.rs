@@ -1143,32 +1143,6 @@ pub static CHANNEL_IMPORT_ENABLED: Startup<bool> = startup(
     Parse::Lenient(false, exactly_true),
     "Enable the opt-in /buzz/v1/imports historical channel import API (requires BUZZ_V1_ENABLED=true; exactly true).",
 );
-pub static CHANNEL_IMPORT_OPERATOR_PUBKEYS: Startup<Vec<String>> = startup(
-    "BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS",
-    CHANNEL_IMPORT,
-    Parse::Custom(|raw| {
-        let Ok(raw) = raw else {
-            return Ok(Vec::new());
-        };
-        let mut pubkeys = Vec::new();
-        for entry in raw.split(',') {
-            let entry = entry.trim().to_lowercase();
-            if entry.is_empty() {
-                continue;
-            }
-            if entry.len() != 64 || !entry.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(format!(
-                    "BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS entry is not a valid 64-char hex pubkey: {entry:?}"
-                ));
-            }
-            if !pubkeys.contains(&entry) {
-                pubkeys.push(entry);
-            }
-        }
-        Ok(pubkeys)
-    }),
-    "Optional comma-separated 64-char hex pubkeys authorized to push channel imports and supply verified actor attribution.",
-);
 
 // ── Buzz v1 ────────────────────────────────────────────────────────────────
 
@@ -1923,7 +1897,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &WEB_DIR,
     &KLIPY_API_KEY,
     &CHANNEL_IMPORT_ENABLED,
-    &CHANNEL_IMPORT_OPERATOR_PUBKEYS,
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
     &V1_READ_STATE_SIGNAL_ENABLED,

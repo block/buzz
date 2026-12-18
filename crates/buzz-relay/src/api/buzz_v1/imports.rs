@@ -1,7 +1,8 @@
 //! Source-agnostic historical channel import session endpoints under `/buzz/v1/imports`.
 //!
 //! All endpoints require NIP-98 / NIP-FI authentication through [`super::auth::authorize`]
-//! and return `404` when `BUZZ_CHANNEL_IMPORT_ENABLED` is false.
+//! and return `404` when `BUZZ_CHANNEL_IMPORT_ENABLED` is false. Every job
+//! lookup and mutation is channel-scoped (`Scope::Channel`) for M3 sharding.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,11 +14,13 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use buzz_audit::{AuditAction, NewAuditEntry};
 use buzz_auth::DenialClass;
 use buzz_core::kind::KIND_STREAM_MESSAGE;
+use buzz_core::CommunityId;
 use buzz_db::channel_import::{
-    BatchCommitOutcome, ChannelImportAuth, ChannelImportSession, ImportSessionStatus,
-    StartImportSessionParams,
+    BatchCommitOutcome, BatchPreflightOutcome, ChannelImportAuth, ChannelImportSession,
+    ImportSessionStatus, StartImportSessionParams,
 };
 use buzz_db::{DbError, Scope};
 use buzz_import::{
@@ -28,12 +31,15 @@ use buzz_import::{
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::auth::{self, Error, Principal};
+use crate::api::admin::auth::{lookup_admin_principal, AdminRole, AdminSource};
 use crate::api::media_access::MediaReadMode;
 use crate::channel_import::{
-    current_unix_secs, extract_batch_attachment_hashes, prepare_import_batch, SigningPolicy,
+    compute_in_batch_root_ids, current_unix_secs, extract_batch_attachment_hashes,
+    prepare_import_batch, SigningPolicy,
 };
 use crate::handlers::auth::BanSource;
 use crate::handlers::ingest::{BanRefusal, IngestError};
@@ -42,6 +48,39 @@ use crate::state::AppState;
 /// Maximum distinct local media attachment references permitted per import batch
 /// (matching `handlers/media_access.rs`).
 const MAX_BATCH_MEDIA_REFERENCES: usize = 512;
+
+/// Relay-wide per-pod concurrency bound for batch commits so back-to-back
+/// imports across many channels cannot saturate the Aurora writer.
+static IMPORT_BATCH_PERMITS: Semaphore = Semaphore::const_new(2);
+
+/// Retry-After seconds returned with `429 Too Many Requests` when all per-pod
+/// import batch permits are currently occupied.
+const BATCH_BUSY_RETRY_AFTER_SECS: &str = "2";
+
+/// Retry-After seconds returned with `425 Too Early` when a floor check fails
+/// because the session warm-up barrier has not yet elapsed.
+const FLOOR_WARMUP_RETRY_AFTER_SECS: &str = "5";
+
+/// Boxed HTTP error response keeping `Result<_, RespErr>` small for clippy.
+pub(super) struct RespErr(Box<Response>);
+
+impl RespErr {
+    fn from_response(resp: Response) -> Self {
+        Self(Box::new(resp))
+    }
+}
+
+impl From<Error> for RespErr {
+    fn from(err: Error) -> Self {
+        Self(Box::new(err.into_response()))
+    }
+}
+
+impl IntoResponse for RespErr {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
 
 fn no_store_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     let mut response = (status, Json(payload)).into_response();
@@ -88,32 +127,12 @@ fn map_write_restriction_error(err: IngestError, has_token_owner: bool) -> Error
     }
 }
 
-fn invalid_data_code(message: &str) -> &'static str {
-    if message.contains("parent_source_message_id")
-        || message.contains("reply parent")
-        || message.contains("thread root")
-    {
-        "missing_parent"
-    } else if message.contains("already committed in this import session") {
-        "duplicate_source_id"
-    } else if message.contains("source_namespace") || message.contains("resume_job_id") {
-        "source_mismatch"
-    } else if message.contains("attachment") {
-        "invalid_attachment"
-    } else if message.contains("created_at") || message.contains("future") {
-        "invalid_timestamp"
-    } else if message.contains("depth") {
-        "thread_depth_exceeded"
-    } else {
-        "invalid_request"
-    }
-}
-
-fn map_db_error(err: DbError, has_token_owner: bool) -> Error {
-    match err {
+fn map_db_error(err: DbError, has_token_owner: bool) -> RespErr {
+    let resp = match err {
         DbError::ChannelImportDisconnected => Error::Admission(Box::new(
             crate::nip_fi_core::http_denial(DenialClass::AuthorizationDenied),
-        )),
+        ))
+        .into_response(),
         DbError::ChannelImportRestricted { banned, own_banned } if banned && has_token_owner => {
             crate::handlers::ingest::reject_with_transport("http", "auth");
             if !own_banned {
@@ -122,20 +141,38 @@ fn map_db_error(err: DbError, has_token_owner: bool) -> Error {
             Error::Admission(Box::new(crate::nip_fi_core::http_denial(
                 DenialClass::AuthorizationDenied,
             )))
+            .into_response()
         }
-        DbError::ChannelImportRestricted { .. } => Error::new(StatusCode::FORBIDDEN, "forbidden"),
+        DbError::ChannelImportRestricted { .. } => {
+            Error::new(StatusCode::FORBIDDEN, "forbidden").into_response()
+        }
         DbError::NotFound(_) | DbError::ChannelNotFound(_) => {
-            Error::new(StatusCode::NOT_FOUND, "not_found")
+            Error::new(StatusCode::NOT_FOUND, "not_found").into_response()
         }
-        DbError::AccessDenied(_) => Error::new(StatusCode::FORBIDDEN, "forbidden"),
-        DbError::Conflict(_) => Error::new(StatusCode::CONFLICT, "active_session_exists"),
-        DbError::InvalidData(ref msg) => {
-            Error::new(StatusCode::BAD_REQUEST, invalid_data_code(msg))
+        DbError::AccessDenied(_) => Error::new(StatusCode::FORBIDDEN, "forbidden").into_response(),
+        DbError::Conflict(_) | DbError::ChannelImportConflict(_) => {
+            Error::new(StatusCode::CONFLICT, "conflict").into_response()
         }
-        DbError::InvalidTimestamp(_) => Error::new(StatusCode::BAD_REQUEST, "invalid_timestamp"),
-        DbError::CreatedAtFloorRejected => Error::new(StatusCode::TOO_EARLY, "warming_up"),
-        _ => Error::unavailable(),
-    }
+        DbError::InvalidData(_) => {
+            Error::new(StatusCode::BAD_REQUEST, "invalid_request").into_response()
+        }
+        DbError::InvalidTimestamp(_) => {
+            Error::new(StatusCode::BAD_REQUEST, "invalid_timestamp").into_response()
+        }
+        DbError::CreatedAtFloorRejected => {
+            let mut resp = no_store_json(
+                StatusCode::TOO_EARLY,
+                &json!({ "error": { "code": "warming_up" } }),
+            );
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                header::HeaderValue::from_static(FLOOR_WARMUP_RETRY_AFTER_SECS),
+            );
+            resp
+        }
+        _ => Error::unavailable().into_response(),
+    };
+    RespErr::from_response(resp)
 }
 
 fn session_to_response(session: ChannelImportSession) -> ImportSessionResponse {
@@ -169,11 +206,31 @@ fn session_to_response(session: ChannelImportSession) -> ImportSessionResponse {
     }
 }
 
-fn build_import_auth<'a>(
+fn admin_source_label(source: AdminSource) -> &'static str {
+    match source {
+        AdminSource::Config => "config",
+        AdminSource::OwnerFallback => "owner_fallback",
+        AdminSource::Db => "db",
+    }
+}
+
+/// Resolve whether the authenticated principal holds the relay's Operator role
+/// (`RELAY_OPERATOR_PUBKEYS`, owner fallback, or `relay_operators` DB table).
+async fn resolve_operator_source(
+    state: &AppState,
+    actor_bytes: [u8; 32],
+) -> Result<Option<AdminSource>, Error> {
+    let principal = lookup_admin_principal(state, actor_bytes)
+        .await
+        .map_err(|_| Error::unavailable())?;
+    Ok(principal.and_then(|p| (p.role == AdminRole::Operator).then_some(p.source)))
+}
+
+async fn build_import_auth<'a>(
     state: &AppState,
     principal: &'a Principal,
     actor_bytes: &'a [u8; 32],
-) -> Result<ChannelImportAuth<'a>, Error> {
+) -> Result<(ChannelImportAuth<'a>, Option<AdminSource>), Error> {
     let fallback_owner = principal.token_owner.as_ref().map(|t| t.key.to_bytes());
     let nip_fi = match principal.deferred_nip_fi.as_ref() {
         Some(nf) => Some(
@@ -182,15 +239,67 @@ fn build_import_auth<'a>(
         ),
         None => None,
     };
-    let actor_hex = principal.actor.to_hex();
-    let allow_operator_override = state.config.channel_import.is_operator(&actor_hex);
+    let operator_source = resolve_operator_source(state, *actor_bytes).await?;
     let nip_fi_modes = crate::handlers::scheduled_send::deferred_disconnect_modes(state);
-    Ok(ChannelImportAuth {
-        requester_pubkey: actor_bytes,
-        allow_operator_override,
-        nip_fi,
-        nip_fi_modes,
-    })
+    Ok((
+        ChannelImportAuth {
+            requester_pubkey: actor_bytes,
+            allow_operator_override: operator_source.is_some(),
+            nip_fi,
+            nip_fi_modes,
+        },
+        operator_source,
+    ))
+}
+
+/// Emit a tamper-evident audit log entry whenever a relay Operator exercises
+/// operator privileges on a channel import (especially when minting `actor` tags).
+#[allow(clippy::too_many_arguments)]
+async fn record_operator_import_audit(
+    state: &AppState,
+    community_id: CommunityId,
+    actor_bytes: &[u8; 32],
+    operator_source: Option<AdminSource>,
+    operation: &'static str,
+    job_id: Uuid,
+    channel_id: Uuid,
+    detail_extra: serde_json::Value,
+) {
+    let Some(source) = operator_source else {
+        return;
+    };
+    let source_label = admin_source_label(source);
+    let detail = json!({
+        "operation": operation,
+        "operator_source": source_label,
+        "channel_id": channel_id.to_string(),
+        "job_id": job_id.to_string(),
+        "extra": detail_extra,
+    });
+    if let Some(audit_tx) = &state.audit_tx {
+        if let Err(err) = audit_tx
+            .send(NewAuditEntry {
+                community_id,
+                action: AuditAction::ChannelImport,
+                actor_pubkey: Some(actor_bytes.to_vec()),
+                object_id: Some(job_id.to_string()),
+                detail,
+            })
+            .await
+        {
+            tracing::error!("channel import audit channel closed — entry lost: {err}");
+            metrics::counter!("buzz_audit_send_errors_total").increment(1);
+        }
+    } else {
+        tracing::info!(
+            community_id = %community_id.as_uuid(),
+            channel_id = %channel_id,
+            job_id = %job_id,
+            operation,
+            operator_source = source_label,
+            "operator channel import action"
+        );
+    }
 }
 
 /// Authorize every local Blossom media attachment referenced by `messages`
@@ -203,7 +312,7 @@ async fn authorize_batch_media(
     actor_bytes: &[u8; 32],
     media_base_url: &str,
     messages: &[ImportMessage],
-) -> Result<HashSet<String>, Error> {
+) -> Result<HashSet<String>, RespErr> {
     let has_token_owner = principal.token_owner.is_some();
     let hashes = extract_batch_attachment_hashes(messages, media_base_url)
         .map_err(|err| map_db_error(err, has_token_owner))?;
@@ -219,7 +328,7 @@ async fn authorize_batch_media(
         )
         .increment(1);
         if mode == MediaReadMode::Enforce {
-            return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_attachment"));
+            return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_attachment").into());
         }
         return Ok(hashes.into_iter().collect());
     }
@@ -297,13 +406,42 @@ async fn authorize_batch_media(
             }
             Err((_, error)) => {
                 if mode == MediaReadMode::Enforce {
-                    return Err(error);
+                    return Err(error.into());
                 }
                 authorized.insert(hash);
             }
         }
     }
     Ok(authorized)
+}
+
+fn warming_up_response(warm_until: chrono::DateTime<Utc>, retry_after_secs: u64) -> Response {
+    let mut resp = no_store_json(
+        StatusCode::TOO_EARLY,
+        &json!({
+            "error": {
+                "code": "warming_up",
+                "warm_until": warm_until.timestamp(),
+                "retry_after_secs": retry_after_secs,
+            }
+        }),
+    );
+    if let Ok(val) = header::HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
+fn sequence_conflict_response(expected_seq: i64) -> Response {
+    no_store_json(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "sequence_conflict",
+                "expected_seq": expected_seq,
+            }
+        }),
+    )
 }
 
 /// `POST /buzz/v1/imports/jobs`
@@ -317,13 +455,10 @@ pub(super) async fn start_or_resume_job(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     body: Bytes,
-) -> Result<Response, Error> {
+) -> Result<Response, RespErr> {
     require_import_enabled(&state)?;
     if body.len() > buzz_import::wire::MAX_START_REQUEST_BYTES {
-        return Err(Error::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-        ));
+        return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").into());
     }
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
     let has_token_owner = principal.token_owner.is_some();
@@ -342,25 +477,46 @@ pub(super) async fn start_or_resume_job(
 
     let community = principal.tenant.community();
     let actor_bytes = principal.actor.to_bytes();
-    let import_auth = build_import_auth(&state, &principal, &actor_bytes)?;
+    let (import_auth, operator_source) =
+        build_import_auth(&state, &principal, &actor_bytes).await?;
 
     let session = state
         .db
         .start_or_resume_channel_import_session(
-            Scope::Community(community),
+            Scope::Channel(community, req.channel_id),
             &import_auth,
             StartImportSessionParams {
                 channel_id: req.channel_id,
                 resume_job_id: req.resume_job_id,
-                source_namespace: req.source_namespace.trim().to_string(),
-                source_channel_id: req.source_channel_id.trim().to_string(),
-                source_channel_name: req.source_channel_name.trim().to_string(),
+                source_namespace: req.source_namespace,
+                source_channel_id: req.source_channel_id,
+                source_channel_name: req.source_channel_name,
                 total_messages: req.total_messages,
                 require_private_target: req.require_private_target,
             },
         )
         .await
         .map_err(|err| map_db_error(err, has_token_owner))?;
+
+    record_operator_import_audit(
+        &state,
+        community,
+        &actor_bytes,
+        operator_source,
+        if req.resume_job_id.is_some() {
+            "resume_session"
+        } else {
+            "start_session"
+        },
+        session.id,
+        session.channel_id,
+        json!({
+            "source_namespace": session.source_namespace,
+            "require_private_target": session.require_private_target,
+            "total_messages": session.total_messages,
+        }),
+    )
+    .await;
 
     let response_payload = session_to_response(session);
     let mut response = no_store_json(StatusCode::ACCEPTED, &response_payload);
@@ -374,25 +530,32 @@ pub(super) async fn start_or_resume_job(
     Ok(response)
 }
 
-/// `GET /buzz/v1/imports/jobs`
+/// `GET /buzz/v1/imports/channels/{channel_id}/jobs`
 ///
-/// List recent channel import sessions visible to the authenticated principal.
+/// List recent channel import sessions for one channel visible to the
+/// authenticated principal (or relay operator).
 pub(super) async fn list_jobs(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
+    Path(channel_id): Path<Uuid>,
 ) -> Result<Response, Error> {
     require_import_enabled(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
     let actor_bytes = principal.actor.to_bytes();
+    let is_operator = resolve_operator_source(&state, actor_bytes)
+        .await?
+        .is_some();
 
-    // Fresh primary-DB visibility read (never cached membership) so a removed
-    // member cannot read private import metadata after removal.
     let sessions = state
         .db
-        .list_channel_import_sessions_for_reader(Scope::Community(community), &actor_bytes)
+        .list_channel_import_sessions_for_reader(
+            Scope::Channel(community, channel_id),
+            &actor_bytes,
+            is_operator,
+        )
         .await
         .map_err(|_| Error::unavailable())?
         .into_iter()
@@ -405,26 +568,33 @@ pub(super) async fn list_jobs(
     ))
 }
 
-/// `GET /buzz/v1/imports/jobs/{id}`
+/// `GET /buzz/v1/imports/channels/{channel_id}/jobs/{id}`
 ///
 /// Fetch live progress and cursor state for one import session visible to the
-/// authenticated principal (`404` if missing or targeting an unreadable private
-/// channel).
+/// authenticated principal or relay operator (`404` if missing or unreadable).
 pub(super) async fn get_job(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
-    Path(job_id): Path<Uuid>,
+    Path((channel_id, job_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, Error> {
     require_import_enabled(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
     let community = principal.tenant.community();
     let actor_bytes = principal.actor.to_bytes();
+    let is_operator = resolve_operator_source(&state, actor_bytes)
+        .await?
+        .is_some();
 
     let session = state
         .db
-        .get_channel_import_session_for_reader(Scope::Community(community), job_id, &actor_bytes)
+        .get_channel_import_session_for_reader(
+            Scope::Channel(community, channel_id),
+            job_id,
+            &actor_bytes,
+            is_operator,
+        )
         .await
         .map_err(|_| Error::unavailable())?
         .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
@@ -432,7 +602,7 @@ pub(super) async fn get_job(
     Ok(no_store_json(StatusCode::OK, &session_to_response(session)))
 }
 
-/// `POST /buzz/v1/imports/jobs/{id}/batches`
+/// `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/batches`
 ///
 /// Commit one sequential, bounded batch of canonical `ImportMessage` items
 /// atomically into Postgres, bypassing live WebSocket fan-out and push wakes.
@@ -441,15 +611,12 @@ pub(super) async fn commit_batch(
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
-    Path(job_id): Path<Uuid>,
+    Path((channel_id, job_id)): Path<(Uuid, Uuid)>,
     body: Bytes,
-) -> Result<Response, Error> {
+) -> Result<Response, RespErr> {
     require_import_enabled(&state)?;
     if body.len() > MAX_BATCH_BYTES {
-        return Err(Error::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-        ));
+        return Err(Error::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large").into());
     }
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
     let has_token_owner = principal.token_owner.is_some();
@@ -468,148 +635,259 @@ pub(super) async fn commit_batch(
     let digest = compute_batch_digest(&req).map_err(|_| Error::invalid())?;
 
     let community = principal.tenant.community();
+    let scope = Scope::Channel(community, channel_id);
     let actor_bytes = principal.actor.to_bytes();
-    let import_auth = build_import_auth(&state, &principal, &actor_bytes)?;
+    let (import_auth, operator_source) =
+        build_import_auth(&state, &principal, &actor_bytes).await?;
 
-    // Derive canonical tenant media base (`wss://` -> `https://<host>/media`)
-    // and authorize every referenced local Blossom blob against the
-    // authenticated importer before signing or persisting.
+    // Reject non-operator trusted_actor_pubkey early before any media or DB work.
+    let trusted_actor_count = req
+        .messages
+        .iter()
+        .filter(|m| m.author.trusted_actor_pubkey.is_some())
+        .count();
+    if trusted_actor_count > 0 && !import_auth.allow_operator_override {
+        return Err(Error::new(StatusCode::FORBIDDEN, "forbidden").into());
+    }
+
+    // Acquire one per-pod batch permit so concurrent imports cannot saturate
+    // the writer pool; clients already honor 429 + Retry-After.
+    let Ok(_batch_permit) = IMPORT_BATCH_PERMITS.try_acquire() else {
+        let mut resp = no_store_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            &json!({ "error": { "code": "import_busy" } }),
+        );
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            header::HeaderValue::from_static(BATCH_BUSY_RETRY_AFTER_SECS),
+        );
+        return Ok(resp);
+    };
+
+    let parent_ids: Vec<String> = req
+        .messages
+        .iter()
+        .filter_map(|m| m.parent_source_message_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
     let media_base_url = crate::api::media::media_base_url_for_tenant(
         &state.config.relay_url,
         principal.tenant.host(),
     );
-    let authorized_media_hashes = authorize_batch_media(
-        &state,
-        &principal,
-        &actor_bytes,
-        &media_base_url,
-        &req.messages,
-    )
-    .await?;
 
-    // Collect distinct external parent IDs referenced by this batch so the DB
-    // loads only the needed rows from `channel_import_event_map`.
-    let mut parent_ids_set: HashSet<&str> = HashSet::new();
-    for msg in &req.messages {
-        if let Some(ref parent) = msg.parent_source_message_id {
-            parent_ids_set.insert(parent.as_str());
+    let mut authorized_media_hashes: Option<HashSet<String>> = None;
+
+    // Up to 2 attempts: attempt 2 only runs if a live parent delete raced
+    // between preflight and the locked commit transaction (`ParentStale`).
+    for attempt in 0..2 {
+        // Step 1: Run read-only authorization + session + duplicate-ack +
+        // parent preflight BEFORE any media I/O or Schnorr signing.
+        let (session, parent_map) = match state
+            .db
+            .preflight_channel_import_batch(
+                scope.clone(),
+                job_id,
+                &import_auth,
+                req.seq,
+                digest,
+                &parent_ids,
+            )
+            .await
+            .map_err(|err| map_db_error(err, has_token_owner))?
+        {
+            BatchPreflightOutcome::Ready {
+                session,
+                parent_map,
+            } => (session, parent_map),
+            BatchPreflightOutcome::DuplicateAck { session } => {
+                return Ok(no_store_json(
+                    StatusCode::OK,
+                    &CommitImportBatchResponse {
+                        session: session_to_response(session),
+                        newly_inserted: 0,
+                        duplicate: true,
+                    },
+                ));
+            }
+            BatchPreflightOutcome::WarmingUp {
+                warm_until,
+                retry_after_secs,
+            } => return Ok(warming_up_response(warm_until, retry_after_secs)),
+            BatchPreflightOutcome::SessionExpired => {
+                return Err(Error::new(StatusCode::GONE, "session_expired").into());
+            }
+            BatchPreflightOutcome::SequenceConflict { expected_seq } => {
+                return Ok(sequence_conflict_response(expected_seq));
+            }
+            BatchPreflightOutcome::SessionClosed { .. } => {
+                return Err(Error::new(StatusCode::CONFLICT, "session_closed").into());
+            }
+        };
+
+        // Step 2: Authorize referenced local Blossom media once (only after
+        // session/role/duplicate-ack checks have passed).
+        if authorized_media_hashes.is_none() {
+            let hashes = authorize_batch_media(
+                &state,
+                &principal,
+                &actor_bytes,
+                &media_base_url,
+                &req.messages,
+            )
+            .await?;
+            authorized_media_hashes = Some(hashes);
         }
-    }
-    let parent_ids: Vec<String> = parent_ids_set.into_iter().map(str::to_string).collect();
 
-    let policy = SigningPolicy {
-        allow_trusted_actor_attribution: import_auth.allow_operator_override,
-        media_base_url,
-        enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
-        authorized_media_hashes,
-        now_secs: current_unix_secs(),
-    };
-    let relay_keys = state.relay_keypair.clone();
-    let messages = req.messages;
+        let policy = SigningPolicy {
+            allow_trusted_actor_attribution: import_auth.allow_operator_override,
+            media_base_url: media_base_url.clone(),
+            enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
+            authorized_media_hashes: authorized_media_hashes.clone().unwrap_or_default(),
+            now_secs: current_unix_secs(),
+        };
 
-    let outcome = state
-        .db
-        .commit_channel_import_batch(
-            Scope::Community(community),
-            job_id,
-            &import_auth,
-            req.seq,
-            digest,
-            &parent_ids,
-            move |session, persisted_parents| {
-                prepare_import_batch(&relay_keys, session, &messages, persisted_parents, &policy)
-            },
-        )
+        // Step 3: Detect any previously soft-deleted deterministic in-batch
+        // roots BEFORE signing their same-batch children.
+        let root_ids =
+            compute_in_batch_root_ids(&state.relay_keypair, &session, &req.messages, &policy)
+                .map_err(|err| map_db_error(err, has_token_owner))?;
+        let tombstoned_ids = state
+            .db
+            .lookup_tombstoned_event_ids(scope.clone(), &root_ids)
+            .await
+            .map_err(|err| map_db_error(err, has_token_owner))?;
+
+        // Step 4: Perform all Schnorr signing on a blocking thread OUTSIDE any
+        // DB transaction or lock hold.
+        let relay_keys = state.relay_keypair.clone();
+        let messages_for_sign = req.messages.clone();
+        let session_for_sign = session.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_import_batch(
+                &relay_keys,
+                &session_for_sign,
+                &messages_for_sign,
+                &parent_map,
+                &tombstoned_ids,
+                &policy,
+            )
+        })
         .await
+        .map_err(|_| RespErr::from(Error::unavailable()))?
         .map_err(|err| map_db_error(err, has_token_owner))?;
 
-    match outcome {
-        BatchCommitOutcome::Committed {
-            session,
-            newly_inserted,
-        } => Ok(no_store_json(
-            StatusCode::OK,
-            &CommitImportBatchResponse {
-                session: session_to_response(session),
+        // Step 5: Commit pre-signed batch with set-based UNNEST writes.
+        let outcome = state
+            .db
+            .commit_channel_import_batch(
+                scope.clone(),
+                job_id,
+                &import_auth,
+                req.seq,
+                digest,
+                prepared,
+            )
+            .await
+            .map_err(|err| map_db_error(err, has_token_owner))?;
+
+        match outcome {
+            BatchCommitOutcome::Committed {
+                session,
                 newly_inserted,
-                duplicate: false,
-            },
-        )),
-        BatchCommitOutcome::DuplicateAck { session } => Ok(no_store_json(
-            StatusCode::OK,
-            &CommitImportBatchResponse {
-                session: session_to_response(session),
-                newly_inserted: 0,
-                duplicate: true,
-            },
-        )),
-        BatchCommitOutcome::WarmingUp {
-            warm_until,
-            retry_after_secs,
-        } => {
-            let mut resp = no_store_json(
-                StatusCode::TOO_EARLY,
-                &json!({
-                    "error": {
-                        "code": "warming_up",
-                        "warm_until": warm_until.timestamp(),
-                        "retry_after_secs": retry_after_secs,
-                    }
-                }),
-            );
-            if let Ok(val) = header::HeaderValue::from_str(&retry_after_secs.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            } => {
+                record_operator_import_audit(
+                    &state,
+                    community,
+                    &actor_bytes,
+                    operator_source,
+                    "commit_batch",
+                    job_id,
+                    channel_id,
+                    json!({
+                        "seq": req.seq,
+                        "newly_inserted": newly_inserted,
+                        "trusted_actor_count": trusted_actor_count,
+                    }),
+                )
+                .await;
+                return Ok(no_store_json(
+                    StatusCode::OK,
+                    &CommitImportBatchResponse {
+                        session: session_to_response(session),
+                        newly_inserted,
+                        duplicate: false,
+                    },
+                ));
             }
-            Ok(resp)
-        }
-        BatchCommitOutcome::SessionExpired => Err(Error::new(StatusCode::GONE, "session_expired")),
-        BatchCommitOutcome::SequenceConflict { expected_seq } => Ok(no_store_json(
-            StatusCode::CONFLICT,
-            &json!({
-                "error": {
-                    "code": "sequence_conflict",
-                    "expected_seq": expected_seq,
-                }
-            }),
-        )),
-        BatchCommitOutcome::SessionClosed { .. } => {
-            Err(Error::new(StatusCode::CONFLICT, "session_closed"))
+            BatchCommitOutcome::DuplicateAck { session } => {
+                return Ok(no_store_json(
+                    StatusCode::OK,
+                    &CommitImportBatchResponse {
+                        session: session_to_response(session),
+                        newly_inserted: 0,
+                        duplicate: true,
+                    },
+                ));
+            }
+            BatchCommitOutcome::WarmingUp {
+                warm_until,
+                retry_after_secs,
+            } => return Ok(warming_up_response(warm_until, retry_after_secs)),
+            BatchCommitOutcome::SessionExpired => {
+                return Err(Error::new(StatusCode::GONE, "session_expired").into());
+            }
+            BatchCommitOutcome::SequenceConflict { expected_seq } => {
+                return Ok(sequence_conflict_response(expected_seq));
+            }
+            BatchCommitOutcome::SessionClosed { .. } => {
+                return Err(Error::new(StatusCode::CONFLICT, "session_closed").into());
+            }
+            BatchCommitOutcome::ParentStale if attempt == 0 => continue,
+            BatchCommitOutcome::ParentStale => {
+                return Err(Error::new(StatusCode::CONFLICT, "parent_stale").into());
+            }
         }
     }
+
+    Err(Error::unavailable().into())
 }
 
-/// `POST /buzz/v1/imports/jobs/{id}/complete`
+/// `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/complete`
 pub(super) async fn complete_job(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
-    Path(job_id): Path<Uuid>,
-) -> Result<Response, Error> {
+    Path((channel_id, job_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, RespErr> {
     finish_job_with_status(
         state,
         slot,
         headers,
         uri,
+        channel_id,
         job_id,
         ImportSessionStatus::Completed,
     )
     .await
 }
 
-/// `POST /buzz/v1/imports/jobs/{id}/abort`
+/// `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/abort`
 pub(super) async fn abort_job(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
-    Path(job_id): Path<Uuid>,
-) -> Result<Response, Error> {
+    Path((channel_id, job_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, RespErr> {
     finish_job_with_status(
         state,
         slot,
         headers,
         uri,
+        channel_id,
         job_id,
         ImportSessionStatus::Aborted,
     )
@@ -621,9 +899,10 @@ async fn finish_job_with_status(
     slot: crate::access::AccessSlot,
     headers: HeaderMap,
     uri: axum::http::Uri,
+    channel_id: Uuid,
     job_id: Uuid,
     target_status: ImportSessionStatus,
-) -> Result<Response, Error> {
+) -> Result<Response, RespErr> {
     require_import_enabled(&state)?;
     let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", None).await?;
     let has_token_owner = principal.token_owner.is_some();
@@ -638,18 +917,37 @@ async fn finish_job_with_status(
 
     let community = principal.tenant.community();
     let actor_bytes = principal.actor.to_bytes();
-    let import_auth = build_import_auth(&state, &principal, &actor_bytes)?;
+    let (import_auth, operator_source) =
+        build_import_auth(&state, &principal, &actor_bytes).await?;
 
     let session = state
         .db
         .finish_channel_import_session(
-            Scope::Community(community),
+            Scope::Channel(community, channel_id),
             job_id,
             &import_auth,
             target_status,
         )
         .await
         .map_err(|err| map_db_error(err, has_token_owner))?;
+
+    record_operator_import_audit(
+        &state,
+        community,
+        &actor_bytes,
+        operator_source,
+        match target_status {
+            ImportSessionStatus::Completed => "complete_session",
+            _ => "abort_session",
+        },
+        job_id,
+        channel_id,
+        json!({
+            "status": session.status.as_str(),
+            "imported_messages": session.imported_messages,
+        }),
+    )
+    .await;
 
     Ok(no_store_json(StatusCode::OK, &session_to_response(session)))
 }
@@ -729,10 +1027,13 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            map_db_error(DbError::CreatedAtFloorRejected, false)
+            map_db_error(DbError::ChannelImportConflict("dup".into()), false)
                 .into_response()
                 .status(),
-            StatusCode::TOO_EARLY
+            StatusCode::CONFLICT
         );
+        let floor = map_db_error(DbError::CreatedAtFloorRejected, false).into_response();
+        assert_eq!(floor.status(), StatusCode::TOO_EARLY);
+        assert!(floor.headers().contains_key(header::RETRY_AFTER));
     }
 }

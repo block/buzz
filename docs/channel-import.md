@@ -18,9 +18,10 @@ ingest deliberately enforces:
 - single-event transactions rather than resumable, sequence-checked batches.
 
 All imported messages are stored as standard relay-signed NIP-29 `kind:9`
-events with NIP-10 thread tags and original historical `created_at` timestamps,
-so every client reads and searches imported history through ordinary Nostr
-`REQ` filters and full-text search.
+events with NIP-10 thread tags and original historical `created_at` timestamps
+(with `received_at = created_at` so activity rebuilds never surface old history
+as unread today), so every client reads and searches imported history through
+ordinary Nostr `REQ` filters and full-text search.
 
 ## Enabling & Configuration
 
@@ -29,86 +30,113 @@ Channel import is **disabled by default** (`404 Not Found` on all routes).
 | Env var | Default | Purpose |
 |---|---|---|
 | `BUZZ_CHANNEL_IMPORT_ENABLED` | `false` | Enables `/buzz/v1/imports/*` routes and NIP-11 `buzz-v1-channel-import` discovery (requires `BUZZ_V1_ENABLED=true`). |
-| `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS` | empty | Optional comma-separated 64-char hex pubkeys authorized to push imports across channels without holding per-channel `owner`/`admin` roles and permitted to supply verified `author.trusted_actor_pubkey` bindings. |
+
+Operator overrides and verified `author.trusted_actor_pubkey` attribution reuse
+the relay's existing Operator role (`RELAY_OPERATOR_PUBKEYS`, owner fallback,
+or `relay_operators` DB grants resolved via `api/admin/auth.rs`) and emit
+tamper-evident `AuditAction::ChannelImport` audit log entries.
 
 ## Rolling Deployment & Rollback
 
 Because historical imports write backdated `created_at` timestamps older than
 `CREATED_AT_FLOOR_SECS`, **every relay pod and deletion executor in the
-deployment must enforce the new replica-fence rules before the first import
-session runs**:
+deployment must enforce the new replica-fence probe pin table before the first
+import session runs**:
 
 1. **Phase 1 — Schema and reader rollout (`BUZZ_CHANNEL_IMPORT_ENABLED=false`):**
    Apply the `channel_import_jobs` / `channel_import_event_map` migration and
    roll out the updated `buzz-relay` and deletion-executor binaries across all
-   pods with `BUZZ_CHANNEL_IMPORT_ENABLED=false`. Old relay pods do not inspect
-   `channel_import_jobs` or enforce `MAX_ACCEPTED_PROOF_AGE` (60 s), so mixed
-   versions must never accept backdated writes.
+   pods with `BUZZ_CHANNEL_IMPORT_ENABLED=false`. Old relay pods do not collect
+   channel-import pins in `ReplicaFence`, so mixed versions must never accept
+   backdated writes.
 2. **Phase 2 — Enable writers:** Only after 100% of pods are running the new
    version, set `BUZZ_CHANNEL_IMPORT_ENABLED=true` where needed.
 3. **Rollback:** Set `BUZZ_CHANNEL_IMPORT_ENABLED=false` on all pods first, then
-   wait at least `IMPORT_SESSION_IDLE_SECS + IMPORT_PIN_EXPIRY_GRACE_SECS`
-   (375 s) — or until all active sessions finish plus
-   `IMPORT_POST_COMMIT_PIN_SECS` (75 s) — before rolling back relay binaries.
+   wait until all active sessions finish (or idle-expire after 300 s) plus
+   `IMPORT_PIN_RETENTION_SECS` (1800 s) before rolling back relay binaries.
 
-## Session Lifecycle
+## Endpoints & Session Lifecycle
+
+All job-level endpoints are channel-scoped (`/channels/{channel_id}/jobs/...`)
+to align with Buzz's channel-sharded storage model (`Scope::Channel`).
 
 1. **Create or select a target channel via Nostr.** New channels are created
    normally via signed NIP-29 `kind:9007` (for example `buzz channels create`).
-   Imports target an existing, active, unarchived `stream` channel UUID.
-2. **Start or resume a session:** `POST /buzz/v1/imports/jobs`
+   Imports target an existing, active, unarchived, non-TTL `stream` channel UUID.
+2. **Start or resume a session:** `POST /buzz/v1/imports/jobs` (16 KiB body limit)
    - Requires NIP-98 / NIP-FI authentication, active moderation standing (not
-     banned or timed out), and target-channel `owner`/`admin` role (or an
-     allowlisted operator pubkey).
+     banned or timed out), and target-channel `owner`/`admin` role (or a relay
+     Operator).
    - Enforces at most one active session per channel (reaping idle-expired
-     abandoned sessions automatically).
-   - Arms a 75-second replica warm-up barrier (`warm_until`) and returns
-     `202 Accepted` immediately with `retry_after_secs`, `last_batch_seq`, and
-     batch limits (`max_batch_messages = 500`, `max_batch_bytes = 2 MiB`).
-3. **Stream sequential batches:** `POST /buzz/v1/imports/jobs/{id}/batches`
+     abandoned sessions automatically) and at most 4 concurrently open sessions
+     per community (`409 Conflict` when exceeded).
+   - When `require_private_target: true` is set, the server requires the target
+     channel to be `private` on start, resume, and every batch commit, and
+     permanently refuses subsequent `private -> open` visibility updates on
+     that channel (`update_channel_on`), even after completion or abort. Note
+     that the relay does not inspect the external source archive itself:
+     clients are responsible for setting `require_private_target: true` for
+     private sources.
+   - Arms a 75-second post-commit replica warm-up barrier (`warm_until`) and
+     returns `202 Accepted` immediately with `retry_after_secs`,
+     `last_batch_seq`, and batch limits (`max_batch_messages = 100`,
+     `max_batch_bytes = 2 MiB`).
+3. **Inspect sessions:**
+   - `GET /buzz/v1/imports/channels/{channel_id}/jobs` — lists recent sessions
+     for `channel_id` visible to the caller (or relay Operator).
+   - `GET /buzz/v1/imports/channels/{channel_id}/jobs/{id}` — returns one
+     session's status and cursor (`404 Not Found` if missing or unreadable).
+4. **Stream sequential batches:** `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/batches` (2 MiB body limit)
+   - Enforces a per-pod concurrency semaphore (`429 Too Many Requests` with
+     `Retry-After` when busy) and runs authorization, session-state, and
+     idempotent duplicate-ack preflight before any media I/O or signing.
    - Before `warm_until` elapses, returns `425 Too Early` with `Retry-After`.
-   - Each batch carries a 1-based monotonic `seq` and up to 500 canonical
+   - Each batch carries a 1-based monotonic `seq` and up to 100 canonical
      `ImportMessage` items (`buzz-import` crate).
-   - Re-checks NIP-98/NIP-FI auth, serialized NIP-FI disconnect/grant locks,
-     moderation timeouts, active `stream` channel state, and `owner`/`admin`
-     role inside the batch write transaction.
-   - Resolves `parent_source_message_id` across batches using
-     `channel_import_event_map`, relay-signs deterministic `kind:9` events,
-     updates historical `thread_metadata.last_reply_at`, enqueues
-     `search_outbox`, advances `last_batch_seq`, and commits atomically.
+   - Relay-signs deterministic `kind:9` events off the DB lock (in
+     `spawn_blocking`), commits with set-based `UNNEST` writes, updates
+     historical `thread_metadata.last_reply_at`, enqueues `search_outbox`, and
+     advances `last_batch_seq` atomically.
    - Retrying `seq == last_batch_seq` with the identical payload returns
-     `200 OK` with `duplicate: true` without duplicating rows.
-   - If a session sits idle past `session_expires_at` (5 minutes), batch
-     commits return `410 Gone`; call `POST /buzz/v1/imports/jobs` with
-     `resume_job_id` to re-arm the 75-second warm-up and continue from
-     `last_batch_seq + 1`.
-4. **Complete or abort:** `POST /buzz/v1/imports/jobs/{id}/complete` or
-   `POST /buzz/v1/imports/jobs/{id}/abort`
-   - Transitions the session to a terminal state while holding a 75-second
-     post-commit writer pin (`writer_pinned_until`) so read replicas finish
-     replaying the final committed rows before resuming covered reads.
+     `200 OK` with `duplicate: true` without duplicating rows or re-checking
+     media storage.
+   - Status codes: `409 Conflict` (sequence conflict, duplicate source ID, or
+     closed session), `410 Gone` (idle expiry past 5 minutes — call `POST /jobs`
+     with `resume_job_id` to re-arm warm-up), `413 Payload Too Large` (body
+     limit exceeded), `425 Too Early` (warming up), `429 Too Many Requests`
+     (pod batch permits saturated).
+5. **Complete or abort:** `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/complete`
+   or `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/abort` (1 KiB body limit)
+   - Idempotent when already in the target terminal state; returns `409 Conflict`
+     when attempting to transition between different terminal states.
+   - `abort` allows the original requester, any current channel `owner`/`admin`,
+     or a relay Operator to clean up an open session even if the channel was
+     archived, deleted, or converted to a TTL channel.
 
 ## Trust Boundaries & Replica Safety
 
-- **Attribution:** Ordinary channel owners and admins cannot forge another
-  member's Buzz authorship. `author.trusted_actor_pubkey` (which produces a
-  relay-signed `["actor", pubkey]` tag) is rejected with `403 Forbidden` unless
-  the caller's pubkey is explicitly listed in
-  `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS`. Otherwise messages render with bold
-  preserved display names and explicit `buzz:import-*` provenance tags.
+- **Attribution:** Non-operator channel owners and admins cannot mint
+  relay-signed `["actor", pubkey]` tags (`author.trusted_actor_pubkey` is
+  rejected with `403 Forbidden` unless the caller holds the relay Operator
+  role). Note that non-operator admins still supply free-text `display_name`
+  strings rendered as `**Display Name**: …` inside relay-signed backdated
+  events; clients and auditors can distinguish imported messages by their
+  `buzz:import-source`, `buzz:import-channel`, `buzz:import-id`, and
+  `buzz:import-author` provenance tags. By default, `buzz import slack` renders
+  text-prefix attribution unless an operator supplies an explicit user mapping.
 - **Attachments:** When `attachments[].url` is set, the relay requires a
   canonical local Blossom URL under the tenant's media base
   (`media_base_url_for_tenant`), verifies `sha256` parity, authorizes every
   referenced blob against the authenticated importer via
   `media_storage.get_sidecar` + `db.media_access` under `BUZZ_MEDIA_READ_MODE`,
   emits NIP-94 `imeta` tags, and records `media_publications` transactionally
-  with the batch. Missing files may be represented as neutral metadata stubs or
-  omitted by the importer.
-- **Replica freshness fence:** `ReplicaFence::resolve()` rejects proofs older
-  than `MAX_ACCEPTED_PROOF_AGE` (60 s), strictly shorter than the post-commit
-  75-second session warm-up, 75-second expiry grace window, and 75-second
-  post-commit pin window. Covered replica reads inspect `channel_import_jobs`
-  on their `REPEATABLE READ` snapshot and fail closed to the writer while a
-  session is live, within its expiry grace window, or within
-  `writer_pinned_until`. Imports reject TTL-enabled channels to preserve a
-  single lock order with live message persistence.
+  with the batch. Plain links in message prose are not treated as Blossom
+  attachment claims.
+- **Replica freshness fence:** Each pod's writer probe collects active and
+  recently-ended `channel_import_jobs` pins on the writer clock and publishes
+  them into `ReplicaFence` in memory — adding **zero extra SQL queries** to
+  covered replica reads and avoiding any global proof-age cap on non-importing
+  channels. Covered reads for an importing channel route to the writer during
+  the import and unpin automatically once the reader proves a writer heartbeat
+  committed strictly after the session ended. Imports reject TTL-enabled
+  channels to preserve a single lock order with live message persistence.

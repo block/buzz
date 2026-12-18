@@ -117,19 +117,6 @@ impl std::fmt::Debug for KlipyConfig {
 pub struct ChannelImportConfig {
     /// Whether `/buzz/v1/imports` routes and NIP-11 advertisement are enabled.
     pub enabled: bool,
-    /// Lowercase 64-char hex pubkeys explicitly authorized by the operator to
-    /// push imports across channels and supply verified `trusted_actor_pubkey`
-    /// attribution bindings.
-    pub operator_pubkeys: Vec<String>,
-}
-
-impl ChannelImportConfig {
-    /// Whether `pubkey_hex` (lowercase 64-char hex) is an allowlisted import operator.
-    pub fn is_operator(&self, pubkey_hex: &str) -> bool {
-        self.operator_pubkeys
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(pubkey_hex))
-    }
 }
 
 /// Maximum configured jitter, leaving ten seconds of the hard-drain budget for
@@ -835,12 +822,8 @@ impl Config {
                 api_key: api_key.into_owned(),
             });
         let channel_import_enabled = env.get(&settings::CHANNEL_IMPORT_ENABLED).map_err(get)?;
-        let channel_import_operator_pubkeys = env
-            .get(&settings::CHANNEL_IMPORT_OPERATOR_PUBKEYS)
-            .map_err(get)?;
         let channel_import = ChannelImportConfig {
             enabled: channel_import_enabled,
-            operator_pubkeys: channel_import_operator_pubkeys,
         };
 
         let relay_owner_pubkey = env.get(&settings::RELAY_OWNER_PUBKEY).map_err(get)?;

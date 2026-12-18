@@ -10,15 +10,21 @@ use uuid::Uuid;
 /// Wire protocol version advertised in NIP-11 `channel_import.version`.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum canonical messages accepted in one batch request.
-pub const MAX_BATCH_MESSAGES: usize = 500;
-/// Maximum serialized JSON body size accepted by `POST /buzz/v1/imports/jobs/{id}/batches` (2 MiB).
+pub const MAX_BATCH_MESSAGES: usize = 100;
+/// Maximum serialized JSON body size accepted by `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/batches` (2 MiB).
 pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum serialized JSON body size accepted by `POST /buzz/v1/imports/jobs` (16 KiB).
 pub const MAX_START_REQUEST_BYTES: usize = 16 * 1024;
-/// Maximum character length of a single imported message body.
+/// Maximum character length of a wire `ImportMessage.content` field, leaving
+/// headroom below [`MAX_CONTENT_CHARS`] for the `**display_name**: ` prefix,
+/// attachment notes, and reaction footer composed by the relay.
+pub const MAX_WIRE_CONTENT_CHARS: usize = 60_000;
+/// Maximum character length of a relay-composed `kind:9` event body.
 pub const MAX_CONTENT_CHARS: usize = 65_536;
 /// Maximum UTF-8 bytes accepted for a relay-composed `kind:9` event body.
 pub const MAX_COMPOSED_CONTENT_BYTES: usize = 256 * 1024;
+/// Maximum estimated serialized tag bytes per relay-signed imported event.
+pub const MAX_EVENT_TAG_BYTES: usize = 32 * 1024;
 /// Maximum character length of an attachment MIME type.
 pub const MAX_MIME_TYPE_CHARS: usize = 128;
 /// Maximum attachments per imported message.
@@ -52,8 +58,9 @@ pub struct ImportAuthor {
     pub display_name: String,
     /// Optional 64-char lowercase hex Buzz pubkey for verified `["actor", pubkey]`
     /// attribution. Accepted by `buzz-relay` ONLY when the authenticated caller
-    /// is explicitly allowlisted in `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS`;
-    /// rejected otherwise so channel admins cannot forge another user's authorship.
+    /// holds the relay's Operator role (`RELAY_OPERATOR_PUBKEYS`, owner fallback,
+    /// or `relay_operators`); rejected otherwise so channel admins cannot mint
+    /// verified Buzz actor tags for other users.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_actor_pubkey: Option<String>,
 }
@@ -229,11 +236,14 @@ fn validate_identifier(
     field: &'static str,
     max_len: usize,
 ) -> Result<(), ValidationError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(|c| c.is_control()) {
+    if value.is_empty()
+        || value != value.trim()
+        || value.len() > max_len
+        || value.chars().any(|c| c.is_control())
+    {
         return Err(ValidationError::InvalidField {
             field,
-            reason: "must be non-empty, bounded, and free of control characters",
+            reason: "must be non-empty, trimmed, bounded, and free of control characters",
         });
     }
     Ok(())
@@ -306,7 +316,7 @@ pub fn validate_batch_request(req: &CommitImportBatchRequest) -> Result<(), Vali
                 });
             }
         }
-        if msg.content.chars().count() > MAX_CONTENT_CHARS {
+        if msg.content.chars().count() > MAX_WIRE_CONTENT_CHARS {
             return Err(ValidationError::InvalidField {
                 field: "content",
                 reason: "exceeds maximum length",
@@ -476,6 +486,23 @@ mod tests {
         assert!(validate_batch_request(&CommitImportBatchRequest {
             seq: 1,
             messages: vec![ctrl_mime],
+        })
+        .is_err());
+
+        // Leading/trailing whitespace padding on identifiers must be rejected.
+        let mut padded_author = sample_message("m1");
+        padded_author.author.source_id = format!("{}U1", " ".repeat(200));
+        assert!(validate_batch_request(&CommitImportBatchRequest {
+            seq: 1,
+            messages: vec![padded_author],
+        })
+        .is_err());
+
+        let mut padded_msg_id = sample_message(" m1 ");
+        padded_msg_id.source_message_id = " m1 ".into();
+        assert!(validate_batch_request(&CommitImportBatchRequest {
+            seq: 1,
+            messages: vec![padded_msg_id],
         })
         .is_err());
     }
