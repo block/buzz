@@ -46,14 +46,14 @@ jobs:
       commit_range: ${{ steps.pr.outputs.commit_range }}
     steps:
       - name: Checkout trusted workflow support
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Resolve current pull request
         id: pr
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const review = require('./.github/scripts/codex-security-review.js');
@@ -82,14 +82,14 @@ jobs:
       next_pass: ${{ steps.prs.outputs.next_pass }}
     steps:
       - name: Checkout trusted workflow support
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Find labeled reviews
         id: prs
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
@@ -115,14 +115,14 @@ jobs:
     steps:
       - name: Checkout trusted workflow support
         if: matrix.pr_number != 0
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Mark review of the previous base stale
         if: matrix.pr_number != 0
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         env:
           REVIEW_PR_NUMBER: ${{ matrix.pr_number }}
         with:
@@ -153,13 +153,13 @@ jobs:
       contents: write
     steps:
       - name: Checkout trusted workflow support
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Dispatch the next reconciliation batch
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
@@ -194,13 +194,13 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout trusted workflow support
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Mark previous range as awaiting review
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
@@ -230,7 +230,7 @@ jobs:
       review_json: ${{ steps.salvage.outputs.review_json }}
     steps:
       - name: Checkout exact pull request head
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: refs/pull/${{ needs.prepare-review.outputs.pr_number }}/head
           path: ${{ env.REVIEW_REPOSITORY }}
@@ -292,7 +292,7 @@ jobs:
         # minutes instead of the full 40, and the salvage step recovers the result.
         timeout-minutes: 30
         continue-on-error: true
-        uses: openai/codex-action@86365089eb2b84e0a8fb0717b304f8bdcb13b20e # v1.12
+        uses: openai/codex-action@v1.12
         env:
           # Checkout and fetch are complete. Remove runner credentials from the
           # environment inherited by the Codex subprocess.
@@ -518,13 +518,13 @@ jobs:
       REVIEW_COMMIT_RANGE: ${{ needs.prepare-review.outputs.commit_range }}
     steps:
       - name: Checkout trusted workflow support
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Validate, render, and post security review
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
