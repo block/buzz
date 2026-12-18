@@ -46,6 +46,10 @@ CREATE TABLE relay_admin_actions (
     enforcement_target_event_id BYTEA
         CHECK (enforcement_target_event_id IS NULL OR length(enforcement_target_event_id) = 32),
     timeout_secs    BIGINT CHECK (timeout_secs IS NULL OR timeout_secs > 0),
+    -- Channel owner grant: the receiver's active role before the grant
+    -- (migration 20261218212639); NULL when they had no seat.
+    grant_prior_role TEXT
+        CHECK (grant_prior_role IS NULL OR grant_prior_role IN ('admin', 'member', 'guest', 'bot', 'writer')),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Report-scoped idempotency: one action per (report, request_id).
@@ -58,6 +62,9 @@ CREATE TABLE relay_admin_actions (
             AND timeout_secs IS NOT NULL AND timeout_until IS NOT NULL)
         OR (action = 'delete' AND enforcement_target_event_id IS NOT NULL
             AND enforcement_target_pubkey IS NOT NULL
+            AND timeout_secs IS NULL AND timeout_until IS NULL)
+        OR (action = 'channel_owner_grant' AND enforcement_target_pubkey IS NOT NULL
+            AND enforcement_channel_id IS NOT NULL
             AND timeout_secs IS NULL AND timeout_until IS NULL)
     )
 );

@@ -582,6 +582,30 @@ A relay older than this feature that rebuilds the roster leaves the `grant`
 tags out until the next change. The relay records grant changes in its
 membership table and publishes them in the roster.
 
+### Operator owner grants
+
+A relay operator MAY make a person an owner of a stream or forum channel
+without being in it, through the relay's admin API. This is an operator
+power over community content: the new owner can read the channel's history,
+and its members cannot block the grant. Only an explicit relay operator may
+grant; a moderator may not.
+
+The relay MUST refuse a grant to a key that has no user record in the
+community, is an agent (has a NIP-OA owner), is banned, or is relay staff,
+including the acting operator. It MUST refuse a DM, group, workflow, system
+(including config and attention channels), Solo, archived or deleted
+channel, and a channel with a membership authority (NIP-MA). A user record
+does not prove the key belongs to a person; the operator confirms who holds
+it.
+
+A receiver already in the channel MUST keep their seat and become `owner`;
+anyone else MUST be added as `owner`. The grant MUST NOT change any other
+member's role. The relay MUST publish the updated kind:39000, 39001 and
+39002 events and a kind:40099 notice in the channel,
+`{"type":"owner_granted","actor":<operator>,"target":<receiver>,"action_id":<id>}`,
+and send kind:44100 to a receiver who was added. A retry of the same request
+MUST NOT grant again or post a second notice.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.

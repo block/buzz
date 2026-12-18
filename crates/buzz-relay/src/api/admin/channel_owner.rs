@@ -1,0 +1,167 @@
+//! `POST /members/{pubkey}/channel-owner`: a relay operator makes a person
+//! an owner of a channel, named by id or by name.
+//!
+//! Explicit relay operators only. The receiver must be a person with a user
+//! record in the community, not an agent, not banned and not relay staff
+//! (which includes the acting operator). Someone already in the channel is
+//! promoted; anyone else is added as owner. The write, its audit row and the
+//! queued roster refresh and channel notice commit together
+//! ([`buzz_db::channel_owner_grant`]); a retry with the same `requestId`
+//! returns the stored receipt.
+
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    Json,
+};
+use buzz_db::channel_owner_grant::{OwnerGrant, OwnerGrantInput, OwnerGrantRefusal};
+use buzz_db::Scope;
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::auth::authorize_write;
+use super::direct::refuse_staff_target;
+use super::error::ApiError;
+use super::{decode_hex_pubkey, tenant_for_host, CommunityQuery};
+use crate::state::AppState;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct GrantBody {
+    request_id: Uuid,
+    channel_id: Option<Uuid>,
+    channel_name: Option<String>,
+    reason: Option<String>,
+}
+
+fn conflict(code: &'static str, message: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::CONFLICT,
+        code,
+        message: message.into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one Axum extractor per argument
+pub(super) async fn grant(
+    State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(receiver_hex): Path<String>,
+    Query(q): Query<CommunityQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let principal = authorize_write(&state, &slot, &headers, &method, &uri, Some(&body))
+        .await?
+        .explicit_operator(&state, &slot)
+        .await?;
+    let body: GrantBody = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("invalid_body", "invalid JSON body"))?;
+    let receiver = decode_hex_pubkey(&receiver_hex)?;
+    let host = buzz_core::tenant::validate_community_host(&q.community_host)
+        .map_err(|msg| ApiError::bad_request("invalid_community_host", msg))?;
+    let community = tenant_for_host(&state, &host).await?.community();
+
+    let channel_id = match (body.channel_id, body.channel_name.as_deref()) {
+        (Some(id), None) => id,
+        (None, Some(name)) => {
+            let mut named = state
+                .db
+                .grantable_channels_named(Scope::Community(community), name)
+                .await?;
+            match named.len() {
+                0 => {
+                    return Err(ApiError {
+                        status: StatusCode::NOT_FOUND,
+                        code: "channel_not_found",
+                        message: "no channel that can be granted has this name".into(),
+                    })
+                }
+                1 => named.remove(0).id,
+                _ => {
+                    let candidates = named
+                        .iter()
+                        .map(|c| {
+                            serde_json::json!({
+                                "channelId": c.id,
+                                "createdBy": hex::encode(&c.created_by),
+                                "createdAt": c.created_at,
+                            })
+                        })
+                        .collect();
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("candidates".into(), serde_json::Value::Array(candidates));
+                    return Ok(conflict(
+                        "ambiguous_channel_name",
+                        "several channels have this name; name one by channelId",
+                    )
+                    .into_response_with(extra));
+                }
+            }
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_channel",
+                "give exactly one of channelId and channelName",
+            ))
+        }
+    };
+    refuse_staff_target(&state, &receiver).await?;
+
+    let input = OwnerGrantInput {
+        community_id: community,
+        request_id: body.request_id,
+        actor_pubkey: &principal.pubkey,
+        channel_id,
+        receiver: &receiver,
+        reason: body.reason.as_deref(),
+    };
+    let (receipt, replayed) = match state
+        .db
+        .grant_channel_owner(Scope::Channel(community, channel_id), &input)
+        .await?
+    {
+        OwnerGrant::Granted(receipt) => (receipt, false),
+        OwnerGrant::Replayed(receipt) => (receipt, true),
+        OwnerGrant::RequestIdReused => {
+            return Err(conflict(
+                "request_id_conflict",
+                "requestId was already used for a different request",
+            ))
+        }
+        OwnerGrant::Refused(refusal) => {
+            return Err(match refusal {
+                OwnerGrantRefusal::ChannelNotGrantable => conflict(
+                    "channel_excluded",
+                    "the channel is missing, archived, or a DM, group, Solo, workflow or system channel",
+                ),
+                OwnerGrantRefusal::NoUserRecord => ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    code: "user_not_found",
+                    message: "this key has no user record in the community".into(),
+                },
+                OwnerGrantRefusal::Agent => conflict("receiver_is_agent", "the receiver is an agent"),
+                OwnerGrantRefusal::Banned => conflict("receiver_banned", "the receiver is banned"),
+                OwnerGrantRefusal::AlreadyOwner => {
+                    conflict("already_owner", "the receiver already owns the channel")
+                }
+            })
+        }
+    };
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "actionId": receipt.action_id,
+            "channelId": channel_id,
+            "priorRole": receipt.prior_role,
+            "replayed": replayed,
+        })),
+    )
+        .into_response())
+}

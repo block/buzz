@@ -23,6 +23,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod backfills;
+mod channel_owner;
 mod clean_gin;
 mod communities;
 mod deletions;
@@ -153,6 +154,8 @@ enum Command {
     MembershipPolicy(membership_policy::Args),
     /// Inspect and control operator-managed data backfills.
     Backfills(backfills::Args),
+    /// Make a person an owner of a channel (relay operators only).
+    ChannelOwner(channel_owner::Args),
     /// Durable CLI-only whole-community deletion control plane.
     Deletions {
         #[command(subcommand)]
@@ -288,6 +291,9 @@ async fn run(cli: Cli) -> Result<i32> {
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::Backfills(args) => backfills::run(args)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
+        Command::ChannelOwner(args) => channel_owner::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)
