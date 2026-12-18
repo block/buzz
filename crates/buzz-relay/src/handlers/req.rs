@@ -53,6 +53,32 @@ pub(crate) const FILTER_QUERY_CONCURRENCY: usize = 4;
 // the range fails the build.
 const _: () = assert!(FILTER_QUERY_CONCURRENCY >= 2 && FILTER_QUERY_CONCURRENCY <= 8);
 
+/// The group side of a `buzz:mentions-groups` read for `reader`: their groups
+/// now, from the cached member set, over `filter` (markers removed). `None`
+/// when there is nothing to read; `Err` is the CLOSED reason.
+async fn reader_group_side(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8],
+    filter: &Filter,
+) -> Result<Option<crate::reader_groups::GroupSide>, &'static str> {
+    let groups = state
+        .member_groups_cached(community, reader)
+        .await
+        .map_err(|e| {
+            warn!(error_kind = %e.kind(), "live mention group lookup failed");
+            DATABASE_ERROR_CLOSED
+        })?;
+    if groups.len() > crate::reader_groups::MAX_READER_GROUPS {
+        return Err(crate::reader_groups::TOO_MANY_GROUPS);
+    }
+    Ok(crate::reader_groups::GroupSide::new(
+        filter,
+        &groups,
+        nostr::Timestamp::now(),
+    ))
+}
+
 /// Admit a `REQ` and handle it inline. The read loop admits before it spawns
 /// the handler, so arrival order decides ownership; this is the same path for
 /// callers that run the handler in place.
@@ -122,58 +148,57 @@ pub async fn handle_admitted_req(
     let pubkey_bytes = pubkey.to_vec();
 
     // A live mention subscription (see `crate::addressed`): validate it and
-    // match on the filter without its opt-in marker, which events do not carry.
+    // match on the filter without its opt-in markers, which events do not
+    // carry. With `buzz:mentions-groups` it also reads the mentions of the
+    // reader's groups: `filters` is then the `p` side only, and `group_side`
+    // the group side (see `crate::reader_groups`).
+    let mut group_side = None;
     let (filters, addressed) = if crate::addressed::any_marker(&filters) {
+        let wants_groups = crate::addressed::wants_reader_groups(&filters);
         let refusal = if state.config.live_mentions_enabled {
-            crate::addressed::parse_req(&filters, state.config.mentionable_groups)
+            crate::addressed::parse_req(
+                &filters,
+                state.config.mentionable_groups,
+                &hex::encode(pubkey_bytes.as_slice()),
+            )
         } else {
             Err(crate::addressed::NOT_ENABLED.to_string())
         };
-        // A `#g` live mention filter reads mentions of groups the reader is
-        // in, and only those: refuse rather than narrow.
+        // Which groups a token's owner is in is not for a channel-scoped
+        // credential to learn: refuse rather than narrow.
         let refusal = match refusal {
-            Ok(filter) => {
-                let mut not_in = None;
-                let groups =
-                    if crate::addressed::selects_groups(&filter, state.config.mentionable_groups) {
-                        crate::addressed::group_ids(&filter)
-                    } else {
-                        Vec::new()
-                    };
-                if !groups.is_empty() {
-                    // The reader must be in every group the filter names
-                    // (see `groups::reader_groups_among`).
-                    match super::groups::reader_groups_among(
-                        &state,
-                        conn.tenant.community(),
-                        &pubkey_bytes,
-                        &groups,
-                    )
-                    .await
-                    {
-                        Ok(mine) if groups.iter().all(|group| mine.contains(group)) => {}
-                        Ok(_) => not_in = Some(crate::addressed::NOT_IN_GROUP.to_string()),
-                        Err(e) => {
-                            warn!(conn_id = %conn_id, error_kind = %e.kind(), "live mention group check failed");
-                            not_in = Some(DATABASE_ERROR_CLOSED.to_string());
-                        }
-                    }
-                }
-                match not_in {
-                    Some(reason) => Err(reason),
-                    None => Ok(filter),
-                }
+            Ok(_) if wants_groups && token_channel_ids.is_some() => {
+                Err(crate::reader_groups::SCOPED_TOKEN.to_string())
             }
-            Err(reason) => Err(reason),
+            other => other,
         };
         match refusal {
-            Ok(filter) => (
-                vec![crate::addressed::clamp_history_limit(
-                    filter,
-                    state.config.send_buffer_size,
-                )],
-                true,
-            ),
+            Ok(filter) => {
+                let filter =
+                    crate::addressed::clamp_history_limit(filter, state.config.send_buffer_size);
+                if wants_groups {
+                    match reader_group_side(&state, conn.tenant.community(), &pubkey_bytes, &filter)
+                        .await
+                    {
+                        Ok(side) => group_side = side,
+                        Err(reason) => {
+                            super::close::close_if_owner(
+                                &sub_id,
+                                owner,
+                                Some(reason),
+                                &conn,
+                                &state,
+                            )
+                            .await;
+                            access.deny("invalid_live_mentions");
+                            return;
+                        }
+                    }
+                    (vec![crate::reader_groups::p_side(&filter)], true)
+                } else {
+                    (vec![filter], true)
+                }
+            }
             Err(reason) => {
                 super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state).await;
                 access.deny("invalid_live_mentions");
@@ -603,8 +628,11 @@ pub async fn handle_admitted_req(
     // addressed holder records it, so a link-loss sweep retires only holders
     // promised delivery on an older epoch.
     let link_at_claim = *state.pubsub.link_state().borrow();
-    let live_filters = filters
+    let mut live_filters: Vec<(Filter, crate::subscription::SubscriptionScope)> = filters
         .iter()
+        // A `p` side with no kind (the filter named only group kinds) has
+        // nothing to route.
+        .filter(|filter| !addressed || filter.kinds.as_ref().is_none_or(|k| !k.is_empty()))
         .map(|filter| {
             let scope = if addressed {
                 // Reads and live delivery both follow the reader's channel
@@ -624,6 +652,18 @@ pub async fn handle_admitted_req(
             (filter.clone(), scope)
         })
         .collect();
+    // The group side registers under one community-wide key per kind; each
+    // delivery is gated on the reader's cached groups (see
+    // `event::gate_addressed_recipients`).
+    if let Some(side) = &group_side {
+        live_filters.push((
+            side.live_filter(),
+            SubscriptionScope::default().with_reader_groups(
+                crate::subscription::AddressedAccess::new(token_channel_ids.as_deref())
+                    .on_link_epoch(link_at_claim.epoch),
+            ),
+        ));
+    }
     let Some(owner) = claim_admitted_live(&sub_id, owner, live_filters, &conn, &state).await else {
         return;
     };
@@ -666,56 +706,76 @@ pub async fn handle_admitted_req(
         let mut total_sent: usize = 0;
 
         // Phase 1 — pure query construction, in filter order.
+        let build_params = |filter: &Filter, before_id: Option<Vec<u8>>| {
+            // Use per-filter #h channel scope when available, falling back to the
+            // subscription-level channel_id. This prevents unrelated accessible-channel
+            // rows from consuming the LIMIT when filters target specific channels but
+            // the subscription is global (multiple distinct #h values across filters).
+            let per_filter_channel = {
+                let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
+                filter
+                    .generic_tags
+                    .get(&h)
+                    .and_then(|vs| {
+                        if vs.len() == 1 {
+                            vs.iter().next()?.parse::<uuid::Uuid>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .or(channel_id)
+            };
+            let mut params = filter_to_query_params(
+                filter,
+                per_filter_channel,
+                conn.tenant.community(),
+                &state.relay_keypair.public_key(),
+            );
+            params.git_reader = git_metadata_reader(
+                params.kinds.as_deref(),
+                &pubkey,
+                token_channel_ids.as_deref(),
+            );
+            params.before_id = before_id;
+            apply_channel_scope_to_query(
+                &mut params,
+                filter,
+                per_filter_channel,
+                &super::system_channels::filter_channel_scope(
+                    filter,
+                    &accessible_channels,
+                    &named_only,
+                ),
+            );
+            super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            params.reader = Some(pubkey_bytes.clone());
+            (per_filter_channel, params)
+        };
         let filter_queries: Vec<(usize, Option<uuid::Uuid>, EventQuery)> = filters
             .iter()
             .enumerate()
             .map(|(idx, filter)| {
-                // Use per-filter #h channel scope when available, falling back to the
-                // subscription-level channel_id. This prevents unrelated accessible-channel
-                // rows from consuming the LIMIT when filters target specific channels but
-                // the subscription is global (multiple distinct #h values across filters).
-                let per_filter_channel = {
-                    let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
-                    filter
-                        .generic_tags
-                        .get(&h)
-                        .and_then(|vs| {
-                            if vs.len() == 1 {
-                                vs.iter().next()?.parse::<uuid::Uuid>().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .or(channel_id)
-                };
-                let mut params = filter_to_query_params(
-                    filter,
-                    per_filter_channel,
-                    conn.tenant.community(),
-                    &state.relay_keypair.public_key(),
-                );
-                params.git_reader = git_metadata_reader(
-                    params.kinds.as_deref(),
-                    &pubkey,
-                    token_channel_ids.as_deref(),
-                );
-                params.before_id = before_ids.get(idx).cloned().flatten();
-                apply_channel_scope_to_query(
-                    &mut params,
-                    filter,
-                    per_filter_channel,
-                    &super::system_channels::filter_channel_scope(
-                        filter,
-                        &accessible_channels,
-                        &named_only,
-                    ),
-                );
-                super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
-                // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
-                params.reader = Some(pubkey_bytes.clone());
+                let (per_filter_channel, params) =
+                    build_params(filter, before_ids.get(idx).cloned().flatten());
                 (idx, per_filter_channel, params)
             })
             .collect();
+        // The group side of a `buzz:mentions-groups` read: one query per chunk
+        // of the reader's groups, over channels the reader can read and never
+        // a channel-less event (those do not count as group mentions). Every
+        // statement carries the window, and the merge below cuts the union at
+        // the limit, so the page is one globally ordered `UNION`.
+        let group_queries: Vec<EventQuery> = group_side
+            .iter()
+            .flat_map(|side| side.read_filters())
+            .map(|filter| {
+                let (_, mut params) = build_params(&filter, before_ids.first().cloned().flatten());
+                params.channel_ids_include_global = false;
+                params
+            })
+            .collect();
+        let page_limit = filters.first().and_then(|filter| filter.limit);
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
         // yields results in input order, so phase 3 observes filters in their
@@ -726,19 +786,44 @@ pub async fn handle_admitted_req(
         let mut results = stream::iter(filter_queries.into_iter().map(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
+                let group_queries = group_queries.clone();
                 async move {
                     // A live mention REQ confirmed its live interest at
                     // `live_since`, so the read must see everything committed
                     // before it: a lagging replica would miss a mention that
                     // neither this page nor the live stream then delivers.
                     let filter_events = if addressed {
-                        db.query_events_live_history(
+                        let own = db.query_events_live_history(
                             params.scope(),
                             "req_historical",
                             &params,
                             live_since,
-                        )
-                        .await
+                        );
+                        if group_queries.is_empty() {
+                            own.await
+                        } else {
+                            let groups =
+                                crate::reader_groups::read_branches(group_queries, |query| {
+                                    let db = db.clone();
+                                    async move {
+                                        db.query_events_live_history(
+                                            query.scope(),
+                                            "req_historical",
+                                            &query,
+                                            live_since,
+                                        )
+                                        .await
+                                    }
+                                });
+                            let (own, groups) = tokio::join!(own, groups);
+                            match (own, groups) {
+                                (Ok(own), Ok(mut branches)) => {
+                                    branches.push(own);
+                                    Ok(crate::reader_groups::merge(branches, page_limit))
+                                }
+                                (Err(e), _) | (_, Err(e)) => Err(e),
+                            }
+                        }
                     } else {
                         db.query_events_routed(params.scope(), "req_historical", &params)
                             .await
@@ -829,7 +914,9 @@ pub async fn handle_admitted_req(
                 // Per-filter NIP-01 matching — use the current filter only, not the
                 // full filter set. OR semantics across filters are handled by the outer
                 // loop (each filter gets its own DB query).
-                if !filters_match(std::slice::from_ref(filter), stored) {
+                if !filters_match(std::slice::from_ref(filter), stored)
+                    && !group_side.as_ref().is_some_and(|side| side.matches(stored))
+                {
                     continue;
                 }
 

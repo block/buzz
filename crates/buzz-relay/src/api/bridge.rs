@@ -10,6 +10,7 @@ mod git_receipts;
 mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
+pub(crate) mod reader_mentions;
 pub(crate) mod search_slots;
 
 use buzz_db::Scope;
@@ -1946,6 +1947,34 @@ async fn query_events_authed(
         .map_err(IntoResponse::into_response)
 }
 
+/// `POST /query` after admission, for a caller that is already a member: the
+/// production dispatcher ([`query_member_events`]), so a test binds the same
+/// routing a request takes.
+#[cfg(test)]
+pub(crate) async fn query_as_member_for_test(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    body: &[u8],
+    pubkey: nostr::PublicKey,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let event_id_bytes = nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
+        .sign_with_keys(&nostr::Keys::generate())
+        .expect("sign auth event")
+        .id
+        .to_bytes();
+    let caller = ProvenCaller {
+        pubkey,
+        event_id_bytes,
+        signed_at: None,
+        token_owner: None,
+        issuer: None,
+        slot: AccessSlot::default(),
+        deferred_nip_fi_inputs: None,
+        admitted_agent: None,
+    };
+    query_member_events(state, tenant, body, &caller).await
+}
+
 /// The rest of [`query_events_authed`], once the caller is admitted as a relay member.
 async fn query_member_events(
     state: &Arc<AppState>,
@@ -1985,6 +2014,12 @@ async fn query_member_events(
             &raw_filters,
         )
         .await;
+    }
+    // The history-only form of the live mentions filter that also reads the
+    // mentions of the caller's groups (NIP-LM).
+    if reader_mentions::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return reader_mentions::query(state, tenant, &pubkey, &raw_filters).await;
     }
     let routed = || caller.read_artifact(&raw_filters);
     if let Some(result) =
