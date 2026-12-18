@@ -55,18 +55,23 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     let queue = state.db.outbox_store();
     let handler = GrantNoticeHandler::new(state.clone());
     // Stored events of each kind that name this grant: the kind:40099
-    // channel notice and the receiver's kind:44100 notification.
+    // channel notice and the receiver's kind:44100 notification, the latter
+    // counted through the receiver's `#p` index, as reconnect history reads it.
     let stored = || async {
         sqlx::query_as::<_, (i64, i64)>(
-            "SELECT count(*) FILTER (WHERE kind = 40099 AND channel_id = $2 \
-                        AND content::jsonb ->> 'action_id' = $3), \
-                    count(*) FILTER (WHERE kind = 44100 AND tags @> \
-                        jsonb_build_array(jsonb_build_array('action_id', $3))) \
-             FROM events WHERE community_id = $1",
+            "SELECT count(*) FILTER (WHERE e.kind = 40099 AND e.channel_id = $2 \
+                        AND e.content::jsonb ->> 'action_id' = $3), \
+                    count(*) FILTER (WHERE e.kind = 44100 AND e.tags @> \
+                        jsonb_build_array(jsonb_build_array('action_id', $3)) \
+                        AND EXISTS (SELECT 1 FROM event_mentions m \
+                            WHERE m.community_id = e.community_id AND m.event_id = e.id \
+                              AND m.pubkey_hex = $4)) \
+             FROM events e WHERE e.community_id = $1",
         )
         .bind(tenant.community().as_uuid())
         .bind(channel)
         .bind(receipt.action_id.to_string())
+        .bind(hex::encode(receiver))
         .fetch_one(state.db.pool())
         .await
         .expect("count notices")
