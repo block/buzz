@@ -1703,34 +1703,15 @@ async fn query_reads_the_same_mentions_as_the_req() {
     let mut cursor = groups_mentions(&bob);
     cursor["before_id"] = json!("a".repeat(64));
     assert!(refused(run(&bob, cursor).await).contains("until"));
-    // Switch off.
-    let off = relay_with_groups(false).await;
-    let result = crate::api::bridge::query_as_member_for_test(
-        &off.state,
-        &off.tenant,
-        &serde_json::to_vec(&[groups_mentions(&bob)]).expect("body"),
-        bob.public_key(),
-    )
-    .await;
-    assert!(refused(result).contains("unsupported"));
 }
 
-/// The marker pair on a REQ: refused with `unsupported:` while group
-/// mentions are off, and refused for a channel-scoped token, which may not
-/// learn which groups its owner is in.
-/// Mutation: drop the switch check in `parse_req` or the token check in
-/// `handle_admitted_req` → RED.
+/// The marker pair on a REQ is refused for a channel-scoped token, which may
+/// not learn which groups its owner is in.
+/// Mutation: drop the token check in `handle_admitted_req` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn the_groups_marker_is_refused_when_off_and_for_scoped_tokens() {
-    let off = relay_with_groups(false).await;
+async fn the_groups_marker_is_refused_for_scoped_tokens() {
     let (alice, bob) = (Keys::generate(), Keys::generate());
-    let mut reader = Reader::connect(&off, &bob, None);
-    let closed = reader.req(&off, "g", vec![groups_mentions(&bob)]).await;
-    assert!(
-        matches!(closed.last(), Some(Frame::Closed { reason }) if reason.starts_with("unsupported:")),
-        "{closed:?}"
-    );
     let on = relay_with_groups(true).await;
     start_redis_delivery(&on).await;
     let channel = open_channel(&on, &alice, &[]).await;
@@ -1743,4 +1724,147 @@ async fn the_groups_marker_is_refused_when_off_and_for_scoped_tokens() {
     // The plain mentions filter still works for the same token.
     let ok = scoped.req(&on, "p", vec![mentions(&bob)]).await;
     assert!(matches!(ok.last(), Some(Frame::Eose)), "{ok:?}");
+}
+
+/// With the switch off, `buzz:mentions-groups` is not a marker: a lone value is
+/// an ordinary `#t` read and the pair is a mentions read with one more `#t`
+/// constraint, the same on the REQ and on `POST /query` as on a relay without
+/// the feature (nothing is refused, nothing group-shaped is read).
+/// Mutation: recognize the marker regardless of the switch in
+/// `has_groups_marker` or in `reader_mentions::requested` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn with_the_switch_off_the_groups_marker_is_an_ordinary_t_value() {
+    let f = relay_with_groups(false).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let marker = crate::addressed::GROUPS_MARKER;
+    let h = channel.to_string();
+    let pair_hit = publish(
+        &f,
+        &alice,
+        9,
+        "mentions bob, tagged",
+        &[
+            &["h", &h],
+            &["p", &bob.public_key().to_hex()],
+            &["t", marker],
+        ],
+    )
+    .await;
+    let lone_hit = publish(&f, &alice, 9, "tagged only", &[&["h", &h], &["t", marker]]).await;
+    mention(&f, &alice, channel, &bob, "mentions bob, untagged").await;
+    let lone = json!({"kinds": [9], "#t": [marker]});
+    let pair = groups_mentions(&bob);
+
+    // REQ: neither shape is closed; the lone value reads every event tagged
+    // with it, the pair reads the mentions of bob that carry it.
+    let mut reader = Reader::connect(&f, &bob, None);
+    let frames = reader.req(&f, "lone", vec![lone.clone()]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(
+        id_set(ids(&frames)),
+        id_set(vec![pair_hit.clone(), lone_hit.clone()]),
+        "{frames:?}"
+    );
+    let frames = reader.req(&f, "pair", vec![pair.clone()]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(id_set(ids(&frames)), id_set(vec![pair_hit.clone()]));
+
+    // POST /query: the same two reads, no 400.
+    let run = |filter: Value| {
+        let (f, bob) = (&f, &bob);
+        async move {
+            let body = serde_json::to_vec(&[filter]).expect("body");
+            let Json(page) = crate::api::bridge::query_as_member_for_test(
+                &f.state,
+                &f.tenant,
+                &body,
+                bob.public_key(),
+            )
+            .await
+            .expect("an ordinary read, not a refusal");
+            id_set(
+                page.as_array()
+                    .expect("array")
+                    .iter()
+                    .map(|e| e["id"].as_str().expect("id").to_owned())
+                    .collect(),
+            )
+        }
+    };
+    assert_eq!(
+        run(lone).await,
+        id_set(vec![pair_hit.clone(), lone_hit.clone()])
+    );
+    assert_eq!(run(pair).await, id_set(vec![pair_hit]));
+}
+
+/// A message does not mention its own author through a group the author is in,
+/// on all three entry points. The own messages are left out in SQL, before the
+/// page limit, so a busy author's own posts cannot use up the page: with limit
+/// 3 and five newer own posts, the one older mention by someone else is still
+/// the page.
+/// Mutation: drop `exclude_author` from `GroupSide::narrow` → the stored REQ
+/// and `/query` pages are the author's own posts, not the mention; drop the
+/// author check from `GroupSide::matches` or from the live gate in
+/// `gate_addressed_recipients` → the own post is delivered or listed → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_message_does_not_mention_its_own_author_through_a_group() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &bob, &[]).await;
+    let team = new_group(&f, &bob, &[&alice]).await;
+
+    let theirs = group_mention(&f, &bob, channel, &[team]).await;
+    // The own posts must sort newer than the mention.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    for _ in 0..5 {
+        group_mention(&f, &alice, channel, &[team]).await;
+    }
+    let mut filter = groups_mentions(&alice);
+    filter["limit"] = json!(3);
+
+    // Stored REQ.
+    let mut reader = Reader::connect(&f, &alice, None);
+    let frames = reader.req(&f, "g", vec![filter.clone()]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(
+        id_set(ids(&frames)),
+        id_set(vec![theirs.clone()]),
+        "{frames:?}"
+    );
+
+    // `POST /query`.
+    let body = serde_json::to_vec(&[filter]).expect("body");
+    let Json(page) = crate::api::bridge::query_as_member_for_test(
+        &f.state,
+        &f.tenant,
+        &body,
+        alice.public_key(),
+    )
+    .await
+    .expect("query");
+    let listed: Vec<String> = page
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(id_set(listed), id_set(vec![theirs]));
+
+    // Live: her own post is not delivered to her, bob's is.
+    group_mention(&f, &alice, channel, &[team]).await;
+    assert!(
+        reader
+            .events_within(Duration::from_secs(1))
+            .await
+            .is_empty(),
+        "her own message is not a mention of her"
+    );
+    let later = group_mention(&f, &bob, channel, &[team]).await;
+    assert_eq!(reader.next_event().await, ("g".to_owned(), later));
 }

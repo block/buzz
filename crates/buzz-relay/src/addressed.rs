@@ -129,23 +129,29 @@ pub fn is_addressed_event(event: &nostr::Event, mentionable_groups: bool) -> boo
     })
 }
 
-/// Whether `filter` carries the reader-groups marker.
-pub fn has_groups_marker(filter: &Filter) -> bool {
-    marker_values(filter).is_some_and(|values| values.contains(GROUPS_MARKER))
+/// Whether `filter` carries the reader-groups marker, which counts only while
+/// the relay has group mentions on (`mentionable_groups`). With the switch off
+/// the value is an ordinary `#t` constraint, as on a relay without this
+/// feature.
+pub fn has_groups_marker(filter: &Filter, mentionable_groups: bool) -> bool {
+    mentionable_groups && marker_values(filter).is_some_and(|values| values.contains(GROUPS_MARKER))
 }
 
 /// Whether any of `filters` asks for the mentions of the reader's groups.
-pub fn wants_reader_groups(filters: &[Filter]) -> bool {
-    filters.iter().any(has_groups_marker)
-}
-
-/// Whether any of `filters` carries either marker. A lone
-/// [`GROUPS_MARKER`] counts, so that [`parse_req`] refuses it instead of the
-/// relay reading it as an ordinary `#t` constraint.
-pub fn any_marker(filters: &[Filter]) -> bool {
+pub fn wants_reader_groups(filters: &[Filter], mentionable_groups: bool) -> bool {
     filters
         .iter()
-        .any(|f| has_marker(f) || has_groups_marker(f))
+        .any(|f| has_groups_marker(f, mentionable_groups))
+}
+
+/// Whether any of `filters` carries a marker the relay recognizes. A lone
+/// [`GROUPS_MARKER`] counts while `mentionable_groups` is on, so that
+/// [`parse_req`] refuses it instead of the relay reading it as an ordinary
+/// `#t` constraint; with the switch off it is not a marker at all.
+pub fn any_marker(filters: &[Filter], mentionable_groups: bool) -> bool {
+    filters
+        .iter()
+        .any(|f| has_marker(f) || has_groups_marker(f, mentionable_groups))
 }
 
 /// Validate a REQ that carries the marker and return its single filter with
@@ -155,9 +161,10 @@ pub fn any_marker(filters: &[Filter]) -> bool {
 /// filter with others; kinds other than [`ADDRESSED_KINDS`]; a `#h`, `ids`,
 /// `search`, or no `#p`; and more than [`MAX_ADDRESSED_P_VALUES`] recipients.
 ///
-/// [`GROUPS_MARKER`] asks for the mentions of the reader's groups too. It must
-/// sit beside [`MARKER`] and works only while the relay has group mentions on
-/// (`mentionable_groups`). It requires `#p` to be exactly `reader` (the
+/// [`GROUPS_MARKER`] asks for the mentions of the reader's groups too. It is
+/// recognized only while the relay has group mentions on (`mentionable_groups`;
+/// with it off the value is an ordinary `#t` constraint and is not stripped).
+/// It must sit beside [`MARKER`]. It requires `#p` to be exactly `reader` (the
 /// authenticated pubkey, hex) and forbids `#g`; `kinds` may then also name the
 /// kinds that mention groups, and each side reads only its own kinds (see
 /// [`crate::reader_groups`]).
@@ -171,16 +178,11 @@ pub fn parse_req(
             "invalid: a buzz:mentions filter must be the only filter in its REQ".to_string(),
         );
     };
-    let by_groups = has_groups_marker(filter);
+    let by_groups = has_groups_marker(filter, mentionable_groups);
     if by_groups {
         if !has_marker(filter) {
             return Err(format!(
                 "invalid: {GROUPS_MARKER} is only valid beside {MARKER}"
-            ));
-        }
-        if !mentionable_groups {
-            return Err(format!(
-                "unsupported: {GROUPS_MARKER} needs group mentions, which are not enabled"
             ));
         }
         if filter
@@ -243,7 +245,9 @@ pub fn parse_req(
     let t = SingleLetterTag::lowercase(Alphabet::T);
     if let Some(values) = stripped.generic_tags.get_mut(&t) {
         values.remove(MARKER);
-        values.remove(GROUPS_MARKER);
+        if by_groups {
+            values.remove(GROUPS_MARKER);
+        }
         if values.is_empty() {
             stripped.generic_tags.remove(&t);
         }
@@ -403,14 +407,23 @@ mod tests {
             err.starts_with("invalid:") && err.contains("beside"),
             "{err}"
         );
-        // Switch off: unsupported.
-        let err = parse_req(
+        // Switch off: the value is not a marker. The pair is a plain mentions
+        // filter that keeps the second value as an ordinary `#t` constraint,
+        // as on a relay without the feature.
+        let off = parse_req(
             &[filter(groups_filter(serde_json::json!({})))],
             false,
             &reader(),
         )
-        .expect_err("switch off");
-        assert!(err.starts_with("unsupported:"), "{err}");
+        .expect("the pair is a mentions read with an extra #t");
+        let t = off
+            .generic_tags
+            .get(&SingleLetterTag::lowercase(Alphabet::T))
+            .unwrap();
+        assert_eq!(t.iter().collect::<Vec<_>>(), [GROUPS_MARKER]);
+        // And its own-pubkey and kinds rules are not the groups rules.
+        let other = groups_filter(serde_json::json!({"#p": [format!("{:064x}", 99)]}));
+        assert!(parse_req(&[filter(other)], false, &reader()).is_ok());
         // `#p` someone else, two values, or beside the reader.
         for bad in [p(2).remove(1), format!("{:064x}", 99)] {
             let err = ok(groups_filter(serde_json::json!({"#p": [bad]}))).expect_err("p");
@@ -461,14 +474,24 @@ mod tests {
         assert!(parse_req_on(&[filter(plain)]).is_err());
     }
 
-    /// Either marker makes a REQ a mentions REQ, so a lone second marker is
-    /// refused rather than read as an ordinary constraint.
+    /// While group mentions are on, either marker makes a REQ a mentions REQ,
+    /// so a lone second marker is refused rather than read as an ordinary
+    /// constraint. With the switch off it is not a marker: a lone value is an
+    /// ordinary `#t` read, as on a relay without the feature.
+    /// Mutation: ignore the switch in `has_groups_marker` → RED.
     #[test]
-    fn a_lone_groups_marker_is_seen() {
+    fn a_lone_groups_marker_is_seen_only_while_the_switch_is_on() {
         let lone = filter(serde_json::json!({"kinds": [9], "#t": [GROUPS_MARKER]}));
-        assert!(any_marker(std::slice::from_ref(&lone)));
-        assert!(wants_reader_groups(std::slice::from_ref(&lone)));
+        assert!(any_marker(std::slice::from_ref(&lone), true));
+        assert!(wants_reader_groups(std::slice::from_ref(&lone), true));
         assert!(!has_marker(&lone));
+        assert!(!any_marker(std::slice::from_ref(&lone), false));
+        assert!(!wants_reader_groups(std::slice::from_ref(&lone), false));
+        // The pair is a mentions REQ either way; only the groups side needs
+        // the switch.
+        let pair = filter(groups_filter(serde_json::json!({})));
+        assert!(any_marker(std::slice::from_ref(&pair), false));
+        assert!(!wants_reader_groups(std::slice::from_ref(&pair), false));
     }
 
     /// A `g`-tagged mention kind is published to the addressed topic only
