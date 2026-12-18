@@ -195,6 +195,8 @@ certify partial progress. The next claim resumes from that cursor, while an
 operator's diagnostic check still starts from the original bound and reports
 an inconclusive result if it exceeds its deadline. Resumable validation
 requires the online writers to preserve the predicate behind the cursor.
+Retry resumes from the last verified cursor; terminal results retain that
+cursor for diagnosis. The cursor is not a completion signal.
 
 Only successful validation MAY transition the row to `completed`. The
 completion transaction MUST verify the lifecycle and generation so a stale

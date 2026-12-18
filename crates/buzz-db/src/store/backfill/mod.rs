@@ -135,7 +135,7 @@ const CAPTURE_GRACE: Duration = Duration::from_secs(1);
 // Declared after the SQL macros, which it uses.
 mod operator;
 
-use operator::{read_row, try_validation_lock, Admission};
+use operator::{read_row, try_validation_lock, validate_read_only, Admission};
 pub use operator::{Audited, Checked, LatestCheck, OperatorAction, OperatorRequest, Outcome};
 
 impl Db {
@@ -562,8 +562,9 @@ impl BackfillStore {
 
     /// `retry`: from `blocked` or `failed`, return to `running` (or
     /// `validating`) at the existing bound and checkpoint, with fresh attempt
-    /// accounting. A row whose start failed has no bound yet and returns to
-    /// `pending`.
+    /// accounting. For paged validation, this preserves the last verified
+    /// cursor, so the failed slice is retried rather than skipped. A row
+    /// whose start failed has no bound yet and returns to `pending`.
     pub async fn retry(
         &self,
         id: &BackfillId,
@@ -981,6 +982,11 @@ impl BackfillStore {
         let verdict = match verdict {
             ValidationPage::Finish(verdict) => verdict,
             ValidationPage::Advance(next) => {
+                let ValidationCursor::Paged(cursor) = &cursor else {
+                    return Err(DbError::InvalidData(
+                        "single-shot validation returned a page".into(),
+                    ));
+                };
                 lock_row(&mut tx, &claim.id).await?;
                 let changed = sqlx::query(
                     "UPDATE backfills SET validation_checkpoint = $4, attempts = 0,
@@ -993,7 +999,7 @@ impl BackfillStore {
                 .bind(claim.generation)
                 .bind(&claim.owner)
                 .bind(next)
-                .bind(&cursor)
+                .bind(cursor)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -1014,14 +1020,27 @@ impl BackfillStore {
             ),
         };
         lock_row(&mut tx, &claim.id).await?;
+        if let ValidationCursor::Paged(expected) = &cursor {
+            // The row lock makes this check and the terminal UPDATE atomic.
+            // Single-shot validation never references the new schema column.
+            let unchanged: Option<bool> = sqlx::query_scalar(
+                "SELECT validation_checkpoint IS NOT DISTINCT FROM $2 FROM backfills WHERE id=$1",
+            )
+            .bind(claim.id.as_str())
+            .bind(expected)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if unchanged != Some(true) {
+                return Ok(ValidationOutcome::Stale);
+            }
+        }
         let committed = sqlx::query(
             "UPDATE backfills SET state = $4, validation_outcome = $5, validation_detail = $6, \
                  validated_at = clock_timestamp(), \
                  completed_at = CASE WHEN $4 = 'completed' THEN clock_timestamp() END, \
                  claim_owner = NULL, claim_until = NULL, updated_at = clock_timestamp() \
              WHERE id = $1 AND generation = $2 AND claim_owner = $3 \
-               AND claim_until > clock_timestamp() AND state = 'validating' \
-               AND validation_checkpoint IS NOT DISTINCT FROM $7",
+               AND claim_until > clock_timestamp() AND state = 'validating'",
         )
         .bind(claim.id.as_str())
         .bind(claim.generation)
@@ -1029,7 +1048,6 @@ impl BackfillStore {
         .bind(state.as_str())
         .bind(outcome.as_str())
         .bind(&detail)
-        .bind(&cursor)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1063,6 +1081,14 @@ impl BackfillStore {
             return Ok(ValidationRead::Stale);
         }
         let bound: Option<B::Position> = decode(current.upper_bound.as_ref(), "bound")?;
+        if !definition.uses_validation_checkpoint() {
+            let verdict = validate_read_only(&mut tx, definition, bound.as_ref()).await??;
+            return Ok(ValidationRead::Verdict(
+                tx.tx,
+                ValidationPage::Finish(verdict),
+                ValidationCursor::SingleShot,
+            ));
+        }
         let cursor: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT validation_checkpoint FROM backfills WHERE id=$1")
                 .bind(claim.id.as_str())
@@ -1088,8 +1114,18 @@ impl BackfillStore {
                 ));
             }
         }
-        Ok(ValidationRead::Verdict(tx.tx, verdict, cursor))
+        Ok(ValidationRead::Verdict(
+            tx.tx,
+            verdict,
+            ValidationCursor::Paged(cursor),
+        ))
     }
+}
+
+/// No cursor is distinct from a paged validation at its initial NULL cursor.
+enum ValidationCursor {
+    SingleShot,
+    Paged(Option<serde_json::Value>),
 }
 
 /// What the worker's validation read found.
@@ -1102,7 +1138,7 @@ enum ValidationRead {
     Verdict(
         sqlx::Transaction<'static, sqlx::Postgres>,
         ValidationPage,
-        Option<serde_json::Value>,
+        ValidationCursor,
     ),
 }
 

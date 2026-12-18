@@ -69,6 +69,14 @@ const VALIDATION_PAGES_PER_SLICE: usize = 64;
 // duplicate hash/base row; keep those pages smaller than event pages.
 const SWEEP_KEYS: i64 = 256;
 
+fn require_writer() -> StepResult<()> {
+    if crate::store::event_follow_up::media_reference_writer_enabled() {
+        Ok(())
+    } else {
+        Err(StepError::blocked("enable the media reference writer throughout the fleet before starting or completing this backfill"))
+    }
+}
+
 impl Backfill for MediaReferences {
     type Position = MediaPosition;
 
@@ -87,6 +95,7 @@ impl Backfill for MediaReferences {
         tx: &'a mut BackfillTx,
     ) -> BoxFuture<'a, StepResult<Option<MediaPosition>>> {
         Box::pin(async move {
+            require_writer()?;
             // scope-lint: fleet: capture the deployment-wide event PK upper bound, read only
             let events = sqlx::query_as::<_, Key>("SELECT community_id, created_at, id FROM events ORDER BY community_id DESC, created_at DESC, id DESC LIMIT 1")
                 .fetch_optional(tx.conn()).await?.map(EventPosition::from_row);
@@ -173,12 +182,7 @@ impl Backfill for MediaReferences {
                         return Ok(progress(bound, Cursor::Done, 0));
                     };
                     let community = first.0;
-                    if tx
-                        .admit_community(CommunityId::from_uuid(community))
-                        .await?
-                    {
-                        sweep_nonlive(tx, community, &keys).await?;
-                    }
+                    sweep_nonlive(tx, community, &keys).await?;
                     Ok(progress(
                         bound,
                         Cursor::References(Some(last_covered(&keys, keys.len())?)),
@@ -206,6 +210,10 @@ impl Backfill for MediaReferences {
         })
     }
 
+    fn uses_validation_checkpoint(&self) -> bool {
+        true
+    }
+
     fn validate_page<'a>(
         &'a self,
         tx: &'a mut BackfillTx,
@@ -214,6 +222,7 @@ impl Backfill for MediaReferences {
     ) -> BoxFuture<'a, StepResult<ValidationPage>> {
         Box::pin(async move {
             let Some(bound) = bound else {
+                require_writer()?;
                 return Ok(ValidationPage::Finish(Validation::Holds));
             };
             let mut cursor = cursor
@@ -269,6 +278,7 @@ impl Backfill for MediaReferences {
                         )
                         .await?;
                         let Some(first) = keys.first() else {
+                            require_writer()?;
                             return Ok(ValidationPage::Finish(Validation::Holds));
                         };
                         // Ordinary soft deletion intentionally retains tombstone

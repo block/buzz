@@ -97,6 +97,8 @@ on **every** serving relay before starting the backfill.
 
 1. Start `media.references.v1` with `buzz-admin backfills --origin <admin-origin> start media.references.v1`.
    The definition is manual, including when `BUZZ_AUTOMATIC_BACKFILLS=true`.
+   Start and successful validation are blocked on a relay whose local writer
+   is off. This check does not attest writer coverage across the fleet.
    Start it off-peak and monitor database row-lock waits, ingest latency, and
    pool saturation. A repair batch can hold `FOR SHARE` on up to 5,000 event
    rows. Empty databases finish through the same start/validation lifecycle.

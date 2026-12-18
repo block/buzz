@@ -6,6 +6,7 @@ use crate::{test_support::database_url, Db};
 use sqlx::PgPool;
 
 async fn setup() -> (PgPool, BackfillStore, MediaReferences) {
+    crate::set_media_reference_writer_enabled(true);
     let pool = PgPool::connect(&database_url()).await.unwrap();
     let store = Db::from_pool(pool.clone()).backfill_store();
     let definition = MediaReferences::new().unwrap();
@@ -314,6 +315,7 @@ async fn media_backfill_batch_first_real_eraser_observes_committed_projection() 
         .custom_created_at(ts)
         .sign_with_keys(&author)
         .unwrap();
+    crate::set_media_reference_writer_enabled(false);
     db.insert_event(crate::Scope::Home(community), &event)
         .await
         .unwrap();
@@ -321,6 +323,7 @@ async fn media_backfill_batch_first_real_eraser_observes_committed_projection() 
         crate::test_support::media_reference_count(&pool, community, &event).await,
         0
     );
+    crate::set_media_reference_writer_enabled(true);
     let limits = ExecutionLimits {
         lock_timeout: std::time::Duration::from_secs(8),
         ..ExecutionLimits::default()
@@ -486,10 +489,51 @@ async fn media_validation_resumes_across_claims_with_many_small_communities() {
                             .unwrap()
                             .div_ceil(VALIDATION_PAGES_PER_SLICE)
                 );
-                store.release(&claim).await.unwrap();
+                if slices == 1 {
+                    let fail_once = ExecutionLimits {
+                        retry: crate::backfill::RetryPolicy {
+                            max_attempts: 1,
+                            ..limits.retry
+                        },
+                        ..limits
+                    };
+                    assert_eq!(
+                        store
+                            .record_failure(
+                                &claim,
+                                BackfillState::Validating,
+                                &StepError::retryable("test failure after first committed page"),
+                                &fail_once
+                            )
+                            .await
+                            .unwrap(),
+                        crate::backfill::Disposition::Failed
+                    );
+                    store.retry(id, &operator()).await.unwrap();
+                    let retained: Option<serde_json::Value> = sqlx::query_scalar(
+                        "SELECT validation_checkpoint FROM backfills WHERE id=$1",
+                    )
+                    .bind(id.as_str())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    assert_eq!(retained, previous, "retry retains the last verified page");
+                } else {
+                    store.release(&claim).await.unwrap();
+                }
             }
             ValidationOutcome::Completed => {
                 assert!(slices > 2, "must not certify partial validation");
+                let retained: Option<serde_json::Value> =
+                    sqlx::query_scalar("SELECT validation_checkpoint FROM backfills WHERE id=$1")
+                        .bind(id.as_str())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    retained, previous,
+                    "terminal completion leaves the cursor for diagnostics"
+                );
                 println!("validated {communities} communities x 5 events in {slices} claims: elapsed={:?}, longest slice={max_slice:?}",start.elapsed());
                 return;
             }
@@ -497,4 +541,43 @@ async fn media_validation_resumes_across_claims_with_many_small_communities() {
         }
     }
     panic!("all validation pages should finish");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn media_backfill_writer_off_blocks_start_and_completion() {
+    let (_, store, definition) = setup().await;
+    let id = definition.id();
+    let limits = ExecutionLimits::default();
+    crate::set_media_reference_writer_enabled(false);
+    store
+        .start(&definition, &limits, &operator())
+        .await
+        .unwrap();
+    let blocked = store.get(id).await.unwrap().unwrap();
+    assert_eq!(blocked.state, BackfillState::Blocked);
+    assert!(blocked.started_at.is_none());
+    crate::set_media_reference_writer_enabled(true);
+    store.retry(id, &operator()).await.unwrap();
+    store
+        .start(&definition, &limits, &operator())
+        .await
+        .unwrap();
+    let claim = store
+        .claim(std::slice::from_ref(id), "writer-off", limits.lease)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::set_media_reference_writer_enabled(false);
+    assert_eq!(
+        store
+            .validate_and_complete(&definition, &claim, &limits)
+            .await
+            .unwrap(),
+        ValidationOutcome::Failed(crate::backfill::Disposition::Blocked)
+    );
+    assert_eq!(
+        store.get(id).await.unwrap().unwrap().state,
+        BackfillState::Blocked
+    );
 }
