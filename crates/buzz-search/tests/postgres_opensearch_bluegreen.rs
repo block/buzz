@@ -517,7 +517,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     }
 
     // `retire` must refuse gen 1 immediately because the 65s drain window has not elapsed.
-    let err = generations::retire(&db, &base, 1)
+    let err = generations::retire(&db, &base, 1, false)
         .await
         .expect_err("retire must refuse before 65s drain window");
     assert!(
@@ -540,7 +540,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     .expect("backdate promoted_at");
 
     assert_eq!(
-        generations::retire(&db, &base, 1)
+        generations::retire(&db, &base, 1, false)
             .await
             .expect("retire after drain window"),
         Retired::Now
@@ -704,7 +704,9 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
     let retiring =
         record_foreign_generation(&db, &prefix, 3, "retiring", version, community, &event).await;
     assert_eq!(
-        generations::retire(&db, &base, 3).await.expect("retire"),
+        generations::retire(&db, &base, 3, false)
+            .await
+            .expect("retire"),
         Retired::Now
     );
     assert!(!raw_exists(&retiring.index_name).await);

@@ -454,101 +454,6 @@ impl SearchOutboxBatch {
         (documents, removed)
     }
 
-    /// Delete the claimed rows and commit. Call once the index holds the
-    /// batch. Test-only: production code must use [`Self::complete_for_generations`]
-    /// so outcomes are tied to the specific generations that were actually written.
-    #[cfg(test)]
-    pub async fn complete(self) -> Result<()> {
-        self.complete_with(&[], &[]).await
-    }
-
-    /// Finish a batch with uniform per-event outcomes across all currently
-    /// writable generations and commit. Test-only.
-    #[cfg(test)]
-    pub async fn complete_with(mut self, retry: &[[u8; 32]], park: &[[u8; 32]]) -> Result<()> {
-        let current_writable: Vec<i64> = sqlx::query_scalar(
-            "SELECT generation FROM search_index_generations \
-             WHERE state IN ('active', 'building') \
-             ORDER BY generation",
-        )
-        .fetch_all(self.tx.conn())
-        .await?;
-        if current_writable.is_empty() {
-            return self.complete_without_generations(retry, park).await;
-        }
-        let outcomes: Vec<GenerationOutcome> = current_writable
-            .into_iter()
-            .map(|generation| GenerationOutcome {
-                generation,
-                retry: retry.to_vec(),
-                park: park.to_vec(),
-            })
-            .collect();
-        self.complete_for_generations(&outcomes).await
-    }
-
-    /// Legacy single-lane completion used only when no generations are
-    /// recorded in `search_index_generations` (such as unit/DB tests that
-    /// exercise the outbox without registering a generation).
-    #[cfg(test)]
-    async fn complete_without_generations(
-        mut self,
-        retry: &[[u8; 32]],
-        park: &[[u8; 32]],
-    ) -> Result<()> {
-        let community = self.tx.community();
-        let mut done_rows: Vec<Uuid> = Vec::new();
-        let mut park_rows: Vec<Uuid> = Vec::new();
-        let mut parked_events = std::collections::BTreeSet::<[u8; 32]>::new();
-        let mut settled_events = std::collections::BTreeSet::<[u8; 32]>::new();
-
-        for row in &self.rows {
-            let is_retry = retry.contains(&row.event_id);
-            if is_retry && !self.parked {
-                continue;
-            }
-            if is_retry || park.contains(&row.event_id) {
-                if parked_events.insert(row.event_id) {
-                    park_rows.push(row.id);
-                } else {
-                    done_rows.push(row.id);
-                }
-                settled_events.insert(row.event_id);
-            } else {
-                done_rows.push(row.id);
-                settled_events.insert(row.event_id);
-            }
-        }
-
-        if !park_rows.is_empty() {
-            sqlx::query(
-                "UPDATE search_outbox SET parked_at = now() \
-                 WHERE community_id = $1 AND id = ANY($2)",
-            )
-            .bind(community.as_uuid())
-            .bind(&park_rows)
-            .execute(self.tx.conn())
-            .await?;
-        }
-        if !done_rows.is_empty() || !settled_events.is_empty() {
-            let settled: Vec<&[u8]> = settled_events.iter().map(|e| e.as_slice()).collect();
-            sqlx::query(
-                "DELETE FROM search_outbox \
-                 WHERE community_id = $1 \
-                   AND (id = ANY($2) \
-                        OR (parked_at IS NOT NULL AND event_id = ANY($3) \
-                            AND NOT (id = ANY($4))))",
-            )
-            .bind(community.as_uuid())
-            .bind(&done_rows)
-            .bind(&settled)
-            .bind(&park_rows)
-            .execute(self.tx.conn())
-            .await?;
-        }
-        self.tx.commit().await
-    }
-
     /// Finish a batch with per-generation outcomes and commit:
     ///
     /// 1. **Re-read the writable set** (`state IN ('active', 'building')`)
@@ -806,19 +711,101 @@ impl SearchOutboxBatch {
     }
 }
 
-/// Claim up to `limit` of the oldest queued rows of one community not in
-/// `skip` and not being indexed by another worker, and read their events'
-/// current state. The batch may take every free partition of the
-/// community's queue head, so this suits a single worker; see
-/// [`claim_batch_share`].
-///
-/// Returns `None` when no other active community has unclaimed rows.
-pub async fn claim_batch(
-    pool: &PgPool,
-    limit: i64,
-    skip: &[CommunityId],
-) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_share(pool, limit, skip, 1).await
+/// Completion shortcuts for tests that do not care which generation a row
+/// targets. Production code completes through
+/// [`SearchOutboxBatch::complete_for_generations`].
+#[cfg(test)]
+impl SearchOutboxBatch {
+    /// Delete the claimed rows and commit. Call once the index holds the
+    /// batch. Test-only: production code must use [`Self::complete_for_generations`]
+    /// so outcomes are tied to the specific generations that were actually written.
+    pub async fn complete(self) -> Result<()> {
+        self.complete_with(&[], &[]).await
+    }
+
+    /// Finish a batch with uniform per-event outcomes across all currently
+    /// writable generations and commit. Test-only.
+    pub async fn complete_with(mut self, retry: &[[u8; 32]], park: &[[u8; 32]]) -> Result<()> {
+        let current_writable: Vec<i64> = sqlx::query_scalar(
+            "SELECT generation FROM search_index_generations \
+             WHERE state IN ('active', 'building') \
+             ORDER BY generation",
+        )
+        .fetch_all(self.tx.conn())
+        .await?;
+        if current_writable.is_empty() {
+            return self.complete_without_generations(retry, park).await;
+        }
+        let outcomes: Vec<GenerationOutcome> = current_writable
+            .into_iter()
+            .map(|generation| GenerationOutcome {
+                generation,
+                retry: retry.to_vec(),
+                park: park.to_vec(),
+            })
+            .collect();
+        self.complete_for_generations(&outcomes).await
+    }
+
+    /// Completion for tests that exercise the outbox without recording any
+    /// generation in `search_index_generations`.
+    async fn complete_without_generations(
+        mut self,
+        retry: &[[u8; 32]],
+        park: &[[u8; 32]],
+    ) -> Result<()> {
+        let community = self.tx.community();
+        let mut done_rows: Vec<Uuid> = Vec::new();
+        let mut park_rows: Vec<Uuid> = Vec::new();
+        let mut parked_events = std::collections::BTreeSet::<[u8; 32]>::new();
+        let mut settled_events = std::collections::BTreeSet::<[u8; 32]>::new();
+
+        for row in &self.rows {
+            let is_retry = retry.contains(&row.event_id);
+            if is_retry && !self.parked {
+                continue;
+            }
+            if is_retry || park.contains(&row.event_id) {
+                if parked_events.insert(row.event_id) {
+                    park_rows.push(row.id);
+                } else {
+                    done_rows.push(row.id);
+                }
+                settled_events.insert(row.event_id);
+            } else {
+                done_rows.push(row.id);
+                settled_events.insert(row.event_id);
+            }
+        }
+
+        if !park_rows.is_empty() {
+            sqlx::query(
+                "UPDATE search_outbox SET parked_at = now() \
+                 WHERE community_id = $1 AND id = ANY($2)",
+            )
+            .bind(community.as_uuid())
+            .bind(&park_rows)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        if !done_rows.is_empty() || !settled_events.is_empty() {
+            let settled: Vec<&[u8]> = settled_events.iter().map(|e| e.as_slice()).collect();
+            sqlx::query(
+                "DELETE FROM search_outbox \
+                 WHERE community_id = $1 \
+                   AND (id = ANY($2) \
+                        OR (parked_at IS NOT NULL AND event_id = ANY($3) \
+                            AND NOT (id = ANY($4))))",
+            )
+            .bind(community.as_uuid())
+            .bind(&done_rows)
+            .bind(&settled)
+            .bind(&park_rows)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        self.tx.commit().await
+    }
 }
 
 /// Which lane of `search_outbox` a claim reads from.
@@ -836,13 +823,26 @@ enum ClaimMode {
 /// caller can check its drain budget and lease.
 const MAX_RETIRED_DROP_BATCHES: usize = 16;
 
-/// [`claim_batch`] for one of `workers` workers: the batch locks at most
-/// `ceil(64 / workers)` of the community's partitions, picked at random
-/// among the free ones holding its oldest rows, and claims only their rows,
-/// so the other workers can index the same community at the same time.
-/// Every row of one event is in one partition, and the partition stays
-/// locked until the batch completes, so no two batches in flight hold rows
-/// of the same event.
+/// Claim up to `limit` of the oldest queued rows of one community not in
+/// `skip` and not being indexed by another worker, and read their events'
+/// current state. The batch may take every free partition of the
+/// community's queue head, so this suits a single worker; see
+/// [`claim_batch_share`]. Test-only.
+///
+/// Returns `None` when no other active community has unclaimed rows.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn claim_batch(
+    pool: &PgPool,
+    limit: i64,
+    skip: &[CommunityId],
+) -> Result<Option<SearchOutboxBatch>> {
+    claim_batch_share(pool, limit, skip, 1).await
+}
+
+/// [`claim_batch`] for one of `workers` workers, without a generation
+/// filter; see [`SearchOutboxStore::claim_batch_share_for`] for how the
+/// workers share a community. Test-only.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn claim_batch_share(
     pool: &PgPool,
     limit: i64,
@@ -860,10 +860,8 @@ pub async fn claim_batch_share(
     .await
 }
 
-/// [`claim_batch_share`] scoped to the leader's known writable `generations`.
-/// Rows tagged with a `retiring` or `retired` generation are deleted at claim;
-/// rows tagged with a generation not in `generations` and not `retiring` or
-/// `retired` are left alone.
+/// [`SearchOutboxStore::claim_batch_share_for`] over a raw pool. Test-only.
+#[cfg(test)]
 pub async fn claim_batch_share_for(
     pool: &PgPool,
     limit: i64,
@@ -876,48 +874,6 @@ pub async fn claim_batch_share_for(
         limit,
         skip,
         ClaimMode::Active { workers },
-        Some(generations),
-        crate::observability::WriterOperation::Maintenance,
-    )
-    .await
-}
-
-/// Claim up to `limit` parked rows of one active community whose `parked_at`
-/// is at least `cooldown` old (measured by Postgres `now()`), oldest parked
-/// first, and re-read their events' current state from Postgres.
-///
-/// Uses the same partition advisory locks as [`claim_batch_share`] so a
-/// parked retry never overlaps with a live batch for the same event.
-pub async fn claim_parked_batch(
-    pool: &PgPool,
-    limit: i64,
-    cooldown: std::time::Duration,
-    skip: &[CommunityId],
-) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(
-        pool,
-        limit,
-        skip,
-        ClaimMode::Parked { cooldown },
-        None,
-        crate::observability::WriterOperation::Maintenance,
-    )
-    .await
-}
-
-/// [`claim_parked_batch`] scoped to the leader's known writable `generations`.
-pub async fn claim_parked_batch_for(
-    pool: &PgPool,
-    limit: i64,
-    cooldown: std::time::Duration,
-    skip: &[CommunityId],
-    generations: &[i64],
-) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(
-        pool,
-        limit,
-        skip,
-        ClaimMode::Parked { cooldown },
         Some(generations),
         crate::observability::WriterOperation::Maintenance,
     )
@@ -1505,7 +1461,8 @@ impl SearchIndexerPool {
 }
 
 impl SearchOutboxStore {
-    /// See [`claim_batch_share`].
+    /// [`claim_batch_share`] through this store. Test-only.
+    #[cfg(test)]
     pub async fn claim_batch_share(
         &self,
         limit: i64,
@@ -1523,7 +1480,22 @@ impl SearchOutboxStore {
         .await
     }
 
-    /// See [`claim_batch_share_for`].
+    /// Claim up to `limit` of the oldest queued rows of one community not in
+    /// `skip` and not being indexed by another worker, and read their
+    /// events' current state, for one of `workers` workers: the batch locks
+    /// at most `ceil(64 / workers)` of the community's partitions, picked at
+    /// random among the free ones holding its oldest rows, and claims only
+    /// their rows, so the other workers can index the same community at the
+    /// same time. Every row of one event is in one partition, and the
+    /// partition stays locked until the batch completes, so no two batches
+    /// in flight hold rows of the same event.
+    ///
+    /// The claim is scoped to the leader's known writable `generations`.
+    /// Rows tagged with a `retiring` or `retired` generation are deleted at
+    /// claim; rows tagged with a generation not in `generations` and not
+    /// `retiring` or `retired` are left alone.
+    ///
+    /// Returns `None` when no other active community has unclaimed rows.
     pub async fn claim_batch_share_for(
         &self,
         limit: i64,
@@ -1542,25 +1514,15 @@ impl SearchOutboxStore {
         .await
     }
 
-    /// See [`claim_parked_batch`].
-    pub async fn claim_parked_batch(
-        &self,
-        limit: i64,
-        cooldown: std::time::Duration,
-        skip: &[CommunityId],
-    ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_inner(
-            &self.pool,
-            limit,
-            skip,
-            ClaimMode::Parked { cooldown },
-            None,
-            self.operation,
-        )
-        .await
-    }
-
-    /// See [`claim_parked_batch_for`].
+    /// Claim up to `limit` parked rows of one active community whose
+    /// `parked_at` is at least `cooldown` old (measured by Postgres `now()`),
+    /// oldest parked first, and re-read their events' current state from
+    /// Postgres, scoped to the leader's known writable `generations` as in
+    /// [`Self::claim_batch_share_for`].
+    ///
+    /// Uses the same partition advisory locks as
+    /// [`Self::claim_batch_share_for`] so a parked retry never overlaps with
+    /// a live batch for the same event.
     pub async fn claim_parked_batch_for(
         &self,
         limit: i64,

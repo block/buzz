@@ -4512,16 +4512,14 @@ fn search_indexer_flags_getter(
 fn search_backend_getter(
     feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
 ) -> buzz_search::BackendGetter {
-    use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
+    use settings::{SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
     let flags = Arc::clone(feature_flags);
     Arc::new(move || {
         let context = buzz_relay::settings::flags::EvaluationContext::for_process();
         let settings = flags.settings();
-        let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
-            BackendMode::Postgres => buzz_search::BackendSetting::Postgres,
-            BackendMode::Shadow => buzz_search::BackendSetting::Shadow,
-            BackendMode::OpenSearch => buzz_search::BackendSetting::OpenSearch,
-        };
-        (mode, settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context))
+        (
+            settings.get(&SEARCH_BACKEND_MODE, &context).0,
+            settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context),
+        )
     })
 }

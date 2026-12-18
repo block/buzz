@@ -873,7 +873,8 @@ mod tests {
 
     #[test]
     fn test_search_backend_reads_names_or_numbers_from_env_and_only_numbers_from_the_provider() {
-        use crate::settings::{BackendMode, SEARCH_BACKEND_MODE};
+        use crate::settings::SEARCH_BACKEND_MODE;
+        use buzz_search::BackendSetting;
         static BACKEND: Registry = Registry {
             startup: &[],
             live: &[&SEARCH_BACKEND_MODE],
@@ -889,29 +890,29 @@ mod tests {
         };
         assert_eq!(
             mode(&[("BUZZ_SEARCH_BACKEND", "1")], None),
-            BackendMode::Shadow
+            BackendSetting::Shadow
         );
         assert_eq!(
             mode(
                 &[("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND", "7")],
                 None
             ),
-            BackendMode::Postgres
+            BackendSetting::Postgres
         );
         assert_eq!(
             mode(&[("BUZZ_SEARCH_BACKEND", "postgres")], Some(Value::Int(1))),
-            BackendMode::Shadow
+            BackendSetting::Shadow
         );
         assert_eq!(
             mode(&[("BUZZ_SEARCH_BACKEND", "shadow")], Some(Value::Int(7))),
-            BackendMode::Shadow
+            BackendSetting::Shadow
         );
         assert_eq!(
             mode(
                 &[("BUZZ_SEARCH_BACKEND", "shadow")],
                 Some(Value::Str("opensearch".into()))
             ),
-            BackendMode::Shadow
+            BackendSetting::Shadow
         );
     }
 }
