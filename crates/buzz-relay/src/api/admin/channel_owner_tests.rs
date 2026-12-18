@@ -99,7 +99,7 @@ async fn a_moderator_is_refused_and_an_operator_is_not() {
     // reaches the channel lookup.
     let (status, body) = grant(&state, &test_operator_keys(), &host).await;
     assert_eq!(
-        (status, &body["code"]),
+        (status, &body["error"]["code"]),
         (StatusCode::NOT_FOUND, &Value::from("channel_not_found")),
         "{body}"
     );
