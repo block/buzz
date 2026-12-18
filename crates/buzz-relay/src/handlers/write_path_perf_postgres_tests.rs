@@ -965,21 +965,21 @@ async fn bench_500_permanent_channel_kind9_writes_before_vs_after() {
     );
     assert_eq!(
         warm_opt_db_stmts,
-        WARM_N * 6,
-        "freshly warmed optimized write path must execute 6 SQL statements per write"
+        WARM_N * 8,
+        "freshly warmed optimized write path must execute 8 SQL statements per write"
     );
     assert_eq!(
         warm_ingest_stmts,
-        WARM_N * 6,
-        "freshly warmed permanent-channel ingest_event must execute 6 SQL statements per write"
+        WARM_N * 8,
+        "freshly warmed permanent-channel ingest_event must execute 8 SQL statements per write"
     );
     assert!(
-        (N * 6..N * 7).contains(&opt_db_stmts),
-        "optimized write path must stay near 6 SQL statements per write even if caches refill under slow CI: got {opt_db_stmts}"
+        (N * 8..N * 9).contains(&opt_db_stmts),
+        "optimized write path must stay near 8 SQL statements per write even if caches refill under slow CI: got {opt_db_stmts}"
     );
     assert!(
-        (N * 6..N * 7).contains(&ingest_stmts),
-        "optimized permanent-channel ingest_event must stay near 6 SQL statements per write even if caches refill under slow CI: got {ingest_stmts}"
+        (N * 8..N * 9).contains(&ingest_stmts),
+        "optimized permanent-channel ingest_event must stay near 8 SQL statements per write even if caches refill under slow CI: got {ingest_stmts}"
     );
     assert!(
         opt_db_rtts < base_rtts && ingest_rtts < base_rtts,

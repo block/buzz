@@ -111,7 +111,7 @@ pub struct CommunityTx {
     scope: WriteScope,
     /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
-    skip_ttl_refresh_channels: BTreeSet<Uuid>,
+    presumed_permanent_channels: BTreeSet<Uuid>,
     search_outbox_enqueued: Vec<[u8; 32]>,
     /// Activity rows [`CommunityTx::commit`] hands off once committed.
     activity: BTreeMap<Uuid, crate::store::activity::Staged>,
@@ -156,7 +156,7 @@ impl CommunityTx {
             tx,
             scope,
             ttl_refresh_channels: BTreeSet::new(),
-            skip_ttl_refresh_channels: BTreeSet::new(),
+            presumed_permanent_channels: BTreeSet::new(),
             search_outbox_enqueued: Vec::new(),
             activity: BTreeMap::new(),
             arrivals: Vec::new(),
@@ -186,7 +186,7 @@ impl CommunityTx {
             tx,
             scope,
             ttl_refresh_channels: BTreeSet::new(),
-            skip_ttl_refresh_channels: BTreeSet::new(),
+            presumed_permanent_channels: BTreeSet::new(),
             search_outbox_enqueued: Vec::new(),
             activity: BTreeMap::new(),
             arrivals: Vec::new(),
@@ -251,12 +251,12 @@ impl CommunityTx {
             .await?)
     }
 
-    /// Skip [`CommunityTx::commit`]'s channel TTL refresh for `channel`, used
-    /// when the caller already knows the channel is permanent (`ttl_seconds IS
-    /// NULL`).
-    pub fn skip_channel_ttl_refresh(&mut self, channel: Uuid) {
-        self.skip_ttl_refresh_channels.insert(channel);
-        self.ttl_refresh_channels.remove(&channel);
+    /// Mark `channel` as permanent (`ttl_seconds IS NULL`) in the caller's
+    /// earlier read. [`CommunityTx::commit`] then confirms that under the TTL
+    /// lock instead of running the savepointed refresh, and still refreshes the
+    /// deadline if a TTL change landed after the caller's read.
+    pub fn presume_channel_permanent(&mut self, channel: Uuid) {
+        self.presumed_permanent_channels.insert(channel);
     }
 
     pub(crate) fn mark_search_outbox_enqueued(&mut self, event_id: [u8; 32]) {
@@ -281,9 +281,7 @@ impl CommunityTx {
     pub(crate) fn record_channel_event(&mut self, channel_id: Option<Uuid>, kind: i32) {
         if let Some(channel) = crate::store::event_follow_up::ttl_refresh_channel(channel_id, kind)
         {
-            if !self.skip_ttl_refresh_channels.contains(&channel) {
-                self.ttl_refresh_channels.insert(channel);
-            }
+            self.ttl_refresh_channels.insert(channel);
         }
     }
 
@@ -301,6 +299,7 @@ impl CommunityTx {
                 &mut self.tx,
                 self.scope.community(),
                 &channels,
+                &self.presumed_permanent_channels,
             )
             .await?;
         }

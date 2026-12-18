@@ -5020,7 +5020,7 @@ pub async fn persist_dm_message(
         .begin_event_write_transaction(buzz_db::WriteScope::Channel(tenant.community(), channel_id))
         .await?;
     if !refresh_channel_ttl {
-        tx.skip_channel_ttl_refresh(channel_id);
+        tx.presume_channel_permanent(channel_id);
     }
     let stored =
         persist_dm_message_in_transaction(&mut tx, state, event, channel_id, thread_meta).await?;

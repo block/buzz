@@ -224,7 +224,7 @@ pub async fn insert_reaction_event_with_thread_metadata_with_ttl_refresh(
     .await?;
     if !refresh_channel_ttl {
         if let Some(ch) = channel_id {
-            tx.skip_channel_ttl_refresh(ch);
+            tx.presume_channel_permanent(ch);
         }
     }
     let outcome = insert_reaction_event_in_transaction(

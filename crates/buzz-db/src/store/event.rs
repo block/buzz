@@ -3587,7 +3587,7 @@ impl Db {
         tx.set_push_enqueue(self.push_enqueue.clone());
         if !refresh_channel_ttl {
             if let Some(ch) = channel_id {
-                tx.skip_channel_ttl_refresh(ch);
+                tx.presume_channel_permanent(ch);
             }
         }
         let result = crate::event::insert_event_with_thread_metadata_in_transaction(

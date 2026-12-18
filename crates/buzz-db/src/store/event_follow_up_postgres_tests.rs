@@ -1156,35 +1156,21 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .expect("create expiring channel");
     assert_eq!(expiring.ttl_seconds, Some(3600));
 
-    let mut locker = db.pool().begin().await.expect("begin locker tx");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(crate::channel::channel_ttl_lock_key(
-            community,
-            permanent.id,
-        ))
-        .execute(&mut *locker)
-        .await
-        .expect("acquire exclusive channel ttl lock");
-
     let perm_event = EventBuilder::new(Kind::Custom(9), "permanent msg")
         .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
         .sign_with_keys(&keys)
         .expect("sign permanent event");
 
-    let (_stored, inserted) = timeout(
-        Duration::from_secs(2),
-        db.insert_event_with_thread_metadata_with_ttl_refresh(
+    let (_stored, inserted) = db
+        .insert_event_with_thread_metadata_with_ttl_refresh(
             Scope::Channel(community, permanent.id),
             &perm_event,
             None,
             false,
-        ),
-    )
-    .await
-    .expect("permanent channel write must not block on TTL advisory lock")
-    .expect("insert permanent event");
+        )
+        .await
+        .expect("insert permanent event");
     assert!(inserted);
-    locker.rollback().await.expect("release locker");
 
     let perm_deadline: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT ttl_deadline FROM channels WHERE community_id = $1 AND id = $2")
@@ -1350,6 +1336,128 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
     assert_eq!(
         stale_outbox, 0,
         "rolled-back floor rejection must not leave outbox row"
+    );
+
+    db.pool().close().await;
+}
+
+async fn read_ttl_deadline(
+    db: &Db,
+    community: CommunityId,
+    channel: Uuid,
+) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT ttl_deadline FROM channels WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(channel)
+        .fetch_one(db.pool())
+        .await
+        .expect("read ttl_deadline")
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn presumed_permanent_write_refreshes_ttl_enabled_after_the_callers_read() {
+    use crate::channel::{ChannelType, ChannelVisibility};
+
+    let db = connect(false).await;
+    let community = create_community(db.pool()).await;
+    let keys = Keys::generate();
+    let pubkey = keys.public_key().to_bytes();
+    let create = |name: &'static str| {
+        let db = db.clone();
+        async move {
+            db.create_channel(
+                Scope::Home(community),
+                name,
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &pubkey,
+                None,
+            )
+            .await
+            .expect("create permanent channel")
+        }
+    };
+    let message = |channel: Uuid, content: &str| {
+        EventBuilder::new(Kind::Custom(9), content)
+            .tag(Tag::parse(["h", &channel.to_string()]).expect("h tag"))
+            .sign_with_keys(&keys)
+            .expect("sign message")
+    };
+    let stale_deadline = Utc::now() + chrono::Duration::seconds(600);
+    let enable_ttl = "UPDATE channels SET ttl_seconds = 3600, ttl_deadline = $3 \
+                      WHERE community_id = $1 AND id = $2";
+
+    let committed_before = create("ttl-enabled-before-commit").await;
+    sqlx::query(enable_ttl)
+        .bind(community.as_uuid())
+        .bind(committed_before.id)
+        .bind(stale_deadline)
+        .execute(db.pool())
+        .await
+        .expect("enable ttl");
+    db.insert_event_with_thread_metadata_with_ttl_refresh(
+        Scope::Channel(community, committed_before.id),
+        &message(committed_before.id, "stale permanent hint"),
+        None,
+        false,
+    )
+    .await
+    .expect("insert with stale permanent hint");
+    let refreshed = read_ttl_deadline(&db, community, committed_before.id).await;
+    assert!(
+        refreshed.is_some_and(|deadline| deadline > stale_deadline + chrono::Duration::seconds(2400)),
+        "a TTL enabled before commit must be refreshed despite the permanent hint: got {refreshed:?}"
+    );
+
+    let concurrent = create("ttl-enabled-concurrently").await;
+    let mut ttl_change = db.pool().begin().await.expect("begin ttl change");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(crate::channel::channel_ttl_lock_key(
+            community,
+            concurrent.id,
+        ))
+        .execute(&mut *ttl_change)
+        .await
+        .expect("acquire exclusive channel ttl lock");
+    sqlx::query(enable_ttl)
+        .bind(community.as_uuid())
+        .bind(concurrent.id)
+        .bind(stale_deadline)
+        .execute(&mut *ttl_change)
+        .await
+        .expect("enable ttl in open transaction");
+
+    let event = message(concurrent.id, "racing permanent hint");
+    let writer = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db.insert_event_with_thread_metadata_with_ttl_refresh(
+                Scope::Channel(community, concurrent.id),
+                &event,
+                None,
+                false,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !writer.is_finished(),
+        "a write presumed permanent must wait for an in-flight TTL change before committing"
+    );
+    ttl_change.commit().await.expect("commit ttl change");
+    timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("write must finish once the TTL change commits")
+        .expect("writer task")
+        .expect("insert racing event");
+    let refreshed = read_ttl_deadline(&db, community, concurrent.id).await;
+    assert!(
+        refreshed
+            .is_some_and(|deadline| deadline > stale_deadline + chrono::Duration::seconds(2400)),
+        "a write committing after a TTL change must refresh the new deadline: got {refreshed:?}"
     );
 
     db.pool().close().await;
