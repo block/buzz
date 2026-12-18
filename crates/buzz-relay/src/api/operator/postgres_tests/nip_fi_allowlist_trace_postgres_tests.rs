@@ -203,7 +203,11 @@ mod postgres_tests {
         assert_eq!(f.switch_command(disable, false).await, StatusCode::OK);
         assert_eq!(f.switch_command(Uuid::new_v4(), true).await, StatusCode::OK);
         // A session of the retired issuer, opened after the first disable.
-        const ISSUER: &str = "https://retired-issuer.example";
+        let issuer = format!(
+            "{}https://{}",
+            buzz_core::nip_fi::VIRTUAL_ISSUER_PREFIX,
+            f.host
+        );
         let cancel = tokio_util::sync::CancellationToken::new();
         let conn_id = Uuid::new_v4();
         let mgr = &f.state.conn_manager;
@@ -224,7 +228,7 @@ mod postgres_tests {
             conn_id,
             vec![7u8; 32],
             Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
-                ISSUER, None, 3,
+                &issuer, None, 3,
             )),
         );
         sqlx::query(
@@ -233,7 +237,7 @@ mod postgres_tests {
              'retired', jsonb_build_object('issuer', $2::text, 'through', 8)) WHERE id = $1",
         )
         .bind(disable)
-        .bind(ISSUER)
+        .bind(&issuer)
         .execute(f.state.db.pool())
         .await
         .expect("owe the disable's effect");
