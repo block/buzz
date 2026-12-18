@@ -1276,25 +1276,71 @@ impl SqlCountingProxy {
                     let _ = upstream.set_nodelay(true);
                     let (mut cr, mut cw) = client.into_split();
                     let (mut ur, mut uw) = upstream.into_split();
+                    // Queries and Syncs the server has not yet answered with
+                    // ReadyForQuery. A Query or Sync sent while this is zero
+                    // starts a new round trip; one sent while it is non-zero was
+                    // pipelined.
+                    let awaiting_ready = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let server_awaiting_ready = awaiting_ready.clone();
                     let s2c = tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut ur, &mut cw).await;
+                        use std::sync::atomic::Ordering;
+                        let mut buf = Vec::<u8>::new();
+                        let mut chunk = [0u8; 8192];
+                        let mut startup_done = false;
+                        while let Ok(n) = ur.read(&mut chunk).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            loop {
+                                // Untyped single-byte 'N' refuses an SSLRequest or
+                                // GSSENCRequest before the first typed message.
+                                if !startup_done {
+                                    match buf.first() {
+                                        Some(b'N') => {
+                                            buf.drain(..1);
+                                            continue;
+                                        }
+                                        Some(_) => startup_done = true,
+                                        None => break,
+                                    }
+                                }
+                                if buf.len() < 5 {
+                                    break;
+                                }
+                                let len =
+                                    u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                                let total = 1 + len;
+                                if buf.len() < total {
+                                    break;
+                                }
+                                if buf[0] == b'Z' {
+                                    let _ = server_awaiting_ready.fetch_update(
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                        |pending| Some(pending.saturating_sub(1)),
+                                    );
+                                }
+                                buf.drain(..total);
+                            }
+                            // Forward only after recording ReadyForQuery, so the
+                            // client cannot answer before the count drops.
+                            if cw.write_all(&chunk[..n]).await.is_err() {
+                                break;
+                            }
+                        }
                     });
                     let mut buf = Vec::<u8>::new();
                     let mut chunk = [0u8; 8192];
                     let mut startup_done = false;
                     let mut stmts = std::collections::HashMap::<String, String>::new();
                     let mut portals = std::collections::HashMap::<String, String>::new();
+                    let mut executed_since_sync = false;
                     while let Ok(n) = cr.read(&mut chunk).await {
                         if n == 0 {
                             break;
                         }
-                        if uw.write_all(&chunk[..n]).await.is_err() {
-                            break;
-                        }
                         buf.extend_from_slice(&chunk[..n]);
-                        let mut saw_roundtrip_trigger = false;
-                        let mut saw_query_or_exec = false;
-                        let mut saw_sync = false;
                         loop {
                             if !startup_done {
                                 if buf.len() < 8 {
@@ -1331,8 +1377,14 @@ impl SqlCountingProxy {
                                             counts.lock().unwrap().record_sql(sql);
                                         }
                                     }
-                                    saw_roundtrip_trigger = true;
-                                    saw_query_or_exec = true;
+                                    let mut c = counts.lock().unwrap();
+                                    if awaiting_ready
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        == 0
+                                    {
+                                        c.wire_rtts += 1;
+                                    }
+                                    executed_since_sync = false;
                                 }
                                 b'P' => {
                                     if let Some(n1) = payload.iter().position(|&b| b == 0) {
@@ -1368,22 +1420,29 @@ impl SqlCountingProxy {
                                             }
                                         }
                                     }
-                                    saw_query_or_exec = true;
+                                    executed_since_sync = true;
                                 }
                                 b'S' => {
-                                    saw_roundtrip_trigger = true;
-                                    saw_sync = true;
+                                    let mut c = counts.lock().unwrap();
+                                    if awaiting_ready
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        == 0
+                                    {
+                                        c.wire_rtts += 1;
+                                        if !executed_since_sync {
+                                            c.bare_syncs += 1;
+                                        }
+                                    }
+                                    executed_since_sync = false;
                                 }
                                 _ => {}
                             }
                             buf.drain(..total);
                         }
-                        if saw_roundtrip_trigger {
-                            let mut c = counts.lock().unwrap();
-                            c.wire_rtts += 1;
-                            if saw_sync && !saw_query_or_exec {
-                                c.bare_syncs += 1;
-                            }
+                        // Count before forwarding, so the server's ReadyForQuery
+                        // cannot arrive ahead of the increment.
+                        if uw.write_all(&chunk[..n]).await.is_err() {
+                            break;
                         }
                     }
                     s2c.abort();
