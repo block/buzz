@@ -11,6 +11,8 @@ CREATE TABLE channel_import_jobs (
     cutoff_before_ts BIGINT,
     requester_pubkey BYTEA NOT NULL CHECK (length(requester_pubkey) = 32),
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    lease_token UUID,
+    lease_expires_at TIMESTAMPTZ,
     warm_until TIMESTAMPTZ,
     writer_pinned_until TIMESTAMPTZ,
     total_messages INTEGER NOT NULL DEFAULT 0 CHECK (total_messages >= 0),
@@ -30,6 +32,10 @@ CREATE UNIQUE INDEX idx_channel_import_jobs_active_source
 CREATE INDEX idx_channel_import_jobs_queued
     ON channel_import_jobs (created_at ASC, id ASC)
     WHERE status = 'queued';
+
+CREATE INDEX idx_channel_import_jobs_running_lease
+    ON channel_import_jobs (lease_expires_at)
+    WHERE status = 'running';
 
 CREATE INDEX idx_channel_import_jobs_writer_pin
     ON channel_import_jobs (community_id, target_channel_id)
