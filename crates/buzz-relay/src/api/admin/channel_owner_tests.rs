@@ -176,4 +176,13 @@ async fn a_grant_replays_after_its_receiver_becomes_a_moderator() {
         "{again}"
     );
     assert_eq!(again["actionId"], first["actionId"]);
+
+    // A new request for the now-moderator receiver is refused at the route.
+    let fresh = json!({ "requestId": Uuid::new_v4(), "channelId": channel });
+    let (status, refused) = post(&state, &operator, &host, &receiver.to_hex(), &fresh).await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::CONFLICT, &Value::from("target_is_staff")),
+        "{refused}"
+    );
 }
