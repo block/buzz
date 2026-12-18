@@ -91,6 +91,7 @@ impl Db {
         installation: &str,
         ids: &[Vec<u8>],
         mutes: bool,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<PreviewCandidate>> {
         let (community, actor) = scope.user_key()?;
         if ids.len() > 64 {
@@ -163,6 +164,11 @@ impl Db {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
+        // The HTTP timeout alone leaves PostgreSQL holding the writer.
+        // Account for admission and checkout even when mute joins are off.
+        use sqlx::Connection as _;
+        let mut tx = connection.begin().await?;
+        set_mute_timeout(&mut tx, deadline).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(actor.to_bytes().as_slice())
@@ -170,8 +176,9 @@ impl Db {
             .bind(crate::store::activity::HORIZON_SECONDS as f64)
             .bind(ids)
             .bind(crate::channel_to_db(None))
-            .fetch_all(&mut *connection)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         drop(connection);
         let mut candidates = Vec::with_capacity(rows.len());
         for row in rows {

@@ -51,7 +51,8 @@ pub(super) async fn lookup(
     if uri.query().is_some() || body.len() > 8192 {
         return Err(Error::invalid());
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    tokio::time::timeout_at(deadline, async {
         let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
         let request: Candidates = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
         let ids = request.ids()?;
@@ -69,6 +70,7 @@ pub(super) async fn lookup(
                 &request.installation_id,
                 &ids,
                 state.config.push_v1_mutes_enabled,
+                deadline,
             )
             .await
             .map_err(|err| {

@@ -1884,7 +1884,13 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
     assert_eq!(
         room.state
             .db
-            .push_preview_candidates(scope, "phone", &ids, false)
+            .push_preview_candidates(
+                scope,
+                "phone",
+                &ids,
+                false,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2)
+            )
             .await
             .unwrap()
             .len(),
@@ -2040,7 +2046,13 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
     let rows = room
         .state
         .db
-        .push_preview_candidates(Scope::User(room.community, reader), "phone", &ids, true)
+        .push_preview_candidates(
+            Scope::User(room.community, reader),
+            "phone",
+            &ids,
+            true,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
         .await
         .unwrap();
     assert_eq!(rows.len(), 64);
@@ -2052,4 +2064,75 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
         assert_eq!(row.title, index % 4 == 3);
         assert_eq!(row.agents_only, index % 4 == 3);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_release_the_writer_while_events_stays_locked() {
+    use tokio::time::{timeout, Duration};
+    let mut room = Accessory::new().await;
+    let pool = room.state.db.pool().clone();
+    // Only lock the database allocated to this test attempt.
+    let identity = [
+        "NEXTEST_RUN_ID",
+        "NEXTEST_BINARY_ID",
+        "NEXTEST_TEST_NAME",
+        "NEXTEST_ATTEMPT_ID",
+    ]
+    .map(|key| std::env::var(key).expect("run with scripts/postgres-test-run.sh"))
+    .join(":");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        database,
+        format!(
+            "buzz_nt_{}",
+            &hex::encode(Sha256::digest(identity.as_bytes()))[..24]
+        )
+    );
+    let writer = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    for mutes in [false, true] {
+        let state = Arc::make_mut(&mut room.state);
+        state.db = buzz_db::Db::from_pool(writer.clone());
+        let config = Arc::make_mut(&mut state.config);
+        config.push_enabled = true;
+        config.push_v1_mutes_enabled = mutes;
+        let path = "/buzz/v1/push/eligible";
+        let body =
+            serde_json::to_vec(&json!({"installation_id":"phone","event_ids":["ab".repeat(32)]}))
+                .unwrap();
+        let lookup = || {
+            let auth = proof(&room.actor, &room.host, path, "POST", Some(&body));
+            let state = room.state.clone();
+            let host = &room.host;
+            let bytes = &body;
+            async move {
+                request(state, host, path, "POST", Some(&auth), bytes)
+                    .await
+                    .0
+            }
+        };
+        assert_eq!(lookup().await, StatusCode::OK);
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        assert_eq!(lookup().await, StatusCode::SERVICE_UNAVAILABLE);
+        timeout(
+            Duration::from_secs(1),
+            sqlx::query("SELECT 1").execute(&writer),
+        )
+        .await
+        .expect("preview query retained the only writer after the HTTP deadline")
+        .unwrap();
+        lock.rollback().await.unwrap();
+    }
+    writer.close().await;
 }
