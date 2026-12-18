@@ -2840,6 +2840,10 @@ async fn count_member_events(
     )
     .await?;
 
+    let members_only = crate::members_only::for_tenant(state, tenant)
+        .await
+        .map_err(|e| internal_error(&format!("membership policy lookup: {e}")))?;
+
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
         if let Some(channel) =
@@ -2914,6 +2918,8 @@ async fn count_member_events(
             }
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            query.relay_member_authors_only =
+                members_only && crate::handlers::req::is_people_directory(filter);
             if crate::handlers::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -2986,6 +2992,8 @@ async fn count_member_events(
             }
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            query.relay_member_authors_only =
+                members_only && crate::handlers::req::is_people_directory(filter);
 
             if crate::handlers::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

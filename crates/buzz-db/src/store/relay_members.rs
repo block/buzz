@@ -69,16 +69,46 @@ pub(crate) async fn lock_channel_add_candidates<'a>(
     pubkeys: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<std::collections::HashSet<String>> {
     crate::relay_invite::lock_admission_shared(conn, community).await?;
-    let keys: Vec<String> = pubkeys.into_iter().map(hex::encode).collect();
-    let admitted: Vec<String> = sqlx::query_scalar(
+    let raw_keys: Vec<Vec<u8>> = pubkeys.into_iter().map(|k| k.to_vec()).collect();
+    if raw_keys.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let agent_owners: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT pubkey, agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND agent_owner_pubkey IS NOT NULL",
+    )
+    .bind(community.as_uuid())
+    .bind(&raw_keys)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut lock_keys: Vec<String> = raw_keys.iter().map(hex::encode).collect();
+    for (_, owner) in &agent_owners {
+        lock_keys.push(hex::encode(owner));
+    }
+    lock_keys.sort();
+    lock_keys.dedup();
+    let member_rows: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2) \
          ORDER BY pubkey FOR KEY SHARE",
     )
     .bind(community.as_uuid())
-    .bind(&keys)
+    .bind(&lock_keys)
     .fetch_all(conn)
-    .await?;
-    Ok(admitted.into_iter().collect())
+    .await?
+    .into_iter()
+    .collect();
+    let mut admitted = std::collections::HashSet::new();
+    for key in raw_keys.iter().map(hex::encode) {
+        if member_rows.contains(&key) {
+            admitted.insert(key);
+        }
+    }
+    for (agent, owner) in &agent_owners {
+        if member_rows.contains(&hex::encode(owner)) {
+            admitted.insert(hex::encode(agent));
+        }
+    }
+    Ok(admitted)
 }
 
 /// `pubkey`'s role in `community`, read `FOR SHARE` on `conn` so a
@@ -461,10 +491,28 @@ async fn commit_member_removal(
 ) -> Result<MembershipRemoval> {
     let community = tx.community();
     let relay_pubkey = relay_keypair.public_key().to_bytes();
-    let pubkeys: Vec<Vec<u8>> = removed
+    let mut pubkeys: Vec<Vec<u8>> = removed
         .iter()
         .map(|key| hex::decode(key).map_err(|e| DbError::InvalidData(e.to_string())))
         .collect::<Result<_>>()?;
+    let owned_agents: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT u.pubkey FROM users u \
+         WHERE u.community_id = $1 AND u.agent_owner_pubkey = ANY($2) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM relay_members rm \
+               WHERE rm.community_id = u.community_id AND rm.pubkey = encode(u.pubkey, 'hex') \
+           )",
+    )
+    .bind(community.as_uuid())
+    .bind(&pubkeys)
+    .fetch_all(tx.conn())
+    .await?;
+    for agent in owned_agents {
+        if !pubkeys.contains(&agent) {
+            pubkeys.push(agent);
+        }
+    }
+    // scope-lint: roster: community departure cleans up every active membership, writers included
     let channels: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT channel_id FROM channel_members \
          WHERE community_id = $1 AND pubkey = ANY($2) AND removed_at IS NULL ORDER BY channel_id",
@@ -491,6 +539,7 @@ async fn commit_member_removal(
             .is_some_and(crate::channel::group_metadata_uses_members);
         let mut changed = false;
         for key in &pubkeys {
+            // scope-lint: roster: community departure soft-removes every active membership, writers included
             let updated = sqlx::query(
                 "UPDATE channel_members SET removed_at = clock_timestamp(), \
                  sync_modified_at = clock_timestamp(), removed_by = $4 \

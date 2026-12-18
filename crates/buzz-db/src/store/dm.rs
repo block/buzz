@@ -298,6 +298,7 @@ pub async fn create_dm(
         created_by,
         by_people,
         policy,
+        false,
     )
     .await?;
     tx.commit().await?;
@@ -325,6 +326,35 @@ pub async fn create_dm_if_missing(
     .await
 }
 
+async fn create_dm_with_policy(
+    pool: &PgPool,
+    community_id: CommunityId,
+    participants: &[&[u8]],
+    created_by: &[u8],
+    by_people: bool,
+    policy: AgentAddPolicy<'_>,
+    members_only: bool,
+) -> Result<(ChannelRecord, bool)> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    let found = find_or_create_dm(
+        tx.conn(),
+        community_id,
+        participants,
+        created_by,
+        by_people,
+        policy,
+        members_only,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(found)
+}
+
 /// [`create_dm`] on the caller's transaction, so a caller holding a DM's lock
 /// makes the new DM without another connection.
 async fn find_or_create_dm(
@@ -334,6 +364,7 @@ async fn find_or_create_dm(
     created_by: &[u8],
     by_people: bool,
     policy: AgentAddPolicy<'_>,
+    members_only: bool,
 ) -> Result<(ChannelRecord, bool)> {
     if participants.len() < 2 {
         return Err(DbError::InvalidData(
@@ -366,6 +397,21 @@ async fn find_or_create_dm(
     let direct = participants.len() == 2 && participants.contains(&created_by);
     if !direct {
         check_joining_agents(conn, community_id, created_by, participants, policy).await?;
+    }
+
+    if members_only {
+        let admitted = crate::relay_members::lock_channel_add_candidates(
+            &mut *conn,
+            community_id,
+            participants.iter().copied(),
+        )
+        .await?;
+        if participants
+            .iter()
+            .any(|key| !admitted.contains(&hex::encode(key)))
+        {
+            return Err(DbError::AccessDenied("target is not a relay member".into()));
+        }
     }
 
     // Name the DM based on participant count.
@@ -606,6 +652,7 @@ pub async fn open_dm(
     created_by: &[u8],
     by_people: bool,
     policy: AgentAddPolicy<'_>,
+    members_only: bool,
 ) -> Result<(ChannelRecord, bool)> {
     let mut all: Vec<&[u8]> = vec![created_by];
     for pk in pubkeys {
@@ -629,8 +676,16 @@ pub async fn open_dm(
         return reopen_dm(pool, community_id, existing, created_by).await;
     }
 
-    let (channel, created) =
-        create_dm(pool, community_id, &all, created_by, by_people, policy).await?;
+    let (channel, created) = create_dm_with_policy(
+        pool,
+        community_id,
+        &all,
+        created_by,
+        by_people,
+        policy,
+        members_only,
+    )
+    .await?;
     if created {
         Ok((channel, true))
     } else {
@@ -921,6 +976,7 @@ pub async fn fork_dm(
         actor,
         by_people && people_join,
         policy,
+        false,
     )
     .await?;
     if !created {
@@ -1508,6 +1564,7 @@ impl Db {
         created_by: &[u8],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
+        members_only: bool,
     ) -> Result<(ChannelRecord, bool)> {
         let community_id = scope.home_key()?;
         crate::dm::open_dm(
@@ -1517,6 +1574,7 @@ impl Db {
             created_by,
             by_people,
             policy,
+            members_only,
         )
         .await
     }

@@ -951,7 +951,8 @@ pub(crate) async fn put_members_with_event(
         pubkey: &actor,
         invite_refusals: Some(&invite_refusals),
     };
-    let results = put_members_on(&mut tx, channel_id, targets, Some(actor), admitted.as_ref()).await?;
+    let results =
+        put_members_on(&mut tx, channel_id, targets, Some(actor), admitted.as_ref()).await?;
     if results.iter().all(Result::is_err) {
         tx.rollback().await?;
         return Ok(MemberPutEventWrite::Refused(

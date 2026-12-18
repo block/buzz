@@ -963,7 +963,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     push_author_only_visibility(qb, col_prefix, q);
 }
 
-// scope-lint: manual: relay_members joins on the caller's events community_id
+// scope-lint: manual: relay_members and users join on the caller's events community_id
 fn push_relay_member_authors(
     qb: &mut QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
@@ -972,7 +972,9 @@ fn push_relay_member_authors(
     if q.relay_member_authors_only {
         let table = col_prefix.strip_suffix('.').unwrap_or("events");
         qb.push(format!(
-            " AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = {table}.community_id AND rm.pubkey = encode({table}.pubkey, 'hex'))"
+            " AND (EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = {table}.community_id AND rm.pubkey = encode({table}.pubkey, 'hex')) \
+             OR EXISTS (SELECT 1 FROM users u JOIN relay_members rm ON rm.community_id = u.community_id AND rm.pubkey = encode(u.agent_owner_pubkey, 'hex') \
+             WHERE u.community_id = {table}.community_id AND u.pubkey = {table}.pubkey AND u.agent_owner_pubkey IS NOT NULL))"
         ));
     }
 }

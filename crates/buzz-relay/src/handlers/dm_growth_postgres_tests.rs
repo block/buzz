@@ -619,6 +619,7 @@ async fn the_moderation_dm_cannot_grow() {
             &relay,
             false,
             &|_: &str, _: &[u8]| Ok(()),
+            false,
         )
         .await
         .expect("moderation dm");

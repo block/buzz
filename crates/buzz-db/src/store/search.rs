@@ -675,7 +675,15 @@ pub(crate) async fn search(
     qb.push("::tsquery");
 
     if members_only {
-        qb.push(" AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = events.community_id AND rm.pubkey = encode(events.pubkey, 'hex'))");
+        qb.push(
+            " AND (EXISTS (SELECT 1 FROM relay_members rm \
+             WHERE rm.community_id = events.community_id AND rm.pubkey = encode(events.pubkey, 'hex')) \
+             OR EXISTS (SELECT 1 FROM users u \
+             JOIN relay_members rm ON rm.community_id = u.community_id \
+               AND rm.pubkey = encode(u.agent_owner_pubkey, 'hex') \
+             WHERE u.community_id = events.community_id AND u.pubkey = events.pubkey \
+               AND u.agent_owner_pubkey IS NOT NULL))",
+        );
     }
     // Search is a current-state surface; old artifact snapshots cannot match.
     qb.push(" AND (events.kind <> 45010 OR EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id=events.community_id AND ah.event_id=events.id AND NOT ah.deleted))");
@@ -906,9 +914,11 @@ pub(crate) async fn search_profile_names(
          rank, created_at FROM matches",
     );
     if members_only {
-        qb.push(" WHERE EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = ")
+        qb.push(" WHERE (EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = ")
             .push_bind(*community.as_uuid())
-            .push(" AND rm.pubkey = encode(matches.person, 'hex'))");
+            .push(" AND rm.pubkey = encode(matches.person, 'hex')) OR EXISTS (SELECT 1 FROM users u JOIN relay_members rm ON rm.community_id = u.community_id AND rm.pubkey = encode(u.agent_owner_pubkey, 'hex') WHERE u.community_id = ")
+            .push_bind(*community.as_uuid())
+            .push(" AND u.pubkey = matches.person AND u.agent_owner_pubkey IS NOT NULL))");
     }
     qb.push(
         " ORDER BY person, tier, rank DESC, created_at DESC) AS best \

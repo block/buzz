@@ -639,6 +639,9 @@ async fn handle_dm_open(
     //    agents join a reopened DM: someone who left is not added back.
     let all_refs: Vec<&[u8]> = all_bytes.iter().map(|b| b.as_slice()).collect();
     let policy = agent_add_policy(&self_bytes);
+    let members_only = crate::members_only::for_tenant(state, tenant)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: membership policy lookup: {e}")))?;
     let (channel, was_created) = state
         .db
         .open_dm(
@@ -647,6 +650,7 @@ async fn handle_dm_open(
             &self_bytes,
             include_history,
             &policy,
+            members_only,
         )
         .await
         .map_err(dm_write_error)?;
@@ -654,7 +658,15 @@ async fn handle_dm_open(
         Vec::new()
     } else {
         let named_agents: Vec<Vec<u8>> = agents.into_keys().collect();
-        grow_with_agents(tenant, state, channel.id, &self_bytes, &named_agents, false).await?
+        grow_with_agents(
+            tenant,
+            state,
+            channel.id,
+            &self_bytes,
+            &named_agents,
+            members_only,
+        )
+        .await?
     };
 
     // Finalize the idempotency record after the separate mutation succeeds.
