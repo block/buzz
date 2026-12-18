@@ -145,7 +145,7 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
             .map(|stored| stored.event.id.as_bytes().to_vec())
             .collect::<Vec<_>>()
     };
-    assert_eq!(history().await, [recorded.clone()]);
+    assert_eq!(history().await, std::slice::from_ref(&recorded));
 
     // A later clock second, so a wall-clock date would differ.
     tokio::time::sleep(Duration::from_millis(1100)).await;
