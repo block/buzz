@@ -2227,6 +2227,7 @@ macro_rules! mentionable_group {
     };
 }
 
+// scope-lint: manual: channels c WHERE c.community_id = $1; mentionable_group!() reads only c
 const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
     "SELECT c.id FROM channels c WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
     mentionable_group!()
@@ -2239,30 +2240,33 @@ pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
 
 /// [`mentionable_group_members_capped`]'s statement: `$1` community, `$2`
 /// groups, `$3` per-group cap. Public so a test can pin its plan.
+// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
 pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
     "SELECT c.id AS channel_id, m.pubkey FROM channels c \
      CROSS JOIN LATERAL (SELECT cm.pubkey FROM channel_members cm \
        WHERE cm.community_id = c.community_id AND cm.channel_id = c.id \
-         AND cm.removed_at IS NULL AND cm.role::text <> 'writer' \
+         AND cm.removed_at IS NULL AND cm.role <> 'writer' \
        ORDER BY cm.pubkey LIMIT $3) m \
      WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
     mentionable_group!()
 );
 
+// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
 const IN_MENTIONABLE_GROUP_SQL: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM channels c JOIN channel_members cm \
        ON cm.community_id = c.community_id AND cm.channel_id = c.id \
      WHERE c.community_id = $1 AND c.id = ANY($2) AND cm.pubkey = $3 \
-       AND cm.removed_at IS NULL AND cm.role::text <> 'writer' AND ",
+       AND cm.removed_at IS NULL AND cm.role <> 'writer' AND ",
     mentionable_group!(),
     ")"
 );
 
 /// Up to `per_group` active members (writers excluded) of each group in
 /// `channel_ids` that may be mentioned now, read with that eligibility in
-/// one statement. Each group is read in key order and stops at the cap, so
-/// a group of any size costs at most `per_group` rows; a group that returns
-/// `per_group` members may have more. A group that may not be mentioned
+/// one statement. Each group is read from `idx_channel_members_active`, which
+/// holds only active non-writers, in key order and stops at the cap, so a
+/// group of any size or history costs at most `per_group` index rows; a
+/// group that returns `per_group` members may have more. A group that may not be mentioned
 /// returns none. It does not read the relay's switch; the caller does.
 pub async fn mentionable_group_members_capped(
     pool: &PgPool,

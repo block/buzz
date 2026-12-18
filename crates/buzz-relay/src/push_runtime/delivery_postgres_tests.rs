@@ -328,6 +328,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    groups: false,
                 },
             )
             .await
@@ -520,6 +521,7 @@ async fn channel_member_wakes_follow_the_connection_gate() {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    groups: false,
                 },
             )
             .await
