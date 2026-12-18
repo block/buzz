@@ -444,16 +444,25 @@ pub fn compute_in_batch_parent_ids(
             continue;
         }
         let parent_ref = if let Some(ref parent_src_id) = msg.parent_source_message_id {
-            let mapped = in_batch_parents
+            let live_parent = match in_batch_parents
                 .get(parent_src_id)
                 .or_else(|| persisted_parents.get(parent_src_id))
-                .ok_or_else(|| {
-                    DbError::InvalidData(format!(
+            {
+                Some(m) if m.is_live => Some(m.clone()),
+                Some(_) => None,
+                // If the parent was previously imported in an earlier session
+                // and skipped in an earlier batch of this re-import (because
+                // its own ancestor was tombstoned), treat it as non-live across
+                // the batch boundary rather than failing with InvalidData.
+                None if prior_source_ids.contains(parent_src_id) => None,
+                None => {
+                    return Err(DbError::InvalidData(format!(
                         "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
-                    ))
-                })?;
-            if mapped.is_live {
-                Some(mapped.clone())
+                    )));
+                }
+            };
+            if let Some(m) = live_parent {
+                Some(m)
             } else if prior_source_ids.contains(&msg.source_message_id) {
                 // Previously imported reply whose parent is now tombstoned will
                 // be skipped (never promoted to a new top-level event ID);
@@ -549,16 +558,25 @@ pub fn prepare_import_batch(
 
     for msg in messages {
         let parent_ref = if let Some(ref parent_src_id) = msg.parent_source_message_id {
-            let mapped = in_batch_parents
+            let live_parent = match in_batch_parents
                 .get(parent_src_id)
                 .or_else(|| persisted_parents.get(parent_src_id))
-                .ok_or_else(|| {
-                    DbError::InvalidData(format!(
+            {
+                Some(m) if m.is_live => Some(m.clone()),
+                Some(_) => None,
+                // If the parent was previously imported in an earlier session
+                // and skipped in an earlier batch of this re-import, treat it
+                // as non-live across the batch boundary so children can skip or
+                // degrade cleanly instead of stalling with InvalidData.
+                None if prior_source_ids.contains(parent_src_id) => None,
+                None => {
+                    return Err(DbError::InvalidData(format!(
                         "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
-                    ))
-                })?;
-            if mapped.is_live {
-                Some(mapped.clone())
+                    )));
+                }
+            };
+            if let Some(m) = live_parent {
+                Some(m)
             } else if prior_source_ids.contains(&msg.source_message_id) {
                 // This reply was already imported into this channel in a prior
                 // session (and may have been soft-deleted or remain live under
@@ -1034,6 +1052,53 @@ mod tests {
             "previously imported reply must NOT be republished as a new top-level event"
         );
         assert_eq!(reimport_skipped.items[0].source_message_id, "r1");
+
+        // Cross-batch nested reply C referencing previously skipped reply B
+        // (not in current job's `persisted_parents`, present in `prior_source_ids`):
+        // - If C was also previously imported -> skipped cleanly (0 items, no InvalidData).
+        // - If C is brand-new -> degrades cleanly to a top-level root.
+        let cross_batch_child = ImportMessage {
+            source_message_id: "g_cross".into(),
+            created_at: 1_700_000_350,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "U3".into(),
+                display_name: "Cara".into(),
+                trusted_actor_pubkey: None,
+            },
+            content: "Cross-batch reply to skipped B".into(),
+            parent_source_message_id: Some("c1".into()),
+            broadcast: false,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: false,
+        };
+        let cross_new = prepare_import_batch(
+            &keys,
+            &session_a,
+            std::slice::from_ref(&cross_batch_child),
+            &HashMap::new(),
+            &HashSet::new(),
+            &prior_ids,
+            &policy,
+        )
+        .expect("new cross-batch child of skipped reply degrades cleanly");
+        assert_eq!(cross_new.items.len(), 1);
+        assert!(cross_new.items[0].thread_meta.is_none());
+
+        let mut prior_with_cross = prior_ids.clone();
+        prior_with_cross.insert("g_cross".to_string());
+        let cross_prev = prepare_import_batch(
+            &keys,
+            &session_a,
+            &[cross_batch_child],
+            &HashMap::new(),
+            &HashSet::new(),
+            &prior_with_cross,
+            &policy,
+        )
+        .expect("previously imported cross-batch child of skipped reply skips cleanly");
+        assert!(cross_prev.items.is_empty());
 
         // Nested reply chain A -> B -> C where B is soft-deleted must also be
         // discovered by `compute_in_batch_parent_ids` so C degrades cleanly.
