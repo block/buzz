@@ -63,6 +63,10 @@ pub struct GlobalAccountBatchOptions {
     pub batch_size: u16,
     /// Maximum row operations per invocation, 1..=1,000,000.
     pub max_items: u32,
+    /// Communities whose own cleanup already counts the target's feedback. A
+    /// read-only preview skips those rows so a plan counts each row once.
+    /// Deletion ignores this and removes every row.
+    pub preview_skip_communities: Vec<Uuid>,
 }
 
 struct Options {
@@ -73,6 +77,8 @@ struct Options {
     actor: Option<String>,
     batch_size: u16,
     max_items: u32,
+    // Global read-only previews only; see `GlobalAccountBatchOptions`.
+    preview_skip_communities: Vec<Uuid>,
 }
 
 impl Options {
@@ -128,6 +134,11 @@ impl UserDeletionStore {
             actor,
             batch_size: options.batch_size,
             max_items: options.max_items,
+            preview_skip_communities: if mode == ExecutionMode::Delete {
+                Vec::new()
+            } else {
+                options.preview_skip_communities.clone()
+            },
         };
         bounds(options.batch_size, options.max_items)?;
         self.run_batches(&options, GLOBAL_OPERATIONS, mode, writer, stage)
@@ -309,6 +320,7 @@ fn validated(options: &AccountBatchOptions) -> Result<Options> {
         pubkey: normalize_user_deletion_pubkey(&options.pubkey)?,
         batch_size: options.batch_size,
         max_items: options.max_items,
+        preview_skip_communities: Vec::new(),
     })
 }
 
@@ -366,15 +378,27 @@ async fn select(
     let lock = if lock { " FOR UPDATE" } else { "" };
     let (order, after) = op.pagination();
     // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
-    let sql = format!("SELECT {} FROM {} WHERE {} AND ({}) AND ($3::jsonb IS NULL OR {after}) ORDER BY {order} LIMIT $4{lock}", op.key, op.table, options.scope_sql(), op.selector);
+    let skip = if options.community.is_none()
+        && op.table == "product_feedback"
+        && !options.preview_skip_communities.is_empty()
+    {
+        " AND (community_id IS NULL OR community_id <> ALL($5))"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT {} FROM {} WHERE {} AND ({}) AND ($3::jsonb IS NULL OR {after}){skip} ORDER BY {order} LIMIT $4{lock}", op.key, op.table, options.scope_sql(), op.selector);
     // All interpolated fragments come exclusively from OPERATIONS.
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(options.community)
         .bind(&options.pubkey)
         .bind(cursor)
-        .bind(i64::from(limit))
-        .fetch_all(conn)
-        .await?)
+        .bind(i64::from(limit));
+    let query = if skip.is_empty() {
+        query
+    } else {
+        query.bind(&options.preview_skip_communities)
+    };
+    Ok(query.fetch_all(conn).await?)
 }
 
 async fn mutate(

@@ -266,17 +266,45 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
 pub const COVERAGE_GAPS_MESSAGE: &str = "Automated cleanup has known gaps in these tables. \
      We haven't checked whether this user has data there.";
 
-/// Tables whose coverage is partial or pending, for the operator warning.
+/// Operator check printed with every coverage warning. Configured operators
+/// live in each relay's settings, which the deletion worker cannot read.
+pub const CONFIG_OPERATOR_CHECK: &str = "Operator authority from relay configuration \
+     (RELAY_OPERATOR_PUBKEYS, RELAY_OWNER_PUBKEY) is not in the database. Confirm no \
+     relay configures this user as an operator before you verify cleanup.";
+
+/// Note on global tables a plan approved before `purge_global` leaves behind.
+pub const GLOBAL_NOT_IN_PLAN_NOTE: &str = "This plan was approved before purge_global. \
+     Run `buzz-admin user-deletions account-batches --global` for this user.";
+
+/// Tables whose coverage is partial or pending, for the operator warning on a
+/// plan that includes `purge_global`.
 ///
 /// This lists known gaps in automated cleanup. It does not check whether the
 /// user being deleted has rows in those tables.
 pub fn coverage_gaps() -> Value {
-    let tables: Vec<Value> = TABLE_POLICIES
+    coverage_gaps_for(true)
+}
+
+/// The operator warning for a plan. A plan approved before `purge_global`
+/// (`global_cleanup` false) also lists the deployment-wide tables it skips.
+pub fn coverage_gaps_for(global_cleanup: bool) -> Value {
+    let mut tables: Vec<Value> = TABLE_POLICIES
         .iter()
         .filter(|entry| matches!(entry.status, Status::Partial | Status::Pending))
         .map(|entry| json!({"table": entry.table, "status": entry.status, "note": entry.note}))
         .collect();
-    json!({"message": COVERAGE_GAPS_MESSAGE, "tables": tables})
+    if !global_cleanup {
+        tables.extend(
+            TABLE_POLICIES
+                .iter()
+                .filter(|entry| entry.stages.contains(&Stage::PurgeGlobal))
+                .filter(|entry| !matches!(entry.status, Status::Partial | Status::Pending))
+                .map(|entry| {
+                    json!({"table": entry.table, "status": "not_in_plan", "note": GLOBAL_NOT_IN_PLAN_NOTE})
+                }),
+        );
+    }
+    json!({"message": COVERAGE_GAPS_MESSAGE, "tables": tables, "checks": [CONFIG_OPERATOR_CHECK]})
 }
 
 #[cfg(test)]
@@ -444,6 +472,29 @@ mod tests {
         assert!(!tables.contains(&"channels"));
         assert!(!tables.contains(&"api_tokens"));
         assert!(!tables.contains(&"audit_log"));
+        assert!(!tables.contains(&"relay_operators"));
         assert_eq!(gaps["message"], COVERAGE_GAPS_MESSAGE);
+        assert_eq!(gaps["checks"], json!([CONFIG_OPERATOR_CHECK]));
+    }
+
+    #[test]
+    fn plans_without_global_cleanup_warn_about_global_tables() {
+        let gaps = coverage_gaps_for(false);
+        let skipped: Vec<&str> = gaps["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|gap| gap["status"] == "not_in_plan")
+            .map(|gap| gap["table"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "operator_listener_pubkeys",
+                "product_feedback",
+                "relay_operators"
+            ]
+        );
+        assert_eq!(gaps["checks"], json!([CONFIG_OPERATOR_CHECK]));
     }
 }

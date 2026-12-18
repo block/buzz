@@ -248,9 +248,13 @@ pub(crate) async fn remove_in_transaction(
         .execute(&mut **tx)
         .await?;
 
-        // Deleting an operator can empty the roster. Dropping the tx here rolls
-        // the delete and its audit row back.
-        if !config_operator_exists && db_operator_count(tx).await? == 0 {
+        // Deleting an operator can empty the roster; removing a moderator
+        // cannot, even when the database has no operators left. Dropping the
+        // tx here rolls the delete and its audit row back.
+        if prev_role.as_deref() == Some("operator")
+            && !config_operator_exists
+            && db_operator_count(tx).await? == 0
+        {
             return Err(DbError::LastOperator);
         }
     }

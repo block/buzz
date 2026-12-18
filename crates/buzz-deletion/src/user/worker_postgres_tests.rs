@@ -674,6 +674,18 @@ async fn assert_earlier_plan_skips_global_cleanup(version: u64) {
     assert_eq!(done.request.status, "completed");
     let names = stage_names(&done.stage_history);
     assert!(!names.contains(&"purge_global"), "{names:?}");
+    // The operator sees the skipped global tables before verifying cleanup.
+    let account = done
+        .stage_history
+        .iter()
+        .find(|stage| stage.stage == "delete_account")
+        .unwrap();
+    assert_eq!(
+        account.metadata_json.get("warning"),
+        Some(&buzz_db::user_deletion::table_registry::coverage_gaps_for(
+            false
+        ))
+    );
     let last = &done.stage_history.last().unwrap().metadata_json["result"];
     assert_eq!(last["summary"]["global_cleanup_not_in_plan"], true);
     assert_eq!(global_row_counts(&f.pool, &target).await, (1, 1, 1));

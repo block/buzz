@@ -49,6 +49,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
         actor: Some(ACTOR.into()),
         batch_size: 1,
         max_items: 100,
+        preview_skip_communities: Vec::new(),
     };
     let store = f.store();
     let preview = store
@@ -144,6 +145,7 @@ async fn global_last_operator_rolls_back_before_other_cleanup() {
                 actor: Some(ACTOR.into()),
                 batch_size: 2,
                 max_items: 100,
+                preview_skip_communities: Vec::new(),
             },
             ExecutionMode::Delete,
             &mut Vec::new(),
@@ -152,6 +154,88 @@ async fn global_last_operator_rolls_back_before_other_cleanup() {
         .await;
     assert!(matches!(result, Err(DbError::LastOperator)));
     assert_eq!(snapshot(&f.pool, &tables).await, before);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn global_cleanup_removes_a_moderator_when_no_database_operator_exists() {
+    // Operators can live only in relay configuration. Removing a moderator
+    // never empties the operator roster, so it must not hit the last-operator guard.
+    let f = Fixture::new().await;
+    sqlx::query("INSERT INTO relay_operators(pubkey,role,added_by) VALUES (decode($1,'hex'),'moderator',decode($2,'hex'))").bind(TARGET).bind(ACTOR).execute(&f.pool).await.unwrap();
+    f.store()
+        .run_global_account_batches(
+            &GlobalAccountBatchOptions {
+                pubkey: TARGET.into(),
+                actor: Some(ACTOR.into()),
+                batch_size: 2,
+                max_items: 100,
+                preview_skip_communities: Vec::new(),
+            },
+            ExecutionMode::Delete,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let audit: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT op, prev_role FROM relay_operator_audit WHERE target_pubkey=decode($1,'hex')",
+    )
+    .bind(TARGET)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, vec![("revoke".into(), Some("moderator".into()))]);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM relay_operators")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn global_preview_skips_feedback_already_counted_by_community_cleanup() {
+    let f = Fixture::new().await;
+    seed_feedback(&f).await;
+    let preview = |skip: Vec<Uuid>| GlobalAccountBatchOptions {
+        pubkey: TARGET.into(),
+        actor: None,
+        batch_size: 10,
+        max_items: 100,
+        preview_skip_communities: skip,
+    };
+    let store = f.store();
+    // The target has feedback in two communities and one deployment-level row.
+    let all = store
+        .run_global_account_batches(
+            &preview(Vec::new()),
+            ExecutionMode::ReadOnly,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all.items, 3);
+    let communities = vec![f.options.community, f.other];
+    let rest = store
+        .run_global_account_batches(
+            &preview(communities.clone()),
+            ExecutionMode::ReadOnly,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.items, 1);
+    // Deleting ignores the preview exclusion and removes every row.
+    let mut delete = preview(communities);
+    delete.actor = Some(ACTOR.into());
+    let removed = store
+        .run_global_account_batches(&delete, ExecutionMode::Delete, &mut Vec::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(removed.items, 3);
 }
 
 #[tokio::test]

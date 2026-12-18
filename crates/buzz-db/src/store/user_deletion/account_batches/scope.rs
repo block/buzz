@@ -167,6 +167,7 @@ impl UserDeletionStore {
                     actor: Some(actor),
                     batch_size,
                     max_items,
+                    preview_skip_communities: Vec::new(),
                 },
                 mode,
                 writer,

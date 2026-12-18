@@ -515,15 +515,23 @@ key; agents' global rows stay until their ownership is established separately.
 Only requests whose saved inventory has `workflow_version: 4` run it, because
 role revocation must be part of the plan the operator approved. Requests saved
 as version 2 or 3 keep their original path, whenever they are approved or
-resumed, and their final summary sets `global_cleanup_not_in_plan: true`. To
-clean their global rows, run the standalone command, or submit and approve a new
-request before starting deletion.
+resumed. Their `delete_account` warning lists the three skipped tables as
+`not_in_plan`, so the operator sees them before verifying cleanup, and their
+final summary sets `global_cleanup_not_in_plan: true`. To clean their global
+rows, run the standalone command, or submit and approve a new request before
+starting deletion.
 
-In delete mode the stage records the relay key as the revocation actor and the
-request ID in `relay_operator_audit.deletion_request_id`, in the same
-transaction as the role removal, so a retry after a crash neither loses the link
-nor revokes twice. It refuses a target listed in `RELAY_OPERATOR_PUBKEYS` or
-`RELAY_OWNER_PUBKEY` until that configuration is removed. It also refuses to
-remove the last database operator when no configured operator exists; add
-another operator, then rerun. A batch limit stops the stage before it completes,
-and rerunning continues from the remaining rows.
+In delete mode the stage records the relay's signing key
+(`BUZZ_RELAY_PRIVATE_KEY`) as the revocation actor; `--relay-pubkey` is used
+only when no signing key is configured. It records the request ID in
+`relay_operator_audit.deletion_request_id`, in the same transaction as the role
+removal, so a retry after a crash neither loses the link nor revokes twice. It
+refuses a target listed in `RELAY_OPERATOR_PUBKEYS` or `RELAY_OWNER_PUBKEY` in
+the worker's environment until that configuration is removed. The worker cannot
+read other relays' configuration, so every `delete_account` warning also asks
+the operator to confirm that no relay configures the user as an operator before
+passing `--cleanup-verified`. Removing the last database operator fails when no
+configured operator exists; add another operator, then rerun. Removing a
+moderator never does. A batch limit stops the stage before it completes, and
+rerunning continues from the remaining rows. A read-only preview skips feedback
+in the plan's communities, which their community stages already count.

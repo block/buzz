@@ -120,7 +120,8 @@ fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
 }
 
 /// Print a stage's saved operator warning: the tables automated cleanup does
-/// not fully cover. It never blocks deletion.
+/// not fully cover, and what the operator must confirm before verifying
+/// cleanup. It never blocks deletion.
 pub(super) fn print_warning(warning: &Value) {
     let tables: Vec<&str> = warning["tables"]
         .as_array()
@@ -133,6 +134,18 @@ pub(super) fn print_warning(warning: &Value) {
         warning["message"].as_str().unwrap_or_default(),
         tables.join(", ")
     );
+    for gap in warning["tables"].as_array().into_iter().flatten() {
+        if gap["status"] == "not_in_plan" {
+            eprintln!(
+                "Warning: {}: {}",
+                gap["table"].as_str().unwrap_or_default(),
+                gap["note"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    for check in warning["checks"].as_array().into_iter().flatten() {
+        eprintln!("Check: {}", check.as_str().unwrap_or_default());
+    }
 }
 
 /// Account deletion, and only account deletion, carries the coverage warning,

@@ -117,6 +117,7 @@ pub(super) async fn run_command(
                     ),
                     batch_size: args.batch_size,
                     max_items: args.max_items,
+                    preview_skip_communities: Vec::new(),
                 },
                 mode,
                 &mut std::io::stdout(),

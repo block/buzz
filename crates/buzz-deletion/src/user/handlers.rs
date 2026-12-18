@@ -253,7 +253,7 @@ async fn purge_content(
 
 /// Remove the target's deployment-wide rows: database operator roles, listener
 /// registrations and all submitted feedback. The approved request is the
-/// authority; the relay key is recorded as the role-revocation actor.
+/// authority; the relay's signing key is recorded as the role-revocation actor.
 async fn purge_global(
     store: &EntityDeletionStore,
     lease: &EntityLease,
@@ -272,18 +272,30 @@ async fn purge_global(
     );
     let mode = options.mode();
     if options.delete {
+        // Only this process's configuration is visible here. The coverage
+        // warning asks the operator to confirm every relay's before verifying.
         ensure!(
             !super::account_batches::configured_operator(subject)?,
             "target is a config-backed operator; remove that authority from every relay configuration, then rerun"
         );
     }
+    // A `--relay-pubkey` override names whose events to treat as relay-signed;
+    // it must not choose the audit actor when the signing key is known.
+    let actor = match super::account_batches::configured_signer()? {
+        Some(keys) => Some(keys.public_key().to_hex()),
+        None => options.relay_pubkey.clone(),
+    };
+    // Community cleanup or community deletion already counts feedback in the
+    // plan's communities; a preview counts each row once.
+    let preview_skip_communities = inventory.communities.iter().map(|(id, _)| *id).collect();
     let summary = super::account_batches::store(&options.db, mode)?
         .run_global_account_batches(
             &GlobalAccountBatchOptions {
                 pubkey: subject.to_owned(),
-                actor: options.relay_pubkey.clone(),
+                actor,
                 batch_size: options.batch_size,
                 max_items: options.max_items,
+                preview_skip_communities,
             },
             mode,
             &mut options.batch_output(row),
