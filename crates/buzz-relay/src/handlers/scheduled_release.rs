@@ -785,6 +785,14 @@ pub(crate) async fn run_pass_with_watermark(
             warn!("scheduled send disconnect sweep failed (isolated from release cadence): {e}");
         }
     }
+    if !cancel.is_cancelled() {
+        // Virtual allowlists can be active even when JWT mode is Off; keep the
+        // grant sweep running in every mode (indexed by the partial virtual
+        // grant index) while release still rechecks the grant row itself.
+        if let Err(e) = cancel_ungranted_pass(state, clock(), cancel).await {
+            warn!("scheduled send grant sweep failed (isolated from release cadence): {e}");
+        }
+    }
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
@@ -942,6 +950,38 @@ async fn cancel_disconnected_pass(
     }
     if drained {
         watermark.record_drained(observed_max);
+    }
+    Ok(())
+}
+
+/// Bounded sweep cancelling pending sends whose captured virtual grant
+/// generation is no longer current.
+pub(super) async fn cancel_ungranted_pass(
+    state: &Arc<AppState>,
+    now: i64,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    const MAX_GRANT_SWEEP_BATCHES: usize = 20;
+    cancel_ungranted_pass_bounded(state, now, PAGE, MAX_GRANT_SWEEP_BATCHES, cancel).await
+}
+
+/// Parameterized helper for [`cancel_ungranted_pass`] so tests can exercise
+/// multi-page draining, batch-cap stopping, and cancellation with small sets.
+pub(super) async fn cancel_ungranted_pass_bounded(
+    state: &Arc<AppState>,
+    now: i64,
+    page_size: i64,
+    max_batches: usize,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    for _ in 0..max_batches {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (_, drained) = state.db.cancel_ungranted_schedules(now, page_size).await?;
+        if drained {
+            break;
+        }
     }
     Ok(())
 }
@@ -1514,6 +1554,7 @@ async fn release_with_clock(
             admitted_at_secs,
             admitted_at_nanos,
             owner: due_owner,
+            grant_generation: due.virtual_grant_generation,
         }),
         _ => None,
     };

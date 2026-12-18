@@ -21,11 +21,12 @@ use axum::{
     http::{header::HOST, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::post,
-    Router,
+    Extension, Router,
 };
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Intake routes, mounted on the public router only.
@@ -93,8 +94,17 @@ async fn receive(
     State(state): State<AppState>,
     Path(integration_id): Path<Uuid>,
     headers: HeaderMap,
+    Extension(permits): Extension<Arc<Semaphore>>,
     body: Bytes,
 ) -> Response {
+    // Held for the store work below, not the body read that preceded it.
+    let Ok(_permit) = permits.try_acquire() else {
+        return reply(
+            IntakeOutcome::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+        );
+    };
     let now = (state.now)().trunc_subsecs(6);
     let integration = match state.store.integration(integration_id).await {
         Ok(Some(integration)) => integration,
@@ -293,6 +303,8 @@ mod tests {
             user_management: None,
             intake: IntakeLimits {
                 max_body_bytes: 1024,
+                concurrency: 32,
+                timeout: std::time::Duration::from_secs(10),
                 timestamp_tolerance_seconds: 300,
             },
             rate_limiter: Arc::new(RateLimiter::new(per_minute)),

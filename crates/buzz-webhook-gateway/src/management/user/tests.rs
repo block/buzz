@@ -145,6 +145,8 @@ async fn exercise(store: Arc<dyn Store>) {
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
         rate_limiter: Arc::new(RateLimiter::new(100)),
@@ -752,6 +754,8 @@ fn app_state(
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
         rate_limiter: Arc::new(RateLimiter::new(100)),
