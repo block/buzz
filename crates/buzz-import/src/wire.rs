@@ -17,6 +17,10 @@ pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_START_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum character length of a single imported message body.
 pub const MAX_CONTENT_CHARS: usize = 65_536;
+/// Maximum UTF-8 bytes accepted for a relay-composed `kind:9` event body.
+pub const MAX_COMPOSED_CONTENT_BYTES: usize = 256 * 1024;
+/// Maximum character length of an attachment MIME type.
+pub const MAX_MIME_TYPE_CHARS: usize = 128;
 /// Maximum attachments per imported message.
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
 /// Maximum reaction entries per imported message.
@@ -325,6 +329,15 @@ pub fn validate_batch_request(req: &CommitImportBatchRequest) -> Result<(), Vali
         }
         for att in &msg.attachments {
             validate_identifier(&att.name, "attachments.name", 256)?;
+            if let Some(ref mime) = att.mime_type {
+                validate_identifier(mime, "attachments.mime_type", MAX_MIME_TYPE_CHARS)?;
+                if mime.trim().chars().any(char::is_whitespace) {
+                    return Err(ValidationError::InvalidField {
+                        field: "attachments.mime_type",
+                        reason: "must not contain whitespace",
+                    });
+                }
+            }
             if let Some(ref sha) = att.sha256 {
                 if !is_lower_hex_64(sha) {
                     return Err(ValidationError::InvalidField {
@@ -435,6 +448,34 @@ mod tests {
         assert!(validate_batch_request(&CommitImportBatchRequest {
             seq: 1,
             messages: vec![bad_pk],
+        })
+        .is_err());
+
+        let mut huge_mime = sample_message("m1");
+        huge_mime.attachments.push(ImportAttachment {
+            name: "a.bin".into(),
+            url: None,
+            sha256: None,
+            mime_type: Some("x".repeat(MAX_MIME_TYPE_CHARS + 1)),
+            size: None,
+        });
+        assert!(validate_batch_request(&CommitImportBatchRequest {
+            seq: 1,
+            messages: vec![huge_mime],
+        })
+        .is_err());
+
+        let mut ctrl_mime = sample_message("m1");
+        ctrl_mime.attachments.push(ImportAttachment {
+            name: "a.bin".into(),
+            url: None,
+            sha256: None,
+            mime_type: Some("text/plain\ninjected".into()),
+            size: None,
+        });
+        assert!(validate_batch_request(&CommitImportBatchRequest {
+            seq: 1,
+            messages: vec![ctrl_mime],
         })
         .is_err());
     }
