@@ -141,6 +141,9 @@ struct MatchContext {
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
     group_members: Option<HashMap<uuid::Uuid, Vec<String>>>,
+    /// The group read found the relay's group capacity full rather than
+    /// failing: deferred group work is requeued without spending an attempt.
+    group_saturated: bool,
 }
 
 use buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP;
@@ -181,7 +184,7 @@ async fn group_members_for_batch(
     let deadline = tokio::time::Instant::now() + GROUP_READ_DEADLINE;
     let _turn = tokio::time::timeout_at(deadline, GROUP_READS.acquire())
         .await
-        .map_err(|_| anyhow::anyhow!("no group read turn within the deadline"))??;
+        .map_err(|_| GroupReadSaturated)??;
     let mut members: HashMap<uuid::Uuid, Vec<String>> = HashMap::new();
     for (group, pubkey) in state
         .db
@@ -195,6 +198,44 @@ async fn group_members_for_batch(
         members.entry(group).or_default().push(hex::encode(pubkey));
     }
     Ok(members)
+}
+
+/// The relay's group read capacity stayed full for the whole deadline: no
+/// read was tried, so the group work waits without spending an attempt.
+#[derive(Debug)]
+struct GroupReadSaturated;
+
+impl std::fmt::Display for GroupReadSaturated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("group read capacity full")
+    }
+}
+
+impl std::error::Error for GroupReadSaturated {}
+
+/// Whether a job whose group work was deferred goes back without spending an
+/// attempt: only when the group read never ran because capacity was full,
+/// and only while the event can still wake anyone. Capacity is a property
+/// of load, not of the job, so a burst must never use up the attempts that
+/// end in the literal fallback; past the event's useful window every wake
+/// would expire anyway.
+fn requeue_uncounted(job: &buzz_db::push::BatchedMatch, context: &MatchContext) -> bool {
+    context.group_saturated
+        && job.event.event.created_at.as_secs() as i64 + EVENT_USEFUL_SECS > Utc::now().timestamp()
+}
+
+/// How long a job requeued on full group capacity waits: an eighth of its
+/// event's age, between 2 s and 60 s, then ±20% by `jitter` in [0, 1). The
+/// attempt is refunded, so the event's age is what grows the wait: while
+/// capacity stays full, each job comes back less often, never more than
+/// once a minute, and jobs requeued together spread out instead of
+/// returning as one wave.
+fn requeue_delay(job: &buzz_db::push::BatchedMatch, jitter: f64) -> TimeDelta {
+    let age_ms = (Utc::now().timestamp() - job.event.event.created_at.as_secs() as i64)
+        .max(0)
+        .saturating_mul(1000);
+    let base_ms = (age_ms / 8).clamp(2_000, 60_000) as f64;
+    TimeDelta::milliseconds((base_ms * (0.8 + 0.4 * jitter.clamp(0.0, 1.0))) as i64)
 }
 
 /// The people an event mentions as push sees it. Literal: its `p` tags, for
@@ -318,11 +359,14 @@ async fn load_match_context(
     // A failed or slow group read holds back only the opted-in leases of the
     // jobs that tag a group; its deadline covers its turn, the connection
     // and the statement, so the rest of the batch never waits on it long.
-    let group_members = match group_members_for_batch(state, batch, &leases).await {
-        Ok(members) => Some(members),
+    let (group_members, group_saturated) = match group_members_for_batch(state, batch, &leases)
+        .await
+    {
+        Ok(members) => (Some(members), false),
         Err(e) => {
-            warn!(community = %batch.community, "push group member read failed: {e}");
-            None
+            let saturated = e.is::<GroupReadSaturated>();
+            warn!(community = %batch.community, saturated, "push group member read failed: {e}");
+            (None, saturated)
         }
     };
     Ok(MatchContext {
@@ -331,7 +375,17 @@ async fn load_match_context(
         named_only,
         listed,
         group_members,
+        group_saturated,
     })
+}
+
+/// Whether a matched job's group work waits, and if so whether its retry
+/// spends an attempt.
+#[derive(Clone, Copy)]
+enum Deferred {
+    No,
+    Counted,
+    Uncounted(TimeDelta),
 }
 
 async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
@@ -367,6 +421,9 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     };
     let mut completed = Vec::new();
     let mut retry = Vec::new();
+    // Deferred by a full group capacity: back without spending an attempt,
+    // each after its own backoff.
+    let mut requeue: Vec<(Vec<u8>, TimeDelta)> = Vec::new();
     // Jobs whose wakes are pending the set-wise enqueue below: their
     // completion is decided by the flush, not by match evaluation.
     let mut pending = Vec::new();
@@ -380,7 +437,10 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         metrics::histogram!("buzz_push_match_queue_seconds").record(match_queue_seconds);
         let event_id = job.event.event.id.as_bytes().to_vec();
         let final_attempt = job.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS;
-        match match_job_outcome(job, &context, final_attempt) {
+        let uncounted = requeue_uncounted(job, &context);
+        // A saturated group read never forces the literal fallback: the job
+        // is requeued with its attempt refunded instead.
+        match match_job_outcome(job, &context, final_attempt && !uncounted) {
             Ok(outcome) => {
                 let result = if outcome.wakes.is_empty() {
                     "unmatched"
@@ -393,13 +453,22 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
                         .increment(1);
                 }
                 if outcome.wakes.is_empty() {
-                    if outcome.group_deferred {
+                    if outcome.group_deferred && uncounted {
+                        requeue.push((event_id, requeue_delay(job, rand::random::<f64>())));
+                    } else if outcome.group_deferred {
                         retry.push(event_id);
                     } else {
                         completed.push(event_id);
                     }
                 } else {
-                    pending.push((event_id, job.attempt, outcome.group_deferred));
+                    let deferred = match (outcome.group_deferred, uncounted) {
+                        (false, _) => Deferred::No,
+                        (true, false) => Deferred::Counted,
+                        (true, true) => {
+                            Deferred::Uncounted(requeue_delay(job, rand::random::<f64>()))
+                        }
+                    };
+                    pending.push((event_id, job.attempt, deferred));
                     wakes.extend(outcome.wakes);
                 }
             }
@@ -436,11 +505,11 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             }
             // The wakes owed now are queued; a job whose group work was
             // deferred is matched again, and the outbox dedupes these.
-            for (event_id, _, group_deferred) in pending {
-                if group_deferred {
-                    retry.push(event_id);
-                } else {
-                    completed.push(event_id);
+            for (event_id, _, deferred) in pending {
+                match deferred {
+                    Deferred::No => completed.push(event_id),
+                    Deferred::Counted => retry.push(event_id),
+                    Deferred::Uncounted(delay) => requeue.push((event_id, delay)),
                 }
             }
         }
@@ -474,6 +543,22 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         .await
     {
         warn!(%community, "push match batch retry failed: {e}");
+    }
+    // Rare (capacity stayed full) and at most a batch: one call per job keeps
+    // each job's own backoff.
+    for (event_id, delay) in requeue {
+        if let Err(e) = state
+            .db
+            .requeue_push_match_batch(
+                Scope::Community(community),
+                batch.claim_id,
+                &[event_id],
+                Utc::now() + delay,
+            )
+            .await
+        {
+            warn!(%community, "push match batch requeue failed: {e}");
+        }
     }
 }
 
@@ -1237,6 +1322,7 @@ mod tests {
             ]),
             listed: Default::default(),
             group_members: Some(Default::default()),
+            group_saturated: false,
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1332,6 +1418,7 @@ mod tests {
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
             group_members: Some(Default::default()),
+            group_saturated: false,
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1382,6 +1469,7 @@ mod tests {
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
                 group_members: Some(Default::default()),
+                group_saturated: false,
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1432,6 +1520,7 @@ mod tests {
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
             group_members: Some(Default::default()),
+            group_saturated: false,
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1585,6 +1674,7 @@ mod tests {
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
             group_members: None,
+            group_saturated: false,
         };
         let job = |tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1645,6 +1735,7 @@ mod tests {
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
             group_members: None,
+            group_saturated: false,
         };
         let outcome = match_job_outcome(&both, &dm, false).unwrap();
         assert!(
@@ -1655,6 +1746,89 @@ mod tests {
             authors(&outcome),
             vec![legacy.public_key().to_bytes().to_vec()]
         );
+    }
+
+    /// A group read that found the relay's capacity full spends no attempt
+    /// while the event can still wake anyone, so a burst never pushes a job
+    /// to the literal fallback that would drop a group-only member's wake.
+    /// A failed read, or a saturated one past the event's useful window,
+    /// counts as before.
+    /// The requeue backs off with the event's age, capped at a minute.
+    /// Mutations: requeue a failed (unsaturated) read uncounted, ignore the
+    /// useful window, let the last attempt fall back while saturated, or
+    /// drop the growth or the cap from the backoff → RED.
+    #[test]
+    fn a_full_group_capacity_requeues_without_spending_attempts() {
+        let (member, legacy) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let channel = uuid::Uuid::new_v4();
+        let lease = |keys: &nostr::Keys, groups: bool| buzz_db::push::MatchLease {
+            author: keys.public_key().to_bytes().to_vec(),
+            installation_id: "phone".into(),
+            generation: 1,
+            subscriptions: serde_json::json!([{
+                "filter": {"kinds": [9], "#p": [keys.public_key().to_hex()]},
+                "class": "default", "suppress": {"p_tags_max": 20},
+            }]),
+            expires_at: Utc::now().timestamp() + 3600,
+            groups,
+        };
+        let context = |saturated: bool| MatchContext {
+            leases: vec![lease(&member, true), lease(&legacy, false)],
+            memberships: [&member, &legacy]
+                .into_iter()
+                .map(|keys| (channel, keys.public_key().to_bytes().to_vec()))
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+            group_members: None,
+            group_saturated: saturated,
+        };
+        let job = |age_secs: u64| {
+            let event = EventBuilder::new(Kind::Custom(9), "hi @team")
+                .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+                .tag(Tag::parse(["g", &uuid::Uuid::new_v4().to_string()]).unwrap())
+                .custom_created_at(nostr::Timestamp::from(
+                    nostr::Timestamp::now().as_secs() - age_secs,
+                ))
+                .sign_with_keys(&nostr::Keys::generate())
+                .unwrap();
+            buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(event, Some(channel)),
+                attempt: buzz_db::push::MAX_MATCH_ATTEMPTS,
+            }
+        };
+        let fresh = job(0);
+        assert!(requeue_uncounted(&fresh, &context(true)));
+        assert!(
+            !requeue_uncounted(&fresh, &context(false)),
+            "a failed read counts"
+        );
+        assert!(
+            !requeue_uncounted(&job(EVENT_USEFUL_SECS as u64 + 60), &context(true)),
+            "past the useful window nothing could be woken"
+        );
+        // On the last attempt, a saturated read still defers the group work
+        // instead of falling back to literal `p`.
+        let saturated = context(true);
+        let final_attempt = fresh.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS;
+        let outcome = match_job_outcome(
+            &fresh,
+            &saturated,
+            final_attempt && !requeue_uncounted(&fresh, &saturated),
+        )
+        .unwrap();
+        assert!(
+            outcome.group_deferred,
+            "the group member's wake still waits"
+        );
+
+        // The wait grows with the event's age and is capped, with ±20% jitter.
+        let delay = |age: u64, jitter: f64| requeue_delay(&job(age), jitter).num_milliseconds();
+        assert_eq!(delay(0, 0.5), 2_000, "floor");
+        assert_eq!(delay(160, 0.5), 20_000, "an eighth of the age");
+        assert_eq!(delay(3_000, 0.5), 60_000, "cap");
+        assert!(delay(160, 0.5) > delay(40, 0.5), "older waits longer");
+        assert_eq!((delay(3_000, 0.0), delay(3_000, 1.0)), (48_000, 72_000));
     }
 
     /// A member of a mentionable group the event tags with `g` counts as
@@ -1708,6 +1882,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             ),
+            group_saturated: false,
         };
         let wakes = |sub: Value, channel: uuid::Uuid, member: bool, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi @team")
