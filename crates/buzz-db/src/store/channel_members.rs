@@ -1745,11 +1745,22 @@ pub async fn membership_pairs(
         .collect()
 }
 
+/// [`count_members_among`]'s statement: `$1` community, `$2` channels,
+/// `$3` excluded pubkeys, `$4` cap. Public so a test can pin its plan.
+pub const COUNT_MEMBERS_AMONG_SQL: &str = "SELECT count(*) FROM (SELECT DISTINCT m.pubkey FROM channels c \
+         CROSS JOIN LATERAL (SELECT cm.pubkey FROM channel_members cm \
+           WHERE cm.community_id = c.community_id AND cm.channel_id = c.id AND cm.removed_at IS NULL \
+             AND cm.role::text <> 'writer' AND NOT (cm.pubkey = ANY($3)) \
+           ORDER BY cm.pubkey LIMIT $4) m \
+         WHERE c.community_id = $1 AND c.id = ANY($2) AND c.deleted_at IS NULL \
+         LIMIT $4) counted";
+
 /// How many distinct active members the given channels have besides
 /// `excluded`, by the membership rule of [`membership_pairs`] (writers and
-/// deleted channels left out), counting no further than `cap`. A caller
-/// that only compares the count with a limit reads at most `cap` members,
-/// however large the channels are.
+/// deleted channels left out), counting no further than `cap`. Each channel
+/// is read in key order and stops after `cap` members, so the writer reads
+/// at most `cap` rows per channel however large it is; the count is exact
+/// below `cap`, since then no channel reached it.
 pub async fn count_members_among(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1765,19 +1776,13 @@ pub async fn count_members_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM (SELECT DISTINCT cm.pubkey FROM channel_members cm \
-         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.removed_at IS NULL \
-           AND cm.role::text <> 'writer' AND NOT (cm.pubkey = ANY($3)) \
-         LIMIT $4) counted",
-    )
-    .bind(community_id.as_uuid())
-    .bind(channel_ids)
-    .bind(excluded)
-    .bind(cap)
-    .fetch_one(&mut *connection)
-    .await?;
+    let count: i64 = sqlx::query_scalar(COUNT_MEMBERS_AMONG_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .bind(excluded)
+        .bind(cap)
+        .fetch_one(&mut *connection)
+        .await?;
     Ok(count)
 }
 

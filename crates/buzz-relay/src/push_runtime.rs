@@ -2333,8 +2333,9 @@ mod postgres_tests {
     /// suppressed by a lease's `p_tags_max` while a direct mention is not.
     /// The count is distinct across groups and leaves out the author and
     /// `p`-tagged members.
-    /// Mutations: load the whole roster into the context, drop the cap, or
-    /// drop the exclusions or DISTINCT from `count_members_among` → RED.
+    /// Mutations: load the whole roster into the context, drop the cap or
+    /// the per-group limit, or drop the exclusions or DISTINCT from
+    /// `count_members_among` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn a_large_group_is_matched_through_bounded_reads() {
@@ -2409,6 +2410,40 @@ mod postgres_tests {
             3_000
         );
         assert_eq!(count(vec![team], vec![], 11).await, 11, "capped");
+        assert_eq!(
+            count(vec![team, crew], vec![], 11).await,
+            11,
+            "capped across groups"
+        );
+        // The plan: each group's members are read in key order and stop at
+        // the cap, so no scan of channel_members returns more than 11 rows,
+        // with two groups as with one.
+        // A constant statement behind a constant prefix: nothing untrusted.
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {}",
+            buzz_db::channel_members::COUNT_MEMBERS_AMONG_SQL
+        )))
+        .bind(community.as_uuid())
+        .bind(vec![team, crew])
+        .bind(Vec::<Vec<u8>>::new())
+        .bind(11_i64)
+        .fetch_all(on.db.pool())
+        .await
+        .expect("explain");
+        let scans: Vec<&String> = plan
+            .iter()
+            .filter(|line| line.contains("on channel_members"))
+            .collect();
+        assert!(!scans.is_empty(), "{plan:#?}");
+        for scan in scans {
+            let rows: u64 = scan
+                .split("rows=")
+                .nth(1)
+                .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("{plan:#?}"));
+            assert!(rows <= 11, "a roster scan read {rows} rows: {plan:#?}");
+        }
 
         let subscriptions = serde_json::json!([{
             "filter": {"kinds": [9], "#p": [me]},
