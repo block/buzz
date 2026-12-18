@@ -749,6 +749,18 @@ clients may publish a distinct signed definition afterward, including a backdate
 version, to recreate the workflow and enable triggers again. This intentionally
 retains arrival-order recreation without a deletion watermark.
 
+**Create-only and conditional saves:** a kind:30620 definition may carry one
+`expected-revision` tag. A 64-digit hex event ID saves only over that live head.
+`none` saves only if the owner has never stored a definition for that workflow
+ID; a stored version counts even after deletion, so a delayed or replayed create
+cannot replace an edit or revive a deleted workflow. It is refused with
+`conflict: workflow already exists`. Resending the exact event while it is still
+the live head is accepted as a duplicate. A save without the tag keeps normal
+NIP-33 ordering. Workflow UUIDs may be spelled with or without hyphens, in
+either case, in braces or as `urn:uuid:`; create-only saves and deletions treat
+every spelling as the same workflow. Clients should send the lowercase
+hyphenated form.
+
 **Does NOT:** recursively resolve templates (single-pass only). Does NOT queue workflow runs when at capacity — returns `CapacityExceeded` immediately.
 
 ---
