@@ -15,7 +15,8 @@ use sha2::Digest as _;
 /// Message kinds that can produce a mobile Activity-inbox notification.
 /// Generic Nostr notes and non-message workflow/agent events are deliberately
 /// excluded from the pre-release testing MVP.
-pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 45_001, 45_003];
+/// An edit (40003) wakes only the readers it `p`-tags (see `push_runtime`).
+pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 40_003, 45_001, 45_003];
 
 /// NIP-PL addressable push-lease event kind.
 pub const KIND_PUSH_LEASE: u32 = 30_350;
@@ -659,18 +660,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_trigger_allowlist_matches_advertised_push_kinds() {
-        let kinds = PUSH_KINDS
+    fn advertised_push_kinds_are_exactly_the_kinds_the_store_enqueues() {
+        let enqueued: Vec<u64> = buzz_db::push::PUSH_MATCH_KINDS
             .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let predicate = format!("NEW.kind IN ({kinds})");
-        let migration = include_str!("../../../../migrations/0040_push_message_kinds.sql");
-        assert!(
-            migration.contains(&predicate),
-            "migration trigger must use PUSH_KINDS exactly: {predicate}"
-        );
+            .map(|kind| u64::try_from(*kind).unwrap())
+            .collect();
+        assert_eq!(PUSH_KINDS, enqueued.as_slice());
     }
 
     #[test]

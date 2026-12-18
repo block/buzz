@@ -32,9 +32,10 @@ use uuid::Uuid;
 
 use crate::{CommunityTx, DbError, Result};
 
-/// Event kinds that wake push subscribers. Keep identical to the relay's
-/// validated NIP-PL descriptor.
-pub(crate) const PUSH_MATCH_KINDS: [i32; 4] = [9, 40002, 45001, 45003];
+/// Event kinds that wake push subscribers. The relay advertises and validates
+/// exactly these as its NIP-PL `push_kinds`. An edit (kind 40003) is matched
+/// only against the readers it `p`-tags; the relay's matcher enforces that.
+pub const PUSH_MATCH_KINDS: [i32; 5] = [9, 40002, 40003, 45001, 45003];
 
 /// Kind 9007 creates the channel and initializes its deadline itself.
 const KIND_CHANNEL_CREATE: i32 = 9007;
