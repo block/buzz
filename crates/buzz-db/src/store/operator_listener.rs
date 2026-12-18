@@ -1,6 +1,6 @@
-//! Deployment-global operator-listener mention registrations and delivery outbox.
+//! Deployment-global operator-listener mention registrations and delivery
+//! outbox, on the control-plane store ([`crate::ControlPlane`]).
 
-use crate::Scope;
 use std::collections::HashSet;
 
 use buzz_datastore_tracing::datastore_span;
@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::CommunityTx;
-use crate::{observability, CommunityId, Db};
+use crate::{observability, CommunityId};
 use buzz_core::StoredEvent;
 
 /// Event kinds whose `p` tags represent user-visible message mentions.
@@ -127,7 +127,7 @@ pub(crate) async fn enqueue_mentions_in_transaction(
 }
 
 /// Register target pubkeys for one deployment-global listener.
-pub async fn register_pubkeys(
+pub(crate) async fn register_pubkeys(
     pool: &PgPool,
     listener_pubkey: &[u8],
     target_pubkeys: &[Vec<u8>],
@@ -154,7 +154,7 @@ pub async fn register_pubkeys(
 }
 
 /// Remove target pubkeys for one deployment-global listener.
-pub async fn remove_pubkeys(
+pub(crate) async fn remove_pubkeys(
     pool: &PgPool,
     listener_pubkey: &[u8],
     target_pubkeys: &[Vec<u8>],
@@ -175,7 +175,7 @@ pub async fn remove_pubkeys(
 }
 
 /// Delete registrations older than the operator-listener retention period.
-pub async fn delete_expired_pubkeys(pool: &PgPool) -> Result<u64> {
+pub(crate) async fn delete_expired_pubkeys(pool: &PgPool) -> Result<u64> {
     let mut connection = acquire_maintenance_writer(pool).await?;
     let cutoff = Utc::now() - PUBKEY_RETENTION;
     Ok(
@@ -188,7 +188,7 @@ pub async fn delete_expired_pubkeys(pool: &PgPool) -> Result<u64> {
 }
 
 /// Claim due notification deliveries and recover claims whose visibility timeout expired.
-pub async fn claim_deliveries(
+pub(crate) async fn claim_deliveries(
     pool: &PgPool,
     limit: i64,
     lease_until: DateTime<Utc>,
@@ -263,7 +263,7 @@ pub struct DeliveryAdmission {
 /// or the target cannot read the event's channel: the channel was deleted, or
 /// it is private (including DMs) and the target is not an active member. Runs
 /// on the writer, which committed the outbox row with the event.
-pub async fn load_deliverable_event(
+pub(crate) async fn load_deliverable_event(
     pool: &PgPool,
     delivery: &ClaimedDelivery,
     admission: DeliveryAdmission,
@@ -323,7 +323,7 @@ pub async fn load_deliverable_event(
 }
 
 /// Release a delivery claim that this pod cannot route.
-pub async fn release_unroutable_delivery(
+pub(crate) async fn release_unroutable_delivery(
     pool: &PgPool,
     id: Uuid,
     claim_id: Uuid,
@@ -346,12 +346,12 @@ pub async fn release_unroutable_delivery(
 }
 
 /// Mark one fenced delivery successful.
-pub async fn complete_delivery(pool: &PgPool, id: Uuid, claim_id: Uuid) -> Result<bool> {
+pub(crate) async fn complete_delivery(pool: &PgPool, id: Uuid, claim_id: Uuid) -> Result<bool> {
     delete_claimed_delivery(pool, id, claim_id).await
 }
 
 /// Retry one fenced delivery after a transient failure.
-pub async fn retry_delivery(
+pub(crate) async fn retry_delivery(
     pool: &PgPool,
     id: Uuid,
     claim_id: Uuid,
@@ -374,7 +374,7 @@ pub async fn retry_delivery(
 }
 
 /// Delete one fenced delivery after all delivery attempts fail.
-pub async fn fail_delivery(pool: &PgPool, id: Uuid, claim_id: Uuid) -> Result<bool> {
+pub(crate) async fn fail_delivery(pool: &PgPool, id: Uuid, claim_id: Uuid) -> Result<bool> {
     delete_claimed_delivery(pool, id, claim_id).await
 }
 
@@ -393,7 +393,7 @@ async fn delete_claimed_delivery(pool: &PgPool, id: Uuid, claim_id: Uuid) -> Res
 }
 
 /// Delete delivery rows that have exceeded the outbox retention window.
-pub async fn reap_deliveries(pool: &PgPool) -> Result<u64> {
+pub(crate) async fn reap_deliveries(pool: &PgPool) -> Result<u64> {
     let mut connection = acquire_maintenance_writer(pool).await?;
     let cutoff = Utc::now() - OUTBOX_RETENTION;
     Ok(
@@ -405,139 +405,97 @@ pub async fn reap_deliveries(pool: &PgPool) -> Result<u64> {
     )
 }
 
-impl Db {
+impl crate::ControlPlane {
     /// Register target pubkeys for one configured operator listener.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "register_operator_listener_pubkeys", system = "postgresql")]
     pub async fn register_operator_listener_pubkeys(
         &self,
-        scope: Scope,
         listener_pubkey: &[u8],
         target_pubkeys: &[Vec<u8>],
     ) -> Result<u64> {
-        scope.fleet_key()?;
         register_pubkeys(&self.pool, listener_pubkey, target_pubkeys).await
     }
 
     /// Remove target pubkeys for one configured operator listener.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "remove_operator_listener_pubkeys", system = "postgresql")]
     pub async fn remove_operator_listener_pubkeys(
         &self,
-        scope: Scope,
         listener_pubkey: &[u8],
         target_pubkeys: &[Vec<u8>],
     ) -> Result<u64> {
-        scope.fleet_key()?;
         remove_pubkeys(&self.pool, listener_pubkey, target_pubkeys).await
     }
 
     /// Claim due operator-listener deliveries.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_operator_listener_deliveries", system = "postgresql")]
     pub async fn claim_operator_listener_deliveries(
         &self,
-        scope: Scope,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Vec<ClaimedDelivery>> {
-        scope.fleet_key()?;
         claim_deliveries(&self.pool, limit, lease_until).await
     }
 
     /// Load a claimed delivery's event if its target may still receive it.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_operator_listener_delivery_event", system = "postgresql")]
     pub async fn load_operator_listener_delivery_event(
         &self,
-        scope: Scope,
         delivery: &ClaimedDelivery,
         admission: DeliveryAdmission,
     ) -> Result<Option<StoredEvent>> {
-        scope.fleet_key()?;
         load_deliverable_event(&self.pool, delivery, admission).await
     }
 
     /// Mark one operator-listener delivery successful.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "complete_operator_listener_delivery", system = "postgresql")]
     pub async fn complete_operator_listener_delivery(
         &self,
-        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
     ) -> Result<bool> {
-        scope.fleet_key()?;
         complete_delivery(&self.pool, id, claim_id).await
     }
 
     /// Retry one operator-listener delivery.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "retry_operator_listener_delivery", system = "postgresql")]
     pub async fn retry_operator_listener_delivery(
         &self,
-        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
-        scope.fleet_key()?;
         retry_delivery(&self.pool, id, claim_id, next).await
     }
 
     /// Release a delivery claim that this pod cannot route.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "release_operator_listener_delivery", system = "postgresql")]
     pub async fn release_operator_listener_delivery(
         &self,
-        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
-        scope.fleet_key()?;
         release_unroutable_delivery(&self.pool, id, claim_id, next).await
     }
 
     /// Delete one operator-listener delivery after terminal failure.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "fail_operator_listener_delivery", system = "postgresql")]
-    pub async fn fail_operator_listener_delivery(
-        &self,
-        scope: Scope,
-        id: Uuid,
-        claim_id: Uuid,
-    ) -> Result<bool> {
-        scope.fleet_key()?;
+    pub async fn fail_operator_listener_delivery(&self, id: Uuid, claim_id: Uuid) -> Result<bool> {
         fail_delivery(&self.pool, id, claim_id).await
     }
 
     /// Reap stale deliveries.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_operator_listener_deliveries", system = "postgresql")]
-    pub async fn reap_operator_listener_deliveries(&self, scope: Scope) -> Result<u64> {
-        scope.fleet_key()?;
+    pub async fn reap_operator_listener_deliveries(&self) -> Result<u64> {
         reap_deliveries(&self.pool).await
     }
 
     /// Delete operator-listener registrations older than thirty days.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "delete_expired_operator_listener_pubkeys",
         system = "postgresql"
     )]
-    pub async fn delete_expired_operator_listener_pubkeys(&self, scope: Scope) -> Result<u64> {
-        scope.fleet_key()?;
+    pub async fn delete_expired_operator_listener_pubkeys(&self) -> Result<u64> {
         delete_expired_pubkeys(&self.pool).await
     }
 }

@@ -607,35 +607,6 @@ fn validate_manifest_component(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// One durable fleet-wide object-store taxonomy sweep record.
-#[derive(Debug, Clone, Serialize)]
-pub struct TaxonomySweep {
-    /// Sweep identity.
-    pub id: Uuid,
-    /// Listing start time.
-    pub started_at: DateTime<Utc>,
-    /// Record time.
-    pub completed_at: DateTime<Utc>,
-    /// Total objects listed.
-    pub listed_objects: i64,
-    /// Exact count of keys outside the known writer taxonomy.
-    pub unknown_object_count: i64,
-    /// Bounded sample of unknown keys.
-    pub unknown_key_sample: Vec<String>,
-    /// Fleet object cap the sweep ran under.
-    pub object_cap: i64,
-}
-
-type TaxonomySweepRow = (
-    Uuid,
-    DateTime<Utc>,
-    DateTime<Utc>,
-    i64,
-    i64,
-    sqlx::types::Json<Vec<String>>,
-    i64,
-);
-
 /// Streaming SHA-256 over a strictly ascending storage manifest stream.
 ///
 /// The executor's prefix enumeration and the destructive freeze's chunk
@@ -924,6 +895,13 @@ impl Db {
 }
 
 impl DeletionStore {
+    /// The control-plane store on this store's pool, for the deployment-global
+    /// tables the deletion tooling writes outside a request (the taxonomy
+    /// sweep record).
+    pub fn control_plane(&self) -> crate::ControlPlane {
+        crate::ControlPlane::new(self.pool.clone())
+    }
+
     /// The pool this store's admissions run on.
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
@@ -2308,77 +2286,6 @@ impl DeletionStore {
         .await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    /// Record one completed fleet-wide taxonomy sweep.
-    pub async fn record_taxonomy_sweep(
-        &self,
-        started_at: DateTime<Utc>,
-        listed_objects: u64,
-        unknown_object_count: u64,
-        unknown_key_sample: &[String],
-        object_cap: u64,
-    ) -> Result<TaxonomySweep> {
-        let listed = i64::try_from(listed_objects)
-            .map_err(|_| DbError::DeletionSafety("sweep object count overflow".to_string()))?;
-        let unknown = i64::try_from(unknown_object_count)
-            .map_err(|_| DbError::DeletionSafety("sweep unknown count overflow".to_string()))?;
-        let cap = i64::try_from(object_cap)
-            .map_err(|_| DbError::DeletionSafety("sweep object cap overflow".to_string()))?;
-        // Completion is authoritative database time. Small positive sweeper
-        // skew is clamped at that boundary; materially future starts are rejected.
-        let row: Option<(Uuid, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "INSERT INTO storage_taxonomy_sweeps \
-             (started_at, completed_at, listed_objects, unknown_object_count, \
-              unknown_key_sample, object_cap) \
-             SELECT LEAST($1, db_now), db_now, $2, $3, $4, $5 \
-             FROM (SELECT clock_timestamp() AS db_now) clock \
-             WHERE $1 <= db_now + interval '5 minutes' \
-             RETURNING id, started_at, completed_at",
-        )
-        .bind(started_at)
-        .bind(listed)
-        .bind(unknown)
-        .bind(sqlx::types::Json(unknown_key_sample))
-        .bind(cap)
-        .fetch_optional(&self.pool)
-        .await?;
-        let (id, started_at, completed_at) = row.ok_or_else(|| {
-            DbError::DeletionSafety(
-                "taxonomy sweep start time is more than five minutes in the future".to_string(),
-            )
-        })?;
-        Ok(TaxonomySweep {
-            id,
-            started_at,
-            completed_at,
-            listed_objects: listed,
-            unknown_object_count: unknown,
-            unknown_key_sample: unknown_key_sample.to_vec(),
-            object_cap: cap,
-        })
-    }
-
-    /// Return the most recently completed taxonomy sweep, if any.
-    pub async fn latest_taxonomy_sweep(&self) -> Result<Option<TaxonomySweep>> {
-        let row: Option<TaxonomySweepRow> = sqlx::query_as(
-            "SELECT id, started_at, completed_at, listed_objects, unknown_object_count, \
-                    unknown_key_sample, object_cap \
-             FROM storage_taxonomy_sweeps ORDER BY completed_at DESC LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(id, started_at, completed_at, listed, unknown, sample, cap)| TaxonomySweep {
-                id,
-                started_at,
-                completed_at,
-                listed_objects: listed,
-                unknown_object_count: unknown,
-                unknown_key_sample: sample.0,
-                object_cap: cap,
-            },
-        ))
     }
 
     /// Return whether all pre-fence external side-effect leases have expired or released.
@@ -9866,30 +9773,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("serving lookup")
             .is_none());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn taxonomy_sweep_uses_database_completion_order() {
-        let (_, store) = store().await;
-        store
-            .record_taxonomy_sweep(Utc::now() + chrono::Duration::minutes(1), 1, 0, &[], 100)
-            .await
-            .expect("record skewed clean sweep");
-        let dirty = store
-            .record_taxonomy_sweep(Utc::now(), 1, 1, &["unknown".to_string()], 100)
-            .await
-            .expect("record later dirty sweep");
-
-        assert_eq!(
-            store
-                .latest_taxonomy_sweep()
-                .await
-                .expect("latest sweep")
-                .unwrap()
-                .id,
-            dirty.id
-        );
     }
 
     #[tokio::test]
