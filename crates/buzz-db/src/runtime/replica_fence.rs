@@ -116,32 +116,51 @@ pub(crate) async fn guard_event_created_at_floor(
 /// Replica-fence gate for historical per-channel import batch transactions.
 ///
 /// Backdated channel events are admitted ONLY when `job_id` is currently
-/// `running` for `(tx.community(), channel_id)` and its `warm_until` barrier
-/// has elapsed on the database clock, guaranteeing that every replica snapshot
-/// capable of proving a valid fence entry observes the running import job and
-/// routes covered reads for `channel_id` to the writer.
+/// `running` for `(tx.community(), channel_id)` under an unexpired
+/// `lease_token` and its `warm_until` barrier has elapsed on the database
+/// clock, guaranteeing that every replica snapshot capable of proving a valid
+/// fence entry observes the running import job and routes covered reads for
+/// `channel_id` to the writer. Takes `FOR SHARE` on the job row so a
+/// concurrent worker cannot reclaim the lease while this batch transaction is
+/// in flight.
 pub(crate) async fn guard_event_created_at_floor_for_channel_import(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     job_id: Uuid,
+    lease_token: Uuid,
 ) -> crate::Result<()> {
-    let admitted: bool = sqlx::query_scalar(
-        "SELECT EXISTS( \
-             SELECT 1 FROM channel_import_jobs \
-             WHERE community_id = $1 \
-               AND id = $2 \
-               AND target_channel_id = $3 \
-               AND status = 'running' \
-               AND warm_until IS NOT NULL \
-               AND warm_until <= clock_timestamp() \
-         )",
+    let row = sqlx::query(
+        "SELECT \
+             COALESCE(target_channel_id = $3, false) AS channel_matches, \
+             COALESCE( \
+                 status = 'running' \
+                     AND lease_token = $4 \
+                     AND lease_expires_at > clock_timestamp(), \
+                 false \
+             ) AS lease_held, \
+             COALESCE(warm_until <= clock_timestamp(), false) AS warmed \
+         FROM channel_import_jobs \
+         WHERE community_id = $1 \
+           AND id = $2 \
+         FOR SHARE",
     )
     .bind(tx.community().as_uuid())
     .bind(job_id)
     .bind(channel_id)
-    .fetch_one(tx.conn())
+    .bind(lease_token)
+    .fetch_optional(tx.conn())
     .await?;
-    if !admitted {
+
+    let Some(row) = row else {
+        return Err(crate::DbError::ChannelImportLeaseLost);
+    };
+    let lease_held: bool = row.try_get("lease_held")?;
+    if !lease_held {
+        return Err(crate::DbError::ChannelImportLeaseLost);
+    }
+    let channel_matches: bool = row.try_get("channel_matches")?;
+    let warmed: bool = row.try_get("warmed")?;
+    if !channel_matches || !warmed {
         return Err(crate::DbError::CreatedAtFloorRejected);
     }
     Ok(())
@@ -219,6 +238,22 @@ pub const fn min_read_budget(probe_interval: Duration) -> Duration {
 /// `<= fence_wall(M)` is present there) never decays. Closing on staleness
 /// just stops spending reader checkouts once the probe is evidently dead.
 pub const FENCE_STALENESS: Duration = Duration::from_secs(30);
+
+/// Maximum age of a retained heartbeat proof that [`ReplicaFence::resolve`]
+/// will accept.
+///
+/// Even when the probe interval is large (up to [`MAX_PROBE_INTERVAL`], where
+/// the retained ring holds up to 20 minutes of proofs), a reader session
+/// lagging further behind than this must fail closed to the writer rather than
+/// proving from a pre-import heartbeat while a newer entry keeps
+/// [`ReplicaFence::newest`] live. Strictly greater than [`FENCE_STALENESS`]
+/// and strictly less than [`crate::channel_import::IMPORT_WARMUP_SECS`].
+pub const MAX_ACCEPTED_PROOF_AGE: Duration = Duration::from_secs(60);
+
+const _: () = assert!(
+    MAX_ACCEPTED_PROOF_AGE.as_millis() as u64 > FENCE_STALENESS.as_millis() as u64,
+    "MAX_ACCEPTED_PROOF_AGE must strictly exceed FENCE_STALENESS"
+);
 
 /// `application_name` of the probe's dedicated connection, so it is
 /// identifiable in `pg_stat_activity` and database-side wait reports.
@@ -322,8 +357,9 @@ pub enum ResolveOutcome {
     /// The observed epoch is not the ring's epoch — the session is on a
     /// different timeline (restore) or the ring was rotated under it.
     EpochMismatch,
-    /// The observed token is below every retained entry: the reader lags
-    /// further than the ring's history (or the ring is empty).
+    /// The observed token is below every retained entry or resolves only to a
+    /// retained proof older than [`MAX_ACCEPTED_PROOF_AGE`]: the reader lags
+    /// further than the accepted proof window (or the ring is empty).
     TokenBehind,
 }
 
@@ -418,9 +454,10 @@ impl ReplicaFence {
     }
 
     /// Resolve the strongest proof a reader session's observation supports:
-    /// the greatest retained entry with `entry.token <= observed_token`,
-    /// provided the observed epoch matches the ring's. Non-`Proved` outcomes
-    /// fail closed; they are distinguished only for route metrics.
+    /// the greatest retained entry with `entry.token <= observed_token` whose
+    /// age does not exceed [`MAX_ACCEPTED_PROOF_AGE`], provided the observed
+    /// epoch matches the ring's. Non-`Proved` outcomes fail closed; they are
+    /// distinguished only for route metrics.
     pub fn resolve(&self, observed_token: i64, observed_epoch: Uuid) -> ResolveOutcome {
         let inner = self.inner.lock().expect("fence lock poisoned");
         match inner.epoch {
@@ -434,6 +471,7 @@ impl ReplicaFence {
             .iter()
             .rev()
             .find(|entry| entry.token <= observed_token)
+            .filter(|entry| entry.committed_at.elapsed() <= MAX_ACCEPTED_PROOF_AGE)
             .copied()
             .map_or(ResolveOutcome::TokenBehind, ResolveOutcome::Proved)
     }
@@ -1291,6 +1329,43 @@ mod postgres_tests {
             fence.resolve(1000, Uuid::new_v4()),
             ResolveOutcome::EpochMismatch,
             "epoch mismatch fails closed"
+        );
+    }
+
+    /// A retained proof older than `MAX_ACCEPTED_PROOF_AGE` must fail closed
+    /// as `TokenBehind` even while a newer entry keeps `newest()` live.
+    #[test]
+    fn resolve_rejects_proofs_older_than_max_accepted_proof_age() {
+        let fence = ReplicaFence::new();
+        let epoch = Uuid::new_v4();
+        let wall = Utc::now();
+        let old_at = Instant::now() - (MAX_ACCEPTED_PROOF_AGE + Duration::from_secs(1));
+        let recent_at = Instant::now() - Duration::from_secs(5);
+        fence.record(10, epoch, old_at, wall - chrono::Duration::seconds(90));
+        fence.record(20, epoch, recent_at, wall);
+
+        assert_eq!(
+            fence.newest().map(|entry| entry.token),
+            Some(20),
+            "newest entry keeps the fence open"
+        );
+        assert_eq!(
+            fence.resolve(10, epoch),
+            ResolveOutcome::TokenBehind,
+            "retained proof older than MAX_ACCEPTED_PROOF_AGE must be rejected"
+        );
+        assert_eq!(
+            fence.resolve(15, epoch),
+            ResolveOutcome::TokenBehind,
+            "observation resolving to an over-age retained proof must be rejected"
+        );
+        assert_eq!(
+            fence
+                .resolve(20, epoch)
+                .proved()
+                .expect("recent proof")
+                .token,
+            20
         );
     }
 
