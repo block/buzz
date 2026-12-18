@@ -1617,6 +1617,8 @@ mod postgres_tests {
             "reactions",
             "backfills",
             "backfill_audit",
+            "channel_import_jobs",
+            "channel_import_event_map",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
