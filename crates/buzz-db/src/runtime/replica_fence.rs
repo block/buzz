@@ -116,29 +116,25 @@ pub(crate) async fn guard_event_created_at_floor(
 /// Replica-fence gate for historical per-channel import batch transactions.
 ///
 /// Backdated channel events are admitted ONLY when `job_id` is currently
-/// `running` for `(tx.community(), channel_id)` under an unexpired
-/// `lease_token` and its `warm_until` barrier has elapsed on the database
-/// clock, guaranteeing that every replica snapshot capable of proving a valid
-/// fence entry observes the running import job and routes covered reads for
-/// `channel_id` to the writer. Takes `FOR SHARE` on the job row so a
-/// concurrent worker cannot reclaim the lease while this batch transaction is
-/// in flight.
+/// active (`warming_up` or `active`) for `(tx.community(), channel_id)` with
+/// an unexpired `session_expires_at` and its `warm_until` barrier has elapsed
+/// on the database clock, guaranteeing that every replica snapshot capable of
+/// proving a valid fence entry observes the active session and routes covered
+/// reads for `channel_id` to the writer.
 pub(crate) async fn guard_event_created_at_floor_for_channel_import(
     tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     job_id: Uuid,
-    lease_token: Uuid,
 ) -> crate::Result<()> {
     let row = sqlx::query(
         "SELECT \
-             COALESCE(target_channel_id = $3, false) AS channel_matches, \
+             (channel_id = $3) AS channel_matches, \
              COALESCE( \
-                 status = 'running' \
-                     AND lease_token = $4 \
-                     AND lease_expires_at > clock_timestamp(), \
+                 status IN ('warming_up', 'active') \
+                     AND session_expires_at > clock_timestamp(), \
                  false \
-             ) AS lease_held, \
-             COALESCE(warm_until <= clock_timestamp(), false) AS warmed \
+             ) AS session_live, \
+             (warm_until <= clock_timestamp()) AS warmed \
          FROM channel_import_jobs \
          WHERE community_id = $1 \
            AND id = $2 \
@@ -147,20 +143,16 @@ pub(crate) async fn guard_event_created_at_floor_for_channel_import(
     .bind(tx.community().as_uuid())
     .bind(job_id)
     .bind(channel_id)
-    .bind(lease_token)
     .fetch_optional(tx.conn())
     .await?;
 
     let Some(row) = row else {
-        return Err(crate::DbError::ChannelImportLeaseLost);
+        return Err(crate::DbError::CreatedAtFloorRejected);
     };
-    let lease_held: bool = row.try_get("lease_held")?;
-    if !lease_held {
-        return Err(crate::DbError::ChannelImportLeaseLost);
-    }
     let channel_matches: bool = row.try_get("channel_matches")?;
+    let session_live: bool = row.try_get("session_live")?;
     let warmed: bool = row.try_get("warmed")?;
-    if !channel_matches || !warmed {
+    if !channel_matches || !session_live || !warmed {
         return Err(crate::DbError::CreatedAtFloorRejected);
     }
     Ok(())
