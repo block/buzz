@@ -411,7 +411,7 @@ impl Db {
         }
         let mut retired = None;
         let generation = if enabled {
-            Some(next_generation(&mut **tx).await?)
+            Some(next_generation(tx).await?)
         } else {
             let generations: Vec<i64> = sqlx::query_scalar(
                 "SELECT generation FROM nip_fi_virtual_grants
