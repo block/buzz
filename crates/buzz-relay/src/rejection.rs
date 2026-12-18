@@ -78,16 +78,11 @@ pub(crate) async fn enforce_ws_admission(
 
     let flags = &state.feature_flags;
     let community = conn.tenant.community();
-    let (ws_window_secs, ws_limit) = crate::admission::ws_admission_budget(
-        flags.for_community(&settings::HUMAN_WS_EVENTS_PER_SEC, community),
-    );
-    let ws_result = crate::admission::check_principal(
+    let ws_result = crate::admission::check_ws_principal(
         state.admission_rate_limiter.as_ref(),
         &conn.tenant,
         &pubkey,
-        LimitType::WsEvents,
-        ws_window_secs,
-        ws_limit,
+        flags.for_community(&settings::HUMAN_WS_EVENTS_PER_SEC, community),
     )
     .await;
     send_admission_result(conn, state, ws_result, msg, "ws_operations").await?;
