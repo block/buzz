@@ -181,7 +181,7 @@ async function select(paths, pullRequest = false, apiStatus = 200) {
   const rawOutputs = Object.fromEntries(
     [
       ...readFileSync(output, "utf8").matchAll(
-        /^(rust|git-gate|web)<<([^\n]+)\n(true|false)\n\2/gm,
+        /^(rust|git-gate|web|schema)<<([^\n]+)\n(true|false)\n\2/gm,
       ),
     ].map(([, key, , value]) => [key, value]),
   );
@@ -225,19 +225,19 @@ const scenarios = [
   [
     "shared workflow",
     [".github/workflows/ci.yml"],
-    ["git-gate", "rust", "web"],
+    ["git-gate", "rust", "schema", "web"],
   ],
   ["Justfile", ["Justfile"], ["git-gate", "rust", "web"]],
   ["CI apt retry", ["scripts/ci-apt-retry.sh"], ["rust", "web"]],
   [
     "CI Hermit retry",
     ["scripts/ci-hermit-retry.sh"],
-    ["git-gate", "rust", "web"],
+    ["git-gate", "rust", "schema", "web"],
   ],
   [
     "CI setup action",
     [".github/actions/setup/action.yml"],
-    ["git-gate", "rust", "web"],
+    ["git-gate", "rust", "schema", "web"],
   ],
   ["integration services", ["docker-compose.yml"], ["rust"]],
   ["CI integration images", ["docker-compose.ci.yml"], ["rust"]],
@@ -255,7 +255,20 @@ const scenarios = [
   ],
   ["crate Markdown", ["crates/buzz-cli/README.md"], ["rust"]],
   ["web Markdown", ["web/docs/design.md"], ["web"]],
-  ["schema Markdown", ["schema/README.md"], ["rust"]],
+  ["schema Markdown", ["schema/README.md"], ["rust", "schema"]],
+  ["schema", ["schema/tables/public/channels.sql"], ["rust", "schema"]],
+  [
+    "push gateway schema",
+    ["crates/buzz-push-gateway/schema/tables/public/devices.sql"],
+    ["rust", "schema"],
+  ],
+  [
+    "webhook gateway schema",
+    ["crates/buzz-webhook-gateway/schema/schema.sql"],
+    ["rust", "schema"],
+  ],
+  ["pg-sprite pin", ["bin/.pg-sprite-0.5.11.pkg"], ["schema"]],
+  ["schema plan review", ["scripts/schema-plan.mjs"], ["schema"]],
   ["migration Markdown", ["migrations/README.md"], ["rust"]],
   [
     "mixed documentation and web",
@@ -271,7 +284,7 @@ const scenarios = [
 for (const [name, paths, expected] of scenarios) {
   test(`real paths-filter: ${name}`, async () => {
     const outputs = await select(paths);
-    assert.equal(Object.keys(outputs).length, 3);
+    assert.equal(Object.keys(outputs).length, 4);
     assert.deepEqual(
       Object.keys(outputs)
         .filter((key) => outputs[key] === "true")
@@ -322,7 +335,7 @@ for (const [name, paths, expected] of [
 ]) {
   test(`PR file list ignores newer base changes: ${name}`, async () => {
     const outputs = await select(paths, true);
-    assert.equal(Object.keys(outputs).length, 3);
+    assert.equal(Object.keys(outputs).length, 4);
     assert.deepEqual(
       Object.keys(outputs)
         .filter((key) => outputs[key] === "true")
@@ -428,6 +441,6 @@ test("merge queue selects every suite without path filter outputs", () => {
   );
   assert.equal(
     readFileSync(output, "utf8"),
-    "rust=true\ngit-gate=true\nweb=true\n",
+    "rust=true\ngit-gate=true\nweb=true\nschema=true\n",
   );
 });
