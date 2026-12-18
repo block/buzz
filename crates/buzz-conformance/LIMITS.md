@@ -123,3 +123,16 @@ The integration replay is the **next** ratchet — once the read-seam
 emitter lands on Eva's integration branch the harness will drive the
 existing e2e suite with a `JsonlTracer` per request and assert
 `check_trace` for every captured trace.
+
+### Desktop Git auth
+
+Replay checks action-fact correspondence with the provider issuance and relay
+acceptance in `MultiTenantAuth.spthy`. Replay independently compares the observed NIP-98 signer and FI subject.
+It trusts the observed proof verification
+results and the two emitters. It cannot verify cryptography, FI expiry arithmetic,
+the member/grant decision, or isolation of the parent credential. CI raw-key
+authorization needs separate evidence. A provider may issue a proof that never
+reaches the relay. Every proof acceptance requires Desktop correlation. Repository authorization
+runs later and its outcome is outside this record.
+The independent ingress count detects omitted request pairs in an isolated lap.
+A count cannot identify a missing request replaced by a spurious request.
