@@ -2,6 +2,7 @@
 
 mod auth;
 mod handlers;
+mod signal;
 
 use crate::state::AppState;
 use axum::{
@@ -20,6 +21,12 @@ pub const BASE_PATH: &str = "/buzz/v1";
 /// pushed inside the `buzz_v1_enabled` block of `nip11_document`, where the
 /// `buzz_v1` descriptor is set.
 pub const VERSION: u32 = 2;
+
+/// The `supported_extensions` name of the read-state signal, an addition to
+/// version 2 (`docs/buzz-v1-activity.md`, Read-state signal). Discovery lists it
+/// only where `buzz_v1` is served and only when
+/// `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set.
+pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {

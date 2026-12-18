@@ -251,3 +251,97 @@ async fn journey() {
         .bind(f.other).bind(deleted).fetch_one(&f.pool).await.unwrap();
     assert_eq!(heads, 0);
 }
+
+/// Account cleanup rebuilds a group's kind:39000 without reading the relay's
+/// mentionable-groups switch, so it keeps whatever the live snapshot says: it
+/// never turns `mentionable` on, keeps it where the relay advertised it, and
+/// drops it for an archived group.
+/// Mutation: build from the stored flag alone, or drop the archive check from
+/// `group_metadata_tags` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn rebuild_never_advertises_a_group_the_relay_did_not() {
+    let f = Fixture::new().await;
+    let signer = nostr::Keys::parse(&format!("{:064x}", 1)).unwrap();
+    let (community, channel): (Uuid, Uuid) =
+        sqlx::query_as("SELECT community_id,id FROM channels ORDER BY community_id,id LIMIT 1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE channels SET channel_type='group', mentionable=true, handle='crew' \
+         WHERE community_id=$1 AND id=$2",
+    )
+    .bind(community)
+    .bind(channel)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let rebuild = || async {
+        let mut tx = crate::begin_community_event_write_transaction(
+            &f.pool,
+            crate::WriteScope::Community(CommunityId::from_uuid(community)),
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .unwrap();
+        for kind in [39000, 39001, 39002] {
+            crate::replaceable::take_replacement_lock(
+                &mut tx,
+                kind,
+                &signer.public_key().to_bytes(),
+                Some(channel),
+            )
+            .await
+            .unwrap();
+        }
+        crate::channel_members::acquire_channel_membership_lock(
+            tx.conn(),
+            CommunityId::from_uuid(community),
+            channel,
+        )
+        .await
+        .unwrap();
+        memberships::rebuild(&mut tx, channel, &signer)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let flagged = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM events e, jsonb_array_elements(e.tags) AS tag \
+             WHERE e.community_id=$1 AND e.channel_id=$2 AND e.kind=39000 \
+               AND e.deleted_at IS NULL AND tag='[\"mentionable\"]'::jsonb)",
+        )
+        .bind(community)
+        .bind(channel)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+
+    rebuild().await;
+    assert!(!flagged().await, "never turned on");
+
+    // The relay advertised it: cleanup keeps it.
+    sqlx::query(
+        "UPDATE events SET tags = tags || '[[\"mentionable\"]]'::jsonb \
+         WHERE community_id=$1 AND channel_id=$2 AND kind=39000 AND deleted_at IS NULL",
+    )
+    .bind(community)
+    .bind(channel)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    rebuild().await;
+    assert!(flagged().await, "kept where advertised");
+
+    sqlx::query("UPDATE channels SET archived_at=NOW() WHERE community_id=$1 AND id=$2")
+        .bind(community)
+        .bind(channel)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    rebuild().await;
+    assert!(!flagged().await, "an archived group is not advertised");
+}

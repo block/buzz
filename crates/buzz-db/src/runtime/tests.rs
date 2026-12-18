@@ -4370,6 +4370,12 @@ mod listed_channel_name_postgres_tests;
 #[path = "tests/auto_join_index_postgres_tests.rs"]
 mod auto_join_index_postgres_tests;
 
+#[path = "tests/virtual_allowlist_index_postgres_tests.rs"]
+mod virtual_allowlist_index_postgres_tests;
+
+#[path = "tests/moderation_not_null_postgres_tests.rs"]
+mod moderation_not_null_postgres_tests;
+
 #[path = "tests/reader_pool_postgres_tests.rs"]
 mod reader_pool_postgres_tests;
 

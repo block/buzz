@@ -155,6 +155,20 @@ pub(super) async fn rebuild(
     };
     let members =
         crate::channel_members::select_active_members(tx.conn(), community, channel_id).await?;
+    // This writer cannot read the relay's mentionable-groups switch, so it
+    // keeps the live snapshot's `mentionable` flag and never turns it on.
+    let advertised: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events e, jsonb_array_elements(e.tags) AS tag \
+         WHERE e.community_id = $1 AND e.channel_id = $2 AND e.kind = 39000 \
+           AND e.pubkey = $3 AND e.deleted_at IS NULL \
+           AND tag = '[\"mentionable\"]'::jsonb)",
+    )
+    .bind(community.as_uuid())
+    .bind(channel_id)
+    .bind(signer.public_key().to_bytes().as_slice())
+    .fetch_one(tx.conn())
+    .await?;
+    let channel = channel.publishing_mentionable(advertised);
     for kind in [39000, 39001, 39002] {
         let tags = if kind == 39000 {
             crate::channel::group_metadata_tags(&channel, &members)
