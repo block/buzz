@@ -4041,7 +4041,7 @@ mod postgres_tests {
         let absent = hex::decode(format!("{:064x}", extra_members + 1)).expect("absent pubkey");
         let targets = [creator.clone(), writer.clone(), absent];
         let relevant = db
-            .get_put_user_members(scope, &creator, &targets)
+            .get_put_user_members(scope.clone(), &creator, &targets)
             .await
             .expect("load members needed for put-user authorization");
         assert_eq!(relevant.len(), 3);
@@ -4056,7 +4056,7 @@ mod postgres_tests {
         }
         let ordinary_targets = [writer];
         let relevant = db
-            .get_put_user_members(scope, &creator, &ordinary_targets)
+            .get_put_user_members(scope.clone(), &creator, &ordinary_targets)
             .await
             .expect("load members for a batch that cannot demote an owner");
         assert_eq!(relevant.len(), 2);
