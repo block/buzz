@@ -847,9 +847,11 @@ pub async fn claim_due_match_batch(
         lease_until,
         |pool, community, ids| async move {
             let refs: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+            // The match queue records no channel, so this read names none.
             crate::event::get_events_by_ids_with_operation(
                 &pool,
                 community,
+                &crate::ChannelFilter::all(),
                 &refs,
                 crate::observability::WriterOperation::Maintenance,
             )

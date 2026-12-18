@@ -720,7 +720,11 @@ pub async fn validate_admin_event(
             || state
                 .db
                 .get_event_by_id_for_event_write(
-                    Scope::Community(tenant.community()),
+                    // The stored create carries the new channel in its `h` tag.
+                    Scope::channel_or_home(
+                        tenant.community(),
+                        super::ingest::extract_channel_id(event),
+                    ),
                     event.id.as_bytes(),
                 )
                 .await?

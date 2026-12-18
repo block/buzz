@@ -843,6 +843,13 @@ pub async fn execute_kick_with_marker(
 /// A pinned target leaves its channel's NIP-PM pin list in the same
 /// transaction; the list is re-signed with `relay_signer`. Returns whether
 /// this call committed the marker, and the pin list it rewrote.
+///
+/// `expected_channel` is the channel the action recorded for the target
+/// (`None` for a channel-less event). A target stored in another channel is
+/// refused with an error before anything is deleted or marked: the caller
+/// found `parent_event_id` and `root_event_id` in that channel, so deleting a
+/// row of another one would skip its counters, and a later delete cannot
+/// repair them because counters move only on the first deletion.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_delete_with_marker(
     pool: &PgPool,
@@ -850,6 +857,7 @@ pub async fn execute_delete_with_marker(
     lease_token: Uuid,
     community_id: CommunityId,
     target_event_id: &[u8],
+    expected_channel: Option<Uuid>,
     parent_event_id: Option<&[u8]>,
     root_event_id: Option<&[u8]>,
     relay_signer: &nostr::Keys,
@@ -891,13 +899,23 @@ pub async fn execute_delete_with_marker(
     // NIP-AR: an artifact revision leaves current state only through its own
     // `op=delete` or a kind-9005 redaction. Both are fanned out, so open syncs
     // see them; this delete would retire a head with no live signal.
-    let target: Option<(i32, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as("SELECT kind, created_at FROM events WHERE community_id = $1 AND id = $2")
-            .bind(community_id.as_uuid())
-            .bind(target_event_id)
-            .fetch_optional(tx.conn())
-            .await?;
-    if target.is_some_and(|(kind, _)| kind == 45010) {
+    let target: Option<(i32, chrono::DateTime<chrono::Utc>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, created_at, channel_id FROM events WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community_id.as_uuid())
+    .bind(target_event_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    // The event row itself fixes the channel: a top-level event has no
+    // thread metadata to check instead.
+    if target.as_ref().is_some_and(|(_, _, stored)| {
+        crate::channel_from_db(*stored) != crate::channel_from_db(expected_channel)
+    }) {
+        return Err(crate::error::DbError::InvalidData(
+            "delete target is not in the channel the action recorded".into(),
+        ));
+    }
+    if target.as_ref().is_some_and(|(kind, _, _)| *kind == 45010) {
         return Err(crate::error::DbError::InvalidData(
             "artifact revisions cannot be deleted by admin action; use op=delete or kind 9005 redaction"
                 .into(),
@@ -908,7 +926,7 @@ pub async fn execute_delete_with_marker(
     // Counters move only when the row transitions to deleted, so a second
     // action against an already-deleted target leaves them unchanged.
     let mut message = None;
-    if let Some((_, created_at)) = target {
+    if let Some((_, created_at, _)) = target {
         let (_, channel_id) = crate::event::soft_delete_event_and_update_thread_in_tx(
             &mut tx,
             target_event_id,
@@ -2275,9 +2293,11 @@ impl crate::Db {
     /// and the NIP-PM pin list the delete rewrote.
     ///
     /// Scope: [`Scope::Community`]. It soft-deletes the target event by id and
-    /// updates its thread counters and pin list, in whatever channel the
-    /// target is. A cross-scope write: it also commits the admin action's step
-    /// marker, a community row ([`Scope::Home`]).
+    /// updates its thread counters and pin list. A cross-scope write: it also
+    /// commits the admin action's step marker, a community row
+    /// ([`Scope::Home`]). The target must be in `expected_channel`, the
+    /// channel the action recorded (`None` for a channel-less event), else the
+    /// call errors before it deletes or marks anything.
     #[datastore_span(name = "execute_delete_with_marker", system = "postgresql")]
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_delete_with_marker(
@@ -2286,6 +2306,7 @@ impl crate::Db {
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
         target_event_id: &[u8],
+        expected_channel: Option<Uuid>,
         parent_event_id: Option<&[u8]>,
         root_event_id: Option<&[u8]>,
         relay_signer: &nostr::Keys,
@@ -2297,6 +2318,7 @@ impl crate::Db {
             lease_token,
             community_id,
             target_event_id,
+            expected_channel,
             parent_event_id,
             root_event_id,
             relay_signer,
@@ -3507,6 +3529,120 @@ mod postgres_tests {
         (s.reply_count, s.descendant_count)
     }
 
+    /// The channel an event is stored in (`None` for a channel-less event).
+    async fn channel_of(pool: &PgPool, community: CommunityId, id: &[u8]) -> Option<Uuid> {
+        let stored: Option<Uuid> =
+            sqlx::query_scalar("SELECT channel_id FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("event row");
+        crate::channel_from_db(stored)
+    }
+
+    /// A delete whose recorded channel is not the one the target is stored in
+    /// is refused before it deletes or marks anything: the reply stays live,
+    /// both counters stay put, and the action keeps no step marker. A later
+    /// delete in the right channel then decrements both counters. Without the
+    /// channel guard the first call deletes the reply and leaves both
+    /// counters at 1, and the second call can no longer repair them.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn admin_delete_in_another_channel_is_refused_and_leaves_counters() {
+        let pool = setup_pool().await;
+        let community_id = make_community(&pool).await;
+        let cid = CommunityId::from_uuid(community_id);
+        let [root, reply, _nested] = make_thread(&pool, cid).await;
+        let channel = channel_of(&pool, cid, &reply).await;
+        assert!(channel.is_some());
+        assert_eq!(counts(&pool, cid, &root).await, (1, 2));
+
+        let lease_until = Utc::now() + chrono::Duration::seconds(60);
+        let (action_id, token) = enforcing_action(&pool, community_id, lease_until).await;
+        let relay = nostr::Keys::generate();
+        for wrong in [None, Some(Uuid::new_v4())] {
+            let refused = execute_delete_with_marker(
+                &pool, action_id, token, cid, &reply, wrong, None, None, &relay,
+            )
+            .await
+            .expect_err("a target in another channel is refused");
+            assert!(refused.to_string().contains("channel"), "{refused}");
+        }
+        let live: bool = sqlx::query_scalar(
+            "SELECT deleted_at IS NULL FROM events WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id)
+        .bind(&reply)
+        .fetch_one(&pool)
+        .await
+        .expect("reply row");
+        assert!(live, "the reply stays live");
+        assert_eq!(
+            counts(&pool, cid, &root).await,
+            (1, 2),
+            "counters unchanged"
+        );
+        let marker: Option<String> =
+            sqlx::query_scalar("SELECT step_marker FROM relay_admin_actions WHERE id = $1")
+                .bind(action_id)
+                .fetch_one(&pool)
+                .await
+                .expect("action row");
+        assert_eq!(marker, None, "no success marker");
+
+        let (committed, _) = execute_delete_with_marker(
+            &pool,
+            action_id,
+            token,
+            cid,
+            &reply,
+            channel,
+            Some(&root),
+            Some(&root),
+            &relay,
+        )
+        .await
+        .expect("delete in the recorded channel");
+        assert!(committed);
+        assert_eq!(counts(&pool, cid, &root).await, (0, 1));
+    }
+
+    /// A top-level event has no thread metadata, so the guard reads the
+    /// channel from the event row itself.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn admin_delete_of_a_top_level_event_checks_the_event_row_channel() {
+        use nostr::{EventBuilder, Keys, Kind};
+
+        let pool = setup_pool().await;
+        let community_id = make_community(&pool).await;
+        let cid = CommunityId::from_uuid(community_id);
+        let [root, _reply, _nested] = make_thread(&pool, cid).await;
+        let channel = channel_of(&pool, cid, &root).await;
+        let top = EventBuilder::new(Kind::Custom(9), "top level")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        crate::event::insert_event(&pool, cid, &top, channel)
+            .await
+            .expect("insert a top-level event with no thread metadata");
+        let top_id = top.id.as_bytes().to_vec();
+        let lease_until = Utc::now() + chrono::Duration::seconds(60);
+        let (action_id, token) = enforcing_action(&pool, community_id, lease_until).await;
+        let relay = Keys::generate();
+        let refused = execute_delete_with_marker(
+            &pool, action_id, token, cid, &top_id, None, None, None, &relay,
+        )
+        .await;
+        assert!(refused.is_err(), "the row is in a channel, not at home");
+        let (committed, _) = execute_delete_with_marker(
+            &pool, action_id, token, cid, &top_id, channel, None, None, &relay,
+        )
+        .await
+        .expect("delete in the recorded channel");
+        assert!(committed);
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn admin_delete_updates_thread_summary_once_across_actions() {
@@ -3528,6 +3664,7 @@ mod postgres_tests {
                 token,
                 cid,
                 &nested,
+                channel_of(&pool, cid, &nested).await,
                 Some(&reply),
                 Some(&root),
                 &nostr::Keys::generate(),
@@ -3565,6 +3702,7 @@ mod postgres_tests {
             token,
             cid,
             &nested,
+            channel_of(&pool, cid, &nested).await,
             Some(&reply),
             Some(&root),
             &nostr::Keys::generate(),
@@ -3623,6 +3761,7 @@ mod postgres_tests {
             .await
             .expect("lock event row");
 
+        let ch = channel_of(&pool, cid, &nested).await;
         let worker_pool = pool.clone();
         let nr = nested.clone();
         let pr = reply.clone();
@@ -3634,6 +3773,7 @@ mod postgres_tests {
                 token,
                 cid,
                 &nr,
+                ch,
                 Some(&pr),
                 Some(&rr),
                 &nostr::Keys::generate(),
@@ -3776,6 +3916,7 @@ mod postgres_tests {
             .await
             .expect("lock action row");
 
+        let ch = channel_of(&pool, cid, &nested).await;
         let worker_pool = pool.clone();
         let nr = nested.clone();
         let pr = reply.clone();
@@ -3787,6 +3928,7 @@ mod postgres_tests {
                 token,
                 cid,
                 &nr,
+                ch,
                 Some(&pr),
                 Some(&rr),
                 &nostr::Keys::generate(),
@@ -3910,6 +4052,7 @@ mod postgres_tests {
                 token,
                 cid,
                 &reply,
+                channel_of(&pool, cid, &reply).await,
                 Some(&root),
                 Some(&root),
                 &nostr::Keys::generate()
@@ -3924,6 +4067,7 @@ mod postgres_tests {
             token,
             cid,
             &nested,
+            channel_of(&pool, cid, &nested).await,
             Some(&reply),
             Some(&root),
             &nostr::Keys::generate(),
@@ -4002,6 +4146,7 @@ mod postgres_tests {
             token,
             cid,
             list.event.id.as_bytes(),
+            channel_of(&pool, cid, list.event.id.as_bytes()).await,
             None,
             None,
             &relay,
@@ -4009,10 +4154,19 @@ mod postgres_tests {
         .await
         .expect_err("the list is not deleted");
         assert!(refused.to_string().contains("pin list"), "{refused}");
-        let (committed, list) =
-            execute_delete_with_marker(&pool, action_id, token, cid, &root, None, None, &relay)
-                .await
-                .expect("delete");
+        let (committed, list) = execute_delete_with_marker(
+            &pool,
+            action_id,
+            token,
+            cid,
+            &root,
+            channel_of(&pool, cid, &root).await,
+            None,
+            None,
+            &relay,
+        )
+        .await
+        .expect("delete");
         assert!(committed);
         let list = list.expect("the delete rewrites the pin list");
         assert_eq!(list.event.pubkey, relay.public_key());

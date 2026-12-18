@@ -236,7 +236,7 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
 
     let thread = include_str!("../src/store/thread.rs");
     let thread_metadata = thread
-        .split_once("pub async fn get_thread_metadata_by_event(")
+        .split_once("pub(crate) async fn get_thread_metadata_by_event(")
         .expect("thread store must expose metadata lookup")
         .1
         .split_once("// -- Db API")
@@ -2363,24 +2363,28 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
         }
         code.chars().filter(|c| !c.is_whitespace()).collect()
     };
-    for (source, handler, path, method) in [
+    for (source, handler, path, method, scope_kind) in [
         (
             include_str!("../../buzz-relay/src/handlers/req.rs"),
             "handle_search_req",
             "req_search_hydrate",
             "hydrate_hits",
+            "Community",
         ),
         (
             include_str!("../../buzz-relay/src/api/bridge.rs"),
             "handle_bridge_search",
             "bridge_search_hydrate",
             "hydrate_hits",
+            "Community",
         ),
         (
+            // Profiles are kind 0, which is channel-less.
             include_str!("../../buzz-relay/src/api/profiles.rs"),
             "search_inner",
             "profile_search_hydrate",
             "get_events_by_ids_at_routed",
+            "Home",
         ),
     ] {
         let handler = compact_function(source, handler);
@@ -2390,7 +2394,7 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
                 .any(|scope| {
                     let db = if method == "hydrate_hits" { "&state.db," } else { "" };
                     handler.contains(&format!(
-                        ".{method}({db}{scope}Scope::Community(tenant.community()),\"{path}\",&hit_keys,"
+                        ".{method}({db}{scope}Scope::{scope_kind}(tenant.community()),\"{path}\",&hit_keys,"
                     ))
                 }),
             "{path}: pass the paired hit keys to scoped hydration"
@@ -2426,14 +2430,15 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     let reader = compact_function(hydration, "hydrate_git_visible");
     assert!(
         reader.contains("letkeys=validate(hits)?;")
-            && reader.contains("lookup_on(&mutconn,community,&keys,Some(reader)).await"),
+            && reader
+                .contains("lookup_on(&mutconn,community,&everything,&keys,Some(reader)).await"),
         "Git search hydration must validate and look up the original hit pairs"
     );
     let routed = compact_function(hydration, "get_events_by_ids_at_routed");
     assert!(
         routed.contains("letkeys=validate(hits)?;")
-            && routed.contains("lookup_on(&muttx,community,&keys,None).await")
-            && routed.contains("lookup_on(&mutconn,community,&keys,None).await"),
+            && routed.contains("lookup_on(&muttx,community,&channels,&keys,None).await")
+            && routed.contains("lookup_on(&mutconn,community,&channels,&keys,None).await"),
         "routed hydration must validate and use the paired keys on both pools"
     );
     let validate = compact_function(hydration, "validate");
@@ -2445,7 +2450,7 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     );
     let lookup = compact_function(hydration, "lookup_on");
     assert!(
-        lookup.contains("letmutquery=lookup_sql(community,keys);")
+        lookup.contains("letmutquery=lookup_sql(community,channels,keys);")
             && lookup.contains("query.build().persistent(false).fetch_all(conn).await?"),
         "hydration must execute the SQL built from the paired keys"
     );

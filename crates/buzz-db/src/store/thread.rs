@@ -813,9 +813,12 @@ pub(crate) async fn get_channel_window_on(
 ///
 /// Used when processing soft-deletes to find the parent/root so reply counts
 /// can be decremented.
-pub async fn get_thread_metadata_by_event(
+///
+/// Finds the row only in the channels `channels` names, in the SQL.
+pub(crate) async fn get_thread_metadata_by_event(
     pool: &PgPool,
     community_id: CommunityId,
+    channels: &crate::ChannelFilter,
     event_id: &[u8],
 ) -> Result<Option<ThreadMetadataRecord>> {
     let mut connection = crate::observability::acquire_writer(
@@ -837,11 +840,14 @@ pub async fn get_thread_metadata_by_event(
             broadcast
         FROM thread_metadata
         WHERE community_id = $1 AND event_id = $2
+          AND ($3 OR channel_id = ANY($4))
         LIMIT 1
         "#,
     )
     .bind(community_id.as_uuid())
     .bind(event_id)
+    .bind(channels.all)
+    .bind(&channels.channels)
     .fetch_optional(&mut *connection)
     .await?;
 
@@ -1222,8 +1228,10 @@ impl Db {
 
     /// Look up a single thread_metadata row by event_id.
     ///
-    /// Scope: any community scope (lookup by event id). The caller passes the
-    /// most specific scope it knows; this is a remaining cross-scope query.
+    /// Scope: any community scope (lookup by event id). A [`Scope::Channel`] or
+    /// [`Scope::Channels`] finds the row only in a channel it names; an id from
+    /// another channel reads as missing. Pass [`Scope::Community`] only when the
+    /// caller has no channel, which is a remaining cross-scope query.
     #[datastore_span(name = "get_thread_metadata_by_event", system = "postgresql")]
     pub async fn get_thread_metadata_by_event(
         &self,
@@ -1231,7 +1239,13 @@ impl Db {
         event_id: &[u8],
     ) -> Result<Option<crate::thread::ThreadMetadataRecord>> {
         let community_id = scope.community_key()?;
-        crate::thread::get_thread_metadata_by_event(&self.pool, community_id, event_id).await
+        crate::thread::get_thread_metadata_by_event(
+            &self.pool,
+            community_id,
+            &scope.channel_filter(),
+            event_id,
+        )
+        .await
     }
 }
 
@@ -1492,14 +1506,24 @@ mod postgres_tests {
         .await
         .expect("insert community B metadata");
 
-        let a = get_thread_metadata_by_event(&pool, community_a, event.id.as_bytes())
-            .await
-            .expect("lookup community A metadata")
-            .expect("community A metadata exists");
-        let b = get_thread_metadata_by_event(&pool, community_b, event.id.as_bytes())
-            .await
-            .expect("lookup community B metadata")
-            .expect("community B metadata exists");
+        let a = get_thread_metadata_by_event(
+            &pool,
+            community_a,
+            &crate::ChannelFilter::all(),
+            event.id.as_bytes(),
+        )
+        .await
+        .expect("lookup community A metadata")
+        .expect("community A metadata exists");
+        let b = get_thread_metadata_by_event(
+            &pool,
+            community_b,
+            &crate::ChannelFilter::all(),
+            event.id.as_bytes(),
+        )
+        .await
+        .expect("lookup community B metadata")
+        .expect("community B metadata exists");
 
         assert_eq!(a.depth, 0);
         assert!(a.broadcast);

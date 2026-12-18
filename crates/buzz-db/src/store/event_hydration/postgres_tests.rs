@@ -178,7 +178,7 @@ async fn hydration_accepts_full_bounded_batch_and_deduplicates() {
         .unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].event.id, event.id);
-    // Exercise the full 1001-bind SQL shape too, not just deduplication down
+    // Exercise the full 1003-bind SQL shape too, not just deduplication down
     // to one predicate. Other keys are intentionally absent.
     let mut distinct = Vec::with_capacity(MAX_BATCH);
     for n in 0..MAX_BATCH - 1 {
@@ -258,12 +258,15 @@ async fn hydration_lookup_locks_only_the_requested_partitions() {
     // executions, and on PG16+ a generic plan locks every partition at
     // executor startup before pruning. The unnamed statement used in
     // production is planned afresh with its parameter values every time.
+    let home = Scope::Home(community).channel_filter();
     let mut conn = db.pool.acquire().await.unwrap();
     for round in 0..8 {
         for (hits, expected_locks, expected_rows) in &cases {
             let keys = validate(hits).unwrap();
             let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
-            let found = lookup_on(&mut tx, community, &keys, None).await.unwrap();
+            let found = lookup_on(&mut tx, community, &home, &keys, None)
+                .await
+                .unwrap();
             assert_eq!(found.len(), *expected_rows, "round {round}");
             let locked = locked_event_partitions(&mut tx).await;
             tx.rollback().await.unwrap();
@@ -293,7 +296,7 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
             .await
             .unwrap();
     }
-    // Reuse the tiny fixture for the full 1001-bind shape. Missing keys span
+    // Reuse the tiny fixture for the full 1003-bind shape. Missing keys span
     // both months; the third seeded event must NOT match its requested time.
     // Independent id/time IN lists would incorrectly return that third row.
     let mut large_hits = vec![key(&jan), key(&march), (wrong_time.id.to_bytes(), MAR)];
@@ -312,6 +315,7 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
         (vec![key(&jan), key(&march)], 2),
         (large_hits, 2),
     ];
+    let home = Scope::Home(community).channel_filter();
     let mut conn = db.pool.acquire().await.unwrap();
     // EXPLAIN ANALYZE the actual production builder, not a copied
     // approximation, as a custom plan (the plan the production statement is
@@ -321,7 +325,7 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
     for (hits, expected_rows) in &cases {
         let validated = validate(hits).unwrap();
         assert_eq!(validated.len(), hits.len(), "plan keys must stay distinct");
-        let query = lookup_sql(community, &validated);
+        let query = lookup_sql(community, &home, &validated);
         sqlx::query("SET plan_cache_mode = force_custom_plan")
             .execute(&mut *conn)
             .await
@@ -333,7 +337,13 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
         .execute(&mut *conn)
         .await
         .unwrap();
-        let mut arguments = vec![format!("'{}'::uuid", community.as_uuid())];
+        // The community, then the channel filter's two binds (not "all", and
+        // the home channel), then the id/timestamp pairs.
+        let mut arguments = vec![
+            format!("'{}'::uuid", community.as_uuid()),
+            "FALSE".to_owned(),
+            "ARRAY['00000000-0000-0000-0000-000000000000'::uuid]".to_owned(),
+        ];
         for (id, timestamp) in &validated {
             arguments.push(format!("'{}'::timestamptz", timestamp.to_rfc3339()));
             arguments.push(format!("decode('{}', 'hex')", hex::encode(id)));

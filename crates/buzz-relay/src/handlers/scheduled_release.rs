@@ -1372,7 +1372,8 @@ async fn release_with_clock(
     let instruction = state
         .db
         .get_event_by_id_and_created_at_for_event_write(
-            community,
+            // An instruction carries no `h` tag, so it is a home row.
+            buzz_db::Scope::Home(community),
             &due.instruction_id,
             due.instruction_created_at,
         )
