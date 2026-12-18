@@ -13,6 +13,7 @@
     "check": "biome check . && pnpm check:pubkey-truncation",
     "format": "biome format --write .",
     "preview": "vite preview",
+    "test:unit": "node --test \"src/**/*.test.mjs\"",
     "test:e2e": "pnpm build && playwright test",
     "test:e2e:smoke": "pnpm build && playwright test --project=smoke"
   },

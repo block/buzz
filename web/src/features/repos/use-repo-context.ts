@@ -4,7 +4,10 @@
  * the refs query (`useRepoRefs`) so callers don't duplicate that wiring.
  *
  * `defaultRef` falls back to `"main"` until refs load, matching the
- * pre-existing behaviour in `RepoDetailPage`.
+ * pre-existing behaviour in `RepoDetailPage`. `error` reports the repo
+ * announcement error first, then a refs error (e.g. the relay could not
+ * provide a trusted `self` pubkey), so callers never treat a failed refs
+ * lookup as an empty repository.
  */
 import { useRepo } from "./use-repos";
 import { useRepoRefs } from "./use-repo-refs";
@@ -26,8 +29,14 @@ export function useRepoContext(
     isLoading: repoLoading,
     error: repoError,
   } = useRepo(repoId, { preview });
-  const { data: refs, isLoading: refsLoading } = useRepoRefs(repoId, {
+  const {
+    data: refs,
+    isLoading: refsLoading,
+    error: refsError,
+  } = useRepoRefs(repoId, {
+    ownerPubkey: repo?.owner,
     preview,
+    enabled: repo !== undefined,
   });
 
   return {
@@ -35,6 +44,6 @@ export function useRepoContext(
     repoName: repo?.id ?? "",
     defaultRef: refs?.head?.ref ?? "main",
     isLoading: repoLoading || refsLoading,
-    error: (repoError as Error | null) ?? null,
+    error: repoError ?? refsError ?? null,
   };
 }
