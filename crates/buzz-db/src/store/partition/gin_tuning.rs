@@ -3,17 +3,21 @@
 //! PostgreSQL forbids `ALTER INDEX <parent> SET (...)` on partitioned indexes
 //! (`relkind = 'I'`). Tuning `gin_pending_list_limit` or `fastupdate` on a
 //! partitioned GIN index like `idx_events_tags_gin` therefore applies per leaf
-//! index (`relkind = 'i'`), each in its own short bounded transaction, and
-//! partition maintenance propagates the active tuning to newly created monthly
-//! partitions and replacement catch-alls so future partitions never regress to
-//! PostgreSQL's 4 MiB default pending list.
+//! index (`relkind = 'i'`), each in its own short bounded transaction.
+//!
+//! During partition maintenance, newly created partitions inherit GIN storage
+//! parameters automatically when all existing leaves share the same non-default
+//! tuning. When leaf settings are mixed, inheritance falls back to copying the
+//! replaced catch-all's tuning if it has any; otherwise newly created
+//! partitions use PostgreSQL defaults and a warning is logged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use buzz_datastore_tracing::datastore_span;
 use serde::Serialize;
 use sqlx::{postgres::types::Oid, PgConnection, Row};
+use tracing::warn;
 
 use super::qualified_relation_name;
 use crate::{
@@ -151,6 +155,79 @@ impl GinIndexTuning {
             )
         })
     }
+
+    pub(crate) fn apply_projected(self, current: Option<Self>) -> Option<Self> {
+        let base = current.unwrap_or_default();
+        let merged = Self {
+            fastupdate: self.fastupdate.or(base.fastupdate),
+            pending_list_limit_kb: self.pending_list_limit_kb.or(base.pending_list_limit_kb),
+        };
+        (!merged.is_empty()).then_some(merged)
+    }
+}
+
+fn rollover_warnings(index_name: &str, leaves: &[(String, Option<GinIndexTuning>)]) -> Vec<String> {
+    if leaves.len() <= 1 {
+        return Vec::new();
+    }
+    let first = leaves[0].1;
+    if leaves.iter().all(|(_, tuning)| *tuning == first) {
+        return Vec::new();
+    }
+
+    let mut warnings = Vec::new();
+    let mut default_tables: Vec<&str> = leaves
+        .iter()
+        .filter_map(|(table, tuning)| tuning.is_none().then_some(table.as_str()))
+        .collect();
+    default_tables.sort_unstable();
+
+    let catch_all = leaves
+        .iter()
+        .find(|(table, _)| table.ends_with("_p_future"))
+        .map(|(table, tuning)| (table.as_str(), *tuning));
+
+    if !default_tables.is_empty() {
+        warnings.push(format!(
+            "leaves of {index_name} have mixed GIN storage parameters; \
+             already-created partitions using PostgreSQL defaults: {}",
+            default_tables.join(", ")
+        ));
+        match catch_all {
+            Some((catch_all_name, None)) => warnings.push(format!(
+                "catch-all partition {catch_all_name} uses PostgreSQL defaults; \
+                 mixed settings only inherit when the replaced catch-all has tuning to copy, \
+                 so newly created future partitions will also use PostgreSQL defaults \
+                 until all leaves (or {catch_all_name}) are tuned"
+            )),
+            Some((catch_all_name, Some(_))) => warnings.push(format!(
+                "mixed settings only inherit from replaced catch-all {catch_all_name}; \
+                 partitions created without replacing {catch_all_name} will use PostgreSQL defaults \
+                 unless all leaves share the same tuning"
+            )),
+            None => warnings.push(
+                "mixed settings only inherit when a tuned catch-all partition is replaced; \
+                 newly created future partitions will use PostgreSQL defaults \
+                 until all leaves share the same tuning"
+                    .into(),
+            ),
+        }
+    } else {
+        match catch_all {
+            Some((catch_all_name, _)) => warnings.push(format!(
+                "leaves of {index_name} have mixed non-default GIN storage parameters; \
+                 rollover inherits from replaced catch-all {catch_all_name} when present \
+                 and otherwise creates new partitions with PostgreSQL defaults"
+            )),
+            None => warnings.push(format!(
+                "leaves of {index_name} have mixed non-default GIN storage parameters; \
+                 rollover inherits only when a tuned catch-all is replaced \
+                 and otherwise creates new partitions with PostgreSQL defaults"
+            )),
+        }
+    }
+
+    warnings
 }
 
 fn needs_alter(reset: bool, tuning: GinIndexTuning, reloptions: &[String]) -> bool {
@@ -263,6 +340,8 @@ pub struct GinIndexTuneReport {
     pub stopped_on_error: bool,
     /// Total pending pages merged across processed leaves (PostgreSQL's native unit).
     pub total_pages_cleaned: u64,
+    /// Rollover and mixed-settings warnings when sibling or future partitions would use defaults.
+    pub warnings: Vec<String>,
     /// Per-leaf results ordered by schema and index name.
     pub indexes: Vec<GinIndexTuneLeaf>,
 }
@@ -357,8 +436,9 @@ impl Db {
             .bind(&stmt_timeout)
             .execute(&mut *discovery)
             .await?;
-        let root: Option<Oid> = sqlx::query_scalar(
-            "SELECT c.oid FROM pg_catalog.pg_class c \
+        let root_row = sqlx::query(
+            "SELECT c.oid, (c.relkind = 'I') AS is_partitioned \
+             FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              JOIN pg_catalog.pg_am am ON am.oid = c.relam \
              WHERE n.nspname = pg_catalog.current_schema() \
@@ -369,12 +449,14 @@ impl Db {
         .bind(&opts.index)
         .fetch_optional(&mut *discovery)
         .await?;
-        let root = root.ok_or_else(|| {
+        let root_row = root_row.ok_or_else(|| {
             DbError::InvalidData(format!(
                 "GIN index not found in current schema: {:?}",
                 opts.index
             ))
         })?;
+        let root: Oid = root_row.try_get("oid")?;
+        let is_partitioned: bool = root_row.try_get("is_partitioned")?;
         let rows = sqlx::query(
             "WITH RECURSIVE tree AS ( \
                  SELECT $1::oid AS oid \
@@ -426,11 +508,14 @@ impl Db {
             indexes_skipped: 0,
             stopped_on_error: false,
             total_pages_cleaned: 0,
+            warnings: Vec::new(),
             indexes: Vec::with_capacity(rows.len()),
         };
 
+        let mut matched_oids = HashSet::with_capacity(rows.len());
         for row in rows {
             let oid: Oid = row.try_get("oid")?;
+            matched_oids.insert(oid);
             let schema_name: String = row.try_get("schema_name")?;
             let index_name: String = row.try_get("index_name")?;
             let table_name: String = row.try_get("table_name")?;
@@ -533,7 +618,79 @@ impl Db {
             }
         }
 
+        if is_partitioned {
+            let catalog_leaves = self
+                .load_partitioned_leaf_tunings(root, &stmt_timeout)
+                .await?;
+            let effective_leaves: Vec<(String, Option<GinIndexTuning>)> = catalog_leaves
+                .into_iter()
+                .map(|(oid, table_name, current)| {
+                    let effective = if opts.dry_run && matched_oids.contains(&oid) {
+                        if opts.reset {
+                            None
+                        } else if !tuning.is_empty() {
+                            tuning.apply_projected(current)
+                        } else {
+                            current
+                        }
+                    } else {
+                        current
+                    };
+                    (table_name, effective)
+                })
+                .collect();
+            report.warnings = rollover_warnings(&report.index, &effective_leaves);
+        }
+
         Ok(report)
+    }
+
+    async fn load_partitioned_leaf_tunings(
+        &self,
+        root: Oid,
+        stmt_timeout: &str,
+    ) -> Result<Vec<(Oid, String, Option<GinIndexTuning>)>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_catalog.set_config('statement_timeout', $1, true)")
+            .bind(stmt_timeout)
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(
+            "WITH RECURSIVE tree AS ( \
+                 SELECT $1::oid AS oid \
+                 UNION ALL \
+                 SELECT h.inhrelid FROM pg_catalog.pg_inherits h JOIN tree ON h.inhparent = tree.oid \
+             ) \
+             SELECT c.oid, t.relname::text AS table_name, \
+                    COALESCE(c.reloptions, ARRAY[]::text[]) AS reloptions \
+             FROM tree \
+             JOIN pg_catalog.pg_class c ON c.oid = tree.oid \
+             JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+             WHERE c.relkind = 'i' \
+               AND i.indisvalid AND i.indisready \
+             ORDER BY t.relname",
+        )
+        .bind(root)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let mut leaves = Vec::with_capacity(rows.len());
+        for row in rows {
+            let oid: Oid = row.try_get("oid")?;
+            let table_name: String = row.try_get("table_name")?;
+            let reloptions: Vec<String> = row.try_get("reloptions")?;
+            leaves.push((
+                oid,
+                table_name,
+                GinIndexTuning::from_reloptions(&reloptions),
+            ));
+        }
+        Ok(leaves)
     }
 
     async fn alter_gin_leaf_with_retry(
@@ -687,19 +844,33 @@ pub(super) async fn collect_inherited_gin_tuning(
         if concrete.is_empty() {
             continue;
         }
-        if let Some(first) = concrete[0].1 {
-            if concrete.iter().all(|(_, t)| *t == Some(first)) {
-                inherited.insert(parent_idx_oid, first);
-                continue;
+        let first = concrete[0].1;
+        if concrete.iter().all(|(_, tuning)| *tuning == first) {
+            if let Some(uniform) = first {
+                inherited.insert(parent_idx_oid, uniform);
             }
+            continue;
         }
         if let Some(catch_all_name) = replaced_catch_all {
             if let Some((_, Some(catch_all_tuning))) =
                 concrete.iter().find(|(tbl, _)| *tbl == catch_all_name)
             {
+                warn!(
+                    parent_index = %parent_idx_name,
+                    catch_all = %catch_all_name,
+                    fastupdate = ?catch_all_tuning.fastupdate,
+                    pending_list_limit_kb = ?catch_all_tuning.pending_list_limit_kb,
+                    "leaf GIN storage parameters are mixed; inheriting tuning for new partitions from replaced catch-all"
+                );
                 inherited.insert(parent_idx_oid, *catch_all_tuning);
+                continue;
             }
         }
+        warn!(
+            parent_index = %parent_idx_name,
+            replaced_catch_all = ?replaced_catch_all,
+            "leaf GIN storage parameters are mixed and no tuned catch-all is being replaced; new partitions will use PostgreSQL defaults"
+        );
     }
 
     Ok(inherited)
@@ -894,6 +1065,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rollover_warnings_cover_uniform_and_mixed_leaf_configurations() {
+        let tune_512 = Some(GinIndexTuning {
+            fastupdate: None,
+            pending_list_limit_kb: Some(512),
+        });
+        let tune_256 = Some(GinIndexTuning {
+            fastupdate: None,
+            pending_list_limit_kb: Some(256),
+        });
+
+        assert!(rollover_warnings("idx_events_tags_gin", &[]).is_empty());
+        assert!(
+            rollover_warnings("idx_events_tags_gin", &[("events_p_past".into(), tune_512)])
+                .is_empty()
+        );
+        assert!(rollover_warnings(
+            "idx_events_tags_gin",
+            &[
+                ("events_p_past".into(), None),
+                ("events_p_future".into(), None),
+            ]
+        )
+        .is_empty());
+        assert!(rollover_warnings(
+            "idx_events_tags_gin",
+            &[
+                ("events_p_past".into(), tune_512),
+                ("events_p_future".into(), tune_512),
+            ]
+        )
+        .is_empty());
+
+        let default_catch_all = rollover_warnings(
+            "idx_events_tags_gin",
+            &[
+                ("events_p_past".into(), tune_512),
+                ("events_p2027_01".into(), None),
+                ("events_p_future".into(), None),
+            ],
+        );
+        assert_eq!(default_catch_all.len(), 2, "{default_catch_all:?}");
+        assert!(default_catch_all[0].contains("events_p2027_01"));
+        assert!(default_catch_all[0].contains("events_p_future"));
+        assert!(default_catch_all[1].contains("events_p_future uses PostgreSQL defaults"));
+
+        let tuned_catch_all = rollover_warnings(
+            "idx_events_tags_gin",
+            &[
+                ("events_p_past".into(), None),
+                ("events_p_future".into(), tune_256),
+            ],
+        );
+        assert_eq!(tuned_catch_all.len(), 2, "{tuned_catch_all:?}");
+        assert!(tuned_catch_all[0].contains("events_p_past"));
+        assert!(tuned_catch_all[1].contains("only inherit from replaced catch-all events_p_future"));
+
+        let no_catch_all = rollover_warnings(
+            "idx_events_tags_gin",
+            &[
+                ("events_p2026_12".into(), tune_512),
+                ("events_p2027_01".into(), None),
+            ],
+        );
+        assert_eq!(no_catch_all.len(), 2, "{no_catch_all:?}");
+        assert!(no_catch_all[1]
+            .contains("newly created future partitions will use PostgreSQL defaults"));
+
+        let mixed_non_default = rollover_warnings(
+            "idx_events_tags_gin",
+            &[
+                ("events_p_past".into(), tune_512),
+                ("events_p_future".into(), tune_256),
+            ],
+        );
+        assert_eq!(mixed_non_default.len(), 1, "{mixed_non_default:?}");
+        assert!(mixed_non_default[0].contains("mixed non-default"));
+        assert!(mixed_non_default[0].contains("events_p_future"));
+    }
+
+    #[test]
+    fn apply_projected_merges_only_requested_fields() {
+        let existing = Some(GinIndexTuning {
+            fastupdate: Some(false),
+            pending_list_limit_kb: Some(512),
+        });
+        let update_limit = GinIndexTuning {
+            fastupdate: None,
+            pending_list_limit_kb: Some(256),
+        };
+        assert_eq!(
+            update_limit.apply_projected(existing),
+            Some(GinIndexTuning {
+                fastupdate: Some(false),
+                pending_list_limit_kb: Some(256),
+            })
+        );
+        assert_eq!(GinIndexTuning::default().apply_projected(None), None);
     }
 }
 
