@@ -315,7 +315,9 @@ jobs:
   # of SCRATCH_POSTGRES's major version, so no database or secret is needed,
   # and the check works the same on pull requests from forks. The plan
   # depends on the major version, so it follows the postgres:16 image Buzz's
-  # database tests run (_ci-relay.yml).
+  # database tests run (_ci-relay.yml). The scratch tables are empty, so
+  # --assume-tables-hold-rows makes pg-sprite refuse what PostgreSQL refuses
+  # once a table holds a row, such as a NOT NULL column with no default.
   #
   # scripts/schema-plan.mjs decides what fails the check (docs/database.md
   # Rules 5 and 6, and a run that did not finish) and what only warns (Rule 5
@@ -393,6 +395,7 @@ jobs:
               --target-dir "$dir" \
               --exclude "${entry#*:}" \
               --scratch-version "$SCRATCH_POSTGRES" \
+              --assume-tables-hold-rows \
               --json > "$report" 2> "$report.err"
             status=$?
             cat "$report.err" >&2

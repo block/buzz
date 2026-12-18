@@ -27,9 +27,10 @@
 //            leaves to an operator, or a live object the plan leaves as it
 //            is.
 //
-// pg-sprite plans against the base schema in an empty scratch database, so
-// it cannot see a refusal that depends on a table's rows. The NOT NULL
-// check below stands in for that one.
+// pg-sprite plans against the base schema in an empty scratch database.
+// CI runs it with --assume-tables-hold-rows, so it still refuses what
+// PostgreSQL refuses once a table holds a row, such as a NOT NULL column
+// with no default.
 //
 // Rules 1, 2 and 4 (no triggers, functions or foreign keys, and the schema/
 // layout) are `just migration-lint`'s job, so this script does not repeat
@@ -48,7 +49,7 @@ const FORMAT_VERSION = 1;
 // Each planned file's own report has a version of its own, and pg-sprite
 // bumps it whenever any value it can print changes. A file-level refusal
 // verdict carries none.
-const PLAN_FORMAT_VERSION = 61;
+const PLAN_FORMAT_VERSION = 63;
 
 // pg-sprite exits 0 when every file planned, 2 when some file was refused,
 // and 1 when some file failed or the run could not start.
@@ -125,7 +126,7 @@ const KNOWN_DISPOSITIONS = new Set(["execute", "rewrite-required", "unavailable"
 
 // Where pg-sprite documents each `guidance` code, by its heading's anchor,
 // at the release bin/ pins. schema-plan.test.mjs fails when the two differ.
-export const PG_SPRITE_RELEASE = "v0.5.11";
+export const PG_SPRITE_RELEASE = "v0.5.12";
 const GUIDANCE_DOCS = `https://github.com/block/pg-sprite/blob/${PG_SPRITE_RELEASE}/docs/suggest-report.md`;
 
 // reviewReport classifies a parsed pg-sprite directory report. `root` is the
@@ -259,7 +260,9 @@ function unknownShape(statement, what) {
 // reviewHeld records a statement pg-sprite will not run: refused, a rename,
 // blocking as written, or a rewrite it cannot run yet.
 function reviewHeld(statement, what, target, findings) {
-  if (isRefused(statement)) {
+  if (addsNotNullWithoutDefault(statement)) {
+    findings.fail("Rule 5: breaks the running release", `${operations(statement)} adds a NOT NULL column with no default to \`${target}\`. The running release's \`INSERT\`s omit it and fail, and PostgreSQL refuses the add once the table holds a row. Add the column nullable, deploy writers, backfill, then add the constraint (docs/database.md).`);
+  } else if (isRefused(statement)) {
     refusal(statement, what, findings);
   } else if (renames(statement)) {
     findings.fail("Rule 5: breaks the running release", `${capitalize(what)} renames something the running release still reads, so its queries fail as soon as the rename commits. ${manualSteps(statement.guidance)}`);
@@ -276,9 +279,6 @@ function reviewRunnable(statement, what, target, findings) {
   if (statement.route === "copy-and-swap") {
     findings.fail("Rule 6: rewrites the table", `${operations(statement)} rewrites every row of \`${target}\`. Use the expand and contract steps in docs/database.md instead.`);
   }
-  if (addsNotNullWithoutDefault(statement)) {
-    findings.fail("Rule 5: breaks the running release", `${operations(statement)} adds a NOT NULL column with no default to \`${target}\`. The running release's \`INSERT\`s omit it and fail, even on an empty table. PostgreSQL also refuses the add once the table holds a row, which pg-sprite could not see because it planned against an empty table. Add the column nullable, deploy writers, backfill, then add the constraint (docs/database.md).`);
-  }
   if (statement.destructive) {
     findings.warn("Drop needs a contract step", `${operations(statement)} deletes data from \`${target}\`. Ship it only after no running release reads it (Rule 5).`);
   }
@@ -294,44 +294,12 @@ function renames(statement) {
   return (statement.decisions ?? []).some((d) => d.reason === "app-breaking-rename");
 }
 
-// addsNotNullWithoutDefault spots an ADD COLUMN that PostgreSQL refuses on a
-// table with rows. pg-sprite refuses it only when the live table has rows,
-// and the scratch tables it plans against have none. Quoted names and
-// strings are blanked first, so `COLLATE "default"` and a column named
-// "default" are not read as SQL. Known gap: a column whose type is a NOT
-// NULL domain never spells NOT NULL, so it passes. This reads the SQL until
-// a pg-sprite release carries `diff --assume-tables-hold-rows`
-// (block/pg-sprite#862), which refuses all of these from the catalog.
+// addsNotNullWithoutDefault says whether pg-sprite refused a statement
+// because it adds a NOT NULL column that existing rows have no value for.
+// pg-sprite refuses it as a capability boundary, which this check would
+// otherwise pass with a warning.
 function addsNotNullWithoutDefault(statement) {
-  if (statement.kind !== "add-column") {
-    return false;
-  }
-  const sql = (statement.sql ?? "").replace(/"(?:[^"]|"")*"/g, '""').replace(/'(?:[^']|'')*'/g, "''");
-  const notNull = /\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b/i.test(sql);
-  return notNull && !fillsEveryRow(sql);
-}
-
-// A serial type, read only where the column's type goes, so a column named
-// `serial` is not mistaken for one.
-const SERIAL_TYPE = /\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:""|\w+)\s+(?:small|big)?serial\b/i;
-
-// The constraint clauses that can follow a column's default.
-const AFTER_DEFAULT = /\b(?:CHECK|CONSTRAINT|REFERENCES|PRIMARY\s+KEY|UNIQUE|COLLATE)\b/i;
-
-// fillsEveryRow says whether an added column gets a value in every existing
-// row: a generated, identity or serial column, or a default. It fails
-// closed: a default whose expression names NULL anywhere, such as
-// `DEFAULT (NULL)` or `DEFAULT CAST(NULL AS int)`, counts as no default.
-function fillsEveryRow(sql) {
-  if (/\bGENERATED\b/i.test(sql) || SERIAL_TYPE.test(sql)) {
-    return true;
-  }
-  const expression = sql.match(/\bDEFAULT\b([\s\S]*)/i)?.[1];
-  if (expression === undefined) {
-    return false;
-  }
-  const value = expression.replace(/\bNOT\s+NULL\b/gi, " ").split(AFTER_DEFAULT)[0];
-  return value.trim() !== "" && !/\bNULL\b/i.test(value);
+  return (statement.decisions ?? []).some((d) => d.reason === "not-null-without-default");
 }
 
 // Each advisory pg-sprite can attach to a file's plan, as the warning it

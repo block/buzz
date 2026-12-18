@@ -9,8 +9,9 @@ import { annotations, mergeReviews, PG_SPRITE_RELEASE, renderSummary, reviewRepo
 const root = "/work/buzz";
 const script = path.join(import.meta.dirname, "schema-plan.mjs");
 
-// The fixtures below are trimmed from reports pg-sprite v0.5.11 printed for
-// edits to Buzz's schema/.
+// The fixtures below are trimmed from reports pg-sprite printed for edits
+// to Buzz's schema/, the NOT NULL refusal from v0.5.12 run with
+// --assume-tables-hold-rows.
 
 function report(files, extra = {}) {
   return { format_version: 1, directory: `${root}/schema`, files, ...extra };
@@ -21,7 +22,7 @@ function tableFile(name, statements, advisories = []) {
     path: `${root}/schema/tables/public/${name}.sql`,
     kind: "table",
     outcome: statements.some((s) => s.disposition !== "execute") ? "refused" : statements.length ? "changes" : "no_changes",
-    result: { format_version: 61, schema: "public", table: name, statements, advisories },
+    result: { format_version: 63, schema: "public", table: name, statements, advisories },
   };
 }
 
@@ -100,8 +101,8 @@ const titled = (findings) => findings.map((f) => [f.file, f.title, f.message]);
 test("a PR that changes nothing passes with an empty plan", () => {
   const got = review(report([tableFile("channels", [])], { summary: { files: 1, no_changes: 1 } }));
   assert.deepEqual(got, { errors: [], warnings: [], rows: [], serverVersion: null });
-  const summary = renderSummary(got, { pgSpriteVersion: "v0.5.11", baseRef: "main" });
-  assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.11 · planned from `main` · plan only, nothing ran\n/);
+  const summary = renderSummary(got, { pgSpriteVersion: "v0.5.12", baseRef: "main" });
+  assert.match(summary, /^## pg-sprite plan\n\npg-sprite v0\.5\.12 · planned from `main` · plan only, nothing ran\n/);
   assert.match(summary, /\n✅ \*\*No database change\.\*\*/);
   assert.doesNotMatch(summary, /### Plan/);
   assert.match(summary, /\nThis check covers Rules 3, 5 and 6 of \[docs\/database\.md\]\(.+\)\. `just migration-lint` checks Rules 1, 2 and 4\.$/);
@@ -249,30 +250,26 @@ test("a rename fails under Rule 5, not as a write block", () => {
   assert.equal(got.rows[0].why, "Queries that use the old name fail as soon as it commits.");
 });
 
-test("a NOT NULL column with no default fails, though the scratch table is empty", () => {
+test("a NOT NULL column with no default fails, though pg-sprite refuses it only as a capability boundary", () => {
   const notNull = {
-    ...addColumn,
     sql: "ALTER TABLE public.channels ADD COLUMN owner_id uuid NOT NULL",
-    decisions: [{ operation: "ADD COLUMN owner_id", route: "native", reason: "metadata-only" }],
+    kind: "add-column",
+    destructive: false,
+    route: "refuse",
+    disposition: "refuse",
+    reason: "unsupported-statement",
+    class: "capability-boundary",
+    decisions: [{ operation: "ADD COLUMN owner_id", destructive: false, route: "refuse", reason: "not-null-without-default", column: "owner_id" }],
   };
-  notNull.exec_sql = [notNull.sql];
-  const got = review(report([tableFile("channels", [notNull])]));
-  assert.deepEqual(got.errors.map((e) => e.title), ["Rule 5: breaks the running release"]);
-  const errorsFor = (sql) => review(report([tableFile("channels", [{ ...notNull, sql }])])).errors.map((e) => e.title);
-  // Spelling DEFAULT, or "default" as a collation, does not fill rows; only a non-NULL default does.
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT NULL"), ["Rule 5: breaks the running release"]);
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT ( NULL )"), ["Rule 5: breaks the running release"]);
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT (0)"), []);
-  // Any NULL in the default fails closed, however it is spelled.
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int NOT NULL DEFAULT CAST(NULL AS int)"), ["Rule 5: breaks the running release"]);
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a int DEFAULT 0 NOT NULL CHECK (a IS NOT NULL OR a IS NULL)"), []);
-  // serial is a type only where the type goes; as a column name it fills nothing.
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN serial int NOT NULL"), ["Rule 5: breaks the running release"]);
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN id bigserial NOT NULL"), []);
-  assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN "Id" serial NOT NULL'), []);
-  assert.deepEqual(errorsFor('ALTER TABLE public.channels ADD COLUMN a text COLLATE "default" NOT NULL'), ["Rule 5: breaks the running release"]);
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN a text DEFAULT 'NULL' NOT NULL"), []);
-  assert.deepEqual(errorsFor("ALTER TABLE public.channels ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY NOT NULL"), []);
+  const got = review(report([tableFile("channels", [notNull])]), 2);
+  assert.deepEqual(got.warnings, []);
+  assert.deepEqual(titled(got.errors), [[
+    "schema/tables/public/channels.sql",
+    "Rule 5: breaks the running release",
+    "`ADD COLUMN owner_id` adds a NOT NULL column with no default to `public.channels`. The running release's `INSERT`s omit it and fail, and PostgreSQL refuses the add once the table holds a row. Add the column nullable, deploy writers, backfill, then add the constraint (docs/database.md).",
+  ]]);
+  assert.equal(got.rows[0].verdict, "Refused");
+  // A NOT NULL column with a default is planned and passes.
   assert.deepEqual(review(report([tableFile("channels", [addColumn])])).errors, []);
 });
 
@@ -303,7 +300,7 @@ test("a live partition the file declares differently is a warning", () => {
     kind: "partitions",
     outcome: "no_changes",
     result: {
-      format_version: 61,
+      format_version: 63,
       schema: "public",
       table: "events",
       statements: [],
@@ -377,7 +374,7 @@ test("a statement that blocks as written fails under Rule 6 and names pg-sprite'
   assert.deepEqual(titled(got.errors), [[
     "schema/tables/public/channels.sql",
     "Rule 6: blocks writes as written",
-    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/v0.5.11/docs/suggest-report.md#add-column-then-constraint",
+    "`add-column` on `public.channels` blocks writes while it runs, and pg-sprite has no online form it can run instead. Split it into the online steps pg-sprite calls `add-column-then-constraint`: https://github.com/block/pg-sprite/blob/v0.5.12/docs/suggest-report.md#add-column-then-constraint",
   ]]);
   assert.deepEqual(got.warnings, []);
   assert.deepEqual(got.rows[0], {
@@ -431,7 +428,7 @@ test("a removed enum label and a removed table are warnings", () => {
     path: `${root}/schema/types/approval_status.sql`,
     kind: "enum_type",
     outcome: "no_changes",
-    result: { format_version: 61, schema: "public", type: "approval_status", statements: [], advisories: [{ kind: "enum-label-kept", label: "expired" }] },
+    result: { format_version: 63, schema: "public", type: "approval_status", statements: [], advisories: [{ kind: "enum-label-kept", label: "expired" }] },
   };
   const got = review(report([enumFile], { source_only: ["table audit"] }));
   assert.deepEqual(got.errors, []);
@@ -484,11 +481,11 @@ test("anything the check does not know fails it", () => {
   assert.deepEqual(review(report([unknownOwner]), 2).errors.map((e) => e.title), ["Unknown to this check"]);
   // Each file's plan is versioned apart from the directory report around it.
   const newerPlan = tableFile("channels", [addColumn]);
-  newerPlan.result.format_version = 62;
+  newerPlan.result.format_version = 64;
   assert.deepEqual(titled(review(report([newerPlan])).errors), [[
     "schema/tables/public/channels.sql",
     "Plan format changed",
-    "pg-sprite printed plan format 62 for this file, and this check reads format 61. Update scripts/schema-plan.mjs with the pg-sprite pin.",
+    "pg-sprite printed plan format 64 for this file, and this check reads format 63. Update scripts/schema-plan.mjs with the pg-sprite pin.",
   ]]);
 });
 
@@ -527,12 +524,12 @@ test("the command writes the summary and exits 1 on a failure", () => {
   const run = spawnSync(process.execPath, [script, reportPath, "0", "schema"], {
     cwd: dir,
     encoding: "utf8",
-    env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, PG_SPRITE_VERSION: "v0.5.11", GITHUB_BASE_REF: "main" },
+    env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, PG_SPRITE_VERSION: "v0.5.12", GITHUB_BASE_REF: "main" },
   });
   assert.equal(run.status, 1, run.stderr);
   assert.match(run.stdout, /^::error file=schema\/tables\/public\/channels\.sql,title=Rule 6%3A rewrites the table::`ALTER COLUMN/m);
   assert.match(readFileSync(summaryPath, "utf8"), /### Fails the check/);
-  assert.match(readFileSync(summaryPath, "utf8"), /^pg-sprite v0\.5\.11 · planned from `main` ·/m);
+  assert.match(readFileSync(summaryPath, "utf8"), /^pg-sprite v0\.5\.12 · planned from `main` ·/m);
 });
 
 test("the command reviews each schema directory's report in one summary", () => {
@@ -599,6 +596,6 @@ test("a new table and a new enum label say what they lock", () => {
   assert.equal(got.rows[0].why, "A new table locks nothing that exists.");
   const addValue = { ...addColumn, sql: "ALTER TYPE public.channel_type ADD VALUE 'voice'", kind: "add-enum-value", decisions: [{ operation: "ADD VALUE voice", route: "native", reason: "metadata-only" }] };
   addValue.exec_sql = [addValue.sql];
-  const enumFile = { path: `${root}/schema/types/channel_type.sql`, kind: "enum_type", outcome: "changes", result: { format_version: 61, schema: "public", type: "channel_type", statements: [addValue] } };
+  const enumFile = { path: `${root}/schema/types/channel_type.sql`, kind: "enum_type", outcome: "changes", result: { format_version: 63, schema: "public", type: "channel_type", statements: [addValue] } };
   assert.equal(review(report([enumFile])).rows[0].why, "A new enum label locks no table.");
 });
