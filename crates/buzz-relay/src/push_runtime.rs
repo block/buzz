@@ -768,6 +768,8 @@ async fn deliver_one(
             return;
         }
     };
+    #[cfg(test)]
+    v1_mutes_postgres_tests::before_dispatch().await;
     // protect() verifies the serving lease immediately before and after I/O.
     let (serving_write, replay) = match buzz_deletion::acquire_push_delivery(
         &state.db,
@@ -974,6 +976,8 @@ async fn finish_delivery_checks(
                 metrics::counter!("buzz_push_read_state_errors_total").increment(1);
             }
         }
+        #[cfg(test)]
+        v1_mutes_postgres_tests::after_lookup().await;
     }
     // Both a successful read and its fallback can outlive membership.
     if !authorize_or_settle(state, outcome).await {

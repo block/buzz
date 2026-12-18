@@ -990,17 +990,23 @@ pub(super) async fn before_match_lookup() {
     }
 }
 
-async fn wait_for_frontier_reader(pool: &sqlx::PgPool) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                  AND relation='personal_read_frontiers'::regclass AND NOT granted)"
-            ).fetch_one(pool).await.unwrap();
-            if waiting { return; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("mute query blocked by test lock");
+tokio::task_local! {
+    static AFTER_LOOKUP: Arc<tokio::sync::Barrier>;
+    static BEFORE_DISPATCH: Arc<tokio::sync::Barrier>;
+}
+
+pub(super) async fn after_lookup() {
+    if let Ok(barrier) = AFTER_LOOKUP.try_with(Arc::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+}
+
+pub(super) async fn before_dispatch() {
+    if let Ok(barrier) = BEFORE_DISPATCH.try_with(Arc::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
 }
 
 async fn revoked_during_mute_lookup(fail: bool) {
@@ -1016,13 +1022,15 @@ async fn revoked_during_mute_lookup(fail: bool) {
         .unwrap();
     assert!(wake_authorized(state, &wake).await.unwrap());
     let pool = state.db.pool();
-    let mut lock = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE personal_read_frontiers IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
+    if fail {
+        sqlx::query("ALTER TABLE personal_read_frontiers RENAME TO unavailable_frontiers")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let removal = async {
-        wait_for_frontier_reader(pool).await;
+        barrier.wait().await;
         state
             .db
             .remove_member(
@@ -1032,27 +1040,22 @@ async fn revoked_during_mute_lookup(fail: bool) {
             )
             .await
             .unwrap();
-        if fail {
-            sqlx::query("ALTER TABLE personal_read_frontiers RENAME TO unavailable_frontiers")
-                .execute(&mut *lock)
-                .await
-                .unwrap();
-        }
-        lock.commit().await.unwrap();
+        barrier.wait().await;
     };
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let mut budget = Duration::from_secs(2);
-    let (result, ()) = tokio::join!(
-        finish_delivery_checks(
-            state,
-            &wake,
-            WakeCheck::Mutes(tokio::time::Instant::now() + Duration::from_secs(2)),
-            &mut budget
-        ),
-        removal
+    let mut budget = Duration::from_secs(30);
+    let check = WakeCheck::Mutes(tokio::time::Instant::now() + budget);
+    let worker = AFTER_LOOKUP.scope(
+        barrier.clone(),
+        finish_delivery_checks(state, &wake, check, &mut budget),
     );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(worker, removal)
+    })
+    .await
+    .unwrap();
     let lookup_failed = snapshotter
         .snapshot()
         .into_vec()
@@ -1310,7 +1313,7 @@ async fn retry_after_partial_enqueue(delivered: &'static str, failed: &'static s
     room.ingest(event.clone()).await;
     let batch = room.batch(&[&event]).await;
     sqlx::query("INSERT INTO push_match_queue (community_id,event_id,state,claim_id,lease_until)
-        VALUES ($1,$2,'matching',$3,now()+interval '1 minute')
+        VALUES ($1,$2,'matching',$3,now()-interval '1 second')
         ON CONFLICT (community_id,event_id) DO UPDATE SET state='matching',claim_id=$3,lease_until=EXCLUDED.lease_until")
         .bind(room.community.as_uuid()).bind(event.id.as_bytes().as_slice()).bind(batch.claim_id)
         .execute(pool).await.unwrap();
@@ -1430,7 +1433,7 @@ async fn auth_recovery_preserves_legacy_wake() {
 
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn revocation_during_dispatch_wait_prevents_transport() {
+async fn revocation_before_dispatch_prevents_transport() {
     use buzz_db::push;
     let room = Room::with_lease_capability(false).await;
     room.assert_private_database().await;
@@ -1455,19 +1458,10 @@ async fn revocation_during_dispatch_wait_prevents_transport() {
     let wake = room.queued_wake(&event, room.open);
     room.insert_claim(&wake).await;
     let pool = state.db.pool();
-    let mut lock = pool.begin().await.unwrap();
-    let pid: i32 =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM push_wake_outbox WHERE id=$1 FOR UPDATE")
-            .bind(wake.id)
-            .fetch_one(&mut *lock)
-            .await
-            .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let wake_id = wake.id;
     let revoke = async {
-        loop {
-            if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).fetch_one(pool).await.unwrap(){break;}
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        barrier.wait().await;
         assert_eq!(
             push::revoke_lease(
                 pool,
@@ -1485,12 +1479,18 @@ async fn revocation_during_dispatch_wait_prevents_transport() {
             .unwrap(),
             push::ReplaceLeaseOutcome::Accepted
         );
-        lock.rollback().await.unwrap();
+        barrier.wait().await;
     };
     let http = reqwest::Client::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut budget = Duration::from_millis(250);
-        tokio::join!(deliver_one(&state, &http, wake, &mut budget), revoke)
+        tokio::join!(
+            BEFORE_DISPATCH.scope(
+                barrier.clone(),
+                deliver_one(&state, &http, wake, &mut budget)
+            ),
+            revoke
+        )
     })
     .await
     .unwrap();
@@ -1839,4 +1839,67 @@ async fn shutdown_after_ready_enqueue_does_not_replay_a_completed_message() {
         .map(|w| w.event_id)
         .collect();
     assert_eq!(ids, [waiting.id.as_bytes().to_vec()]);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn expired_match_claim_keeps_the_last_legacy_attempt() {
+    use buzz_db::push;
+    let room = Room::with_lease_capability(false).await;
+    room.assert_private_database().await;
+    let mut state = (*room.state).clone();
+    let config = Arc::make_mut(&mut state.config);
+    config.push_v1_mutes_enabled = false;
+    config.push_skip_agents_only_enabled = false;
+    let pool = state.db.pool();
+    let last = room.message(room.open, None, false);
+    let stale = room.message(room.open, None, false);
+    for (event, attempts) in [(&last, 7_i32), (&stale, 6)] {
+        room.ingest(event.clone()).await;
+        sqlx::query(
+            "INSERT INTO push_match_queue (community_id,event_id,attempts) VALUES ($1,$2,$3)
+            ON CONFLICT (community_id,event_id) DO UPDATE SET attempts=EXCLUDED.attempts",
+        )
+        .bind(room.community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .bind(attempts)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let until = || Utc::now() + TimeDelta::minutes(1);
+    let batch = push::claim_due_match_batch(pool, 2, until())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.jobs.len(), 2);
+    sqlx::query("UPDATE push_match_queue SET lease_until=now()-interval '1 second' WHERE community_id=$1 AND claim_id=$2")
+        .bind(room.community.as_uuid()).bind(batch.claim_id).execute(pool).await.unwrap();
+    // Only the younger job can be reclaimed. Its successor must survive
+    // both the old matcher's enqueue and the old matcher's settlement.
+    let next = push::claim_due_match_batch(pool, 2, until())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.jobs.len(), 1);
+    assert_eq!(next.jobs[0].event.event.id, stale.id);
+    process_match_batch(&state, batch, Utc::now() - TimeDelta::seconds(1)).await;
+    let remaining: Vec<(Vec<u8>, Uuid)> =
+        sqlx::query_as("SELECT event_id, claim_id FROM push_match_queue WHERE community_id=$1")
+            .bind(room.community.as_uuid())
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, [(stale.id.as_bytes().to_vec(), next.claim_id)]);
+    let sent = push::claim_due_wakes(pool, room.community, 10, until())
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].event_id, last.id.as_bytes().as_slice());
+    process_match_batch(&state, next, until()).await;
+    let sent = push::claim_due_wakes(pool, room.community, 10, until())
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].event_id, stale.id.as_bytes().as_slice());
 }

@@ -706,6 +706,10 @@ async fn enqueue_group(
 
     // Enqueue and retire each finished message atomically. Another message
     // may still be waiting on mutes when shutdown interrupts this batch.
+    // Expiry permits reclaim. Only a changed token or state revokes ownership.
+    // Filter each job independently so a reclaimed neighbor cannot roll back
+    // the last attempt of a job this matcher still owns.
+    let mut owned = HashSet::<Vec<u8>>::new();
     if let Some((claim, other)) = other_group {
         let writing: HashSet<_> = requests.iter().map(|r| r.event_id.as_slice()).collect();
         let (events, targets): (Vec<_>, Vec<_>) = other
@@ -715,43 +719,47 @@ async fn enqueue_group(
             .unzip();
         let split: HashSet<_> = events.iter().copied().collect();
         let finished: Vec<_> = writing.difference(&split).copied().collect();
-        let mut settled = 0;
         if !finished.is_empty() {
-            settled += sqlx::query(
-                "DELETE FROM push_match_queue
+            owned.extend(
+                sqlx::query_scalar::<_, Vec<u8>>(
+                    "DELETE FROM push_match_queue
                  WHERE community_id=$1 AND claim_id=$2 AND state='matching'
-                   AND event_id=ANY($3) AND lease_until > clock_timestamp()",
-            )
-            .bind(community.as_uuid())
-            .bind(claim)
-            .bind(&finished)
-            .execute(tx.conn())
-            .await?
-            .rows_affected();
+                   AND event_id=ANY($3) RETURNING event_id",
+                )
+                .bind(community.as_uuid())
+                .bind(claim)
+                .bind(&finished)
+                .fetch_all(tx.conn())
+                .await?,
+            );
         }
         // Split messages retain only the other group's original generations.
         if !events.is_empty() {
-            settled += sqlx::query(
-                "UPDATE push_match_queue q SET retry_targets = t.targets
+            owned.extend(
+                sqlx::query_scalar::<_, Vec<u8>>(
+                    "UPDATE push_match_queue q SET retry_targets = t.targets
                  FROM (SELECT event_id, array_agg(target) AS targets
                        FROM unnest($3::bytea[], $4::bytea[]) AS pairs(event_id,target)
                        GROUP BY event_id) t
                  WHERE q.community_id=$1 AND q.claim_id=$2 AND q.state='matching'
-                   AND q.event_id=t.event_id AND q.lease_until > clock_timestamp()",
-            )
-            .bind(community.as_uuid())
-            .bind(claim)
-            .bind(&events)
-            .bind(&targets)
-            .execute(tx.conn())
-            .await?
-            .rows_affected();
+                   AND q.event_id=t.event_id RETURNING q.event_id",
+                )
+                .bind(community.as_uuid())
+                .bind(claim)
+                .bind(&events)
+                .bind(&targets)
+                .fetch_all(tx.conn())
+                .await?,
+            );
         }
-        if settled != writing.len() as u64 {
-            return Err(crate::error::DbError::InvalidData(
-                "stale push match claim".into(),
-            ));
-        }
+    }
+    let requests: Vec<_> = requests
+        .iter()
+        .filter(|r| other_group.is_none() || owned.contains(&r.event_id))
+        .collect();
+    if requests.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
     }
 
     // 1. Lock and read the current lease row for every distinct requested
@@ -1860,6 +1868,7 @@ impl Db {
     }
 
     /// Set-wise [`Self::enqueue_push_wake`]: one transaction per batch.
+    /// Outcomes omit requests whose match claim has been superseded.
     ///
     /// Scope: [`Scope::Community`]. A cross-scope write: a batch can carry wakes
     /// for many authors, and it locks each author's lease row
@@ -3771,6 +3780,79 @@ mod postgres_tests {
         .await
         .expect("count post-activation message jobs");
         assert_eq!(queued, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn dispatch_sees_revocation_committed_while_waiting_for_the_wake() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let author = [21; 32];
+        activate(&pool, community, &author, "install", &[23; 32], 1).await;
+        let id = enqueue_one(&pool, community, &author, &[22; 32], 1).await;
+        let wake = claim_due_wakes(
+            &pool,
+            community,
+            1,
+            Utc::now() + chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        let admission = crate::operator_listener::DeliveryAdmission {
+            require_membership: false,
+            allow_owner_membership: false,
+            require_allowlist: false,
+        };
+        let mut control = pool.begin().await.unwrap();
+        assert_eq!(
+            begin_push_dispatch(&mut control, &wake, admission)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        control.rollback().await.unwrap();
+
+        let mut holder = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM push_wake_outbox WHERE community_id=$1 AND id=$2 FOR UPDATE")
+            .bind(community.as_uuid()).bind(id).fetch_one(&mut *holder).await.unwrap();
+        let mut worker = pool.begin().await.unwrap();
+        // Keep the lock wait observable until the test releases it. No serving
+        // deadline runs in this test transaction.
+        sqlx::query("SET LOCAL lock_timeout = 0")
+            .execute(&mut *worker)
+            .await
+            .unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *worker)
+            .await
+            .unwrap();
+        let revoke = async {
+            while !sqlx::query_scalar::<_, bool>("SELECT $1=ANY(pg_blocking_pids($2))")
+                .bind(blocker)
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                revoke_lease(&pool, community, &author, "install", version(2, 20, 2))
+                    .await
+                    .unwrap(),
+                ReplaceLeaseOutcome::Accepted
+            );
+            holder.rollback().await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(begin_push_dispatch(&mut worker, &wake, admission), revoke)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), None);
+        worker.rollback().await.unwrap();
     }
 
     /// Claim and send-time revalidation read the wake's event channel; a
