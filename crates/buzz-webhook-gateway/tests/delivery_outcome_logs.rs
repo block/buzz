@@ -75,18 +75,21 @@ async fn settled_delivery_logs_outcomes_without_payloads() {
             .await
             .unwrap();
         store
-            .insert_delivery(NewDelivery {
-                integration_id: id,
-                secret_id: seed_test_secret(&*store, id, now).await,
-                delivery_id: id.to_string(),
-                event_type: "pull_request.opened".into(),
-                body: if id == invalid {
-                    b"not json".to_vec()
-                } else {
-                    br#"{"secret":"do-not-log"}"#.to_vec()
+            .admit_delivery(
+                NewDelivery {
+                    integration_id: id,
+                    secret_id: seed_test_secret(&*store, id, now).await,
+                    delivery_id: id.to_string(),
+                    event_type: "pull_request.opened".into(),
+                    body: if id == invalid {
+                        b"not json".to_vec()
+                    } else {
+                        br#"{"secret":"do-not-log"}"#.to_vec()
+                    },
+                    received_at: now,
                 },
-                received_at: now,
-            })
+                u32::MAX,
+            )
             .await
             .unwrap();
     }
