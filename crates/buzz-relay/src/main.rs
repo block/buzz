@@ -1332,17 +1332,22 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     ));
     info!("Admin outbox delivery worker started");
 
-    // Relays that predate the generic outbox queued deliveries in
-    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
-    // what is left there until a later release drops the table.
+    // Legacy admin outbox requeue: moves pending rows of the retired
+    // `relay_admin_outbox` into the generic outbox, every minute, so a row an
+    // older pod wrote during a rolling deploy (or left leased when it died) is
+    // delivered by the worker above. It stops by itself once the table is
+    // dropped. Remove it with the table.
     outbox_workers.push((
-        "legacy admin outbox drain",
-        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
-            Arc::clone(&state),
-            outbox_shutdown.clone(),
-        )),
+        "legacy admin outbox requeue",
+        tokio::spawn({
+            let db = state.db.clone();
+            let shutdown = outbox_shutdown.clone();
+            async move {
+                db.run_legacy_admin_outbox_requeue(std::time::Duration::from_secs(60), shutdown)
+                    .await
+            }
+        }),
     ));
-    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
