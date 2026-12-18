@@ -1585,27 +1585,6 @@ pub const MEMBER_CHANNELS_MAX_AGE: std::time::Duration = std::time::Duration::fr
 /// so this bounds only a pod that misses that best-effort notification.
 pub const RESTRICTION_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long a pod serves cached lightweight channel write-gate metadata after
-/// the database read that produced it checked out its connection (see
-/// [`AppState::channel_write_meta_cache`]). Every channel edit, archive,
-/// unarchive, TTL change, reap, or deletion invalidates the entry on every pod,
-/// so this bounds only a pod that misses that best-effort notification.
-pub const CHANNEL_WRITE_META_CACHE_MAX_AGE: std::time::Duration =
-    std::time::Duration::from_secs(10);
-
-/// How long a pod serves a cached per-channel member role after the database
-/// read that produced it checked out its connection (see
-/// [`AppState::member_role_cache`]). Every membership add, removal, or role
-/// change invalidates the entry on every pod via
-/// [`AppState::invalidate_membership`].
-pub const MEMBER_ROLE_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
-
-pub(crate) type ChannelWriteMetaCache =
-    crate::fenced_cache::FencedCache<(CommunityId, Uuid), buzz_db::channel::ChannelWriteMeta>;
-
-pub(crate) type MemberRoleCache =
-    crate::fenced_cache::FencedCache<(CommunityId, Uuid, Vec<u8>), Option<String>>;
-
 /// How long a pod serves a cached host → community mapping after the
 /// database read that produced it began, at its connection checkout (see
 /// [`AppState::tenant_host_cache`]).
@@ -1909,8 +1888,6 @@ pub struct AppState {
             buzz_db::moderation::RestrictionState,
         >,
     >,
-    pub(crate) channel_write_meta_cache: Arc<ChannelWriteMetaCache>,
-    pub(crate) member_role_cache: Arc<MemberRoleCache>,
     /// Normalized request host → community, from the row-zero host binding
     /// ([`crate::tenant::bind_community`]). Only mapped hosts are cached, and
     /// an entry is served only for [`TENANT_HOST_CACHE_MAX_AGE`] after its
@@ -2248,24 +2225,6 @@ impl AppState {
                     "buzz_restriction_cache_misses_total",
                 ),
             )),
-            channel_write_meta_cache: Arc::new(crate::fenced_cache::FencedCache::new(
-                50_000,
-                CHANNEL_WRITE_META_CACHE_MAX_AGE,
-                shared_read_wait,
-                (
-                    "buzz_channel_write_meta_cache_hits_total",
-                    "buzz_channel_write_meta_cache_misses_total",
-                ),
-            )),
-            member_role_cache: Arc::new(crate::fenced_cache::FencedCache::new(
-                200_000,
-                MEMBER_ROLE_CACHE_MAX_AGE,
-                shared_read_wait,
-                (
-                    "buzz_member_role_cache_hits_total",
-                    "buzz_member_role_cache_misses_total",
-                ),
-            )),
             tenant_host_cache: Arc::new(crate::host_cache::HostCache::new()),
             tenant_host_reads: Arc::new(crate::shared_reads::SharedReads::new(
                 10_000,
@@ -2502,59 +2461,6 @@ impl AppState {
             .invalidate_if(move |(entry_community, _)| *entry_community == community_id);
     }
 
-    /// Lightweight channel write-gate metadata served from
-    /// [`Self::channel_write_meta_cache`] for
-    /// [`CHANNEL_WRITE_META_CACHE_MAX_AGE`] after the read that produced it
-    /// checked out its connection. Missing channels (`ChannelNotFound`) and
-    /// errors are not cached; concurrent misses for one channel share a read.
-    pub async fn channel_write_meta_cached(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) -> Result<buzz_db::channel::ChannelWriteMeta, buzz_db::DbError> {
-        self.channel_write_meta_cache
-            .get((community_id, channel_id), || {
-                self.db
-                    .get_channel_write_meta_read_at(Scope::Channel(community_id, channel_id))
-            })
-            .await
-    }
-
-    /// Drop cached write-gate metadata for a single channel on this pod and,
-    /// best effort, on every other pod. Call after every channel edit,
-    /// archive, unarchive, TTL change, or ephemeral reap commits.
-    pub fn invalidate_channel_write_meta(&self, tenant: &TenantContext, channel_id: Uuid) {
-        self.invalidate_channel_write_meta_local(tenant.community(), channel_id);
-        self.spawn_cache_invalidation(tenant, CacheInvalidation::ChannelWriteMeta { channel_id });
-    }
-
-    pub(crate) fn invalidate_channel_write_meta_local(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-    ) {
-        self.channel_write_meta_cache
-            .invalidate(&(community_id, channel_id));
-    }
-
-    /// Active member role (including `writer`) served from
-    /// [`Self::member_role_cache`] for [`MEMBER_ROLE_CACHE_MAX_AGE`] after the
-    /// read that produced it checked out its connection. Errors are not cached;
-    /// concurrent misses for one `(community, channel, pubkey)` share a read.
-    pub async fn member_role_cached(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<Option<String>, buzz_db::DbError> {
-        self.member_role_cache
-            .get((community_id, channel_id, pubkey.to_vec()), || {
-                self.db
-                    .get_member_role_read_at(Scope::Channel(community_id, channel_id), pubkey)
-            })
-            .await
-    }
-
     /// Invalidate caches after a membership change (add/remove member).
     ///
     /// Drops the local moka entries AND fire-and-forget publishes the same drop
@@ -2577,15 +2483,13 @@ impl AppState {
     pub(crate) fn invalidate_membership_local(
         &self,
         community_id: CommunityId,
-        channel_id: Uuid,
+        _channel_id: Uuid,
         pubkey: &[u8],
     ) {
         self.membership_cache.invalidate(community_id, pubkey);
         let key = (community_id, pubkey.to_vec());
         self.member_channels_loads
             .invalidate(&key, || self.member_channels_cache.invalidate(&key));
-        self.member_role_cache
-            .invalidate(&(community_id, channel_id, pubkey.to_vec()));
     }
 
     /// Invalidate all users' accessible-channels cache (e.g. new open channel created).
@@ -2633,8 +2537,6 @@ impl AppState {
     ) {
         self.channel_visibility_cache
             .invalidate(&(community_id, channel_id));
-        self.channel_write_meta_cache
-            .invalidate(&(community_id, channel_id));
     }
 
     /// Invalidate all caches after a channel is deleted.
@@ -2653,10 +2555,6 @@ impl AppState {
     pub(crate) fn invalidate_channel_deleted_local(&self, community_id: CommunityId) {
         self.membership_cache.invalidate_community(community_id);
         self.invalidate_all_accessible_channels_local(community_id);
-        self.channel_write_meta_cache
-            .invalidate_if(move |(entry_community, _)| *entry_community == community_id);
-        self.member_role_cache
-            .invalidate_if(move |(entry_community, _, _)| *entry_community == community_id);
         if let Err(error) = self
             .channel_visibility_cache
             .invalidate_entries_if(move |(entry_community, _), _| *entry_community == community_id)
@@ -2705,9 +2603,6 @@ impl AppState {
             }
             CacheInvalidation::Visibility { channel_id } => {
                 self.invalidate_channel_visibility_local(community_id, channel_id);
-            }
-            CacheInvalidation::ChannelWriteMeta { channel_id } => {
-                self.invalidate_channel_write_meta_local(community_id, channel_id);
             }
             CacheInvalidation::ChannelDeleted => {
                 self.invalidate_channel_deleted_local(community_id);

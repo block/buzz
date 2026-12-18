@@ -9,7 +9,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
-use crate::{Db, ReadAt, Scope};
+use crate::{Db, Scope};
 use buzz_core::{nip_fi::CommunityPolicy, CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
@@ -34,9 +34,7 @@ pub use crate::channel_members::{
 
 /// Lightweight channel metadata needed by the event-ingest write gate.
 ///
-/// Omits heavy and unused columns such as `canvas`, `description`, and
-/// `settings_json`, and is suitable for short-lived fenced caching on the hot
-/// write path.
+/// This snapshot is specific to one sender and one write attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelWriteMeta {
     /// Channel type string (e.g. `"stream"`, `"forum"`, `"dm"`).
@@ -45,64 +43,48 @@ pub struct ChannelWriteMeta {
     pub visibility: String,
     /// When the channel was archived, if applicable.
     pub archived_at: Option<DateTime<Utc>>,
-    /// Configured ephemeral TTL in seconds, or `None` for permanent channels.
-    pub ttl_seconds: Option<i32>,
+    /// Active sender role, including write-only members.
+    pub sender_role: Option<String>,
     /// Default role granted when joining the channel.
     pub join_role: String,
     /// Whether only admins may add members.
     pub admin_adds: bool,
 }
 
-impl ChannelRecord {
-    /// Extract the lightweight write-gate metadata projection of this row.
-    pub fn write_meta(&self) -> ChannelWriteMeta {
-        ChannelWriteMeta {
-            channel_type: self.channel_type.clone(),
-            visibility: self.visibility.clone(),
-            archived_at: self.archived_at,
-            ttl_seconds: self.ttl_seconds,
-            join_role: self.join_role.clone(),
-            admin_adds: self.admin_adds,
-        }
-    }
-}
-
-/// Fetches lightweight write-gate metadata for a channel on the writer pool,
-/// stamped with connection checkout time for fenced caching.
-///
-/// Returns [`DbError::ChannelNotFound`] when the channel does not exist or is
-/// soft-deleted.
-pub async fn get_channel_write_meta_read_at(
+/// Read the channel and sender from a single snapshot on the writer.
+async fn get_channel_write_meta(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
-) -> Result<ReadAt<ChannelWriteMeta>> {
+    pubkey: &[u8],
+) -> Result<ChannelWriteMeta> {
     let mut connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let read_at = std::time::Instant::now();
+    // scope-lint: roster: write authorization includes active write-only members.
     let row = sqlx::query(
-        "SELECT channel_type::text AS channel_type, visibility::text AS visibility, \
-         archived_at, ttl_seconds, join_role::text AS join_role, admin_adds \
-         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
+        "SELECT c.channel_type::text AS channel_type, c.visibility::text AS visibility,
+                c.archived_at, c.join_role::text AS join_role, c.admin_adds, cm.role::text AS sender_role
+         FROM channels c
+         LEFT JOIN channel_members cm ON cm.community_id = c.community_id
+             AND cm.channel_id = c.id AND cm.pubkey = $3 AND cm.removed_at IS NULL
+         WHERE c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
+    .bind(pubkey)
     .fetch_optional(&mut *connection)
     .await?;
     let row = row.ok_or(DbError::ChannelNotFound(channel_id))?;
-    Ok(ReadAt {
-        value: ChannelWriteMeta {
-            channel_type: row.try_get("channel_type")?,
-            visibility: row.try_get("visibility")?,
-            archived_at: row.try_get("archived_at")?,
-            ttl_seconds: row.try_get("ttl_seconds")?,
-            join_role: row.try_get("join_role")?,
-            admin_adds: row.try_get("admin_adds")?,
-        },
-        read_at,
+    Ok(ChannelWriteMeta {
+        channel_type: row.try_get("channel_type")?,
+        visibility: row.try_get("visibility")?,
+        archived_at: row.try_get("archived_at")?,
+        sender_role: row.try_get("sender_role")?,
+        join_role: row.try_get("join_role")?,
+        admin_adds: row.try_get("admin_adds")?,
     })
 }
 
@@ -2622,17 +2604,17 @@ impl Db {
         get_channel(&self.pool, community_id, channel_id).await
     }
 
-    /// Fetch lightweight write-gate metadata for a channel, stamped with
-    /// connection checkout time for fenced caching.
+    /// Read channel metadata and the active sender role together on the writer.
     ///
     /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_channel_write_meta", system = "postgresql")]
-    pub async fn get_channel_write_meta_read_at(
+    pub async fn get_channel_write_meta(
         &self,
         scope: Scope,
-    ) -> Result<ReadAt<ChannelWriteMeta>> {
+        pubkey: &[u8],
+    ) -> Result<ChannelWriteMeta> {
         let (community_id, channel_id) = scope.channel_key()?;
-        get_channel_write_meta_read_at(&self.pool, community_id, channel_id).await
+        get_channel_write_meta(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Fetch a channel whose result directly gates an event mutation or

@@ -187,46 +187,12 @@ pub async fn insert_reaction_event_with_thread_metadata(
     actor_pubkey: &[u8],
     emoji: &str,
 ) -> Result<ReactionEventInsertOutcome> {
-    insert_reaction_event_with_thread_metadata_with_ttl_refresh(
-        pool,
-        community_id,
-        reaction_event,
-        channel_id,
-        thread_meta,
-        target_event_id,
-        actor_pubkey,
-        emoji,
-        true,
-    )
-    .await
-}
-
-/// Atomically insert a kind:7 reaction event and its reaction row, optionally
-/// skipping the channel TTL refresh savepoint/update for known-permanent
-/// channels (`ttl_seconds IS NULL`).
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_reaction_event_with_thread_metadata_with_ttl_refresh(
-    pool: &PgPool,
-    community_id: CommunityId,
-    reaction_event: &Event,
-    channel_id: Option<Uuid>,
-    thread_meta: Option<ThreadMetadataParams<'_>>,
-    target_event_id: &[u8],
-    actor_pubkey: &[u8],
-    emoji: &str,
-    refresh_channel_ttl: bool,
-) -> Result<ReactionEventInsertOutcome> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
         crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    if !refresh_channel_ttl {
-        if let Some(ch) = channel_id {
-            tx.skip_channel_ttl_refresh(ch);
-        }
-    }
     let outcome = insert_reaction_event_in_transaction(
         &mut tx,
         reaction_event,
@@ -688,41 +654,8 @@ impl Db {
         actor_pubkey: &[u8],
         emoji: &str,
     ) -> Result<ReactionEventInsertOutcome> {
-        self.insert_reaction_event_with_thread_metadata_with_ttl_refresh(
-            scope,
-            event,
-            thread_meta,
-            target_event_id,
-            actor_pubkey,
-            emoji,
-            true,
-        )
-        .await
-    }
-
-    /// Atomically insert a kind:7 reaction event and its reaction row,
-    /// optionally skipping the channel TTL refresh savepoint/update for
-    /// known-permanent channels (`ttl_seconds IS NULL`).
-    ///
-    /// Scope: [`Scope::Channel`] for a channel reaction, [`Scope::Home`] for
-    /// one with no channel.
-    #[allow(clippy::too_many_arguments)]
-    #[datastore_span(
-        name = "insert_reaction_event_with_thread_metadata",
-        system = "postgresql"
-    )]
-    pub async fn insert_reaction_event_with_thread_metadata_with_ttl_refresh(
-        &self,
-        scope: Scope,
-        event: &nostr::Event,
-        thread_meta: Option<ThreadMetadataParams<'_>>,
-        target_event_id: &[u8],
-        actor_pubkey: &[u8],
-        emoji: &str,
-        refresh_channel_ttl: bool,
-    ) -> Result<ReactionEventInsertOutcome> {
         let (community_id, channel_id) = scope.channel_or_home_key()?;
-        crate::reaction::insert_reaction_event_with_thread_metadata_with_ttl_refresh(
+        crate::reaction::insert_reaction_event_with_thread_metadata(
             &self.pool,
             community_id,
             event,
@@ -731,7 +664,6 @@ impl Db {
             target_event_id,
             actor_pubkey,
             emoji,
-            refresh_channel_ttl,
         )
         .await
     }
