@@ -914,7 +914,9 @@ async fn sample_writer(
 
         // 2b. Collect active and recently-ended channel import pins on the
         //     writer clock (partial index scan; returns 0 rows when no import
-        //     has run within `IMPORT_PIN_RETENTION_SECS`).
+        //     has run within `IMPORT_PIN_RETENTION_SECS`, and excludes
+        //     long-expired abandoned sessions whose `writer_pinned_until` has
+        //     also elapsed).
         // scope-lint: fleet: deployment-wide replica-fence probe collects active/recent channel import pins across all communities
         let pin_rows = sqlx::query(
             "SELECT community_id, channel_id, \
@@ -924,7 +926,7 @@ async fn sample_writer(
                         ELSE COALESCE(completed_at, updated_at) \
                     END AS ended_at \
              FROM channel_import_jobs \
-             WHERE status IN ('warming_up', 'active') \
+             WHERE (status IN ('warming_up', 'active') AND session_expires_at > clock_timestamp()) \
                 OR writer_pinned_until > clock_timestamp()",
         )
         .fetch_all(&mut *tx)
