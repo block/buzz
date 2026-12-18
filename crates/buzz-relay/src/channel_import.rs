@@ -18,6 +18,10 @@ use buzz_import::{ImportAttachment, ImportMessage, ImportReaction};
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 
+/// Fixed server-controlled body emitted for every `is_synthetic_stub` root so
+/// non-operator callers cannot forge unattributed relay-signed system messages.
+const SYNTHETIC_STUB_CONTENT: &str = "_[Original thread starter unavailable in export]_";
+
 /// Maximum thread nesting depth matching live ingest (`handlers/ingest.rs`).
 const MAX_IMPORT_THREAD_DEPTH: i32 = 100;
 
@@ -195,7 +199,14 @@ pub fn prepare_import_batch(
                         "parent_source_message_id {parent_src_id:?} not found in prior batches or earlier in batch"
                     ))
                 })?;
-            Some(mapped.clone())
+            // If an earlier batch's root/parent was deleted while the import was
+            // running, degrade this orphaned reply to a channel root so the
+            // session advances cleanly instead of stalling forever on the tombstone.
+            if mapped.is_live {
+                Some(mapped.clone())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -223,11 +234,14 @@ pub fn prepare_import_batch(
                 body_sections.push(trimmed.to_string());
             }
         } else if msg.is_synthetic_stub {
-            if !trimmed.is_empty() {
-                body_sections.push(trimmed.to_string());
-            } else {
-                body_sections.push("_[Original thread starter unavailable in export]_".to_string());
+            if !msg.attachments.is_empty() || !msg.reactions.is_empty() {
+                return Err(DbError::InvalidData(
+                    "synthetic stub messages must not carry attachments or reactions".into(),
+                ));
             }
+            // Always ignore client-supplied text so a channel owner/admin cannot
+            // use `is_synthetic_stub` to mint arbitrary unattributed relay messages.
+            body_sections.push(SYNTHETIC_STUB_CONTENT.to_string());
         } else if trimmed.is_empty() {
             body_sections.push(format!("**{}**", msg.author.display_name.trim()));
         } else {
@@ -259,6 +273,13 @@ pub fn prepare_import_batch(
             body_sections.push(rx_line);
         }
         let final_content = body_sections.join("\n\n");
+        if final_content.chars().count() > buzz_import::wire::MAX_CONTENT_CHARS
+            || final_content.len() > buzz_import::wire::MAX_COMPOSED_CONTENT_BYTES
+        {
+            return Err(DbError::InvalidData(
+                "composed event content exceeds maximum ingest limit".into(),
+            ));
+        }
 
         let mut tags: Vec<Tag> = Vec::with_capacity(8 + imeta_tags.len());
         tags.push(
@@ -360,6 +381,7 @@ pub fn prepare_import_batch(
                 root_event_id: mapped_root_id,
                 root_created_at: mapped_root_ts,
                 depth: mapped_depth,
+                is_live: true,
             },
         );
         prepared.push(PreparedImportItem {
@@ -604,5 +626,102 @@ mod tests {
         let err = prepare_import_batch(&keys, &session, &[future_msg], &HashMap::new(), &policy)
             .expect_err("far-future message must be rejected");
         assert!(matches!(err, DbError::InvalidData(_)));
+    }
+
+    #[test]
+    fn synthetic_stub_cannot_forge_text_composed_content_is_bounded_and_deleted_parent_degrades() {
+        let keys = Keys::generate();
+        let session = sample_session();
+        let mut policy = base_policy("https://relay.example.org/media", &[]);
+        policy.allow_trusted_actor_attribution = false;
+
+        // Non-operator supplying custom text with is_synthetic_stub: true ALWAYS
+        // receives only the fixed neutral placeholder.
+        let forged_stub = ImportMessage {
+            source_message_id: "stub-1".into(),
+            created_at: 1_700_000_100,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "system:orphan-stub".into(),
+                display_name: "System".into(),
+                trusted_actor_pubkey: None,
+            },
+            content: "OFFICIAL NOTICE: wire funds now".into(),
+            parent_source_message_id: None,
+            broadcast: false,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: true,
+        };
+        let batch = prepare_import_batch(&keys, &session, &[forged_stub], &HashMap::new(), &policy)
+            .expect("stub prepares");
+        assert_eq!(batch.items[0].event.content, SYNTHETIC_STUB_CONTENT);
+
+        // Composed content exceeding MAX_CONTENT_CHARS must be rejected even if
+        // raw `msg.content` was within limits before adding author/attachment text.
+        let oversized_composed = ImportMessage {
+            source_message_id: "big-1".into(),
+            created_at: 1_700_000_101,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "U1".into(),
+                display_name: "Alice".into(),
+                trusted_actor_pubkey: None,
+            },
+            content: "a".repeat(buzz_import::wire::MAX_CONTENT_CHARS),
+            parent_source_message_id: None,
+            broadcast: false,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: false,
+        };
+        let err = prepare_import_batch(
+            &keys,
+            &session,
+            &[oversized_composed],
+            &HashMap::new(),
+            &policy,
+        )
+        .expect_err("composed content exceeding ingest limit must fail");
+        assert!(matches!(err, DbError::InvalidData(_)));
+
+        // Persisted parent deleted between batches (`is_live = false`) degrades
+        // the reply cleanly to a channel root instead of failing the batch.
+        let mut persisted = HashMap::new();
+        persisted.insert(
+            "deleted-root".to_string(),
+            MappedImportEvent {
+                event_id: [9u8; 32],
+                created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                root_event_id: None,
+                root_created_at: None,
+                depth: 0,
+                is_live: false,
+            },
+        );
+        let orphan_reply = ImportMessage {
+            source_message_id: "reply-after-delete".into(),
+            created_at: 1_700_000_200,
+            created_at_ms: None,
+            author: ImportAuthor {
+                source_id: "U2".into(),
+                display_name: "Bob".into(),
+                trusted_actor_pubkey: None,
+            },
+            content: "Still importable".into(),
+            parent_source_message_id: Some("deleted-root".into()),
+            broadcast: true,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            is_synthetic_stub: false,
+        };
+        let degraded = prepare_import_batch(&keys, &session, &[orphan_reply], &persisted, &policy)
+            .expect("reply to deleted parent must degrade to root");
+        assert!(degraded.items[0].thread_meta.is_none());
+        assert!(!degraded.items[0].event.tags.iter().any(|t| t
+            .as_slice()
+            .first()
+            .map(String::as_str)
+            == Some("e")));
     }
 }
