@@ -1118,7 +1118,7 @@ async fn assert_async_isolation(db: &Db, community: CommunityId, keys: &Keys) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() {
+async fn channel_write_refreshes_expiry_and_preserves_thread_and_search_metadata() {
     use crate::channel::{ChannelType, ChannelVisibility};
     use nostr::Timestamp;
 
@@ -1156,35 +1156,20 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .expect("create expiring channel");
     assert_eq!(expiring.ttl_seconds, Some(3600));
 
-    let mut locker = db.pool().begin().await.expect("begin locker tx");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(crate::channel::channel_ttl_lock_key(
-            community,
-            permanent.id,
-        ))
-        .execute(&mut *locker)
-        .await
-        .expect("acquire exclusive channel ttl lock");
-
     let perm_event = EventBuilder::new(Kind::Custom(9), "permanent msg")
         .tag(Tag::parse(["h", &permanent.id.to_string()]).expect("h tag"))
         .sign_with_keys(&keys)
         .expect("sign permanent event");
 
-    let (_stored, inserted) = timeout(
-        Duration::from_secs(2),
-        db.insert_event_with_thread_metadata_with_ttl_refresh(
+    let (_, inserted) = db
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &perm_event,
             None,
-            false,
-        ),
-    )
-    .await
-    .expect("permanent channel write must not block on TTL advisory lock")
-    .expect("insert permanent event");
+        )
+        .await
+        .expect("insert permanent event");
     assert!(inserted);
-    locker.rollback().await.expect("release locker");
 
     let perm_deadline: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT ttl_deadline FROM channels WHERE community_id = $1 AND id = $2")
@@ -1209,12 +1194,7 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .sign_with_keys(&keys)
         .expect("sign expiring event");
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
-            Scope::Channel(community, expiring.id),
-            &exp_event,
-            None,
-            true,
-        )
+        .insert_event_with_thread_metadata(Scope::Channel(community, expiring.id), &exp_event, None)
         .await
         .expect("insert expiring event");
     assert!(inserted);
@@ -1250,11 +1230,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         broadcast: false,
     };
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &reply_event,
             Some(meta),
-            false,
         )
         .await
         .expect("insert direct reply");
@@ -1279,11 +1258,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .sign_with_keys(&keys)
         .expect("sign fresh searchable");
     let (_stored, inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &fresh_search_event,
             None,
-            false,
         )
         .await
         .expect("insert fresh searchable");
@@ -1302,11 +1280,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
     );
 
     let (_stored, dup_inserted) = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &fresh_search_event,
             None,
-            false,
         )
         .await
         .expect("duplicate insert");
@@ -1328,11 +1305,10 @@ async fn permanent_channel_write_skips_ttl_savepoint_while_expiring_refreshes() 
         .sign_with_keys(&keys)
         .expect("sign stale");
     let stale_res = db
-        .insert_event_with_thread_metadata_with_ttl_refresh(
+        .insert_event_with_thread_metadata(
             Scope::Channel(community, permanent.id),
             &stale_event,
             None,
-            false,
         )
         .await;
     assert!(
