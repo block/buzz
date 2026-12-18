@@ -1081,7 +1081,15 @@ pub(crate) async fn check_channel_membership(
                 .await
                 .map_err(|e| match e {
                     buzz_db::DbError::ChannelNotFound(_) => {
-                        IngestError::Rejected(NOT_A_CHANNEL_MEMBER.into())
+                        // The writer already denied the request. Preserve the deleted-channel
+                        // error for a known reader without revealing it to nonmembers.
+                        let key = (community_id, ch_id, pubkey_bytes.to_vec());
+                        let reason = if state.membership_cache.cached_member(&key) == Some(true) {
+                            "invalid: channel not found"
+                        } else {
+                            NOT_A_CHANNEL_MEMBER
+                        };
+                        IngestError::Rejected(reason.into())
                     }
                     _ => IngestError::Internal(format!("error: database error: {e}")),
                 })?;
