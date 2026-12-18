@@ -107,6 +107,7 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
                 source_channel_id: "C100".into(),
                 source_channel_name: "eng".into(),
                 total_messages: 3,
+                require_private_target: false,
             },
         )
         .await
@@ -125,6 +126,7 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_post_commit_pin() {
             source_channel_id: "C100".into(),
             source_channel_name: "eng".into(),
             total_messages: 1,
+            require_private_target: false,
         },
     )
     .await
@@ -348,6 +350,7 @@ async fn renewal_grace_pin_and_source_binding_and_near_expiry_rewarm() {
                 source_channel_id: "C200".into(),
                 source_channel_name: "ops".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
@@ -405,6 +408,7 @@ async fn renewal_grace_pin_and_source_binding_and_near_expiry_rewarm() {
             source_channel_id: "C999".into(),
             source_channel_name: "wrong".into(),
             total_messages: 1,
+            require_private_target: false,
         },
     )
     .await
@@ -422,6 +426,7 @@ async fn renewal_grace_pin_and_source_binding_and_near_expiry_rewarm() {
                 source_channel_id: "C200".into(),
                 source_channel_name: "ops".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
@@ -448,6 +453,7 @@ async fn duplicate_source_id_across_batches_and_deleted_parent_rejected() {
                 source_channel_id: "C300".into(),
                 source_channel_name: "dev".into(),
                 total_messages: 2,
+                require_private_target: false,
             },
         )
         .await
@@ -568,6 +574,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
                 source_channel_id: "C1".into(),
                 source_channel_name: "x".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
@@ -583,6 +590,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
                 source_channel_id: "C1".into(),
                 source_channel_name: "x".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
@@ -612,6 +620,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
                 source_channel_id: "C1".into(),
                 source_channel_name: "x".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
@@ -639,7 +648,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
     .expect("ban owner");
     let ban_err =
         f.db.start_or_resume_channel_import_session(
-            scope,
+            scope.clone(),
             &owner_auth,
             StartImportSessionParams {
                 channel_id: f.channel_id,
@@ -648,6 +657,7 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
                 source_channel_id: "C1".into(),
                 source_channel_name: "x".into(),
                 total_messages: 1,
+                require_private_target: false,
             },
         )
         .await
@@ -659,4 +669,114 @@ async fn ttl_channels_moderation_and_private_channel_probing_are_blocked() {
             own_banned: true
         }
     ));
+
+    // Even an allowlisted operator override must NOT bypass transactional moderation.
+    let banned_operator_auth = ChannelImportAuth {
+        requester_pubkey: &f.owner_key,
+        allow_operator_override: true,
+        nip_fi: None,
+        nip_fi_modes: &[],
+    };
+    let op_ban_err =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &banned_operator_auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "C1".into(),
+                source_channel_name: "x".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect_err("banned operator must still be refused transactionally");
+    assert!(matches!(
+        op_ban_err,
+        DbError::ChannelImportRestricted {
+            banned: true,
+            own_banned: true
+        }
+    ));
+
+    // Unban owner, verify require_private_target rejects an open channel AND
+    // rejects a private channel transitioned to open during warm-up.
+    sqlx::query("DELETE FROM community_bans WHERE community_id = $1 AND pubkey = $2")
+        .bind(f.community.as_uuid())
+        .bind(f.owner_key.as_slice())
+        .execute(f.db.pool())
+        .await
+        .expect("unban");
+    let open_err =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &owner_auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "G1".into(),
+                source_channel_name: "secret".into(),
+                total_messages: 1,
+                require_private_target: true,
+            },
+        )
+        .await
+        .expect_err("require_private_target must reject open channel");
+    assert!(matches!(open_err, DbError::AccessDenied(_)));
+
+    // Switch channel to private, start session with require_private_target=true,
+    // then flip visibility to open during warm-up and confirm batch commit fails.
+    sqlx::query("UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(f.channel_id)
+        .execute(f.db.pool())
+        .await
+        .expect("set private");
+    let priv_session =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &owner_auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "G1".into(),
+                source_channel_name: "secret".into(),
+                total_messages: 1,
+                require_private_target: true,
+            },
+        )
+        .await
+        .expect("start private session");
+    sqlx::query(
+        "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(priv_session.id)
+    .execute(f.db.pool())
+    .await
+    .expect("warmup");
+    sqlx::query("UPDATE channels SET visibility = 'open' WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(f.channel_id)
+        .execute(f.db.pool())
+        .await
+        .expect("flip open during warmup");
+    let race_err =
+        f.db.commit_channel_import_batch(
+            scope,
+            priv_session.id,
+            &owner_auth,
+            1,
+            [5u8; 32],
+            &[],
+            |_, _| unreachable!(),
+        )
+        .await
+        .expect_err("visibility flip to open during warmup must block private import batch");
+    assert!(matches!(race_err, DbError::AccessDenied(_)));
 }
