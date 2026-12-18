@@ -1,9 +1,9 @@
 //! `buzz import` — stream standard external chat exports (e.g. Slack `.zip`) into
 //! Buzz channels using the relay's `/buzz/v1/imports` bulk session API.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use buzz_import::slack::{convert_slack_messages, MissingMediaPolicy, SlackConvertOptions};
 use buzz_import::slack_zip::SlackExportZip;
@@ -42,16 +42,6 @@ pub enum MissingMediaArg {
     Omit,
     /// Abort if any attachment has no uploaded Blossom URL.
     Fail,
-}
-
-impl MissingMediaArg {
-    fn as_flag_value(self) -> &'static str {
-        match self {
-            Self::Placeholder => "placeholder",
-            Self::Omit => "omit",
-            Self::Fail => "fail",
-        }
-    }
 }
 
 impl From<MissingMediaArg> for MissingMediaPolicy {
@@ -120,77 +110,79 @@ pub enum ImportCmd {
     },
 }
 
-/// Captures CLI options needed to reconstruct an exact retry/resume command
-/// without dropping flags like `--include-private-groups` or `--cutoff-before`.
-struct RetryHintArgs<'a> {
-    archive: &'a Path,
-    slack_channel: &'a str,
-    cutoff_before: Option<i64>,
-    workspace_id: Option<&'a str>,
-    include_private_groups: bool,
-    allow_private_to_open: bool,
-    missing_media: MissingMediaArg,
-    actor_map: Option<&'a Path>,
-}
-
-fn format_retry_command(
-    args: &RetryHintArgs<'_>,
+/// Build a shell-safe retry/resume instruction referencing only validated UUIDs
+/// (never interpolating untrusted file paths or channel names into shell syntax).
+fn format_retry_hint(
     channel_id: Uuid,
     resume_job_id: Option<Uuid>,
+    used_create_channel: bool,
 ) -> String {
-    let mut parts = vec![
-        "buzz import slack".to_string(),
-        format!("{:?}", args.archive.display().to_string()),
-        format!("--slack-channel {:?}", args.slack_channel),
-        format!("--channel {channel_id}"),
-    ];
-    if let Some(job_id) = resume_job_id {
-        parts.push(format!("--resume {job_id}"));
+    let replace_note = if used_create_channel {
+        "replacing `--create-channel ...` (and `--visibility ...`) with "
+    } else {
+        "adding "
+    };
+    match resume_job_id {
+        Some(job_id) => format!(
+            "re-run the same command {replace_note}`--channel {channel_id} --resume {job_id}`"
+        ),
+        None => format!("re-run the same command {replace_note}`--channel {channel_id}`"),
     }
-    if args.include_private_groups {
-        parts.push("--include-private-groups".to_string());
-    }
-    if args.allow_private_to_open {
-        parts.push("--allow-private-to-open".to_string());
-    }
-    if let Some(cutoff) = args.cutoff_before {
-        parts.push(format!("--cutoff-before {cutoff}"));
-    }
-    if let Some(ws) = args.workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("--workspace-id {ws:?}"));
-    }
-    if !matches!(args.missing_media, MissingMediaArg::Placeholder) {
-        parts.push(format!(
-            "--missing-media {}",
-            args.missing_media.as_flag_value()
-        ));
-    }
-    if let Some(map_path) = args.actor_map {
-        parts.push(format!("--actor-map {:?}", map_path.display().to_string()));
-    }
-    parts.join(" ")
 }
 
+/// Parse `--actor-map` JSON object (`{ slack_user_id: hex_pubkey }`), rejecting
+/// BOTH exact duplicate JSON keys AND post-trim normalized duplicates (e.g.
+/// `"U1"` and `" U1 "`) before any remote call.
 fn parse_actor_map_json(raw: &str) -> Result<HashMap<String, String>, CliError> {
-    let parsed: HashMap<String, String> = serde_json::from_str(raw)
-        .map_err(|e| CliError::Usage(format!("invalid --actor-map JSON: {e}")))?;
-    let mut normalized = HashMap::with_capacity(parsed.len());
-    for (slack_uid, pubkey) in parsed {
-        let uid = slack_uid.trim();
-        let pk = pubkey.trim().to_ascii_lowercase();
-        if uid.is_empty() {
-            return Err(CliError::Usage(
-                "--actor-map contains an empty Slack user ID key".into(),
-            ));
+    struct ActorMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ActorMapVisitor {
+        type Value = HashMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object mapping Slack user IDs to 64-char hex pubkeys")
         }
-        if pk.len() != 64 || !pk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(CliError::Usage(format!(
-                "--actor-map pubkey for {uid:?} must be 64 hex characters"
-            )));
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut raw_seen: HashSet<String> = HashSet::new();
+            let mut normalized: HashMap<String, String> = HashMap::new();
+            while let Some((raw_key, raw_val)) = map.next_entry::<String, String>()? {
+                if !raw_seen.insert(raw_key.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate Slack user ID key {raw_key:?} in --actor-map"
+                    )));
+                }
+                let uid = raw_key.trim();
+                let pk = raw_val.trim().to_ascii_lowercase();
+                if uid.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "--actor-map contains an empty Slack user ID key",
+                    ));
+                }
+                if pk.len() != 64 || !pk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Err(serde::de::Error::custom(format!(
+                        "--actor-map pubkey for {uid:?} must be 64 hex characters"
+                    )));
+                }
+                if normalized.insert(uid.to_string(), pk).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate Slack user ID {uid:?} after trimming whitespace in --actor-map"
+                    )));
+                }
+            }
+            Ok(normalized)
         }
-        normalized.insert(uid.to_string(), pk);
     }
-    Ok(normalized)
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let result = serde::Deserializer::deserialize_map(&mut de, ActorMapVisitor)
+        .map_err(|e| CliError::Usage(format!("invalid --actor-map JSON: {e}")))?;
+    de.end()
+        .map_err(|e| CliError::Usage(format!("invalid --actor-map JSON: {e}")))?;
+    Ok(result)
 }
 
 fn is_transient_cli_error(err: &CliError) -> bool {
@@ -345,7 +337,10 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
 
             // Stop before touching the relay when nothing remains to import
             // (e.g. empty channel, join-only noise, or `--cutoff-before` filtered all rows).
-            if converted.is_empty() {
+            // When `--resume` is explicitly supplied, keep going so `verify_resume_parity`
+            // reports the message-count mismatch against the existing session instead of
+            // returning success with the job left open.
+            if converted.is_empty() && resume.is_none() {
                 eprintln!(
                     "No importable messages found for #{}; stopping without creating a channel or import session.",
                     source_channel.name
@@ -398,17 +393,6 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
             // NIP-11 document BEFORE publishing NIP-29 `kind:9007` or mutating
             // any relay state.
             ensure_relay_supports_channel_import(client).await?;
-
-            let hint_args = RetryHintArgs {
-                archive: &archive,
-                slack_channel: &source_channel.name,
-                cutoff_before,
-                workspace_id: workspace_id.as_deref(),
-                include_private_groups,
-                allow_private_to_open,
-                missing_media,
-                actor_map: actor_map.as_deref(),
-            };
 
             let created_channel = create_channel.is_some();
             let target_channel_id = match (channel, create_channel) {
@@ -465,22 +449,18 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 total_messages,
                 require_private_target,
             };
-            let mut session = match start_or_resume_session_with_retry(
-                client,
-                &start_req,
-                created_channel,
-            )
-            .await
-            {
-                Ok(session) => session,
-                Err(err) if created_channel => {
-                    let retry_cmd = format_retry_command(&hint_args, target_channel_id, None);
-                    return Err(CliError::Other(format!(
-                        "{err}; channel {target_channel_id} was already created — retry with:\n  {retry_cmd}"
-                    )));
-                }
-                Err(err) => return Err(err),
-            };
+            let mut session =
+                match start_or_resume_session_with_retry(client, &start_req, created_channel).await
+                {
+                    Ok(session) => session,
+                    Err(err) if created_channel => {
+                        let hint = format_retry_hint(target_channel_id, None, true);
+                        return Err(CliError::Other(format!(
+                            "{err}; channel {target_channel_id} was already created — {hint}"
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                };
 
             verify_resume_parity(&session, &source_namespace, &source_channel.id, &batches)?;
 
@@ -522,9 +502,9 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 )
                 .await
                 .map_err(|err| {
-                    let retry_cmd =
-                        format_retry_command(&hint_args, target_channel_id, Some(session.id));
-                    CliError::Other(format!("{err}; resume with:\n  {retry_cmd}"))
+                    let hint =
+                        format_retry_hint(target_channel_id, Some(session.id), created_channel);
+                    CliError::Other(format!("{err}; {hint}"))
                 })?;
                 total_newly_inserted += resp.newly_inserted;
                 session = resp.session;
@@ -540,10 +520,9 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
             let completed = complete_session_with_retry(client, target_channel_id, session.id)
                 .await
                 .map_err(|err| {
-                    let retry_cmd =
-                        format_retry_command(&hint_args, target_channel_id, Some(session.id));
+                    let hint = format_retry_hint(target_channel_id, Some(session.id), created_channel);
                     CliError::Other(format!(
-                        "{err}; session {} may already be completed — check GET /buzz/v1/imports/channels/{target_channel_id}/jobs/{} or resume with:\n  {retry_cmd}",
+                        "{err}; session {} may already be completed — check GET /buzz/v1/imports/channels/{target_channel_id}/jobs/{} or {hint}",
                         session.id, session.id
                     ))
                 })?;
@@ -701,35 +680,34 @@ pub fn verify_resume_parity(
     Ok(())
 }
 
-fn find_matching_accepted_session(
-    sessions: &[ImportSessionResponse],
-    req: &StartImportSessionRequest,
-    started_at_unix: i64,
-) -> Option<ImportSessionResponse> {
-    sessions
+fn format_open_sessions_summary(sessions: &[ImportSessionResponse]) -> Option<String> {
+    let open: Vec<String> = sessions
         .iter()
-        .find(|s| {
-            s.channel_id == req.channel_id
-                && matches!(s.status.as_str(), "warming_up" | "active")
-                && s.source_namespace == req.source_namespace
-                && s.source_channel_id == req.source_channel_id
-                && s.total_messages == req.total_messages
-                && s.require_private_target == req.require_private_target
-                && s.last_batch_seq == 0
-                && s.created_at >= started_at_unix.saturating_sub(15)
+        .filter(|s| matches!(s.status.as_str(), "warming_up" | "active"))
+        .map(|s| {
+            format!(
+                "  - job {} (status={}, source={}:{}, total_messages={}, last_batch_seq={})",
+                s.id,
+                s.status,
+                s.source_namespace,
+                s.source_channel_id,
+                s.total_messages,
+                s.last_batch_seq
+            )
         })
-        .cloned()
+        .collect();
+    if open.is_empty() {
+        None
+    } else {
+        Some(open.join("\n"))
+    }
 }
 
-async fn try_recover_accepted_session(
-    client: &BuzzClient,
-    req: &StartImportSessionRequest,
-    started_at_unix: i64,
-) -> Option<ImportSessionResponse> {
-    let path = format!("/buzz/v1/imports/channels/{}/jobs", req.channel_id);
+async fn fetch_open_sessions_summary(client: &BuzzClient, channel_id: Uuid) -> Option<String> {
+    let path = format!("/buzz/v1/imports/channels/{channel_id}/jobs");
     let body = client.get_authed(&path).await.ok()?;
     let list: ImportSessionListResponse = serde_json::from_str(&body).ok()?;
-    find_matching_accepted_session(&list.sessions, req, started_at_unix)
+    format_open_sessions_summary(&list.sessions)
 }
 
 async fn start_or_resume_session_with_retry(
@@ -738,22 +716,15 @@ async fn start_or_resume_session_with_retry(
     just_created_channel: bool,
 ) -> Result<ImportSessionResponse, CliError> {
     let val = serde_json::to_value(req).map_err(|e| CliError::Other(e.to_string()))?;
-    let started_at_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     let mut attempts = 0u32;
     let mut saw_ambiguous_create = false;
     loop {
         if saw_ambiguous_create && req.resume_job_id.is_none() {
-            if let Some(recovered) =
-                try_recover_accepted_session(client, req, started_at_unix).await
-            {
-                eprintln!(
-                    "Recovered accepted import session {} after transient error.",
-                    recovered.id
-                );
-                return Ok(recovered);
+            if let Some(open_list) = fetch_open_sessions_summary(client, req.channel_id).await {
+                return Err(CliError::Other(format!(
+                    "previous session start had an ambiguous error and open import session(s) exist on channel {}:\n{open_list}\nVerify ownership and re-run with `--channel {} --resume <job_id>` (or abort the session first).",
+                    req.channel_id, req.channel_id
+                )));
             }
         }
         match client
@@ -764,17 +735,12 @@ async fn start_or_resume_session_with_retry(
                 return serde_json::from_str(&body)
                     .map_err(|e| CliError::Other(format!("invalid session response: {e}")));
             }
-            Ok((StatusCode::CONFLICT, _, body))
-                if saw_ambiguous_create && req.resume_job_id.is_none() =>
-            {
-                if let Some(recovered) =
-                    try_recover_accepted_session(client, req, started_at_unix).await
-                {
-                    eprintln!(
-                        "Recovered accepted import session {} after 409 conflict.",
-                        recovered.id
-                    );
-                    return Ok(recovered);
+            Ok((StatusCode::CONFLICT, _, body)) if req.resume_job_id.is_none() => {
+                if let Some(open_list) = fetch_open_sessions_summary(client, req.channel_id).await {
+                    return Err(CliError::Other(format!(
+                        "failed to start import session (409 Conflict): {body}\nOpen import session(s) on channel {}:\n{open_list}\nVerify ownership and re-run with `--channel {} --resume <job_id>` (or abort the session first).",
+                        req.channel_id, req.channel_id
+                    )));
                 }
                 return Err(CliError::Other(format!(
                     "failed to start import session (409 Conflict): {body}"
@@ -1117,79 +1083,52 @@ mod tests {
     }
 
     #[test]
-    fn retry_hint_preserves_all_flags_and_actor_map_validates_hex() {
+    fn retry_hint_actor_map_duplicates_and_open_sessions_summary() {
         let ch = Uuid::new_v4();
         let job = Uuid::new_v4();
-        let cmd = format_retry_command(
-            &RetryHintArgs {
-                archive: Path::new("/tmp/export.zip"),
-                slack_channel: "secret-ops",
-                cutoff_before: Some(1_700_000_000),
-                workspace_id: Some("T01"),
-                include_private_groups: true,
-                allow_private_to_open: true,
-                missing_media: MissingMediaArg::Omit,
-                actor_map: Some(Path::new("/tmp/actors.json")),
-            },
-            ch,
-            Some(job),
-        );
-        assert!(cmd.contains("--include-private-groups"));
-        assert!(cmd.contains("--allow-private-to-open"));
-        assert!(cmd.contains("--cutoff-before 1700000000"));
-        assert!(cmd.contains("--workspace-id \"T01\""));
-        assert!(cmd.contains("--missing-media omit"));
-        assert!(cmd.contains("--actor-map"));
-        assert!(cmd.contains(&format!("--channel {ch}")));
-        assert!(cmd.contains(&format!("--resume {job}")));
+        let hint = format_retry_hint(ch, Some(job), true);
+        assert!(hint.contains(&format!("--channel {ch} --resume {job}")));
+        assert!(hint.contains("--create-channel"));
+        assert!(!hint.contains("$("));
 
+        let pk1 = "a".repeat(64);
+        let pk2 = "b".repeat(64);
         let good_map = parse_actor_map_json(&format!(r#"{{"U1":"{}"}}"#, "A".repeat(64))).unwrap();
-        assert_eq!(
-            good_map.get("U1").map(String::as_str),
-            Some("a".repeat(64).as_str())
-        );
+        assert_eq!(good_map.get("U1").map(String::as_str), Some(pk1.as_str()));
         assert!(parse_actor_map_json(r#"{"U1":"not-hex"}"#).is_err());
+        // Exact duplicate JSON keys must be rejected.
+        assert!(parse_actor_map_json(&format!(r#"{{"U1":"{pk1}","U1":"{pk2}"}}"#)).is_err());
+        // Post-trim normalized duplicate keys must be rejected.
+        assert!(parse_actor_map_json(&format!(r#"{{"U1":"{pk1}"," U1 ":"{pk2}"}}"#)).is_err());
         assert!(!is_transient_cli_error(&CliError::Usage("bad".into())));
 
-        // Ambiguous create recovery matches only freshly created matching sessions.
-        let req = StartImportSessionRequest {
+        let mk_sess = |id: Uuid, last_seq: i64, status: &str| ImportSessionResponse {
+            id,
             channel_id: ch,
-            resume_job_id: None,
             source_namespace: "slack:T01".into(),
             source_channel_id: "C1".into(),
             source_channel_name: "eng".into(),
-            total_messages: 42,
+            status: status.into(),
             require_private_target: true,
+            warm_until: 1_700_001_075,
+            retry_after_secs: 75,
+            session_expires_at: Some(1_700_001_300),
+            last_batch_seq: last_seq,
+            last_batch_digest: None,
+            total_messages: 42,
+            imported_messages: 0,
+            imported_threads: 0,
+            max_batch_messages: MAX_BATCH_MESSAGES,
+            max_batch_bytes: MAX_BATCH_BYTES,
+            created_at: 1_700_001_000,
+            updated_at: 1_700_001_000,
+            completed_at: None,
         };
-        let mk_sess =
-            |id: Uuid, created_at: i64, last_seq: i64, status: &str| ImportSessionResponse {
-                id,
-                channel_id: ch,
-                source_namespace: "slack:T01".into(),
-                source_channel_id: "C1".into(),
-                source_channel_name: "eng".into(),
-                status: status.into(),
-                require_private_target: true,
-                warm_until: created_at + 75,
-                retry_after_secs: 75,
-                session_expires_at: Some(created_at + 300),
-                last_batch_seq: last_seq,
-                last_batch_digest: None,
-                total_messages: 42,
-                imported_messages: 0,
-                imported_threads: 0,
-                max_batch_messages: MAX_BATCH_MESSAGES,
-                max_batch_bytes: MAX_BATCH_BYTES,
-                created_at,
-                updated_at: created_at,
-                completed_at: None,
-            };
-        let old = mk_sess(Uuid::new_v4(), 1_700_000_000, 0, "warming_up");
-        let progressed = mk_sess(Uuid::new_v4(), 1_700_001_000, 1, "active");
-        let fresh = mk_sess(Uuid::new_v4(), 1_700_001_002, 0, "warming_up");
-        let recovered =
-            find_matching_accepted_session(&[old, progressed, fresh.clone()], &req, 1_700_001_000)
-                .expect("should recover newly accepted session");
-        assert_eq!(recovered.id, fresh.id);
+        let done = mk_sess(Uuid::new_v4(), 1, "completed");
+        let open_id = Uuid::new_v4();
+        let open = mk_sess(open_id, 0, "warming_up");
+        let summary = format_open_sessions_summary(&[done, open]).expect("lists open session");
+        assert!(summary.contains(&open_id.to_string()));
+        assert!(format_open_sessions_summary(&[]).is_none());
     }
 }
