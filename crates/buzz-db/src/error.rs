@@ -193,6 +193,11 @@ pub enum DbError {
     /// Operator before demoting or deleting the current one.
     #[error("operation would remove the last relay operator")]
     LastOperator,
+
+    /// A channel import worker attempted to mutate or write batches for a job
+    /// whose lease has expired or been reclaimed by another worker.
+    #[error("channel import lease lost")]
+    ChannelImportLeaseLost,
 }
 
 impl DbError {
@@ -480,6 +485,7 @@ impl DatastoreSpanError for DbError {
             E::InvalidTimestamp(_) => "invalid_timestamp",
             E::CreatedAtFloorRejected => "created_at_floor_rejected",
             E::LastOperator => "last_operator",
+            E::ChannelImportLeaseLost => "channel_import_lease_lost",
         }
     }
 
@@ -502,6 +508,7 @@ impl DbError {
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
+            E::ChannelImportLeaseLost => "channel_import_lease_lost",
             _ => "other",
         };
         kind.to_owned()

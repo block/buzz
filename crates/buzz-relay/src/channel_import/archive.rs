@@ -1,13 +1,17 @@
 //! S3 reader for pre-staged per-channel export archives.
 //!
-//! Expected object layout under `prefix`:
-//! - `<prefix>/index.json` — channel catalog with message/thread counts and object keys
-//! - `<prefix>/users.json` — external user directory (display names and emails)
-//! - `<prefix>/channels/<name>.json.gz` — pre-merged, timestamp-sorted channel messages
+//! Expected object layout per community under `{prefix}/{community_id}/`
+//! (or `{community_id}/` when `s3_prefix` is empty):
+//! - `<prefix>/<community_id>/index.json` — channel catalog with message/thread counts and object keys
+//! - `<prefix>/<community_id>/users.json` — external user directory (display names and emails)
+//! - `<prefix>/<community_id>/channels/<name>.json.gz` — pre-merged, timestamp-sorted channel messages
 
 use std::sync::Arc;
 
 use async_compression::tokio::bufread::GzipDecoder;
+use buzz_core::CommunityId;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use s3::creds::Credentials;
 use s3::error::S3Error;
 use s3::{Bucket, Region};
@@ -177,16 +181,65 @@ impl ArchiveUser {
     }
 }
 
-/// S3-backed reader for pre-staged channel import archives.
+/// Validate a relative archive key so it cannot escape the community prefix.
+fn validate_relative_key(relative: &str) -> Result<&str, ArchiveError> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ArchiveError::Config(format!(
+            "invalid relative archive key: {relative}"
+        )));
+    }
+    Ok(relative)
+}
+
+/// Collect chunks from an S3 response stream up to `max_bytes`, dropping the
+/// stream immediately if the cumulative size would exceed `max_bytes`.
+async fn collect_bounded_stream<S, E>(
+    mut stream: S,
+    key: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ArchiveError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    ArchiveError: From<E>,
+{
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let new_len = buf.len().saturating_add(chunk.len());
+        if new_len > max_bytes {
+            drop(stream);
+            return Err(ArchiveError::TooLarge {
+                key: key.to_string(),
+                size: new_len as u64,
+                max: max_bytes as u64,
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// S3-backed reader for pre-staged channel import archives, bound to one
+/// community's `{prefix}/{community_id}/` namespace.
 #[derive(Clone)]
 pub struct S3ImportArchive {
     bucket: Arc<Bucket>,
+    community_id: CommunityId,
     prefix: String,
 }
 
 impl S3ImportArchive {
-    /// Construct an archive reader from operator configuration.
-    pub fn from_config(config: &ChannelImportConfig) -> Result<Self, ArchiveError> {
+    /// Construct an archive reader scoped to `community_id` from operator configuration.
+    pub fn for_community(
+        config: &ChannelImportConfig,
+        community_id: CommunityId,
+    ) -> Result<Self, ArchiveError> {
         let region = match config.s3_endpoint.as_deref() {
             Some(endpoint) if !endpoint.is_empty() => Region::Custom {
                 region: config.s3_region.clone(),
@@ -220,51 +273,52 @@ impl S3ImportArchive {
             bucket
         };
 
+        let base_prefix = config.s3_prefix.trim_matches('/');
+        let prefix = if base_prefix.is_empty() {
+            community_id.to_string()
+        } else {
+            format!("{base_prefix}/{community_id}")
+        };
+
         Ok(Self {
             bucket: Arc::from(bucket),
-            prefix: config.s3_prefix.trim_matches('/').to_string(),
+            community_id,
+            prefix,
         })
     }
 
-    /// Resolve a relative archive path under the configured prefix.
-    pub fn object_key(&self, relative: &str) -> String {
-        let rel = relative.trim_start_matches('/');
-        if self.prefix.is_empty() {
-            rel.to_string()
-        } else {
-            format!("{}/{rel}", self.prefix)
-        }
+    /// Community this archive reader is scoped to.
+    pub fn community_id(&self) -> CommunityId {
+        self.community_id
+    }
+
+    /// Resolve a relative archive path strictly under `{prefix}/{community_id}/`.
+    pub fn object_key(&self, relative: &str) -> Result<String, ArchiveError> {
+        let rel = validate_relative_key(relative)?;
+        Ok(format!("{}/{rel}", self.prefix))
     }
 
     async fn get_bytes(&self, relative: &str, max_bytes: usize) -> Result<Vec<u8>, ArchiveError> {
-        let key = self.object_key(relative);
+        let key = self.object_key(relative)?;
         let response = self
             .bucket
-            .get_object(&key)
+            .get_object_stream(&key)
             .await
             .map_err(|err| match err {
                 S3Error::HttpFailWithBody(404, _) => ArchiveError::NotFound(key.clone()),
                 other => ArchiveError::Backend(other),
             })?;
-        let status = response.status_code();
+        let status = response.status_code;
         if status == 404 {
             return Err(ArchiveError::NotFound(key));
         }
         if !(200..300).contains(&status) {
             return Err(ArchiveError::Backend(S3Error::HttpFailWithBody(
                 status,
-                String::from_utf8_lossy(response.as_slice()).into_owned(),
+                format!("unexpected HTTP status {status} fetching {key}"),
             )));
         }
-        let bytes = response.into_bytes();
-        if bytes.len() > max_bytes {
-            return Err(ArchiveError::TooLarge {
-                key,
-                size: bytes.len() as u64,
-                max: max_bytes as u64,
-            });
-        }
-        Ok(bytes.to_vec())
+        collect_bounded_stream(response.bytes, &key, max_bytes).await
     }
 
     /// Fetch and parse `index.json`.
@@ -284,12 +338,7 @@ impl S3ImportArchive {
         &self,
         relative_key: &str,
     ) -> Result<Vec<SlackMessage>, ArchiveError> {
-        // Reject path traversal outside the archive prefix.
-        if relative_key.contains("..") || relative_key.starts_with('/') {
-            return Err(ArchiveError::Config(format!(
-                "invalid relative channel key: {relative_key}"
-            )));
-        }
+        validate_relative_key(relative_key)?;
         let raw = self.get_bytes(relative_key, MAX_METADATA_BYTES).await?;
         let json_bytes = if relative_key.ends_with(".gz") {
             let mut decoder =
@@ -298,7 +347,7 @@ impl S3ImportArchive {
             decoder.read_to_end(&mut out).await?;
             if (out.len() as u64) > MAX_DECOMPRESSED_CHANNEL_BYTES {
                 return Err(ArchiveError::TooLarge {
-                    key: self.object_key(relative_key),
+                    key: self.object_key(relative_key)?,
                     size: out.len() as u64,
                     max: MAX_DECOMPRESSED_CHANNEL_BYTES,
                 });
@@ -313,7 +362,34 @@ impl S3ImportArchive {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use uuid::Uuid;
+
     use super::*;
+
+    struct CountingChunkStream {
+        chunks: Vec<Result<Bytes, S3Error>>,
+        index: usize,
+        polled: Arc<AtomicUsize>,
+    }
+
+    impl Stream for CountingChunkStream {
+        type Item = Result<Bytes, S3Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.index >= self.chunks.len() {
+                return Poll::Ready(None);
+            }
+            self.polled.fetch_add(1, Ordering::SeqCst);
+            let idx = self.index;
+            self.index += 1;
+            let item = std::mem::replace(&mut self.chunks[idx], Ok(Bytes::new()));
+            Poll::Ready(Some(item))
+        }
+    }
 
     #[test]
     fn archive_user_prefers_display_name_and_lowercases_email() {
@@ -350,5 +426,119 @@ mod tests {
         assert_eq!(idx.source_type, "slack");
         assert_eq!(idx.channels.len(), 1);
         assert_eq!(idx.channels[0].name, "engineering");
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_stops_immediately_when_limit_exceeded() {
+        let polled = Arc::new(AtomicUsize::new(0));
+        let stream = CountingChunkStream {
+            chunks: vec![
+                Ok(Bytes::from_static(b"1234")),
+                Ok(Bytes::from_static(b"56789")),
+                Ok(Bytes::from_static(b"never-read")),
+            ],
+            index: 0,
+            polled: Arc::clone(&polled),
+        };
+
+        let err = collect_bounded_stream(stream, "imports/c1/index.json", 8)
+            .await
+            .expect_err("stream exceeding max_bytes must fail");
+
+        assert!(
+            matches!(
+                err,
+                ArchiveError::TooLarge {
+                    ref key,
+                    size: 9,
+                    max: 8,
+                } if key == "imports/c1/index.json"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            polled.load(Ordering::SeqCst),
+            2,
+            "stream must stop after the overflowing chunk without polling subsequent chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_accepts_payload_at_exact_limit() {
+        let polled = Arc::new(AtomicUsize::new(0));
+        let stream = CountingChunkStream {
+            chunks: vec![
+                Ok(Bytes::from_static(b"1234")),
+                Ok(Bytes::from_static(b"5678")),
+            ],
+            index: 0,
+            polled: Arc::clone(&polled),
+        };
+
+        let bytes = collect_bounded_stream(stream, "imports/c1/index.json", 8)
+            .await
+            .expect("payload equal to max_bytes should succeed");
+        assert_eq!(bytes, b"12345678");
+        assert_eq!(polled.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn community_archives_have_disjoint_prefixes_and_reject_escape() {
+        let c1 = CommunityId::from_uuid(Uuid::new_v4());
+        let c2 = CommunityId::from_uuid(Uuid::new_v4());
+
+        // With non-empty prefix (trimmed of leading/trailing slashes).
+        let cfg = ChannelImportConfig::for_test("archive-bucket", "/imports/");
+        let a1 = S3ImportArchive::for_community(&cfg, c1).unwrap();
+        let a2 = S3ImportArchive::for_community(&cfg, c2).unwrap();
+
+        let k1_index = a1.object_key("index.json").unwrap();
+        let k2_index = a2.object_key("index.json").unwrap();
+        assert_eq!(k1_index, format!("imports/{c1}/index.json"));
+        assert_eq!(k2_index, format!("imports/{c2}/index.json"));
+        assert_ne!(k1_index, k2_index);
+
+        let k1_chan = a1.object_key("channels/general.json.gz").unwrap();
+        let k2_chan = a2.object_key("channels/general.json.gz").unwrap();
+        assert!(k1_chan.starts_with(&format!("imports/{c1}/")));
+        assert!(k2_chan.starts_with(&format!("imports/{c2}/")));
+        assert!(!k1_chan.starts_with(&format!("imports/{c2}/")));
+        assert!(!k2_chan.starts_with(&format!("imports/{c1}/")));
+
+        // With empty prefix.
+        let empty_cfg = ChannelImportConfig::for_test("archive-bucket", "");
+        let a1_empty = S3ImportArchive::for_community(&empty_cfg, c1).unwrap();
+        let a2_empty = S3ImportArchive::for_community(&empty_cfg, c2).unwrap();
+        assert_eq!(
+            a1_empty.object_key("users.json").unwrap(),
+            format!("{c1}/users.json")
+        );
+        assert_eq!(
+            a2_empty.object_key("users.json").unwrap(),
+            format!("{c2}/users.json")
+        );
+
+        // Path-escape attempts cannot reach outside {community_id}/ (including sibling communities).
+        let escape_attempts = [
+            format!("../{c2}/index.json"),
+            format!("channels/../../{c2}/channels/general.json.gz"),
+            format!("/{c2}/index.json"),
+            "/index.json".to_string(),
+            "channels/../secret.json".to_string(),
+            "channels\\..\\secret.json".to_string(),
+            "./index.json".to_string(),
+            "channels//general.json.gz".to_string(),
+            "".to_string(),
+        ];
+        for bad in &escape_attempts {
+            assert!(
+                matches!(a1.object_key(bad), Err(ArchiveError::Config(_))),
+                "expected traversal/invalid key {bad:?} to be rejected"
+            );
+            assert!(
+                matches!(a1_empty.object_key(bad), Err(ArchiveError::Config(_))),
+                "expected traversal/invalid key {bad:?} to be rejected with empty prefix"
+            );
+        }
     }
 }

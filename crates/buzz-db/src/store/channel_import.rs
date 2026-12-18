@@ -20,16 +20,31 @@ use crate::event::{extract_d_tag, extract_not_before, ThreadMetadataParams};
 use crate::{CommunityTx, Db, DbError, Result, Scope, WriteScope};
 
 /// Minimum seconds a running import job must be visible before writing rows
-/// older than [`crate::replica_fence::CREATED_AT_FLOOR_SECS`]. Exceeds
-/// [`crate::replica_fence::FENCE_STALENESS`] (30 s) plus proof retention and
-/// clock margin so every reader snapshot that can prove a valid fence entry
-/// observes the running job and routes that channel to the writer.
+/// older than [`crate::replica_fence::CREATED_AT_FLOOR_SECS`]. Strictly
+/// exceeds [`crate::replica_fence::MAX_ACCEPTED_PROOF_AGE`] (60 s) so every
+/// reader snapshot capable of proving a valid fence entry observes the running
+/// job and routes that channel to the writer.
 pub const IMPORT_WARMUP_SECS: i64 = 75;
+
+const _: () = assert!(
+    IMPORT_WARMUP_SECS as u64 > crate::runtime::replica_fence::MAX_ACCEPTED_PROOF_AGE.as_secs(),
+    "IMPORT_WARMUP_SECS must strictly exceed MAX_ACCEPTED_PROOF_AGE"
+);
 
 /// Seconds a target channel remains writer-pinned after an import job finishes
 /// (completed or failed after partial batches) so replicas finish replaying
 /// the final committed rows before resuming covered reads.
 pub const IMPORT_POST_COMMIT_PIN_SECS: i64 = 75;
+
+/// Lease duration in seconds granted to a worker claiming or renewing a
+/// running channel import job. If a worker crashes without renewing, another
+/// worker may reclaim the job once `lease_expires_at` elapses.
+pub const IMPORT_LEASE_SECS: i64 = 180;
+
+const _: () = assert!(
+    IMPORT_LEASE_SECS > IMPORT_WARMUP_SECS,
+    "IMPORT_LEASE_SECS must exceed IMPORT_WARMUP_SECS"
+);
 
 /// Maximum events accepted in a single historical import batch transaction.
 pub const MAX_IMPORT_BATCH_SIZE: usize = 500;
@@ -153,6 +168,10 @@ pub struct ChannelImportJob {
     pub requester_pubkey: Vec<u8>,
     /// Current lifecycle state.
     pub status: ChannelImportStatus,
+    /// Lease token held by the worker currently running this job, if any.
+    pub lease_token: Option<Uuid>,
+    /// Timestamp when the active worker lease expires and another worker may reclaim the job.
+    pub lease_expires_at: Option<DateTime<Utc>>,
     /// Earliest DB timestamp at which backdated writes are permitted.
     pub warm_until: Option<DateTime<Utc>>,
     /// Timestamp until which covered replica reads for `target_channel_id` stay on the writer.
@@ -239,6 +258,8 @@ fn row_to_job(row: &sqlx::postgres::PgRow) -> Result<ChannelImportJob> {
         cutoff_before_ts: row.try_get("cutoff_before_ts")?,
         requester_pubkey: row.try_get("requester_pubkey")?,
         status: ChannelImportStatus::parse(&status)?,
+        lease_token: row.try_get("lease_token")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
         warm_until: row.try_get("warm_until")?,
         writer_pinned_until: row.try_get("writer_pinned_until")?,
         total_messages: row.try_get("total_messages")?,
@@ -303,6 +324,7 @@ pub(crate) async fn is_channel_writer_pinned_on(
 pub(crate) async fn insert_imported_events_batch_tx(
     tx: &mut CommunityTx,
     job_id: Uuid,
+    lease_token: Uuid,
     channel_id: Uuid,
     items: &[ImportedEventItem],
 ) -> Result<usize> {
@@ -318,8 +340,13 @@ pub(crate) async fn insert_imported_events_batch_tx(
     }
 
     let community_id = tx.community();
-    crate::replica_fence::guard_event_created_at_floor_for_channel_import(tx, channel_id, job_id)
-        .await?;
+    crate::replica_fence::guard_event_created_at_floor_for_channel_import(
+        tx,
+        channel_id,
+        job_id,
+        lease_token,
+    )
+    .await?;
     crate::store::reference_check::require_channel(tx.conn(), community_id, channel_id).await?;
 
     let mut inserted_count = 0usize;
@@ -553,7 +580,8 @@ impl Db {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
                        target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                       requester_pubkey, status, warm_until, writer_pinned_until, \
+                       requester_pubkey, status, lease_token, lease_expires_at, \
+                       warm_until, writer_pinned_until, \
                        total_messages, imported_messages, imported_threads, error_message, \
                        created_at, started_at, completed_at",
         )
@@ -586,7 +614,8 @@ impl Db {
         let row = sqlx::query(
             "SELECT community_id, id, source_type, source_channel_id, source_channel_name, \
                     target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                    requester_pubkey, status, warm_until, writer_pinned_until, \
+                    requester_pubkey, status, lease_token, lease_expires_at, \
+                    warm_until, writer_pinned_until, \
                     total_messages, imported_messages, imported_threads, error_message, \
                     created_at, started_at, completed_at \
              FROM channel_import_jobs WHERE community_id = $1 AND id = $2",
@@ -604,7 +633,8 @@ impl Db {
         let rows = sqlx::query(
             "SELECT community_id, id, source_type, source_channel_id, source_channel_name, \
                     target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                    requester_pubkey, status, warm_until, writer_pinned_until, \
+                    requester_pubkey, status, lease_token, lease_expires_at, \
+                    warm_until, writer_pinned_until, \
                     total_messages, imported_messages, imported_threads, error_message, \
                     created_at, started_at, completed_at \
              FROM channel_import_jobs WHERE community_id = $1 \
@@ -616,185 +646,310 @@ impl Db {
         rows.iter().map(row_to_job).collect()
     }
 
-    /// Claim the oldest queued channel import job across active communities.
+    /// Claim the oldest queued or lease-expired running channel import job
+    /// across active communities.
     ///
-    /// Transitions the job to `running`, stamps `started_at = clock_timestamp()`,
-    /// and sets `warm_until = clock_timestamp() + IMPORT_WARMUP_SECS` inside a
-    /// community-admitted transaction.
+    /// Transitions the job to `running`, preserves `started_at` on lease
+    /// recovery, mints a fresh `lease_token` valid for [`IMPORT_LEASE_SECS`],
+    /// and sets `warm_until` for jobs that already have a `target_channel_id`
+    /// inside a community-admitted transaction.
     pub async fn claim_next_channel_import_job(&self) -> Result<Option<ChannelImportJob>> {
-        // scope-lint: fleet: background worker claims the oldest queued import job across active communities
-        let candidate: Option<(Uuid, Uuid)> = sqlx::query_as(
+        // scope-lint: fleet: background worker claims the oldest queued or lease-expired import job across active communities
+        let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT j.community_id, j.id \
              FROM channel_import_jobs j \
              JOIN communities c ON c.id = j.community_id \
-             WHERE j.status = 'queued' \
+             WHERE (j.status = 'queued' \
+                    OR (j.status = 'running' \
+                        AND (j.lease_expires_at IS NULL \
+                             OR j.lease_expires_at <= clock_timestamp()))) \
                AND c.deletion_state = 'active' \
                AND c.deleted_at IS NULL \
              ORDER BY j.created_at ASC, j.id ASC \
-             LIMIT 1",
+             LIMIT 8 \
+             FOR UPDATE OF j SKIP LOCKED",
         )
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
-        let Some((community_uuid, job_id)) = candidate else {
-            return Ok(None);
-        };
-        let community_id = CommunityId::from_uuid(community_uuid);
+        for (community_uuid, job_id) in candidates {
+            let community_id = CommunityId::from_uuid(community_uuid);
+            let lease_token = Uuid::new_v4();
+            let mut tx = self
+                .begin_event_write_transaction(WriteScope::Community(community_id))
+                .await?;
+
+            let row = sqlx::query(
+                "WITH claimed AS ( \
+                     SELECT community_id, id \
+                     FROM channel_import_jobs \
+                     WHERE community_id = $1 \
+                       AND id = $2 \
+                       AND (status = 'queued' \
+                            OR (status = 'running' \
+                                AND (lease_expires_at IS NULL \
+                                     OR lease_expires_at <= clock_timestamp()))) \
+                     FOR UPDATE SKIP LOCKED \
+                 ) \
+                 UPDATE channel_import_jobs j \
+                 SET status = 'running', \
+                     started_at = COALESCE(j.started_at, clock_timestamp()), \
+                     lease_token = $3, \
+                     lease_expires_at = clock_timestamp() + make_interval(secs => $4::double precision), \
+                     warm_until = CASE \
+                         WHEN j.target_channel_id IS NOT NULL THEN \
+                             COALESCE( \
+                                 j.warm_until, \
+                                 clock_timestamp() + make_interval(secs => $5::double precision) \
+                             ) \
+                         ELSE j.warm_until \
+                     END \
+                 FROM claimed \
+                 WHERE j.community_id = $1 \
+                   AND j.id = claimed.id \
+                 RETURNING j.community_id, j.id, j.source_type, j.source_channel_id, \
+                           j.source_channel_name, j.target_mode, j.target_channel_id, \
+                           j.target_channel_name, j.cutoff_before_ts, j.requester_pubkey, \
+                           j.status, j.lease_token, j.lease_expires_at, j.warm_until, \
+                           j.writer_pinned_until, j.total_messages, j.imported_messages, \
+                           j.imported_threads, j.error_message, j.created_at, j.started_at, \
+                           j.completed_at",
+            )
+            .bind(community_id.as_uuid())
+            .bind(job_id)
+            .bind(lease_token)
+            .bind(IMPORT_LEASE_SECS as f64)
+            .bind(IMPORT_WARMUP_SECS as f64)
+            .fetch_optional(tx.conn())
+            .await?;
+
+            if let Some(row) = row {
+                let job = row_to_job(&row)?;
+                tx.commit().await?;
+                return Ok(Some(job));
+            }
+            tx.rollback().await?;
+        }
+        Ok(None)
+    }
+
+    /// Extend the active worker lease on a running channel import job.
+    ///
+    /// Returns `true` if `lease_token` still owns the running job and the
+    /// lease was renewed, or `false` if ownership was lost.
+    pub async fn renew_channel_import_lease(
+        &self,
+        scope: Scope,
+        job_id: Uuid,
+        lease_token: Uuid,
+    ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Community(community_id))
             .await?;
-
-        let row = sqlx::query(
+        let result = sqlx::query(
             "UPDATE channel_import_jobs \
-             SET status = 'running', \
-                 started_at = clock_timestamp(), \
-                 warm_until = clock_timestamp() + make_interval(secs => $3::double precision) \
+             SET lease_expires_at = clock_timestamp() + make_interval(secs => $4::double precision) \
              WHERE community_id = $1 \
                AND id = $2 \
-               AND status = 'queued' \
-             RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
-                       target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
-                       requester_pubkey, status, warm_until, writer_pinned_until, \
-                       total_messages, imported_messages, imported_threads, error_message, \
-                       created_at, started_at, completed_at",
+               AND status = 'running' \
+               AND lease_token = $3",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
-        .bind(IMPORT_WARMUP_SECS as f64)
-        .fetch_optional(tx.conn())
+        .bind(lease_token)
+        .bind(IMPORT_LEASE_SECS as f64)
+        .execute(tx.conn())
         .await?;
-        let job = row.as_ref().map(row_to_job).transpose()?;
         tx.commit().await?;
-        Ok(job)
+        Ok(result.rows_affected() > 0)
     }
 
-    /// Record the newly created target channel ID on a running `new`-mode job
-    /// and restart `warm_until` so replicas observe the channel pin before writes.
+    /// Record the newly created target channel ID on a running `new`-mode job,
+    /// refresh the worker lease, and establish `warm_until` so replicas
+    /// observe the channel pin before backdated writes.
+    ///
+    /// Returns [`DbError::ChannelImportLeaseLost`] if `lease_token` no longer
+    /// owns the running job.
     pub async fn set_channel_import_target_channel(
         &self,
         scope: Scope,
         job_id: Uuid,
+        lease_token: Uuid,
         channel_id: Uuid,
-    ) -> Result<()> {
+    ) -> Result<ChannelImportJob> {
         let community_id = scope.community_key()?;
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
             .await?;
         crate::store::reference_check::require_channel(tx.conn(), community_id, channel_id).await?;
-        sqlx::query(
+        let row = sqlx::query(
             "UPDATE channel_import_jobs \
-             SET target_channel_id = $3, \
-                 warm_until = clock_timestamp() + make_interval(secs => $4::double precision) \
-             WHERE community_id = $1 AND id = $2 AND status = 'running'",
+             SET target_channel_id = $4, \
+                 lease_expires_at = clock_timestamp() + make_interval(secs => $5::double precision), \
+                 warm_until = CASE \
+                     WHEN target_channel_id IS DISTINCT FROM $4 THEN \
+                         clock_timestamp() + make_interval(secs => $6::double precision) \
+                     ELSE \
+                         COALESCE( \
+                             warm_until, \
+                             clock_timestamp() + make_interval(secs => $6::double precision) \
+                         ) \
+                 END \
+             WHERE community_id = $1 \
+               AND id = $2 \
+               AND status = 'running' \
+               AND lease_token = $3 \
+             RETURNING community_id, id, source_type, source_channel_id, source_channel_name, \
+                       target_mode, target_channel_id, target_channel_name, cutoff_before_ts, \
+                       requester_pubkey, status, lease_token, lease_expires_at, \
+                       warm_until, writer_pinned_until, \
+                       total_messages, imported_messages, imported_threads, error_message, \
+                       created_at, started_at, completed_at",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
+        .bind(lease_token)
         .bind(channel_id)
+        .bind(IMPORT_LEASE_SECS as f64)
         .bind(IMPORT_WARMUP_SECS as f64)
-        .execute(tx.conn())
+        .fetch_optional(tx.conn())
         .await?;
+        let Some(row) = row else {
+            return Err(DbError::ChannelImportLeaseLost);
+        };
+        let job = row_to_job(&row)?;
         tx.commit().await?;
-        Ok(())
+        Ok(job)
     }
 
-    /// Update progress counters on a running channel import job.
+    /// Update progress counters and refresh the active lease on a running
+    /// channel import job. Returns `false` if `lease_token` no longer owns
+    /// the job.
     pub async fn update_channel_import_progress(
         &self,
         scope: Scope,
         job_id: Uuid,
+        lease_token: Uuid,
         imported_messages: i32,
         imported_threads: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let community_id = scope.community_key()?;
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Community(community_id))
             .await?;
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE channel_import_jobs \
-             SET imported_messages = $3, imported_threads = $4 \
-             WHERE community_id = $1 AND id = $2 AND status = 'running'",
+             SET imported_messages = $4, \
+                 imported_threads = $5, \
+                 lease_expires_at = clock_timestamp() + make_interval(secs => $6::double precision) \
+             WHERE community_id = $1 \
+               AND id = $2 \
+               AND status = 'running' \
+               AND lease_token = $3",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
+        .bind(lease_token)
         .bind(imported_messages.max(0))
         .bind(imported_threads.max(0))
+        .bind(IMPORT_LEASE_SECS as f64)
         .execute(tx.conn())
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
-    /// Mark a running channel import job as completed while keeping the target
-    /// channel writer-pinned for [`IMPORT_POST_COMMIT_PIN_SECS`] so replicas
-    /// replay the final committed rows before serving covered reads.
+    /// Mark a running channel import job as completed, clearing its lease
+    /// while keeping the target channel writer-pinned for
+    /// [`IMPORT_POST_COMMIT_PIN_SECS`] so replicas replay the final committed
+    /// rows before serving covered reads. Returns `false` if `lease_token` no
+    /// longer owns the job.
     pub async fn complete_channel_import_job(
         &self,
         scope: Scope,
         job_id: Uuid,
+        lease_token: Uuid,
         imported_messages: i32,
         imported_threads: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let community_id = scope.community_key()?;
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Community(community_id))
             .await?;
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE channel_import_jobs \
              SET status = 'completed', \
-                 imported_messages = $3, \
-                 imported_threads = $4, \
+                 lease_token = NULL, \
+                 lease_expires_at = NULL, \
+                 imported_messages = $4, \
+                 imported_threads = $5, \
                  completed_at = clock_timestamp(), \
-                 writer_pinned_until = clock_timestamp() + make_interval(secs => $5::double precision) \
-             WHERE community_id = $1 AND id = $2 AND status = 'running'",
+                 writer_pinned_until = clock_timestamp() + make_interval(secs => $6::double precision) \
+             WHERE community_id = $1 \
+               AND id = $2 \
+               AND status = 'running' \
+               AND lease_token = $3",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
+        .bind(lease_token)
         .bind(imported_messages.max(0))
         .bind(imported_threads.max(0))
         .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
         .execute(tx.conn())
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
-    /// Mark a running channel import job as failed while retaining the
-    /// post-commit writer pin in case earlier batches already committed.
+    /// Mark a running channel import job as failed, clearing its lease while
+    /// retaining the post-commit writer pin in case earlier batches already
+    /// committed. Returns `false` if `lease_token` no longer owns the job.
     pub async fn fail_channel_import_job(
         &self,
         scope: Scope,
         job_id: Uuid,
+        lease_token: Uuid,
         error_message: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let community_id = scope.community_key()?;
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Community(community_id))
             .await?;
         let truncated: String = error_message.chars().take(1024).collect();
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE channel_import_jobs \
              SET status = 'failed', \
-                 error_message = $3, \
+                 lease_token = NULL, \
+                 lease_expires_at = NULL, \
+                 error_message = $4, \
                  completed_at = clock_timestamp(), \
-                 writer_pinned_until = clock_timestamp() + make_interval(secs => $4::double precision) \
-             WHERE community_id = $1 AND id = $2 AND status IN ('queued', 'running')",
+                 writer_pinned_until = clock_timestamp() + make_interval(secs => $5::double precision) \
+             WHERE community_id = $1 \
+               AND id = $2 \
+               AND status = 'running' \
+               AND lease_token = $3",
         )
         .bind(community_id.as_uuid())
         .bind(job_id)
+        .bind(lease_token)
         .bind(&truncated)
         .bind(IMPORT_POST_COMMIT_PIN_SECS as f64)
         .execute(tx.conn())
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Insert one bounded batch of historical imported events for an active,
-    /// warmed channel import job inside a single admitted transaction.
+    /// warmed channel import job inside a single admitted transaction fenced
+    /// on `lease_token`.
     pub async fn insert_imported_events_batch(
         &self,
         scope: Scope,
         job_id: Uuid,
+        lease_token: Uuid,
         channel_id: Uuid,
         items: &[ImportedEventItem],
     ) -> Result<usize> {
@@ -802,7 +957,9 @@ impl Db {
         let mut tx = self
             .begin_event_write_transaction(WriteScope::Channel(community_id, channel_id))
             .await?;
-        let inserted = insert_imported_events_batch_tx(&mut tx, job_id, channel_id, items).await?;
+        let inserted =
+            insert_imported_events_batch_tx(&mut tx, job_id, lease_token, channel_id, items)
+                .await?;
         tx.commit().await?;
         Ok(inserted)
     }
@@ -861,15 +1018,20 @@ mod tests {
     }
 
     #[test]
-    fn warmup_and_pin_exceed_fence_staleness() {
+    fn warmup_and_pin_exceed_accepted_proof_age() {
         let staleness_secs = crate::replica_fence::FENCE_STALENESS.as_secs() as i64;
+        let max_proof_age_secs = crate::replica_fence::MAX_ACCEPTED_PROOF_AGE.as_secs() as i64;
         assert!(
-            IMPORT_WARMUP_SECS > staleness_secs,
-            "warmup ({IMPORT_WARMUP_SECS}s) must exceed replica fence staleness ({staleness_secs}s)"
+            max_proof_age_secs > staleness_secs,
+            "max accepted proof age ({max_proof_age_secs}s) must exceed replica fence staleness ({staleness_secs}s)"
         );
         assert!(
-            IMPORT_POST_COMMIT_PIN_SECS > staleness_secs,
-            "post-commit pin ({IMPORT_POST_COMMIT_PIN_SECS}s) must exceed replica fence staleness ({staleness_secs}s)"
+            IMPORT_WARMUP_SECS > max_proof_age_secs,
+            "warmup ({IMPORT_WARMUP_SECS}s) must exceed max accepted proof age ({max_proof_age_secs}s)"
+        );
+        assert!(
+            IMPORT_POST_COMMIT_PIN_SECS > max_proof_age_secs,
+            "post-commit pin ({IMPORT_POST_COMMIT_PIN_SECS}s) must exceed max accepted proof age ({max_proof_age_secs}s)"
         );
     }
 }

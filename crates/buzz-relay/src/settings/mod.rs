@@ -1147,7 +1147,7 @@ pub static CHANNEL_IMPORT_S3_PREFIX: Startup<Option<Text>> = startup(
     "BUZZ_CHANNEL_IMPORT_S3_PREFIX",
     CHANNEL_IMPORT,
     Parse::Lenient(None, nonblank),
-    "Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET.",
+    "Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET; each community's archive lives under {prefix}/{community_id}/.",
 );
 pub static CHANNEL_IMPORT_S3_ENDPOINT: Startup<Option<Text>> = startup(
     "BUZZ_CHANNEL_IMPORT_S3_ENDPOINT",
