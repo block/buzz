@@ -1096,7 +1096,10 @@ async fn totals(
 /// member demoted to `writer` can no longer read the conversation, so it is
 /// reported as left; promotion back bumps `sync_modified_at` and lists it again.
 /// The person's conversations that stopped being DMs since `since`: their
-/// kind:9002 conversion (`["channel_type", "stream"]`) arrived after it. A
+/// kind:9002 conversion (`["channel_type", "stream"]`) arrived after it, by
+/// the relay's `received_at`, not the signer's `created_at`: a converter's
+/// clock may lag by as much as ingest allows. The `created_at` bound
+/// ([`fill::LATE_ARRIVAL`], ingest's drift limit) only prunes partitions. A
 /// conversion also moves the channel's `updated_at`, so only the person's
 /// channels edited since then look for one.
 async fn converted_since(
@@ -1105,7 +1108,8 @@ async fn converted_since(
     actor: &[u8; 32],
     since: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
-    let converted = sqlx::query_scalar(
+    // scope-lint: manual: cm on community_id = $1, c joins on it, e binds community_id = $1; late is a constant interval
+    let converted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
@@ -1114,10 +1118,13 @@ async fn converted_since(
                 AND c.updated_at >= $3
                 AND EXISTS (SELECT 1 FROM events e
                     WHERE e.community_id = $1 AND e.channel_id = c.id
-                        AND e.created_at >= $3 AND e.kind = $4
+                        AND e.received_at >= $3
+                        AND e.created_at >= $3::timestamptz - {late}
+                        AND e.kind = $4
                         AND e.tags @> '[["channel_type", "stream"]]'::jsonb)
             ORDER BY c.id LIMIT $5"#,
-    )
+        late = fill::LATE_ARRIVAL,
+    )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
     .bind(since)

@@ -496,3 +496,54 @@ async fn a_second_conversion_at_once_is_refused() {
     assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
     assert_eq!(role_of(&state, &tenant, dm, &won).await, "owner");
 }
+
+/// A converter whose clock lags signs a conversion with an old `created_at`
+/// (ingest accepts up to 15 minutes either way). A member's activity list read
+/// since just before it still reports the DM row removed and the channel row:
+/// the read goes by when the relay received it.
+/// Mutation: filter `converted_since` on `e.created_at >= since` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_conversion_with_a_lagging_clock_still_reaches_activity() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-skew").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let marker = activity(&state, &tenant, &c, None)
+        .await
+        .marker
+        .expect("marker");
+
+    let lagging = nostr::Timestamp::from(nostr::Timestamp::now().as_secs() - 600);
+    let tags: Vec<Tag> = conversion_tags(dm, "Lagging clock")
+        .into_iter()
+        .map(|tag| Tag::parse(tag).expect("tag"))
+        .collect();
+    let conversion = EventBuilder::new(Kind::Custom(9002), "")
+        .tags(tags)
+        .custom_created_at(lagging)
+        .sign_with_keys(&a)
+        .expect("sign");
+    let result = send(&state, &tenant, &a, conversion)
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+
+    let page = activity(&state, &tenant, &c, Some(marker)).await;
+    assert!(!page.reset, "a conversion is reported, not a reset");
+    assert!(
+        page.removed.contains(&Removed {
+            kind: RowKind::Dm,
+            id: dm.to_string()
+        }),
+        "{:?}",
+        page.removed
+    );
+    assert!(
+        page.rows
+            .iter()
+            .any(|row| row.kind == RowKind::Channel && row.id == dm.to_string()),
+        "{:?}",
+        page.rows
+    );
+}
