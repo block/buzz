@@ -2035,6 +2035,38 @@ pub(crate) async fn get_event_by_id_and_created_at_with_operation(
     }
 }
 
+/// Whether `event`'s stored key (community, signed timestamp, id) is taken,
+/// deleted rows included: a row a soft delete left still conflicts on insert,
+/// so its event was stored and delivered.
+async fn event_key_stored(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    event: &Event,
+) -> Result<bool> {
+    let seconds = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
+    let created_at =
+        DateTime::<Utc>::from_timestamp(seconds, 0).ok_or(DbError::InvalidTimestamp(seconds))?;
+    // Plan with the signed timestamp so Postgres prunes partitions first.
+    let row = sqlx::query(
+        "SELECT 1 FROM events WHERE community_id = $1 AND id = $2 AND created_at = $3 LIMIT 1",
+    )
+    .persistent(false)
+    .bind(community_id.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .bind(created_at)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// [`event_key_stored`] inside `tx`, which decides it under the same
+/// snapshot and locks as the rest of the transaction.
+pub async fn event_key_stored_in_transaction(tx: &mut CommunityTx, event: &Event) -> Result<bool> {
+    let community = tx.community();
+    event_key_stored(tx.conn(), community, event).await
+}
+
 pub(crate) async fn live_event_exists(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
@@ -3407,6 +3439,23 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await
+    }
+
+    /// Checks the writer for `event`'s stored key (community, signed
+    /// timestamp, id), soft-deleted rows included: such a row still
+    /// conflicts on insert, so the event was stored.
+    #[datastore_span(name = "event_key_stored_for_event_write", system = "postgresql")]
+    pub async fn event_key_stored_for_event_write(
+        &self,
+        community_id: CommunityId,
+        event: &Event,
+    ) -> Result<bool> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        event_key_stored(&mut conn, community_id, event).await
     }
 
     /// Checks the writer for a live event by its signed ID and timestamp.
