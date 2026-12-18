@@ -453,6 +453,7 @@ async fn migration_write_limit_controls_http_and_ws_across_relay_instances() {
     assert_eq!(paused[3], "rate-limited: quota exceeded; retry in 5s");
 
     let demote_owner = EventBuilder::new(Kind::Custom(KIND_NIP29_PUT_USER as u16), "")
+        .allow_self_tagging()
         .tags([
             Tag::parse(["h", &channel_b.to_string()]).unwrap(),
             Tag::parse(["p", &owner_b.public_key().to_hex(), "member"]).unwrap(),
