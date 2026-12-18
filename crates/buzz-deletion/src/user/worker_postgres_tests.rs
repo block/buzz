@@ -210,7 +210,7 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
     assert_eq!(paused.stage_history[1].stage, "wait_for_draining");
     assert_eq!(paused.stage_history[1].status, "pending");
     let gate = serde_json::to_value(&paused.stage_history[0]).unwrap();
-    for completed_handlers in 2..=11 {
+    for completed_handlers in 2..=12 {
         run(store, id, "worker-b", &one, &CancellationToken::new())
             .await
             .unwrap();
@@ -224,7 +224,7 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
                 .count(),
             completed_handlers
         );
-        if completed_handlers < 11 {
+        if completed_handlers < 12 {
             assert_eq!(after.stage_history.len(), completed_handlers + 1);
             let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
             assert_eq!(current.status, "pending");
@@ -238,7 +238,7 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
                 current.stage
             );
         } else {
-            assert_eq!(after.stage_history.len(), 11);
+            assert_eq!(after.stage_history.len(), 12);
             assert!(!after.stage_history.iter().any(|s| s.is_current));
         }
     }
@@ -523,4 +523,170 @@ async fn no_provider_records_both_skips_and_completes_local_deletion() {
     }
     crate::user::delete_account::assert_saved_warning(&saved.stage_history);
     assert_eq!(f.uploader_count().await, 0);
+}
+
+/// Seed the target's global rows: a moderator role, a listener registration
+/// and feedback with no community. A second operator keeps the roster nonempty.
+async fn seed_global_rows(pool: &sqlx::PgPool, target: &str) -> String {
+    let keeper = nostr::Keys::generate().public_key().to_hex();
+    sqlx::query("INSERT INTO relay_operators(pubkey, role, added_by) VALUES (decode($1, 'hex'), 'operator', decode($1, 'hex')), (decode($2, 'hex'), 'moderator', decode($1, 'hex'))")
+        .bind(&keeper).bind(target).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO operator_listener_pubkeys(listener_pubkey, target_pubkey) VALUES (decode($1, 'hex'), decode($2, 'hex'))")
+        .bind(&keeper).bind(target).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO product_feedback(community_id, event_id, submitter_pubkey, body, event_created_at) VALUES (NULL, decode($1, 'hex'), decode($2, 'hex'), 'feedback', now())")
+        .bind("cd".repeat(32)).bind(target).execute(pool).await.unwrap();
+    keeper
+}
+
+async fn global_row_counts(pool: &sqlx::PgPool, target: &str) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM relay_operators WHERE pubkey = decode($1, 'hex')),
+                (SELECT count(*) FROM operator_listener_pubkeys WHERE target_pubkey = decode($1, 'hex')),
+                (SELECT count(*) FROM product_feedback WHERE submitter_pubkey = decode($1, 'hex'))",
+    )
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn stage_names(history: &[buzz_db::entity_deletion::EntityStage]) -> Vec<&str> {
+    history.iter().map(|row| row.stage.as_str()).collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn version_four_plan_purges_global_rows_before_account_deletion() {
+    let f = media_fixture::approved_fixture(&["member"]).await;
+    let target = f.store.get(f.id).await.unwrap().target;
+    sqlx::query("DELETE FROM relay_members WHERE pubkey = $1")
+        .bind(&target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let keeper = seed_global_rows(&f.pool, &target).await;
+    let options = f.options();
+    assert_eq!(
+        run(
+            &f.store,
+            f.id,
+            "worker",
+            &options,
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let done = f.store.inspect(f.id).await.unwrap();
+    assert_eq!(done.request.status, "completed");
+    let names = stage_names(&done.stage_history);
+    let global = names
+        .iter()
+        .position(|name| *name == "purge_global")
+        .unwrap();
+    assert_eq!(names[global + 1], "delete_account", "{names:?}");
+    let last = &done.stage_history.last().unwrap().metadata_json["result"];
+    assert_eq!(last["summary"]["global_cleanup_not_in_plan"], false);
+    assert_eq!(global_row_counts(&f.pool, &target).await, (0, 0, 0));
+    let keeper_role: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM relay_operators WHERE pubkey = decode($1, 'hex')")
+            .bind(&keeper)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(keeper_role, 1);
+    // The audit row links the revocation to this request, written with the delete.
+    let audit: (Vec<u8>, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT actor_pubkey, op, deletion_request_id FROM relay_operator_audit WHERE target_pubkey = decode($1, 'hex')",
+    )
+    .bind(&target)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        (
+            hex::decode(options.relay_pubkey.as_deref().unwrap()).unwrap(),
+            "revoke".into(),
+            Some(f.id)
+        )
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn zero_community_version_four_plan_still_runs_global_cleanup() {
+    let f = media_fixture::approved_fixture(&[]).await;
+    let target = f.store.get(f.id).await.unwrap().target;
+    seed_global_rows(&f.pool, &target).await;
+    assert_eq!(
+        run(
+            &f.store,
+            f.id,
+            "worker",
+            &f.options(),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let done = f.store.inspect(f.id).await.unwrap();
+    assert_eq!(
+        stage_names(&done.stage_history),
+        [
+            "gate_user",
+            "wait_for_draining",
+            "purge_media",
+            "purge_global",
+            "delete_account",
+            "wait_for_completion"
+        ]
+    );
+    assert_eq!(global_row_counts(&f.pool, &target).await, (0, 0, 0));
+}
+
+/// A plan saved before version 4 completes on its approved path and leaves the
+/// global rows for the standalone command.
+async fn assert_earlier_plan_skips_global_cleanup(version: u64) {
+    let f = media_fixture::approved_fixture_at_version(&["member"], Some(version)).await;
+    let target = f.store.get(f.id).await.unwrap().target;
+    sqlx::query("DELETE FROM relay_members WHERE pubkey = $1")
+        .bind(&target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    seed_global_rows(&f.pool, &target).await;
+    assert_eq!(
+        run(
+            &f.store,
+            f.id,
+            "worker",
+            &f.options(),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    let done = f.store.inspect(f.id).await.unwrap();
+    assert_eq!(done.request.status, "completed");
+    let names = stage_names(&done.stage_history);
+    assert!(!names.contains(&"purge_global"), "{names:?}");
+    let last = &done.stage_history.last().unwrap().metadata_json["result"];
+    assert_eq!(last["summary"]["global_cleanup_not_in_plan"], true);
+    assert_eq!(global_row_counts(&f.pool, &target).await, (1, 1, 1));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn version_two_plan_keeps_its_approved_path_without_global_cleanup() {
+    assert_earlier_plan_skips_global_cleanup(2).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn version_three_plan_keeps_its_approved_path_without_global_cleanup() {
+    assert_earlier_plan_skips_global_cleanup(3).await;
 }

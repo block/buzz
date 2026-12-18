@@ -46,20 +46,20 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     let before = snapshot(&f.pool, &tables).await;
     let mut options = GlobalAccountBatchOptions {
         pubkey: TARGET.into(),
-        actor: ACTOR.into(),
+        actor: Some(ACTOR.into()),
         batch_size: 1,
         max_items: 100,
     };
     let store = f.store();
     let preview = store
-        .run_global_account_batches(&options, ExecutionMode::ReadOnly, &mut Vec::new())
+        .run_global_account_batches(&options, ExecutionMode::ReadOnly, &mut Vec::new(), None)
         .await
         .unwrap();
     assert_eq!(preview.items, 6); // role, both listener directions, feedback in both communities and NULL
     assert_eq!(snapshot(&f.pool, &tables).await, before);
     options.max_items = 1;
     let first = store
-        .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new())
+        .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
         .await
         .unwrap();
     assert_eq!(first.items, 1);
@@ -81,7 +81,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     options.max_items = 100;
     assert_eq!(
         store
-            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new())
+            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
             .await
             .unwrap()
             .items,
@@ -111,7 +111,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     }
     assert_eq!(
         store
-            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new())
+            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
             .await
             .unwrap()
             .items,
@@ -141,12 +141,13 @@ async fn global_last_operator_rolls_back_before_other_cleanup() {
         .run_global_account_batches(
             &GlobalAccountBatchOptions {
                 pubkey: TARGET.into(),
-                actor: ACTOR.into(),
+                actor: Some(ACTOR.into()),
                 batch_size: 2,
                 max_items: 100,
             },
             ExecutionMode::Delete,
             &mut Vec::new(),
+            None,
         )
         .await;
     assert!(matches!(result, Err(DbError::LastOperator)));

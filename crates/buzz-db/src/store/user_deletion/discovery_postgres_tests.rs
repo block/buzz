@@ -270,7 +270,7 @@ async fn current_inventory_includes_all_lifecycle_states_and_excludes_removed_me
         inventory,
         json!({
             "communities": expected,
-            "workflow_version": 2,
+            "workflow_version": 4,
         })
     );
     let npub = nostr::PublicKey::parse(PUBKEY)

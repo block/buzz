@@ -164,12 +164,13 @@ impl UserDeletionStore {
             .run_global_account_batches(
                 &GlobalAccountBatchOptions {
                     pubkey: scope.target.clone(),
-                    actor,
+                    actor: Some(actor),
                     batch_size,
                     max_items,
                 },
                 mode,
                 writer,
+                None,
             )
             .await?;
         total.items += summary.items;

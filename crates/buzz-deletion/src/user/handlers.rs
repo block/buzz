@@ -5,8 +5,10 @@ use crate::RETRY_DELAY;
 use anyhow::{bail, ensure, Context, Result};
 use buzz_db::entity_deletion::{EntityDeletionStore, EntityLease, EntityStage};
 use buzz_db::user_deletion::{
-    account_batches::AccountBatchOptions, content_batches::ContentBatchOptions,
-    profile_batches::ProfileBatchOptions, UserDeletionInventory,
+    account_batches::{AccountBatchOptions, GlobalAccountBatchOptions},
+    content_batches::ContentBatchOptions,
+    profile_batches::ProfileBatchOptions,
+    UserDeletionInventory,
 };
 
 pub(super) enum HandlerProgress {
@@ -173,6 +175,9 @@ async fn execute(
         );
         return Ok(serde_json::to_value(summary)?);
     }
+    if row.stage == "purge_global" {
+        return purge_global(store, lease, row, options, subject).await;
+    }
     if matches!(
         row.stage.as_str(),
         "delete_owned_community"
@@ -244,6 +249,52 @@ async fn purge_content(
             "Relay-signed hidden-DM preferences (30622): missing trusted relay public key.".into();
     }
     Ok(result)
+}
+
+/// Remove the target's deployment-wide rows: database operator roles, listener
+/// registrations and all submitted feedback. The approved request is the
+/// authority; the relay key is recorded as the role-revocation actor.
+async fn purge_global(
+    store: &EntityDeletionStore,
+    lease: &EntityLease,
+    row: &EntityStage,
+    options: &HandlerOptions<'_>,
+    subject: &str,
+) -> Result<serde_json::Value> {
+    let request = store.get(lease.request_id).await?;
+    let inventory = UserDeletionInventory::read(&request)?;
+    ensure!(
+        inventory.global_cleanup
+            && row.target_community_id.is_none()
+            && row.request_id == request.id
+            && row.metadata_json["inputs"] == inventory.inputs(&request.target, None)?,
+        "global cleanup stage differs from approved request"
+    );
+    let mode = options.mode();
+    if options.delete {
+        ensure!(
+            !super::account_batches::configured_operator(subject)?,
+            "target is a config-backed operator; remove that authority from every relay configuration, then rerun"
+        );
+    }
+    let summary = super::account_batches::store(&options.db, mode)?
+        .run_global_account_batches(
+            &GlobalAccountBatchOptions {
+                pubkey: subject.to_owned(),
+                actor: options.relay_pubkey.clone(),
+                batch_size: options.batch_size,
+                max_items: options.max_items,
+            },
+            mode,
+            &mut options.batch_output(row),
+            options.delete.then_some((lease, row.id)),
+        )
+        .await?;
+    ensure!(
+        summary.supported_scope_exhausted,
+        "global batch limit reached; rerun to continue"
+    );
+    Ok(serde_json::to_value(summary)?)
 }
 
 async fn handle_remaining_stage(

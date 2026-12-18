@@ -18,7 +18,10 @@ CREATE TABLE relay_operator_audit (
     -- chronology key: mutations write their audit row under the serializing lock,
     -- so identity order equals the true privilege chain. Reads use ORDER BY seq.
     created_at    TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    seq           BIGINT GENERATED ALWAYS AS IDENTITY
+    seq           BIGINT GENERATED ALWAYS AS IDENTITY,
+    -- The approved user-deletion request whose purge_global stage revoked the
+    -- role; NULL for operator API and offline removals.
+    deletion_request_id UUID
 );
 
 CREATE INDEX idx_relay_operator_audit_target

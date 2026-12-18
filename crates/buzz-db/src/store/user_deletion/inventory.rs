@@ -13,6 +13,10 @@ fn invalid(message: &str) -> DbError {
 pub struct UserDeletionInventory {
     /// The operator explicitly excluded external account operations.
     pub skip_account: bool,
+    /// Workflow version 4: the approved plan includes the `purge_global`
+    /// stage, which revokes database operator roles and removes listener
+    /// registrations and all feedback. Versions 2 and 3 never run it.
+    pub global_cleanup: bool,
     /// Communities in approved processing order, with their saved attributes.
     pub communities: Vec<(Uuid, Value)>,
 }
@@ -27,11 +31,14 @@ impl UserDeletionInventory {
             .inventory_manifest
             .as_ref()
             .ok_or_else(|| invalid("missing inventory"))?;
-        let skip_account = value["workflow_version"] == 3 && value["skip_account"] == true;
-        if !skip_account && (value["workflow_version"] != 2 || value.get("skip_account").is_some())
-        {
-            return Err(invalid("unsupported user deletion workflow version; inspect the saved request before proceeding"));
-        }
+        let skip = value.get("skip_account");
+        let (skip_account, global_cleanup) = match value["workflow_version"].as_u64() {
+            Some(2) if skip.is_none() => (false, false),
+            Some(3) if skip == Some(&Value::Bool(true)) => (true, false),
+            Some(4) if skip.is_none() => (false, true),
+            Some(4) if skip == Some(&Value::Bool(true)) => (true, true),
+            _ => return Err(invalid("unsupported user deletion workflow version; inspect the saved request before proceeding")),
+        };
         let rows = value["communities"]
             .as_array()
             .ok_or_else(|| invalid("missing communities"))?;
@@ -61,6 +68,7 @@ impl UserDeletionInventory {
         Ok(Self {
             communities,
             skip_account,
+            global_cleanup,
         })
     }
 
@@ -86,5 +94,64 @@ impl UserDeletionInventory {
             ));
         }
         Ok(inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(manifest: Value) -> EntityRequest {
+        EntityRequest {
+            id: Uuid::nil(),
+            entity_type: "user".into(),
+            target: "ab".repeat(32),
+            status: "inventoried".into(),
+            requested_by: "operator".into(),
+            reason: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            inventory_manifest: Some(manifest),
+            inventory_digest: None,
+        }
+    }
+
+    #[test]
+    fn only_version_four_plans_include_global_cleanup() {
+        for (manifest, skip_account, global_cleanup) in [
+            (json!({"workflow_version": 2}), false, false),
+            (
+                json!({"workflow_version": 3, "skip_account": true}),
+                true,
+                false,
+            ),
+            (json!({"workflow_version": 4}), false, true),
+            (
+                json!({"workflow_version": 4, "skip_account": true}),
+                true,
+                true,
+            ),
+        ] {
+            let mut manifest = manifest;
+            manifest["communities"] = json!([]);
+            let inventory = UserDeletionInventory::read(&request(manifest.clone())).unwrap();
+            assert_eq!(
+                (inventory.skip_account, inventory.global_cleanup),
+                (skip_account, global_cleanup),
+                "{manifest}"
+            );
+        }
+        for manifest in [
+            json!({"communities": []}),
+            json!({"workflow_version": 2, "skip_account": true, "communities": []}),
+            json!({"workflow_version": 3, "communities": []}),
+            json!({"workflow_version": 4, "skip_account": false, "communities": []}),
+            json!({"workflow_version": 5, "communities": []}),
+        ] {
+            assert!(
+                UserDeletionInventory::read(&request(manifest.clone())).is_err(),
+                "{manifest}"
+            );
+        }
     }
 }

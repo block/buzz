@@ -39,8 +39,9 @@ pub enum Stage {
     PurgeAccount,
     /// `purge_profile`: profile events, profile heads, archives and user rows.
     PurgeProfile,
-    /// The standalone deployment-wide account command. The workflow never runs it.
-    GlobalCommand,
+    /// `purge_global`: deployment-wide account rows. The standalone
+    /// `account-batches --global` command runs the same operations.
+    PurgeGlobal,
 }
 
 /// One table's user-deletion policy.
@@ -70,7 +71,7 @@ const fn t(
     }
 }
 
-use Stage::{GlobalCommand, PurgeAccount, PurgeContent, PurgeMedia, PurgeProfile};
+use Stage::{PurgeAccount, PurgeContent, PurgeGlobal, PurgeMedia, PurgeProfile};
 use Status::{Handled, Keep, NotUserData, Partial, Pending};
 
 /// Every relay table and what user deletion does with it, sorted by table name.
@@ -168,8 +169,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Allowlist command IDs prevent replay until expiry, independent of the signing account."),
     t("operator_listener_outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued listener deliveries for the events it deletes."),
-    t("operator_listener_pubkeys", Partial, &[GlobalCommand],
-        "Only the standalone global command deletes these; the workflow never runs it."),
+    t("operator_listener_pubkeys", Handled, &[PurgeGlobal],
+        "Delete registrations naming the user as listener or target."),
     t("outbox", Keep, &[],
         "Short-lived job queue: rows are deleted when done or swept after they finish. \
          Until then, moderation deliveries name the moderator and target."),
@@ -179,9 +180,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Delete the user's read-state account row."),
     t("personal_read_frontiers", Handled, &[PurgeAccount],
         "Delete the user's read-state frontiers."),
-    t("product_feedback", Partial, &[PurgeAccount, GlobalCommand],
-        "Account deletes the user's feedback in each community. Rows with no community \
-         need the global command, which the workflow never runs."),
+    t("product_feedback", Handled, &[PurgeAccount, PurgeGlobal],
+        "Account deletes the user's feedback in each community; global deletes the rest, \
+         including feedback with no community."),
     t("pubkey_allowlist", Handled, &[PurgeAccount],
         "Delete the user's allowlist row; clear added_by on others."),
     t("push_gateway_challenges", NotUserData, &[],
@@ -220,8 +221,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Delete the user's community membership; clear added_by on others."),
     t("relay_operator_audit", Keep, &[],
         "Operator role audit history."),
-    t("relay_operators", Partial, &[GlobalCommand],
-        "Only the standalone global command removes operator roles; the workflow never runs it."),
+    t("relay_operators", Handled, &[PurgeGlobal],
+        "Global removes the user's database operator or moderator role, audited with the \
+         relay key. Roles from relay configuration must be removed there first."),
     t("replica_heartbeat", NotUserData, &[],
         "Single replication heartbeat row."),
     t("scheduled_sends", Handled, &[PurgeContent],
@@ -393,7 +395,7 @@ mod tests {
             Stage::PurgeContent => super::super::content_batches::cleaned_tables(),
             Stage::PurgeAccount => super::super::account_batches::cleaned_tables(),
             Stage::PurgeProfile => super::super::profile_batches::cleaned_tables(),
-            Stage::GlobalCommand => super::super::account_batches::global_cleaned_tables(),
+            Stage::PurgeGlobal => super::super::account_batches::global_cleaned_tables(),
         };
         tables.into_iter().collect()
     }
@@ -405,7 +407,7 @@ mod tests {
             Stage::PurgeContent,
             Stage::PurgeAccount,
             Stage::PurgeProfile,
-            Stage::GlobalCommand,
+            Stage::PurgeGlobal,
         ] {
             let declared = declared(stage);
             let registered: BTreeSet<&str> = TABLE_POLICIES
