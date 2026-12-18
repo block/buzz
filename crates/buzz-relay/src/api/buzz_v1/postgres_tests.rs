@@ -637,11 +637,12 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 );
                 // A `buzz-v1-` extension names an addition to version 2, so it
                 // is listed only where `buzz_v1` is served. Thread follows are
-                // listed wherever it is; the read-state signal also needs its
-                // own flag.
+                // listed wherever it is, and so is the agent directory; the
+                // read-state signal also needs its own flag.
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
+                    expected.push("buzz-v1-community-agents");
                 }
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");
@@ -666,7 +667,11 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         }
         // Disabled means unmounted: indistinguishable from a path that never existed.
         let mut statuses = Vec::new();
-        for path in ["/buzz/v1/me/activity", "/buzz/v1-never-existed"] {
+        for path in [
+            "/buzz/v1/me/activity",
+            "/buzz/v1/community/agents",
+            "/buzz/v1-never-existed",
+        ] {
             let request = Request::builder().uri(path).header("host", host.as_str());
             let response = crate::router::build_router(state.clone())
                 .oneshot(request.body(Body::empty()).unwrap())
@@ -674,7 +679,8 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 .unwrap();
             statuses.push(response.status());
         }
-        assert_eq!(statuses[0] == statuses[1], !enabled, "{statuses:?}");
+        assert_eq!(statuses[0] == statuses[2], !enabled, "{statuses:?}");
+        assert_eq!(statuses[1] == statuses[2], !enabled, "{statuses:?}");
     }
 }
 

@@ -2,7 +2,10 @@
 
 `BUZZ_V1_ENABLED=true` enables the directory on supported relays. The
 directory uses the accessory API's [discovery and signed request
-rules](buzz-v1-activity.md#discovery-and-identity).
+rules](buzz-v1-activity.md#discovery-and-identity). It is an addition to
+version 2: NIP-11 `supported_extensions` lists `buzz-v1-community-agents`
+wherever `buzz_v1` is served. A client offers the directory only where that
+name is listed, so it never asks a relay without it.
 
 `GET /buzz/v1/community/agents?limit=50&after=<hex-pubkey>` lists known
 owner-linked agents for the signed community owner or admin. The host
