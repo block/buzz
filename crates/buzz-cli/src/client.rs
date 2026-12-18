@@ -1147,6 +1147,39 @@ impl BuzzClient {
         .await
     }
 
+    /// POST a JSON body with NIP-98 authentication and return `(status, retry_after_secs, body)`
+    /// without throwing on non-2xx status codes so session-oriented callers (e.g. `buzz import`)
+    /// can handle `425 Too Early`, `410 Gone`, and `409 Conflict` explicitly.
+    pub async fn post_json_raw_authed(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(reqwest::StatusCode, Option<u64>, String), CliError> {
+        let url = format!("{}{path}", self.relay_url);
+        let body_bytes = bytes::Bytes::from(
+            serde_json::to_vec(body)
+                .map_err(|e| CliError::Other(format!("request serialization failed: {e}")))?,
+        );
+        let req = self
+            .authorize(
+                self.http
+                    .post(&url)
+                    .header("Content-Type", "application/json")
+                    .body(body_bytes.clone()),
+                Proof::post(&url, &body_bytes),
+            )
+            .await?;
+        let resp = req.send().await?;
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let text = resp.text().await?;
+        Ok((status, retry_after, text))
+    }
+
     /// Send a state-changing JSON command exactly once. Ambiguous delivery
     /// never invites an automatic re-run with a newly observed version.
     pub async fn post_json_once_authed(

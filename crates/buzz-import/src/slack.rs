@@ -1,0 +1,784 @@
+//! Pure, no-IO Slack export message converter producing canonical [`ImportMessage`]s.
+//!
+//! Parses standard Slack export message JSON (per-day files or pre-merged arrays),
+//! converts Slack `mrkdwn` to Buzz Markdown, builds chronological flat thread
+//! order with explicit orphan-root stubs, and applies a caller-chosen policy for
+//! attachments whose binary content was not uploaded to Blossom.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::wire::{ImportAttachment, ImportAuthor, ImportMessage, ImportReaction};
+
+/// Slack channel metadata entry from `channels.json` or `groups.json`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackChannel {
+    /// Slack channel ID (e.g. `"C012345"`).
+    pub id: String,
+    /// Channel slug (e.g. `"engineering"`).
+    pub name: String,
+    /// Whether the channel is archived in Slack.
+    #[serde(default)]
+    pub is_archived: bool,
+    /// Optional channel purpose block.
+    #[serde(default)]
+    pub purpose: Option<SlackTextValue>,
+    /// Optional channel topic block.
+    #[serde(default)]
+    pub topic: Option<SlackTextValue>,
+}
+
+/// Wrapper for Slack's `{"value": "..."}` text objects (topic/purpose).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackTextValue {
+    /// Text string.
+    #[serde(default)]
+    pub value: String,
+}
+
+/// User entry from a standard Slack export `users.json`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackUser {
+    /// Slack user ID (e.g. `"U012345"`).
+    pub id: String,
+    /// Slack handle/username.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Real name fallback.
+    #[serde(default)]
+    pub real_name: Option<String>,
+    /// Whether this entry is a bot user.
+    #[serde(default)]
+    pub is_bot: bool,
+    /// Nested profile metadata.
+    #[serde(default)]
+    pub profile: Option<SlackUserProfile>,
+}
+
+/// Subset of Slack `user.profile` fields used for display names and email lookup.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SlackUserProfile {
+    /// Preferred display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Real name fallback.
+    #[serde(default)]
+    pub real_name: Option<String>,
+    /// Optional email address.
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+impl SlackUser {
+    /// Best human-readable display name for this Slack user.
+    pub fn best_display_name(&self) -> String {
+        let candidates = [
+            self.profile
+                .as_ref()
+                .and_then(|p| p.display_name.as_deref()),
+            self.profile.as_ref().and_then(|p| p.real_name.as_deref()),
+            self.real_name.as_deref(),
+            self.name.as_deref(),
+        ];
+        for c in candidates.into_iter().flatten() {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        self.id.clone()
+    }
+
+    /// Lowercased email address if present in the export.
+    pub fn best_email(&self) -> Option<String> {
+        self.profile
+            .as_ref()
+            .and_then(|p| p.email.as_deref())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+    }
+}
+
+/// Single Slack message object from a standard export day JSON file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackMessage {
+    /// Event type (usually `"message"`).
+    #[serde(rename = "type", default)]
+    pub msg_type: String,
+    /// Optional Slack subtype (e.g. `"thread_broadcast"`, `"bot_message"`, `"channel_join"`).
+    #[serde(default)]
+    pub subtype: Option<String>,
+    /// Slack timestamp string (`"1700000100.000200"`), unique within a channel.
+    #[serde(default)]
+    pub ts: String,
+    /// Thread root timestamp when this message is a reply (or root with replies).
+    #[serde(default)]
+    pub thread_ts: Option<String>,
+    /// Author's Slack user ID.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Bot ID for bot-posted messages.
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    /// Display name override for bot/webhook posts.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Inline profile snapshot if present in export.
+    #[serde(default)]
+    pub user_profile: Option<SlackUserProfile>,
+    /// Raw Slack `mrkdwn` message body.
+    #[serde(default)]
+    pub text: String,
+    /// File attachments metadata.
+    #[serde(default)]
+    pub files: Vec<SlackFile>,
+    /// Emoji reactions recorded on the message.
+    #[serde(default)]
+    pub reactions: Vec<SlackReaction>,
+}
+
+/// Slack file attachment entry in a message.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackFile {
+    /// Original filename.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Human-readable title fallback.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// MIME type.
+    #[serde(default)]
+    pub mimetype: Option<String>,
+    /// Byte size.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Optional pre-uploaded Blossom URL supplied by caller before conversion.
+    #[serde(default)]
+    pub uploaded_url: Option<String>,
+    /// Optional 64-char hex SHA-256 of the pre-uploaded Blossom blob.
+    #[serde(default)]
+    pub uploaded_sha256: Option<String>,
+}
+
+/// Slack reaction entry on a message.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackReaction {
+    /// Emoji shortcode (e.g. `"thumbsup"`).
+    pub name: String,
+    /// Reaction count.
+    #[serde(default)]
+    pub count: u32,
+}
+
+/// How to handle Slack attachments that do not have an uploaded Blossom URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissingMediaPolicy {
+    /// Emit a metadata-only attachment (rendered as a neutral omitted-attachment note).
+    #[default]
+    Placeholder,
+    /// Drop attachments without an uploaded Blossom URL silently.
+    Omit,
+    /// Abort conversion with an error if any attachment lacks an uploaded Blossom URL.
+    Fail,
+}
+
+/// Options controlling Slack -> canonical [`ImportMessage`] conversion.
+#[derive(Debug, Clone, Default)]
+pub struct SlackConvertOptions {
+    /// Optional Unix-second upper bound (exclusive): messages with `secs >= cutoff` are skipped.
+    pub cutoff_before_ts: Option<i64>,
+    /// Policy for attachments without a Blossom URL.
+    pub missing_media: MissingMediaPolicy,
+    /// Optional map of Slack user ID -> 64-char hex Buzz pubkey (only accepted by
+    /// `buzz-relay` when pushed by an allowlisted operator key).
+    pub trusted_actor_pubkeys: HashMap<String, String>,
+}
+
+/// Errors produced during Slack export conversion.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SlackConvertError {
+    /// An attachment lacked a Blossom URL under [`MissingMediaPolicy::Fail`].
+    #[error("attachment {name:?} on message {ts:?} has no uploaded media URL")]
+    MissingMedia {
+        /// Slack message timestamp.
+        ts: String,
+        /// Attachment filename.
+        name: String,
+    },
+}
+
+/// Noise subtypes skipped during historical import.
+fn is_ignored_subtype(subtype: Option<&str>) -> bool {
+    matches!(
+        subtype,
+        Some(
+            "channel_join"
+                | "channel_leave"
+                | "channel_topic"
+                | "channel_purpose"
+                | "channel_name"
+                | "channel_archive"
+                | "channel_unarchive"
+                | "group_join"
+                | "group_leave"
+                | "group_topic"
+                | "group_purpose"
+                | "group_name"
+                | "group_archive"
+                | "group_unarchive"
+                | "pinned_item"
+                | "unpinned_item"
+                | "bot_add"
+                | "bot_remove"
+                | "tombstone"
+        )
+    )
+}
+
+/// Parse a Slack `ts` string (`"1700000100.000200"`) into `(unix_secs, millis 0..=999)`.
+pub fn parse_slack_ts(ts: &str) -> Option<(i64, u16)> {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (secs_str, frac_str) = match trimmed.split_once('.') {
+        Some((s, f)) => (s, f),
+        None => (trimmed, ""),
+    };
+    let secs: i64 = secs_str.parse().ok()?;
+    if secs <= 0 {
+        return None;
+    }
+    let ms = if frac_str.is_empty() {
+        0u16
+    } else {
+        let mut padded = [b'0'; 3];
+        for (i, b) in frac_str.bytes().take(3).enumerate() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            padded[i] = b;
+        }
+        std::str::from_utf8(&padded).ok()?.parse::<u16>().ok()?
+    };
+    Some((secs, ms))
+}
+
+fn unescape_slack_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Convert Slack `mrkdwn` tokens (`<@U>`, `<#C|name>`, `<url|label>`, `<!here>`)
+/// into Buzz Markdown without generating Nostr mention tags.
+pub fn convert_mrkdwn(
+    raw: &str,
+    user_names: &HashMap<String, String>,
+    channel_names: &HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while let Some(open) = rest.find('<') {
+        out.push_str(&unescape_slack_entities(&rest[..open]));
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            out.push_str(&unescape_slack_entities(&rest[open..]));
+            return out;
+        };
+        let token = &after_open[..close];
+        rest = &after_open[close + 1..];
+
+        if let Some(user_part) = token.strip_prefix('@') {
+            let (uid, fallback) = user_part.split_once('|').unwrap_or((user_part, ""));
+            let display = user_names
+                .get(uid)
+                .map(String::as_str)
+                .or_else(|| (!fallback.is_empty()).then_some(fallback))
+                .unwrap_or(uid);
+            out.push('@');
+            out.push_str(display);
+        } else if let Some(chan_part) = token.strip_prefix('#') {
+            let (cid, fallback) = chan_part.split_once('|').unwrap_or((chan_part, ""));
+            let name = channel_names
+                .get(cid)
+                .map(String::as_str)
+                .or_else(|| (!fallback.is_empty()).then_some(fallback))
+                .unwrap_or(cid);
+            out.push('#');
+            out.push_str(name);
+        } else if let Some(special) = token.strip_prefix('!') {
+            let (cmd, label) = special.split_once('|').unwrap_or((special, ""));
+            match cmd {
+                "here" => out.push_str("@here"),
+                "channel" => out.push_str("@channel"),
+                "everyone" => out.push_str("@everyone"),
+                _ if !label.is_empty() => out.push_str(label),
+                _ => {
+                    out.push('@');
+                    out.push_str(cmd);
+                }
+            }
+        } else if token.starts_with("http://")
+            || token.starts_with("https://")
+            || token.starts_with("mailto:")
+        {
+            if let Some((url, label)) = token.split_once('|') {
+                let clean_url = unescape_slack_entities(url);
+                let clean_label = unescape_slack_entities(label);
+                if clean_label.is_empty() || clean_label == clean_url {
+                    out.push_str(&clean_url);
+                } else {
+                    out.push('[');
+                    out.push_str(&clean_label);
+                    out.push_str("](");
+                    out.push_str(&clean_url);
+                    out.push(')');
+                }
+            } else {
+                out.push_str(&unescape_slack_entities(token));
+            }
+        } else {
+            out.push('<');
+            out.push_str(&unescape_slack_entities(token));
+            out.push('>');
+        }
+    }
+
+    out.push_str(&unescape_slack_entities(rest));
+    out
+}
+
+fn resolve_author(
+    msg: &SlackMessage,
+    user_names: &HashMap<String, String>,
+    trusted_actor_pubkeys: &HashMap<String, String>,
+) -> ImportAuthor {
+    if let Some(ref uid) = msg.user {
+        let display_name = user_names
+            .get(uid)
+            .cloned()
+            .or_else(|| {
+                msg.user_profile.as_ref().and_then(|p| {
+                    p.display_name
+                        .as_deref()
+                        .or(p.real_name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            })
+            .unwrap_or_else(|| uid.clone());
+        return ImportAuthor {
+            source_id: uid.clone(),
+            display_name,
+            trusted_actor_pubkey: trusted_actor_pubkeys.get(uid).cloned(),
+        };
+    }
+
+    let source_id = msg
+        .bot_id
+        .as_deref()
+        .map(|b| format!("bot:{b}"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let display_name = msg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| source_id.clone());
+    ImportAuthor {
+        source_id,
+        display_name,
+        trusted_actor_pubkey: None,
+    }
+}
+
+/// Convert raw Slack export messages into chronologically ordered canonical
+/// [`ImportMessage`]s ready to batch-stream to `/buzz/v1/imports/jobs/{id}/batches`.
+///
+/// Guarantees:
+/// - Parents always precede their replies (including explicit synthetic stubs
+///   for orphan threads whose starter predates or is missing from the export).
+/// - Deterministic ordering by `(secs, ms, ts)` even for same-millisecond posts.
+pub fn convert_slack_messages(
+    messages: Vec<SlackMessage>,
+    user_names: &HashMap<String, String>,
+    channel_names: &HashMap<String, String>,
+    options: &SlackConvertOptions,
+) -> Result<Vec<ImportMessage>, SlackConvertError> {
+    let mut parsed: Vec<(i64, u16, SlackMessage)> = Vec::with_capacity(messages.len());
+    let mut seen_ts: HashSet<String> = HashSet::with_capacity(messages.len());
+
+    for msg in messages {
+        if !msg.msg_type.is_empty() && msg.msg_type != "message" {
+            continue;
+        }
+        if is_ignored_subtype(msg.subtype.as_deref()) {
+            continue;
+        }
+        let Some((secs, ms)) = parse_slack_ts(&msg.ts) else {
+            continue;
+        };
+        if let Some(cutoff) = options.cutoff_before_ts {
+            if secs >= cutoff {
+                continue;
+            }
+        }
+        if !seen_ts.insert(msg.ts.clone()) {
+            continue;
+        }
+        parsed.push((secs, ms, msg));
+    }
+
+    parsed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.ts.cmp(&b.2.ts)));
+
+    let mut present_ts: HashSet<String> = parsed.iter().map(|(_, _, m)| m.ts.clone()).collect();
+    let mut orphan_stubs: Vec<(i64, u16, ImportMessage)> = Vec::new();
+    let mut seen_stubs: HashSet<String> = HashSet::new();
+
+    // Synthesize explicit stubs for any reply whose `thread_ts` root is missing
+    // from the export window so flat thread grouping remains intact across batches.
+    for (reply_secs, _, msg) in &parsed {
+        if let Some(ref thread_ts) = msg.thread_ts {
+            if thread_ts != &msg.ts
+                && !present_ts.contains(thread_ts)
+                && seen_stubs.insert(thread_ts.clone())
+            {
+                let (stub_secs, stub_ms) =
+                    parse_slack_ts(thread_ts).unwrap_or((reply_secs.saturating_sub(1).max(1), 0));
+                present_ts.insert(thread_ts.clone());
+                orphan_stubs.push((
+                    stub_secs,
+                    stub_ms,
+                    ImportMessage {
+                        source_message_id: thread_ts.clone(),
+                        created_at: stub_secs,
+                        created_at_ms: Some(stub_ms),
+                        author: ImportAuthor {
+                            source_id: "system:orphan-stub".to_string(),
+                            display_name: "Imported Thread".to_string(),
+                            trusted_actor_pubkey: None,
+                        },
+                        content: "_[Original thread starter unavailable in export]_".to_string(),
+                        parent_source_message_id: None,
+                        broadcast: false,
+                        attachments: Vec::new(),
+                        reactions: Vec::new(),
+                        is_synthetic_stub: true,
+                    },
+                ));
+            }
+        }
+    }
+
+    let mut combined: Vec<(i64, u16, u8, String, ImportMessage)> =
+        Vec::with_capacity(parsed.len() + orphan_stubs.len());
+
+    // Priority `0` for roots/stubs, `1` for replies guarantees parents always
+    // sort before replies even if both share the exact same millisecond.
+    for (secs, ms, stub) in orphan_stubs {
+        let id = stub.source_message_id.clone();
+        combined.push((secs, ms, 0, id, stub));
+    }
+
+    for (secs, ms, msg) in parsed {
+        let content = convert_mrkdwn(&msg.text, user_names, channel_names);
+        let mut attachments = Vec::new();
+        for file in &msg.files {
+            let name = file
+                .name
+                .as_deref()
+                .or(file.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment")
+                .to_string();
+            if let Some(ref url) = file.uploaded_url {
+                attachments.push(ImportAttachment {
+                    name,
+                    url: Some(url.clone()),
+                    sha256: file.uploaded_sha256.clone(),
+                    mime_type: file.mimetype.clone(),
+                    size: file.size,
+                });
+            } else {
+                match options.missing_media {
+                    MissingMediaPolicy::Placeholder => attachments.push(ImportAttachment {
+                        name,
+                        url: None,
+                        sha256: None,
+                        mime_type: file.mimetype.clone(),
+                        size: file.size,
+                    }),
+                    MissingMediaPolicy::Omit => {}
+                    MissingMediaPolicy::Fail => {
+                        return Err(SlackConvertError::MissingMedia {
+                            ts: msg.ts.clone(),
+                            name,
+                        });
+                    }
+                }
+            }
+        }
+
+        let reactions: Vec<ImportReaction> = msg
+            .reactions
+            .iter()
+            .filter(|r| !r.name.trim().is_empty() && r.count > 0)
+            .map(|r| ImportReaction {
+                name: r.name.trim().to_string(),
+                count: r.count,
+            })
+            .collect();
+
+        if content.trim().is_empty() && attachments.is_empty() && reactions.is_empty() {
+            continue;
+        }
+
+        let parent_source_message_id = msg.thread_ts.as_ref().filter(|t| *t != &msg.ts).cloned();
+        let priority = if parent_source_message_id.is_some() {
+            1
+        } else {
+            0
+        };
+        let broadcast = msg.subtype.as_deref() == Some("thread_broadcast");
+        let author = resolve_author(&msg, user_names, &options.trusted_actor_pubkeys);
+        let source_message_id = msg.ts.clone();
+
+        combined.push((
+            secs,
+            ms,
+            priority,
+            source_message_id.clone(),
+            ImportMessage {
+                source_message_id,
+                created_at: secs,
+                created_at_ms: Some(ms),
+                author,
+                content,
+                parent_source_message_id,
+                broadcast,
+                attachments,
+                reactions,
+                is_synthetic_stub: false,
+            },
+        ));
+    }
+
+    combined.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+
+    Ok(combined.into_iter().map(|(_, _, _, _, m)| m).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_slack_timestamps_with_milliseconds() {
+        assert_eq!(
+            parse_slack_ts("1700000100.123456"),
+            Some((1_700_000_100, 123))
+        );
+        assert_eq!(parse_slack_ts("1700000100.5"), Some((1_700_000_100, 500)));
+        assert_eq!(parse_slack_ts("1700000100"), Some((1_700_000_100, 0)));
+        assert_eq!(parse_slack_ts("0.000"), None);
+        assert_eq!(parse_slack_ts("bad"), None);
+    }
+
+    #[test]
+    fn converts_mrkdwn_tokens_cleanly() {
+        let mut users = HashMap::new();
+        users.insert("U1".to_string(), "Alice Example".to_string());
+        let mut channels = HashMap::new();
+        channels.insert("C1".to_string(), "engineering".to_string());
+
+        let converted = convert_mrkdwn(
+            "Hi <@U1> check <#C1|eng> &amp; <https://example.org|the doc> <!here> &lt;ok&gt;",
+            &users,
+            &channels,
+        );
+        assert_eq!(
+            converted,
+            "Hi @Alice Example check #engineering & [the doc](https://example.org) @here <ok>"
+        );
+    }
+
+    #[test]
+    fn builds_chronological_threads_orphan_stubs_broadcast_and_cutoff() {
+        let mut users = HashMap::new();
+        users.insert("U1".to_string(), "Alice".to_string());
+        users.insert("U2".to_string(), "Bob".to_string());
+
+        let msgs = vec![
+            // Same-ms reply arrives before root in input to test deterministic parent-first sort
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: Some("thread_broadcast".into()),
+                ts: "1700000100.000900".into(),
+                thread_ts: Some("1700000100.000100".into()),
+                user: Some("U2".into()),
+                bot_id: None,
+                username: None,
+                user_profile: None,
+                text: "Broadcast reply".into(),
+                files: vec![],
+                reactions: vec![],
+            },
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: None,
+                ts: "1700000100.000100".into(),
+                thread_ts: Some("1700000100.000100".into()),
+                user: Some("U1".into()),
+                bot_id: None,
+                username: None,
+                user_profile: None,
+                text: "Root post".into(),
+                files: vec![],
+                reactions: vec![SlackReaction {
+                    name: "rocket".into(),
+                    count: 2,
+                }],
+            },
+            // Orphan reply whose parent is outside export window
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: None,
+                ts: "1700000200.000000".into(),
+                thread_ts: Some("1699990000.000000".into()),
+                user: Some("U1".into()),
+                bot_id: None,
+                username: None,
+                user_profile: None,
+                text: "Orphan reply".into(),
+                files: vec![],
+                reactions: vec![],
+            },
+            // Noise subtype ignored
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: Some("channel_join".into()),
+                ts: "1700000050.000000".into(),
+                thread_ts: None,
+                user: Some("U2".into()),
+                bot_id: None,
+                username: None,
+                user_profile: None,
+                text: "joined".into(),
+                files: vec![],
+                reactions: vec![],
+            },
+            // After cutoff -> excluded
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: None,
+                ts: "1700000500.000000".into(),
+                thread_ts: None,
+                user: Some("U1".into()),
+                bot_id: None,
+                username: None,
+                user_profile: None,
+                text: "Too new".into(),
+                files: vec![],
+                reactions: vec![],
+            },
+        ];
+
+        let opts = SlackConvertOptions {
+            cutoff_before_ts: Some(1_700_000_300),
+            missing_media: MissingMediaPolicy::Placeholder,
+            trusted_actor_pubkeys: HashMap::new(),
+        };
+        let out = convert_slack_messages(msgs, &users, &HashMap::new(), &opts).unwrap();
+        assert_eq!(out.len(), 4);
+        assert!(out[0].is_synthetic_stub);
+        assert_eq!(out[0].source_message_id, "1699990000.000000");
+        assert_eq!(out[1].source_message_id, "1700000100.000100");
+        assert_eq!(out[1].reactions.len(), 1);
+        assert_eq!(out[2].source_message_id, "1700000100.000900");
+        assert_eq!(
+            out[2].parent_source_message_id.as_deref(),
+            Some("1700000100.000100")
+        );
+        assert!(out[2].broadcast);
+        assert_eq!(out[3].source_message_id, "1700000200.000000");
+        assert_eq!(
+            out[3].parent_source_message_id.as_deref(),
+            Some("1699990000.000000")
+        );
+    }
+
+    #[test]
+    fn enforces_missing_media_policies() {
+        let msg = SlackMessage {
+            msg_type: "message".into(),
+            subtype: None,
+            ts: "1700000100.000000".into(),
+            thread_ts: None,
+            user: Some("U1".into()),
+            bot_id: None,
+            username: None,
+            user_profile: None,
+            text: "See attached".into(),
+            files: vec![SlackFile {
+                name: Some("spec.pdf".into()),
+                title: None,
+                mimetype: Some("application/pdf".into()),
+                size: Some(4096),
+                uploaded_url: None,
+                uploaded_sha256: None,
+            }],
+            reactions: vec![],
+        };
+
+        let placeholder = convert_slack_messages(
+            vec![msg.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &SlackConvertOptions {
+                missing_media: MissingMediaPolicy::Placeholder,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(placeholder[0].attachments.len(), 1);
+        assert!(placeholder[0].attachments[0].url.is_none());
+
+        let omitted = convert_slack_messages(
+            vec![msg.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &SlackConvertOptions {
+                missing_media: MissingMediaPolicy::Omit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(omitted[0].attachments.is_empty());
+
+        let failed = convert_slack_messages(
+            vec![msg],
+            &HashMap::new(),
+            &HashMap::new(),
+            &SlackConvertOptions {
+                missing_media: MissingMediaPolicy::Fail,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            failed,
+            Err(SlackConvertError::MissingMedia { .. })
+        ));
+    }
+}

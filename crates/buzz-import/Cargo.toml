@@ -10,6 +10,8 @@ description = "Source-agnostic historical channel import wire types and export c
 [features]
 default = ["wire"]
 wire = []
+slack = ["wire"]
+slack-zip = ["slack", "dep:zip"]
 
 [dependencies]
 hex = { workspace = true }
@@ -18,3 +20,4 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+zip = { version = "8.6", default-features = false, features = ["deflate"], optional = true }

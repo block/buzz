@@ -356,6 +356,9 @@ enum Cmd {
     /// Upload files to the relay's Blossom store
     #[command(subcommand)]
     Upload(UploadCmd),
+    /// Import historical channel exports (e.g. standard Slack `.zip`) into Buzz channels
+    #[command(subcommand)]
+    Import(commands::import::ImportCmd),
     /// Agent engram management — persistent memory per NIP-AE
     #[command(subcommand)]
     Mem(MemCmd),
@@ -2953,6 +2956,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             PackCmd::Inspect { path } => commands::pack::cmd_inspect(path),
         };
     }
+    // `buzz import slack <archive.zip> --list-channels` is local-only — no relay connection needed.
+    if let Cmd::Import(commands::import::ImportCmd::Slack {
+        ref archive,
+        list_channels: true,
+        include_private_groups,
+        ..
+    }) = cli.command
+    {
+        return commands::import::list_channels_local(archive, include_private_groups);
+    }
 
     // Credential chain: the first link that applies to this relay is the
     // identity (see `credentials`).
@@ -3004,6 +3017,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Pr(sub) => commands::pr::dispatch(sub, &client).await,
         Cmd::Media(sub) => commands::upload::dispatch_media(sub, &client).await,
         Cmd::Upload(sub) => commands::upload::dispatch(sub, &client).await,
+        Cmd::Import(sub) => commands::import::dispatch(sub, &client).await,
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
@@ -3326,6 +3340,7 @@ mod tests {
             "gov",
             "groups",
             "huddles",
+            "import",
             "issues",
             "media",
             "mem",

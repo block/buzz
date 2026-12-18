@@ -1451,6 +1451,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "buzz-core",
+ "buzz-import",
  "buzz-persona",
  "buzz-sdk",
  "buzz-ws-client",
@@ -1610,6 +1611,7 @@ dependencies = [
  "sha2 0.11.0",
  "thiserror 2.0.18",
  "uuid",
+ "zip",
 ]
 
 [[package]]
