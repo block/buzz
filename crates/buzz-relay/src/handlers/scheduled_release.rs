@@ -785,6 +785,14 @@ pub(crate) async fn run_pass_with_watermark(
             warn!("scheduled send disconnect sweep failed (isolated from release cadence): {e}");
         }
     }
+    if !cancel.is_cancelled() {
+        // Virtual allowlists can be active even when JWT mode is Off; keep the
+        // grant sweep running in every mode (indexed by the partial virtual
+        // grant index) while release still rechecks the grant row itself.
+        if let Err(e) = cancel_ungranted_pass(state, clock(), cancel).await {
+            warn!("scheduled send grant sweep failed (isolated from release cadence): {e}");
+        }
+    }
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
@@ -942,6 +950,38 @@ async fn cancel_disconnected_pass(
     }
     if drained {
         watermark.record_drained(observed_max);
+    }
+    Ok(())
+}
+
+/// Bounded sweep cancelling pending sends whose captured virtual grant
+/// generation is no longer current.
+pub(super) async fn cancel_ungranted_pass(
+    state: &Arc<AppState>,
+    now: i64,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    const MAX_GRANT_SWEEP_BATCHES: usize = 20;
+    cancel_ungranted_pass_bounded(state, now, PAGE, MAX_GRANT_SWEEP_BATCHES, cancel).await
+}
+
+/// Parameterized helper for [`cancel_ungranted_pass`] so tests can exercise
+/// multi-page draining, batch-cap stopping, and cancellation with small sets.
+pub(super) async fn cancel_ungranted_pass_bounded(
+    state: &Arc<AppState>,
+    now: i64,
+    page_size: i64,
+    max_batches: usize,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    for _ in 0..max_batches {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (_, drained) = state.db.cancel_ungranted_schedules(now, page_size).await?;
+        if drained {
+            break;
+        }
     }
     Ok(())
 }
@@ -1458,22 +1498,33 @@ async fn release_with_clock(
     // The author's message rate limit, as a live session meets it.
     // `scheduled_send::accept` persists any agent owner in `scheduled_sends.owner`,
     // so `due_owner.is_some()` avoids querying `users` on every human release.
-    let rates = &state.auth.config().rate_limits;
     let per_minute = if due_owner.is_some() {
-        rates.agent_standard_messages_per_min
+        crate::admission::agent_tier::agent_messages_per_min(
+            state,
+            tenant.community(),
+            &message.pubkey,
+        )
+        .await
     } else {
-        rates.human_messages_per_min
+        Ok(state
+            .feature_flags
+            .for_community(&crate::settings::HUMAN_MESSAGES_PER_MIN, tenant.community()))
     };
-    crate::admission::check_principal(
-        state.admission_rate_limiter.as_ref(),
-        &tenant,
-        &message.pubkey,
-        LimitType::Messages,
-        60,
-        per_minute,
-    )
-    .await
-    .map_err(|e| match e {
+    let admitted = match per_minute {
+        Ok(limit) => {
+            crate::admission::check_principal(
+                state.admission_rate_limiter.as_ref(),
+                &tenant,
+                &message.pubkey,
+                LimitType::Messages,
+                60,
+                limit,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    admitted.map_err(|e| match e {
         crate::admission::AdmissionError::Exceeded { reset_in_secs } => {
             ReleaseDeferral::RateLimited(reset_in_secs)
         }
@@ -1503,6 +1554,7 @@ async fn release_with_clock(
             admitted_at_secs,
             admitted_at_nanos,
             owner: due_owner,
+            grant_generation: due.virtual_grant_generation,
         }),
         _ => None,
     };

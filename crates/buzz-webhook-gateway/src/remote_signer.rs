@@ -1,12 +1,14 @@
 //! Client for operator-provided source-agent custody. Only typed message and relay-auth
 //! requests cross this boundary. The deployment authenticates the gateway to the custodian.
 use crate::{
+    config::RelayScheme,
     forwarder::{message_tag, MESSAGE_DATA_TAG},
     relay_client::bounded_body,
     relay_ws::{shared::SharedSockets, RelaySession},
     signer::SignerError,
     store::{ClaimedMessage, GroupKeyAction},
 };
+use axum::http::uri::Authority;
 use buzz_ws_client::{
     connection::{AUTH_CHALLENGE_TIMEOUT_SECS, AUTH_OK_TIMEOUT_SECS},
     HeaderMap, HeaderValue, NostrWsConnection, RelayMessage, WsClientError,
@@ -30,6 +32,8 @@ pub struct RemoteSigner {
     client: reqwest::Client,
     base: Url,
     assertions: bool,
+    auth_scheme: Option<RelayScheme>,
+    relay_ws_connect_addr: Option<Authority>,
     sockets: SharedSockets,
 }
 
@@ -66,8 +70,22 @@ impl RemoteSigner {
             client: buzz_core::http::client_builder().timeout(TIMEOUT).build()?,
             base,
             assertions,
+            auth_scheme: None,
+            relay_ws_connect_addr: None,
             sockets: SharedSockets::default(),
         })
+    }
+
+    /// Override the scheme used in signer requests and relay authentication.
+    pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
+        self.auth_scheme = scheme;
+        self
+    }
+
+    /// Dial a trusted private relay address while keeping the public WebSocket URL for auth.
+    pub fn with_relay_ws_connect_addr(mut self, addr: Option<Authority>) -> Self {
+        self.relay_ws_connect_addr = addr;
+        self
     }
 
     async fn call<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, SignerError> {
@@ -75,6 +93,8 @@ impl RemoteSigner {
         let response = self
             .client
             .post(url)
+            // A custodian that also offers other encodings must answer in JSON.
+            .header(reqwest::header::ACCEPT, "application/json")
             .json(&body)
             .send()
             .await
@@ -82,10 +102,11 @@ impl RemoteSigner {
         let status = response.status();
         if !status.is_success() {
             let msg = format!("custody service {method} returned {}", status.as_u16());
-            return Err(if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
-                SignerError::Unconfigured(msg)
-            } else {
-                SignerError::Unavailable(msg)
+            return Err(match (method, status.as_u16()) {
+                (_, 400 | 401 | 403 | 404 | 422) | ("sign-message", 413) => {
+                    SignerError::Unconfigured(msg)
+                }
+                _ => SignerError::Unavailable(msg),
             });
         }
         let body = bounded_body(response, MAX_RESPONSE + 1)
@@ -95,6 +116,32 @@ impl RemoteSigner {
             return Err(invalid_response());
         }
         serde_json::from_str(&body).map_err(|_| invalid_response())
+    }
+
+    /// Request the NIP-29 self-join for this destination.
+    pub(crate) async fn sign_join(
+        &self,
+        author: PublicKey,
+        channel: Uuid,
+        created_at: nostr::Timestamp,
+    ) -> Result<Event, SignerError> {
+        let request = json!({
+            "agent_pubkey": author, "channel_id": channel, "created_at": created_at.as_secs()
+        });
+        let signed: Signed = self.call("sign-join", request).await?;
+        let event = signed.verify(author)?;
+        if u32::from(event.kind.as_u16()) != buzz_core::kind::KIND_NIP29_JOIN_REQUEST
+            || event.created_at != created_at
+            || !event.content.is_empty()
+            || !one_tag(&event, "h", &channel.to_string())
+            || event
+                .tags
+                .iter()
+                .any(|tag| !matches!(tag.as_slice()[0].as_str(), "h" | "auth"))
+        {
+            return Err(invalid_response());
+        }
+        Ok(event)
     }
 
     pub(crate) async fn sign_message(
@@ -204,6 +251,13 @@ impl RemoteSigner {
         origin: &str,
         agent: PublicKey,
     ) -> Result<NostrWsConnection, WsClientError> {
+        let auth_origin = match self.auth_scheme {
+            Some(RelayScheme::Https) => origin
+                .strip_prefix("ws://")
+                .map(|host| format!("wss://{host}"))
+                .unwrap_or_else(|| origin.to_owned()),
+            _ => origin.to_owned(),
+        };
         let mut headers = HeaderMap::new();
         if self.assertions {
             #[derive(Deserialize)]
@@ -213,7 +267,7 @@ impl RemoteSigner {
             let token: Assertion = self
                 .call(
                     "relay-assertion",
-                    json!({"agent_pubkey":agent,"community_url":origin}),
+                    json!({"agent_pubkey":agent,"community_url":auth_origin}),
                 )
                 .await
                 .map_err(ws_error)?;
@@ -226,7 +280,12 @@ impl RemoteSigner {
             headers.insert("nostr-federated-identity", value);
         }
         timeout(Duration::from_secs(30), async {
-            let mut connection = NostrWsConnection::connect_with_headers(origin, headers).await?;
+            let mut connection = match &self.relay_ws_connect_addr {
+                Some(addr) => {
+                    NostrWsConnection::connect_to_addr(origin, addr.as_str(), headers).await?
+                }
+                None => NostrWsConnection::connect_with_headers(origin, headers).await?,
+            };
             // No subscriptions or publishes are active on this fresh socket.
             let challenge_wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
             let challenge = timeout(challenge_wait, async {
@@ -245,7 +304,7 @@ impl RemoteSigner {
             })
             .await
             .map_err(|_| WsClientError::NoAuthChallenge)??;
-            let auth = self.sign_challenge(origin, agent, challenge).await?;
+            let auth = self.sign_challenge(&auth_origin, agent, challenge).await?;
             let event_id = auth.id.to_hex();
             let ack_wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);
             timeout(ack_wait, async {
@@ -291,6 +350,30 @@ impl RemoteSigner {
             return Err(ws_error(invalid_response()));
         }
         Ok(event)
+    }
+
+    /// A targeted NIP-45 count avoids transferring the whole channel roster.
+    pub(crate) async fn count(
+        &self,
+        origin: &str,
+        agent: PublicKey,
+        filter: Value,
+    ) -> Result<u64, WsClientError> {
+        let mut session = self.sockets.session(self, origin, agent).await?;
+        let id = Uuid::new_v4().to_string();
+        session.count(&id, filter)?;
+        match timeout(TIMEOUT, session.next())
+            .await
+            .map_err(|_| WsClientError::Timeout)??
+        {
+            RelayMessage::Count {
+                subscription_id,
+                count,
+            } if subscription_id == id => Ok(count),
+            _ => Err(WsClientError::UnexpectedMessage(
+                "relay refused membership count".into(),
+            )),
+        }
     }
 
     /// Read a finite single-result query using the same admission as publication.

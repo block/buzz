@@ -52,27 +52,7 @@ async fn execute_session(
     writer: &mut impl Write,
     stage: Option<(&EntityLease, Uuid)>,
 ) -> Result<ContentBatchSummary> {
-    let mut planning = session.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout='30s'")
-        .execute(&mut *planning)
-        .await?;
-    sqlx::query("SET LOCAL lock_timeout='3s'")
-        .execute(&mut *planning)
-        .await?;
-    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
-        .execute(&mut *planning)
-        .await?;
-    // Selection, retention and fingerprints share one snapshot. The temporary
-    // worklist belongs to this detached session and disappears on disconnect.
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *planning)
-        .await?;
-    let mut plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
-    if plan.summary.warnings != 0 {
-        return Err(invalid("selected records have active-work warnings; nothing deleted; inspect --read-only output"));
-    }
-    grouped::prepare(&mut planning, options.community, &plan).await?;
-    planning.commit().await?;
+    let mut plan = prepare_session(session, options).await?;
     plan.start["record"] = json!("delete_start");
     plan.start["read_only"] = json!(false);
     plan.start["execution"] =
@@ -88,6 +68,36 @@ async fn execute_session(
     Ok(plan.summary)
 }
 
+/// Plan the run on the session's one connection and load the plan into its
+/// temporary worklist, in one repeatable-read snapshot.
+pub(super) async fn prepare_session(
+    session: &sqlx::PgPool,
+    options: &ContentBatchOptions,
+) -> Result<Plan> {
+    let mut planning = session.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout='30s'")
+        .execute(&mut *planning)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *planning)
+        .await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut *planning)
+        .await?;
+    // Selection, retention and fingerprints share one snapshot. The temporary
+    // worklist belongs to this detached session and disappears on disconnect.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *planning)
+        .await?;
+    let plan = plan(&mut planning, options, &mut std::io::sink(), true).await?;
+    if plan.summary.warnings != 0 {
+        return Err(invalid("selected records have active-work warnings; nothing deleted; inspect --read-only output"));
+    }
+    grouped::prepare(&mut planning, options.community, &plan).await?;
+    planning.commit().await?;
+    Ok(plan)
+}
+
 pub(super) fn items(batch: &Value) -> Result<&Vec<Value>> {
     batch["items"]
         .as_array()
@@ -96,22 +106,29 @@ pub(super) fn items(batch: &Value) -> Result<&Vec<Value>> {
 
 // SQL identifiers and key expressions are exclusively from this static list.
 // JSON keys are bound parameters, never interpolated SQL or caller input.
+// It is also the table list content cleanup declares to the table registry.
+pub(super) const SELECTIONS: &[(&str, &str)] = &[
+    ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
+    ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
+    ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
+    ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
+    ("push_wake_outbox", "id=($2->>'id')::uuid"),
+    ("operator_listener_outbox", "id=($2->>'id')::uuid"),
+    ("workflows", "id=($2->>'id')::uuid"),
+    ("workflow_runs", "id=($2->>'id')::uuid"),
+    ("workflow_approvals", "token=decode($2->>'token','hex')"),
+    ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
+    ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
+    ("scheduled_sends", "author=decode($2->>'author','hex') AND schedule_id=$2->>'schedule_id'"),
+];
+
 pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
-    Ok(match item["table"].as_str() {
-        Some("events") => ("events", "id=decode($2->>'id','hex') AND created_at=($2->>'created_at')::timestamptz"),
-        Some("reactions") => ("reactions", "event_id=decode($2->>'event_id','hex') AND event_created_at=($2->>'event_created_at')::timestamptz AND pubkey=decode($2->>'pubkey','hex') AND emoji=$2->>'emoji'"),
-        Some("event_mentions") => ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
-        Some("push_match_queue") => ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
-        Some("push_wake_outbox") => ("push_wake_outbox", "id=($2->>'id')::uuid"),
-        Some("operator_listener_outbox") => ("operator_listener_outbox", "id=($2->>'id')::uuid"),
-        Some("workflows") => ("workflows", "id=($2->>'id')::uuid"),
-        Some("workflow_runs") => ("workflow_runs", "id=($2->>'id')::uuid"),
-        Some("workflow_approvals") => ("workflow_approvals", "token=decode($2->>'token','hex')"),
-        Some("scheduled_workflow_fires") => ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
-        Some("push_leases") => ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
-        Some("scheduled_sends") => ("scheduled_sends", "author=decode($2->>'author','hex') AND schedule_id=$2->>'schedule_id'"),
-        _ => return Err(invalid("unknown internal batch table")),
-    })
+    let table = item["table"].as_str();
+    SELECTIONS
+        .iter()
+        .copied()
+        .find(|(name, _)| Some(*name) == table)
+        .ok_or_else(|| invalid("unknown internal batch table"))
 }
 
 pub(super) async fn execute_owned_batch(
@@ -186,8 +203,14 @@ async fn admitted(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
-    // Serving writers already hold the shared form of this lock. Keep the
-    // exclusive section short: at most one bounded batch, never the whole run.
+    // Serving writers hold the shared form of this lock, so taking it
+    // exclusive keeps every writer out of the community while the batch runs:
+    // that is the exclusion in force today. Keep the section short: at most one
+    // bounded batch, never the whole run. The batch does not depend on it for
+    // replies and reactions: their writers lock the event they name
+    // `FOR KEY SHARE` and the batch locks it `FOR UPDATE` (`grouped::execute`),
+    // which `parent_locks_postgres_tests` proves with this lock bypassed. The
+    // lock still orders the outbox check below against an indexer's first read.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(crate::deletion::community_deletion_lock_key(
             crate::CommunityId::from_uuid(community),

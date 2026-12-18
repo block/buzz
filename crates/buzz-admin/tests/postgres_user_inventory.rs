@@ -265,32 +265,37 @@ async fn inventory_submission_and_approval_use_the_saved_public_key_scope() {
     assert_eq!(done["stage_history"][2]["is_current"], true);
     let inspected = workflow_cli(&url, &["inspect", id], true).await;
     assert_eq!(inspected, done);
-    // Hex and npub converge on the same saved request without rediscovery.
-    let repeat = workflow_cli(
-        &url,
-        &["submit", "--pubkey", &key, "--requested-by", "operator-a"],
-        true,
-    )
-    .await;
-    for (field, value) in repeat.as_object().unwrap() {
-        assert_eq!(value, &done[field]);
-    }
-    workflow_cli(
-        &url,
-        &[
-            "submit",
-            "--pubkey",
-            subject,
-            "--requested-by",
-            "someone-else",
-        ],
-        false,
-    )
-    .await;
     // The placeholder account gate preserves membership.
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_members WHERE community_id = $1 AND pubkey = decode($2, 'hex')")
         .bind(community).bind(&key).fetch_one(&pool).await.unwrap();
     assert_eq!(count, 1);
+
+    // Removing membership after approval changes the inventory for a fresh submission.
+    sqlx::query("UPDATE channel_members SET removed_at = now() WHERE community_id = $1 AND channel_id = $2 AND pubkey = decode($3, 'hex')")
+        .bind(community).bind(channel).bind(&key).execute(&pool).await.unwrap();
+    let mut ids = std::collections::HashSet::from([Uuid::parse_str(id).unwrap()]);
+    for (input_key, operator) in [(key.as_str(), "operator-a"), (subject, "someone-else")] {
+        let fresh = workflow_cli(
+            &url,
+            &["submit", "--pubkey", input_key, "--requested-by", operator],
+            true,
+        )
+        .await;
+        let fresh_id = fresh["id"].as_str().unwrap();
+        assert!(ids.insert(Uuid::parse_str(fresh_id).unwrap()));
+        assert_eq!(fresh["target"], key);
+        assert_eq!(fresh["requested_by"], operator);
+        assert_eq!(fresh["status"], "inventoried");
+        assert!(fresh["inventory_manifest"]["communities"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_ne!(fresh["inventory_digest"], saved["inventory_digest"]);
+        let details = workflow_cli(&url, &["inspect", fresh_id], true).await;
+        assert!(details["approvals"].as_array().unwrap().is_empty());
+        assert!(details["stage_history"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(workflow_cli(&url, &["inspect", id], true).await, done);
 }
 
 #[tokio::test]

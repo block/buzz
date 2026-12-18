@@ -50,21 +50,18 @@ pub mod outbox_metrics;
 /// Which physical index searches read.
 pub mod target;
 
-pub use backend::{BackendSetting, SEARCH_BACKEND_FLAG};
+pub use backend::{validate_search_has_filter, BackendGetter, BackendSetting};
 pub use buzz_core::CommunityId;
 /// Cancelling abandoned Postgres searches; see [`buzz_db::search::cancel`].
 #[doc(hidden)]
 pub use buzz_db::search::cancel;
 pub use buzz_db::search::{
-    AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchHit,
-    SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
+    AuthorFilter, AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchHas,
+    SearchHit, SearchMode, SearchQuery, SearchResult, SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
 };
 pub use error::SearchError;
 
-use std::sync::Arc;
-
 use buzz_db::SearchStore;
-use buzz_feature_flags::FlagEvaluator;
 
 /// The single entry point for community-scoped message search: a
 /// [`SearchQuery`] in, a [`SearchResult`] of hit keys out.
@@ -100,14 +97,14 @@ impl SearchService {
     }
 
     /// Build a search service that chooses Postgres, shadow or OpenSearch
-    /// for the whole relay from [`SEARCH_BACKEND_FLAG`] in `flags`, read on every
-    /// search; see [`backend`].
+    /// for the whole relay from `get`, read on every search, which also gives
+    /// the shadow sample percent; see [`backend`].
     pub fn with_opensearch_switch(
         store: SearchStore,
         index: opensearch::SearchIndex,
-        flags: Arc<dyn FlagEvaluator>,
+        get: BackendGetter,
     ) -> Self {
-        Self::with_selection(store, index, backend::Selection::Flag(flags))
+        Self::with_selection(store, index, backend::Selection::Live(get))
     }
 
     fn with_selection(
@@ -144,16 +141,103 @@ impl SearchService {
         self
     }
 
+    /// Verify that this relay can currently answer `search_has` queries:
+    /// OpenSearch is the active serving backend and the active index
+    /// generation supports the `has` field (mapping version 6+).
+    ///
+    /// Returns [`SearchError::Unsupported`] when Postgres/shadow or an older
+    /// mapping is serving, and propagates transient registry errors (e.g.
+    /// [`SearchError::Registry`]) so callers can distinguish 400 from 503.
+    pub async fn ensure_search_has_supported(&self) -> Result<(), SearchError> {
+        let Some(opensearch) = &self.opensearch else {
+            return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+        };
+        if !opensearch.is_opensearch_serving() {
+            return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+        }
+        let index = opensearch.target().resolve().await?;
+        if !index.supports_has() {
+            return Err(SearchError::Unsupported(
+                "search_has requires mapping version 6 or newer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this relay can currently answer `search_has` queries (for
+    /// conservative NIP-11 advertisement; transient registry errors yield
+    /// `false`).
+    pub async fn supports_search_has(&self) -> bool {
+        self.ensure_search_has_supported().await.is_ok()
+    }
+
     /// Execute a community-scoped message search.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+        self.search_inner(query, None).await
+    }
+
+    /// Apply current repository visibility before Postgres ranks or pages
+    /// results. OpenSearch keeps its existing set of indexed kinds.
+    pub async fn search_with_git_reader(
+        &self,
+        query: &SearchQuery,
+        reader: Option<buzz_db::git_visibility::Reader>,
+    ) -> Result<SearchResult, SearchError> {
+        self.search_inner(query, reader).await
+    }
+
+    /// Hydrate event hits on their serving path, with a fresh Git visibility
+    /// check on the dedicated primary search pool when applicable.
+    pub async fn hydrate_hits(
+        &self,
+        db: &buzz_db::Db,
+        scope: buzz_db::Scope,
+        path: &'static str,
+        hits: &[([u8; 32], i64)],
+        reader: Option<buzz_db::git_visibility::Reader>,
+        search_result: &SearchResult,
+    ) -> buzz_db::Result<Vec<buzz_core::StoredEvent>> {
+        if search_result.includes_git_metadata() {
+            if let Some(reader) = reader {
+                return self.store.hydrate_git_visible(scope, hits, reader).await;
+            }
+        }
+        let mut events = db
+            .get_events_by_ids_at_routed(scope.clone(), path, hits)
+            .await?;
+        // Hit metadata is an optimization hint. Only the canonical event can
+        // establish that this page has no Git results to authorize.
+        let is_git_metadata = |event: &buzz_core::StoredEvent| {
+            buzz_db::git_visibility::KINDS.contains(&i32::from(event.event.kind.as_u16()))
+        };
+        if events.iter().any(is_git_metadata) {
+            if let Some(reader) = reader {
+                return self.store.hydrate_git_visible(scope, hits, reader).await;
+            }
+            events.retain(|event| !is_git_metadata(event));
+        }
+        Ok(events)
+    }
+
+    async fn search_inner(
+        &self,
+        query: &SearchQuery,
+        git_reader: Option<buzz_db::git_visibility::Reader>,
+    ) -> Result<SearchResult, SearchError> {
         use backend::{primary, Engine, Route};
         let route = match &self.opensearch {
+            None if !query.has.is_empty() => {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            }
             None => Route::Postgres,
-            Some(opensearch) => opensearch.route(query),
+            Some(opensearch) => opensearch.route(query)?,
         };
         let postgres = || {
             primary(Engine::Postgres, query, async {
-                Ok(self.store.search(query).await?)
+                Ok(match git_reader {
+                    Some(reader) => self.store.search_git_visible(query, reader).await?,
+                    None => self.store.search(query).await?,
+                })
             })
         };
         match route {
@@ -186,11 +270,14 @@ impl SearchService {
     /// ranking evaluation. It asks the backend that would serve the search,
     /// Postgres while the relay shadows, and records no metrics.
     pub async fn search_scored(&self, query: &SearchQuery) -> Result<ScoredResult, SearchError> {
-        match self
-            .opensearch
-            .as_ref()
-            .and_then(|opensearch| opensearch.serving(query))
-        {
+        let target = match &self.opensearch {
+            None if !query.has.is_empty() => {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            }
+            None => None,
+            Some(opensearch) => opensearch.serving(query)?,
+        };
+        match target {
             Some(target) => {
                 target
                     .resolve()

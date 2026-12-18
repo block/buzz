@@ -8,6 +8,7 @@ use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use super::{
+    attention::earns_attention_sql,
     model::{FILL_SCAN, HORIZON_SECONDS, PREVIEW_CHARS},
     writer::{channel_merge_sql, not_future, thread_merge_sql},
 };
@@ -80,10 +81,7 @@ fn channel_wanting() -> String {
         WHERE n.received_at > COALESCE(h.head_received_at, '-infinity')
             AND n.kind IN ({kinds}) AND n.deleted_at IS NULL
             AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(
-                    CASE WHEN jsonb_typeof(n.tags) = 'array' THEN n.tags ELSE '[]'::jsonb END
-                ) AS tag
-                WHERE tag->>0 = 'audience' AND tag->>1 = 'agents'))
+            AND {earns})
     OR (h.head_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.head_created_at
             AND e.id = h.head_id AND e.deleted_at IS NULL))
@@ -91,6 +89,7 @@ fn channel_wanting() -> String {
         WHERE e.community_id = h.community_id AND e.created_at = h.head_edit_at
             AND e.id = h.head_edit_id AND e.deleted_at IS NULL)))",
         kinds = eligible_sql(),
+        earns = earns_attention_sql("n.tags"),
     )
 }
 
@@ -153,23 +152,20 @@ impl Wanting {
     }
 }
 
-/// The person's joined channels and listed threads whose shared row is missing,
-/// behind the log, or names a deleted message. `only_*` restrict the check to
-/// named rows.
-pub(super) async fn wanting(
+/// The person's joined channels whose shared row is missing, behind the log,
+/// or names a deleted message; `only` restricts the check to those channels.
+pub(super) async fn wanting_channels(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
-    only_channels: Option<&[Uuid]>,
-    only_roots: Option<&[Vec<u8>]>,
-) -> Result<Wanting> {
-    let mut wanting = Wanting::default();
+    only: Option<&[Uuid]>,
+) -> Result<Vec<Uuid>> {
     // scope-lint: manual: cm, c, h on community_id = $1; channel_wanting() probes key on c.community_id
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
                 AND {wanting}
@@ -179,13 +175,21 @@ pub(super) async fn wanting(
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
-    .bind(only_channels)
+    .bind(only)
     .bind(MAX_WANTING)
     .fetch_all(&mut *conn)
     .await?;
-    for row in rows {
-        wanting.channels.push(row.try_get("id")?);
-    }
+    rows.iter().map(|row| Ok(row.try_get("id")?)).collect()
+}
+
+/// The person's listed threads whose shared row is missing, behind the log,
+/// or names a deleted message; `only` restricts the check to those roots.
+pub(super) async fn wanting_threads(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    only: Option<&[Vec<u8>]>,
+) -> Result<Vec<(Uuid, Vec<u8>)>> {
     // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
@@ -195,7 +199,7 @@ pub(super) async fn wanting(
                 -- Ranked only among threads the read lists, so a left or
                 -- deleted channel's threads take no probe and are not rebuilt.
                 JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                    AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
                     AND c.deleted_at IS NULL AND {legacy}
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
@@ -213,18 +217,15 @@ pub(super) async fn wanting(
     )))
     .bind(community.as_uuid())
     .bind(actor.as_slice())
-    .bind(only_roots)
+    .bind(only)
     .bind(MAX_WANTING)
     .bind(HORIZON_SECONDS as f64)
     .bind(MAX_THREAD_PROBES)
     .fetch_all(&mut *conn)
     .await?;
-    for row in rows {
-        wanting
-            .threads
-            .push((row.try_get("channel_id")?, row.try_get("root_id")?));
-    }
-    Ok(wanting)
+    rows.iter()
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("root_id")?)))
+        .collect()
 }
 
 impl Db {
@@ -543,10 +544,7 @@ async fn fill_channels(
                     AND tm.event_created_at = recent.created_at AND tm.event_id = recent.id
                 WHERE recent.kind = ANY($3) AND recent.deleted_at IS NULL
                     AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(recent.tags)
-                            = 'array' THEN recent.tags ELSE '[]'::jsonb END) AS tag
-                        WHERE tag->>0 = 'audience' AND tag->>1 = 'agents')
+                    AND {earns}
                 ORDER BY recent.received_at DESC, recent.id LIMIT 1
             ) t ON true
             LEFT JOIN LATERAL (
@@ -562,6 +560,7 @@ async fn fill_channels(
             &not_future("EXCLUDED.seen_at")
         ),
         target = crate::store::media::MEDIA_EDIT_TARGET_SQL,
+        earns = earns_attention_sql("recent.tags"),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())

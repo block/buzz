@@ -2,41 +2,18 @@
 //! more `v1=<hex>` signatures in `X-PagerDuty-Signature`; during a
 //! provider-side rotation both the old and new signature are present.
 use super::{
-    header_str, matching_secret, valid_delivery_id, valid_event_type, ProviderAdapter,
-    SecretPolicy, VerificationSecret, Verified, VerifyError,
+    hmac_signature, valid_delivery_id, valid_event_type, ProviderAdapter, SecretPolicy,
+    VerificationSecret, Verified, VerifyError,
 };
 use crate::store::Provider;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
 
 const SIGNATURE_HEADER: &str = "x-pagerduty-signature";
-const MAX_SIGNATURES: usize = 8;
 
 /// PagerDuty adapter: delivery id from `event.id`, type from
 /// `event.event_type`.
 pub struct PagerDuty;
-
-fn signatures(header: &str) -> Result<Vec<Vec<u8>>, VerifyError> {
-    let mut out = Vec::new();
-    for part in header.split(',') {
-        let hex_digest = part
-            .trim()
-            .strip_prefix("v1=")
-            .ok_or(VerifyError::MalformedHeaders)?;
-        let digest = hex::decode(hex_digest).map_err(|_| VerifyError::MalformedHeaders)?;
-        if digest.len() != 32 {
-            return Err(VerifyError::MalformedHeaders);
-        }
-        out.push(digest);
-        if out.len() > MAX_SIGNATURES {
-            return Err(VerifyError::MalformedHeaders);
-        }
-    }
-    if out.is_empty() {
-        return Err(VerifyError::MalformedHeaders);
-    }
-    Ok(out)
-}
 
 impl ProviderAdapter for PagerDuty {
     fn provider(&self) -> Provider {
@@ -55,27 +32,23 @@ impl ProviderAdapter for PagerDuty {
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
-        let header = header_str(headers, SIGNATURE_HEADER).ok_or(VerifyError::MissingSignature)?;
-        let signatures = signatures(header)?;
-        let secret_id =
-            matching_secret(secrets, body, &signatures).ok_or(VerifyError::BadSignature)?;
+        let secret_id = hmac_signature::verify(SIGNATURE_HEADER, headers, body, secrets)?;
         let payload: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
-        let event = payload.get("event").ok_or(VerifyError::UnsupportedEvent)?;
-        let delivery_id = event
-            .get("id")
+        let delivery_id = payload
+            .pointer("/event/id")
             .and_then(|v| v.as_str())
             .filter(|id| valid_delivery_id(id))
             .ok_or(VerifyError::UnsupportedEvent)?;
-        let event_type = event
-            .get("event_type")
+        let event_type = payload
+            .pointer("/event/event_type")
             .and_then(|v| v.as_str())
             .filter(|t| valid_event_type(t))
             .ok_or(VerifyError::UnsupportedEvent)?;
         Ok(Verified {
+            secret_id,
             delivery_id: delivery_id.to_owned(),
             event_type: event_type.to_owned(),
-            secret_id,
         })
     }
 }
@@ -154,7 +127,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        let many = vec![sign(&secret, BODY); MAX_SIGNATURES + 1].join(",");
+        let many = vec![sign(&secret, BODY); 9].join(",");
         assert_eq!(
             verify(&headers(&many), BODY, std::slice::from_ref(&secret)).unwrap_err(),
             VerifyError::MalformedHeaders
@@ -166,6 +139,7 @@ mod tests {
         let secret = b"s".to_vec();
         for body in [
             &b"not json"[..],
+            br#"{"event":{"id":"x"}}"#,
             br#"{"event":{"event_type":"incident.triggered"}}"#,
             br#"{"event":{"id":"x","event_type":"Incident Triggered"}}"#,
             br#"{"event":{"id":"","event_type":"incident.triggered"}}"#,

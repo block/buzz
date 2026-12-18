@@ -33,7 +33,9 @@ pub use event::{
 };
 
 use crate::config::RelayScheme;
-use crate::metrics::{record_forward, record_forwarder_failure, ForwardResult};
+use crate::metrics::{
+    record_forward, record_forwarder_failure, record_queue_age, ForwardResult, QueueStage,
+};
 use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
@@ -93,6 +95,13 @@ pub struct Forwarder {
 impl Forwarder {
     /// Claim one batch and send it. Returns how many messages were claimed.
     pub async fn run_once(&self) -> Result<usize, StoreError> {
+        // The store dates the lease from this poll, including the time it takes to claim.
+        // A shared socket may already be writing when its publisher is cancelled.
+        // Reserve its write timeout and five more seconds to settle the claim.
+        let lease = std::time::Duration::from_secs(CLAIM_LEASE.num_seconds() as u64);
+        let deadline = tokio::time::Instant::now() + lease
+            - crate::relay_ws::WRITE_TIMEOUT
+            - std::time::Duration::from_secs(5);
         let now = (self.now)();
         let batch = self
             .store
@@ -111,13 +120,32 @@ impl Forwarder {
                 now: self.now,
             };
             tasks.spawn(async move {
-                let outcome = send.attempt(&message).await;
-                if let Err(error) = store
-                    .complete_message(&message, outcome, (send.now)())
-                    .await
-                {
-                    record_forwarder_failure();
-                    tracing::warn!(%error, "webhook gateway could not record send outcome");
+                let outcome = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => send.retry_or_fail(
+                        &message, None, "forwarding attempt reached its lease deadline".into(), None,
+                    ),
+                    outcome = send.attempt(&message) => outcome,
+                };
+                let now = (send.now)();
+                let result = match &outcome {
+                    ForwardOutcome::Accepted { .. } => ForwardResult::Accepted,
+                    ForwardOutcome::Failed { .. } => ForwardResult::Failed,
+                    ForwardOutcome::Retry { .. } | ForwardOutcome::Restamp { .. } => {
+                        ForwardResult::Retry
+                    }
+                };
+                match store.complete_message(&message, outcome, now).await {
+                    // Only a stored outcome counts: a lost claim or a store
+                    // error leaves the message queued for another attempt.
+                    Ok(true) => {
+                        record_queue_age(QueueStage::Forward, result.label(), message.received_at, now)
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        record_forwarder_failure();
+                        tracing::warn!(%error, "webhook gateway could not record send outcome");
+                    }
                 }
             });
         }
@@ -175,6 +203,7 @@ impl Sender {
             event_id,
             error,
             next_attempt_at: next_attempt(message.attempts, now),
+            renew_join: false,
         }
     }
 
@@ -207,44 +236,106 @@ impl Sender {
             let error = format!("signed message exceeds {MAX_FRAME_BYTES} bytes");
             return failed(None, error);
         }
+        // A new claimant can take over while the custodian is responding.
+        if message.signed_event.is_none()
+            && matches!(author, Identity::Remote { .. })
+            && !matches!(
+                self.store.save_signed_event(message, &event).await,
+                Ok(true)
+            )
+        {
+            let error = "signed event could not be journaled under this claim".into();
+            return self.retry_or_fail(message, None, error, None);
+        }
+        if message.caller_selected {
+            if let Err(outcome) = self
+                .ensure_membership(message, &events, pubkey, &author)
+                .await
+            {
+                return outcome;
+            }
+        }
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
         self.submitted(message, event_id, result, started.elapsed().as_secs_f64())
     }
 
-    /// Sign the message as `author`. A custodian's event is journaled before
-    /// its first send, so every retry sends that event instead of signing anew.
+    /// A provider-selected channel may accept posts from nonmembers, so
+    /// check membership before publishing even when a post would succeed.
+    async fn ensure_membership(
+        &self,
+        message: &ClaimedMessage,
+        events: &Url,
+        agent: nostr::PublicKey,
+        author: &Identity,
+    ) -> Result<(), ForwardOutcome> {
+        let mut count = events.clone();
+        count.set_path("/count");
+        let retry = |reason| self.retry_or_fail(message, None, reason, None);
+        let is_member = || {
+            self.client
+                .is_member(&count, message.channel_id, agent, author)
+        };
+        if is_member().await.map_err(retry)? {
+            return Ok(());
+        }
+        let stamp = message.join_signed_at.unwrap_or(message.signed_at);
+        let at = nostr::Timestamp::from_secs(stamp.timestamp().max(0) as u64);
+        let join = author
+            .sign_join(message.channel_id, at)
+            .await
+            .map_err(|e| match e {
+                SignerError::Unavailable(_) => retry(e.to_string()),
+                SignerError::Unconfigured(_) => failed(None, e.to_string()),
+            })?;
+        match self.client.submit(events, &join, author).await {
+            SubmitResult::Accepted => {
+                if is_member().await.map_err(retry)? {
+                    return Ok(());
+                }
+                // Replaying a stored 9021 skips its membership write on the relay.
+                let mut outcome = retry("agent still absent after accepted channel join".into());
+                if let ForwardOutcome::Retry { renew_join, .. } = &mut outcome {
+                    *renew_join = true;
+                }
+                Err(outcome)
+            }
+            // The relay refuses private self-joins even for an invited member
+            // whose roster entry has not been published yet.
+            SubmitResult::Rejected(reason) if reason == "restricted: channel is private" => {
+                Err(retry(format!("channel join rejected: {reason}")))
+            }
+            SubmitResult::Rejected(reason) => {
+                Err(failed(None, format!("channel join rejected: {reason}")))
+            }
+            SubmitResult::Retry(reason) => Err(retry(format!("channel join: {reason}"))),
+        }
+    }
+
+    /// Sign the message as `author`.
     async fn sign(
         &self,
         author: &Identity,
         message: &ClaimedMessage,
     ) -> Result<nostr::Event, ForwardOutcome> {
-        let (custodian, agent) = match author {
+        match author {
             Identity::Local(signer) => {
-                return build_message_event(signer, message).await.map_err(|error| {
+                build_message_event(signer, message).await.map_err(|error| {
                     let error = format!("event signing failed: {error}");
                     self.retry_or_fail(message, None, error, None)
                 })
             }
-            Identity::Remote { custodian, agent } => (custodian, *agent),
-        };
-        let event = match custodian.sign_message(agent, message).await {
-            Ok(event) => event,
-            Err(error @ SignerError::Unconfigured(_)) => {
-                return Err(failed(None, error.to_string()))
-            }
-            Err(error) => return Err(self.retry_or_fail(message, None, error.to_string(), None)),
-        };
-        // A new claimant can take over while the custodian is responding.
-        if !matches!(
-            self.store.save_signed_event(message, &event).await,
-            Ok(true)
-        ) {
-            let error = "signed event could not be journaled under this claim".into();
-            return Err(self.retry_or_fail(message, None, error, None));
+            Identity::Remote { custodian, agent } => custodian
+                .sign_message(*agent, message)
+                .await
+                .map_err(|error| match error {
+                    SignerError::Unconfigured(_) => failed(None, error.to_string()),
+                    SignerError::Unavailable(_) => {
+                        self.retry_or_fail(message, None, error.to_string(), None)
+                    }
+                }),
         }
-        Ok(event)
     }
 
     fn submitted(

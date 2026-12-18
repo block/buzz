@@ -82,7 +82,7 @@ pub(super) struct Principal {
     pub(super) actor: nostr::PublicKey,
     pub(super) has_enforced_assertion: bool,
     signed_at: Option<u64>,
-    token_owner: Option<nostr::PublicKey>,
+    token_owner: Option<crate::nip_fi_http::TokenOwner>,
 }
 
 impl Principal {
@@ -238,16 +238,20 @@ async fn admission_checks(
     Ok(())
 }
 
-/// Largest serialized API response; a larger one is a 503.
+/// Largest serialized API response, except a `since` read; a larger one is
+/// a 503.
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(super) fn response(value: impl serde::Serialize) -> Result<Response, Error> {
-    json_response(serde_json::to_vec(&value).map_err(|_| Error::unavailable())?)
+    json_response(
+        serde_json::to_vec(&value).map_err(|_| Error::unavailable())?,
+        MAX_RESPONSE_BYTES,
+    )
 }
 
-/// A response of JSON already serialized.
-pub(super) fn json_response(bytes: Vec<u8>) -> Result<Response, Error> {
-    if bytes.len() > MAX_RESPONSE_BYTES {
+/// A response of JSON already serialized; a 503 when longer than `limit`.
+pub(super) fn json_response(bytes: Vec<u8>, limit: usize) -> Result<Response, Error> {
+    if bytes.len() > limit {
         return Err(Error::unavailable());
     }
     Ok((

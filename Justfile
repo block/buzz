@@ -104,8 +104,9 @@ scope-lint-check:
     cargo run -q -p buzz-scope-lint -- crates/buzz-relay
 
 # Fail when a migration or a desired-state schema file breaks a rule in
-# docs/database.md: new triggers, functions or foreign keys, data writes,
-# a missing lock_timeout, community_id keys, or the schema layout.
+# docs/database.md: migration timestamp naming, new triggers, functions or
+# foreign keys, data writes, a missing lock_timeout, community_id keys, or
+# the schema layout.
 migration-lint:
     cargo run -q -p buzz-migration-lint
 
@@ -129,6 +130,10 @@ fmt:
 # Check formatting without modifying files
 fmt-check:
     cargo fmt --all -- --check
+
+# Prove the governed Git decision (crates/buzz-git-gate) with Verus
+verify-git-gate:
+    ./scripts/verify-git-gate.sh
 
 # Run clippy with warnings as errors
 clippy:
@@ -236,10 +241,7 @@ test-unit:
         # hand-maintained allowlist here.
         cargo nextest run --workspace --profile unit-ci
         # Feature-gated suites that --workspace default features do not cover.
-        # buzz-feature-flags is excluded from unit-ci because --workspace
-        # unifies rustls `ring` + `aws-lc-rs`, and runs here with LaunchDarkly.
         cargo nextest run -p buzz-core --features http-client
-        cargo nextest run -p buzz-feature-flags --features launchdarkly
         cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
         # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`
         # feature; keep checking `buzz-workflow` without `reqwest` so its
@@ -290,15 +292,6 @@ test-search *ARGS:
 test-media-access:
     "{{justfile_directory()}}/bin/just" test-postgres -p buzz-relay -p buzz-db --lib -E 'test(/^api::media_access_postgres_tests::/) | test(effective_edit_uses_target_index) | test(historical_edit_preflight)'
 
-# Regenerate the model-capability normative corpus from the production Rust
-# resolver. The corpus is a golden snapshot, never hand-edited: this runs the
-# `#[ignore]`d writer test in buzz-agent, which serializes `resolve()` over the
-# inputs-only question table to scripts/normative-corpus.json. Run this after
-# any model-capabilities.json edit, then commit the regenerated file. The
-# `corpus_matches_generated_snapshot` gate fails CI if the committed file drifts.
-regen-model-corpus:
-    cargo test -p buzz-agent --lib model_capabilities::tests::regen_corpus_file -- --ignored --exact
-
 # Real serve->client->inference on this machine (not CI).
 mesh-e2e-hardware:
     #!/usr/bin/env bash
@@ -312,14 +305,12 @@ mesh-e2e-admission:
     set -euo pipefail
     cargo run -p buzz-mesh-smoke --example mesh_admission_smoke
 
-# Full hardware confidence suite: routing, owner admission, and real agent inference.
+# Full hardware confidence suite: routing and owner admission.
 mesh-e2e-confidence:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release -p buzz-agent -p buzz-dev-mcp
     cargo run -p buzz-mesh-smoke --example mesh_serve_client_smoke
     cargo run -p buzz-mesh-smoke --example mesh_admission_smoke
-    cargo run -p buzz-mesh-smoke --example mesh_agent_e2e
 
 # ─── Run ──────────────────────────────────────────────────────────────────────
 
@@ -456,6 +447,34 @@ web-e2e-smoke:
 # Apply database migrations
 migrate: _ensure-migrations
 
+# Create a new timestamped migration file (target: relay, push-gateway, or webhook-gateway)
+new-migration name target="relay":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LC_ALL=C
+    name={{quote(name)}}
+    target={{quote(target)}}
+    case "$target" in
+        relay) dir="migrations" ;;
+        push-gateway) dir="crates/buzz-push-gateway/migrations" ;;
+        webhook-gateway) dir="crates/buzz-webhook-gateway/migrations" ;;
+        *)
+            echo "Error: unknown target '$target' (expected: relay, push-gateway, webhook-gateway)" >&2
+            exit 1 ;;
+    esac
+    if [[ ! "$name" =~ ^[a-z0-9_]+$ || "$name" == _* || "$name" == *_ || "$name" == *__* || ! "$name" =~ [a-z] ]]; then
+        echo "Error: migration name '$name' must be lowercase snake_case (e.g. add_widget_index)" >&2
+        exit 1
+    fi
+    ts="$(date -u +%Y%m%d%H%M%S)"
+    if compgen -G "${dir}/${ts}_*.sql" >/dev/null; then
+        echo "Error: a migration with timestamp ${ts} already exists in ${dir}; retry in a second" >&2
+        exit 1
+    fi
+    file="${dir}/${ts}_${name}.sql"
+    printf "SET LOCAL lock_timeout = '5s';\n\n" > "$file"
+    echo "Created ${file}"
+
 # ─── Utilities ────────────────────────────────────────────────────────────────
 
 # Remove build artifacts
@@ -465,6 +484,10 @@ clean:
 # Check the Rust workspace compiles without producing binaries
 check-compile:
     cargo check --workspace --all-targets
+
+# Regenerate docs/relay-settings.md from crates/buzz-relay/src/settings/mod.rs
+relay-settings-doc:
+    BUZZ_WRITE_SETTINGS_DOC=1 cargo test -p buzz-relay --lib -- --exact settings::tests::relay_settings_doc_is_current
 
 # ─── Release ─────────────────────────────────────────────────────────────────
 
@@ -636,61 +659,3 @@ _release-pr lane version:
         echo "Release PR opened: ${PR_URL}"
     fi
     echo "Merge it to trigger the release build."
-
-# ─── Agent Harness ────────────────────────────────────────────────────────────
-
-# Run a goose agent connected to a Buzz relay (foreground)
-goose relay="ws://localhost:3000" agents="1" heartbeat="0" prompt="" key="$BUZZ_PRIVATE_KEY":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    source ./scripts/_goose-env.sh "{{relay}}" "{{key}}" "{{agents}}" "{{heartbeat}}" "{{prompt}}"
-    exec env "${env_args[@]}" ./target/release/buzz-acp
-
-# Run a goose agent in the background (screen session named 'goose-agent-N')
-goose-bg relay="ws://localhost:3000" agents="1" heartbeat="0" prompt="" key="$BUZZ_PRIVATE_KEY":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    source ./scripts/_goose-env.sh "{{relay}}" "{{key}}" "{{agents}}" "{{heartbeat}}" "{{prompt}}"
-    screen -dmS goose-agent-{{agents}} bash -c "$(printf '%q ' env "${env_args[@]}") ./target/release/buzz-acp"
-    echo "Agent running in screen session 'goose-agent-{{agents}}'. Attach with: screen -r goose-agent-{{agents}}"
-
-# ─── Benchmarking ─────────────────────────────────────────────────────────────
-
-# Run the Buzz orchestra benchmark — TB defaults to leaderboard-eligible k=5; Buzz task layers default to regression k=1 and workflow k=3. Stands up its own Docker stack; other flags pass to benchmark.py (--dataset/--path, --layer, --include-task, --attempts, --manifest, --dry-run, ...)
-benchmark *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    uv run --project benchmarks/harbor-buzz-orchestra/testbed \
-        benchmarks/harbor-buzz-orchestra/scripts/benchmark.py {{ARGS}}
-
-# Run the benchmark adapter + testbed gate exactly as CI does (pytest + ruff, pinned ruff from pyproject)
-benchmark-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd "{{justfile_directory()}}/benchmarks/harbor-buzz-orchestra"
-    # CI installs the dev extra with pip, so pyproject — not uv.lock — decides
-    # which ruff lints. Read the pin from there so this recipe cannot drift
-    # from the workflow (a floating specifier once meant CI failed on RUF100
-    # while the locked local ruff passed).
-    ruff_pin="$(grep -oE 'ruff==[0-9.]+' pyproject.toml | head -1 | cut -d= -f3)"
-    for project in . testbed; do
-        (
-            cd "$project"
-            echo "── harbor-buzz-orchestra/$project (ruff $ruff_pin)"
-            uv run --frozen pytest -q
-            uvx "ruff@$ruff_pin" check .
-            uvx "ruff@$ruff_pin" format --check .
-        )
-    done
-    # The task verifiers live in the sibling benchmarks/buzz-dataset, so they
-    # need the harness config passed explicitly to stay linted.
-    echo "── buzz-dataset (ruff $ruff_pin)"
-    uvx "ruff@$ruff_pin" check --config pyproject.toml ../buzz-dataset
-    uvx "ruff@$ruff_pin" format --check --config pyproject.toml ../buzz-dataset
-
-# Stop the benchmark Docker stack (state and channels are kept)
-benchmark-down:
-    docker compose --project-name buzz-benchmark down

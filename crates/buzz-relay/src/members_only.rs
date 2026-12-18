@@ -23,6 +23,17 @@ pub(crate) async fn for_tenant(state: &AppState, tenant: &TenantContext) -> Resu
     }
 }
 
+/// [`authoritative`] in a Git decision's own transaction.
+pub(crate) async fn in_tx(
+    state: &AppState,
+    tx: &mut buzz_db::CommunityTx,
+) -> buzz_db::Result<bool> {
+    if state.config.require_relay_membership {
+        return Ok(true);
+    }
+    buzz_db::git_land::members_only(tx).await
+}
+
 /// Writer read, never a cache. An inactive community fails closed; a missing
 /// row stays open, as before this setting.
 pub(crate) async fn authoritative(

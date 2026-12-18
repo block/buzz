@@ -199,8 +199,8 @@ pub async fn fetch_by_slug(client: &BuzzClient, slug: &str) -> Result<Vec<Event>
 /// Accepts:
 /// - `"me"` → the CLI's own keypair.
 /// - 64-hex pubkey → parsed directly.
-/// - anything else → treated as a petname / display name, searched against
-///   kind:0 profiles. Exact-one match required; ambiguity is a hard error.
+/// - anything else → an npub or a name, resolved as `messages --author` does
+///   (verified names first). Exact-one match required; ambiguity is an error.
 pub async fn resolve_author(client: &BuzzClient, author_flag: &str) -> Result<PublicKey, CliError> {
     if author_flag == "me" {
         return Ok(client.public_key());
@@ -209,38 +209,8 @@ pub async fn resolve_author(client: &BuzzClient, author_flag: &str) -> Result<Pu
         return PublicKey::from_hex(author_flag)
             .map_err(|e| CliError::Usage(format!("invalid pubkey: {e}")));
     }
-    // Petname lookup: NIP-50 search on kind:0, then exact-name filter.
-    let filter = serde_json::json!({
-        "kinds": [0],
-        "search": author_flag,
-        "limit": 100,
-    });
-    let raw = client.query(&filter).await?;
-    let events = parse_events(&raw)?;
-    let lower = author_flag.to_ascii_lowercase();
-    let matches: Vec<&Event> = events
-        .iter()
-        .filter(|e| {
-            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&e.content) else {
-                return false;
-            };
-            let name = meta
-                .get("display_name")
-                .or_else(|| meta.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            name.to_ascii_lowercase() == lower
-        })
-        .collect();
-    match matches.len() {
-        0 => Err(CliError::Usage(format!(
-            "no user found with display_name {author_flag:?}; pass a 64-hex pubkey or \"me\""
-        ))),
-        1 => Ok(matches[0].pubkey),
-        n => Err(CliError::Usage(format!(
-            "{n} users match display_name {author_flag:?}; disambiguate with --author <hex-pubkey>"
-        ))),
-    }
+    let hex = crate::commands::messages::resolve_author(client, author_flag).await?;
+    PublicKey::from_hex(&hex).map_err(|e| CliError::Usage(format!("invalid pubkey: {e}")))
 }
 
 /// Parse a `--naddr` flag. Accepts:

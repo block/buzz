@@ -337,6 +337,34 @@ async fn create_approval_rejects_missing_workflow_or_run_without_foreign_keys() 
         approve(workflow, other_run, "run-elsewhere").await,
         "workflow_run",
     );
+    // Both exist in this community, but the run belongs to a workflow in
+    // another channel.
+    let channel = new_channel(&db, community, &owner).await;
+    let channel_workflow = create_workflow(
+        &db.pool,
+        community,
+        Some(channel),
+        &owner,
+        "reference-test-channel",
+        DEFINITION,
+        &[0; 32],
+    )
+    .await
+    .expect("channel workflow");
+    let channel_run = create_workflow_run(
+        &db.pool,
+        community,
+        channel_workflow,
+        None,
+        None,
+        &RunCause::Schedule,
+    )
+    .await
+    .expect("channel run");
+    assert_not_found(
+        approve(workflow, channel_run, "run-of-other-workflow").await,
+        "workflow_run",
+    );
     assert_eq!(count(&db, "workflow_approvals", community).await, 0);
     assert_eq!(count(&db, "workflow_approvals", other).await, 0);
 

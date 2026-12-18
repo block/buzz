@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One authenticated connection; the caller owns reconnect and message routing.
 pub struct RelaySession {
@@ -45,16 +45,28 @@ impl RelaySession {
         url: &str,
         signer: &Arc<dyn NostrSigner>,
         auth_tag: Option<&Tag>,
+        auth_url: &str,
     ) -> Result<Self, WsClientError> {
-        let connection = timeout(
-            CONNECT_TIMEOUT,
-            NostrWsConnection::connect_authenticated(url, signer, auth_tag),
-        )
+        let connection = timeout(CONNECT_TIMEOUT, async {
+            let mut connection = NostrWsConnection::connect(url).await?;
+            connection
+                .authenticate_for(auth_url, signer, auth_tag)
+                .await?;
+            Ok::<_, WsClientError>(connection)
+        })
         .await
         .map_err(|_| WsClientError::Timeout)??;
         Ok(Self {
             transport: Transport::Local(Box::new(connection)),
         })
+    }
+
+    /// Keep one shared route available for membership checks and delivery recovery.
+    pub(crate) fn live_subscription_limit(&self) -> usize {
+        match self.transport {
+            Transport::Local(_) => 1_024,
+            Transport::Remote(_) => shared::CAPACITY - 1,
+        }
     }
 
     /// Send a subscription with raw Nostr filter objects.
@@ -119,6 +131,10 @@ mod tests {
             assert_eq!(auth[0], "AUTH");
             let auth_event: Event = serde_json::from_value(auth[1].clone()).unwrap();
             auth_event.verify().unwrap();
+            assert!(auth_event
+                .tags
+                .iter()
+                .any(|tag| tag.as_slice() == ["relay", "wss://example.org/"]));
             ws.send(Message::Text(
                 json!(["OK", auth_event.id.to_hex(), true, ""])
                     .to_string()
@@ -146,7 +162,9 @@ mod tests {
             assert_eq!(close, json!(["CLOSE", "sub"]));
         });
         let signer: Arc<dyn NostrSigner> = Arc::new(keys);
-        let mut session = RelaySession::connect(&url, &signer, None).await.unwrap();
+        let mut session = RelaySession::connect(&url, &signer, None, "wss://example.org/")
+            .await
+            .unwrap();
         session
             .request(
                 "sub",

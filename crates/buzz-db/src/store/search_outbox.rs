@@ -87,15 +87,20 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
                       AND column_name = 'generation' \
                 ) \
                 AND to_regclass('public.search_index_version') IS NOT NULL \
-                AND to_regclass('public.search_index_generations') IS NOT NULL",
+                AND EXISTS ( \
+                    SELECT 1 FROM information_schema.columns \
+                    WHERE table_schema = 'public' \
+                      AND table_name = 'search_index_generations' \
+                      AND column_name = 'promoted_at' \
+                )",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
             "the search_outbox table (with parked_at and generation), search_index_version \
-             sequence or search_index_generations table is missing; run migrations before \
-             enabling search indexing"
+             sequence or search_index_generations table (with promoted_at) is missing; run \
+             migrations before enabling search indexing"
                 .into(),
         ));
     }
@@ -298,6 +303,9 @@ pub struct SearchDocument {
     pub thread_root: Option<[u8; 32]>,
     /// Hex public keys the event mentions.
     pub mentions: Vec<String>,
+    /// Sorted, deduplicated content and attachment facets (`"code"`, `"file"`,
+    /// `"image"`, `"link"`, `"video"`).
+    pub has: Vec<String>,
 }
 
 /// One claimed row in [`SearchOutboxBatch`].
@@ -306,6 +314,41 @@ struct ClaimedRow {
     event_id: [u8; 32],
     event_created_at: DateTime<Utc>,
     generation: Option<i64>,
+    /// When the row was queued, on the Postgres clock (`created_at`).
+    queued_at: DateTime<Utc>,
+    /// The transaction that last wrote the row (`xmin`, as text).
+    xmin: String,
+}
+
+/// A message a batch indexes for the first time: its row is the one the
+/// transaction that stored the message queued, untouched since.
+///
+/// The row and the event share their `xmin`, the transaction that wrote
+/// both, which tells this row apart from every other kind: backfill and
+/// rows the indexer re-queues are queued by later transactions, an edit or
+/// an author's new owner queues an event stored earlier, and a row the indexer parks or narrows to one generation is
+/// updated, which changes its `xmin`. A row left untouched for a retry, as
+/// after a failed bulk write, is still new: its sample then covers the wait
+/// for the retry, as a user's search would. A deletion's event is in
+/// [`SearchOutboxBatch::removed`], never here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewMessage {
+    /// Event id.
+    pub event_id: [u8; 32],
+    /// How long before the claim the transaction that stored the message
+    /// started, on the Postgres clock (the row's `created_at`, which is that
+    /// transaction's `now()`). Neither the signed `created_at` nor a relay's
+    /// clock is involved.
+    pub age_at_claim: std::time::Duration,
+    /// When the claim read that age, on this process's monotonic clock.
+    pub claimed: std::time::Instant,
+}
+
+impl NewMessage {
+    /// How long ago the transaction that stored the message started.
+    pub fn age(&self) -> std::time::Duration {
+        self.age_at_claim + self.claimed.elapsed()
+    }
 }
 
 /// Per-generation outcomes for a batch's events, passed to
@@ -350,9 +393,18 @@ pub struct SearchOutboxBatch {
     pub idle_limit: Option<std::time::Duration>,
     /// Whether this batch was claimed from the parked lane (`parked_at IS NOT NULL`).
     parked: bool,
+    /// The documents this batch writes for the first time; see [`NewMessage`].
+    new_messages: Vec<NewMessage>,
 }
 
 impl SearchOutboxBatch {
+    /// The documents this batch writes for the first time, in event order:
+    /// messages whose row was queued by the transaction that stored them. A
+    /// parked batch has none.
+    pub fn new_messages(&self) -> &[NewMessage] {
+        &self.new_messages
+    }
+
     /// The community every row in the batch belongs to.
     pub fn community(&self) -> CommunityId {
         self.tx.community()
@@ -797,7 +849,15 @@ pub async fn claim_batch_share(
     skip: &[CommunityId],
     workers: usize,
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Active { workers }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Active { workers },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_batch_share`] scoped to the leader's known writable `generations`.
@@ -817,6 +877,7 @@ pub async fn claim_batch_share_for(
         skip,
         ClaimMode::Active { workers },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -833,7 +894,15 @@ pub async fn claim_parked_batch(
     cooldown: std::time::Duration,
     skip: &[CommunityId],
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Parked { cooldown }, None).await
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Parked { cooldown },
+        None,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await
 }
 
 /// [`claim_parked_batch`] scoped to the leader's known writable `generations`.
@@ -850,6 +919,7 @@ pub async fn claim_parked_batch_for(
         skip,
         ClaimMode::Parked { cooldown },
         Some(generations),
+        crate::observability::WriterOperation::Maintenance,
     )
     .await
 }
@@ -881,6 +951,7 @@ async fn claim_batch_inner(
     skip: &[CommunityId],
     mode: ClaimMode,
     known_writable: Option<&[i64]>,
+    operation: crate::observability::WriterOperation,
 ) -> Result<Option<SearchOutboxBatch>> {
     let workers = match mode {
         ClaimMode::Active { workers } => i32::try_from(workers.max(1)).unwrap_or(CLAIM_PARTITIONS),
@@ -949,12 +1020,8 @@ async fn claim_batch_inner(
             return Ok(None);
         };
         let community = CommunityId::from_uuid(id);
-        let Some(mut tx) = crate::begin_community_sweep_transaction(
-            pool,
-            community,
-            crate::observability::WriterOperation::Maintenance,
-        )
-        .await?
+        let Some(mut tx) =
+            crate::begin_community_sweep_transaction(pool, community, operation).await?
         else {
             refused.push(id);
             candidate_attempts += 1;
@@ -1012,7 +1079,8 @@ async fn claim_batch_inner(
         }
         let claim_sql = match mode {
             ClaimMode::Active { .. } => format!(
-                "SELECT o.id, o.event_id, o.event_created_at, o.generation \
+                "SELECT o.id, o.event_id, o.event_created_at, o.generation, \
+                        o.created_at, o.xmin::text AS row_xmin \
                  FROM search_outbox o \
                  WHERE o.community_id = $1 AND o.parked_at IS NULL \
                    AND get_byte(o.event_id, 0) % $3 = ANY($4) \
@@ -1022,7 +1090,8 @@ async fn claim_batch_inner(
                  LIMIT $2"
             ),
             ClaimMode::Parked { .. } => format!(
-                "SELECT o.id, o.event_id, o.event_created_at, o.generation \
+                "SELECT o.id, o.event_id, o.event_created_at, o.generation, \
+                        o.created_at, o.xmin::text AS row_xmin \
                  FROM search_outbox o \
                  WHERE o.community_id = $1 AND o.parked_at IS NOT NULL \
                    AND o.parked_at <= now() - make_interval(secs => $5) \
@@ -1103,6 +1172,8 @@ async fn claim_batch_inner(
                 event_id: event,
                 event_created_at,
                 generation,
+                queued_at: row.try_get("created_at")?,
+                xmin: row.try_get("row_xmin")?,
             });
             queued.insert(event, event_created_at);
         }
@@ -1133,6 +1204,7 @@ async fn claim_batch_inner(
                     version: 0,
                     idle_limit: None,
                     parked: matches!(mode, ClaimMode::Parked { .. }),
+                    new_messages: Vec::new(),
                 }));
             }
             refused.push(id);
@@ -1140,22 +1212,29 @@ async fn claim_batch_inner(
             continue;
         }
 
-        let documents = read_documents(&mut tx, &queued).await?;
-        let (version, idle_limit_ms): (i64, i64) = sqlx::query_as(
+        let read = read_documents_with_xmin(&mut tx, &queued).await?;
+        let (version, idle_limit_ms, read_at): (i64, i64, DateTime<Utc>) = sqlx::query_as(
             "SELECT nextval('search_index_version'), \
                     (EXTRACT(EPOCH FROM current_setting('idle_in_transaction_session_timeout')::interval) \
-                     * 1000)::bigint",
+                     * 1000)::bigint, \
+                    clock_timestamp()",
         )
         .fetch_one(tx.conn())
         .await?;
+        let read_instant = std::time::Instant::now();
         let idle_limit = u64::try_from(idle_limit_ms)
             .ok()
             .filter(|limit| *limit > 0)
             .map(std::time::Duration::from_millis);
-        for document in &documents {
+        let mut documents = Vec::with_capacity(read.len());
+        let mut event_xmins = std::collections::HashMap::with_capacity(read.len());
+        for (document, xmin) in read {
             queued.remove(&document.event_id);
+            event_xmins.insert(document.event_id, xmin);
+            documents.push(document);
         }
         let removed = queued.into_keys().collect();
+        let new_messages = new_messages(&claimed, &event_xmins, read_at, read_instant);
         return Ok(Some(SearchOutboxBatch {
             tx,
             rows: claimed,
@@ -1164,17 +1243,45 @@ async fn claim_batch_inner(
             version,
             idle_limit,
             parked: matches!(mode, ClaimMode::Parked { .. }),
+            new_messages,
         }));
     }
     Ok(None)
 }
 
+/// The claimed rows queued by the transaction that stored their event and
+/// untouched since, whose event is written now (see [`NewMessage`]), in
+/// event order. `event_xmins` holds the `xmin` of each event written;
+/// `read_at` is the Postgres clock at the claim, read at `read_instant`.
+fn new_messages(
+    rows: &[ClaimedRow],
+    event_xmins: &std::collections::HashMap<[u8; 32], String>,
+    read_at: DateTime<Utc>,
+    read_instant: std::time::Instant,
+) -> Vec<NewMessage> {
+    let mut found = std::collections::BTreeMap::new();
+    for row in rows {
+        if event_xmins.get(&row.event_id) == Some(&row.xmin) {
+            found.insert(
+                row.event_id,
+                NewMessage {
+                    event_id: row.event_id,
+                    age_at_claim: (read_at - row.queued_at).to_std().unwrap_or_default(),
+                    claimed: read_instant,
+                },
+            );
+        }
+    }
+    found.into_values().collect()
+}
+
 /// Read the current state of each live, searchable queued event, with the
-/// text of its latest live edit in place of its own.
-async fn read_documents(
+/// text of its latest live edit in place of its own, each with the `xmin`
+/// of its event row, as text.
+async fn read_documents_with_xmin(
     tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
-) -> Result<Vec<SearchDocument>> {
+) -> Result<Vec<(SearchDocument, String)>> {
     let community = tx.community();
     let ids: Vec<&[u8]> = queued.keys().map(|id| id.as_slice()).collect();
     let created: Vec<DateTime<Utc>> = queued.values().copied().collect();
@@ -1184,8 +1291,9 @@ async fn read_documents(
     // `idx_events_media_edit_target`, whose predicate needs the literal kind.
     // scope-lint: manual: every events, channels, users, thread_metadata join is on community_id = $1
     let sql = format!(
-        "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, \
+        "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, e.xmin::text AS event_xmin, \
                 COALESCE(edit.content, e.content) AS content, \
+                COALESCE(edit.tags, e.tags) AS tags, \
                 c.channel_type::text AS channel_type, \
                 u.agent_owner_pubkey AS author_owner, \
                 t.root_event_id, \
@@ -1196,7 +1304,7 @@ async fn read_documents(
          JOIN events e \
            ON e.community_id = $1 AND e.created_at = k.created_at AND e.id = k.id \
          LEFT JOIN LATERAL ( \
-             SELECT ed.content FROM events ed \
+             SELECT ed.content, ed.tags FROM events ed \
              WHERE ed.community_id = e.community_id AND ed.channel_id = e.channel_id \
                AND ed.kind = {KIND_MESSAGE_EDIT} AND ed.deleted_at IS NULL \
                AND {target} = e.id \
@@ -1219,13 +1327,16 @@ async fn read_documents(
         .await?;
     let mut documents = Vec::with_capacity(rows.len());
     for row in rows {
-        documents.push(SearchDocument {
+        let content: String = row.try_get("content")?;
+        let tags: serde_json::Value = row.try_get("tags")?;
+        let has = extract_has(&content, &tags);
+        let document = SearchDocument {
             event_id: bytes32(row.try_get("id")?)?,
             kind: row.try_get("kind")?,
             pubkey: bytes32(row.try_get("pubkey")?)?,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
             created_at: row.try_get("created_at")?,
-            content: row.try_get("content")?,
+            content,
             channel_type: row.try_get("channel_type")?,
             author_owner: row
                 .try_get::<Option<Vec<u8>>, _>("author_owner")?
@@ -1236,7 +1347,9 @@ async fn read_documents(
                 .map(bytes32)
                 .transpose()?,
             mentions: row.try_get("mentions")?,
-        });
+            has,
+        };
+        documents.push((document, row.try_get("event_xmin")?));
     }
     Ok(documents)
 }
@@ -1296,11 +1409,30 @@ pub struct OutboxStats {
     pub lag: std::time::Duration,
 }
 
+/// Outbox readiness snapshot for promoting a `building` generation, from
+/// [`SearchOutboxStore::promote_readiness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromoteOutboxStatus {
+    /// Unparked outbox rows tagged with the `building` generation, across
+    /// active communities.
+    pub building_queued: i64,
+    /// Parked outbox rows tagged with the `building` generation, across
+    /// active communities. Parked `NULL` rows from before `start` are excluded
+    /// (the parked retry narrows them per generation).
+    pub building_parked: i64,
+    /// Age of the oldest unparked `NULL`-generation row across active
+    /// communities, on the Postgres clock, or `None` if there are none.
+    pub oldest_null_lag: Option<std::time::Duration>,
+}
+
 /// The search indexer's handle to the queue and its backfill, over the
 /// writer pool. Clone is cheap.
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
     pool: PgPool,
+    /// The pool and operation its checkouts are counted under: the serving
+    /// writer's maintenance, or the search indexer pool's.
+    operation: crate::observability::WriterOperation,
 }
 
 impl crate::Db {
@@ -1308,7 +1440,67 @@ impl crate::Db {
     pub fn search_outbox_store(&self) -> SearchOutboxStore {
         SearchOutboxStore {
             pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::Maintenance,
         }
+    }
+}
+
+/// The search indexer's own writer pool, so its claim transactions, which
+/// stay open for a whole OpenSearch bulk request, never take connections
+/// that serving writes need. Clone is cheap.
+///
+/// It opens no connection until the indexer first uses it, keeps no warm
+/// floor (`min_connections` 0), so idle connections close once the pool's
+/// reaper finds them past their max lifetime or idle timeout, and allows
+/// `workers + 2`: one per drain worker, one for the lease holder's queries
+/// between drains (generation reads, backfill, parked retries and gauges),
+/// and one for the outbox depth sampler. Only the lease holder uses it, so
+/// on every other relay it stays empty.
+#[derive(Debug, Clone)]
+pub struct SearchIndexerPool {
+    pub(crate) pool: PgPool,
+    workers: usize,
+}
+
+impl SearchIndexerPool {
+    /// Create the pool for `workers` (at least one) drain workers, without
+    /// connecting. An indexer given this pool runs that many workers, so the
+    /// pool and the workers are sized from one number. It gets the same
+    /// session timeouts and isolation checks as every writer pool (see
+    /// `Db::connect_writer_pool`), which the indexer relies on to size each
+    /// bulk request. `config`'s reader URL and pool sizes are not used.
+    /// Fails only if the database URL is invalid.
+    pub fn connect(config: &crate::DbConfig, workers: usize) -> Result<Self> {
+        let workers = workers.max(1);
+        let config = crate::DbConfig {
+            read_database_url: None,
+            max_connections: u32::try_from(workers).unwrap_or(u32::MAX).saturating_add(2),
+            min_connections: 0,
+            writer_pool_role: crate::DbPoolRole::SearchIndexer,
+            ..config.clone()
+        };
+        Ok(Self {
+            pool: crate::Db::connect_lazy_writer_pool(&config)?,
+            workers,
+        })
+    }
+
+    /// The drain workers this pool was sized for.
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// The search outbox and backfill over this pool.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+            operation: crate::observability::WriterOperation::SearchIndexerMaintenance,
+        }
+    }
+
+    /// Pool utilisation, for the relay's pool metrics.
+    pub fn pool_stats(&self) -> crate::DbPoolStats {
+        crate::DbPoolStats::from_pool(&self.pool)
     }
 }
 
@@ -1320,7 +1512,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         workers: usize,
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share(&self.pool, limit, skip, workers).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_batch_share_for`].
@@ -1331,7 +1531,15 @@ impl SearchOutboxStore {
         workers: usize,
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_batch_share_for(&self.pool, limit, skip, workers, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Active { workers },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch`].
@@ -1341,7 +1549,15 @@ impl SearchOutboxStore {
         cooldown: std::time::Duration,
         skip: &[CommunityId],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            None,
+            self.operation,
+        )
+        .await
     }
 
     /// See [`claim_parked_batch_for`].
@@ -1352,7 +1568,15 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generations: &[i64],
     ) -> Result<Option<SearchOutboxBatch>> {
-        claim_parked_batch_for(&self.pool, limit, cooldown, skip, generations).await
+        claim_batch_inner(
+            &self.pool,
+            limit,
+            skip,
+            ClaimMode::Parked { cooldown },
+            Some(generations),
+            self.operation,
+        )
+        .await
     }
 
     /// See [`parked_counts`].
@@ -1379,6 +1603,57 @@ impl SearchOutboxStore {
         })
     }
 
+    /// Read the outbox state needed by the blue/green `promote` guards for
+    /// `building_generation`: unparked and parked rows tagged with that
+    /// generation (via the partial `search_outbox_generation` index), plus the
+    /// age of the oldest unparked `NULL`-generation row, across active
+    /// communities.
+    pub async fn promote_readiness(&self, building_generation: i64) -> Result<PromoteOutboxStatus> {
+        // scope-lint: fleet: promote checks outbox readiness across all active communities
+        let (building_queued, building_parked, oldest_null_lag_ms): (i64, i64, Option<i64>) =
+            sqlx::query_as(
+                "SELECT \
+                     (SELECT count(*) FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation = $1 AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
+                     (SELECT count(*) FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation = $1 AND o.parked_at IS NOT NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
+                     (SELECT (EXTRACT(EPOCH FROM now() - min(o.created_at)) * 1000)::bigint \
+                      FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation IS NULL AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL)",
+            )
+            .bind(building_generation)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(PromoteOutboxStatus {
+            building_queued,
+            building_parked,
+            oldest_null_lag: oldest_null_lag_ms
+                .map(|ms| std::time::Duration::from_millis(u64::try_from(ms).unwrap_or_default())),
+        })
+    }
+
+    /// Count unparked outbox rows tagged for `generation` across active
+    /// communities, using the partial `search_outbox_generation` index.
+    pub async fn generation_queued_count(&self, generation: i64) -> Result<i64> {
+        // scope-lint: fleet: indexer gauge reports stalled-build backlog across all active communities
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM search_outbox o \
+             JOIN communities c ON c.id = o.community_id \
+             WHERE o.generation = $1 AND o.parked_at IS NULL \
+               AND c.deletion_state = 'active' AND c.deleted_at IS NULL",
+        )
+        .bind(generation)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
     /// See [`crate::search_backfill::outbox_below`].
     pub async fn backfill_outbox_below(&self, bound: i64) -> Result<bool> {
         crate::search_backfill::outbox_below(&self.pool, bound).await
@@ -1391,7 +1666,8 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
         generation: i64,
     ) -> Result<Option<crate::search_backfill::BackfillStep>> {
-        crate::search_backfill::step(&self.pool, limit, skip, generation).await
+        crate::search_backfill::step_counted_as(&self.pool, limit, skip, generation, self.operation)
+            .await
     }
 
     /// See [`crate::search_backfill::remaining`].
@@ -1409,9 +1685,369 @@ fn bytes32(bytes: Vec<u8>) -> Result<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| crate::DbError::InvalidData(format!("expected 32 bytes, got {}", bytes.len())))
 }
+
+/// Extract sorted, deduplicated content and attachment facets (`"code"`,
+/// `"file"`, `"image"`, `"link"`, `"video"`) from a message's effective
+/// `content` and `tags` JSON array.
+pub fn extract_has(content: &str, tags: &serde_json::Value) -> Vec<String> {
+    let mut has_image = false;
+    let mut has_video = false;
+    let mut has_file = false;
+    let mut imeta_urls: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    if let Some(tag_list) = tags.as_array() {
+        for tag in tag_list {
+            let Some(parts) = tag.as_array() else {
+                continue;
+            };
+            if parts.first().and_then(serde_json::Value::as_str) != Some("imeta") {
+                continue;
+            }
+            let mut mime: Option<&str> = None;
+            for entry in parts.iter().skip(1) {
+                let Some(field) = entry.as_str() else {
+                    continue;
+                };
+                let Some((key, value)) = field.split_once(' ') else {
+                    continue;
+                };
+                match key {
+                    "url" if !value.is_empty() => {
+                        imeta_urls.insert(value);
+                    }
+                    "m" if !value.is_empty() => {
+                        mime = Some(value);
+                    }
+                    _ => {}
+                }
+            }
+            match mime.map(str::as_bytes) {
+                Some(m)
+                    if m.get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"image/")) =>
+                {
+                    has_image = true;
+                }
+                Some(m)
+                    if m.get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"video/")) =>
+                {
+                    has_video = true;
+                }
+                _ => {
+                    has_file = true;
+                }
+            }
+        }
+    }
+
+    let (has_code, has_link) = scan_content_for_code_and_links(content, &imeta_urls);
+
+    // Push in alphabetical order so the result is always sorted and deduplicated.
+    let mut facets = Vec::new();
+    if has_code {
+        facets.push("code".to_string());
+    }
+    if has_file {
+        facets.push("file".to_string());
+    }
+    if has_image {
+        facets.push("image".to_string());
+    }
+    if has_link {
+        facets.push("link".to_string());
+    }
+    if has_video {
+        facets.push("video".to_string());
+    }
+    facets
+}
+
+/// Scan `content` line by line for fenced code blocks (`"code"`) and, outside
+/// fenced/inline code and markdown images (`![...](...)`), for links (`"link"`).
+fn scan_content_for_code_and_links(
+    content: &str,
+    imeta_urls: &std::collections::HashSet<&str>,
+) -> (bool, bool) {
+    let mut has_code = false;
+    let mut has_link = false;
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_byte, open_len)) = open_fence {
+            if is_closing_fence(trimmed, fence_byte, open_len) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(trimmed) {
+            has_code = true;
+            open_fence = Some(fence);
+            continue;
+        }
+        if !has_link {
+            let cleaned = strip_inline_code_and_markdown_images(line);
+            if contains_link(&cleaned, imeta_urls) {
+                has_link = true;
+            }
+        }
+    }
+
+    (has_code, has_link)
+}
+
+/// Parse a CommonMark opening code fence (` ``` ` or `~~~`) at the start of a
+/// trimmed line. Backtick info strings may not contain backticks (so single-line
+/// `` ```inline``` `` is not treated as a fenced code block).
+fn parse_opening_fence(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if first == b'`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, fence_byte: u8, open_len: usize) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+    count >= open_len && trimmed[count..].trim().is_empty()
+}
+
+/// Remove inline code spans (`` `...` ``) and markdown image syntax
+/// (`![alt](url)`) from a single line outside fenced code blocks.
+fn strip_inline_code_and_markdown_images(line: &str) -> String {
+    let bytes = line.as_bytes();
+    // Pre-index the last start position of each backtick run length so an
+    // unmatched run is skipped in O(1) instead of rescanning to EOL.
+    let last_backtick_run = if bytes.contains(&b'`') {
+        let mut last = std::collections::HashMap::<usize, usize>::new();
+        let mut j = 0;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                last.insert(run, j);
+                j += run;
+            } else {
+                j += 1;
+            }
+        }
+        Some(last)
+    } else {
+        None
+    };
+
+    // Pre-match unescaped `(` -> byte index right after its matching `)` so
+    // malformed `![a](![b](...` sequences never rescan to EOL.
+    let close_paren = if line.contains("![") {
+        let mut map = std::collections::HashMap::<usize, usize>::new();
+        let mut stack = Vec::<usize>::new();
+        let mut j = 0;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' if j + 1 < bytes.len() => j += 2,
+                b'(' => {
+                    stack.push(j);
+                    j += 1;
+                }
+                b')' => {
+                    if let Some(open) = stack.pop() {
+                        map.insert(open, j + 1);
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    // Lower bound on `i` before we will attempt another `![...](...)` scan:
+    // if scanning from `i + 2` stopped at `j` (either no `]` or no valid
+    // `](...)`), every `![` in `(i..=j)` would hit the same `j` and fail.
+    let mut next_image_retry = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let has_closer = last_backtick_run
+                .as_ref()
+                .and_then(|m| m.get(&run))
+                .is_some_and(|&last| last > i);
+            if has_closer {
+                if let Some(end) = find_closing_backticks(bytes, i + run, run) {
+                    out.push(' ');
+                    i = end;
+                    continue;
+                }
+            }
+            out.push_str(&line[i..i + run]);
+            i += run;
+            continue;
+        }
+        if i >= next_image_retry && bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some(close_paren) = close_paren.as_ref() {
+                match find_unescaped_close_bracket(bytes, i + 2) {
+                    None => {
+                        // No `]` exists anywhere in `bytes[i + 2..]`.
+                        next_image_retry = bytes.len();
+                    }
+                    Some(bracket) => {
+                        if bytes.get(bracket + 1) == Some(&b'(') {
+                            if let Some(&end) = close_paren.get(&(bracket + 1)) {
+                                out.push(' ');
+                                i = end;
+                                continue;
+                            }
+                        }
+                        next_image_retry = bracket + 1;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Find the byte index right after a matching closing run of exactly `run`
+/// backticks starting at or after `start`.
+fn find_closing_backticks(bytes: &[u8], start: usize, run: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if count == run {
+                return Some(i + count);
+            }
+            i += count;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Find the byte index of the first unescaped `]` at or after `start`.
+fn find_unescaped_close_bracket(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_link(text: &str, imeta_urls: &std::collections::HashSet<&str>) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Match on bytes: `i` can sit inside a multi-byte character, where
+        // slicing `text` would panic. A match starts on an ASCII byte, so
+        // `text[i..]` below is always on a character boundary.
+        let starts_with = |scheme: &[u8]| {
+            bytes[i..]
+                .get(..scheme.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(scheme))
+        };
+        let scheme_len = if starts_with(b"https://") {
+            8
+        } else if starts_with(b"http://") || starts_with(b"buzz://") {
+            7
+        } else {
+            i += 1;
+            continue;
+        };
+        let rest = &text[i..];
+
+        // Require a non-alphanumeric boundary before the scheme so words like
+        // `foohttps://bar` are not misclassified.
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(rest.len());
+        let raw_url = &rest[..end];
+        let url = raw_url.trim_end_matches(['.', ',', ';', ':', '!']);
+
+        if rest[..scheme_len].eq_ignore_ascii_case("buzz://") {
+            if is_allowed_buzz_link(url) {
+                return true;
+            }
+        } else if has_valid_http_host(&url[scheme_len..])
+            && !imeta_urls.contains(url)
+            && !is_buzz_media_url(url)
+        {
+            return true;
+        }
+
+        i += end.max(scheme_len);
+    }
+    false
+}
+
+/// Only `buzz://message?...` and `buzz://repo?...` cross-links count as links.
+/// All other `buzz://` schemes (notably `buzz://channel/...` and
+/// `buzz://profile/...`) are excluded because `#channel` and `@user` mentions
+/// serialize as those links in the rich composer and would otherwise
+/// false-positive `has:link` on every mention.
+fn is_allowed_buzz_link(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower
+        .strip_prefix("buzz://message?")
+        .or_else(|| lower.strip_prefix("buzz://repo?"))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+fn has_valid_http_host(after_scheme: &str) -> bool {
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && host.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether `url` is a Buzz `/media/<64-hex>.<ext>` attachment (or thumbnail)
+/// URL, which should not count as an external `has:link`.
+fn is_buzz_media_url(url: &str) -> bool {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(idx) = without_query.find("/media/") else {
+        return false;
+    };
+    let after_media = &without_query[idx + 7..];
+    let bytes = after_media.as_bytes();
+    bytes.len() >= 66
+        && bytes[..64].iter().all(u8::is_ascii_hexdigit)
+        && bytes[64] == b'.'
+        && bytes[65].is_ascii_alphanumeric()
+        && !after_media[65..].contains('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Replacing a replaceable or addressable event soft-deletes its previous
     /// version without queuing a row. That is correct only while no such kind
@@ -1428,5 +2064,140 @@ mod tests {
                 "kind {kind} is replaceable, addressable or ephemeral"
             );
         }
+    }
+
+    #[test]
+    fn extract_has_imeta_mime_classification() {
+        let hash = "a".repeat(64);
+        let img_url = format!("https://relay.example.org/media/{hash}.png");
+        let vid_url = format!("https://relay.example.org/media/{hash}.mp4");
+        let pdf_url = format!("https://relay.example.org/media/{hash}.pdf");
+
+        let img_tags = json!([["imeta", format!("url {img_url}"), "m image/png"]]);
+        assert_eq!(extract_has(&img_url, &img_tags), vec!["image"]);
+
+        let vid_tags = json!([["imeta", format!("url {vid_url}"), "m video/mp4"]]);
+        assert_eq!(extract_has(&vid_url, &vid_tags), vec!["video"]);
+
+        let file_tags = json!([["imeta", format!("url {pdf_url}"), "m application/pdf"]]);
+        assert_eq!(extract_has(&pdf_url, &file_tags), vec!["file"]);
+
+        let mixed = json!([
+            ["imeta", format!("url {img_url}"), "m image/webp"],
+            ["imeta", format!("url {vid_url}"), "m video/mp4"],
+            ["imeta", format!("url {pdf_url}"), "m text/csv"],
+        ]);
+        assert_eq!(
+            extract_has("attached all three", &mixed),
+            vec!["file", "image", "video"]
+        );
+
+        // Non-ASCII MIME types where byte 6 falls inside a multi-byte UTF-8
+        // character must not panic and must fall back to `file`.
+        let non_ascii = json!([
+            ["imeta", "url https://cdn.example/a", "m text/é"],
+            ["imeta", "url https://cdn.example/b", "m ééé/bin"],
+        ]);
+        assert_eq!(extract_has("", &non_ascii), vec!["file"]);
+    }
+
+    #[test]
+    fn extract_has_excludes_media_urls_from_links() {
+        let hash = "0123456789abcdef".repeat(4);
+        let media_url = format!("https://relay.example.org/media/{hash}.png");
+        let thumb_url = format!("https://relay.example.org/media/{hash}.thumb.webp");
+
+        // Even without matching imeta tags, `/media/<64-hex>.<ext>` is excluded.
+        assert!(extract_has(&media_url, &json!([])).is_empty());
+        assert!(extract_has(&thumb_url, &json!([])).is_empty());
+
+        // An imeta URL on any custom path is also excluded.
+        let custom_url = "https://cdn.example.org/uploads/photo.jpg";
+        let tags = json!([["imeta", format!("url {custom_url}"), "m image/jpeg"]]);
+        assert_eq!(extract_has(custom_url, &tags), vec!["image"]);
+
+        // An external link alongside a media URL still counts as `link`.
+        let content = format!("{media_url}\nSee https://example.org/docs for details.");
+        let tags = json!([["imeta", format!("url {media_url}"), "m image/png"]]);
+        assert_eq!(extract_has(&content, &tags), vec!["image", "link"]);
+    }
+
+    #[test]
+    fn extract_has_buzz_cross_links_and_exclusions() {
+        let msg_link = "See buzz://message?channel=11111111-1111-1111-1111-111111111111&id=abcd";
+        assert_eq!(extract_has(msg_link, &json!([])), vec!["link"]);
+
+        let repo_link = "Check buzz://repo?owner=deadbeef&d=demo";
+        assert_eq!(extract_has(repo_link, &json!([])), vec!["link"]);
+
+        // `#channel` and `@user` rich-composer mentions must NOT count as links.
+        let mentions = "Ping [@alice](buzz://profile/npub1abc) in [#general](buzz://channel/1111)";
+        assert!(extract_has(mentions, &json!([])).is_empty());
+
+        // Bare prefixes without query parameters are not links.
+        assert!(extract_has("buzz://message? buzz://repo? https://", &json!([])).is_empty());
+    }
+
+    #[test]
+    fn extract_has_code_blocks_and_code_link_exclusions() {
+        // Fenced backtick block with URL inside -> `code` only, not `link`.
+        let fenced = "Try this:\n```bash\ncurl https://example.org/api\n```";
+        assert_eq!(extract_has(fenced, &json!([])), vec!["code"]);
+
+        // Fenced tilde block -> `code`.
+        let tilde = "~~~\nlet x = 1;\n~~~";
+        assert_eq!(extract_has(tilde, &json!([])), vec!["code"]);
+
+        // Inline code URL -> neither `code` nor `link`.
+        let inline = "Run `curl https://example.org/api` locally";
+        assert!(extract_has(inline, &json!([])).is_empty());
+
+        // Single-line triple-backtick inline code -> not a fenced block.
+        let inline_triple = "Use ```https://example.org``` here";
+        assert!(extract_has(inline_triple, &json!([])).is_empty());
+
+        // Markdown image syntax -> not `link`.
+        let md_image = "Diagram: ![arch](https://example.org/arch.png)";
+        assert!(extract_has(md_image, &json!([])).is_empty());
+
+        // Markdown link syntax -> `link`.
+        let md_link = "Read [the guide](https://example.org/guide) please";
+        assert_eq!(extract_has(md_link, &json!([])), vec!["link"]);
+
+        // Fenced code AND external link outside the fence -> both `code` and `link`.
+        let both = "Docs: https://example.org\n```rust\nfn main() {}\n```";
+        assert_eq!(extract_has(both, &json!([])), vec!["code", "link"]);
+
+        // Non-ASCII text before, around and inside links is scanned without
+        // slicing through a multi-byte character.
+        assert!(extract_has("café 🎉 naïve 日本語", &json!([])).is_empty());
+        let unicode_link = "Voilà 🎉 https://example.org/café";
+        assert_eq!(extract_has(unicode_link, &json!([])), vec!["link"]);
+    }
+
+    #[test]
+    fn extract_has_is_linear_on_malformed_markdown_and_backticks() {
+        // 256 KiB of unclosed `![` markers must complete in milliseconds, not seconds.
+        let unclosed_brackets = "![".repeat(128 * 1024);
+        assert!(extract_has(&unclosed_brackets, &json!([])).is_empty());
+
+        // Repeated unclosed `![a](` followed by a valid markdown image (still not a link).
+        let mut unclosed_parens = "![a](".repeat(32 * 1024);
+        unclosed_parens.push_str(" ![ok](https://example.org/pic.png)");
+        assert!(extract_has(&unclosed_parens, &json!([])).is_empty());
+
+        // Malformed `![` followed by a real external link still detects `link`.
+        let malformed_then_link = format!("{} https://example.org/docs", "![".repeat(32 * 1024));
+        assert_eq!(extract_has(&malformed_then_link, &json!([])), vec!["link"]);
+
+        // Many unmatched backtick runs of distinct lengths stay linear.
+        let mut backticks = String::new();
+        for n in 1..=400 {
+            for _ in 0..n {
+                backticks.push('`');
+            }
+            backticks.push('a');
+        }
+        assert!(extract_has(&backticks, &json!([])).is_empty());
     }
 }

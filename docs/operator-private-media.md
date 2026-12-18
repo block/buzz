@@ -84,7 +84,8 @@ media access through the ordinary media endpoint.
 2. Deploy the new binary on every writer with mode `off`.
 3. Restart all writers in `shadow`; inspect
    `buzz_media_read_access_total{mode="shadow",reason="no_ref"}`,
-   `reason="not_member"`, and `reason="lookup_error"`, plus
+   `reason="not_member"`, `reason="lookup_error"`, `reason="capacity"` and
+   `reason="skipped"`, plus
    `buzz_media_publication_access_total`. Exercise avatars, icons, emoji,
    uploads, private messages and old attachments during a staging soak.
    Once all writers record uploaders successfully in shadow or enforce, run the
@@ -110,9 +111,8 @@ kinds 9/40002/40008/45001/45003, a new CLI against an older relay aborts without
 old CLI against a new relay emits empty imeta and revokes attachments on all
 five kinds, including diff/forum attachments that previously remained readable.
 Other kinds use plain edits without a lookup or a relay-version dependency. The
-`buzz-dev-mcp` multicall named `buzz` delegates to the same CLI entrypoint. The
 PostgreSQL regression `cli_successive_edits_preserve_and_revoke_attachments`
-exercises that entrypoint through HTTP and checks GET/HEAD, removal, and
+exercises the CLI entrypoint through HTTP and checks GET/HEAD, removal, and
 mixed-case edit targets.
 
 **Remaining enforce blockers include the separate `block/buzz-app` MCP edit producer
@@ -180,6 +180,15 @@ sequentially within that connection bound. Missing sidecars reject publication
 in enforce mode; shadow counts failures and accepts the write, including stale
 avatar metadata edits and upload-proof/publication-marker errors.
 
+In `shadow`, a read does not wait for authorization. The relay serves it and
+evaluates the policy in a background task, at most 64 at once per relay
+process. A read beyond that is never evaluated and counts `reason="skipped"`.
+Treat `skipped` as overload, like `capacity`: both mean lookups could not keep
+up, and enforce would refuse or delay those reads. A burst can show no
+`capacity` at all while most reads are skipped. Shadow adds no lookup time to
+reads, so judge enforce latency from the lookup duration and from the share of
+reads counted `capacity` or `skipped`, not from shadow read latency.
+
 Eight slots provide an upper bound of `8 / mean_lookup_seconds` lookups per
 second per pod before queueing (for example, 20 ms means about 400/s; 100 ms
 means about 80/s). A smaller writer pool reduces that bound proportionally.
@@ -192,8 +201,8 @@ every view. The synthetic query-plan times exclude storage/network/pool costs.
 
 During staging soak, abort enforcement if writer authorization acquire p95
 exceeds 50 ms for five minutes, event-write acquire p95 doubles its pre-rollout
-baseline, or media lookup_error/capacity refusal exceeds 0.1% of requests for
-five minutes. Investigate query latency, pool utilization and storage errors
+baseline, or media lookup_error, capacity or skipped reads exceed 0.1% of
+requests for five minutes. Investigate query latency, pool utilization and storage errors
 before retrying. Shadow failures must be repaired before enforce, since a failed
 recording does not establish possession. An off-mode upload omits the live
 Postgres uploader row. A later import can recover it if S3 retained a receipt.
@@ -322,7 +331,7 @@ Choose an environment that retained historical upload receipts. Confirm the
 database and bucket belong to that environment, then time a small first run:
 
 ```sh
-time buzz-admin media-backfill run "$id" --batch-size 10 --max-batches 1
+time buzz-admin media-backfill run "$id" --batch-size 10 --concurrency 4 --max-batches 1
 buzz-admin media-backfill inspect "$id"
 ```
 
@@ -333,7 +342,10 @@ that page before expanding the run. List the first ten versions under
 field in `inspect` gives the actual last key examined on a nonempty page.
 The storage service can include an opaque token in `key_marker`. If every
 community was unavailable, recheck the database and bucket before resuming.
-The default is 250 entries per S3 page.
+On each `run`, `--batch-size` sets the number of entries per S3 listing page
+(default 250), and `--concurrency` sets the maximum simultaneous receipt
+downloads within a community group (default 1). Both accept 1 through 250.
+You can change either when resuming the same request.
 Each community group commits its uploader rows and resume position together.
 
 A valid receipt supplies the uploader even if the upload returned an error after

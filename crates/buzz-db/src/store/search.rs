@@ -46,6 +46,7 @@ pub fn test_pool_options() -> PgPoolOptions {
 #[derive(Debug, Clone)]
 pub struct SearchStore {
     pool: PgPool,
+    writer: Option<PgPool>,
 }
 
 impl SearchStore {
@@ -58,21 +59,39 @@ impl SearchStore {
             .read_database_url
             .as_deref()
             .unwrap_or(&config.database_url);
-        let pool = pool_options()
-            .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-            .connect_lazy(url)?;
-        Ok(Self { pool })
+        let connect = |options: PgPoolOptions, url: &str| {
+            options
+                .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
+                .connect_lazy(url)
+        };
+        let pool = connect(pool_options(), url)?;
+        let writer = config
+            .read_database_url
+            .as_ref()
+            .map(|_| {
+                connect(
+                    pool_options().max_connections(config.primary_search_max_connections.max(1)),
+                    &config.database_url,
+                )
+            })
+            .transpose()?;
+        Ok(Self { pool, writer })
     }
 
     /// Create a handle over an existing pool. For tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, writer: None }
     }
 
-    /// Pool utilisation, for the relay's pool metrics.
+    /// Utilization of the ordinary search pool.
     pub fn pool_stats(&self) -> DbPoolStats {
         DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// Utilization of the dedicated primary search pool, when configured.
+    pub fn primary_pool_stats(&self) -> Option<DbPoolStats> {
+        self.writer.as_ref().map(DbPoolStats::from_pool)
     }
 
     /// Execute a community-scoped FTS query.
@@ -97,7 +116,59 @@ impl SearchStore {
     /// `community_id = $ctx` is the first predicate and is non-negotiable. There
     /// is no code path through this method that omits it.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
-        search(&self.pool, query).await
+        search(&self.pool, query, None).await
+    }
+
+    /// Check Git visibility on a dedicated primary connection before ranking
+    /// or paging. A kindless first page may come from the replica when none
+    /// of its candidates requires a Git visibility decision.
+    pub async fn search_git_visible(
+        &self,
+        query: &SearchQuery,
+        reader: crate::git_visibility::Reader,
+    ) -> Result<SearchResult> {
+        if self.writer.is_some()
+            && query.kinds.as_ref().is_none_or(Vec::is_empty)
+            && query.page <= 1
+            && !(query.mode == SearchMode::Prefix && query.sort == SearchSort::Relevance)
+        {
+            // An offset or the prefix rank window can skip a candidate that
+            // still affects the returned page. Only probe without either.
+            match self.search(query).await {
+                Ok(result) if !result.includes_git_metadata() => return Ok(result),
+                Err(error) if error.is_statement_cancelled() => return Err(error),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        search(self.primary_pool(), query, Some(reader)).await
+    }
+
+    fn primary_pool(&self) -> &PgPool {
+        self.writer.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// Hydrate search hits on the same dedicated primary pool as Git-visible
+    /// FTS, rechecking bindings and membership at hydration time.
+    pub async fn hydrate_git_visible(
+        &self,
+        scope: crate::Scope,
+        hits: &[([u8; 32], i64)],
+        reader: crate::git_visibility::Reader,
+    ) -> Result<Vec<buzz_core::StoredEvent>> {
+        let community = scope.community_key()?;
+        let role = if self.writer.is_some() {
+            crate::DbPoolRole::SearchPrimary
+        } else {
+            crate::DbPoolRole::Search
+        };
+        super::event_hydration::hydrate_git_visible(
+            self.primary_pool(),
+            role,
+            community,
+            hits,
+            reader,
+        )
+        .await
     }
 
     /// Find people whose current kind:0 `name` or `display_name` matches `q`,
@@ -158,18 +229,19 @@ impl SearchStore {
 /// `Channels(vec![])` emits `channel_id = ANY('{}')` which Postgres
 /// evaluates as false-for-all-rows (zero hits), and
 /// `ChannelsOrChannelLess(vec![])` emits `(channel_id = ANY('{}') OR
-/// channel_id IS NULL)` which is equivalent to `ChannelLessOnly`.
+/// <channel-less>)` which is equivalent to `ChannelLessOnly`. A channel-less
+/// row stores `channel_id` NULL or [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID).
 #[derive(Debug, Clone)]
 pub enum ChannelScope {
     /// No channel constraint. Matches every event in the community.
     Any,
-    /// Restrict to `channel_id IS NULL` events only — what the legacy
+    /// Restrict to channel-less events only — what the legacy
     /// Typesense `channel_id:=__global__` sentinel meant.
     ChannelLessOnly,
     /// Restrict to events whose `channel_id` is in this list.
     Channels(Vec<Uuid>),
     /// Restrict to events whose `channel_id` is in this list, OR are
-    /// channel-less (`channel_id IS NULL`).
+    /// channel-less.
     ChannelsOrChannelLess(Vec<Uuid>),
 }
 
@@ -225,6 +297,27 @@ pub struct AuthorFilter {
     pub relay: [u8; 32],
 }
 
+/// Content or attachment facet required on a searched message (`search_has`).
+///
+/// Supported on OpenSearch only (`buzz-search-has`). Multiple entries in
+/// [`SearchQuery::has`] are ANDed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchHas {
+    /// External HTTP(S) URL (excluding Buzz `/media/` attachments) or a
+    /// `buzz://message?...` / `buzz://repo?...` cross-link.
+    Link,
+    /// Image or video attachment (`image` OR `video`).
+    Media,
+    /// Image attachment (`imeta` with `m image/*`).
+    Image,
+    /// Video attachment (`imeta` with `m video/*`).
+    Video,
+    /// Generic non-image, non-video file attachment (`imeta`).
+    File,
+    /// Fenced code block (```` ``` ```` or `~~~` at line start).
+    Code,
+}
+
 /// A community-scoped FTS query.
 ///
 /// The community is REQUIRED at the type level — there is no construction path
@@ -234,8 +327,9 @@ pub struct AuthorFilter {
 pub struct SearchQuery {
     /// Server-resolved community. Required.
     pub community: CommunityId,
-    /// NIP-50 search text. Empty string is rejected by `search()` early
-    /// (no hits, no SQL roundtrip).
+    /// NIP-50 search text. Empty string is rejected by Postgres `search()`
+    /// early (no hits, no SQL roundtrip); on OpenSearch it is allowed when
+    /// [`Self::has`] is non-empty.
     pub q: String,
     /// How to scope hits by channel. See [`ChannelScope`] — the four variants
     /// are 1-to-1 with the legacy `(accessible_channels, include_global)`
@@ -260,6 +354,8 @@ pub struct SearchQuery {
     pub sort: SearchSort,
     /// Keep only one kind of author. None = every author.
     pub from: Option<AuthorFilter>,
+    /// Require every listed content or attachment facet (ANDed). OpenSearch only.
+    pub has: Vec<SearchHas>,
 }
 
 /// A single FTS hit. The relay refetches the canonical `StoredEvent` and
@@ -289,6 +385,16 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     /// 1-indexed page returned.
     pub page: u32,
+}
+
+impl SearchResult {
+    /// Whether a hit is Git metadata, which must be hydrated with fresh
+    /// authority. A hit's kind is part of its signed event ID.
+    pub fn includes_git_metadata(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|hit| crate::git_visibility::KINDS.contains(&hit.kind))
+    }
 }
 
 /// The parts of a hit's relevance score, for tests, tuning and ranking
@@ -486,7 +592,11 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 
 /// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
+pub(crate) async fn search(
+    pool: &PgPool,
+    query: &SearchQuery,
+    git_reader: Option<crate::git_visibility::Reader>,
+) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -566,7 +676,7 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
             // No channel constraint.
         }
         ChannelScope::ChannelLessOnly => {
-            qb.push(" AND channel_id IS NULL");
+            qb.push(" AND ").push(crate::channel_less_sql("channel_id"));
         }
         ChannelScope::Channels(ids) => {
             qb.push(" AND channel_id = ANY(");
@@ -576,7 +686,9 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         ChannelScope::ChannelsOrChannelLess(ids) => {
             qb.push(" AND (channel_id = ANY(");
             qb.push_bind(ids.clone());
-            qb.push(") OR channel_id IS NULL)");
+            qb.push(") OR ")
+                .push(crate::channel_less_sql("channel_id"))
+                .push(")");
         }
     }
 
@@ -628,6 +740,10 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         qb.push(")");
     }
 
+    if let Some(reader) = git_reader {
+        crate::git_visibility::push_filter(&mut qb, "events", &reader);
+    }
+
     if let Some(window) = rank_window {
         // Matches the backward scan of each partition's primary key, so the
         // newest candidates stream in order and the scan stops at `window`.
@@ -667,7 +783,7 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
             event_id: id,
             kind: row.try_get("kind")?,
             pubkey,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
             created_at: row.try_get("created_at_s")?,
             rank: row.try_get("rank")?,
         });
@@ -725,7 +841,8 @@ pub(crate) async fn search_profile_names(
     qb.push(" WHERE e.community_id = ");
     qb.push_bind(*community.as_uuid());
     qb.push(
-        " AND e.kind = 0 AND e.channel_id IS NULL AND e.deleted_at IS NULL \
+        " AND e.kind = 0 AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
+         AND e.deleted_at IS NULL \
          AND e.search_tsv @@ search_query.query \
          AND names.tsv @@ search_query.query",
     );
@@ -761,7 +878,7 @@ pub(crate) async fn search_profile_names(
              AND e.kind = 30382 AND e.pubkey = ",
         );
         qb.push_bind(author.to_vec());
-        qb.push(" AND e.channel_id IS NULL AND e.deleted_at IS NULL)");
+        qb.push(" AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND e.deleted_at IS NULL)");
     }
     qb.push(
         // Each person ranks by their single best match, not by mixing sources.
@@ -783,7 +900,7 @@ pub(crate) async fn search_profile_names(
     qb.push_bind(*community.as_uuid());
     qb.push(
         " AND pubkey = people.person AND kind = 0 \
-         AND channel_id IS NULL AND deleted_at IS NULL \
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL \
          ORDER BY created_at DESC, id LIMIT 1)",
     );
     if let Some(author) = verified_by {
@@ -797,7 +914,7 @@ pub(crate) async fn search_profile_names(
         qb.push_bind(*community.as_uuid());
         qb.push(" AND h.pubkey = encode(people.person, 'hex') AND e.kind = 30382 AND e.pubkey = ");
         qb.push_bind(author.to_vec());
-        qb.push(" AND e.channel_id IS NULL AND e.deleted_at IS NULL)");
+        qb.push(" AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND e.deleted_at IS NULL)");
     }
     qb.push(
         ") AS ev ORDER BY people.tier, people.rank DESC, people.created_at DESC, \
@@ -819,7 +936,7 @@ pub(crate) async fn search_profile_names(
             event_id: id,
             kind: row.try_get("kind")?,
             pubkey,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
             created_at: row.try_get("created_at_s")?,
             rank: row.try_get("rank")?,
         });
@@ -934,10 +1051,30 @@ mod tests {
         let store = SearchStore::connect(&config).expect("lazy construction must not dial");
         assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
         assert_eq!(
+            store
+                .writer
+                .as_ref()
+                .unwrap()
+                .options()
+                .get_max_connections(),
+            2
+        );
+        assert_eq!(
             store.pool.options().get_acquire_timeout(),
             std::time::Duration::from_secs(config.acquire_timeout_secs),
             "a dead reader must fail a search within the writer's acquire bound"
         );
+    }
+
+    #[tokio::test]
+    async fn primary_search_pool_capacity_is_configurable() {
+        let config = DbConfig {
+            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
+            primary_search_max_connections: 8,
+            ..DbConfig::default()
+        };
+        let store = SearchStore::connect(&config).expect("lazy construction must not dial");
+        assert_eq!(store.primary_pool().options().get_max_connections(), 8);
     }
 
     #[test]

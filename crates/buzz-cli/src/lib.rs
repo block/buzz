@@ -36,14 +36,14 @@ where
 {
     // Install ring as the process-level rustls CryptoProvider. Required because the
     // release workflow builds all binaries in one cargo invocation, which unifies
-    // features across the workspace and enables *both* ring (from buzz-acp/buzz-dev-mcp)
+    // features across the workspace and enables *both* ring (from buzz-relay)
     // and aws-lc-rs (from reqwest's rustls feature via hyper-rustls). With both on,
     // rustls cannot auto-select a provider, and any code that reaches
     // ClientConfig::builder() — specifically the WSS path in publish_ephemeral_event
-    // used by `agents draft-create`, `agents draft-update`, and `users set-presence`
-    // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: when
-    // buzz-dev-mcp delegates to run_from_args, it has already installed ring; the
-    // double-install returns Err and is harmless.
+    // used by `users set-presence`
+    // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: an
+    // embedding caller may have installed ring already; the double-install
+    // returns Err and is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = match parse_args(args) {
@@ -283,7 +283,7 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Draft owner-reviewed agent creation and updates
+    /// Archive, unarchive, and list archived agent identities
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Send, read, search, and manage messages
@@ -293,7 +293,7 @@ enum Cmd {
     #[command(subcommand)]
     Channels(ChannelsCmd),
     /// Create and manage groups: named lists of people (people only, never
-    /// agents) that only their owners and admins can add to
+    /// agents) that by default only their owners and admins can add to
     #[command(subcommand)]
     Groups(GroupsCmd),
     /// Get and set channel canvas documents
@@ -333,8 +333,11 @@ enum Cmd {
     #[command(subcommand)]
     Notes(NotesCmd),
     /// Announce and discover git repositories (NIP-34)
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "repo")]
     Repos(ReposCmd),
+    /// Publish community Git governance
+    #[command(subcommand)]
+    Gov(GovCmd),
     /// Create and manage multi-repo projects (NIP-MP)
     #[command(subcommand)]
     Projects(ProjectsCmd),
@@ -549,59 +552,19 @@ async fn run_auth(_: AuthCmd, _: Option<&str>) -> Result<(), CliError> {
     ))
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum RespondToArg {
-    #[value(name = "owner-only")]
-    OwnerOnly,
-    #[value(name = "anyone")]
-    Anyone,
-}
-
-impl RespondToArg {
-    fn to_wire(self) -> String {
-        match self {
-            Self::OwnerOnly => "owner-only",
-            Self::Anyone => "anyone",
-        }
-        .to_string()
-    }
-}
-
 #[derive(Subcommand)]
 pub enum AgentsCmd {
-    /// Open a prefilled create-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftCreate {
-        /// Current channel UUID; the new agent is added here after save
-        #[arg(long)]
-        channel: String,
-        /// Proposed agent name
-        #[arg(long)]
-        display_name: String,
-        /// Proposed instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
-    /// Open a prefilled edit-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftUpdate {
-        /// Current channel UUID
-        #[arg(long)]
-        channel: String,
-        /// Current name of the personal agent to update
-        #[arg(long)]
-        agent_name: String,
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Replacement instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: Option<String>,
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_enum)]
-        respond_to: Option<RespondToArg>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
     /// Submit a NIP-IA archive request for an identity (kind 9035)
     #[command(
@@ -702,7 +665,7 @@ pub enum MessagesCmd {
         /// Attach file(s) — uploads and includes as imeta tags
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Pubkey to mention (hex or npub; repeatable). Supplying any explicit identity permits unresolved or ambiguous @Name text as presentation-only; uniquely resolved member names still notify.
+        /// Pubkey to mention (hex or npub; repeatable). Write each recipient's tag in the text as `@username` (or the name `users get` shows): send refuses an @name that wouldn't show as their tag, and an untagged recipient beside an @name that matches no one or several members.
         #[arg(long = "mention")]
         mentions: Vec<String>,
     },
@@ -878,7 +841,8 @@ pub enum MessagesCmd {
 
 /// `buzz groups`. A group is a named list of people: always open, so anyone
 /// in the community can read its name, description and members; only its
-/// owners and admins add or remove people; and agents can never be members.
+/// owners and admins remove others, and by default (`admin_adds` on) only
+/// they add people; and agents can never be members.
 /// Refused if the relay does not advertise `buzz-groups`.
 #[derive(Subcommand)]
 pub enum GroupsCmd {
@@ -894,6 +858,10 @@ pub enum GroupsCmd {
         /// at most 32
         #[arg(long)]
         member: Vec<String>,
+        /// Only owners and admins add people (default). With `false`, people
+        /// join and add others under the channel rules (`join_role`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        admin_adds: bool,
     },
     /// List groups in the community
     List {
@@ -925,7 +893,7 @@ pub enum GroupsCmd {
         #[arg(long)]
         description: Option<String>,
     },
-    /// Add people to a group (owners and admins)
+    /// Add people to a group (owners and admins by default)
     Add {
         /// Group UUID
         #[arg(long)]
@@ -1197,8 +1165,17 @@ pub enum ChannelsCmd {
         /// File with one member pubkey per line (`-` reads stdin)
         #[arg(long)]
         pubkeys_file: Option<String>,
-        /// Role for everyone added (owner, admin, member, guest, bot); also
-        /// changes the role of people who are already members
+        /// Role for everyone added (owner, admin, member, guest, bot, writer);
+        /// also changes the role of people who are already members. `writer`
+        /// can post, reply and react in the channel but cannot read it; only
+        /// owners and admins grant it. A writer's key reads nothing, so in a
+        /// private channel every command that reads first fails for it:
+        /// `messages send` with an `@` in the text, `--mention` or
+        /// `--reply-to` (each reads the member list or the parent event),
+        /// `messages edit`, `messages delete` and `reactions remove`
+        /// (each looks up an event), and `reactions add` sends no `p` tag for
+        /// the target's author. A plain `messages send` works. See the
+        /// Writer role section of NOSTR.md.
         #[arg(long)]
         role: Option<String>,
     },
@@ -1906,7 +1883,106 @@ pub enum NotesCmd {
 }
 
 #[derive(Subcommand)]
+pub enum GovCmd {
+    /// Read or publish the community floor
+    #[command(subcommand)]
+    Floor(GovernanceDocumentCmd),
+    /// Read or publish trusted check identities
+    #[command(subcommand)]
+    Trusted(GovernanceDocumentCmd),
+}
+
+#[derive(Subcommand)]
+pub enum GovernanceDocumentCmd {
+    /// Read the signed current head (or authenticated absence)
+    Get,
+    /// Replace the whole document at an exact head
+    Set {
+        /// JSON document file
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// Current event ID, or 'absent' for first publication
+        #[arg(long)]
+        expected: String,
+    },
+}
+
+#[derive(clap::Args)]
+pub struct RepoGovernanceArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long)]
+    repo: String,
+    #[command(subcommand)]
+    command: GovernanceDocumentCmd,
+}
+
+#[derive(clap::Args)]
+pub struct RepoGrantArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// Every repository in this community you can act in
+    #[arg(long)]
+    all: bool,
+    /// Agent's lowercase hexadecimal public key (you must be its recorded owner)
+    #[arg(long)]
+    agent: String,
+    /// Maximum Git authority (each level includes the levels below it)
+    #[arg(long, value_parser = ["read", "push", "manage"])]
+    git: String,
+    /// Duration such as 30m, 2h, or 7d; omit for no expiry (a floor
+    /// max_grant_seconds requires one within it)
+    #[arg(long = "for")]
+    duration: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct RepoRevokeArgs {
+    /// The coordinate the grant covers
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// The grant covers every repository in this community
+    #[arg(long)]
+    all: bool,
+    /// The grant's ID: its granting event ID, as listed
+    #[arg(long)]
+    grant: String,
+}
+
+#[derive(Subcommand)]
 pub enum ReposCmd {
+    /// Read current governance and legacy protection policy with source heads
+    Effective {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
+    /// Read recorded Git successes and refusals under current repository access
+    Receipts {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+        /// Exclusive audit sequence cursor from the previous page
+        #[arg(long)]
+        before: Option<i64>,
+        /// Maximum receipts per page (1..200)
+        #[arg(long, default_value_t = 30)]
+        limit: u32,
+    },
+    /// Read or replace additional repository rules
+    Rules(RepoGovernanceArgs),
+    /// Read or replace protected labels (community admin required)
+    Labels(RepoGovernanceArgs),
+    /// Grant your agent Git access to one repository, or every one here
+    Grant(RepoGrantArgs),
+    /// Revoke a grant (its issuer, a repository admin, or for --all a community admin)
+    Revoke(RepoRevokeArgs),
+    /// List live grants that reach a repository
+    Grants {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
     /// Announce a git repository (NIP-34)
     Create {
         /// Repository identifier: [a-zA-Z0-9._-]{1,64}
@@ -1953,15 +2029,16 @@ pub enum ReposCmd {
     },
     /// Bind (or rebind) one of your repositories to a channel.
     ///
-    /// The `buzz-channel` tag on the announcement is the git ACL: the relay
-    /// authorizes clone/fetch/push by membership in the bound channel. A
-    /// repo announced without it (e.g. by a vanilla NIP-34 client) returns
-    /// 404 for everyone until its author binds it here.
+    /// The relay authorizes clone/fetch/push by membership in the bound
+    /// channel. A repo announced without a `buzz-channel` tag (e.g. by a
+    /// vanilla NIP-34 client) returns 404 for everyone until its author binds
+    /// it here. Moving a bound repo is a governed bind: you must be an admin
+    /// of both its channel and the new one.
     Bind {
         /// Repository identifier (d-tag).
         #[arg(long)]
         id: String,
-        /// Channel UUID to bind. Replaces any existing binding.
+        /// Channel UUID to bind.
         #[arg(long)]
         channel: String,
     },
@@ -2840,6 +2917,10 @@ pub(crate) async fn connect(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    if let Cmd::Agents(AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. }) = cli.command
+    {
+        return Err(commands::agents::retired_draft());
+    }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {
@@ -2891,6 +2972,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Social(sub) => commands::social::dispatch(sub, &client).await,
         Cmd::Notes(sub) => commands::notes::dispatch(sub, &client).await,
         Cmd::Repos(sub) => commands::repos::dispatch(sub, &client).await,
+        Cmd::Gov(sub) => commands::governance::dispatch(sub, &client).await,
         Cmd::Projects(sub) => commands::projects::dispatch(sub, &client).await,
         Cmd::Patches(sub) => commands::patches::dispatch(sub, &client).await,
         Cmd::Issues(sub) => commands::issues::dispatch(sub, &client).await,
@@ -3166,6 +3248,46 @@ mod tests {
     }
 
     #[test]
+    fn governance_set_requires_explicit_expected_and_repo_alias_works() {
+        assert!(
+            Cli::try_parse_from(["buzz", "gov", "floor", "set", "--file", "floor.json"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "gov",
+            "floor",
+            "set",
+            "--file",
+            "floor.json",
+            "--expected",
+            "absent"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "repo",
+            "rules",
+            "--repo",
+            "30617:owner:repo",
+            "get"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "repo",
+            "grant",
+            "--repo",
+            "30617:owner:repo",
+            "--agent",
+            "key",
+            "set",
+            "--file",
+            "grant.json"
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
@@ -3176,6 +3298,7 @@ mod tests {
             "emoji",
             "feed",
             "gifs",
+            "gov",
             "groups",
             "huddles",
             "issues",
@@ -3330,7 +3453,21 @@ mod tests {
         );
         assert_eq!(
             names(&cmd, "repos"),
-            vec!["bind", "create", "default-branch", "get", "list", "protect"]
+            vec![
+                "bind",
+                "create",
+                "default-branch",
+                "effective",
+                "get",
+                "grant",
+                "grants",
+                "labels",
+                "list",
+                "protect",
+                "receipts",
+                "revoke",
+                "rules"
+            ]
         );
         let repos = cmd
             .get_subcommands()
@@ -3411,7 +3548,8 @@ mod tests {
             ("projects", 8),
             ("raw", 2),
             ("reactions", 3),
-            ("repos", 6),
+            ("repos", 13),
+            ("gov", 2),
             ("social", 7),
             ("upload", 1),
             ("users", 6),

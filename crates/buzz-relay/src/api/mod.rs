@@ -13,6 +13,7 @@ pub mod media_access;
 pub mod mesh_demo;
 pub mod nip05;
 pub mod nip_fi;
+pub(crate) mod nip_fi_allowlist;
 pub mod operator;
 pub mod profiles;
 pub mod workflows;
@@ -63,6 +64,9 @@ pub(crate) fn search_read_error(
     context: &str,
     e: &buzz_search::SearchError,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let buzz_search::SearchError::Unsupported(message) = e {
+        return api_error(StatusCode::BAD_REQUEST, message);
+    }
     read_error(context, e.is_timeout(), e.kind())
 }
 
@@ -354,7 +358,7 @@ pub mod relay_members {
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
+        token_owner: Option<crate::nip_fi_http::TokenOwner>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
         enforce_membership(
             state,
@@ -374,7 +378,7 @@ pub mod relay_members {
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
+        token_owner: Option<crate::nip_fi_http::TokenOwner>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
         let result = admit_member(
             state,
@@ -410,8 +414,10 @@ pub mod relay_members {
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
+        token_owner: Option<crate::nip_fi_http::TokenOwner>,
     ) -> Result<Option<nostr::PublicKey>, Refused> {
+        let grant = token_owner.and_then(|proof| proof.grant);
+        let token_owner = token_owner.map(|proof| proof.key);
         let community = tenant.community();
         let owner = match check_relay_membership(
             state,
@@ -470,7 +476,14 @@ pub mod relay_members {
                     None,
                 ));
             };
-            match link_agent_owner(state, tenant, &agent, &recorded).await {
+            match link_owner(state, tenant, &agent, &recorded, grant).await {
+                OwnerLink::Revoked => {
+                    return Err((
+                        AuthReason::Restricted,
+                        super::api_error(StatusCode::FORBIDDEN, "restricted: authorization denied"),
+                        Some("virtual_grant"),
+                    ))
+                }
                 OwnerLink::Linked => {}
                 // A different stored owner is a permanent mismatch, not
                 // storage trouble; routes map it by its reason.
@@ -606,6 +619,8 @@ pub mod relay_members {
         Linked,
         /// The agent already has a different stored owner.
         Conflict,
+        /// The virtual grant could not authorize this association.
+        Revoked,
         /// The link could not be read or written.
         Unavailable,
     }
@@ -645,6 +660,35 @@ pub mod relay_members {
         agent: &nostr::PublicKey,
         owner: &nostr::PublicKey,
     ) -> OwnerLink {
+        link_owner(state, tenant, agent, owner, None).await
+    }
+
+    /// An existing association needs no write. A new one must commit under
+    /// the same virtual grant that authenticated the delegating owner.
+    pub(crate) async fn link_admission_owner(
+        state: &AppState,
+        tenant: &TenantContext,
+        agent: &nostr::PublicKey,
+        owner: &nostr::PublicKey,
+        assertion: Option<&buzz_auth::VerifiedAssertion>,
+    ) -> OwnerLink {
+        let grant = match assertion.filter(|a| a.is_virtual_issuer()) {
+            Some(a) => match crate::nip_fi_core::captured_grant(a) {
+                Some(grant) if a.owner() == Some(*owner) => Some(grant),
+                _ => return OwnerLink::Revoked,
+            },
+            None => None,
+        };
+        link_owner(state, tenant, agent, owner, grant).await
+    }
+
+    async fn link_owner(
+        state: &AppState,
+        tenant: &TenantContext,
+        agent: &nostr::PublicKey,
+        owner: &nostr::PublicKey,
+        grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
+    ) -> OwnerLink {
         let owner_key = (
             tenant.community(),
             agent.to_bytes().to_vec(),
@@ -655,7 +699,7 @@ pub mod relay_members {
         }
         let link = match stored_owner_link(state, tenant.community(), agent, owner).await {
             Some(link) => link,
-            None => write_agent_owner(state, tenant, agent, owner).await,
+            None => write_agent_owner(state, tenant, agent, owner, grant).await,
         };
         if link == OwnerLink::Linked {
             state
@@ -674,6 +718,7 @@ pub mod relay_members {
         tenant: &TenantContext,
         agent: &nostr::PublicKey,
         owner: &nostr::PublicKey,
+        grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
     ) -> OwnerLink {
         for (role, pubkey) in [("agent", agent), ("owner", owner)] {
             match state
@@ -695,15 +740,23 @@ pub mod relay_members {
                 }
             }
         }
-        match state
-            .db
-            .set_agent_owner_for_authorization(
-                Scope::Home(tenant.community()),
-                agent.as_bytes(),
-                owner.as_bytes(),
-            )
-            .await
-        {
+        let scope = Scope::Home(tenant.community());
+        let result = match grant {
+            Some(grant) => {
+                state
+                    .db
+                    .set_agent_owner_for_virtual_grant(scope, agent.as_bytes(), grant)
+                    .await
+            }
+            None => {
+                state
+                    .db
+                    .set_agent_owner_for_authorization(scope, agent.as_bytes(), owner.as_bytes())
+                    .await
+            }
+        };
+        match result {
+            Err(buzz_db::DbError::AccessDenied(_)) if grant.is_some() => OwnerLink::Revoked,
             Ok(true) => {
                 // The owner was just recorded. Sockets this agent opened
                 // without it would only be found by an owner-to-agent lookup

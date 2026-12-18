@@ -1,7 +1,7 @@
 //! Public intake: `POST /v1/webhooks/{integration_id}`.
 //!
 //! ```text
-//! provider ──POST──▶ host == integration.community_host? ──▶ enabled? ──▶ adapter.verify
+//! provider ──POST──▶ host == delivery host? ──▶ enabled? ──▶ adapter.verify
 //!                                                                        (opened secrets)
 //!                                                                              │
 //!                     202 queued / 200 duplicate ◀── insert_delivery ◀── rate limit
@@ -21,11 +21,12 @@ use axum::{
     http::{header::HOST, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::post,
-    Router,
+    Extension, Router,
 };
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Intake routes, mounted on the public router only.
@@ -93,8 +94,17 @@ async fn receive(
     State(state): State<AppState>,
     Path(integration_id): Path<Uuid>,
     headers: HeaderMap,
+    Extension(permits): Extension<Arc<Semaphore>>,
     body: Bytes,
 ) -> Response {
+    // Held for the store work below, not the body read that preceded it.
+    let Ok(_permit) = permits.try_acquire() else {
+        return reply(
+            IntakeOutcome::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+        );
+    };
     let now = (state.now)().trunc_subsecs(6);
     let integration = match state.store.integration(integration_id).await {
         Ok(Some(integration)) => integration,
@@ -107,7 +117,9 @@ async fn receive(
             )
         }
     };
-    if request_host(&headers).as_deref() != Some(integration.community_host.as_str()) {
+    if request_host(&headers).as_deref()
+        != Some(state.delivery_host(integration.provider, &integration.community_host))
+    {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
     if integration.disabled_at.is_some() {
@@ -253,7 +265,16 @@ mod tests {
         id: Uuid,
     }
 
-    async fn fixture(per_minute: u32) -> Fixture {
+    async fn fixture(provider: Provider, per_minute: u32) -> Fixture {
+        fixture_with_hosts(provider, per_minute, None, Default::default()).await
+    }
+
+    async fn fixture_with_hosts(
+        provider: Provider,
+        per_minute: u32,
+        public_host: Option<Arc<str>>,
+        provider_hosts: std::collections::HashMap<String, String>,
+    ) -> Fixture {
         let store = Arc::new(MemoryStore::default());
         let secrets =
             Arc::new(SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap());
@@ -268,7 +289,7 @@ mod tests {
                     mutation: Mutation::CreateIntegration {
                         registration: None,
                         community_host: HOST_NAME.into(),
-                        provider: Provider::Github,
+                        provider,
                         config: IntegrationConfig::default(),
                     },
                 },
@@ -282,12 +303,16 @@ mod tests {
             user_management: None,
             intake: IntakeLimits {
                 max_body_bytes: 1024,
+                concurrency: 32,
+                timeout: std::time::Duration::from_secs(10),
                 timestamp_tolerance_seconds: 300,
             },
             rate_limiter: Arc::new(RateLimiter::new(per_minute)),
             now: Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: crate::config::RelayScheme::Https,
+            public_host,
+            provider_hosts: Arc::new(provider_hosts),
         };
         let public = crate::http::router(state);
         Fixture { public, store, id }
@@ -313,10 +338,10 @@ mod tests {
             .unwrap();
     }
 
-    fn sign(secret: &[u8], body: &[u8]) -> String {
+    fn hmac_hex(secret: &[u8], body: &[u8]) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
         mac.update(body);
-        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+        hex::encode(mac.finalize().into_bytes())
     }
 
     async fn deliver(
@@ -331,7 +356,10 @@ mod tests {
             .header("content-type", "application/json")
             .header("x-github-delivery", delivery_id)
             .header("x-github-event", "pull_request")
-            .header("x-hub-signature-256", sign(secret, body))
+            .header(
+                "x-hub-signature-256",
+                format!("sha256={}", hmac_hex(secret, body)),
+            )
             .body(Body::from(body.to_vec()))
             .unwrap();
         let response = fx.public.clone().oneshot(request).await.unwrap();
@@ -342,8 +370,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_host_is_required_only_for_its_provider() {
+        for (provider, accepted, rejected) in [
+            (
+                Provider::Internal,
+                "internal-hooks.example.org",
+                "hooks.example.org",
+            ),
+            (
+                Provider::Github,
+                "hooks.example.org",
+                "internal-hooks.example.org",
+            ),
+        ] {
+            let fx = fixture_with_hosts(
+                provider,
+                100,
+                Some(Arc::from("hooks.example.org")),
+                [("internal".into(), "internal-hooks.example.org".into())].into(),
+            )
+            .await;
+            // No secret is installed: CONFLICT proves the request passed the host check.
+            assert_eq!(
+                deliver(&fx, accepted, b"secret", "d1", b"{}").await.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                deliver(&fx, rejected, b"secret", "d1", b"{}").await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn verified_deliveries_are_queued_once_and_stored_byte_for_byte() {
-        let fx = fixture(100).await;
+        let fx = fixture(Provider::Github, 100).await;
         let body = br#"{"action":"opened","pull_request":{"number":7}}"#;
 
         let (status, json) = deliver(&fx, HOST_NAME, b"whsec", "d1", body).await;
@@ -370,8 +431,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn internal_deliveries_require_the_internal_signature_and_deduplicate_by_event_id() {
+        let fx = fixture(Provider::Internal, 100).await;
+        let body = br#"{"event_id":"build-42"}"#;
+        let post = |header: &'static str, secret: &[u8], body: &[u8]| {
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header(header, format!("v1={}", hmac_hex(secret, body)))
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        set_secret(&fx, 2, b"whsec", 0).await;
+        for (header, secret, expected) in [
+            (
+                "x-pagerduty-signature",
+                &b"whsec"[..],
+                StatusCode::UNAUTHORIZED,
+            ),
+            ("x-internal-signature", b"wrong", StatusCode::UNAUTHORIZED),
+            ("x-internal-signature", b"whsec", StatusCode::ACCEPTED),
+            ("x-internal-signature", b"whsec", StatusCode::OK),
+        ] {
+            assert_eq!(post(header, secret, body).await.unwrap().status(), expected);
+        }
+        let nested_id_only = br#"{"event":{"id":"build-43","event_type":"build.completed"}}"#;
+        let response = post("x-internal-signature", b"whsec", nested_id_only)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for (event_id, expected) in [
+            (serde_json::json!(""), StatusCode::BAD_REQUEST),
+            (serde_json::json!(42), StatusCode::BAD_REQUEST),
+            (serde_json::json!("a".repeat(256)), StatusCode::ACCEPTED),
+            (serde_json::json!("a".repeat(257)), StatusCode::BAD_REQUEST),
+        ] {
+            let payload = serde_json::json!({ "event_id": event_id }).to_string();
+            let response = post("x-internal-signature", b"whsec", payload.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{payload}");
+        }
+        let stored = fx.store.delivery(fx.id, "build-42").unwrap();
+        assert_eq!(stored.delivery.event_type, "webhook");
+
+        let custom = br#"{"event_id":"build-43","event":{"event_type":123},"result":"passed"}"#;
+        let response = post("x-internal-signature", b"whsec", custom)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let stored = fx.store.delivery(fx.id, "build-43").unwrap();
+        assert_eq!(stored.delivery.event_type, "webhook");
+        assert_eq!(stored.delivery.body, custom);
+    }
+
+    #[tokio::test]
     async fn host_binding_disablement_and_signatures_gate_intake() {
-        let fx = fixture(100).await;
+        let fx = fixture(Provider::Github, 100).await;
         set_secret(&fx, 2, b"whsec", 0).await;
         let body = br#"{"action":"opened"}"#;
 
@@ -413,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotated_secrets_verify_through_their_grace_window() {
-        let fx = fixture(100).await;
+        let fx = fixture(Provider::Github, 100).await;
         set_secret(&fx, 2, b"old", 0).await;
         set_secret(&fx, 3, b"new", 600).await;
         let body = br#"{"action":"closed"}"#;
@@ -431,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn floods_and_oversized_bodies_are_refused_before_storage() {
-        let fx = fixture(2).await;
+        let fx = fixture(Provider::Github, 2).await;
         set_secret(&fx, 2, b"whsec", 0).await;
         let body = br#"{"action":"opened"}"#;
         for _ in 0..3 {
@@ -447,7 +563,7 @@ mod tests {
         assert_eq!(json["error"], "rate_limited");
         assert!(fx.store.delivery(fx.id, "d3").is_none());
 
-        let fx = fixture(100).await;
+        let fx = fixture(Provider::Github, 100).await;
         set_secret(&fx, 2, b"whsec", 0).await;
         let big = vec![b' '; 1025];
         let (status, _) = deliver(&fx, HOST_NAME, b"whsec", "d4", &big).await;
@@ -456,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn secrets_sealed_under_an_unknown_key_fail_closed() {
-        let fx = fixture(100).await;
+        let fx = fixture(Provider::Github, 100).await;
         let other = SecretKeyring::new(vec![SecretKey::new("other", &[1; 32]).unwrap()]).unwrap();
         fx.store
             .apply(

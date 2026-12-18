@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 /// GitHub webhook verification.
 pub mod github;
+mod hmac_signature;
+/// Internal service webhook verification.
+pub mod internal;
 /// PagerDuty v3 webhook verification.
 pub mod pagerduty;
 
@@ -73,6 +76,7 @@ pub trait ProviderAdapter: Send + Sync {
 pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
     match provider {
         Provider::Github => &github::GitHub,
+        Provider::Internal => &internal::InternalProvider,
         Provider::Pagerduty => &pagerduty::PagerDuty,
     }
 }

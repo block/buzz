@@ -166,6 +166,31 @@ async fn set_deletion_state(pool: &PgPool, community: Uuid, state: &str) {
     tx.commit().await.unwrap();
 }
 
+/// The two moderation tables hold NULL channels from before the home id. The
+/// NOT NULL contract refuses them, so an upgrade repairs them first: migrate
+/// to the last migration before the contract, store the home id where a row
+/// has no channel (the `moderation.home_channel.v1` backfill has its own
+/// tests), then finish the migrations.
+async fn migrate_after_moderation_backfill(pool: &PgPool) {
+    crate::migration::run_migrations_through(pool, 20261209192103)
+        .await
+        .unwrap();
+    backfill_moderation_home_channel(pool).await;
+    crate::migration::run_migrations(pool).await.unwrap();
+}
+
+async fn backfill_moderation_home_channel(pool: &PgPool) {
+    for table in ["moderation_reports", "moderation_actions"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET channel_id = '00000000-0000-0000-0000-000000000000'::uuid \
+             WHERE channel_id IS NULL"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn legacy_fixture() -> (PgPool, Vec<LegacyInviteCase>) {
     let pool = PgPool::connect(&crate::test_support::database_url())
         .await
@@ -432,12 +457,15 @@ async fn assert_admission_column(pool: &PgPool) {
 }
 
 async fn apply_pgschema_to_existing_database(pool: &PgPool) {
-    // The pinned migration history has retired triggers on partitioned
-    // parents (events, delivery_log), including the floor trigger 0089 and
-    // the roster trigger 0095 drop, and auto-named deletion-request checks
-    // that the desired schema replaces. pgschema orders child-trigger drops
-    // before their parent (Postgres refuses with 2BP01) and schedules a
-    // replacement check before dropping its same-named copy.
+    // The pinned migration history has retired triggers on the partitioned
+    // events parent, including the floor trigger 0089 and the roster trigger
+    // 0095 drop, and auto-named deletion-request checks that the desired
+    // schema replaces. pgschema orders child-trigger drops before their
+    // parent (Postgres refuses with 2BP01) and schedules a replacement check
+    // before dropping its same-named copy. It also drops the fence function
+    // before the delivery tables whose triggers still use it, so drop those
+    // tables first, as a deployment applies migration 20261209173346 before pgschema
+    // (docs/database.md Rule 5).
     // Remove only those stale objects in this disposable fixture; pgschema
     // still applies desired state; historical repair is a separate reviewed
     // operation after deployment.
@@ -449,7 +477,7 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
          DROP TRIGGER IF EXISTS events_created_at_floor ON events; \
          DROP TRIGGER IF EXISTS community_write_fence_events ON events; \
          DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events; \
-         DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log; \
+         DROP TABLE IF EXISTS delivery_log, subscriptions; \
          ALTER TABLE community_deletion_requests \
              DROP CONSTRAINT IF EXISTS community_deletion_requests_check1; \
          ALTER TABLE community_deletion_requests \
@@ -525,7 +553,7 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
 #[ignore = "requires Postgres"]
 async fn migration_schema_0075_adds_invite_columns_without_rewriting_history() {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    migrate_after_moderation_backfill(&pool).await;
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=75 AND success)"
     )
@@ -580,7 +608,7 @@ async fn migration_schema_0075_adds_invite_columns_without_rewriting_history() {
 async fn migration_schema_legacy_claim_lazily_revokes_history_after_a_fenced_community_reactivates()
 {
     let (pool, cases) = legacy_fixture().await;
-    crate::migration::run_migrations(&pool).await.unwrap();
+    migrate_after_moderation_backfill(&pool).await;
 
     let community = cases[1].community;
     let token_hash = [2u8; 32];
@@ -667,6 +695,15 @@ async fn migration_schema_desired_pgschema_reconcile_matches_populated_upgrade()
     .execute(&pool)
     .await
     .unwrap();
+    // The desired state declares NOT NULL, so the backfill comes first. The
+    // old foreign keys, which migration 0102 drops, refuse the home id.
+    for fk in [
+        "ALTER TABLE moderation_reports DROP CONSTRAINT IF EXISTS moderation_reports_community_id_channel_id_fkey",
+        "ALTER TABLE moderation_actions DROP CONSTRAINT IF EXISTS moderation_actions_community_id_channel_id_fkey",
+    ] {
+        sqlx::raw_sql(fk).execute(&pool).await.unwrap();
+    }
+    backfill_moderation_home_channel(&pool).await;
     apply_pgschema_to_existing_database(&pool).await;
     assert_admission_column(&pool).await;
     assert_join_role_preserved(&pool, cases[0].community).await;
@@ -771,10 +808,13 @@ async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_per
         .execute(&pool)
         .await
         .unwrap();
-    assert!(matches!(
-        claim_outcome(&pool, community, &exhausted.code).await,
-        ClaimOutcome::Joined { .. }
-    ));
+    // Seed the exhausted row in the historical schema. The current claim
+    // writer uses columns added after this schema version.
+    sqlx::query("UPDATE relay_invites SET use_count = max_uses WHERE id = $1")
+        .bind(exhausted.invite_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let before = invite_rows(&pool).await;
 
     crate::migration::run_migrations(&pool).await.unwrap();

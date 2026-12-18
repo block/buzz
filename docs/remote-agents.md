@@ -3,6 +3,9 @@
 > **Note:** `desktop/` paths in this document refer to the legacy desktop app,
 > which has been removed from this repository. The desktop app now lives in
 > [block/buzz-app](https://github.com/block/buzz-app).
+>
+> The Kubernetes binding (`buzz-backend-kubernetes`) and the Sprig image it
+> deployed have also been removed; their sections describe the retired design.
 
 `draft`
 

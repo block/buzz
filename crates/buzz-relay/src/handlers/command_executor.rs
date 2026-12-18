@@ -1071,7 +1071,7 @@ async fn handle_workflow_def(
         .await
         .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?
         .and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
-        .is_some_and(|r| r.can_post());
+        .is_some_and(|r| r.can_write_channel());
     if !may_write {
         return Err(IngestError::Rejected(
             "restricted: only members can post in this channel".into(),
@@ -1890,6 +1890,9 @@ mod postgres_tests {
             }
             Err(IngestError::AuthFailed(message)) => panic!("unexpected auth failure: {message}"),
             Err(IngestError::Internal(message)) => panic!("unexpected internal failure: {message}"),
+            Err(IngestError::Migration(refusal)) => {
+                panic!("unexpected migration refusal: {refusal:?}")
+            }
             Err(error @ (IngestError::Ban { .. } | IngestError::NipFiDenied(_))) => {
                 panic!("unexpected ban/nip-fi refusal: {error:?}")
             }

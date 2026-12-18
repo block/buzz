@@ -73,6 +73,16 @@ pub struct NipFiDisconnect {
     /// epoch.  Absent means the deny covers the whole key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke_through: Option<i64>,
+    /// Set for a NIP-FI virtual-issuer revocation: the retired grant
+    /// generation whose sockets to close. A virtual revocation keeps no deny
+    /// entry, because the shared grant row is the authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_generation: Option<i64>,
+    /// Set for a NIP-FI virtual-issuer community disablement, with an empty
+    /// `pubkey_bytes`: close every socket of `issuer` admitted under a
+    /// generation at or below this one. One message covers the whole list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_through: Option<i64>,
 }
 
 /// State of this pod's NIP-FI disconnect subscription.  Every confirmed
@@ -610,6 +620,8 @@ mod tests {
             until_unix: 9_999_999_999,
             until_unix_nanos: 500_000_000,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let decoded: NipFiDisconnect = serde_json::from_str(&json).unwrap();
@@ -648,6 +660,8 @@ mod tests {
             until_unix: 1_000_000,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         })
         .unwrap();
         assert!(serde_json::from_str::<NipFiDisconnect>(&good).is_ok());
@@ -694,6 +708,8 @@ mod tests {
                 until_unix: 1_900_000_000,
                 until_unix_nanos: 0,
                 revoke_through: None,
+                virtual_generation: None,
+                virtual_through: None,
             };
             let payload = encode_nip_fi_disconnect(&cmd).unwrap();
             fake.push

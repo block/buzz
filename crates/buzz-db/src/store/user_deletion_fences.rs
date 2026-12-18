@@ -13,7 +13,7 @@ use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::PublicKey;
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::entity_deletion::{lock_owned, validate_approved_inventory, EntityLease};
@@ -87,6 +87,17 @@ pub async fn lock_shared(
     lock(tx, identities, false).await
 }
 
+/// [`lock_shared`] on a connection that is already inside a READ COMMITTED
+/// transaction, for a writer that holds its transaction as a `CommunityTx`.
+/// The locks are the same advisory locks and are released with that
+/// transaction.
+pub(crate) async fn lock_shared_on(
+    conn: &mut PgConnection,
+    identities: &[FenceIdentity],
+) -> Result<()> {
+    lock(conn, identities, false).await
+}
+
 /// Acquire exclusive identity locks for fencing. Does not install restrictions.
 pub async fn lock_exclusive(
     tx: &mut Transaction<'_, Postgres>,
@@ -96,7 +107,7 @@ pub async fn lock_exclusive(
 }
 
 async fn lock(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     identities: &[FenceIdentity],
     exclusive: bool,
 ) -> Result<()> {
@@ -108,7 +119,7 @@ async fn lock(
     let (isolation, timeout): (String, String) = sqlx::query_as(
         "SELECT current_setting('transaction_isolation'), current_setting('lock_timeout')",
     )
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await?;
     if isolation != "read committed" {
         return Err(DbError::DeletionSafety(
@@ -122,7 +133,7 @@ async fn lock(
          (EXTRACT(EPOCH FROM LEAST(NULLIF(current_setting('lock_timeout')::interval,
           interval '0'), interval '5 seconds')) * 1000)::bigint::text, true)",
     )
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     let mut keys: Vec<_> = identities
         .iter()
@@ -136,11 +147,11 @@ async fn lock(
         } else {
             "SELECT pg_advisory_xact_lock_shared($1)"
         };
-        sqlx::query(query).bind(key).execute(&mut **tx).await?;
+        sqlx::query(query).bind(key).execute(&mut *conn).await?;
     }
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(timeout)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
@@ -203,8 +214,8 @@ pub async fn lock_request(tx: &mut Transaction<'_, Postgres>, lease: &EntityLeas
 ///
 /// For multiple identities, first call `lock_request`, then acquire the complete exclusive
 /// identity set in order, verify agent ownership, and save its checkpoint in this
-/// same transaction. A retry preserves the first row; conflicting provenance
-/// errors. On any error roll back, including other fences/checkpoints.
+/// same transaction. Retries and subsequent requests for the same human keep
+/// the original fence and its provenance. Roll back the transaction on error.
 pub async fn insert(
     tx: &mut Transaction<'_, Postgres>,
     identity: FenceIdentity,
@@ -229,7 +240,33 @@ pub async fn insert(
     let saved = read(tx, identity)
         .await?
         .ok_or_else(|| DbError::DeletionSafety("fence insertion returned no row".into()))?;
-    if saved.request_id != request_id || saved.source_owner_pubkey != owner {
+    if saved.source_owner_pubkey != owner {
+        return Err(DbError::DeletionSafety(
+            "identity is already fenced by different provenance".into(),
+        ));
+    }
+    if saved.request_id != request_id {
+        // Reuse only the completed deletion of the same human. For a scoped
+        // agent fence the verified source owner is the human subject.
+        let subject = source_owner.unwrap_or(identity.pubkey).to_hex();
+        let applicable: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM entity_deletion_requests original
+                JOIN entity_deletion_requests current_request
+                  ON current_request.target = original.target
+                 AND current_request.entity_type = original.entity_type
+                WHERE original.id = $1 AND current_request.id = $2
+                  AND original.target = $3 AND original.status = 'completed'
+             )",
+        )
+        .bind(saved.request_id)
+        .bind(request_id)
+        .bind(subject)
+        .fetch_one(&mut **tx)
+        .await?;
+        if applicable {
+            return Ok(saved);
+        }
         return Err(DbError::DeletionSafety(
             "identity is already fenced by different provenance".into(),
         ));

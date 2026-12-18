@@ -1,5 +1,6 @@
 mod cold_start;
 mod community_tx;
+mod control_plane;
 pub(crate) use community_tx::Arrival;
 mod connection_lifetime;
 mod connection_observability;
@@ -17,16 +18,19 @@ pub(crate) use connection_observability::{
     CONNECTION_DURATION_STEPS, CONNECTION_RAW_SERIES_PER_POD, CONNECTION_STARTED_STEPS,
     CONNECTION_TERMINALS,
 };
-pub use scope::{Scope, WriteScope, HOME_CHANNEL_ID};
+pub use control_plane::ControlPlane;
+pub use scope::{channel_from_db, Scope, WriteScope, HOME_CHANNEL_ID};
+pub(crate) use scope::{channel_less_sql, channel_to_db};
 
 use crate::{deletion, event, DbError, EventQuery, Result};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, QueryBuilder};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use buzz_core::nip_fi::CommunityPolicy;
 use buzz_core::{CommunityId, StoredEvent};
 
 /// Extract p-tag mentions from an event and insert into the `event_mentions` table.
@@ -69,23 +73,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 ) -> Result<()> {
     // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
     let community_id = tx.community();
-    let p_tags: Vec<&str> = event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let tag_vec = tag.as_slice();
-            if tag_vec.len() >= 2
-                && tag_vec[0] == "p"
-                && !buzz_core::filter::is_workflow_owner_attribution(event, tag)
-            {
-                Some(tag_vec[1].as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if p_tags.is_empty() {
+    // Valid, lowercased p-tag pubkeys; malformed ones are logged and skipped.
+    let valid_pubkeys = crate::user_mentions::mentioned_pubkeys(event);
+    if valid_pubkeys.is_empty() {
         return Ok(());
     }
 
@@ -94,28 +84,6 @@ pub(crate) async fn insert_mentions_in_transaction(
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
         .ok_or(crate::error::DbError::InvalidTimestamp(created_at_secs))?;
     let kind = event.kind.as_u16() as u32;
-
-    // Validate and normalize pubkeys, logging any malformed ones.
-    let valid_pubkeys: Vec<String> = p_tags
-        .into_iter()
-        .filter(|pk| {
-            if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
-                tracing::debug!(
-                    event_id = %event.id,
-                    invalid_ptag = pk,
-                    "skipping malformed p-tag in insert_mentions"
-                );
-                false
-            } else {
-                true
-            }
-        })
-        .map(|pk| pk.to_ascii_lowercase())
-        .collect();
-
-    if valid_pubkeys.is_empty() {
-        return Ok(());
-    }
 
     // Multi-row INSERT ... ON CONFLICT DO NOTHING, chunked to stay under
     // Postgres's 65,535 bind-parameter statement cap (8 binds per row caps a
@@ -159,7 +127,7 @@ pub(crate) async fn insert_mentions_in_transaction(
                 .push_bind(pubkey.as_str())
                 .push_bind(event_id_bytes.as_slice())
                 .push_bind(created_at)
-                .push_bind(channel_id)
+                .push_bind(channel_to_db(channel_id))
                 .push_bind(kind as i32)
                 .push_bind(received_at)
                 .push_bind(root_id.as_deref());
@@ -169,6 +137,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 
         qb.build().execute(tx.conn()).await?;
     }
+    // The per-user index is written later by an outbox worker, never here:
+    // this transaction holds the event's key, not the mentioned users'.
+    crate::user_mentions::stage_add(tx, event, channel_id).await?;
     Ok(())
 }
 
@@ -307,8 +278,14 @@ pub struct Db {
     pub(crate) media_authorization_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// Optional bounded post-commit producer, shared across handle clones.
     pub(crate) push_enqueue: Option<push_enqueue::PushEnqueue>,
+    /// Host-policy lease reads, off the serving pool (see
+    /// [`crate::community_auth::connect_host_policy_pool`]).
+    pub(crate) host_policy_pool: PgPool,
     /// Maximum connections configured for this pool (from [`DbConfig::max_connections`]).
     pub(crate) max_connections: u32,
+    /// Active communities one owner may hold (from [`DbConfig::max_communities_per_owner`]).
+    pub(crate) max_communities_per_owner: i64,
+    pub(crate) nip_fi_community_policy: CommunityPolicy,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -351,6 +328,9 @@ pub struct Db {
     /// from [`Db::read_max_connections`] (see [`history_reads`]). Shared
     /// across `Db` clones.
     pub(crate) history_reads: crate::concurrency_gate::ConcurrencyGate,
+    /// Concurrency cap on client reads pinned to the writer (see
+    /// [`Db::query_events_strong`]). Shared across `Db` clones.
+    pub(crate) strong_reads: crate::concurrency_gate::ConcurrencyGate,
 }
 
 /// The session that served (or will serve) a routed read, so follow-up
@@ -473,9 +453,11 @@ pub(crate) enum RouteDecision {
 pub(crate) mod route_proof {
     use uuid::Uuid;
 
-    /// Proof that a query/page can only return rows with
-    /// `channel_id IS NOT NULL` — the domain of the application floor check
-    /// (see [`replica_fence`]). `channel_ids` (retains channel-NULL rows) and
+    /// Proof that a query/page can only return rows with a real channel —
+    /// `channel_id` neither NULL nor [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID)
+    /// — the domain of the application floor check (see [`replica_fence`]).
+    /// A home row is channel-less and skips that check, so a pin on the home
+    /// id is no proof. `channel_ids` (retains channel-NULL rows) and
     /// `global_only = false` are explicitly NOT proofs.
     ///
     /// Each constructor keys off *how* its path proves channel-bearing-ness:
@@ -500,7 +482,9 @@ pub(crate) mod route_proof {
         /// and `channel_id = <uuid>` never matches NULL — the pin strictly
         /// narrows and cannot be widened back out to global rows.
         pub(crate) fn from_pinned_channel(q: &crate::event::EventQuery) -> Option<Self> {
-            q.channel_id.map(|_| ChannelScoped(()))
+            q.channel_id
+                .filter(|channel| *channel != crate::HOME_CHANNEL_ID)
+                .map(|_| ChannelScoped(()))
         }
 
         /// Constructor 2 (thread pages): the page is an inner JOIN from
@@ -517,12 +501,35 @@ pub(crate) mod route_proof {
         /// `Uuid` argument and the SQL binds it unconditionally
         /// (`e.channel_id = $2` in `get_channel_window_on`); every served
         /// row is channel-bearing. No `EventQuery` exists on this path.
-        pub(crate) fn from_channel_id(_channel_id: Uuid) -> Self {
-            ChannelScoped(())
+        pub(crate) fn from_channel_id(channel_id: Uuid) -> Option<Self> {
+            (channel_id != crate::HOME_CHANNEL_ID).then_some(ChannelScoped(()))
         }
     }
 }
 use route_proof::ChannelScoped;
+
+/// Pauses between proofs of a live-history reader session that has not yet
+/// replayed the heartbeat it needs (see [`Db::route_live_history`]); the
+/// length is the attempt cap.
+const LIVE_HISTORY_RETRY_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+];
+
+/// Slack past two probe intervals for a live-history read: the beat's commit
+/// round trip and its replay on the reader.
+const LIVE_HISTORY_GRACE: Duration = Duration::from_millis(250);
+
+/// Where [`Db::route_live_history`] sends a read.
+pub(crate) enum LiveHistoryRoute {
+    /// No replica routing is configured: the writer, as for every read.
+    Writer,
+    /// A reader transaction proved to have replayed a heartbeat sent after
+    /// the live confirm, carrying its history permit.
+    Replica(history_reads::ReaderTx),
+}
 
 /// The predicate one routed read must satisfy (see [`Db::route_read`]).
 ///
@@ -586,12 +593,9 @@ impl RoutePredicate {
         channel_id: Uuid,
         cursor: &Option<(DateTime<Utc>, Vec<u8>)>,
     ) -> Self {
-        match cursor {
-            Some((ts, _)) => RoutePredicate::Covered {
-                upper: *ts,
-                proof: ChannelScoped::from_channel_id(channel_id),
-            },
-            None => RoutePredicate::Bounded,
+        match (cursor, ChannelScoped::from_channel_id(channel_id)) {
+            (Some((ts, _)), Some(proof)) => RoutePredicate::Covered { upper: *ts, proof },
+            _ => RoutePredicate::Bounded,
         }
     }
 
@@ -712,11 +716,23 @@ pub enum DbPoolRole {
     Audit,
     /// Independent pool used for Postgres full-text search queries.
     Search,
+    /// Optional primary pool for searches requiring current Git authorization.
+    SearchPrimary,
+    /// Optional writer pool the OpenSearch indexer uses while it holds the
+    /// indexer lease (see [`crate::SearchIndexerPool`]).
+    SearchIndexer,
 }
 
 impl DbPoolRole {
     /// Every physical pool role, in stable metrics-contract order.
-    pub const ALL: [Self; 4] = [Self::Writer, Self::Reader, Self::Audit, Self::Search];
+    pub const ALL: [Self; 6] = [
+        Self::Writer,
+        Self::Reader,
+        Self::Audit,
+        Self::Search,
+        Self::SearchPrimary,
+        Self::SearchIndexer,
+    ];
 
     /// Stable low-cardinality metrics label for this role.
     pub const fn as_str(self) -> &'static str {
@@ -725,6 +741,8 @@ impl DbPoolRole {
             Self::Reader => "reader",
             Self::Audit => "audit",
             Self::Search => "search",
+            Self::SearchPrimary => "search_primary",
+            Self::SearchIndexer => "search_indexer",
         }
     }
 }
@@ -752,9 +770,25 @@ pub enum DbReadinessOutcome {
 /// Configuration for the Postgres connection pool.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
+    /// Active communities one owner may hold. The relay reads
+    /// `BUZZ_MAX_COMMUNITIES_PER_OWNER`; defaults to
+    /// [`crate::relay_members::MAX_COMMUNITIES_PER_OWNER`].
+    pub max_communities_per_owner: i64,
     /// Enable push producers on every writer connection. Defaults to false.
     /// Relay startup copies `BUZZ_PUSH_ENABLED`; auxiliary writers stay off.
     pub push_enabled: bool,
+    /// The relay's deployment-wide membership requirement. Defaults to false.
+    /// Relay startup copies `BUZZ_REQUIRE_RELAY_MEMBERSHIP`. Every writer
+    /// session carries it as `buzz.require_relay_membership`, which agent
+    /// placement reads.
+    pub require_relay_membership: bool,
+    /// Require the owner's allowlist entry when a group places its agent.
+    pub pubkey_allowlist_enabled: bool,
+    /// Also enforce shadow NIP-FI disconnects for deferred agent placement.
+    pub nip_fi_accept_shadow_disconnects: bool,
+    /// NIP-FI policy for delegated membership writes. Defaults to Off.
+    /// Relay startup copies its mode and rollout percentage here.
+    pub nip_fi_community_policy: CommunityPolicy,
     /// Postgres connection URL (usually sourced from `DATABASE_URL`).
     pub database_url: String,
     /// Optional read-replica connection URL (usually sourced from
@@ -766,6 +800,9 @@ pub struct DbConfig {
     /// Maximum connections in the read-replica pool (env
     /// `BUZZ_DB_READ_POOL_SIZE`). `None` inherits [`Self::max_connections`].
     pub read_max_connections: Option<u32>,
+    /// Maximum connections in the dedicated primary search pool when a
+    /// replica is configured. The relay reads BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE.
+    pub primary_search_max_connections: u32,
     /// Minimum number of idle connections to maintain.
     pub min_connections: u32,
     /// Warm floor of the read-replica pool (env `BUZZ_DB_READ_POOL_MIN`).
@@ -824,8 +861,10 @@ pub struct DbConfig {
     pub default_transaction_read_only: bool,
     /// `pool_role` label for metrics of the pool `Db::connect_writer_pool`
     /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
-    /// relay's audit pool sets [`DbPoolRole::Audit`] so its connection
-    /// retirements do not count as the serving writer's.
+    /// relay's audit and search indexer pools set [`DbPoolRole::Audit`] and
+    /// [`DbPoolRole::SearchIndexer`] so their connection retirements do not
+    /// count as the serving writer's. Connection setup is counted under
+    /// `connection_observability::setup_role` of it.
     pub writer_pool_role: DbPoolRole,
 }
 
@@ -835,11 +874,17 @@ impl Default for DbConfig {
     /// At 20 main + 5 audit = 25/pod, four relay pods fit within the PG limit.
     fn default() -> Self {
         Self {
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             push_enabled: false,
+            require_relay_membership: false,
+            pubkey_allowlist_enabled: false,
+            nip_fi_accept_shadow_disconnects: false,
+            nip_fi_community_policy: CommunityPolicy::default(),
             database_url: "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string(), // sadscan:disable np.postgres.1
             read_database_url: None,
             max_connections: 20,
             read_max_connections: None,
+            primary_search_max_connections: 2,
             min_connections: 2,
             read_min_connections: None,
             acquire_timeout_secs: 3,
@@ -901,12 +946,14 @@ impl DbConfig {
     /// This belongs in `buzz-db` so relay, admin, deletion, and audit writers
     /// share one policy. The separately deployed push gateway owns its own
     /// database and session policy.
-    pub fn with_session_timeouts_from_env(mut self) -> Self {
-        fn parse(key: &str) -> Option<u64> {
-            std::env::var(key)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-        }
+    pub fn with_session_timeouts_from_env(self) -> Self {
+        self.with_session_timeouts(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::with_session_timeouts_from_env`] over `var`, which returns a
+    /// variable's value when set.
+    pub fn with_session_timeouts(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        let parse = |key: &str| var(key).and_then(|value| value.parse::<u64>().ok());
 
         if let Some(value) = parse("BUZZ_DB_LOCK_TIMEOUT_MS") {
             self.lock_timeout_ms = value;
@@ -955,9 +1002,13 @@ impl Db {
             .then(|| push_enqueue::PushEnqueue::new(&pool));
         Ok(Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            strong_reads: strong_reads_gate(&pool),
+            host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue,
             pool,
             max_connections: config.max_connections,
+            max_communities_per_owner: config.max_communities_per_owner,
+            nip_fi_community_policy: config.nip_fi_community_policy,
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -973,27 +1024,68 @@ impl Db {
     /// SQLx stores one `after_connect` hook, so session timeouts and the
     /// transaction isolation assertion must remain in this single closure.
     /// Additional writer pools, including the relay audit pool, must use this
-    /// constructor so they inherit the timeout and isolation
+    /// constructor (or [`Db::connect_lazy_writer_pool`], as the search
+    /// indexer pool does) so they inherit the timeout and isolation
     /// policy installed by [`Db::new`].
     ///
-    /// Two single-connection side pools deliberately do not, so serving-pool
-    /// saturation cannot delay their work. Neither inserts into `events`, so
-    /// neither needs the app-side floor check, and each installs
+    /// Three small side pools deliberately do not, so serving-pool
+    /// saturation cannot delay their work. None inserts into `events`, so
+    /// none needs the app-side floor check, and each installs
     /// its own shorter timeouts so it fails fast instead of queueing:
     /// - [`replica_fence::connect_probe_pool`]: the fence probe takes the
     ///   floor lock itself (exclusive) and writes only `replica_heartbeat`.
     /// - the push-enqueue pool (`push_enqueue::PushEnqueue::new`): it writes
     ///   only `push_match_queue`, and is lazy so relay startup never depends
     ///   on push.
+    /// - the host-policy pool
+    ///   ([`crate::community_auth::connect_host_policy_pool`]): it serves
+    ///   only the lease fill every request depends on, and only reads.
     ///
     /// New pools follow the rule above unless they have a reason as specific
     /// as these.
     pub(crate) async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
         use connection_observability::{
-            classify_pool_outcome, record_milestone, DbConnectionStep, DbConnectionStepAttempt,
+            classify_pool_outcome, DbConnectionStep, DbConnectionStepAttempt,
+        };
+
+        let options = Self::writer_pool_options(config);
+        let pool_attempt =
+            DbConnectionStepAttempt::start(DbPoolRole::Writer, DbConnectionStep::WriterPool);
+        match options.connect(&config.database_url).await {
+            Ok(pool) => {
+                pool_attempt.succeed();
+                Ok(pool)
+            }
+            Err(error) => {
+                let outcome = classify_pool_outcome(&error);
+                if outcome == connection_observability::DbConnectionOutcome::TimedOut {
+                    pool_attempt.time_out();
+                } else {
+                    pool_attempt.fail();
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// [`Db::connect_writer_pool`] without dialing: the pool opens its first
+    /// connection on its first acquire. With `min_connections` 0, a pool
+    /// that is never used never connects.
+    pub(crate) fn connect_lazy_writer_pool(config: &DbConfig) -> Result<PgPool> {
+        Ok(Self::writer_pool_options(config).connect_lazy(&config.database_url)?)
+    }
+
+    /// The writer pool options shared by [`Db::connect_writer_pool`] and
+    /// [`Db::connect_lazy_writer_pool`], with their single session hook.
+    fn writer_pool_options(config: &DbConfig) -> PgPoolOptions {
+        use connection_observability::{
+            record_milestone, DbConnectionStep, DbConnectionStepAttempt,
         };
 
         let push_enabled = config.push_enabled;
+        let require_relay_membership = config.require_relay_membership;
+        let pubkey_allowlist_enabled = config.pubkey_allowlist_enabled;
+        let nip_fi_accept_shadow_disconnects = config.nip_fi_accept_shadow_disconnects;
         let lock_timeout_ms = config.lock_timeout_ms;
         let idle_txn_timeout_ms = config.idle_txn_timeout_ms;
         let statement_timeout_ms = config.effective_statement_timeout_ms();
@@ -1008,7 +1100,8 @@ impl Db {
         let default_transaction_read_only = config.default_transaction_read_only;
         let lifetime = config.connection_lifetime();
         let pool_role = config.writer_pool_role;
-        let options = PgPoolOptions::new()
+        let setup_role = connection_observability::setup_role(pool_role);
+        PgPoolOptions::new()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
             .acquire_timeout(Duration::from_secs(config.acquire_timeout_secs))
@@ -1023,7 +1116,7 @@ impl Db {
                     // SQLx 0.9 exposes no callback immediately before each raw
                     // physical dial. Entering `after_connect` is the truthful
                     // point at which DNS/network/TLS/authentication succeeded.
-                    record_milestone(DbPoolRole::Writer, DbConnectionStep::PhysicalConnect);
+                    record_milestone(setup_role, DbConnectionStep::PhysicalConnect);
 
                     // `lock_timeout` fails the waiting statement; it does not
                     // cancel the holder. `idle_in_transaction_session_timeout`
@@ -1035,7 +1128,7 @@ impl Db {
                     // reset lock and statement timeouts before their intentional
                     // long wait (see `with_exclusive_schema_destruction_lock`).
                     let timeouts = DbConnectionStepAttempt::start(
-                        DbPoolRole::Writer,
+                        setup_role,
                         DbConnectionStep::SessionTimeouts,
                     );
                     if let Err(error) = sqlx::query(
@@ -1044,7 +1137,10 @@ impl Db {
                                 set_config('statement_timeout', $3, false), \
                                 set_config('default_transaction_read_only', $4, false), \
                                 set_config('buzz.push_enabled', $5, false), \
-                                set_config('buzz.push_async_enqueue', 'on', false)",
+                                set_config('buzz.push_async_enqueue', 'on', false), \
+                                set_config('buzz.require_relay_membership', $6, false), \
+                                set_config('buzz.pubkey_allowlist_enabled', CASE WHEN $7 THEN 'on' ELSE 'off' END, false), \
+                                set_config('buzz.nip_fi_accept_shadow_disconnects', CASE WHEN $8 THEN 'on' ELSE 'off' END, false)",
                     )
                     .bind(lock_timeout_ms.to_string())
                     .bind(idle_txn_timeout_ms.to_string())
@@ -1055,6 +1151,9 @@ impl Db {
                         "off"
                     })
                     .bind(if push_enabled { "on" } else { "off" })
+                    .bind(if require_relay_membership { "on" } else { "off" })
+                    .bind(pubkey_allowlist_enabled)
+                    .bind(nip_fi_accept_shadow_disconnects)
                     .execute(&mut *conn)
                     .await
                     {
@@ -1064,7 +1163,7 @@ impl Db {
                     timeouts.succeed();
 
                     let isolation_step = DbConnectionStepAttempt::start(
-                        DbPoolRole::Writer,
+                        setup_role,
                         DbConnectionStep::Isolation,
                     );
                     let isolation: String = match sqlx::query_scalar("SHOW transaction_isolation")
@@ -1087,28 +1186,10 @@ impl Db {
                         ));
                     }
                     isolation_step.succeed();
-                    record_milestone(DbPoolRole::Writer, DbConnectionStep::Ready);
+                    record_milestone(setup_role, DbConnectionStep::Ready);
                     Ok(())
                 })
-            });
-
-        let pool_attempt =
-            DbConnectionStepAttempt::start(DbPoolRole::Writer, DbConnectionStep::WriterPool);
-        match options.connect(&config.database_url).await {
-            Ok(pool) => {
-                pool_attempt.succeed();
-                Ok(pool)
-            }
-            Err(error) => {
-                let outcome = classify_pool_outcome(&error);
-                if outcome == connection_observability::DbConnectionOutcome::TimedOut {
-                    pool_attempt.time_out();
-                } else {
-                    pool_attempt.fail();
-                }
-                Err(error.into())
-            }
-        }
+            })
     }
 
     /// Reader acquire timeout — deliberately far below the writer's
@@ -1547,10 +1628,14 @@ impl Db {
     pub fn from_pool(pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
+            strong_reads: strong_reads_gate(&pool),
             pool,
             read_pool: None,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1571,9 +1656,13 @@ impl Db {
     pub fn from_pools(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: read_pool.options().get_max_connections(),
+            strong_reads: strong_reads_gate(&pool),
             pool,
             history_reads: history_reads::gate_for_read_pool(
                 read_pool.options().get_max_connections(),
@@ -1638,6 +1727,12 @@ impl Db {
     /// leaves room for authorization reads; operators may lower it at runtime.
     pub fn history_read_gate(&self) -> &crate::concurrency_gate::ConcurrencyGate {
         &self.history_reads
+    }
+
+    /// The cap on concurrent writer-pinned client reads (see
+    /// [`Db::query_events_strong`]). Operators may lower it at runtime.
+    pub fn strong_read_gate(&self) -> &crate::concurrency_gate::ConcurrencyGate {
+        &self.strong_reads
     }
 
     /// Check one connection out of the reader pool.
@@ -1942,6 +2037,13 @@ impl Db {
         &self.pool
     }
 
+    /// Return a reference to the host-policy lease pool. Tests only (the
+    /// `test-support` feature outside this crate).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host_policy_pool(&self) -> &PgPool {
+        &self.host_policy_pool
+    }
+
     /// How long a writer-pool acquire waits for a connection before it fails.
     pub fn acquire_timeout(&self) -> Duration {
         self.pool.options().get_acquire_timeout()
@@ -2056,6 +2158,28 @@ impl Db {
         }
     }
 
+    /// Begin a transaction admitted under an existing serving-write lease.
+    ///
+    /// An external side effect that ends in a database commit (a Git land
+    /// after its packs are uploaded) presents the lease it has held since
+    /// before the effect, so the commit can finish during quiescing without
+    /// admitting new serving work, and fails once deletion has fenced it.
+    /// `scope` must name the lease's community.
+    pub async fn begin_serving_write_transaction(
+        &self,
+        scope: WriteScope,
+        lease: &deletion::ServingWriteLease,
+    ) -> Result<CommunityTx> {
+        let connection =
+            observability::acquire_writer(&self.pool, observability::WriterOperation::EventWrite)
+                .await?;
+        let tx = sqlx::Transaction::begin(connection, None).await?;
+        let mut tx =
+            CommunityTx::admit_with_serving_lease(tx, &self.deletion_store(), lease, scope).await?;
+        tx.set_push_enqueue(self.push_enqueue.clone());
+        Ok(tx)
+    }
+
     /// Insert an event while holding and validating an admitted serving-write
     /// lease under the community ordering lock through commit.
     ///
@@ -2090,43 +2214,13 @@ impl Db {
             return Err(DbError::EphemeralEventRejected(kind_u16));
         }
 
-        let connection =
-            observability::acquire_writer(&self.pool, observability::WriterOperation::EventWrite)
-                .await?;
-        let tx = sqlx::Transaction::begin(connection, None).await?;
-        let mut tx = CommunityTx::admit_with_serving_lease(
-            tx,
-            &self.deletion_store(),
-            lease,
-            WriteScope::channel_or_home(community, channel_id),
-        )
-        .await?;
-        tx.set_push_enqueue(self.push_enqueue.clone());
-        event::acquire_canvas_event_write_lock_if_needed(&mut tx, event, channel_id).await?;
-        let result =
-            event::insert_event_with_thread_metadata_tx(&mut tx, event, channel_id, None).await?;
-        if result.1 {
-            // Index mentions in the event's own transaction so a concurrent
-            // deletion cannot strand an orphan row. A savepoint keeps the
-            // existing best-effort contract: an indexing failure never rejects
-            // an otherwise valid event.
-            sqlx::query("SAVEPOINT serving_write_mentions")
-                .execute(tx.conn())
-                .await?;
-            match insert_mentions_in_transaction(&mut tx, event, channel_id).await {
-                Ok(()) => {
-                    sqlx::query("RELEASE SAVEPOINT serving_write_mentions")
-                        .execute(tx.conn())
-                        .await?;
-                }
-                Err(e) => {
-                    sqlx::query("ROLLBACK TO SAVEPOINT serving_write_mentions")
-                        .execute(tx.conn())
-                        .await?;
-                    tracing::warn!(event_id = %event.id, error_kind = %e.kind(), "Failed to insert mentions");
-                }
-            }
-        }
+        let mut tx = self
+            .begin_serving_write_transaction(
+                WriteScope::channel_or_home(community, channel_id),
+                lease,
+            )
+            .await?;
+        let result = event::insert_event_in_serving_transaction(&mut tx, event, channel_id).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -2283,6 +2377,85 @@ impl Db {
         }
     }
 
+    /// Route a subscription history read that overlaps a live interest
+    /// confirmed at `since` (see [`Db::query_events_live_history`]).
+    ///
+    /// The read is served only by a reader session that has replayed a
+    /// heartbeat sent at or after `since`. That heartbeat commits after every
+    /// write that finished before `since`, so the session holds every event
+    /// live delivery cannot carry. Waiting for the beat, admission, and every
+    /// proof share one absolute deadline ([`Db::live_history_deadline`]); a
+    /// session that has not replayed the beat yet is released with its permit
+    /// and retried with backoff.
+    ///
+    /// With replica routing configured, a read that cannot be proved in time
+    /// is rejected with [`DbError::LiveHistoryUnavailable`] rather than sent
+    /// to the writer: a reconnect wave against a cold or lagging replica
+    /// must not land on the primary, and the client retries with backoff.
+    /// Without replica routing (no reader, or no read budget) it is a writer
+    /// read like every other history read.
+    pub(crate) async fn route_live_history(
+        &self,
+        path: &'static str,
+        since: Instant,
+    ) -> Result<LiveHistoryRoute> {
+        let (Some(read_pool), Some(_)) = (&self.read_pool, self.replica_read_max_age) else {
+            Self::record_route(path, "writer", "disabled");
+            return Ok(LiveHistoryRoute::Writer);
+        };
+        let deadline = self.live_history_deadline(since);
+        let reject = |reason: &'static str| {
+            Self::record_route(path, "rejected", reason);
+            DbError::LiveHistoryUnavailable(reason)
+        };
+        if !self.fence.wait_for_beat_sent_since(since, deadline).await {
+            return Err(reject("heartbeat_behind_live"));
+        }
+        crate::datastore_span::set_pending_pool(DbPoolRole::Reader);
+        let operation = observability::ReaderOperation::SubscriptionHistory;
+        for (attempt, backoff) in LIVE_HISTORY_RETRY_BACKOFF.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(history_reads::PERMIT_WAIT);
+            let Some(permit) = self.history_reads.admit(wait).await else {
+                crate::datastore_span::mark_admission_expired();
+                return Err(reject("history_read_cap"));
+            };
+            let proof =
+                tokio::time::timeout_at(deadline.into(), self.proved_reader(read_pool, operation))
+                    .await;
+            match proof {
+                Ok(Ok((tx, entry))) if entry.committed_at >= since => {
+                    crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "sent_since");
+                    return Ok(LiveHistoryRoute::Replica(history_reads::ReaderTx::new(
+                        tx,
+                        Some(permit),
+                    )));
+                }
+                // The session proves only an older beat, or none it retains:
+                // it has not replayed the beat yet.
+                Ok(Ok(_)) | Ok(Err("reader_token_behind")) => {}
+                Ok(Err(reason)) => return Err(reject(reason)),
+                Err(_) => return Err(reject("replica_lag")),
+            }
+            // Release the reader and the shared permit before waiting, so a
+            // lagging replica does not starve ordinary history reads.
+            drop(permit);
+            let last = attempt + 1 == LIVE_HISTORY_RETRY_BACKOFF.len();
+            if last || Instant::now() + *backoff >= deadline {
+                break;
+            }
+            tokio::time::sleep(*backoff).await;
+        }
+        Err(reject("replica_lag"))
+    }
+
+    /// The single deadline for a live-history read confirmed at `since`: two
+    /// probe intervals, so one slow or missed beat still routes, plus slack
+    /// for the beat's commit and its replay on the reader.
+    fn live_history_deadline(&self, since: Instant) -> Instant {
+        since + self.fence_probe_interval * 2 + LIVE_HISTORY_GRACE
+    }
+
     /// Whether a reader acquire timeout means the reader is busy rather than
     /// unreachable: every connection the pool may hold exists and none is
     /// idle. `PoolTimedOut` alone cannot tell them apart, because sqlx keeps
@@ -2425,7 +2598,14 @@ mod pool_role_tests {
     fn database_pool_role_vocabulary_is_exact() {
         assert_eq!(
             DbPoolRole::ALL.map(DbPoolRole::as_str),
-            ["writer", "reader", "audit", "search"]
+            [
+                "writer",
+                "reader",
+                "audit",
+                "search",
+                "search_primary",
+                "search_indexer"
+            ]
         );
     }
 
@@ -2476,6 +2656,20 @@ fn media_authorization_slots(pool: &PgPool) -> std::sync::Arc<tokio::sync::Semap
     std::sync::Arc::new(tokio::sync::Semaphore::new(
         (pool.options().get_max_connections() as usize / 4).clamp(1, 8),
     ))
+}
+
+/// How long a writer-pinned client read waits for a [`Db::strong_read_gate`]
+/// permit before it is rejected as retryable.
+pub(crate) const STRONG_READ_PERMIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Writer-pinned client reads allowed at once: a quarter of the writer pool,
+/// at least one and at most four, so a burst of them leaves the rest of the
+/// pool to the authentication, membership and moderation reads only the
+/// writer serves.
+fn strong_reads_gate(pool: &PgPool) -> crate::concurrency_gate::ConcurrencyGate {
+    crate::concurrency_gate::ConcurrencyGate::new(
+        (pool.options().get_max_connections() as usize / 4).clamp(1, 4),
+    )
 }
 
 #[cfg(test)]

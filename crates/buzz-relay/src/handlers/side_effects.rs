@@ -17,7 +17,7 @@ use buzz_core::kind::{
 use buzz_core::StoredEvent;
 use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
 
-use super::channel_authz::{self, ChannelAuthzError, PutUserDecision, RemoveOtherDecision};
+use super::channel_authz::{self, ChannelAuthzError, RemoveOtherDecision};
 use super::event::dispatch_persistent_event;
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
@@ -398,6 +398,7 @@ pub async fn handle_side_effects(
     kind: u32,
     event: &Event,
     state: &Arc<AppState>,
+    repo_reservation: Option<RepoReservation>,
 ) -> anyhow::Result<()> {
     match kind {
         0 => handle_kind0_profile(tenant, event, state).await,
@@ -421,8 +422,11 @@ pub async fn handle_side_effects(
         }
         9021 => handle_join_request(tenant, event, state).await,
         9022 => handle_leave_request(tenant, event, state).await,
-        // NIP-34: Git repo announcement → reserve name + seed manifest pointer.
-        KIND_GIT_REPO_ANNOUNCEMENT => handle_git_repo_announcement(tenant, event, state).await,
+        KIND_GIT_REPO_ANNOUNCEMENT => {
+            let reservation = repo_reservation
+                .ok_or_else(|| anyhow::anyhow!("missing committed repo announcement"))?;
+            seed_repo_announcement(tenant, event, state, reservation, &Default::default()).await
+        }
         KIND_AGENT_PROFILE => handle_agent_profile(tenant, event, state).await,
         // kind:7 (reaction) handled inline in ingest_event() before storage.
         _ => Ok(()),
@@ -437,13 +441,14 @@ pub(crate) const DELETION_TARGET_DENIED: &str = "deletion target not found or no
 /// Kinds that no NIP-09 `kind:5` deletion request may touch, whoever sends it.
 /// Denied with [`DELETION_TARGET_DENIED`] before any authority or privacy-tag
 /// diagnostic so callers cannot learn whether a target exists or what kind it
-/// has.
+/// has. NIP-OA role grants are revoked only by retirement.
 fn undeletable_by_request(kind: u32) -> bool {
     matches!(
         kind,
         KIND_VERIFIED_PROFILE
             | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
             | buzz_core::kind::KIND_SCHEDULE_STATUS
+            | buzz_core::kind::KIND_AGENT_ROLE_GRANT
     )
 }
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`
@@ -479,10 +484,11 @@ pub(crate) async fn authorized_standard_deletion_target(
     Ok(authorized.then_some(target))
 }
 
-/// Whether `actor` may delete `author`'s event in `channel_id` with kind 9005:
-/// the author while still a member or the channel is open (a removed member
-/// of a private channel loses this), a channel owner/admin, or the owning
-/// human of the author agent, even when that human is not a channel member.
+/// Whether `actor` may delete `author`'s event of `target_kind` in
+/// `channel_id` with kind 9005: the author while still a member or the channel
+/// is open (a removed member of a private channel loses this), a channel
+/// owner/admin, or the owning human of the author agent, even when that human
+/// is not a channel member.
 async fn may_delete_channel_event(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -490,10 +496,12 @@ async fn may_delete_channel_event(
     channel_id: Uuid,
     author: &[u8],
     actor: &[u8],
+    target_kind: u32,
 ) -> anyhow::Result<bool> {
     // An author deleting their own event re-passes the channel write gate, so a
     // removed private-channel member cannot mutate old messages after access is
-    // revoked, and a guest cannot delete either.
+    // revoked, a guest cannot delete either, and a writer may delete only its
+    // chat events.
     if author_delete_can_use_self_delete_path(author, actor, event)
         && super::ingest::check_channel_membership(
             tenant.community(),
@@ -501,7 +509,7 @@ async fn may_delete_channel_event(
             channel_id,
             actor,
             None,
-            super::ingest::ChannelWrite::Post,
+            super::ingest::ChannelWrite::for_own_target_kind(target_kind),
         )
         .await
         .is_ok()
@@ -534,7 +542,13 @@ pub async fn validate_standard_deletion_event(
     let target_ids = extract_target_event_ids(event);
 
     if !has_e_tag(event) {
-        // a-tag deletion: verify author owns the addressable event
+        // a-tag deletion: verify author owns the addressable event. Unlike the
+        // `e` path below, this does not re-gate the channel by the target's
+        // kind: no channel-scoped addressable kind is author-deletable here
+        // today (workflow defs have their own path; the pins list is
+        // relay-signed). A new channel-scoped addressable kind needs the same
+        // `ChannelWrite::for_own_target_kind` gate, or a writer could delete
+        // one it wrote as a member.
         let a_tag = event
             .tags
             .iter()
@@ -579,6 +593,29 @@ pub async fn validate_standard_deletion_event(
             anyhow::bail!(
                 "artifacts cannot be deleted with kind 5; use op=delete or kind 9005 redaction"
             );
+        }
+        // Ingest gated the channel as a chat write. A non-chat target needs the
+        // authority to post it again, so a writer cannot delete a forum post
+        // it wrote as a member.
+        let write =
+            super::ingest::ChannelWrite::for_own_target_kind(event_kind_u32(&target_event.event));
+        if let (super::ingest::ChannelWrite::Post, Some(channel_id)) =
+            (write, target_event.channel_id)
+        {
+            match super::ingest::check_channel_membership(
+                tenant.community(),
+                state,
+                channel_id,
+                &actor_bytes,
+                None,
+                write,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(super::ingest::IngestError::Internal(msg)) => anyhow::bail!(msg),
+                Err(_) => anyhow::bail!(DELETION_TARGET_DENIED),
+            }
         }
         // A deletion of a private deletion would be stored publicly and reveal
         // the private one's id and timing; NIP-09 gives it no effect anyway.
@@ -699,14 +736,12 @@ pub async fn validate_admin_event(
             people.push(actor_bytes.clone());
             super::groups::require_people(state, tenant.community(), &people).await?;
         }
-        for member in members {
-            if let Some((policy, owner)) = state
-                .db
-                .get_agent_channel_policy(Scope::Home(tenant.community()), &member)
-                .await?
-            {
-                channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
-            }
+        let refusals = state
+            .db
+            .channel_invite_refusals(Scope::Home(tenant.community()), &members, &actor_bytes)
+            .await?;
+        if let Some(reason) = members.iter().find_map(|member| refusals.get(member)) {
+            anyhow::bail!(reason.to_string());
         }
         return Ok(());
     }
@@ -777,23 +812,21 @@ pub async fn validate_admin_event(
                     RemoveOtherDecision::CheckAgentOwner => {
                         // A DM removal was authorized above.
                         if channel.channel_type == "dm"
-                            || state
-                                .db
-                                .is_agent_owner(
-                                    Scope::Home(tenant.community()),
-                                    &target_pubkey,
-                                    &actor_bytes,
-                                )
-                                .await?
+                            || has_agent_removal_authority(
+                                state,
+                                tenant.community(),
+                                &target_pubkey,
+                                &actor_bytes,
+                            )
+                            .await?
                         {
                             Ok(())
                         } else {
                             Err(ChannelAuthzError::ActorNotAuthorized.into())
                         }
                     }
-                    // Non-members fall here. We intentionally do NOT check
-                    // is_agent_owner for non-members — you must be in the channel
-                    // to remove anyone, even your own bot.
+                    // Agent ownership and delegation both require active
+                    // membership in the destination.
                     RemoveOtherDecision::Deny => Err(ChannelAuthzError::ActorNotAuthorized.into()),
                 }
             }
@@ -806,7 +839,7 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, handle, mentionable, auto_join)"
                 ));
             }
 
@@ -954,16 +987,24 @@ pub async fn validate_admin_event(
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            // A group stays open, listed and permanent with admin_adds on.
+            // A group stays open, listed and permanent.
             // Its type never changes, so this needs no lock.
             if super::groups::is_group(&channel.channel_type) {
                 if let Some(error) = super::groups::tag_error(event) {
                     anyhow::bail!(error);
                 }
             }
+            // Only a group takes `handle` and `mentionable`, and
+            // `mentionable` turns on only where the relay's switch is on.
+            super::groups::mention_settings(
+                &channel.channel_type,
+                event,
+                state.config.mentionable_groups,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted/
-            // admin_adds require owner/admin; topic/purpose allow any member who may
+            // admin_adds/handle/mentionable require owner/admin; topic/purpose allow any member who may
             // post; auto_join was decided above by relay role, so an event
             // carrying only that tag needs neither.
             let has_member_tag = event
@@ -990,7 +1031,7 @@ pub async fn validate_admin_event(
                     return Ok(());
                 }
                 Err(anyhow::anyhow!(
-                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted/admin_adds changes"
+                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted/admin_adds/handle/mentionable changes"
                 ))
             } else if has_member_tag {
                 // topic/purpose: any member whose role may post (never a
@@ -1012,6 +1053,7 @@ pub async fn validate_admin_event(
                     &actor_bytes,
                     &channel,
                     true,
+                    super::ingest::ChannelWrite::Post,
                 )
                 .await?
                 {
@@ -1078,6 +1120,7 @@ pub async fn validate_admin_event(
                     channel_id,
                     &author,
                     &actor_bytes,
+                    event_kind_u32(&target_event.event),
                 )
                 .await?
             {
@@ -1604,6 +1647,8 @@ const PRIVILEGED_METADATA_TAGS: &[&str] = &[
     "join_role",
     "unlisted",
     "admin_adds",
+    "handle",
+    "mentionable",
 ];
 
 /// kind:9002 tags that any member who may post may change.
@@ -1800,7 +1845,12 @@ pub async fn emit_group_discovery_events(
         KIND_NIP29_GROUP_METADATA,
         &relay_pubkey_hex,
         |channel, members| {
-            Ok(buzz_db::channel::group_metadata_tags(channel, members)
+            // A group is published as mentionable only while the relay routes
+            // its mentions (the builder also leaves out archived groups).
+            let channel = channel
+                .clone()
+                .publishing_mentionable(state.config.mentionable_groups);
+            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
                 .into_iter()
                 .map(Tag::parse)
                 .collect::<Result<Vec<_>, _>>()?)
@@ -2058,18 +2108,19 @@ pub(crate) async fn validate_put_user(
     let admin_adds = channel.admin_adds;
     let group = super::groups::is_group(&channel.channel_type);
 
-    // A third-party add also checks the target's channel_add_policy. Read
-    // every third party's policy in one query, before deciding anyone. A
-    // group also reads everyone's, since nobody in it may be an agent.
-    let policy_keys: Vec<Vec<u8>> = targets
-        .iter()
-        .filter(|target| group || target.pubkey != actor_bytes)
-        .map(|target| target.pubkey.clone())
-        .collect();
-    let policies = state
+    let keys: Vec<_> = targets.iter().map(|target| target.pubkey.clone()).collect();
+    let invite_refusals = state
         .db
-        .get_agent_channel_policies(Scope::Home(tenant.community()), &policy_keys)
+        .channel_invite_refusals(Scope::Home(tenant.community()), &keys, &actor_bytes)
         .await?;
+    let policies = if group {
+        state
+            .db
+            .get_agent_channel_policies(Scope::Home(tenant.community()), &keys)
+            .await?
+    } else {
+        Default::default()
+    };
 
     // Authorization policy — visibility gate, elevated-grant gate,
     // active-member role-change gate, and last-owner demotion — lives in
@@ -2103,21 +2154,10 @@ pub(crate) async fn validate_put_user(
             &target.pubkey,
             &actor_bytes,
         );
-        let outcome = match decision {
-            Err(denied) => Err(denied.to_string()),
-            // Self-add: always allowed regardless of policy.
-            Ok((PutUserDecision::Allow, role)) => Ok(role),
-            Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
-                Some((policy, owner)) => {
-                    channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
-                        .map(|()| role)
-                        .map_err(|denied| denied.to_string())
-                }
-                None => Ok(role),
-            },
-        };
-        let refusal = match outcome {
-            Ok(role) => {
+        let refusal = match (decision, invite_refusals.get(&target.pubkey)) {
+            (Err(denied), _) => Some(denied.to_string()),
+            (Ok(_), Some(reason)) => Some((*reason).to_owned()),
+            (Ok((_, role)), None) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
                     Some(member) => member.role = role.as_str().to_owned(),
                     None => members.push(MemberRecord {
@@ -2131,7 +2171,6 @@ pub(crate) async fn validate_put_user(
                 }
                 None
             }
-            Err(reason) => Some(reason),
         };
         checked.push((target, refusal));
     }
@@ -2304,6 +2343,24 @@ pub(crate) async fn persist_put_user(
             }
         };
         state.invalidate_membership(tenant, channel_id, &target.pubkey);
+        // A member demoted to writer loses read authority: close this pod's
+        // open subscriptions for the channel. Other pods deny delivery through
+        // the membership invalidation above, as for a removal.
+        if put.member.role == "writer" {
+            evict_live_channel_subscriptions(tenant, state, channel_id, &target.pubkey).await;
+        }
+        // A workflow runs with its owner's standing authority. A member whose
+        // new role cannot write the channel (a writer or a guest) must not
+        // keep firing, or resume an in-flight run waiting on approval, as it
+        // would not after a removal or a leave. An unknown role fails closed.
+        if !put
+            .member
+            .role
+            .parse::<buzz_db::channel::MemberRole>()
+            .is_ok_and(|role| role.can_write_channel())
+        {
+            disable_departed_member_workflows(tenant, state, channel_id, &target.pubkey).await;
+        }
         let target_hex = hex::encode(&target.pubkey);
         match put.prior_role {
             // A no-op re-add posts no second "joined" notice, but still sends
@@ -2380,6 +2437,20 @@ fn put_refusal_reason(error: buzz_db::DbError) -> String {
         buzz_db::DbError::AccessDenied(reason) => reason,
         other => other.to_string(),
     }
+}
+
+async fn has_agent_removal_authority(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    agent: &[u8],
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    let scope = Scope::Home(community);
+    Ok(state.db.is_agent_owner(scope.clone(), agent, actor).await?
+        || state
+            .db
+            .is_agent_admin_delegate(scope, agent, actor)
+            .await?)
 }
 
 /// Commit a kind:9001 and its removal before running live effects. A locked
@@ -2538,6 +2609,20 @@ pub(crate) async fn persist_edit_metadata(
                     "true" => true,
                     "false" => false,
                     _ => return Err(anyhow::anyhow!("invalid admin_adds value: {val}")),
+                });
+            }
+            // `handle` and `mentionable` were checked during authorization
+            // (`groups::mention_settings`); parse again and fail closed.
+            "handle" => {
+                edit.columns.handle = Some(
+                    buzz_core::channel::parse_group_handle(val).map_err(|e| anyhow::anyhow!(e))?,
+                );
+            }
+            "mentionable" => {
+                edit.columns.mentionable = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(anyhow::anyhow!("invalid mentionable value: {val}")),
                 });
             }
             _ => {}
@@ -3143,8 +3228,8 @@ pub(crate) enum SelfJoinOutcome {
 }
 
 /// Join `pubkey` to an open, unarchived channel as a self-join: no inviter,
-/// the channel's `join_role`, and the kind:40099, 39000/39002 and 44100
-/// side effects of a kind:9021. Shared by the kind:9021 handler and the
+/// the channel's `join_role`, and the kind:40099 (not in a group),
+/// 39000/39002 and 44100 side effects of a kind:9021. Shared by the kind:9021 handler and the
 /// default-channel auto-join on new community memberships.
 pub(crate) async fn join_channel_as_self(
     tenant: &TenantContext,
@@ -3177,6 +3262,18 @@ pub(crate) async fn join_channel_as_self(
     {
         return Ok(SelfJoinOutcome::AlreadyMember);
     }
+    // A writer is not a reader, so the check above is false for it, but it
+    // already holds an active row: joining would only repeat the join notice,
+    // group state and membership notification, and `put_member` keeps its role.
+    if state
+        .db
+        .get_member_role(Scope::Channel(tenant.community(), channel_id), pubkey)
+        .await?
+        .as_deref()
+        == Some(buzz_db::channel::MemberRole::Writer.as_str())
+    {
+        return Ok(SelfJoinOutcome::AlreadyMember);
+    }
     if channel.admin_adds {
         return Err(anyhow::anyhow!(
             "only owners and admins can add people to this channel"
@@ -3198,26 +3295,29 @@ pub(crate) async fn join_channel_as_self(
             None,
         )
         .await?;
-    announce_self_join(tenant, state, channel_id, pubkey).await?;
+    let group = super::groups::is_group(&channel.channel_type);
+    announce_self_join(tenant, state, channel_id, pubkey, group).await?;
     Ok(SelfJoinOutcome::Joined)
 }
 
 /// The side effects of a committed self-join: the membership cache, the
-/// `member_joined` kind:40099, kind:39000/39002 and kind:44100. Only the
-/// system message is fatal, as for kind:9021.
+/// `member_joined` kind:40099 (none in a group, `group`), kind:39000/39002
+/// and kind:44100. Only the system message is fatal, as for kind:9021.
 async fn announce_self_join(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
     pubkey: &[u8],
+    group: bool,
 ) -> anyhow::Result<()> {
     state.invalidate_membership(tenant, channel_id, pubkey);
 
     let actor_hex = hex::encode(pubkey);
-    emit_system_message(
+    emit_member_notice(
         tenant,
         state,
         channel_id,
+        group,
         serde_json::json!({
             "type": "member_joined",
             "actor": actor_hex,
@@ -3372,7 +3472,8 @@ async fn finish_default_channel_join(
         Ok(Some(_)) => {
             // Membership is durable now. Announcements keep their existing
             // failure handling; retries must not replay them for active members.
-            if let Err(error) = announce_self_join(tenant, state, channel, pubkey).await {
+            // Default channels are streams, never groups.
+            if let Err(error) = announce_self_join(tenant, state, channel, pubkey, false).await {
                 warn!(channel = %channel, error = %error, "default-channel announcement failed");
                 metrics::counter!("buzz_auto_join_failures_total").increment(1);
             }
@@ -3451,7 +3552,8 @@ async fn join_never_joined_channels(
             .await
         {
             Ok(None) => continue,
-            Ok(Some(_)) => announce_self_join(tenant, state, channel_id, pubkey).await,
+            // Auto-join channels are streams, never groups.
+            Ok(Some(_)) => announce_self_join(tenant, state, channel_id, pubkey, false).await,
             Err(e) => Err(e.into()),
         };
         match joined {
@@ -4153,35 +4255,18 @@ fn delete_tombstone_content(
 
 /// Validate a git repo identifier (d-tag value from kind:30617).
 ///
-/// Rules: `[a-zA-Z0-9._-]{1,64}`, no leading dots, no `..`.
-fn validate_repo_id(repo_id: &str) -> bool {
+/// Rules: `[a-zA-Z0-9._-]{1,64}`, no leading dots, no `..`, no `.git` suffix:
+/// the Git routes strip one `.git`, so a name ending in it could never be
+/// reached as itself.
+pub(super) fn validate_repo_id(repo_id: &str) -> bool {
     !repo_id.is_empty()
         && repo_id.len() <= 64
         && !repo_id.starts_with('.')
         && !repo_id.contains("..")
+        && !repo_id.ends_with(".git")
         && repo_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-}
-
-/// Handle kind:30617 (NIP-34 Git Repository Announcement).
-///
-/// Reserves the repo name and seeds its empty-manifest pointer when a repo
-/// announcement event is stored. The event's `d` tag is the repo identifier;
-/// the pubkey is the owner. No bare repo is created on disk — runtime reads
-/// and writes hydrate an ephemeral repo from object storage per request.
-///
-/// Security hardening:
-/// - Repo name validated: `[a-zA-Z0-9._-]{1,64}`, no leading dots, no `..`
-/// - Name reserved atomically in Postgres (`git_repo_names`), unique per community
-/// - Per-pubkey repo count limit enforced
-async fn handle_git_repo_announcement(
-    tenant: &TenantContext,
-    event: &Event,
-    state: &Arc<AppState>,
-) -> anyhow::Result<()> {
-    handle_git_repo_announcement_inner(tenant, event, state, &GitRepoAnnouncementHooks::default())
-        .await
 }
 
 #[derive(Default)]
@@ -4197,115 +4282,65 @@ pub(crate) struct GitRepoAnnouncementGate {
     pub(crate) resume: tokio::sync::Notify,
 }
 
-pub(crate) async fn handle_git_repo_announcement_inner(
+/// What a committed kind:30617 reserved: whether it took the name, and the
+/// empty kind:30618 that committed with the reservation.
+pub struct RepoReservation {
+    reserved: bool,
+    ref_state: Option<buzz_core::StoredEvent>,
+}
+
+impl From<&buzz_db::git_repo::Announced> for RepoReservation {
+    fn from(announced: &buzz_db::git_repo::Announced) -> Self {
+        Self {
+            reserved: announced.reserved,
+            ref_state: announced.ref_state.clone(),
+        }
+    }
+}
+
+/// The kind:30618 a reservation of `repo_id` commits: the empty ref state,
+/// relay-signed, crediting the announcer, at the `created_at` it is given.
+pub(crate) fn initial_ref_state<'a>(
+    state: &'a AppState,
+    tenant: &'a TenantContext,
+    owner: &'a nostr::PublicKey,
+    repo_id: &'a str,
+) -> impl Fn(u64) -> Result<Event, String> + 'a {
+    move |at| {
+        use crate::api::git::manifest_event::{build_ref_state_event, RefStateInputs};
+        #[cfg(not(test))]
+        let _ = tenant;
+        #[cfg(test)]
+        if crate::api::git::manifest_event::notice_hooks::failing(tenant.community()) {
+            return Err("injected kind:30618 insert failure".into());
+        }
+        build_ref_state_event(
+            &RefStateInputs {
+                repo_id,
+                head: DEFAULT_HEAD,
+                refs: &Default::default(),
+                actor_pubkey_hex: &owner.to_hex(),
+                published_at: Some(at),
+            },
+            &state.relay_keypair,
+        )
+        .map_err(|e| format!("build kind:30618: {e}"))
+    }
+}
+
+pub(crate) async fn seed_repo_announcement(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    reservation: RepoReservation,
     hooks: &GitRepoAnnouncementHooks,
 ) -> anyhow::Result<()> {
+    let reserved_by_this_attempt = reservation.reserved;
     #[cfg(not(test))]
     let _ = hooks;
-    // Extract repo identifier from d tag (required for NIP-33 parameterized replaceable events).
-    let repo_id =
-        extract_tag_value(event, "d").ok_or_else(|| anyhow::anyhow!("kind:30617 missing d tag"))?;
-
-    if !validate_repo_id(&repo_id) {
-        return Err(anyhow::anyhow!(
-            "invalid repo identifier: must be [a-zA-Z0-9._-]{{1,64}}, no leading dots, no '..'"
-        ));
-    }
-
+    let repo_id = buzz_db::event::extract_d_tag(event).unwrap_or_default();
     let owner_hex = hex::encode(event.pubkey.to_bytes());
-
-    // The relay holds no persistent per-repo disk state: runtime reads and
-    // writes hydrate an ephemeral bare repo from object storage per request
-    // (see `api::git::hydrate`). Announce only (1) reserves the repo name and
-    // (2) seeds the empty-manifest pointer that makes the repo clone-able.
-    //
-    // The `git_repo_names` table (Postgres) is the relay's name registry,
-    // keyed `(community_id, repo_id)`. It serves three jobs at once inside the
-    // server-resolved community boundary:
-    //   - uniqueness: `INSERT … ON CONFLICT DO NOTHING` is atomic, so
-    //     concurrent kind:30617 events for the same community/name can't both
-    //     claim it (TOCTOU-free — the DB PK is the race guard);
-    //   - idempotent re-announce: a reservation owned by the same pubkey is an
-    //     update, not a collision;
-    //   - per-pubkey quota: `COUNT` reservations owned by this pubkey.
-    //
-    // This replaces the v1 local-disk `.names/` index. Moving it into Postgres
-    // (which the relay already requires) removes the last persistent local-disk
-    // state, so separate replicas no longer need a shared ReadWriteMany volume
-    // to agree on name ownership. Actual ref-state safety remains the
-    // object-store pointer CAS (`api::git::cas_publish`, `Inv_NoFork`); this
-    // registry only governs name allocation.
     let community = tenant.community();
-    use buzz_db::git_repo::ReserveOutcome;
-
-    // Classify the name first: same-owner re-announce is idempotent; a name
-    // held by anyone else is a collision (the relay signs kind:30618 with
-    // d-tag = repo_name, so a shared name would let one owner overwrite
-    // another's ref state). For a not-yet-owned name we must check quota
-    // *before* claiming, so we peek the current holder rather than inserting
-    // blindly.
-    //
-    // Crucially, we do NOT return early on a same-owner existing row: the row
-    // proves name *ownership*, not that the manifest pointer was actually
-    // seeded. A concurrent same-owner announce could hold the row while its
-    // seed is still in flight (or failed and rolled back), so trusting the row
-    // alone would let this handler "accept" an uncloneable repo. Instead we
-    // fall through to `seed_manifest_pointer`, which is idempotent under
-    // concurrency (create-only `put_pointer(IfNoneMatchStar)`; a `LostRace` on
-    // the same empty digest is success, a different non-empty pointer is a
-    // hard error). So re-announce *ensures* the pointer rather than assuming it.
-    let outcome = if let Some(existing_owner) = state
-        .db
-        .repo_name_owner(Scope::Home(community), &repo_id)
-        .await?
-    {
-        if existing_owner != owner_hex {
-            return Err(anyhow::anyhow!(
-                "repo name '{repo_id}' already taken by another owner"
-            ));
-        }
-        // Same owner: the reservation already exists (this attempt did not
-        // create it), so it must never be rolled back by this attempt, and the
-        // per-pubkey quota is unchanged (re-announce never grows the count).
-        ReserveOutcome::AlreadyOwned
-    } else {
-        // Not yet owned by anyone we saw: enforce the per-pubkey quota, then
-        // claim the name atomically. The `ON CONFLICT` guard resolves a
-        // concurrent announce even though the peek above missed it —
-        // `Reserved` means *this attempt* won the insert, `AlreadyOwned` means
-        // a same-owner sibling won it, `TakenByOther` is a cross-owner
-        // collision.
-        let limit = state.config.git_max_repos_per_pubkey as i64;
-        let owned = state
-            .db
-            .count_repos_for_owner(Scope::Home(community), &owner_hex)
-            .await?;
-        if owned >= limit {
-            return Err(anyhow::anyhow!("repo limit exceeded: {owned} >= {limit}"));
-        }
-        match state
-            .db
-            .reserve_repo_name(Scope::Home(community), &repo_id, &owner_hex)
-            .await?
-        {
-            outcome @ (ReserveOutcome::Reserved | ReserveOutcome::AlreadyOwned) => outcome,
-            ReserveOutcome::TakenByOther => {
-                return Err(anyhow::anyhow!(
-                    "repo name '{repo_id}' already taken by another owner"
-                ));
-            }
-        }
-    };
-
-    // Only a genuinely fresh claim by *this* attempt may be rolled back on a
-    // pointer failure. An `AlreadyOwned` outcome means the row is owned by some
-    // other attempt (a same-owner sibling, or a prior announce that has since
-    // pushed), and deleting it here would strand a repo whose pointer that
-    // other attempt already established.
-    let reserved_by_this_attempt = matches!(outcome, ReserveOutcome::Reserved);
 
     // The event row and name registry are ordinary database state: if deletion
     // quiescing wins before they commit, the DB write fence rejects them; if
@@ -4392,32 +4427,13 @@ pub(crate) async fn handle_git_repo_announcement_inner(
         "kind:30617 repo announced (name reserved, manifest pointer ensured)"
     );
 
-    // Derived after the pointer commits: kind:30618 ref-state event over the
-    // seeded empty manifest. Pointer is the commit; this event is the
-    // notification that the repo exists (with empty refs) so subscribers see
-    // a first signal without waiting for the first push.
-    //
-    // Emit ONLY on a fresh `Reserved` claim. On a same-owner `AlreadyOwned`
-    // re-announce the pointer already exists (and, after the first push, holds
-    // real refs). Re-emitting the empty-refs 30618 here would publish a *newer*
-    // replaceable event that, under NIP-16 latest-wins ordering, shadows the
-    // real pushed refs — making a live repo look empty to subscribers. The
-    // initial empty signal is a one-time seeding notification, not something a
-    // re-announce should replay.
-    if reserved_by_this_attempt {
-        if let Err(e) =
-            emit_initial_ref_state(tenant, state, serving_write.lease(), &owner_hex, &repo_id).await
-        {
-            // Non-fatal: the manifest is the source of truth; this is just the
-            // derived notification. A failure here means subscribers miss the
-            // "repo now exists" event, but clone/push still works.
-            warn!(
-                repo_id = %repo_id,
-                owner = %owner_hex,
-                error = %e,
-                "failed to emit initial kind:30618 ref state (non-fatal)"
-            );
-        }
+    // The reservation committed the empty kind:30618 with the name, so a
+    // first push that lands before this point always sorts after it. Announce
+    // it live once the pointer exists to clone.
+    #[cfg(test)]
+    crate::api::git::manifest_event::notice_hooks::after_seed(community).await;
+    if let Some(ref_state) = &reservation.ref_state {
+        crate::handlers::event::deliver_relay_event(state, tenant, ref_state).await;
     }
 
     serving_write.finish().await.map_err(|e| {
@@ -4434,7 +4450,7 @@ pub(crate) async fn handle_git_repo_announcement_inner(
 /// The first push's `cas_publish` overwrites this with the real symbolic
 /// HEAD observed in the receive-pack workspace via standard CAS, so the
 /// default is a stand-in, not a permanent commitment.
-const DEFAULT_HEAD: &str = "refs/heads/main";
+const DEFAULT_HEAD: &str = crate::api::git::manifest::SEED_HEAD;
 
 /// Seed the manifest-pointer for a newly-announced repo with an empty manifest.
 ///
@@ -4449,21 +4465,13 @@ async fn seed_manifest_pointer(
     owner_hex: &str,
     repo_id: &str,
 ) -> anyhow::Result<()> {
-    use crate::api::git::manifest::{pointer_key, Manifest, MANIFEST_VERSION};
+    use crate::api::git::manifest::{pointer_key, Manifest};
     use crate::api::git::store::{CasOutcome, Precond};
-    use std::collections::BTreeMap;
 
     // The empty manifest. All empty manifests across all repos share canonical
     // bytes — by design — so `put_manifest` is idempotent at the store level
     // too.
-    let empty = Manifest {
-        version: MANIFEST_VERSION,
-        head: DEFAULT_HEAD.to_string(),
-        refs: BTreeMap::new(),
-        packs: Vec::new(),
-        parent: None,
-        published_at: None,
-    };
+    let empty = Manifest::seed();
     empty
         .validate()
         .map_err(|e| anyhow::anyhow!("empty manifest failed validation: {e}"))?;
@@ -4555,53 +4563,6 @@ async fn ensure_manifest_pointer(
         // concurrent seeder/pusher is handled by `seed_manifest_pointer`.
         None => seed_manifest_pointer(state, tenant, owner_hex, repo_id).await,
     }
-}
-
-/// Emit the initial kind:30618 ref-state event for a freshly-announced repo.
-///
-/// The seeded empty manifest is the source of truth; this event is the
-/// derived notification. Fires once per announce, signed by the relay,
-/// carrying the announcer's pubkey in the `p` tag (buzz extension).
-async fn emit_initial_ref_state(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    lease: &buzz_db::deletion::ServingWriteLease,
-    owner_hex: &str,
-    repo_id: &str,
-) -> anyhow::Result<()> {
-    use crate::api::git::manifest_event::{build_ref_state_event, RefStateInputs};
-    use std::collections::BTreeMap;
-
-    let empty_refs: BTreeMap<String, String> = BTreeMap::new();
-    let inputs = RefStateInputs {
-        repo_id,
-        head: DEFAULT_HEAD,
-        refs: &empty_refs,
-        actor_pubkey_hex: owner_hex,
-        published_at: None,
-    };
-    let event = build_ref_state_event(&inputs, &state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("build_ref_state_event: {e}"))?;
-    let (stored, was_inserted) = state
-        .db
-        .insert_event_with_serving_write_guard(
-            buzz_db::Scope::Home(lease.community_id),
-            lease,
-            &event,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("insert kind:30618: {e}"))?;
-    if was_inserted {
-        // Routed through the guarded send path for uniformity; the access gate
-        // no-ops for this globally-scoped (channel_id = None) ref-state event.
-        crate::handlers::event::fan_out_event_to_local_subscribers(
-            state,
-            tenant.community(),
-            &stored,
-        )
-        .await;
-    }
-    Ok(())
 }
 
 /// Per-item counts from one snapshot reconciliation sweep.
@@ -4842,7 +4803,9 @@ pub(crate) mod publish_test_hooks {
         release: Arc<Notify>,
     }
 
-    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+    /// One armed gate per community, so tests running in parallel never
+    /// replace each other's gate.
+    static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
 
     /// Arm a one-shot barrier for `community`. Await the returned receiver to
     /// learn when the held publisher has reached the hook (i.e. has read
@@ -4852,7 +4815,9 @@ pub(crate) mod publish_test_hooks {
     pub(crate) fn arm(community: CommunityId) -> (oneshot::Receiver<()>, Arc<Notify>) {
         let (tx, rx) = oneshot::channel();
         let release = Arc::new(Notify::new());
-        *GATE.lock().unwrap() = Some(Gate {
+        let mut gates = GATES.lock().unwrap();
+        gates.retain(|gate| gate.community != community);
+        gates.push(Gate {
             community,
             arrived: tx,
             release: release.clone(),
@@ -4862,11 +4827,11 @@ pub(crate) mod publish_test_hooks {
 
     pub(super) async fn after_list_archived(community: CommunityId) {
         let gate = {
-            let mut slot = GATE.lock().unwrap();
-            match slot.as_ref() {
-                Some(gate) if gate.community == community => slot.take(),
-                _ => None,
-            }
+            let mut gates = GATES.lock().unwrap();
+            gates
+                .iter()
+                .position(|gate| gate.community == community)
+                .map(|index| gates.swap_remove(index))
         };
         if let Some(gate) = gate {
             let _ = gate.arrived.send(());
@@ -4875,10 +4840,66 @@ pub(crate) mod publish_test_hooks {
     }
 }
 
+/// Republish the kind:13535 list when its newest event does not match the
+/// archive (NIP-IA).
+///
+/// An archive change commits before its list is published, so a failed
+/// publish leaves the list behind. A repeat request changes nothing; this lets
+/// it repair the list, and publishes nothing when the list is current.
+pub async fn repair_nipia_archival_list(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+) -> anyhow::Result<()> {
+    let listed = |pubkey: &str, replacement: Option<&str>| {
+        (pubkey.to_string(), replacement.map(str::to_string))
+    };
+    // Read the list before the archive: a change that commits in between
+    // publishes its own list, so a difference here means the list is behind.
+    let head = state
+        .db
+        .get_latest_global_replaceable(
+            Scope::Home(tenant.community()),
+            KIND_IA_ARCHIVED_LIST as i32,
+            &state.relay_keypair.public_key().to_bytes(),
+        )
+        .await?;
+    let mut archived: Vec<_> = state
+        .db
+        .list_archived(Scope::Home(tenant.community()))
+        .await?
+        .iter()
+        .map(|identity| listed(&identity.pubkey, identity.replaced_by.as_deref()))
+        .collect();
+    archived.sort();
+    if let Some(head) = head {
+        let mut published: Vec<_> = head
+            .event
+            .tags
+            .iter()
+            .filter_map(|tag| match tag.as_slice() {
+                [name, pubkey] if name == "p" => Some(listed(pubkey, None)),
+                [name, pubkey, replacement] if name == "p" => {
+                    Some(listed(pubkey, Some(replacement)))
+                }
+                _ => None,
+            })
+            .collect();
+        published.sort();
+        if published == archived {
+            return Ok(());
+        }
+    } else if archived.is_empty() {
+        return Ok(());
+    }
+    publish_nipia_archival_list(tenant, state).await
+}
+
 /// Publish a kind:13535 archived identities list event (NIP-IA).
 ///
 /// Queries all current archived identities and emits a relay-signed,
-/// NIP-70-protected replaceable-by-convention snapshot with bare `p` tags.
+/// NIP-70-protected replaceable-by-convention snapshot with one `p` tag per
+/// archived identity, carrying its replacement as a third element when it has
+/// one.
 pub async fn publish_nipia_archival_list(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -4905,10 +4926,11 @@ pub async fn publish_nipia_archival_list(
         tags.push(Tag::parse(["-"]).map_err(|e| anyhow::anyhow!("failed to build '-' tag: {e}"))?);
 
         for identity in &archived {
-            tags.push(
-                Tag::parse(["p", &identity.pubkey])
-                    .map_err(|e| anyhow::anyhow!("failed to build p tag: {e}"))?,
-            );
+            let tag = match &identity.replaced_by {
+                Some(replacement) => Tag::parse(["p", &identity.pubkey, replacement]),
+                None => Tag::parse(["p", &identity.pubkey]),
+            };
+            tags.push(tag.map_err(|e| anyhow::anyhow!("failed to build p tag: {e}"))?);
         }
 
         // NIP-IA: each snapshot's created_at is strictly past the previous
@@ -4946,13 +4968,14 @@ pub async fn publish_nipia_archival_list(
             .db
             .list_archived(Scope::Home(tenant.community()))
             .await?;
-        let snapshot_is_current =
-            archived
-                .iter()
-                .map(|identity| identity.pubkey.as_str())
-                .eq(current_archived
-                    .iter()
-                    .map(|identity| identity.pubkey.as_str()));
+        // A replacement added while this list was built changes the state too.
+        let listed = |identity: &buzz_db::archived_identities::ArchivedIdentity| {
+            (identity.pubkey.clone(), identity.replaced_by.clone())
+        };
+        let snapshot_is_current = archived
+            .iter()
+            .map(listed)
+            .eq(current_archived.iter().map(listed));
         if !snapshot_is_current {
             continue;
         }
@@ -5013,13 +5036,10 @@ pub(crate) async fn persist_dm_message_in_transaction(
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
 ) -> anyhow::Result<(StoredEvent, bool, Vec<StoredEvent>)> {
     let author = effective_message_author(event, &state.relay_keypair.public_key());
-    // Agent-only coordination (`audience: agents`) does not resurface a DM.
-    let agents_only = event.tags.iter().any(|tag| {
-        let tag = tag.as_slice();
-        tag.first().map(String::as_str) == Some("audience")
-            && tag.get(1).map(String::as_str) == Some("agents")
-    });
-    let hidden = !agents_only && buzz_db::dm::lock_dm_for_unhide(tx, channel_id, &author).await?;
+    // A message that earns no attention (agent-only coordination) does not
+    // resurface a DM.
+    let hidden = buzz_core::attention::earns_attention(event)
+        && buzz_db::dm::lock_dm_for_unhide(tx, channel_id, &author).await?;
     #[cfg(test)]
     notice_barrier::reached(channel_id, event.id.as_bytes()).await;
     let (stored, inserted) = buzz_db::event::insert_event_with_thread_metadata_in_transaction(
@@ -5285,6 +5305,18 @@ mod tests {
 
     fn tag(name: &str, value: &str) -> Vec<String> {
         vec![name.to_string(), value.to_string()]
+    }
+
+    /// An announced name the Git routes could only reach by stripping it is
+    /// refused: `x.git` would be served as `x`.
+    #[test]
+    fn a_repo_name_ending_in_dot_git_is_refused() {
+        for name in ["x", "x.gitx", "x.git-1", "a.b"] {
+            assert!(validate_repo_id(name), "{name}");
+        }
+        for name in ["x.git", ".git", "x.git.git"] {
+            assert!(!validate_repo_id(name), "{name}");
+        }
     }
 
     #[test]

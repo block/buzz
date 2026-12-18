@@ -51,7 +51,7 @@ pre-commit:
       run: just web-fix
       stage_fixed: true
     migration-lint:
-      glob: ["migrations/**", "schema/**", "crates/buzz-push-gateway/migrations/**", "crates/buzz-push-gateway/schema/**", "crates/buzz-migration-lint/**"]
+      glob: ["migrations/**", "schema/**", "crates/buzz-push-gateway/migrations/**", "crates/buzz-push-gateway/schema/**", "crates/buzz-webhook-gateway/migrations/**", "crates/buzz-migration-lint/**"]
       run: just migration-lint
 
 # Appends the DCO Signed-off-by trailer the required "DCO Check" enforces.

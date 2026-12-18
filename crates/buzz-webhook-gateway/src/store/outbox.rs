@@ -19,6 +19,7 @@
 use super::{DeliveryState, ForwardOutcome, StoreError};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The group a message joins, and what it does to the group's first message.
@@ -47,10 +48,10 @@ pub struct NewMessage {
     /// The rendered message text, or why the filter or message expression
     /// failed.
     /// A failed message is stored terminal so the failure stays visible.
-    pub content: Result<String, String>,
+    pub content: Result<Arc<str>, String>,
     /// The rendered `message_data_expr` as compact JSON, when the integration
     /// sets one and the message did not fail.
-    pub data: Option<String>,
+    pub data: Option<Arc<str>>,
 }
 
 /// Result of fanning out one claimed delivery.
@@ -89,6 +90,8 @@ pub struct MessageKey {
 /// `attempts` already counts this attempt and fences its settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedMessage {
+    /// The destination came from the provider and needs a membership check before posting.
+    pub caller_selected: bool,
     /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
     /// Set once the message's group has an accepted first message.
@@ -104,6 +107,9 @@ pub struct ClaimedMessage {
     /// The `created_at` every attempt signs with, set by the first claim and
     /// kept until [`ForwardOutcome::Restamp`] clears it.
     pub signed_at: DateTime<Utc>,
+    /// Timestamp for a replacement join after the relay stored an unapplied join.
+    /// The first join uses the post timestamp.
+    pub join_signed_at: Option<DateTime<Utc>>,
     /// Signed wire event committed before the first remote publication.
     pub signed_event: Option<nostr::Event>,
     /// The event an earlier attempt sent, if one reported back.
@@ -139,18 +145,19 @@ pub trait OutboxStore: Send + Sync {
         event: &nostr::Event,
     ) -> Result<bool, StoreError>;
     /// Record the result of a send attempt if the worker still owns the claim.
+    /// Returns false if the claim is no longer active, so nothing was stored.
     async fn complete_message(
         &self,
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 }
 
 /// The stored state of a new message.
 pub(crate) fn initial_state(message: &NewMessage) -> (DeliveryState, &str, Option<String>) {
     match &message.content {
-        Ok(content) => (DeliveryState::Queued, content.as_str(), None),
+        Ok(content) => (DeliveryState::Queued, content, None),
         Err(error) => (DeliveryState::Failed, "", Some(storable(error))),
     }
 }

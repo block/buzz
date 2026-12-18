@@ -3,7 +3,7 @@
 #[cfg(test)]
 pub(crate) mod grouping_tests;
 mod integration_config;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod memory;
 mod outbox;
 
@@ -11,8 +11,9 @@ pub use integration_config::{
     DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
 };
 
-#[cfg(test)]
-pub(crate) use memory::MemoryStore;
+/// The in-memory reference store, for tests here and in `tests/`. Not for production use.
+#[cfg(any(test, feature = "test-support"))]
+pub use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
     storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
@@ -32,6 +33,7 @@ use uuid::Uuid;
 pub enum Provider {
     Github,
     Pagerduty,
+    Internal,
 }
 
 impl Provider {
@@ -40,6 +42,7 @@ impl Provider {
         match self {
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
+            Provider::Internal => "internal",
         }
     }
 
@@ -48,6 +51,7 @@ impl Provider {
         match value {
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
+            "internal" => Some(Provider::Internal),
             _ => None,
         }
     }
@@ -98,6 +102,14 @@ pub struct VerifiedOwner {
     pub owner: nostr::PublicKey,
 }
 
+/// An owner edit, verified against the owner recorded for the binding. The store
+/// applies it only while that record is unchanged, so a takeover can't race another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerEdit {
+    pub verified: VerifiedOwner,
+    pub recorded: nostr::PublicKey,
+}
+
 /// A management mutation. Every mutation carries the caller's `operation_id`
 /// and the integration revision it produces; the store applies it at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,11 +123,11 @@ pub enum Mutation {
     },
     /// Replace only the four CEL expressions on an existing integration.
     ReplaceExpressions {
-        binding: Option<VerifiedOwner>,
+        binding: Option<OwnerEdit>,
         expressions: IntegrationExpressions,
     },
     PutSecret {
-        binding: Option<VerifiedOwner>,
+        binding: Option<OwnerEdit>,
         ciphertext: Vec<u8>,
         grace: Duration,
     },
@@ -143,7 +155,18 @@ impl Operation {
                 owner: r.owner,
             }),
             Mutation::ReplaceExpressions { binding, .. } | Mutation::PutSecret { binding, .. } => {
-                *binding
+                binding.map(|edit| edit.verified)
+            }
+            _ => None,
+        }
+    }
+
+    /// The owner an edit expects to replace; not part of the fingerprint, since a
+    /// replay must still match after the edit itself changed the owner.
+    pub(crate) fn recorded_owner(&self) -> Option<nostr::PublicKey> {
+        match &self.mutation {
+            Mutation::ReplaceExpressions { binding, .. } | Mutation::PutSecret { binding, .. } => {
+                binding.map(|edit| edit.recorded)
             }
             _ => None,
         }
@@ -442,6 +465,8 @@ pub struct OwnedIntegration {
     pub id: Uuid,
     pub source_agent: nostr::PublicKey,
     pub provider: Provider,
+    pub revision: i64,
+    pub config: IntegrationConfig,
 }
 
 /// Integrations, secrets, idempotent operations and stored deliveries. The
@@ -458,12 +483,13 @@ pub trait Store: OutboxStore + Send + Sync {
     ) -> Result<bool, StoreError>;
     /// Look up an integration by id.
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError>;
-    /// Source agent of a person-owned integration in this community.
-    async fn individual_source_agent(
+    /// Source agent and recorded owner of a user-registered integration in this community:
+    /// the NIP-OA owner of a personal agent, or the listed admin who registered a shared one.
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError>;
+    ) -> Result<Option<VerifiedOwner>, StoreError>;
     async fn owned_integrations(
         &self,
         community: &str,
@@ -692,6 +718,8 @@ pub enum ForwardOutcome {
         event_id: Option<String>,
         error: String,
         next_attempt_at: DateTime<Utc>,
+        /// Use a fresh join ID on the next try after confirming an accepted join did not take effect.
+        renew_join: bool,
     },
     /// The relay would now refuse `signed_at` as too old, and holds no event
     /// an earlier attempt sent. The row stays queued, due now, and its next

@@ -25,7 +25,7 @@ pub struct EntityRequest {
     pub reason: Option<String>,
     /// Time of the original submission.
     pub created_at: DateTime<Utc>,
-    /// Time of the last change; identical resubmissions do not change it.
+    /// Time of the last change to this request.
     pub updated_at: DateTime<Utc>,
     /// Saved communities in processing order; absent on legacy intake.
     pub inventory_manifest: Option<serde_json::Value>,

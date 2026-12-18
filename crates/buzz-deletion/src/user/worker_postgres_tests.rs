@@ -148,6 +148,40 @@ async fn executor_completes_two_communities_and_completed_rerun_is_read_only() {
             .unwrap(),
         0
     );
+    let users = Db::from_pool(f.pool.clone()).user_deletion_store();
+    let fresh = users
+        .submit(&store.get(id).await.unwrap().target, "submitter", None)
+        .await
+        .unwrap();
+    assert_ne!(fresh.id, id);
+    assert_ne!(
+        fresh.inventory_digest,
+        store.get(id).await.unwrap().inventory_digest
+    );
+    let fresh_state = store.inspect(fresh.id).await.unwrap();
+    assert!(fresh_state.approvals.is_empty());
+    assert!(fresh_state.stage_history.is_empty());
+    users
+        .approve(
+            fresh.id,
+            "approver",
+            fresh.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run(
+            store,
+            fresh.id,
+            "worker",
+            &f.options(),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(store.get(fresh.id).await.unwrap().status, "completed");
     assert_eq!(
         serde_json::to_value(store.inspect(id).await.unwrap()).unwrap(),
         before
@@ -195,16 +229,23 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
             let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
             assert_eq!(current.status, "pending");
             assert!(current.started_at.is_none());
+            // The step that makes account deletion current saves its warning,
+            // before the operator's next step can confirm cleanup.
+            assert_eq!(
+                current.metadata_json.get("warning").is_some(),
+                current.stage == "delete_account",
+                "{}",
+                current.stage
+            );
         } else {
             assert_eq!(after.stage_history.len(), 11);
             assert!(!after.stage_history.iter().any(|s| s.is_current));
         }
     }
     assert_eq!(store.get(id).await.unwrap().status, "completed");
-    assert_eq!(
-        serde_json::to_value(&store.inspect(id).await.unwrap().stage_history[0]).unwrap(),
-        gate
-    );
+    let done = store.inspect(id).await.unwrap();
+    assert_eq!(serde_json::to_value(&done.stage_history[0]).unwrap(), gate);
+    crate::user::delete_account::assert_saved_warning(&done.stage_history);
 }
 
 #[tokio::test]
@@ -270,9 +311,14 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     assert!(rows
         .iter()
         .all(|r| r["request_id"] == preview.id.to_string() && r["mode"] == "read-only"));
+    assert!(rows.iter().any(|r| r["stage"] == "purge_media"
+        && r["file_hash"] == "a".repeat(64)
+        && r["action"] == "delete"));
     assert!(rows
         .iter()
-        .any(|r| r["stage"] == "purge_media" && r["version"]["version_id"] == "v1"));
+        .filter(|r| r["stage"] == "purge_media")
+        .all(|r| r.get("version").is_none()));
+    assert_eq!(f.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(rows.iter().any(|r| r["stage"] == "purge_account"
         && r["table"] == "relay_members"
         && r["key"]["pubkey"] == ordinary.target));
@@ -454,6 +500,10 @@ async fn no_provider_records_both_skips_and_completes_local_deletion() {
             .unwrap(),
         3
     );
+    let waiting = f.store.inspect(f.id).await.unwrap();
+    let current = waiting.stage_history.iter().find(|s| s.is_current).unwrap();
+    assert_eq!(current.stage, "delete_account");
+    crate::user::delete_account::assert_saved_warning(&waiting.stage_history);
     options.cleanup_verified = true;
     assert_eq!(
         run(&f.store, f.id, "finish", &options, &cancel)
@@ -471,5 +521,6 @@ async fn no_provider_records_both_skips_and_completes_local_deletion() {
             .unwrap();
         assert_eq!(stage.metadata_json["result"], crate::user::gate::skipped());
     }
+    crate::user::delete_account::assert_saved_warning(&saved.stage_history);
     assert_eq!(f.uploader_count().await, 0);
 }

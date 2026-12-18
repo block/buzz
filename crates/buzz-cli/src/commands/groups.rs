@@ -1,7 +1,7 @@
 //! `buzz groups`: groups are named lists of people, kept as channels of type
-//! `group` (NOSTR.md, "Groups"). A group is always open, only its owners and
-//! admins add people, and its members are people, never agents; the relay
-//! enforces all three. Ordinary channel reads leave groups out, so these
+//! `group` (NOSTR.md, "Groups"). A group is always open, its members are
+//! people, never agents, and it keeps `admin_adds` on unless told otherwise;
+//! the relay enforces all three. Ordinary channel reads leave groups out, so these
 //! commands ask for them with `#t:["group"]` or by ID.
 //!
 //! Every command checks that the relay advertises `buzz-groups`, after its
@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::client::{extract_d_tag, extract_p_tags, print_create_response, BuzzClient};
 use crate::commands::channels::{
-    cmd_add_channel_member, cmd_remove_channel_member, cmd_update_channel, relay_supports,
-    ChannelSummary,
+    add_channel_members, cmd_remove_channel_member, cmd_update_channel, read_member_pubkeys,
+    relay_supports, ChannelSummary,
 };
 use crate::error::CliError;
 use crate::validate::{parse_uuid, validate_hex64};
@@ -28,8 +28,8 @@ const GROUP_TYPE: &str = "group";
 /// Most kind:39002 memberships `groups list --member` reads.
 const MAX_LISTED_MEMBERSHIPS: u32 = 10_000;
 
-/// A group as `groups list` and `get` print it. Channel settings that a group
-/// cannot change (type, visibility, `admin_adds`, `ttl`) are left out.
+/// A group as `groups list` and `get` print it. Channel settings that this
+/// command does not manage (type, visibility, `admin_adds`, `ttl`) are left out.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct GroupSummary {
     group_id: String,
@@ -123,12 +123,14 @@ async fn require_group(client: &BuzzClient, group_id: Uuid) -> Result<(), CliErr
     }
 }
 
-/// Create a group; the caller becomes its owner, and `members` join it.
+/// Create a group; the caller becomes its owner, and `members` join it. With
+/// `admin_adds` off, people join and add others under the channel rules.
 pub async fn cmd_create_group(
     client: &BuzzClient,
     name: &str,
     description: Option<&str>,
     members: &[String],
+    admin_adds: bool,
 ) -> Result<(), CliError> {
     let group_id = Uuid::new_v4();
     let members: Vec<&str> = members.iter().map(String::as_str).collect();
@@ -138,6 +140,7 @@ pub async fn cmd_create_group(
         description,
         &client.public_key().to_hex(),
         &members,
+        admin_adds,
     )
     .map_err(|e| CliError::Usage(format!("{e}")))?;
     require_groups_support(client).await?;
@@ -288,6 +291,9 @@ pub async fn cmd_update_group(
             "give --name or --description to change".into(),
         ));
     }
+    if let Some(error) = name.and_then(buzz_core::channel::channel_name_error) {
+        return Err(CliError::Usage(error.replacen("channel", "group", 1)));
+    }
     let group_id = parse_uuid(group_id)?;
     require_groups_support(client).await?;
     require_group(client, group_id).await?;
@@ -308,7 +314,8 @@ pub async fn cmd_update_group(
 }
 
 /// Add people to a group, or change the role of people already in it, with
-/// `role`. Owners and admins only; the relay refuses agents.
+/// `role`. Owners and admins only while `admin_adds` is on (the default);
+/// the relay refuses agents.
 pub async fn cmd_add_group_members(
     client: &BuzzClient,
     group_id: &str,
@@ -317,16 +324,14 @@ pub async fn cmd_add_group_members(
     role: Option<crate::GroupRoleArg>,
 ) -> Result<(), CliError> {
     let group_id = parse_uuid(group_id)?;
-    for pubkey in pubkeys {
-        validate_hex64(pubkey)?;
-    }
+    let (pubkeys, single_add) = read_member_pubkeys(pubkeys, pubkeys_file)?;
     require_groups_support(client).await?;
     require_group(client, group_id).await?;
-    cmd_add_channel_member(
+    add_channel_members(
         client,
         &group_id.to_string(),
-        pubkeys,
-        pubkeys_file,
+        &pubkeys,
+        single_add,
         role.map(|role| role.as_str()),
     )
     .await
@@ -356,7 +361,8 @@ pub async fn dispatch(
             name,
             description,
             member,
-        } => cmd_create_group(client, &name, description.as_deref(), &member).await,
+            admin_adds,
+        } => cmd_create_group(client, &name, description.as_deref(), &member, admin_adds).await,
         GroupsCmd::List {
             member,
             include_archived,
@@ -547,6 +553,10 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, CliError::NotFound(_)), "{id}: {error:?}");
+            let error = cmd_update_group(&client, id, Some("renamed"), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CliError::NotFound(_)), "{id}: {error:?}");
         }
         assert!(relay.submitted.lock().unwrap().is_empty());
 
@@ -566,6 +576,30 @@ mod tests {
         assert_eq!(tag_values(&submitted[0], "h"), vec![GROUP]);
         assert_eq!(tag_values(&submitted[0], "p"), vec![person]);
         assert_eq!(tag_values(&submitted[0], "role"), vec!["owner"]);
+    }
+
+    /// A bad name or pubkeys file is a usage error before any relay call.
+    /// Mutation: move the `update` name check or the `add` file read after
+    /// `require_group` → RED.
+    #[tokio::test]
+    async fn bad_input_fails_before_any_relay_call() {
+        let (client, relay) = relay(vec![GROUPS_EXTENSION]).await;
+        for name in ["", "###"] {
+            let error = cmd_update_group(&client, GROUP, Some(name), None)
+                .await
+                .unwrap_err();
+            let CliError::Usage(message) = error else {
+                panic!("{name:?}: {error:?}");
+            };
+            assert_eq!(message, "group name is required");
+        }
+        let missing = std::env::temp_dir().join(format!("buzz-no-such-file-{}", Uuid::new_v4()));
+        let error = cmd_add_group_members(&client, GROUP, &[], missing.to_str(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert!(relay.filters.lock().unwrap().is_empty());
+        assert!(relay.submitted.lock().unwrap().is_empty());
     }
 
     /// The lookup that gates a write reads from the writer, and names the
@@ -600,7 +634,7 @@ mod tests {
                 "{error:?}"
             );
         };
-        unsupported(cmd_create_group(&client, "reviewers", None, &[]).await);
+        unsupported(cmd_create_group(&client, "reviewers", None, &[], true).await);
         unsupported(list_groups(&client, false, false, 10).await.map(drop));
         unsupported(list_groups(&client, true, false, 10).await.map(drop));
         unsupported(get_group(&client, GROUP).await.map(drop));

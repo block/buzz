@@ -193,18 +193,10 @@ async fn purge_media(
     subject: &str,
 ) -> Result<serde_json::Value> {
     let db = &options.db;
-    let configured;
-    let storage = match options.media.as_deref() {
-        Some(storage) => storage,
-        None => {
-            configured = super::media::configured_storage()?;
-            &configured
-        }
-    };
     // Keep workflow stdout a single inspection JSON document.
     super::media::handle_with_storage(
         db,
-        storage,
+        options.media.as_deref(),
         subject,
         options.delete,
         &mut std::io::stderr(),

@@ -1,12 +1,9 @@
 //! Validates CEL expressions when a management request writes them, so a typo
 //! fails the request instead of every delivery.
 use crate::filter::{check_expression, CompileError, Returns};
-use crate::http::error;
+use crate::http::{error, error_with_details};
 use crate::store::IntegrationExpressions;
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
-};
+use axum::{http::StatusCode, response::Response};
 
 /// Compile the expressions before opening a store transaction.
 pub(super) async fn refuse_expressions(expressions: &IntegrationExpressions) -> Option<Response> {
@@ -49,10 +46,9 @@ async fn refuse(expressions: Vec<(&'static str, String, Returns)>) -> Option<Res
 }
 
 pub(super) fn invalid_expression(field: &str, message: &str) -> Response {
-    let body = serde_json::json!({
-        "error": "invalid_expression",
-        "field": field,
-        "message": message,
-    });
-    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    error_with_details(
+        StatusCode::BAD_REQUEST,
+        "invalid_expression",
+        serde_json::json!({ "field": field, "message": message }),
+    )
 }
