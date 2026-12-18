@@ -1602,6 +1602,7 @@ mod postgres_tests {
             "workflow_approvals",
             "scheduled_workflow_fires",
             "push_gateway_installations",
+            "push_leases",
             "search_outbox",
             "search_backfill",
             "search_index_generations",
