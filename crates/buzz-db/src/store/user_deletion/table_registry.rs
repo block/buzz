@@ -266,12 +266,6 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
 pub const COVERAGE_GAPS_MESSAGE: &str = "Automated cleanup has known gaps in these tables. \
      We haven't checked whether this user has data there.";
 
-/// Operator check printed with every coverage warning. Configured operators
-/// live in each relay's settings, which the deletion worker cannot read.
-pub const CONFIG_OPERATOR_CHECK: &str = "Operator authority from relay configuration \
-     (RELAY_OPERATOR_PUBKEYS, RELAY_OWNER_PUBKEY) is not in the database. Confirm no \
-     relay configures this user as an operator before you verify cleanup.";
-
 /// Note on global tables a plan approved before `purge_global` leaves behind.
 pub const GLOBAL_NOT_IN_PLAN_NOTE: &str = "This plan was approved before purge_global. \
      Run `buzz-admin user-deletions account-batches --global` for this user.";
@@ -304,7 +298,7 @@ pub fn coverage_gaps_for(global_cleanup: bool) -> Value {
                 }),
         );
     }
-    json!({"message": COVERAGE_GAPS_MESSAGE, "tables": tables, "checks": [CONFIG_OPERATOR_CHECK]})
+    json!({"message": COVERAGE_GAPS_MESSAGE, "tables": tables})
 }
 
 #[cfg(test)]
@@ -474,7 +468,6 @@ mod tests {
         assert!(!tables.contains(&"audit_log"));
         assert!(!tables.contains(&"relay_operators"));
         assert_eq!(gaps["message"], COVERAGE_GAPS_MESSAGE);
-        assert_eq!(gaps["checks"], json!([CONFIG_OPERATOR_CHECK]));
     }
 
     #[test]
@@ -495,6 +488,5 @@ mod tests {
                 "relay_operators"
             ]
         );
-        assert_eq!(gaps["checks"], json!([CONFIG_OPERATOR_CHECK]));
     }
 }

@@ -527,11 +527,9 @@ only when no signing key is configured. It records the request ID in
 `relay_operator_audit.deletion_request_id`, in the same transaction as the role
 removal, so a retry after a crash neither loses the link nor revokes twice. It
 refuses a target listed in `RELAY_OPERATOR_PUBKEYS` or `RELAY_OWNER_PUBKEY` in
-the worker's environment until that configuration is removed. The worker cannot
-read other relays' configuration, so every `delete_account` warning also asks
-the operator to confirm that no relay configures the user as an operator before
-passing `--cleanup-verified`. Removing the last database operator fails when no
-configured operator exists; add another operator, then rerun. Removing a
-moderator never does. A batch limit stops the stage before it completes, and
-rerunning continues from the remaining rows. A read-only preview skips feedback
-in the plan's communities, which their community stages already count.
+the worker's environment until that configuration is removed. Like the
+standalone command, it refuses any role removal that leaves no database operator when no
+configured operator exists; add another operator, then rerun. A batch limit
+stops the stage before it completes, and rerunning continues from the remaining
+rows. A read-only preview skips feedback in communities whose `purge_account`
+already counted it.

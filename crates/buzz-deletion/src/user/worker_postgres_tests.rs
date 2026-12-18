@@ -607,7 +607,15 @@ async fn version_four_plan_purges_global_rows_before_account_deletion() {
     assert_eq!(
         audit,
         (
-            hex::decode(options.relay_pubkey.as_deref().unwrap()).unwrap(),
+            // The worker records the relay's signing key when one is configured.
+            hex::decode(
+                crate::user::account_batches::configured_signer()
+                    .unwrap()
+                    .map(|keys| keys.public_key().to_hex())
+                    .or(options.relay_pubkey.clone())
+                    .unwrap()
+            )
+            .unwrap(),
             "revoke".into(),
             Some(f.id)
         )

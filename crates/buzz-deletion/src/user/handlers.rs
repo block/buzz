@@ -279,15 +279,21 @@ async fn purge_global(
             "target is a config-backed operator; remove that authority from every relay configuration, then rerun"
         );
     }
-    // A `--relay-pubkey` override names whose events to treat as relay-signed;
-    // it must not choose the audit actor when the signing key is known.
-    let actor = match super::account_batches::configured_signer()? {
-        Some(keys) => Some(keys.public_key().to_hex()),
-        None => options.relay_pubkey.clone(),
-    };
-    // Community cleanup or community deletion already counts feedback in the
-    // plan's communities; a preview counts each row once.
-    let preview_skip_communities = inventory.communities.iter().map(|(id, _)| *id).collect();
+    let actor = revocation_actor(
+        super::account_batches::configured_signer()?,
+        options.relay_pubkey.as_deref(),
+    );
+    // A preview counts each feedback row once: skip communities whose
+    // purge_account already counted theirs. An owned community's deletion
+    // only awaits approval, so this stage still counts and removes its rows.
+    let preview_skip_communities = store
+        .inspect(request.id)
+        .await?
+        .stage_history
+        .iter()
+        .filter(|stage| stage.stage == "purge_account" && stage.status == "completed")
+        .filter_map(|stage| stage.target_community_id)
+        .collect();
     let summary = super::account_batches::store(&options.db, mode)?
         .run_global_account_batches(
             &GlobalAccountBatchOptions {
@@ -307,6 +313,16 @@ async fn purge_global(
         "global batch limit reached; rerun to continue"
     );
     Ok(serde_json::to_value(summary)?)
+}
+
+/// The key recorded as revoking the target's role. A `--relay-pubkey` override
+/// names whose events to treat as relay-signed; it must not choose the audit
+/// actor when the relay's signing key is known.
+fn revocation_actor(signer: Option<nostr::Keys>, relay_pubkey: Option<&str>) -> Option<String> {
+    match signer {
+        Some(keys) => Some(keys.public_key().to_hex()),
+        None => relay_pubkey.map(str::to_owned),
+    }
 }
 
 async fn handle_remaining_stage(
@@ -385,5 +401,23 @@ async fn handle_remaining_stage(
             Ok(serde_json::to_value(summary)?)
         }
         name => bail!("real handler {name} is not implemented for deletion"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::revocation_actor;
+
+    #[test]
+    fn revocation_actor_prefers_the_relay_signing_key_over_the_override() {
+        let signer = nostr::Keys::generate();
+        let signer_hex = signer.public_key().to_hex();
+        let other = nostr::Keys::generate().public_key().to_hex();
+        assert_eq!(
+            revocation_actor(Some(signer), Some(&other)),
+            Some(signer_hex)
+        );
+        assert_eq!(revocation_actor(None, Some(&other)), Some(other));
+        assert_eq!(revocation_actor(None, None), None);
     }
 }
