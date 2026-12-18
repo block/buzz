@@ -17,6 +17,8 @@ use buzz_datastore_tracing::datastore_span;
 
 mod delivery;
 pub use delivery::due_wake_communities;
+mod wake_item;
+pub use wake_item::{revalidate_wake_item, WakePayload, WAKE_MAX_ATTEMPTS, WAKE_OUTBOX_KIND};
 
 async fn acquire_operation_connection(
     pool: &PgPool,
@@ -1615,6 +1617,23 @@ impl Db {
         crate::push::revalidate_wake_for_send(&self.pool, community, id, claim_id).await
     }
 
+    /// Revalidate a claimed `push.wake` outbox item, its source event and the
+    /// current lease before send (see [`crate::push::revalidate_wake_item`]).
+    ///
+    /// Scope: the item's own scope, [`Scope::Channel`] or [`Scope::Home`]. A
+    /// cross-scope read: it also reads the wake author's current lease row
+    /// ([`Scope::User`]) and the source event.
+    #[datastore_span(name = "revalidate_push_wake_item", system = "postgresql")]
+    pub async fn revalidate_push_wake_item(
+        &self,
+        scope: Scope,
+        item: &crate::outbox::ClaimedItem,
+        payload: &crate::push::WakePayload,
+    ) -> Result<crate::push::RevalidateWakeOutcome> {
+        let (community, _) = scope.channel_or_home_key()?;
+        crate::push::revalidate_wake_item(&self.pool, community, item, payload).await
+    }
+
     /// Whether a lease author still passes the relay's connection gate.
     ///
     /// Scope: [`Scope::User`], the lease author. A cross-scope read: it reads
@@ -1818,6 +1837,10 @@ mod scope_tests {
 #[cfg(test)]
 #[path = "push/delivery_postgres_tests.rs"]
 mod delivery_postgres_tests;
+
+#[cfg(test)]
+#[path = "push/wake_item_postgres_tests.rs"]
+mod wake_item_postgres_tests;
 
 #[cfg(test)]
 mod postgres_tests {
