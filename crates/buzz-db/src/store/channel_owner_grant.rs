@@ -379,15 +379,19 @@ async fn store_notices(
             receiver: load(receiver).await?,
         });
     }
-    let (channel, _) =
+    let (channel, channel_inserted) =
         crate::event::insert_event_in_transaction(&mut tx, channel_notice, Some(channel_id))
             .await?;
-    let (receiver, _) =
+    let (receiver, receiver_inserted) =
         crate::event::insert_event_in_transaction(&mut tx, receiver_notice, None).await?;
     // Index the `p` tags as the normal event writer does: the receiver's
     // reconnect filter (`#p`) reads the 44100 through `event_mentions`.
-    crate::insert_mentions_in_transaction(&mut tx, channel_notice, Some(channel_id)).await?;
-    crate::insert_mentions_in_transaction(&mut tx, receiver_notice, None).await?;
+    if channel_inserted {
+        crate::insert_mentions_in_transaction(&mut tx, channel_notice, Some(channel_id)).await?;
+    }
+    if receiver_inserted {
+        crate::insert_mentions_in_transaction(&mut tx, receiver_notice, None).await?;
+    }
     sqlx::query(
         "UPDATE relay_admin_actions \
          SET grant_notice_event_id = $3, grant_receiver_event_id = $4, updated_at = now() \

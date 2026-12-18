@@ -8,7 +8,7 @@ use std::time::Duration;
 use buzz_db::channel_owner_grant::{
     ChannelSelector, GrantRequest, OwnerGrant, OwnerGrantInput, GRANT_NOTICE_KIND,
 };
-use buzz_db::Scope;
+use buzz_db::{EventQuery, Scope};
 use buzz_outbox::{Handler, Outcome};
 use nostr::Keys;
 use uuid::Uuid;
@@ -55,23 +55,18 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     let queue = state.db.outbox_store();
     let handler = GrantNoticeHandler::new(state.clone());
     // Stored events of each kind that name this grant: the kind:40099
-    // channel notice and the receiver's kind:44100 notification, the latter
-    // counted through the receiver's `#p` index, as reconnect history reads it.
+    // channel notice and the receiver's kind:44100 notification.
     let stored = || async {
         sqlx::query_as::<_, (i64, i64)>(
             "SELECT count(*) FILTER (WHERE e.kind = 40099 AND e.channel_id = $2 \
                         AND e.content::jsonb ->> 'action_id' = $3), \
                     count(*) FILTER (WHERE e.kind = 44100 AND e.tags @> \
-                        jsonb_build_array(jsonb_build_array('action_id', $3)) \
-                        AND EXISTS (SELECT 1 FROM event_mentions m \
-                            WHERE m.community_id = e.community_id AND m.event_id = e.id \
-                              AND m.pubkey_hex = $4)) \
+                        jsonb_build_array(jsonb_build_array('action_id', $3))) \
              FROM events e WHERE e.community_id = $1",
         )
         .bind(tenant.community().as_uuid())
         .bind(channel)
         .bind(receipt.action_id.to_string())
-        .bind(hex::encode(receiver))
         .fetch_one(state.db.pool())
         .await
         .expect("count notices")
@@ -123,6 +118,34 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     };
     assert!(matches!(handler.handle(item).await, Outcome::Done));
     assert_eq!(stored().await, (1, 1));
+    let recorded: Vec<u8> = sqlx::query_scalar(
+        "SELECT grant_receiver_event_id FROM relay_admin_actions \
+         WHERE report_community_id = $1 AND id = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(receipt.action_id)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("recorded receiver notice");
+    // What a reconnecting receiver gets from `kinds: [44100], #p: [receiver]`.
+    let history = || async {
+        state
+            .db
+            .query_events(
+                Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![44100]),
+                    p_tag_hex: Some(hex::encode(receiver)),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
+            .await
+            .expect("receiver history")
+            .into_iter()
+            .map(|stored| stored.event.id.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(history().await, [recorded.clone()]);
 
     // A later clock second, so a wall-clock date would differ.
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -146,4 +169,5 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
         (1, 1),
         "a redelivery stores no second event"
     );
+    assert_eq!(history().await, [recorded]);
 }
