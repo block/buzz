@@ -784,7 +784,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     let degraded_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "orphan degraded");
     let degraded =
         f.db.commit_channel_import_batch(
-            scope,
+            scope.clone(),
             session.id,
             &auth,
             2,
@@ -807,6 +807,115 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
             ..
         }
     ));
+
+    // `lookup_prior_source_message_ids` distinguishes already-imported source
+    // messages in this channel+source from never-imported ones or other sources.
+    let prior =
+        f.db.lookup_prior_source_message_ids(
+            scope.clone(),
+            "slack",
+            "C300",
+            &["dup-id".into(), "reply-1".into(), "brand-new".into()],
+        )
+        .await
+        .expect("lookup prior source ids");
+    assert!(prior.contains("dup-id"));
+    assert!(prior.contains("reply-1"));
+    assert!(!prior.contains("brand-new"));
+    let other_source =
+        f.db.lookup_prior_source_message_ids(scope.clone(), "slack", "C999", &["dup-id".into()])
+            .await
+            .expect("lookup other source");
+    assert!(other_source.is_empty());
+
+    // Concurrent soft-delete on an already-existing live in-batch parent:
+    // commit_channel_import_batch must lock the existing in-batch root `FOR SHARE`,
+    // wait for the concurrent delete to commit, observe `deleted_at IS NOT NULL`,
+    // and return `BatchCommitOutcome::ParentStale` rather than committing a reply
+    // against a deleted root.
+    let live_root_ts = 1_700_000_600i64;
+    let live_root_ev = signed_msg(&f.relay_keys, f.channel_id, live_root_ts, "live root");
+    let live_root_id = live_root_ev.id.as_bytes().to_vec();
+    let live_root_dt = DateTime::from_timestamp(live_root_ts, 0).unwrap();
+    f.db.commit_channel_import_batch(
+        scope.clone(),
+        session.id,
+        &auth,
+        3,
+        [5u8; 32],
+        PreparedImportBatch {
+            items: vec![PreparedImportItem {
+                source_message_id: "live-root".into(),
+                event: live_root_ev.clone(),
+                thread_meta: None,
+            }],
+            media_publication_hashes: Vec::new(),
+        },
+    )
+    .await
+    .expect("commit live root");
+
+    let mut del_tx =
+        f.db.pool()
+            .begin()
+            .await
+            .expect("begin concurrent delete tx");
+    sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(&live_root_id)
+        .execute(&mut *del_tx)
+        .await
+        .expect("hold row lock with pending delete");
+
+    let db_clone = f.db.clone();
+    let scope_clone = scope.clone();
+    let owner_key = f.owner_key;
+    let session_id = session.id;
+    let child_ev = signed_msg(&f.relay_keys, f.channel_id, live_root_ts + 5, "new reply");
+    let commit_task = tokio::spawn(async move {
+        let task_auth = auth_for(&owner_key);
+        db_clone
+            .commit_channel_import_batch(
+                scope_clone,
+                session_id,
+                &task_auth,
+                4,
+                [6u8; 32],
+                PreparedImportBatch {
+                    items: vec![
+                        PreparedImportItem {
+                            source_message_id: "live-root-reimport".into(),
+                            event: live_root_ev,
+                            thread_meta: None,
+                        },
+                        PreparedImportItem {
+                            source_message_id: "child-under-raced-root".into(),
+                            event: child_ev,
+                            thread_meta: Some(ImportedThreadMeta {
+                                parent_event_id: Some(live_root_id.clone()),
+                                parent_event_created_at: Some(live_root_dt),
+                                root_event_id: Some(live_root_id),
+                                root_event_created_at: Some(live_root_dt),
+                                depth: 1,
+                                broadcast: false,
+                            }),
+                        },
+                    ],
+                    media_publication_hashes: Vec::new(),
+                },
+            )
+            .await
+    });
+
+    // Give the import batch a moment to block on `FOR SHARE` of the existing root,
+    // then commit the soft-delete and verify `ParentStale` is returned.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    del_tx.commit().await.expect("commit concurrent delete");
+    let raced = commit_task
+        .await
+        .expect("commit task join")
+        .expect("raced in-batch parent returns ParentStale");
+    assert!(matches!(raced, BatchCommitOutcome::ParentStale));
 }
 
 #[tokio::test]
@@ -1041,7 +1150,19 @@ async fn privacy_private_to_open_refusal_nip_fi_moderation_and_abort_after_archi
         .expect("operator get")
         .is_some());
 
-    // Archive the channel while the session is open, then verify requester can still ABORT.
+    // Archive the channel while the session is open, verify outsider abort gets
+    // uniform NotFound (no job-existence oracle), and verify requester can still ABORT.
+    let outsider_abort_err =
+        f.db.finish_channel_import_session(
+            scope.clone(),
+            priv_session.id,
+            &outsider_auth,
+            ImportSessionStatus::Aborted,
+        )
+        .await
+        .expect_err("outsider abort must return NotFound");
+    assert!(matches!(outsider_abort_err, DbError::NotFound(_)));
+
     sqlx::query("UPDATE channels SET archived_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
         .bind(f.channel_id)
