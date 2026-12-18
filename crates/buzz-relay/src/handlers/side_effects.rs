@@ -1752,6 +1752,19 @@ async fn validate_dm_conversion(
     if let Some(error) = buzz_core::channel::channel_name_error(name) {
         anyhow::bail!(error);
     }
+    let notice = dm_conversion_notice(event, channel_id, name)?;
+    let now = chrono::Utc::now().timestamp();
+    if (notice.created_at.as_secs() as i64 - now).abs() > super::ingest::MAX_TIMESTAMP_DRIFT_SECS {
+        anyhow::bail!("the conversion notice's created_at is too far from now");
+    }
+    if state
+        .db
+        .get_event_by_id_for_event_write(Scope::Community(tenant.community()), notice.id.as_bytes())
+        .await?
+        .is_some()
+    {
+        anyhow::bail!("the conversion notice is already stored");
+    }
     let actor = event.pubkey.to_bytes();
     if !state
         .is_member_cached(tenant.community(), channel_id, &actor)
@@ -1760,6 +1773,67 @@ async fn validate_dm_conversion(
         anyhow::bail!("not a member");
     }
     Ok(())
+}
+
+/// The largest conversion notice, in UTF-8 bytes.
+const DM_CONVERSION_NOTICE_MAX_BYTES: usize = 2048;
+/// The notice tag that carries the channel's new name.
+const DM_CONVERSION_NOTICE_TAG: &str = "conversion";
+
+/// The kind:9 notice a DM conversion carries: the converter signs it, the
+/// kind:9002 holds its JSON as content and names it in its one `e` tag, and
+/// the relay stores it with the conversion, so the channel never converts
+/// without it. It is a plain top-level message: its tags are exactly `h` for
+/// this channel and `["conversion", <name>]` matching the 9002's name, so it
+/// mentions, quotes, threads and attaches nothing.
+fn dm_conversion_notice(event: &Event, channel_id: Uuid, name: &str) -> anyhow::Result<Event> {
+    use nostr::JsonUtil;
+
+    let mut refs = event.tags.iter().filter(|t| t.kind().to_string() == "e");
+    let notice_id = match (refs.next(), refs.next()) {
+        (Some(tag), None) if tag.as_slice().len() == 2 => tag.content().unwrap_or_default(),
+        _ => anyhow::bail!("a DM conversion names its notice in exactly one e tag"),
+    };
+    let notice = Event::from_json(&event.content)
+        .map_err(|_| anyhow::anyhow!("a DM conversion carries its notice as content"))?;
+    if notice.id.to_hex() != notice_id {
+        anyhow::bail!("the e tag must name the conversion notice");
+    }
+    notice
+        .verify()
+        .map_err(|_| anyhow::anyhow!("the conversion notice's signature is invalid"))?;
+    if notice.kind != Kind::from(buzz_core::kind::KIND_STREAM_MESSAGE as u16) {
+        anyhow::bail!("the conversion notice must be a kind:9 message");
+    }
+    if notice.pubkey != event.pubkey {
+        anyhow::bail!("the converter must sign the conversion notice");
+    }
+    let channel = channel_id.to_string();
+    let mut h = 0;
+    let mut conversion = 0;
+    for tag in notice.tags.iter() {
+        let parts = tag.as_slice();
+        match (parts.len(), tag.kind().to_string().as_str(), tag.content()) {
+            (2, "h", Some(value)) if value == channel => h += 1,
+            (2, DM_CONVERSION_NOTICE_TAG, Some(value)) if value == name => conversion += 1,
+            _ => anyhow::bail!("the conversion notice takes only its h tag and the channel's name"),
+        }
+    }
+    if h != 1 || conversion != 1 {
+        anyhow::bail!("the conversion notice takes one h tag and one conversion tag");
+    }
+    if notice.content.trim().is_empty() {
+        anyhow::bail!("the conversion notice cannot be empty");
+    }
+    if notice.content.len() > DM_CONVERSION_NOTICE_MAX_BYTES {
+        anyhow::bail!(
+            "the conversion notice is longer than {DM_CONVERSION_NOTICE_MAX_BYTES} bytes"
+        );
+    }
+    if notice.content.contains("nostr:") {
+        anyhow::bail!("the conversion notice cannot reference other events or people");
+    }
+    Ok(notice)
 }
 
 /// True when a relay operator sends `event` and it only renames `channel`, a
@@ -2729,8 +2803,16 @@ pub(crate) async fn persist_edit_metadata(
                 if val != "stream" {
                     return Err(anyhow::anyhow!("invalid channel_type value: {val}"));
                 }
+                let name = event
+                    .tags
+                    .iter()
+                    .filter(|t| t.kind().to_string() == "name")
+                    .filter_map(|t| t.content())
+                    .last()
+                    .ok_or_else(|| anyhow::anyhow!("a DM conversion must name the channel"))?;
                 edit.convert_dm = Some(buzz_db::channel::DmConversionRequest {
                     relay_keys: state.relay_keypair.clone(),
+                    notice: dm_conversion_notice(event, channel_id, name)?,
                 });
             }
             _ => {}
@@ -2859,6 +2941,19 @@ pub(crate) async fn persist_edit_metadata(
         // Stored with the conversion; only their live fan-out is left.
         for snapshot in &converted.snapshots {
             dispatch_dm_visibility_snapshot(tenant, state, snapshot).await;
+        }
+        // The converter's notice is an ordinary channel message: it fans out,
+        // notifies and pushes the way a kind:9 does after its own insert.
+        if let Some(notice) = &converted.notice {
+            dispatch_persistent_event(
+                tenant,
+                state,
+                notice,
+                u32::from(notice.event.kind.as_u16()),
+                &actor_hex,
+                None,
+            )
+            .await;
         }
     }
     for message in &system_messages {

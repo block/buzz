@@ -7,12 +7,13 @@ use std::sync::Arc;
 use buzz_core::TenantContext;
 use buzz_db::activity::{Query, RowKind, Select, DEFAULT_LIMIT};
 use buzz_db::Scope;
-use nostr::{Event, EventBuilder, Keys, Kind, Tag};
+use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{
     community, create_channel, group_state_tags, http_auth, req_event_ids, state,
 };
+use super::membership_notice_postgres_tests::subscribe;
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
 
@@ -66,6 +67,55 @@ fn conversion_tags(channel: Uuid, name: &str) -> Vec<Vec<String>> {
         vec!["about".into(), String::new()],
         vec!["channel_type".into(), "stream".into()],
     ]
+}
+
+/// The converter's kind:9 notice for converting `channel` to `name`.
+fn notice(actor: &Keys, channel: Uuid, name: &str) -> Event {
+    notice_with(
+        actor,
+        &format!("I changed this conversation to a private channel: {name}"),
+        &[
+            vec!["h".into(), channel.to_string()],
+            vec!["conversion".into(), name.into()],
+        ],
+    )
+}
+
+fn notice_with(actor: &Keys, content: &str, tags: &[Vec<String>]) -> Event {
+    EventBuilder::new(Kind::Custom(9), content)
+        .tags(tags.iter().map(|tag| Tag::parse(tag.clone()).expect("tag")))
+        .sign_with_keys(actor)
+        .expect("sign")
+}
+
+/// A conversion with `tags` that carries `notice` and names it in its `e` tag.
+fn conversion_with(
+    actor: &Keys,
+    tags: &[Vec<String>],
+    notice: &Event,
+    created_at: Option<Timestamp>,
+) -> Event {
+    let tags: Vec<Tag> = tags
+        .iter()
+        .cloned()
+        .chain([vec!["e".into(), notice.id.to_hex()]])
+        .map(|tag| Tag::parse(tag).expect("tag"))
+        .collect();
+    let mut builder = EventBuilder::new(Kind::Custom(9002), notice.as_json()).tags(tags);
+    if let Some(at) = created_at {
+        builder = builder.custom_created_at(at);
+    }
+    builder.sign_with_keys(actor).expect("sign")
+}
+
+/// `actor`'s conversion of `channel` to a channel named `name`, with its notice.
+fn convert(actor: &Keys, channel: Uuid, name: &str) -> Event {
+    conversion_with(
+        actor,
+        &conversion_tags(channel, name),
+        &notice(actor, channel, name),
+        None,
+    )
 }
 
 async fn send(
@@ -225,7 +275,7 @@ async fn a_person_converts_a_group_dm_in_place() {
         "B hid the DM"
     );
 
-    let conversion = sign(&a, 9002, &conversion_tags(dm, "Launch planning"));
+    let conversion = convert(&a, dm, "Launch planning");
     let result = send(&state, &tenant, &a, conversion.clone())
         .await
         .expect("convert");
@@ -366,67 +416,61 @@ async fn conversion_fences_refuse() {
 
     let one_to_one = open_dm(&state, &tenant, &a, &[&b]).await;
     refused(
-        send(
-            &state,
-            &tenant,
-            &a,
-            sign(&a, 9002, &conversion_tags(one_to_one, "Pair")),
-        )
-        .await,
+        send(&state, &tenant, &a, convert(&a, one_to_one, "Pair")).await,
         "at least 3 members",
     );
     assert_eq!(channel_type(&state, &tenant, one_to_one).await, "dm");
 
     let group = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
     refused(
-        send(
-            &state,
-            &tenant,
-            &outsider,
-            sign(&outsider, 9002, &conversion_tags(group, "X")),
-        )
-        .await,
+        send(&state, &tenant, &outsider, convert(&outsider, group, "X")).await,
         "not a member",
     );
     refused(
-        send(
-            &state,
-            &tenant,
-            &agent,
-            sign(&agent, 9002, &conversion_tags(group, "X")),
-        )
-        .await,
+        send(&state, &tenant, &agent, convert(&agent, group, "X")).await,
         "only a person",
     );
     let mut forum = conversion_tags(group, "X");
     forum[3][1] = "forum".into();
     refused(
-        send(&state, &tenant, &a, sign(&a, 9002, &forum)).await,
+        send(
+            &state,
+            &tenant,
+            &a,
+            conversion_with(&a, &forum, &notice(&a, group, "X"), None),
+        )
+        .await,
         "can only change to \"stream\"",
     );
     let mut opened = conversion_tags(group, "X");
     opened.push(vec!["visibility".into(), "open".into()]);
     refused(
-        send(&state, &tenant, &a, sign(&a, 9002, &opened)).await,
+        send(
+            &state,
+            &tenant,
+            &a,
+            conversion_with(&a, &opened, &notice(&a, group, "X"), None),
+        )
+        .await,
         "cannot also change visibility",
     );
     let mut unnamed = conversion_tags(group, "X");
     unnamed.remove(1);
     refused(
-        send(&state, &tenant, &a, sign(&a, 9002, &unnamed)).await,
+        send(
+            &state,
+            &tenant,
+            &a,
+            conversion_with(&a, &unnamed, &notice(&a, group, "X"), None),
+        )
+        .await,
         "must name the channel",
     );
     assert_eq!(channel_type(&state, &tenant, group).await, "dm");
 
     let stream = create_channel(&state, &tenant, &a, &[]).await;
     refused(
-        send(
-            &state,
-            &tenant,
-            &a,
-            sign(&a, 9002, &conversion_tags(stream, "X")),
-        )
-        .await,
+        send(&state, &tenant, &a, convert(&a, stream, "X")).await,
         "only a DM can become a channel",
     );
 
@@ -449,13 +493,7 @@ async fn conversion_fences_refuse() {
         .await
         .expect("moderation DM");
     refused(
-        send(
-            &state,
-            &tenant,
-            &a,
-            sign(&a, 9002, &conversion_tags(moderation.id, "X")),
-        )
-        .await,
+        send(&state, &tenant, &a, convert(&a, moderation.id, "X")).await,
         "cannot be changed",
     );
     assert_eq!(channel_type(&state, &tenant, moderation.id).await, "dm");
@@ -467,13 +505,7 @@ async fn conversion_fences_refuse() {
         .await
         .expect("archive");
     refused(
-        send(
-            &state,
-            &tenant,
-            &b,
-            sign(&b, 9002, &conversion_tags(archived, "X")),
-        )
-        .await,
+        send(&state, &tenant, &b, convert(&b, archived, "X")).await,
         "archived",
     );
     assert_eq!(channel_type(&state, &tenant, archived).await, "dm");
@@ -490,8 +522,8 @@ async fn a_second_conversion_at_once_is_refused() {
     let tenant = community(&state, "dm-convert-race").await;
     let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
     let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
-    let by_b = sign(&b, 9002, &conversion_tags(dm, "From B"));
-    let by_c = sign(&c, 9002, &conversion_tags(dm, "From C"));
+    let by_b = convert(&b, dm, "From B");
+    let by_c = convert(&c, dm, "From C");
     let (first, second) = tokio::join!(
         send(&state, &tenant, &b, by_b),
         send(&state, &tenant, &c, by_c)
@@ -534,15 +566,12 @@ async fn a_conversion_with_a_lagging_clock_still_reaches_activity() {
         .expect("marker");
 
     let lagging = nostr::Timestamp::from(nostr::Timestamp::now().as_secs() - 600);
-    let tags: Vec<Tag> = conversion_tags(dm, "Lagging clock")
-        .into_iter()
-        .map(|tag| Tag::parse(tag).expect("tag"))
-        .collect();
-    let conversion = EventBuilder::new(Kind::Custom(9002), "")
-        .tags(tags)
-        .custom_created_at(lagging)
-        .sign_with_keys(&a)
-        .expect("sign");
+    let conversion = conversion_with(
+        &a,
+        &conversion_tags(dm, "Lagging clock"),
+        &notice(&a, dm, "Lagging clock"),
+        Some(lagging),
+    );
     let result = send(&state, &tenant, &a, conversion)
         .await
         .expect("convert");
@@ -585,7 +614,7 @@ async fn a_conversion_whose_snapshot_fails_changes_nothing() {
     .execute(pool)
     .await
     .expect("install snapshot refusal");
-    let conversion = sign(&a, 9002, &conversion_tags(dm, "Launch planning"));
+    let conversion = convert(&a, dm, "Launch planning");
     let failed = send(&state, &tenant, &a, conversion.clone()).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP TRIGGER {refuse} ON events; DROP FUNCTION {refuse}();"
@@ -608,4 +637,256 @@ async fn a_conversion_whose_snapshot_fails_changes_nothing() {
     );
     assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
     assert!(snapshot_hides(&state, &tenant, &b).await.is_empty());
+}
+
+/// The converter's notice is an ordinary channel message, stored with the
+/// conversion: members get it live, read it back, see it as the channel's
+/// unread preview, and find the conversion that carried it by `#e` and `#h`.
+/// A resend of the conversion is a duplicate and stores the notice once.
+///
+/// Mutation: skip the notice's fan-out after commit, or store it outside the
+/// conversion's transaction → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_conversion_notice_is_an_ordinary_message_stored_once() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-notice").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let mut live = subscribe(
+        &state,
+        &tenant,
+        &c,
+        serde_json::json!({"kinds": [9], "#h": [dm.to_string()]}),
+        Some(dm),
+    );
+
+    let name = "Launch planning";
+    let notice = notice(&a, dm, name);
+    let conversion = conversion_with(&a, &conversion_tags(dm, name), &notice, None);
+    let result = send(&state, &tenant, &a, conversion.clone())
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+    let notice_id = notice.id.to_hex();
+
+    let mut delivered = Vec::new();
+    while let Ok(frame) = live.try_recv() {
+        let axum::extract::ws::Message::Text(text) = frame else {
+            continue;
+        };
+        let message: serde_json::Value = serde_json::from_str(&text).expect("relay frame");
+        if message[0] == "EVENT" {
+            delivered.push(message[2]["id"].as_str().expect("id").to_owned());
+        }
+    }
+    assert_eq!(
+        delivered,
+        std::slice::from_ref(&notice_id),
+        "C gets the notice live once"
+    );
+
+    let messages = serde_json::json!({"kinds": [9], "#h": [dm.to_string()]});
+    assert_eq!(
+        req_event_ids(&state, &tenant, &c, messages.clone()).await,
+        std::slice::from_ref(&notice_id),
+        "C reads the notice back"
+    );
+    // The conversion line's proof: the stored conversion that carried it.
+    assert_eq!(
+        req_event_ids(
+            &state,
+            &tenant,
+            &b,
+            serde_json::json!({
+                "kinds": [9002], "#e": [notice_id], "#h": [dm.to_string()], "limit": 5
+            }),
+        )
+        .await,
+        [conversion.id.to_hex()],
+        "a member finds the conversion by its notice"
+    );
+
+    let page = activity(&state, &tenant, &c, None).await;
+    let row = page
+        .rows
+        .iter()
+        .find(|row| row.id == dm.to_string())
+        .expect("C lists the channel");
+    assert_eq!(row.kind, RowKind::Channel);
+    assert!(row.unread, "the notice is unread for C");
+    assert_eq!(
+        row.preview.as_ref().map(|preview| preview.id.as_str()),
+        Some(notice_id.as_str()),
+        "the notice is the channel's preview"
+    );
+
+    let resend = send(&state, &tenant, &a, conversion).await.expect("resend");
+    assert!(
+        resend.accepted && resend.message.starts_with("duplicate"),
+        "{:?}",
+        resend.message
+    );
+    assert_eq!(
+        req_event_ids(&state, &tenant, &c, messages).await,
+        [notice_id],
+        "the resend stores the notice once"
+    );
+}
+
+/// The 9002 with `content` and `tags`, signed by `actor`.
+fn conversion_raw(actor: &Keys, tags: &[Vec<String>], content: &str) -> Event {
+    EventBuilder::new(Kind::Custom(9002), content)
+        .tags(tags.iter().map(|tag| Tag::parse(tag.clone()).expect("tag")))
+        .sign_with_keys(actor)
+        .expect("sign")
+}
+
+/// Every fence on the notice refuses the conversion and leaves the DM a DM:
+/// no `e` tag or two, an `e` naming another event, content that is not the
+/// signed notice, a notice of another kind or signer, any tag beside `h` and
+/// `conversion`, another channel or name, empty, oversize or `nostr:` content,
+/// a clock too far off, and a notice already stored.
+///
+/// Mutation: drop any one check in `dm_conversion_notice` or
+/// `validate_dm_conversion` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn conversion_notice_fences_refuse() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-notice-fence").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let name = "X";
+    let tags = conversion_tags(dm, name);
+    let good = notice(&a, dm, name);
+    let h = vec!["h".to_string(), dm.to_string()];
+    let named = vec!["conversion".to_string(), name.to_string()];
+    let carry = |notice: &Event| conversion_with(&a, &tags, notice, None);
+    let text = "I changed this conversation to a private channel: X";
+
+    let mut cases: Vec<(Event, &str)> = Vec::new();
+    cases.push((
+        conversion_raw(&a, &tags, &good.as_json()),
+        "exactly one e tag",
+    ));
+    let mut twice = tags.clone();
+    twice.push(vec!["e".into(), good.id.to_hex()]);
+    twice.push(vec!["e".into(), good.id.to_hex()]);
+    cases.push((
+        conversion_raw(&a, &twice, &good.as_json()),
+        "exactly one e tag",
+    ));
+    let other = notice_with(&a, "another", &[h.clone(), named.clone()]);
+    let mut elsewhere = tags.clone();
+    elsewhere.push(vec!["e".into(), other.id.to_hex()]);
+    cases.push((
+        conversion_raw(&a, &elsewhere, &good.as_json()),
+        "must name the conversion notice",
+    ));
+    let mut empty = tags.clone();
+    empty.push(vec!["e".into(), good.id.to_hex()]);
+    cases.push((conversion_raw(&a, &empty, ""), "carries its notice"));
+    let mut forged: serde_json::Value = serde_json::from_str(&good.as_json()).expect("json");
+    forged["content"] = "edited after signing".into();
+    cases.push((conversion_raw(&a, &empty, &forged.to_string()), ""));
+    let wrong_kind = EventBuilder::new(Kind::Custom(1), text)
+        .tags([h.clone(), named.clone()].map(|tag| Tag::parse(tag).expect("tag")))
+        .sign_with_keys(&a)
+        .expect("sign");
+    cases.push((carry(&wrong_kind), "kind:9"));
+    cases.push((carry(&notice(&b, dm, name)), "converter must sign"));
+    let mention = vec!["p".to_string(), hex(&b)];
+    cases.push((
+        carry(&notice_with(&a, text, &[h.clone(), named.clone(), mention])),
+        "takes only its h tag",
+    ));
+    let attachment = vec![
+        "imeta".to_string(),
+        "url https://example.com/a.png".to_string(),
+    ];
+    cases.push((
+        carry(&notice_with(
+            &a,
+            text,
+            &[h.clone(), named.clone(), attachment],
+        )),
+        "takes only its h tag",
+    ));
+    cases.push((
+        carry(&notice_with(&a, text, std::slice::from_ref(&h))),
+        "one conversion tag",
+    ));
+    cases.push((
+        carry(&notice(&a, Uuid::new_v4(), name)),
+        "takes only its h tag",
+    ));
+    cases.push((carry(&notice(&a, dm, "Other")), "takes only its h tag"));
+    cases.push((
+        carry(&notice_with(&a, "  ", &[h.clone(), named.clone()])),
+        "cannot be empty",
+    ));
+    cases.push((
+        carry(&notice_with(
+            &a,
+            &"x".repeat(2049),
+            &[h.clone(), named.clone()],
+        )),
+        "longer than 2048 bytes",
+    ));
+    cases.push((
+        carry(&notice_with(
+            &a,
+            &format!("{text} nostr:npub1xyz"),
+            &[h.clone(), named.clone()],
+        )),
+        "cannot reference",
+    ));
+    let stale = EventBuilder::new(Kind::Custom(9), text)
+        .tags([h.clone(), named.clone()].map(|tag| Tag::parse(tag).expect("tag")))
+        .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - 2_000))
+        .sign_with_keys(&a)
+        .expect("sign");
+    cases.push((carry(&stale), "too far from now"));
+
+    for (conversion, needle) in cases {
+        refused(send(&state, &tenant, &a, conversion).await, needle);
+        assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
+    }
+
+    // A notice already in the DM cannot carry a conversion.
+    let posted = notice(&a, dm, name);
+    let result = send(&state, &tenant, &a, posted.clone())
+        .await
+        .expect("post");
+    assert!(result.accepted, "{:?}", result.message);
+    refused(
+        send(&state, &tenant, &a, carry(&posted)).await,
+        "already stored",
+    );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
+
+    // The DM still converts with a good notice.
+    let result = send(&state, &tenant, &a, carry(&good))
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+    assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
+}
+
+/// A name of 255 emoji, four bytes each, converts: the notice's 2,048-byte
+/// cap is on its sentence, not on the name it carries in a tag.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_long_emoji_name_converts() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-emoji").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let name = "🦄".repeat(255);
+    let result = send(&state, &tenant, &a, convert(&a, dm, &name))
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+    assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
 }

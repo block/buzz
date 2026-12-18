@@ -1111,6 +1111,9 @@ pub struct DmConversion {
     /// Their new visibility snapshots, stored with the conversion, for the
     /// caller to fan out once it commits.
     pub snapshots: Vec<buzz_core::StoredEvent>,
+    /// The converter's notice, stored with the conversion, for the caller to
+    /// fan out once it commits.
+    pub notice: Option<buzz_core::StoredEvent>,
 }
 
 /// Make the group DM `channel_id` a private stream, in place: same id, members
@@ -1197,6 +1200,7 @@ pub(crate) async fn convert_dm_in_transaction(
         members,
         unhidden,
         snapshots: Vec::new(),
+        notice: None,
     })
 }
 

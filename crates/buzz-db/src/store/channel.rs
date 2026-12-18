@@ -2045,6 +2045,10 @@ pub struct DmConversionRequest {
     /// never becomes a channel, and it signs the visibility snapshot of every
     /// member who had the DM hidden, in the conversion's transaction.
     pub relay_keys: nostr::Keys,
+    /// The converter's kind:9 notice, checked by the relay. It is stored as
+    /// an ordinary message in the conversion's transaction, so the channel
+    /// never converts without it; one already stored refuses the conversion.
+    pub notice: nostr::Event,
 }
 
 impl ChannelMetadataEdit {
@@ -2296,6 +2300,20 @@ pub(crate) async fn apply_channel_metadata_event(
                 .await?;
                 conversion.snapshots.push(snapshot);
             }
+            let (notice, inserted) =
+                crate::event::insert_event_with_thread_metadata_in_transaction(
+                    locked.tx(),
+                    &request.notice,
+                    Some(channel_id),
+                    None,
+                )
+                .await?;
+            if !inserted {
+                return Err(DbError::InvalidData(
+                    "the conversion notice is already stored".to_string(),
+                ));
+            }
+            conversion.notice = Some(notice);
             Some(conversion)
         }
         None => None,

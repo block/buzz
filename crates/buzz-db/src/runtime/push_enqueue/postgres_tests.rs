@@ -298,3 +298,62 @@ async fn production_enqueue_statement_locks_only_the_signed_month_partition() {
     assert_eq!(locked, ["events_p2026_02"]);
     tx.rollback().await.unwrap();
 }
+
+/// A DM conversion stores its notice through the ordinary message insert in
+/// its own transaction, so the notice queues push like any admitted kind:9.
+///
+/// Mutation: store the notice without the transaction's push recording → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_dm_conversion_queues_its_notice_for_push() {
+    let (db, community) = fixture().await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let people: Vec<[u8; 32]> = [&a, &b, &c]
+        .iter()
+        .map(|keys| keys.public_key().to_bytes())
+        .collect();
+    let participants: Vec<&[u8]> = people.iter().map(|key| key.as_slice()).collect();
+    let (dm, _) = db
+        .create_dm_if_missing(Scope::Home(community), &participants, &people[0])
+        .await
+        .expect("open DM");
+    let name = "Launch planning";
+    let tag = |parts: &[&str]| nostr::Tag::parse(parts.to_vec()).expect("tag");
+    let notice = EventBuilder::new(Kind::Custom(9), format!("Changed to {name}"))
+        .tags([tag(&["h", &dm.id.to_string()]), tag(&["conversion", name])])
+        .sign_with_keys(&a)
+        .expect("sign notice");
+    let conversion = EventBuilder::new(Kind::Custom(9002), nostr::JsonUtil::as_json(&notice))
+        .tags([
+            tag(&["h", &dm.id.to_string()]),
+            tag(&["name", name]),
+            tag(&["channel_type", "stream"]),
+            tag(&["e", &notice.id.to_hex()]),
+        ])
+        .sign_with_keys(&a)
+        .expect("sign conversion");
+    let edit = crate::channel::ChannelMetadataEdit {
+        columns: crate::channel::ChannelUpdate {
+            name: Some(name.to_owned()),
+            ..Default::default()
+        },
+        convert_dm: Some(crate::channel::DmConversionRequest {
+            relay_keys: Keys::generate(),
+            notice: notice.clone(),
+        }),
+        ..Default::default()
+    };
+    let write = db
+        .apply_channel_metadata_event(Scope::Channel(community, dm.id), &conversion, edit, &[])
+        .await
+        .expect("convert");
+    let stored = write.converted.expect("converted").notice.expect("notice");
+    assert_eq!(stored.event.id, notice.id);
+
+    assert!(
+        queued_ids(&db, community)
+            .await
+            .contains(&notice.id.as_bytes().to_vec()),
+        "the notice queues push"
+    );
+}

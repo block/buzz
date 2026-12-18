@@ -75,7 +75,7 @@ fn subscribe_notices(
 /// Register `reader` as a connected client holding one live subscription to
 /// `filter`, scoped to `channel` when its events are a channel's, and return
 /// its outbound frames.
-fn subscribe(
+pub(super) fn subscribe(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     reader: &Keys,
