@@ -274,6 +274,13 @@ gcheck gov-fresh-target  pass fresh
 gcheck gov-stale-allowed pass staleok
 gcheck gov-named-base    pass named
 gcheck gov-check         pass check
+gcheck gov-check-runs    pass check-runs
+gcheck gov-check-legacy  pass check-legacy
+gcheck gov-check-target  pass check-target
+gcheck gov-check-merge   pass check-merge
+gcheck gov-check-pin     pass check-pin
+gcheck gov-check-rotate  pass check-rotate
+gcheck gov-check-signed-legacy pass check-signed-legacy
 gcheck gov-codeowners    pass owners
 gcheck gov-rules         pass rules
 gcheck gov-secrets       pass secrets
@@ -321,7 +328,14 @@ gcheck target-tip-ignored        LandsUnderCurrentAuthority    fresh      target
 gcheck named-tip-ignored         LandsUnderCurrentAuthority    named      target-tip-ignored
 gcheck untrusted-check           LandsUnderCurrentAuthority    check      untrusted-check
 gcheck trusted-for-any-check     LandsUnderCurrentAuthority    check      trusted-for-any-check
-gcheck first-pass-wins           LandsUnderCurrentAuthority    check      first-pass-wins
+gcheck first-pass-wins           LandsUnderCurrentAuthority    check-legacy first-pass-wins
+gcheck late-run-counts           LandsUnderCurrentAuthority    check-runs   late-run-counts
+gcheck terminal-undone           CheckRunsAdmitted             check-runs   terminal-undone
+gcheck rerun-supersedes-other-check ReceiptsMatchDecisions      check-runs   rerun-supersedes-other-check
+gcheck arrival-picks-run         LandsUnderCurrentAuthority    check-runs   arrival-picks-run
+gcheck check-any-target          LandsUnderCurrentAuthority    check-target check-any-target
+gcheck merge-oid-ignored         LandsUnderCurrentAuthority    check-merge  merge-oid-ignored
+gcheck other-producer-satisfies-pin LandsUnderCurrentAuthority  check-pin    other-producer-satisfies-pin
 gcheck codeowners-from-change    LandsUnderCurrentAuthority    owners     codeowners-from-change
 gcheck skip-unknown              LandsUnderCurrentAuthority    rules      skip-unknown
 gcheck repo-overrides-floor      LandsUnderCurrentAuthority    rules      repo-overrides-floor
@@ -354,9 +368,10 @@ gcheck pusher-of-new-only        LandsUnderCurrentAuthority    repush     pusher
 gcheck receipt-omits-evidence    ReceiptsMatchDecisions        review     receipt-omits-evidence
 gcheck receipt-omits-checks      ReceiptsMatchDecisions        check      receipt-omits-checks
 gcheck receipt-at-accept         ReceiptsMatchDecisions        fence      receipt-at-accept
-gcheck receipt-at-publish        ReceiptsMatchDecisions        check      receipt-at-publish
+gcheck receipt-at-publish        ReceiptsMatchDecisions        review     receipt-at-publish
 gcheck unfenced-accept           RefsMoveOnlyByLanding         fence      unfenced-accept
 gcheck ban-unfenced              ReservationsFenced            fence      ban-unfenced
+gcheck check-admission-unfenced  ReservationsFenced            check      check-admission-unfenced
 gcheck fence-nominal             ReservationsFenced            fence      fence-nominal
 gcheck abort-receipted           ReceiptsMatchDecisions        fence      abort-receipted
 gcheck accept-after-expiry       LandsUnderCurrentAuthority    fence      authority-at-receive
@@ -367,6 +382,11 @@ gcheck wildcard-land-revoked NeverStopsAfterWildcardLand stored
 gcheck lands-reviewed      NeverLandsReviewed review
 gcheck alias-creator-reviews NeverAliasCreatorReviews alias
 gcheck lands-checked       NeverLandsChecked  check
+gcheck lands-current-rerun NeverLandsCurrentRerun check-runs
+gcheck lands-merge-provenance NeverLandsMergeWithProvenance check-merge
+gcheck lands-with-rotating-key NeverLandsWithUnreportedProducer check-rotate
+gcheck lands-advanced-target NeverLandsAdvancedTarget check-target
+gcheck admits-both-target-bases NeverAdmitsBothTargetBases check-target
 gcheck lands-owned         NeverLandsOwned    owners
 gcheck lands-by-agent      NeverLandsByAgent  review
 gcheck lands-member-agent-no-grant NeverLandsByMemberAgentWithoutGrant authority

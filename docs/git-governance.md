@@ -157,38 +157,46 @@ ORDER BY seq;
 
 ## Check scope
 
-**A check that passed on a commit counts for that commit on any ref and any
-base in the same repository, while the pass remains the latest applicable
-result from a trusted producer.**
+**A check rule is met by the current run of its trusted producers on exactly
+the subject its context names, never by arrival order or timestamp.**
 
-A trusted check producer signs a kind:9061 evidence event whose subject
-names the community, repository, ref, head commit and base commit
-(`crates/buzz-core/src/governance/evidence.rs`). The relay verifies and stores the
-whole subject. At the land, though, it reads evidence by repository and head
-only (`git_evidence::read_in_transaction`), and a check result reaches the
-decision as name, reporter, head, result and sequence (`api/git/gate.rs`,
-`EvidenceBody::Check`). A check rule is met by the newest result from a
-producer trusted for that check name, on the change's new commit, if that
-result passed. The policy model states the same thing (`TrustedPosts` and
-`CheckPasses` in `docs/spec/GitGovernance.tla`), and so does the verified
-evaluator (`trusted_result` in `crates/buzz-git-gate/src/lib.rs`).
+A trusted producer signs a kind:9061 `check_run` (evidence version 2,
+`crates/buzz-core/src/governance/evidence.rs`, [NIP-GG](nips/NIP-GG.md)).
+Its `context` decides which subject fields the land judges. Every other field
+is signed provenance:
 
-The ref and base are carried in the signed subject but not judged.
-Consequences:
+| Context | Judged | Provenance |
+|---------|--------|------------|
+| `commit` | head | ref, base |
+| `target` | head, ref, base | |
+| `merge` | merge OID, ref, base | head |
 
-- A pass reported while the commit was on a feature branch also satisfies a
-  check rule when the same commit lands on `main`.
-- A pass computed against an old base still counts after the target moves.
-  A fresh-target rule binds approvals to the current tip, not check results.
-- There is no pending state. A missing result, or a newest result that
-  failed, blocks the change. Nothing distinguishes "still running" from
-  "never ran".
+A rule names a check and its context, and may pin one trusted `producer`.
+The producer set is the trusted document's keys for that check, cut to the
+pin when there is one. An empty set, or a pin that the trusted document
+doesn't name, is unmet. Within a set, each producer's current run is its
+highest signed run on that subject. A stored version 1 check row reads as a
+`commit` run older than any signed run, ordered by audit sequence. A run
+passed when it has a passed row and no failed one. The rule is met when some
+producer's current run passed and no producer's current run is pending or
+failed. A pinned rule ignores every other key, so another key can neither
+satisfy it nor veto it.
 
-That is sound for checks whose outcome depends only on the commit's tree
-(lint, unit tests, a secret scan of the commit). Do not rely on a check that
-depends on the target branch, its base or the merge result (integration
-against `main`, a merge-queue build) until check rules can name a target and
-base scope and the decision judges them. The vision requires that scope.
+Admission (`git_evidence::prepare`) keeps each run honest. A re-signed
+duplicate, or a late `pending` for a finished run, is a no-op that appends
+nothing. A terminal status that contradicts the recorded one is refused. A
+lower run is stored as history, and the land never reads it: per producer
+and subject, the land reads only the current run's rows
+(`git_evidence::read_in_transaction`). The policy model
+(`CheckProducers`, `CurrentCheckRows` and `CheckPasses` in
+`docs/spec/GitGovernance.tla`) and the verified evaluator (`check_met` in
+`crates/buzz-git-gate/src/lib.rs`) state the same rule.
+
+A decision credits each passed row of a passing current run whose producer
+is in a rule's set. A veto from another producer denies the rule but keeps
+that credit, as with approvals when the review count is short. New version 1
+check events are refused. A rule without a context is a `commit` rule, so
+existing documents keep their meaning.
 
 ## Receipts
 
@@ -358,9 +366,10 @@ tracer armed (tests; production uses `NoopLandTracer`). Five limits apply:
 - It compares the repository's `authority_version`. Community, membership
   and admission writes are fenced by other locks, which the trace doesn't
   record.
-- `Receipt` steps are rebuilt from the decision the land remembered
-  (`land.rs`, `Trace::receipts`), not decoded from the stored audit entry. A
-  receipt stored with the wrong content would still pass.
+- `Receipt` steps are projected from the committed audit entry's
+  `counted` field (`land.rs`, `Trace::receipts`). Check admissions are
+  traced after their commit, and a check row committed without its
+  `EvidenceAdmitted` step traces as a `git_check_admission` coverage breach.
 - The relay emits no `PointerObserved`. Only fixtures do, so replay never
   checks that the stored pointer moved only by a won land.
 - Delegation caps (trace v2) are checked from the inputs each `Decide` and
@@ -378,8 +387,13 @@ tracer armed (tests; production uses `NoopLandTracer`). Five limits apply:
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:
 
-- A trusted check counts for its commit on any ref and base
-  ([Check scope](#check-scope)). Target-sensitive checks are unsupported.
+- A `commit` check counts for its commit on any ref and base. Rules that
+  need the target or the merge result must say so
+  ([Check scope](#check-scope)).
+- Check history is not capped per check. A land reads at most the current
+  run's rows per producer and subject. Each signer has at most 256 distinct
+  evidence subjects per judged commit (the merge in `merge` context), and
+  can always update a subject it already has.
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). Reviewer checks walk the commits gained by each

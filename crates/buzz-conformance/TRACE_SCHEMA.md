@@ -162,26 +162,28 @@ Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
 
-## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 2)
+## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 3)
 
 A separate schema from the ingest seam above, replayed by
 `check_land_trace` against the row protocol of
 [`docs/spec/GitGovernanceLand.tla`](../../docs/spec/GitGovernanceLand.tla)
 and the authority rules of `CreditedRole`/`ViaGrant` in
 [`docs/spec/GitGovernance.tla`](../../docs/spec/GitGovernance.tla). One
-JSON object per line: `{"schema_version": 2, "action": {...}}`.
+JSON object per line: `{"schema_version": 3, "action": {...}}`.
 
 | Action | Emitted by | Carries |
 |---|---|---|
-| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, checks, **`authority`**, **`command`** |
+| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, `counted_checks`, `checks`, **`authority`**, **`command`** |
 | `land` | `Trace::land` | refs, `cas_version`, `swapped_at`, won/lost |
 | `receipt` | `Trace::receipts`, after commit | verdict, evidence, checks |
+| `evidence_admitted` | the check append path, after commit | statement, `repo_version` |
 | `read` | `reads::decide` / `decide_in` | repo, actor, door (`fetch`/`state`), `read_version` (`null` = no row held), **`authority`**, outcome (`shown`/`refused`/`moved`) |
 | `cap_set` | the lap or test that wrote a floor or labels document, after commit | repo, the ceiling now in force |
 | `pointer_observed` | fixtures only | the stored refs |
 | `impl_bug` | `LandGuard` drop with no step | seam name |
 
-v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`. Every field
+v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`; v3 (PR 5)
+adds `evidence_admitted` and the check inputs below. Every field
 is required on the wire, including the nullable ones: an emitter that
 forgets one fails to parse rather than reading as a default.
 
@@ -247,3 +249,58 @@ Fixtures: `tests/fixtures/git_land_*.jsonl`, built in
 (`BUZZ_CONFORMANCE_UPDATE=1` to regenerate). PR 3 adds
 `git_land_cap_lowered.jsonl` (good) and `git_land_bad_{stale_cap,
 over_cap_allow,member_capped_delete}.jsonl`.
+
+### Check evidence (v3)
+
+Version 3 adds check admissions and check inputs on `decide`.
+
+- `evidence_admitted { statement, repo_version }` records a committed check
+  append. The version comes from the admission transaction's exclusive repo
+  fence. An event-id replay, a re-signed duplicate of a run's status, a
+  pending statement after a terminal, or a refusal creates no append.
+  Arm the admission guard on the check append path so a committed append
+  without an action produces `impl_bug`. A scenario expecting an append
+  also requires `evidence_admitted` when it calls the checker.
+- `statement` carries the audit sequence `seq`, producer label, check name,
+  signed subject, run, and status. The subject carries community, repository,
+  destination ref, head, base, context, and `merge_oid`. The latter is
+  required on the wire and is null outside merge context. A run encodes as
+  `{"type":"signed","run":17}` or `{"type":"legacy"}`. Signed runs range from
+  1 to 2^53−1. Status is pending, passed, or failed. Legacy rows are
+  available to snapshot reads and cannot be newly admitted.
+- `decide.checks` is required. Its `state` is `read` or `unavailable`.
+  The read variant carries the community, observed base, effective
+  `requirements`, and `statements` read under the decision fence. Each
+  requirement carries its check name, context, and required `producers`
+  array. The array may be empty. Preserve the pending and terminal rows of
+  each producer's current run. The surrounding decision has the repo, ref,
+  proposed published tip, and `read_version`. Unavailable is valid only
+  for a denial with empty credits. Evaluation with zero required checks
+  still records `read`.
+- `decide.counted_checks` identifies the results counted by audit sequence.
+  `receipt.checks` identifies what the durable receipt stored. Read each from
+  its own result. Copying either set from the other hides a receipt mismatch.
+
+A commit check binds the proposed tip. A target check also binds the
+destination ref and observed base. A merge check binds the destination
+ref, observed base, and proposed tip as the merge OID. The signed head
+is provenance in merge context. The highest signed run for each producer
+and bound subject takes precedence over older signed and legacy runs.
+For legacy history, the greatest audit sequence takes precedence.
+
+A check is met when at least one authorized producer's current run
+passed and every authorized producer whose run is present passed. A
+trusted producer with no recorded run does not block a pass. A policy
+pin narrows the authorized set before it reaches replay. A requirement
+with an empty set is unmet. Replay compares the computed credits with
+the recorded set and rejects an allow with any unmet requirement.
+
+Admission and decision actions may emit out of order. Replay compares
+`repo_version` with `read_version` for the same repo and community. A
+matching admission visible at that version must appear in the decision
+snapshot, unless the snapshot carries a higher run for that producer
+and bound subject. An admission after that version cannot appear.
+When two actions describe the same audit identity, they must carry the
+same statement. Missing current rows, future rows, and identity changes
+are state mismatches. Conflicting terminals, extra rows from idempotent
+submissions, and incorrect credits are illegal transitions.
