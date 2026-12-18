@@ -105,7 +105,7 @@ impl SlackUser {
 }
 
 /// Single Slack message object from a standard export day JSON file.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SlackMessage {
     /// Event type (usually `"message"`).
     #[serde(rename = "type", default)]
@@ -134,12 +134,32 @@ pub struct SlackMessage {
     /// Raw Slack `mrkdwn` message body.
     #[serde(default)]
     pub text: String,
+    /// Legacy Slack message attachments (commonly used by bots, alerts, and link unfurls).
+    #[serde(default)]
+    pub attachments: Vec<SlackAttachment>,
     /// File attachments metadata.
     #[serde(default)]
     pub files: Vec<SlackFile>,
     /// Emoji reactions recorded on the message.
     #[serde(default)]
     pub reactions: Vec<SlackReaction>,
+}
+
+/// Legacy Slack message attachment carrying structured or fallback text.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SlackAttachment {
+    /// Optional text shown above the attachment block.
+    #[serde(default)]
+    pub pretext: Option<String>,
+    /// Optional attachment title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional attachment body text (Slack `mrkdwn`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Plain-text summary fallback when structured fields are absent.
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 /// Slack file attachment entry in a message.
@@ -475,6 +495,81 @@ fn resolve_author(
     }
 }
 
+/// Combine top-level `text` and any textual Slack `attachments[]` (`pretext`,
+/// `title`, `text`, or `fallback` when structured fields are absent) through
+/// `convert_mrkdwn_bounded`, enforcing `max_chars` across the combined body.
+fn render_slack_message_content(
+    msg: &SlackMessage,
+    user_names: &HashMap<String, String>,
+    channel_names: &HashMap<String, String>,
+    max_chars: usize,
+) -> Result<String, usize> {
+    let mut out = convert_mrkdwn_bounded(&msg.text, user_names, channel_names, max_chars)?;
+    let mut used_chars = out.chars().count();
+
+    let mut append_piece = |sep: &str, raw: &str| -> Result<(), usize> {
+        let sep_chars = if out.trim().is_empty() {
+            0
+        } else {
+            sep.chars().count()
+        };
+        if used_chars.saturating_add(sep_chars) > max_chars {
+            return Err(used_chars.saturating_add(sep_chars));
+        }
+        let remaining = max_chars - used_chars - sep_chars;
+        let converted = convert_mrkdwn_bounded(raw, user_names, channel_names, remaining).map_err(
+            |piece_chars| {
+                used_chars
+                    .saturating_add(sep_chars)
+                    .saturating_add(piece_chars)
+            },
+        )?;
+        let trimmed = converted.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if out.trim().is_empty() {
+            out.clear();
+            used_chars = 0;
+        } else {
+            out.push_str(sep);
+            used_chars = used_chars.saturating_add(sep_chars);
+        }
+        out.push_str(trimmed);
+        used_chars = used_chars.saturating_add(trimmed.chars().count());
+        Ok(())
+    };
+
+    for att in &msg.attachments {
+        let structured: Vec<&str> = [
+            att.pretext.as_deref(),
+            att.title.as_deref(),
+            att.text.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+        if !structured.is_empty() {
+            for (idx, part) in structured.into_iter().enumerate() {
+                let sep = if idx == 0 { "\n\n" } else { "\n" };
+                append_piece(sep, part)?;
+            }
+        } else if let Some(fallback) = att
+            .fallback
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            append_piece("\n\n", fallback)?;
+        }
+    }
+
+    Ok(out)
+}
+
 /// Convert raw Slack export messages into chronologically ordered canonical
 /// [`ImportMessage`]s ready to batch-stream to `/buzz/v1/imports/jobs/{id}/batches`.
 ///
@@ -521,8 +616,8 @@ pub fn convert_slack_messages(
     // the exact retained message set (including file-only roots dropped under
     // MissingMediaPolicy::Omit).
     for (secs, ms, msg) in parsed {
-        let content = convert_mrkdwn_bounded(
-            &msg.text,
+        let content = render_slack_message_content(
+            &msg,
             user_names,
             channel_names,
             crate::wire::MAX_CONTENT_CHARS,
@@ -747,6 +842,7 @@ mod tests {
                 text: "Broadcast reply".into(),
                 files: vec![],
                 reactions: vec![],
+                ..Default::default()
             },
             SlackMessage {
                 msg_type: "message".into(),
@@ -763,6 +859,7 @@ mod tests {
                     name: "rocket".into(),
                     count: 2,
                 }],
+                ..Default::default()
             },
             // Orphan reply whose parent is outside export window
             SlackMessage {
@@ -777,6 +874,7 @@ mod tests {
                 text: "Orphan reply".into(),
                 files: vec![],
                 reactions: vec![],
+                ..Default::default()
             },
             // Noise subtype ignored
             SlackMessage {
@@ -791,6 +889,7 @@ mod tests {
                 text: "joined".into(),
                 files: vec![],
                 reactions: vec![],
+                ..Default::default()
             },
             // After cutoff -> excluded
             SlackMessage {
@@ -805,6 +904,7 @@ mod tests {
                 text: "Too new".into(),
                 files: vec![],
                 reactions: vec![],
+                ..Default::default()
             },
         ];
 
@@ -853,6 +953,7 @@ mod tests {
                 uploaded_sha256: None,
             }],
             reactions: vec![],
+            ..Default::default()
         };
 
         let placeholder = convert_slack_messages(
@@ -916,6 +1017,7 @@ mod tests {
                 uploaded_sha256: None,
             }],
             reactions: vec![],
+            ..Default::default()
         };
         let reply = SlackMessage {
             msg_type: "message".into(),
@@ -929,6 +1031,7 @@ mod tests {
             text: "Nice photo!".into(),
             files: vec![],
             reactions: vec![],
+            ..Default::default()
         };
 
         let out = convert_slack_messages(
@@ -970,6 +1073,7 @@ mod tests {
             text: "<@U1>".repeat(1000),
             files: vec![],
             reactions: vec![],
+            ..Default::default()
         };
         let err = convert_slack_messages(
             vec![huge_msg],
@@ -994,6 +1098,7 @@ mod tests {
             text: "é".repeat(40_000), // 40k chars, 80k UTF-8 bytes
             files: vec![],
             reactions: vec![],
+            ..Default::default()
         };
         let ok = convert_slack_messages(
             vec![multibyte_msg],
@@ -1003,5 +1108,101 @@ mod tests {
         )
         .expect("40k multibyte chars is within MAX_CONTENT_CHARS");
         assert_eq!(ok[0].content.chars().count(), 40_000);
+    }
+
+    #[test]
+    fn preserves_text_from_slack_attachments_when_top_level_text_is_empty() {
+        let mut users = HashMap::new();
+        users.insert("U1".to_string(), "Alice".to_string());
+
+        let msgs = vec![
+            // Structured attachment on a bot message with empty top-level `text`
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: Some("bot_message".into()),
+                ts: "1700000100.000000".into(),
+                bot_id: Some("B1".into()),
+                username: Some("CI Bot".into()),
+                text: String::new(),
+                attachments: vec![SlackAttachment {
+                    pretext: Some("Deploy alert for <@U1>".into()),
+                    title: Some("Build #42".into()),
+                    text: Some("Failed in <#G1|secret-ops>".into()),
+                    fallback: Some("Duplicate fallback that should not be repeated".into()),
+                }],
+                ..Default::default()
+            },
+            // Fallback-only attachment with empty top-level `text`
+            SlackMessage {
+                msg_type: "message".into(),
+                subtype: Some("bot_message".into()),
+                ts: "1700000101.000000".into(),
+                bot_id: Some("B1".into()),
+                text: String::new(),
+                attachments: vec![SlackAttachment {
+                    fallback: Some("PagerDuty incident triggered &amp; assigned".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Top-level text plus attachment text
+            SlackMessage {
+                msg_type: "message".into(),
+                ts: "1700000102.000000".into(),
+                user: Some("U1".into()),
+                text: "Heads up:".into(),
+                attachments: vec![SlackAttachment {
+                    text: Some("Release 1.2 is live".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Empty top-level text and empty attachment fields -> still skipped
+            SlackMessage {
+                msg_type: "message".into(),
+                ts: "1700000103.000000".into(),
+                bot_id: Some("B1".into()),
+                text: "   ".into(),
+                attachments: vec![SlackAttachment::default()],
+                ..Default::default()
+            },
+        ];
+
+        let out = convert_slack_messages(
+            msgs,
+            &users,
+            &HashMap::new(),
+            &SlackConvertOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out[0].content,
+            "Deploy alert for @Alice\nBuild #42\nFailed in #channel"
+        );
+        assert!(!out[0].content.contains("secret-ops"));
+        assert!(!out[0].content.contains("Duplicate fallback"));
+        assert_eq!(out[1].content, "PagerDuty incident triggered & assigned");
+        assert_eq!(out[2].content, "Heads up:\n\nRelease 1.2 is live");
+
+        // Oversized attachment text must still enforce MAX_CONTENT_CHARS.
+        let huge_att = SlackMessage {
+            msg_type: "message".into(),
+            ts: "1700000104.000000".into(),
+            bot_id: Some("B1".into()),
+            attachments: vec![SlackAttachment {
+                text: Some("x".repeat(crate::wire::MAX_CONTENT_CHARS + 1)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = convert_slack_messages(
+            vec![huge_att],
+            &users,
+            &HashMap::new(),
+            &SlackConvertOptions::default(),
+        )
+        .expect_err("oversized attachment text must fail closed");
+        assert!(matches!(err, SlackConvertError::MessageTooLarge { .. }));
     }
 }
