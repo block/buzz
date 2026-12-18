@@ -1745,47 +1745,6 @@ pub async fn membership_pairs(
         .collect()
 }
 
-/// [`count_members_among`]'s statement: `$1` community, `$2` channels,
-/// `$3` excluded pubkeys, `$4` cap. Public so a test can pin its plan.
-pub const COUNT_MEMBERS_AMONG_SQL: &str = "SELECT count(*) FROM (SELECT DISTINCT m.pubkey FROM channels c \
-         CROSS JOIN LATERAL (SELECT cm.pubkey FROM channel_members cm \
-           WHERE cm.community_id = c.community_id AND cm.channel_id = c.id AND cm.removed_at IS NULL \
-             AND cm.role::text <> 'writer' AND NOT (cm.pubkey = ANY($3)) \
-           ORDER BY cm.pubkey LIMIT $4) m \
-         WHERE c.community_id = $1 AND c.id = ANY($2) AND c.deleted_at IS NULL \
-         LIMIT $4) counted";
-
-/// How many distinct active members the given channels have besides
-/// `excluded`, by the membership rule of [`membership_pairs`] (writers and
-/// deleted channels left out), counting no further than `cap`. Each channel
-/// is read in key order and stops after `cap` members, so the writer reads
-/// at most `cap` rows per channel however large it is; the count is exact
-/// below `cap`, since then no channel reached it.
-pub async fn count_members_among(
-    pool: &PgPool,
-    community_id: CommunityId,
-    channel_ids: &[Uuid],
-    excluded: &[Vec<u8>],
-    cap: i64,
-) -> Result<i64> {
-    if channel_ids.is_empty() || cap <= 0 {
-        return Ok(0);
-    }
-    let mut connection = crate::observability::acquire_writer(
-        pool,
-        crate::observability::WriterOperation::Authorization,
-    )
-    .await?;
-    let count: i64 = sqlx::query_scalar(COUNT_MEMBERS_AMONG_SQL)
-        .bind(community_id.as_uuid())
-        .bind(channel_ids)
-        .bind(excluded)
-        .bind(cap)
-        .fetch_one(&mut *connection)
-        .await?;
-    Ok(count)
-}
-
 /// Returns all active members of the given channel, ordered by `joined_at`.
 ///
 /// The roster is returned in full and is never truncated: callers use it to
@@ -2257,6 +2216,105 @@ pub async fn listed_channels_among(
         .await?)
 }
 
+/// The rule for a group a `g` tag may mention, over `channels c`: a group
+/// with `mentionable` on that is neither archived nor deleted. Every read of
+/// mentionable groups below joins it, so eligibility and membership are read
+/// in one statement.
+macro_rules! mentionable_group {
+    () => {
+        "c.channel_type = 'group' AND c.mentionable \
+         AND c.archived_at IS NULL AND c.deleted_at IS NULL"
+    };
+}
+
+const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
+    "SELECT c.id FROM channels c WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
+    mentionable_group!()
+);
+
+/// The most members [`mentionable_group_members_capped`] reads per group.
+/// One more than any group lease's limit allows plus the sender, so reading
+/// this many proves the group overflows that limit.
+pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
+
+/// [`mentionable_group_members_capped`]'s statement: `$1` community, `$2`
+/// groups, `$3` per-group cap. Public so a test can pin its plan.
+pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
+    "SELECT c.id AS channel_id, m.pubkey FROM channels c \
+     CROSS JOIN LATERAL (SELECT cm.pubkey FROM channel_members cm \
+       WHERE cm.community_id = c.community_id AND cm.channel_id = c.id \
+         AND cm.removed_at IS NULL AND cm.role::text <> 'writer' \
+       ORDER BY cm.pubkey LIMIT $3) m \
+     WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
+    mentionable_group!()
+);
+
+const IN_MENTIONABLE_GROUP_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM channels c JOIN channel_members cm \
+       ON cm.community_id = c.community_id AND cm.channel_id = c.id \
+     WHERE c.community_id = $1 AND c.id = ANY($2) AND cm.pubkey = $3 \
+       AND cm.removed_at IS NULL AND cm.role::text <> 'writer' AND ",
+    mentionable_group!(),
+    ")"
+);
+
+/// Up to `per_group` active members (writers excluded) of each group in
+/// `channel_ids` that may be mentioned now, read with that eligibility in
+/// one statement. Each group is read in key order and stops at the cap, so
+/// a group of any size costs at most `per_group` rows; a group that returns
+/// `per_group` members may have more. A group that may not be mentioned
+/// returns none. It does not read the relay's switch; the caller does.
+pub async fn mentionable_group_members_capped(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    per_group: i64,
+) -> Result<Vec<(Uuid, Vec<u8>)>> {
+    if channel_ids.is_empty() || per_group <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let rows = sqlx::query(MENTIONABLE_GROUP_MEMBERS_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .bind(per_group)
+        .fetch_all(&mut *connection)
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
+        .collect()
+}
+
+/// Whether `pubkey` is an active member (not a writer) of a group in
+/// `channel_ids` that may be mentioned now, read with that eligibility in
+/// one statement: "is this person in these groups" for a group mention. It
+/// does not read the relay's switch; the caller does.
+pub async fn in_mentionable_group(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    pubkey: &[u8],
+) -> Result<bool> {
+    if channel_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar(IN_MENTIONABLE_GROUP_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .bind(pubkey)
+        .fetch_one(&mut *connection)
+        .await?)
+}
+
 /// The channels in `channel_ids` that a message may mention with a `g` tag:
 /// groups with `mentionable` on that are neither archived nor deleted. It
 /// does not read the relay's `mentionable_groups` switch; the caller does.
@@ -2273,15 +2331,11 @@ pub async fn mentionable_groups_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    Ok(sqlx::query_scalar(
-        "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) \
-         AND channel_type = 'group' AND mentionable \
-         AND archived_at IS NULL AND deleted_at IS NULL",
-    )
-    .bind(community_id.as_uuid())
-    .bind(channel_ids)
-    .fetch_all(&mut *connection)
-    .await?)
+    Ok(sqlx::query_scalar(MENTIONABLE_GROUPS_AMONG_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .fetch_all(&mut *connection)
+        .await?)
 }
 
 /// A large channel whose canonical active-member count may need its legacy
@@ -3172,21 +3226,6 @@ impl Db {
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
     }
 
-    /// How many distinct active members the channels have besides
-    /// `excluded`, counting no further than `cap`.
-    ///
-    /// Scope: [`Scope::Channels`].
-    #[datastore_span(name = "count_members_among", system = "postgresql")]
-    pub async fn count_members_among(
-        &self,
-        scope: Scope,
-        excluded: &[Vec<u8>],
-        cap: i64,
-    ) -> Result<i64> {
-        let (community_id, channel_ids) = scope.channels_key()?;
-        count_members_among(&self.pool, community_id, channel_ids, excluded, cap).await
-    }
-
     /// Returns all active members of a channel.
     ///
     /// Scope: [`Scope::Channel`].
@@ -3352,6 +3391,30 @@ impl Db {
     pub async fn mentionable_groups_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         mentionable_groups_among(&self.pool, community_id, channel_ids).await
+    }
+
+    /// Up to `per_group` members of each mentionable group, read with its
+    /// eligibility. See [`mentionable_group_members_capped`].
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "mentionable_group_members_capped", system = "postgresql")]
+    pub async fn mentionable_group_members_capped(
+        &self,
+        scope: Scope,
+        per_group: i64,
+    ) -> Result<Vec<(Uuid, Vec<u8>)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        mentionable_group_members_capped(&self.pool, community_id, channel_ids, per_group).await
+    }
+
+    /// Whether `pubkey` is in one of the mentionable groups, read with their
+    /// eligibility. See [`in_mentionable_group`].
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "in_mentionable_group", system = "postgresql")]
+    pub async fn in_mentionable_group(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        in_mentionable_group(&self.pool, community_id, channel_ids, pubkey).await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.

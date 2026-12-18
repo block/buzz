@@ -138,6 +138,9 @@ pub struct ClaimedWake {
     pub lease_generation: i64,
     /// Opaque endpoint capability for the stateless gateway.
     pub endpoint_grant: String,
+    /// Whether the lease generation the wake was queued for opted into group
+    /// mentions (`buzz-push-groups`), read from that exact lease row.
+    pub lease_groups: bool,
     /// Wake class sent to the gateway.
     pub class: String,
     /// Delivery deadline, in Unix seconds.
@@ -1181,7 +1184,8 @@ pub async fn claim_due_wakes(
           AND l.endpoint_hash = o.endpoint_hash
         RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
-                  l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
+                  l.endpoint_grant, l.subscriptions @> '[{"groups": true}]'::jsonb AS lease_groups,
+                  o.class, o.expires_at, o.created_at AS queued_at,
                   o.attempts
         "#,
     )
@@ -1214,7 +1218,8 @@ pub async fn revalidate_wake_for_send(
         r#"
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
-               l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
+               l.endpoint_grant, l.subscriptions @> '[{"groups": true}]'::jsonb AS lease_groups,
+                  o.class, o.expires_at, o.created_at AS queued_at,
                o.attempts
         FROM push_wake_outbox o
         JOIN push_leases l
@@ -1454,6 +1459,7 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         installation_id: row.try_get("installation_id")?,
         lease_generation: row.try_get("lease_generation")?,
         endpoint_grant: row.try_get("endpoint_grant")?,
+        lease_groups: row.try_get("lease_groups")?,
         class: row.try_get("class")?,
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
