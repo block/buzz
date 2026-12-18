@@ -250,21 +250,21 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
             .bind(created_at_or_before)
             .fetch_all(tx.conn())
             .await?;
-            let (count, mentions) = split_retired(superseded);
+            let (superseded, mentions) = split_retired(superseded);
             crate::user_mentions::stage_removed(
                 tx,
                 &crate::user_mentions::removed_from_rows(mentions),
             )
             .await?;
-            count
+            superseded.len() as u64
         }
     };
 
     Ok(purged > 0 || soft_deleted > 0)
 }
 
-// scope-lint: manual: DELETE events and event_mentions both bind community_id = $1
-/// Purge live retention-free rows matching `$target`, plus their mention rows,
+// scope-lint: manual: both deletes bind community_id = $1
+/// Purge live retention-free rows matching `$target` and their derived rows,
 /// and return the number of events removed.
 macro_rules! purge_retention_free_sql {
     ($target:literal) => {
@@ -275,8 +275,7 @@ macro_rules! purge_retention_free_sql {
             $target,
             " AND deleted_at IS NULL AND ",
             retention_free_event_predicate!(),
-            " RETURNING id, created_at, channel_id \
-             ), purged_mentions AS ( \
+            " RETURNING id, created_at, channel_id), purged_mentions AS ( \
                  DELETE FROM event_mentions mention USING purged \
                  WHERE mention.community_id = $1 AND mention.event_id = purged.id \
                  RETURNING mention.event_id, mention.pubkey_hex \
@@ -310,17 +309,22 @@ const PURGE_KNOWN_EVENT_SQL: &str = purge_retention_free_sql!("id = $2 AND creat
 /// it, if any: `(id, created_at, channel_id, recipient)`.
 type RetiredRow = (Vec<u8>, DateTime<Utc>, Option<Uuid>, Option<String>);
 
-/// How many events `rows` retired, and the mention rows that went with them.
-fn split_retired(rows: Vec<RetiredRow>) -> (u64, Vec<crate::user_mentions::MentionRow>) {
+/// Exact event keys and the mention rows returned by the retirement statement.
+fn split_retired(
+    rows: Vec<RetiredRow>,
+) -> (
+    Vec<crate::store::event_follow_up::MediaEventKey>,
+    Vec<crate::user_mentions::MentionRow>,
+) {
     let mut events = std::collections::BTreeSet::new();
     let mut mentions = Vec::new();
     for (id, created_at, channel_id, recipient) in rows {
-        events.insert(id.clone());
+        events.insert((created_at, id.clone()));
         if let Some(recipient) = recipient {
             mentions.push((id, created_at, channel_id, recipient));
         }
     }
-    (events.len() as u64, mentions)
+    (events.into_iter().collect(), mentions)
 }
 
 /// Which live rows a deletion targets.
@@ -352,7 +356,7 @@ async fn purge_retention_free_events(
             event_id,
             created_at,
         } => {
-            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
+            // scope-lint: manual: purge_retention_free_sql! scopes both deletes to community_id = $1
             sqlx::query_as(PURGE_KNOWN_EVENT_SQL)
                 .persistent(false)
                 .bind(community_id.as_uuid())
@@ -367,7 +371,7 @@ async fn purge_retention_free_events(
             d_tag,
             created_at_or_before,
         } => {
-            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
+            // scope-lint: manual: purge_retention_free_sql! scopes both deletes to community_id = $1
             sqlx::query_as(purge_retention_free_sql!(
                 "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
             ))
@@ -380,7 +384,9 @@ async fn purge_retention_free_events(
             .await?
         }
     };
-    let (count, mentions) = split_retired(purged);
+    let (keys, mentions) = split_retired(purged);
+    let count = keys.len() as u64;
+    crate::store::event_follow_up::delete_media_references(tx, keys).await?;
     crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(mentions))
         .await?;
     Ok(count)

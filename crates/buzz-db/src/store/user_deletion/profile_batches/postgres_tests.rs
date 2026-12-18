@@ -157,6 +157,49 @@ async fn export(pool: &PgPool) -> BTreeMap<String, Value> {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn profile_erasure_removes_only_the_selected_events_media_references() {
+    crate::set_media_reference_writer_enabled(true);
+    use crate::{test_support::media_reference_count, Db, Scope};
+    use buzz_core::CommunityId;
+
+    let f = Fixture::new().await;
+    let target = CommunityId::from_uuid(f.community);
+    let elsewhere = CommunityId::from_uuid(f.elsewhere);
+    let db = Db::from_pool(f.pool.clone());
+    let picture = json!({"picture": format!("/media/{}.jpg", "a".repeat(64))}).to_string();
+    let profile = EventBuilder::new(Kind::Metadata, &picture)
+        .sign_with_keys(&f.human)
+        .unwrap();
+    let other = EventBuilder::new(Kind::Metadata, &picture)
+        .sign_with_keys(&f.other)
+        .unwrap();
+    for (community, event) in [(target, &profile), (elsewhere, &profile), (target, &other)] {
+        assert!(
+            db.insert_event(Scope::Home(community), event)
+                .await
+                .unwrap()
+                .1
+        );
+        assert_eq!(media_reference_count(&f.pool, community, event).await, 1);
+    }
+    crate::set_media_reference_writer_enabled(false);
+    let opts = f.options(2);
+    f.store
+        .run_profile_batches(&opts, false, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(media_reference_count(&f.pool, target, &profile).await, 1);
+    f.store
+        .run_profile_batches(&opts, true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(media_reference_count(&f.pool, target, &profile).await, 0);
+    assert_eq!(media_reference_count(&f.pool, elsewhere, &profile).await, 1);
+    assert_eq!(media_reference_count(&f.pool, target, &other).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn preview_delete_retry_preserve_other_identities_and_communities() {
     let f = Fixture::new().await;
     f.profiles().await;

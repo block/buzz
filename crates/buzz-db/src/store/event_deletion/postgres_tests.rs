@@ -164,6 +164,7 @@ async fn known_targets_across_months_are_exact_and_tenant_scoped() {
 }
 
 async fn retention_free_contract() {
+    crate::set_media_reference_writer_enabled(true);
     let (db, community, channel) = fixture().await;
     let (other, other_channel) = tenant(&db.pool).await;
     let slot = format!("read-state:{}", "b".repeat(32));
@@ -184,6 +185,7 @@ async fn retention_free_contract() {
                 Tag::parse(["d", d]).expect("d"),
                 Tag::parse(extra).expect("classification"),
                 Tag::parse(["p", &"c".repeat(64)]).expect("mention"),
+                Tag::parse(["imeta", &format!("url /media/{}.jpg", "a".repeat(64))]).unwrap(),
             ];
             let ev = event(kind, secs, tags);
             for (tenant, ch) in [(community, channel), (other, other_channel)] {
@@ -191,6 +193,10 @@ async fn retention_free_contract() {
                 // storing it is the whole replacement.
                 seed(&db, tenant, &ev, ch).await;
                 assert_eq!(counts(&db, tenant, ev.id.as_bytes()).await, (1, 1, 1));
+                assert_eq!(
+                    crate::test_support::media_reference_count(&db.pool, tenant, &ev).await,
+                    1
+                );
             }
             let deletion = event(5, JAN - 1, vec![]);
             let wrong = DeletionTarget {
@@ -211,8 +217,8 @@ async fn retention_free_contract() {
                 [false]
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
-            // A later forbidden target must roll back both the physical purge
-            // and its mention cleanup, including the migration NIP-RS guard.
+            // A later forbidden target must roll back the physical purge and
+            // its derived cleanup, including the migration NIP-RS guard.
             assert!(db
                 .insert_deletion_event(
                     Scope::Home(community),
@@ -224,6 +230,10 @@ async fn retention_free_contract() {
                 .await
                 .is_err());
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
+            assert_eq!(
+                crate::test_support::media_reference_count(&db.pool, community, &ev).await,
+                1
+            );
             assert_eq!(
                 db.insert_deletion_event(
                     Scope::Home(community),
@@ -239,6 +249,14 @@ async fn retention_free_contract() {
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (0, 0, 0));
             assert_eq!(counts(&db, other, ev.id.as_bytes()).await, (1, 1, 1));
+            assert_eq!(
+                crate::test_support::media_reference_count(&db.pool, community, &ev).await,
+                0
+            );
+            assert_eq!(
+                crate::test_support::media_reference_count(&db.pool, other, &ev).await,
+                1
+            );
             assert_eq!(
                 db.insert_deletion_event(
                     Scope::Home(community),
@@ -631,4 +649,81 @@ async fn known_canvas_target_uses_canonical_replacement_lock() {
         .expect("delete");
     assert_eq!(result.2, [true]);
     assert_eq!(counts(&db, community, &id).await.1, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn retention_free_eraser_observes_references_committed_while_source_delete_waits() {
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    let db = Db::from_pool(pool.clone());
+    let (community, channel) = tenant(&pool).await;
+    let hash = "a".repeat(64);
+    let ev = event(
+        30078,
+        JAN,
+        vec![
+            Tag::parse(["d", &format!("read-state:{}", "b".repeat(32))]).unwrap(),
+            Tag::parse(["t", "read-state"]).unwrap(),
+            Tag::parse(["imeta", &format!("url /media/{hash}.jpg")]).unwrap(),
+        ],
+    );
+    seed(&db, community, &ev, channel).await;
+    assert_eq!(
+        crate::test_support::media_reference_count(&pool, community, &ev).await,
+        0
+    );
+    let mut batch = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *batch)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT id FROM events WHERE community_id=$1 AND created_at=$2 AND id=$3 FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(timestamp(&ev))
+    .bind(ev.id.as_bytes().as_slice())
+    .fetch_one(&mut *batch)
+    .await
+    .unwrap();
+    let eraser = tokio::spawn({
+        let db = db.clone();
+        let ev = ev.clone();
+        async move {
+            let deletion = event(5, JAN - 1, vec![]);
+            db.insert_deletion_event(
+                Scope::Home(community),
+                &deletion,
+                None,
+                &[target(&ev)],
+                &Keys::generate(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+              WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%WITH purged AS%')")
+                .bind(blocker).fetch_one(&pool).await.unwrap();
+            if blocked { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("eraser should be waiting on the backfill source lock");
+    sqlx::query("INSERT INTO media_references (community_id,sha256,url_base,event_created_at,event_id,source_mask) VALUES ($1,$2,'',$3,$4,1)")
+        .bind(community.as_uuid()).bind(&hash).bind(timestamp(&ev)).bind(ev.id.as_bytes().as_slice())
+        .execute(&mut *batch).await.unwrap();
+    batch.commit().await.unwrap();
+    assert_eq!(eraser.await.unwrap().2, [true]);
+    assert_eq!(counts(&db, community, ev.id.as_bytes()).await.0, 0);
+    assert_eq!(
+        crate::test_support::media_reference_count(&pool, community, &ev).await,
+        0,
+        "cleanup must see the row committed after the parent DELETE started"
+    );
 }

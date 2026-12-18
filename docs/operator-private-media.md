@@ -47,6 +47,45 @@ before an overflow refusal. Candidates stream one at a time rather than allocati
 503; an inaccessible/missing reference returns 404. NIP-FI strict mode keeps
 its existing authorization-unavailable response contract.
 
+## Media reference index: expand and dual-write
+
+`media_references` can store derived reference keys for newly inserted events.
+This release does not read it for authorization or backfill existing events.
+The additive schema does not build an index on the `events` table.
+
+Follow the [tenant table rollout rules](database.md#checklist-adding-a-tenant-owned-community_id-table):
+
+1. First deploy the release that lists `media_references` as a pending scoped
+   table, including to any community deletion executors that can run during a
+   rollback. It accepts both schemas and purges the table when present.
+2. Apply the schema before or with this release. Roll it out with
+   `BUZZ_MEDIA_REFERENCE_WRITER_ENABLED=false` (the default). Cleanup is
+   enabled even with the writer off.
+3. Once all serving event mutators and community/user deletion executors and
+   operator commands are upgraded, and older in-flight work has drained, set
+   `BUZZ_MEDIA_REFERENCE_WRITER_ENABLED=true` and restart the relays. Check
+   that a new reference is written and that erasure removes it. To stop new
+   projection writes, set it back to `false` and restart; cleanup continues.
+
+The pending-table release preserves **community purge** on a binary rollback,
+not per-event index maintenance. Do not run older user erasure tools while the
+projection contains rows. Older event mutators can leave orphan rows; verify
+and reconcile the projection before any future indexed read cutover after a
+rollback. An older binary with auto-migration enabled may reject a newer schema;
+follow the rollback guidance in [database.md](database.md).
+
+The writer deduplicates by exact `(hash, base)` and uses one SQL statement with
+three arrays per event with references; an empty projection issues no SQL.
+Each reference needs at least 71 URL bytes (`/media/` and a 64-byte hash). The
+default 512 KiB WebSocket message limit (`BUZZ_MAX_FRAME_BYTES`) therefore
+bounds an event to at most 7,384 such URLs even before JSON and tag overhead.
+The HTTP `/events` body limit is 2 MiB (at most 29,537 at the same minimum).
+The profile parser additionally bounds content-derived candidates to four
+URLs (poster and animation in each of two profile fields). Foreign bases are
+recorded separately; do not truncate them or treat this table as an authority
+to grant access. Before rollout, measure write latency and rows per event on
+representative staging traffic, including events with many distinct bases.
+
 ## Uploads and publication
 
 After the upload pipeline verifies the supplied bytes, the relay records

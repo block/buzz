@@ -147,6 +147,15 @@ encoding near 1 s (about 2 ms a frame at 128 px) and the frames held in
 memory at 32 MB; a 2 MB GIF of small frames can hold 12,000 of them. File
 size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 
+## Media reference write telemetry
+
+When `BUZZ_MEDIA_REFERENCE_WRITER_ENABLED` is on, the histogram
+`buzz_media_reference_rows_per_event` records the number of distinct projection
+keys extracted per admitted event, including zero and attempts that later roll
+back. It has no tenant, host, or hash labels. Use it with writer latency and
+storage measurements to assess the high-cardinality tail before enabling the
+writer fleet-wide. See [the rollout notes](operator-private-media.md#media-reference-index-expand-and-dual-write).
+
 ## Blossom authorization
 
 Uploads, GET and HEAD use the request’s effective [NIP-FI](nips/NIP-FI.md)

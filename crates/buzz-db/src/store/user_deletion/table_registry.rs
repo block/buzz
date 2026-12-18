@@ -149,6 +149,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Media backfill job state."),
     t("media_publications", NotUserData, &[],
         "Marks a file hash as published in a community; it has no user column."),
+    t("media_references", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
+      "Derived media keys leave with the exact event row when erased or scrubbed."),
     t("media_uploaders", Handled, &[PurgeMedia],
         "Delete the user's uploader rows once shared or stored files are handled."),
     t("moderation_actions", Keep, &[],

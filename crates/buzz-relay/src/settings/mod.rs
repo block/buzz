@@ -537,6 +537,12 @@ pub static MEDIA_READ_MODE: Startup<crate::api::media_access::MediaReadMode> = s
     }),
     "Media read authorization mode.",
 );
+pub static MEDIA_REFERENCE_WRITER_ENABLED: Startup<bool> = startup(
+    "BUZZ_MEDIA_REFERENCE_WRITER_ENABLED",
+    ACCESS,
+    strict_bool!("BUZZ_MEDIA_REFERENCE_WRITER_ENABLED", false),
+    "Write structured media references for newly admitted events.",
+);
 pub static GROUPS_ENABLED: Startup<bool> = startup(
     "BUZZ_GROUPS_ENABLED",
     ACCESS,
@@ -1819,6 +1825,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &WORKFLOW_ALLOW_HTTP_WEBHOOKS,
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
+    &MEDIA_REFERENCE_WRITER_ENABLED,
     &GROUPS_ENABLED,
     &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,
@@ -2008,6 +2015,7 @@ mod tests {
             "BUZZ_ALLOW_NIP_OA_AUTH",
             "BUZZ_AGE_ATTESTATION_REQUIRED",
             "BUZZ_MEDIA_READ_MODE",
+            "BUZZ_MEDIA_REFERENCE_WRITER_ENABLED",
             "RELAY_OPERATOR_PUBKEYS",
             "BUZZ_ADMIN_TOKEN",
             "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS",

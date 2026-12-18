@@ -43,15 +43,23 @@
 /// replacement and does not go through this.
 macro_rules! superseded_with_mentions_sql {
     ($retire:expr) => {
+        superseded_with_mentions_sql!(@rows $retire, "")
+    };
+    (hard, $retire:expr) => {
+        // Return each removed event key even if there were no mentions.
+        superseded_with_mentions_sql!(@rows $retire, " UNION ALL SELECT id, created_at, NULL::uuid, NULL::text FROM superseded")
+    };
+    (@rows $retire:expr, $extra:literal) => {
         concat!(
             "WITH superseded AS (",
             $retire,
-            " RETURNING id, channel_id), \
-             gone AS (DELETE FROM event_mentions mention USING superseded \
+            " RETURNING id, created_at, channel_id), ",
+            "gone AS (DELETE FROM event_mentions mention USING superseded \
              WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
              RETURNING mention.event_id, mention.event_created_at, mention.channel_id, \
              mention.pubkey_hex) \
-             SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone"
+             SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone",
+            $extra
         )
     };
 }
@@ -60,6 +68,8 @@ extern crate self as buzz_db;
 
 mod runtime;
 mod store;
+
+pub use store::event_follow_up::set_media_reference_writer_enabled;
 
 /// Concurrency caps whose limit can change at runtime.
 pub mod concurrency_gate;

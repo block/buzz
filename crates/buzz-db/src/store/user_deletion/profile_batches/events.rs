@@ -428,8 +428,7 @@ pub(super) async fn replace_snapshot(
         ));
     }
     // A shared event writer preserves the normal insert hooks and replica rules.
-    let removed=sqlx::query("DELETE FROM events e WHERE community_id=$1 AND id=($2->>'id')::bytea AND created_at=($2->>'created_at')::timestamptz AND encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex')=$3")
-        .bind(scope.community).bind(&op.key).bind(&op.fingerprint).execute(tx.conn()).await?.rows_affected();
+    let removed = delete_profile_event(tx, scope, op).await?;
     if removed != 1 {
         return Ok(removed);
     }
@@ -438,6 +437,28 @@ pub(super) async fn replace_snapshot(
         return Err(invalid("archive replacement already exists; re-preview"));
     }
     Ok(removed)
+}
+
+pub(super) async fn delete_profile_event(
+    tx: &mut crate::CommunityTx,
+    scope: &Scope,
+    op: &rows::Operation,
+) -> Result<u64> {
+    let removed = sqlx::query_as(
+        "DELETE FROM events e WHERE e.community_id=$1 AND e.id=($2->>'id')::bytea
+         AND e.created_at=($2->>'created_at')::timestamptz
+         AND encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex')=$3
+         AND e.kind=ANY($4) RETURNING e.created_at, e.id",
+    )
+    .bind(scope.community)
+    .bind(&op.key)
+    .bind(&op.fingerprint)
+    .bind(super::super::event_kinds::PROFILE)
+    .fetch_all(tx.conn())
+    .await?;
+    let count = removed.len() as u64;
+    crate::store::event_follow_up::delete_media_references(tx, removed).await?;
+    Ok(count)
 }
 
 #[cfg(test)]

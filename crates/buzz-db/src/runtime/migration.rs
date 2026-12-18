@@ -1576,6 +1576,7 @@ mod postgres_tests {
             "media_uploaders",
             "audit_log",
             "media_publications",
+            "media_references",
             "relay_members",
             "relay_invites",
             "relay_admin_actions",
@@ -1633,6 +1634,11 @@ mod postgres_tests {
                  migration and schema.sql must both use a representable shape."
             );
         }
+        assert_eq!(
+            constraints(&desired, "media_references").await,
+            constraints(&migrated, "media_references").await,
+            "media reference checks and primary key must match across bootstrap paths"
+        );
         // docs/database.md Rules 1 and 2: migrations through 0104 (see
         // `crates/buzz-migration-lint`) dropped every trigger, function and
         // foreign key, and schema/ declares none.
@@ -2709,7 +2715,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,git_grants,media_references,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2771,7 +2777,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,git_grants,media_references,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

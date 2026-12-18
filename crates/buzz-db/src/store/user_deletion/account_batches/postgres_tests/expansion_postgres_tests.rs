@@ -167,6 +167,9 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
         CROSS JOIN unnest(ARRAY[3,10000,10001,10002,10003,10030,30000,30003,30315,30078,0,9,30030,30180,39002,55555]) kind CROSS JOIN generate_series(1,2) rev")
         .bind(f.options.community).bind(f.other).bind(TARGET).bind(OTHER_KEY).execute(&f.pool).await.unwrap();
     sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) SELECT community_id,$1,id,created_at,kind FROM events").bind(ACTOR).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO media_references (community_id,sha256,url_base,event_created_at,event_id,source_mask)
+        SELECT community_id,repeat('a',64),'',created_at,id,1 FROM events WHERE kind IN (10030,30180)")
+        .execute(&f.pool).await.unwrap();
     // Identity-provider receipts for both owners' agent role grants.
     sqlx::query("INSERT INTO agent_grant_admissions(community_id,event_id,owner,d_tag,issuer,iat_secs,iat_nanos,admitted_at_secs,admitted_at_nanos)
         SELECT community,decode(md5(owner||community::text)||md5(owner||community::text),'hex'),decode(owner,'hex'),'agent:admin:channel','https://issuer.example.org',1,0,1,0
@@ -184,6 +187,7 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
     let tables = [
         "events",
         "event_mentions",
+        "media_references",
         "push_match_queue",
         "operator_listener_outbox",
         "product_feedback",

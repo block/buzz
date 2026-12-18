@@ -125,6 +125,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "join_policy_acceptances",
     "media_uploaders",
     "media_publications",
+    "media_references",
     "moderation_actions",
     "moderation_reports",
     "outbox",
@@ -180,7 +181,6 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
-    "media_references",
     "thread_agent_reply_counts",
 ];
 
@@ -234,6 +234,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_virtual_grants",
     "media_uploaders",
     "media_publications",
+    "media_references",
     "channel_heads",
     "thread_heads",
     "moderation_reports",
@@ -9690,6 +9691,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn checkpointed_resume_is_idempotent_and_tombstone_blocks_name_reuse() {
+        crate::set_media_reference_writer_enabled(true);
         let (db, store) = store().await;
         let (request, inventory) = inventoried_request(&db, &store).await;
         let host = request.community_host.clone();
@@ -9718,20 +9720,29 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         db.record_media_publications(Scope::Home(request.community_id), vec![media_hash.clone()])
             .await
             .expect("publication boundary");
-        // A stored channel message leaves an activity row behind.
+        // A channel message creates activity and media-reference rows.
         crate::store::activity::set_writer_enabled(true);
         let head_channel = Uuid::new_v4();
         let message = |text: &str| {
             nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .tags([
+                    nostr::Tag::parse(["imeta", &format!("url /media/{media_hash}.jpg")]).unwrap(),
+                ])
                 .sign_with_keys(&nostr::Keys::generate())
                 .expect("sign message")
         };
+        let before = message("before");
         db.insert_event(
             crate::Scope::Channel(request.community_id, head_channel),
-            &message("before"),
+            &before,
         )
         .await
         .expect("store channel message");
+        assert_eq!(
+            crate::test_support::media_reference_count(&db.pool, request.community_id, &before)
+                .await,
+            1
+        );
         crate::store::activity::flush().await;
         sqlx::query(
             "INSERT INTO thread_heads (community_id, root_id, channel_id, updated_at) \
@@ -9753,15 +9764,20 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
-        // Activity rows are written only by admitted writers, refused from
-        // here.
+        // Neither the event nor its derived rows may be admitted after quiesce.
+        let after = message("after");
         assert!(db
             .insert_event(
                 crate::Scope::Channel(request.community_id, head_channel),
-                &message("after")
+                &after
             )
             .await
             .is_err());
+        assert_eq!(
+            crate::test_support::media_reference_count(&db.pool, request.community_id, &after)
+                .await,
+            0
+        );
         assert!(db
             .record_media_upload(Scope::Home(request.community_id), &media_hash, &[8; 32])
             .await
@@ -9805,6 +9821,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let first = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(first["media_uploaders"], 1);
         assert_eq!(first["media_publications"], 1);
+        assert_eq!(first["media_references"], 1);
+        assert_eq!(
+            crate::test_support::media_reference_count(&db.pool, request.community_id, &before)
+                .await,
+            0
+        );
         assert_eq!(first["channel_heads"], 1);
         assert_eq!(first["thread_heads"], 1);
         let pending = {

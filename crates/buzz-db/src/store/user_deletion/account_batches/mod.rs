@@ -30,7 +30,7 @@ pub(super) fn cleaned_tables() -> Vec<&'static str> {
     OPERATIONS
         .iter()
         .map(|op| op.table)
-        .chain(["user_mentions"])
+        .chain(["user_mentions", "media_references"])
         .collect()
 }
 
@@ -381,14 +381,21 @@ async fn mutate(
         }
         return Ok(());
     }
-    let conn = &mut **tx;
     if op.table == "events" {
+        let community = options
+            .community
+            .ok_or_else(|| invalid("event erasure requires a community"))?;
+        // This executor owns a raw batch transaction (also used for global
+        // commands). Pin the derived cleanup's admission to this same tx.
+        crate::deletion::guard_community_write(tx, crate::CommunityId::from_uuid(community))
+            .await?;
         // Migration-created NIP-RS guard requires this supported opt-in. The
         // desired-state schema no longer installs the legacy guard.
         sqlx::query("SELECT set_config('buzz.nip_rs_hard_delete','on',true)")
-            .execute(&mut *conn)
+            .execute(&mut **tx)
             .await?;
     }
+    let conn = &mut **tx;
     let verb = match op.update {
         Some(update) => update.to_owned(),
         // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
@@ -410,6 +417,19 @@ async fn mutate(
             .rows_affected();
         if changed != 1 {
             return Err(invalid("selected row changed; current batch rolled back"));
+        }
+        if op.table == "events" {
+            // Derived from the locked event. Remove in the same batch, not as
+            // an independently paginated operation that could lose its parent.
+            sqlx::query(
+                "DELETE FROM media_references WHERE community_id=$1
+                 AND event_created_at=($2->>'created_at')::timestamptz
+                 AND event_id=decode($2->>'id','hex')",
+            )
+            .bind(options.community)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
         }
     }
     Ok(())
