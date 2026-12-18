@@ -570,19 +570,23 @@ A reader that grants something outside the relay follows these rules:
    to an older one. This only protects a reader after first contact.
    Freshness covers the rest.
 
-A client that trusts the relay, and so doesn't check lists against a pin,
-MAY instead take the newest kind:39002 for each channel by NIP-01's
-ordering, whoever signed it, and ignore `valid_until`. On an honest relay
-that's the current membership at every step (unless an operator took the
-current list down; see [Archive and deletion](#archive-and-deletion)): an upgrade list is newer than
-the relay's own list, the new authority's first list is newer than the
-handoff list before it, the relay signs a newer list of its own after a
-handoff to `none`, and it stops serving its own list once the channel has
-an authority. Until the new authority publishes, the handoff or upgrade
-list is the membership, on the relay too. A query filtered by `#p` can
-return an older list that names the reader while a newer one doesn't, so
-such a client reads by `d` to learn which list is newest. It gets none of
-the protections below: it's exactly as good as the relay.
+The relay serves one current list per channel. Any query for a channel's
+kind:39002 that has no `authors` filter, `#p` queries included, returns only
+the current list: the current authority's newest, the relay's own while the
+channel has no authority, or the handoff or upgrade list until the new
+authority publishes. A `#p` query returns it only if it names a key in the
+`#p` filter. If an operator took the current list down (see
+[Archive and deletion](#archive-and-deletion)), such a query returns
+nothing until a newer list exists; it never falls back to an older one. A
+query that names `authors` returns those signers' lists, so a pinned reader
+can still follow upgrades and handoffs. A client that trusts the relay,
+and so doesn't check lists against a pin, takes that one list as the
+channel's membership and ignores `valid_until`. It gets none of the
+protections below: it's exactly as good as the relay.
+
+A relay that notifies people about a membership change sends the
+notification only after it serves the kind:39002 that reflects the change,
+so a client that rereads the list on a notification sees it.
 
 A signature proves the authority wrote a list. It doesn't prove the list is
 current, and it doesn't change who controls access on the relay.
@@ -726,10 +730,10 @@ NIP-CL says a client relying on channel-state tags MUST check that the
 relay's key signed the event. For a channel with a membership authority,
 the kind:39002 is the exception: the client checks the authority's
 signature instead. A client that trusts the relay may skip that check and
-take the newest list, as [Readers](#readers) allows. A relay-signed
-membership answer (such as NIP-CL's compact membership modes) can still
-find a channel, but a reader that grants anything outside the relay uses
-the list from [Readers](#readers).
+take the one current list the relay serves, as [Readers](#readers)
+allows. A relay-signed membership answer (such as NIP-CL's compact
+membership modes) can still find a channel, but a reader that grants
+anything outside the relay uses the list from [Readers](#readers).
 
 NIP-CL's and Buzz's NOSTR.md channel-type rules, such as a group having
 no agents, are rules the relay enforces when it decides membership. In a
