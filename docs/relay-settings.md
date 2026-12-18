@@ -205,13 +205,8 @@ Read once at startup.
 
 | Env var | Default | Description |
 | --- | --- | --- |
-| `BUZZ_CHANNEL_IMPORT_S3_BUCKET` | `not set` | S3 bucket holding pre-staged per-channel export archives; unset disables channel import. |
-| `BUZZ_CHANNEL_IMPORT_S3_PREFIX` | `not set` | Optional key prefix inside BUZZ_CHANNEL_IMPORT_S3_BUCKET; each community's archive lives under {prefix}/{community_id}/. |
-| `BUZZ_CHANNEL_IMPORT_S3_ENDPOINT` | `not set` | Optional custom S3 endpoint URL (e.g. MinIO/LocalStack) for channel import archives. |
-| `BUZZ_CHANNEL_IMPORT_S3_REGION` | `not set` | AWS region for BUZZ_CHANNEL_IMPORT_S3_BUCKET (defaults to us-east-1). |
-| `BUZZ_CHANNEL_IMPORT_S3_ACCESS_KEY` | secret | Optional static S3 access key for channel import; unset uses the default AWS credential chain. |
-| `BUZZ_CHANNEL_IMPORT_S3_SECRET_KEY` | secret | Optional static S3 secret key for channel import; unset uses the default AWS credential chain. |
-| `BUZZ_CHANNEL_IMPORT_S3_PATH_STYLE` | `false` | Use path-style S3 addressing for channel import archives (exactly true). |
+| `BUZZ_CHANNEL_IMPORT_ENABLED` | `false` | Enable the opt-in /buzz/v1/imports historical channel import API (requires BUZZ_V1_ENABLED=true; exactly true). |
+| `BUZZ_CHANNEL_IMPORT_OPERATOR_PUBKEYS` | `not set` | Optional comma-separated 64-char hex pubkeys authorized to push channel imports and supply verified actor attribution. |
 
 ### Buzz v1
 

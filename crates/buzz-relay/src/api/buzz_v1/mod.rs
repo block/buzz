@@ -29,9 +29,9 @@ pub const VERSION: u32 = 2;
 /// `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set.
 pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 
-/// The `supported_extensions` name of the opt-in S3 channel history import API.
-/// Discovery lists it only where `buzz_v1` is served and `BUZZ_CHANNEL_IMPORT_S3_BUCKET`
-/// is configured.
+/// The `supported_extensions` name of the opt-in historical channel import API.
+/// Discovery lists it only where `buzz_v1` is served and
+/// `BUZZ_CHANNEL_IMPORT_ENABLED` is true (`docs/channel-import.md`).
 pub const CHANNEL_IMPORT_EXTENSION: &str = "buzz-v1-channel-import";
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
@@ -40,12 +40,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/me/activity", get(handlers::activity))
         .route("/me/mentions", get(handlers::mentions))
         .route("/me/read-state", post(handlers::write))
-        .route("/imports/catalog", get(imports::catalog))
         .route(
             "/imports/jobs",
-            get(imports::list_jobs).post(imports::create_job),
+            get(imports::list_jobs).post(imports::start_or_resume_job),
         )
         .route("/imports/jobs/{id}", get(imports::get_job))
+        .route("/imports/jobs/{id}/batches", post(imports::commit_batch))
+        .route("/imports/jobs/{id}/complete", post(imports::complete_job))
+        .route("/imports/jobs/{id}/abort", post(imports::abort_job))
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })
         .with_state(state)
 }

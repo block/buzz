@@ -2787,7 +2787,7 @@ impl DeferredNipFi {
         }
     }
 
-    pub(super) fn admission_context(
+    pub(crate) fn admission_context(
         &self,
         fallback_owner: Option<[u8; 32]>,
     ) -> Result<buzz_db::scheduled_send::NipFiAdmissionContext<'_>, IngestError> {
