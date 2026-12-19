@@ -80,16 +80,18 @@ pub fn p_side(filter: &Filter) -> Filter {
 /// The group side of an accepted groups filter, for one reader.
 #[derive(Debug, Clone)]
 pub struct GroupSide {
-    kinds: Vec<Kind>,
+    /// The client's filter minus what only the `p` side owns: the recipient
+    /// selector (`#p`), with the kinds narrowed to the group kinds and the
+    /// window always set. Every other predicate stays (`authors`, `#e`, any
+    /// other tag including a `#t` beside the markers, `until`, `limit`), so
+    /// the group side narrows exactly as the `p` side does.
+    base: Filter,
     /// The reader's groups when the read began, sorted.
     groups: Vec<Uuid>,
     member_of: HashSet<Uuid>,
     /// The reader's pubkey: a message does not mention its own author, so the
     /// reader's own events are never part of the group side.
     reader: Vec<u8>,
-    since: Timestamp,
-    until: Option<Timestamp>,
-    limit: Option<usize>,
 }
 
 impl GroupSide {
@@ -115,39 +117,42 @@ impl GroupSide {
         if kinds.is_empty() {
             return None;
         }
+        let mut base = filter.clone();
+        base.kinds = Some(kinds.into_iter().collect());
+        // The recipient selector belongs to the `p` side; the groups are the
+        // group side's. (`#g` is refused with the marker, so none is carried.)
+        for letter in [Alphabet::P, Alphabet::G] {
+            base.generic_tags
+                .remove(&SingleLetterTag::lowercase(letter));
+        }
+        base.since = Some(
+            filter
+                .since
+                .unwrap_or_else(|| now - DEFAULT_WINDOW.as_secs()),
+        );
         let mut sorted: Vec<Uuid> = groups.iter().copied().collect();
         sorted.sort_unstable();
         Some(Self {
-            kinds,
+            base,
             groups: sorted,
             member_of: groups.clone(),
             reader: reader.to_vec(),
-            since: filter
-                .since
-                .unwrap_or_else(|| now - DEFAULT_WINDOW.as_secs()),
-            until: filter.until,
-            limit: filter.limit,
         })
     }
 
     /// One filter per chunk of at most [`MAX_GROUPS_PER_STATEMENT`] groups:
-    /// the filters whose stored reads make up the group side. Each carries
-    /// the window and the limit, so each chunk's page is enough for the merge
-    /// to cut the union at the limit.
+    /// the filters whose stored reads make up the group side. Each is the
+    /// base filter with the chunk as `#g`, so it carries the window, the
+    /// limit and every other predicate of the client's filter, and each
+    /// chunk's page is enough for the merge to cut the union at the limit.
     pub fn read_filters(&self) -> Vec<Filter> {
         self.groups
             .chunks(MAX_GROUPS_PER_STATEMENT)
             .map(|chunk| {
-                let mut filter = Filter::new()
-                    .kinds(self.kinds.iter().copied())
-                    .since(self.since)
-                    .custom_tags(
-                        SingleLetterTag::lowercase(Alphabet::G),
-                        chunk.iter().map(Uuid::to_string),
-                    );
-                filter.until = self.until;
-                filter.limit = self.limit;
-                filter
+                self.base.clone().custom_tags(
+                    SingleLetterTag::lowercase(Alphabet::G),
+                    chunk.iter().map(Uuid::to_string),
+                )
             })
             .collect()
     }
@@ -162,21 +167,20 @@ impl GroupSide {
         query.exclude_author = Some(self.reader.clone());
     }
 
-    /// The filter the live subscription registers for this side: its kinds
-    /// and nothing else. Which group an event names is checked on delivery.
+    /// The filter the live subscription registers for this side: the base
+    /// filter, so live delivery applies the same kinds, window, authors and
+    /// tags as the stored read. Which group an event names is checked on
+    /// delivery.
     pub fn live_filter(&self) -> Filter {
-        Filter::new().kinds(self.kinds.iter().copied())
+        self.base.clone()
     }
 
-    /// Whether `event` belongs to the group side: a channel event of one of
-    /// its kinds, in its window, written by someone else, that names a group the
-    /// reader was in when the read began.
+    /// Whether `event` belongs to the group side: a channel event that the
+    /// base filter matches (kinds, window, authors, tags), written by someone
+    /// else, that names a group the reader was in when the read began.
     pub fn matches(&self, event: &StoredEvent) -> bool {
-        let created = event.event.created_at;
         self.reader.as_slice() != event.event.pubkey.to_bytes().as_slice()
-            && self.kinds.contains(&event.event.kind)
-            && created >= self.since
-            && self.until.is_none_or(|until| created <= until)
+            && buzz_core::filter::filters_match(std::slice::from_ref(&self.base), event)
             && crate::handlers::groups::mentioned_groups_lenient(event)
                 .iter()
                 .any(|group| self.member_of.contains(group))
@@ -275,7 +279,13 @@ mod tests {
         p_kinds.sort_unstable();
         assert_eq!(p_kinds, [9, 40007, 46010]);
         let side = GroupSide::new(&f, &groups(1), READER, Timestamp::from(1_000_000)).unwrap();
-        let mut g_kinds: Vec<u16> = side.kinds.iter().map(|k| k.as_u16()).collect();
+        let mut g_kinds: Vec<u16> = side
+            .base
+            .kinds
+            .iter()
+            .flatten()
+            .map(|k| k.as_u16())
+            .collect();
         g_kinds.sort_unstable();
         assert_eq!(g_kinds, [9, 40002, 45001]);
         // A filter naming no group kind has no group side.
@@ -435,5 +445,78 @@ mod tests {
         side.narrow(&mut query);
         assert!(!query.channel_ids_include_global);
         assert_eq!(query.exclude_author.as_deref(), Some(READER));
+    }
+
+    /// The group side keeps every predicate of the client's filter except
+    /// `#p` and the markers: `authors`, `#e` and any other tag, including a
+    /// `#t` beside the markers, and `until`. The stored reads, the final
+    /// match and the live filter all carry them.
+    /// Mutations: rebuild the side from kinds and `#g` only, or keep `#p` →
+    /// RED.
+    #[test]
+    fn the_group_side_keeps_the_filters_other_constraints() {
+        let author = nostr::Keys::generate();
+        let anchor = format!("{:064x}", 7);
+        let f = filter(serde_json::json!({
+            "kinds": [9, 40007], "#p": ["a"], "#t": ["x"], "#e": [anchor],
+            "authors": [author.public_key().to_hex()], "until": 9_000_000, "limit": 5,
+        }));
+        let mine = Uuid::new_v4();
+        let side = GroupSide::new(
+            &f,
+            &HashSet::from([mine]),
+            READER,
+            Timestamp::from(1_000_000),
+        )
+        .unwrap();
+        let tag = |letter| SingleLetterTag::lowercase(letter);
+        let reads = side.read_filters();
+        assert_eq!(reads.len(), 1);
+        for read in reads.iter().chain([&side.live_filter()]) {
+            assert_eq!(read.authors.as_ref().map(|a| a.len()), Some(1));
+            assert_eq!(read.until, Some(Timestamp::from(9_000_000)));
+            assert_eq!(read.limit, Some(5));
+            assert!(read.generic_tags.contains_key(&tag(Alphabet::T)));
+            assert!(read.generic_tags.contains_key(&tag(Alphabet::E)));
+            assert!(!read.generic_tags.contains_key(&tag(Alphabet::P)));
+            let kinds: Vec<u16> = read.kinds.iter().flatten().map(|k| k.as_u16()).collect();
+            assert_eq!(kinds, [9]);
+        }
+        assert!(reads[0].generic_tags.contains_key(&tag(Alphabet::G)));
+        assert!(!side
+            .live_filter()
+            .generic_tags
+            .contains_key(&tag(Alphabet::G)));
+
+        // The final match applies them too.
+        let post = |keys: &nostr::Keys, extra: Vec<Vec<String>>| {
+            let mut tags = vec![nostr::Tag::parse(["g", &mine.to_string()]).unwrap()];
+            tags.extend(extra.into_iter().map(|t| nostr::Tag::parse(t).unwrap()));
+            let built = nostr::EventBuilder::new(Kind::Custom(9), format!("{}", Uuid::new_v4()))
+                .tags(tags)
+                .custom_created_at(Timestamp::from(5_000_000))
+                .sign_with_keys(keys)
+                .unwrap();
+            StoredEvent::new(built, Some(Uuid::new_v4()))
+        };
+        let tags_ok = || {
+            vec![
+                vec!["t".to_owned(), "x".to_owned()],
+                vec!["e".to_owned(), format!("{:064x}", 7)],
+            ]
+        };
+        assert!(side.matches(&post(&author, tags_ok())));
+        assert!(
+            !side.matches(&post(&nostr::Keys::generate(), tags_ok())),
+            "authors"
+        );
+        assert!(
+            !side.matches(&post(&author, vec![tags_ok().remove(0)])),
+            "#e"
+        );
+        assert!(
+            !side.matches(&post(&author, vec![tags_ok().remove(1)])),
+            "#t"
+        );
     }
 }
