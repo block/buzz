@@ -540,8 +540,9 @@ pub async fn owned_agents_among(
 
 /// Check whether `actor_pubkey` may remove `target_pubkey` from `channel_id`
 /// because the channel is a DM, the target is an agent, and the actor is a
-/// person: anyone in a DM may remove an agent from it. Channel type and
-/// agent ownership never change once set, so the answer needs no lock.
+/// person: anyone in a DM may remove an agent from it. Agent ownership never
+/// changes once set, but a DM conversion changes the channel's type, so a
+/// removal confirms the type again under the membership lock.
 pub async fn may_remove_agent_from_dm(
     pool: &PgPool,
     community_id: CommunityId,

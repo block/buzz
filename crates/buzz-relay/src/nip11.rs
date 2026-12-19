@@ -310,6 +310,10 @@ impl RelayInfo {
             // or nothing changes. A relay without it ignores or refuses the
             // tag, so a client checks this before sending it.
             "buzz-dm-agents".to_string(),
+            // kind:9002 `["channel_type","stream"]`: a member makes a group DM
+            // a private channel in place. A relay without it refuses the
+            // event, so a client checks this before offering it.
+            "buzz-dm-convert".to_string(),
             // kind:9034 community grants (NOSTR.md, Community maintainers).
             "buzz-community-maintainers".to_string(),
         ];
@@ -1164,6 +1168,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-admin-adds".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
         assert!(extensions.contains(&"buzz-dm-agents".to_string()));
+        assert!(extensions.contains(&"buzz-dm-convert".to_string()));
     }
 
     /// NIP-WP → NIP-11 mirror: a set workspace icon is served in the standard

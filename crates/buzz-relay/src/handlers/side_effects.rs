@@ -839,8 +839,19 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, handle, mentionable, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, handle, mentionable, auto_join, channel_type)"
                 ));
+            }
+
+            // A `channel_type` tag makes a group DM a private stream. It has
+            // its own rules (`validate_dm_conversion`): no other check below
+            // applies to it.
+            if event
+                .tags
+                .iter()
+                .any(|t| t.kind().to_string() == CHANNEL_TYPE_TAG)
+            {
+                return validate_dm_conversion(tenant, state, event, &channel, channel_id).await;
             }
 
             // Validate archived, unlisted and admin_adds values before
@@ -1660,11 +1671,181 @@ const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 /// channel role.
 const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
 
+/// The kind:9002 tag that makes a group DM a private stream:
+/// `["channel_type", "stream"]`. See [`validate_dm_conversion`].
+const CHANNEL_TYPE_TAG: &str = "channel_type";
+
+/// The metadata tags a DM conversion may carry besides [`CHANNEL_TYPE_TAG`].
+const DM_CONVERSION_TAGS: &[&str] = &["name", "about"];
+
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
     PRIVILEGED_METADATA_TAGS.contains(&kind)
         || MEMBER_METADATA_TAGS.contains(&kind)
         || RELAY_ROLE_METADATA_TAGS.contains(&kind)
+        || kind == CHANNEL_TYPE_TAG
+}
+
+/// Authorize a kind:9002 that makes a group DM a private stream, in place.
+///
+/// A DM has no owners or admins, so this is the one 9002 a DM member sends.
+/// It is fenced to exactly that: one `["channel_type", "stream"]` tag, on a
+/// channel that is a DM, sent by an active member, with a valid `name` and
+/// no metadata tag but `name` and `about`. Under the channel's locks the store
+/// checks again that it is still a DM and that the sender is a member, and also
+/// that the sender is a person, not an agent, that the DM has at least
+/// [`buzz_db::dm::MIN_CONVERTIBLE_DM_MEMBERS`] members, and that it is not the
+/// relay's moderation DM (`convert_dm_in_transaction`). A channel never
+/// becomes a DM again.
+async fn validate_dm_conversion(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel: &buzz_db::channel::ChannelRecord,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    let mut types = event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == CHANNEL_TYPE_TAG)
+        .map(|t| t.content());
+    match (types.next(), types.next()) {
+        (Some(Some("stream")), None) => {}
+        (_, Some(_)) => anyhow::bail!("a kind:9002 takes at most one channel_type tag"),
+        _ => anyhow::bail!("channel_type can only change to \"stream\""),
+    }
+    if channel.channel_type != buzz_db::channel::ChannelType::Dm.as_str() {
+        // A resend of a conversion that committed is confirmed as a
+        // duplicate when it is stored, not refused.
+        if state
+            .db
+            .get_event_by_id_for_event_write(
+                Scope::Community(tenant.community()),
+                event.id.as_bytes(),
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        anyhow::bail!("only a DM can become a channel");
+    }
+    if let Some(other) = event
+        .tags
+        .iter()
+        .map(|t| t.kind().to_string())
+        .find(|kind| {
+            is_metadata_tag(kind)
+                && kind != CHANNEL_TYPE_TAG
+                && !DM_CONVERSION_TAGS.contains(&kind.as_str())
+        })
+    {
+        anyhow::bail!("a DM conversion cannot also change {other}");
+    }
+    let mut name = None;
+    for t in event.tags.iter() {
+        if t.kind().to_string() == "name" {
+            name = Some(t.content().unwrap_or_default());
+        }
+    }
+    let name = name.ok_or_else(|| anyhow::anyhow!("a DM conversion must name the channel"))?;
+    if let Some(error) = buzz_core::channel::channel_name_error(name) {
+        anyhow::bail!(error);
+    }
+    let notice = dm_conversion_notice(event, channel_id, name)?;
+    let now = chrono::Utc::now().timestamp();
+    if (notice.created_at.as_secs() as i64 - now).abs() > super::ingest::MAX_TIMESTAMP_DRIFT_SECS {
+        anyhow::bail!("the conversion notice's created_at is too far from now");
+    }
+    let scope = Scope::Community(tenant.community());
+    if state
+        .db
+        .get_event_by_id_for_event_write(scope.clone(), notice.id.as_bytes())
+        .await?
+        .is_some()
+    {
+        // An exact resend can read the channel as a DM just before the first
+        // copy commits, then find the notice it stored: it is a duplicate,
+        // which the insert reports, not a reused notice.
+        if state
+            .db
+            .get_event_by_id_for_event_write(scope, event.id.as_bytes())
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        anyhow::bail!("the conversion notice is already stored");
+    }
+    let actor = event.pubkey.to_bytes();
+    if !state
+        .is_member_cached(tenant.community(), channel_id, &actor)
+        .await?
+    {
+        anyhow::bail!("not a member");
+    }
+    Ok(())
+}
+
+/// The largest conversion notice, in UTF-8 bytes.
+const DM_CONVERSION_NOTICE_MAX_BYTES: usize = 2048;
+/// The notice tag that carries the channel's new name.
+const DM_CONVERSION_NOTICE_TAG: &str = "conversion";
+
+/// The kind:9 notice a DM conversion carries: the converter signs it, the
+/// kind:9002 holds its JSON as content and names it in its one `e` tag, and
+/// the relay stores it with the conversion, so the channel never converts
+/// without it. It is a plain top-level message: its tags are exactly `h` for
+/// this channel and `["conversion", <name>]` matching the 9002's name, so it
+/// mentions, quotes, threads and attaches nothing.
+fn dm_conversion_notice(event: &Event, channel_id: Uuid, name: &str) -> anyhow::Result<Event> {
+    use nostr::JsonUtil;
+
+    let mut refs = event.tags.iter().filter(|t| t.kind().to_string() == "e");
+    let notice_id = match (refs.next(), refs.next()) {
+        (Some(tag), None) if tag.as_slice().len() == 2 => tag.content().unwrap_or_default(),
+        _ => anyhow::bail!("a DM conversion names its notice in exactly one e tag"),
+    };
+    let notice = Event::from_json(&event.content)
+        .map_err(|_| anyhow::anyhow!("a DM conversion carries its notice as content"))?;
+    if notice.id.to_hex() != notice_id {
+        anyhow::bail!("the e tag must name the conversion notice");
+    }
+    notice
+        .verify()
+        .map_err(|_| anyhow::anyhow!("the conversion notice's signature is invalid"))?;
+    if notice.kind != Kind::from(buzz_core::kind::KIND_STREAM_MESSAGE as u16) {
+        anyhow::bail!("the conversion notice must be a kind:9 message");
+    }
+    if notice.pubkey != event.pubkey {
+        anyhow::bail!("the converter must sign the conversion notice");
+    }
+    let channel = channel_id.to_string();
+    let mut h = 0;
+    let mut conversion = 0;
+    for tag in notice.tags.iter() {
+        let parts = tag.as_slice();
+        match (parts.len(), tag.kind().to_string().as_str(), tag.content()) {
+            (2, "h", Some(value)) if value == channel => h += 1,
+            (2, DM_CONVERSION_NOTICE_TAG, Some(value)) if value == name => conversion += 1,
+            _ => anyhow::bail!("the conversion notice takes only its h tag and the channel's name"),
+        }
+    }
+    if h != 1 || conversion != 1 {
+        anyhow::bail!("the conversion notice takes one h tag and one conversion tag");
+    }
+    if notice.content.trim().is_empty() {
+        anyhow::bail!("the conversion notice cannot be empty");
+    }
+    if notice.content.len() > DM_CONVERSION_NOTICE_MAX_BYTES {
+        anyhow::bail!(
+            "the conversion notice is longer than {DM_CONVERSION_NOTICE_MAX_BYTES} bytes"
+        );
+    }
+    if notice.content.contains("nostr:") {
+        anyhow::bail!("the conversion notice cannot reference other events or people");
+    }
+    Ok(notice)
 }
 
 /// True when a relay operator sends `event` and it only renames `channel`, a
@@ -2628,6 +2809,25 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid mentionable value: {val}")),
                 });
             }
+            // Checked during authorization (`validate_dm_conversion`); fail
+            // closed on any other value.
+            CHANNEL_TYPE_TAG => {
+                if val != "stream" {
+                    return Err(anyhow::anyhow!("invalid channel_type value: {val}"));
+                }
+                let name = event
+                    .tags
+                    .iter()
+                    .filter(|t| t.kind().to_string() == "name")
+                    .filter_map(|t| t.content())
+                    .last()
+                    .ok_or_else(|| anyhow::anyhow!("a DM conversion must name the channel"))?;
+                edit.convert_dm = Some(buzz_db::channel::DmConversionRequest {
+                    relay_keys: state.relay_keypair.clone(),
+                    notice: dm_conversion_notice(event, channel_id, name)?,
+                    mentionable_groups: state.config.mentionable_groups,
+                });
+            }
             _ => {}
         }
     }
@@ -2743,14 +2943,41 @@ pub(crate) async fn persist_edit_metadata(
             }
         }
     }
+    if let Some(converted) = &write.converted {
+        // The channel left the DMs: its type, its members' roles and who has
+        // it hidden changed. It stays private, so the open-channel list is
+        // unchanged and only its members' cached views are stale.
+        state.invalidate_channel_visibility(tenant, channel_id);
+        for member in &converted.members {
+            state.invalidate_membership(tenant, channel_id, member);
+        }
+        // Stored with the conversion; only their live fan-out is left.
+        for snapshot in &converted.snapshots {
+            dispatch_dm_visibility_snapshot(tenant, state, snapshot).await;
+        }
+    }
     for message in &system_messages {
         fan_out_system_message(tenant, state, channel_id, message).await;
     }
     if unarchived {
         resubscribe_members_after_unarchive(tenant, state, channel_id, &actor_bytes).await;
     }
-    if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
-        warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+    match write.converted {
+        // The conversion stored its 39000-39002 and the converter's notice
+        // in its own transaction. A client decides how to alert on a message
+        // by the channel's type when the message arrives, so the notice must
+        // follow the 39000 that says the DM is now a channel: one task
+        // delivers them in order. The notice is still an ordinary message.
+        Some(converted) => {
+            let mut ordered = converted.group_state;
+            ordered.extend(converted.notice);
+            super::event::dispatch_persistent_events_in_order(tenant, state, ordered).await;
+        }
+        None => {
+            if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+                warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+            }
+        }
     }
 
     Ok((write.stored, true))
@@ -5096,80 +5323,18 @@ pub async fn publish_dm_visibility_snapshot(
     Ok(())
 }
 
-/// In `tx`, replace `viewer`'s snapshot (`d` = viewer pubkey, one `h` tag per
-/// hidden DM) with one built from the state read under its replacement lock.
-/// Returns the stored snapshot, for dispatch once `tx` commits. The snapshot
-/// is dated past the last one under its lock, so it always replaces it.
+/// In `tx`, replace `viewer`'s snapshot ([`buzz_db::dm::write_dm_visibility_snapshot`]).
+/// Returns the stored snapshot, for dispatch once `tx` commits.
 async fn write_dm_visibility_snapshot(
     tx: &mut buzz_db::CommunityTx,
     state: &Arc<AppState>,
     viewer: &[u8],
 ) -> anyhow::Result<StoredEvent> {
-    use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-
-    let viewer_hex = hex::encode(viewer);
-    let relay_pubkey = state.relay_keypair.public_key();
-    let visibility = buzz_db::dm::lock_dm_visibility(tx, &relay_pubkey.to_bytes(), viewer).await?;
-
-    let mut tags: Vec<Tag> = Vec::with_capacity(visibility.hidden.len() + 2);
-    tags.push(
-        Tag::parse(["d", &viewer_hex])
-            .map_err(|e| anyhow::anyhow!("failed to build d tag: {e}"))?,
-    );
-    // `p` = viewer so the relay's `#p`-gated read path scopes the snapshot to
-    // its owner; no one else may query another viewer's hidden-DM set.
-    tags.push(
-        Tag::parse(["p", &viewer_hex])
-            .map_err(|e| anyhow::anyhow!("failed to build p tag: {e}"))?,
-    );
-    for channel_id in &visibility.hidden {
-        tags.push(
-            Tag::parse(["h", &channel_id.to_string()])
-                .map_err(|e| anyhow::anyhow!("failed to build h tag: {e}"))?,
-        );
-    }
-
-    // Force created_at strictly past any prior snapshot for this viewer: a same-second
-    // replacement whose random event id sorts higher is rejected by stale-write
-    // protection, so a hide→re-open within one second could otherwise strand the stale
-    // snapshot. Same guard as emit_addressable_discovery_event.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let ts = visibility
-        .latest_snapshot_at
-        .map(|at| (u64::try_from(at).unwrap_or_default() + 1).max(now))
-        .unwrap_or(now);
-
-    let event = EventBuilder::new(Kind::Custom(KIND_DM_VISIBILITY as u16), "")
-        .tags(tags)
-        .custom_created_at(nostr::Timestamp::from(ts))
-        .sign_with_keys(&state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("failed to sign kind:{KIND_DM_VISIBILITY}: {e}"))?;
-
-    let result = state
-        .db
-        .replace_parameterized_event_in_transaction(
-            Scope::Home(tx.community()),
-            tx,
-            &event,
-            &viewer_hex,
-            ParameterizedReplacePrecondition::Unconditional,
-        )
+    let stored = buzz_db::dm::write_dm_visibility_snapshot(tx, &state.relay_keypair, viewer)
         .await
         .map_err(|e| anyhow::anyhow!("DM visibility write failed: {}", e.kind()))?;
-    // Anything else left the previous snapshot in place, which would still
-    // hide what this transaction unhid, so the caller must roll back.
-    if result.status != ParameterizedReplaceStatus::Inserted {
-        anyhow::bail!("DM visibility snapshot for {viewer_hex} was not inserted");
-    }
-    info!(
-        viewer = %viewer_hex,
-        hidden_count = visibility.hidden.len(),
-        "NIP-DV DM visibility snapshot written"
-    );
-    Ok(result.event)
+    info!(viewer = %hex::encode(viewer), "NIP-DV DM visibility snapshot written");
+    Ok(stored)
 }
 
 /// Fan out a snapshot from [`persist_dm_message`] once its transaction commits.

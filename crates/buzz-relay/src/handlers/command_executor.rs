@@ -1012,7 +1012,13 @@ async fn handle_dm_hide(
         .db
         .hide_dm(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
-        .map_err(|e| IngestError::Internal(format!("error: db hide_dm: {e}")))?;
+        .map_err(|e| match e {
+            // Converted to a channel since the check above.
+            buzz_db::DbError::InvalidData(_) => {
+                IngestError::Rejected("invalid: channel is not a DM".into())
+            }
+            e => IngestError::Internal(format!("error: db hide_dm: {e}")),
+        })?;
 
     // Finalize the idempotency record after the separate mutation succeeds.
     tx.commit()
