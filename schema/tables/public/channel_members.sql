@@ -12,6 +12,7 @@ CREATE TABLE channel_members (
     removed_by  BYTEA,
     hidden_at   TIMESTAMPTZ,
     sync_modified_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    member_since TIMESTAMPTZ,
     PRIMARY KEY (community_id, channel_id, pubkey)
 );
 

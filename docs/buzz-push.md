@@ -86,9 +86,9 @@ clients, which show a mention only when it names them in `p`, see no change.
 
 For a lease with `groups`, a message (kind:9, 40002) or forum post or comment
 (kind:45001, 45003), the kinds push admits, that tags a mentionable group with
-`g` counts every current member of the group, except its author, as
-`p`-tagged (NOSTR.md, Mentionable groups). Those members match `#p` and ignore
-filters, count toward `p_tags_max` beside the event's own `p` tags (each member
+`g` counts every member of the group whose current membership began before
+the relay received the message, except its author, as `p`-tagged (NOSTR.md,
+Mentionable groups). Those members match `#p` and ignore filters, count toward `p_tags_max` beside the event's own `p` tags (each member
 the group adds once), and are woken in a listed channel they are not in
 exactly as a `p`-tagged non-member is. Everything else still reads the event as
 sent: a lease still needs to be eligible and to pass the event's own read
@@ -96,7 +96,10 @@ gates, and leases cannot select by `#g`.
 
 Matching reads at most 22 members of each mentioned group, with the group's
 eligibility (mentionable, unarchived, undeleted) in the same statement, and
-only when some lease opted in. Because a `groups` subscription's
+only when some lease opted in. Only members who were in the group when the
+relay received the message count, and that applies before the 22 are taken, so
+people who joined later never use up a place. Leaving and rejoining moves a
+member's start to the rejoin. Because a `groups` subscription's
 `p_tags_max` is at most 20, a group that fills those 22 exceeds it even
 without the author, so a large group costs no more to match than a small one.
 The read reads only active non-writer members, from an index that holds just
@@ -119,7 +122,9 @@ listed) wait for the job's retry; an opted-in outsider in a DM or private
 channel holds nothing back. On the job's last attempt the opted-in leases are
 matched on literal `p` tags instead, so a direct mention is never lost to the
 group read. Members are read when the event is matched, usually within seconds
-of it being stored, so someone who joins the group in that gap can be woken.
+of it being stored, but a retry can run later. Someone who joined or rejoined
+the group after the relay received the message is not woken, however late the
+match runs.
 
 Delivery reads no group, just as it reads no roster for `p`. A wake for
 someone not in the channel is delivered while the channel is still listed and
