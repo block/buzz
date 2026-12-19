@@ -1649,12 +1649,20 @@ async fn a_group_mention_from_before_the_reader_joined_never_reaches_their_histo
     tick().await;
     let while_away = group_mention(&f, &alice, channel, &[team]).await;
     tick().await;
+    // The rejoin must not be byte-identical to the join: an event id is a hash
+    // of its content and its second-resolution `created_at`, so the same
+    // signed 9000 within one second is a duplicate the relay accepts and
+    // ignores, and carol would never rejoin.
     publish(
         &f,
         &alice,
         9000,
         "",
-        &[&["h", &team_id], &["p", &carol.public_key().to_hex()]],
+        &[
+            &["h", &team_id],
+            &["p", &carol.public_key().to_hex()],
+            &["client", "rejoin"],
+        ],
     )
     .await;
     tick().await;
