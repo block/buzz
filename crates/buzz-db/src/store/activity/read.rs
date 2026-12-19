@@ -281,8 +281,9 @@ fn changed_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
-        AND (cm.sync_modified_at >= $4 OR c.archived_at >= $4 OR cm.hidden_at >= $4
-            OR ($6 AND (h.updated_at >= $4 OR f.seq > $3 OR f.through_timestamp >= $4)))
+        AND (cm.sync_modified_at >= $4 OR ($6 AND (c.archived_at >= $4
+            OR cm.hidden_at >= $4 OR h.updated_at >= $4 OR f.seq > $3
+            OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined

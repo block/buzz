@@ -1220,6 +1220,10 @@ pub async fn lock_dm_for_unhide(
 /// cleared, sorted so callers lock them in one order. A new message from
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
+///
+/// A resurfaced DM counts in its members' `/buzz/v1` totals again, but a
+/// reply moves no shared row a `since` read looks at, so when a hide is
+/// cleared this also moves the conversation's `channel_heads.updated_at`.
 pub async fn unhide_dm_for_recipients(
     tx: &mut CommunityTx,
     channel_id: Uuid,
@@ -1247,6 +1251,16 @@ pub async fn unhide_dm_for_recipients(
     .bind(author)
     .fetch_all(tx.conn())
     .await?;
+    if !unhidden.is_empty() {
+        sqlx::query(
+            "UPDATE channel_heads SET updated_at = clock_timestamp() \
+             WHERE community_id = $1 AND channel_id = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .execute(tx.conn())
+        .await?;
+    }
     unhidden.sort();
     Ok(unhidden)
 }

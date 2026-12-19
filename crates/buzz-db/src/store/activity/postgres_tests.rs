@@ -3896,12 +3896,15 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
 }
 
 /// The totals leave out a DM I hid and an archived channel, while their rows
-/// stay listed and unread. A DM resurfaced by a new message counts again.
-/// Hiding and archiving report their conversation to `since`, which recounts.
+/// stay listed and unread. Hiding and archiving report their conversation to
+/// `since`, which recounts. A reply that brings the DM back reports it too,
+/// and it counts again.
 ///
 /// Mutations: drop `counted` from the totals → RED (the hidden DM and the
 /// archived channel's channel, thread and mention unread are counted); drop
-/// the hide or archive stamps from `since` → RED (no fresh totals).
+/// the hide or archive stamps from `since` → RED (their row is missing); drop
+/// the `channel_heads` stamp in `unhide_dm_for_recipients` → RED (the
+/// resurfacing reply is not reported and no totals come back).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
@@ -3911,12 +3914,10 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     let archived = f.channel().await;
     f.list().await;
 
-    async fn say(f: &Fixture, channel: Uuid, offset: u64, tags: Vec<Tag>) {
-        let event = f.event(&f.other, 9, "hello", offset, tags);
-        f.store(&event, channel, None).await;
-    }
-    say(&f, dm, 10, vec![]).await;
-    say(&f, normal, 11, vec![]).await;
+    let hello = f.event(&f.other, 9, "hello", 10, vec![]);
+    f.store(&hello, dm, None).await;
+    let news = f.event(&f.other, 9, "news", 11, vec![]);
+    f.store(&news, normal, None).await;
     // A reply that tags me puts its thread on my list, unread.
     let asked = f.event(&f.other, 9, "a question", 12, vec![]);
     f.store(&asked, archived, None).await;
@@ -3930,13 +3931,16 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
         "everything counts before the hide and the archive"
     );
 
-    let marker = f.list().await.marker.expect("marker");
-    f.age().await;
-    let since = Query {
+    let since = |marker: Marker| Query {
         select: Select::Since(marker),
         ..all()
     };
-    assert!(f.read(&since).await.totals.is_none(), "nothing changed yet");
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    assert!(
+        f.read(&since(marker)).await.totals.is_none(),
+        "nothing changed yet"
+    );
 
     f.db.hide_dm(
         crate::Scope::Channel(f.community, dm),
@@ -3948,7 +3952,7 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
         .await
         .expect("archive channel");
 
-    let changed = f.read(&since).await;
+    let changed = f.read(&since(marker)).await;
     let mut ids: Vec<String> = changed.rows.iter().map(|row| row.id.clone()).collect();
     ids.sort();
     let mut expected = vec![dm.to_string(), archived.to_string()];
@@ -3967,10 +3971,35 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
         assert!(row.unread, "{id} stays listed and unread");
     }
 
-    // A new message resurfaces the DM, as the relay does in the message's
-    // own transaction, and it counts again.
-    let marker = page.marker.expect("marker");
-    say(&f, dm, 20, vec![]).await;
+    // Age the hide and the archive out of the window, so only the resurfacing
+    // can report anything.
+    f.age().await;
+    for sql in [
+        "UPDATE channels SET archived_at = archived_at - interval '1 hour' \
+         WHERE community_id = $1 AND archived_at IS NOT NULL",
+        "UPDATE channel_members SET hidden_at = hidden_at - interval '1 hour' \
+         WHERE community_id = $1 AND hidden_at IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(f.community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .expect("age hide and archive");
+    }
+    let marker = f.list().await.marker.expect("marker");
+    let quiet = f.read(&since(marker)).await;
+    assert!(
+        quiet.rows.is_empty() && quiet.totals.is_none(),
+        "nothing changed since the marker"
+    );
+
+    // The other member replies to their own message: no broadcast, no tag,
+    // so no mention, no thread row of mine and no new preview. The relay
+    // stores it and clears the hide in one transaction.
+    let reply = f.event(&f.other, 9, "and another thing", 20, vec![]);
+    let at = |event: &Event| {
+        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+    };
     let mut tx = crate::begin_community_write_transaction(
         &f.pool,
         f.community,
@@ -3982,17 +4011,39 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     assert!(crate::dm::lock_dm_for_unhide(&mut tx, dm, &author)
         .await
         .expect("lock dm"));
-    crate::dm::unhide_dm_for_recipients(&mut tx, dm, &author)
+    let (_, inserted) = crate::event::insert_event_with_thread_metadata_in_transaction(
+        &mut tx,
+        &reply,
+        Some(dm),
+        Some(ThreadMetadataParams {
+            event_id: reply.id.as_bytes(),
+            event_created_at: at(&reply),
+            channel_id: dm,
+            parent_event_id: Some(hello.id.as_bytes()),
+            parent_event_created_at: Some(at(&hello)),
+            root_event_id: Some(hello.id.as_bytes()),
+            root_event_created_at: Some(at(&hello)),
+            depth: 1,
+            broadcast: false,
+        }),
+    )
+    .await
+    .expect("store reply");
+    assert!(inserted);
+    let unhidden = crate::dm::unhide_dm_for_recipients(&mut tx, dm, &author)
         .await
         .expect("resurface dm");
+    assert_eq!(unhidden, [f.me.public_key().to_bytes().to_vec()]);
     tx.commit().await.expect("commit");
-    let totals = f
-        .read(&Query {
-            select: Select::Since(marker),
-            ..all()
-        })
-        .await
-        .totals
-        .expect("fresh totals");
+    flush().await;
+
+    let resurfaced = f.read(&since(marker)).await;
+    let ids: Vec<&str> = resurfaced.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [dm.to_string().as_str()],
+        "the resurfaced DM is reported"
+    );
+    let totals = resurfaced.totals.expect("fresh totals");
     assert_eq!((totals.dm, totals.channel), (1, 1));
 }
