@@ -295,6 +295,48 @@ async fn content_deletion_queues_cleanup_for_the_erased_events_recipients() {
     let _ = erased;
 }
 
+/// A reader's group-mention read marker names the erased message, as the
+/// reader's mention row does. Content deletion removes the marker with the
+/// event and keeps the markers of messages that stay.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn content_deletion_removes_group_mention_read_markers_of_erased_events() {
+    let (db, c, ch, alice, bob) = setup().await;
+    let erased = indexed_message(&db, c, ch, &alice, "erase me", &[&bob]).await;
+    let kept = indexed_message(&db, c, ch, &bob, "keep me", &[&alice]).await;
+    for event in [&erased, &kept] {
+        sqlx::query(
+            "INSERT INTO group_mention_reads \
+             (community_id, actor, event_id, event_created_at, channel_id, received_at, read_at) \
+             SELECT community_id, $3, id, created_at, channel_id, created_at, NOW() \
+             FROM events WHERE community_id = $1 AND id = $2",
+        )
+        .bind(c.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .bind(bob.public_key().to_bytes().to_vec())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+    db.user_deletion_store()
+        .run_message_batches(
+            &options(c, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    let left: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT event_id FROM group_mention_reads WHERE community_id = $1 ORDER BY event_id",
+    )
+    .bind(c.as_uuid())
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(left, vec![kept.id.as_bytes().to_vec()]);
+}
+
 /// Install the erasure fence of `who` the way the workflow does: under an
 /// approved deletion request's lease, with the identity locks taken
 /// exclusively.

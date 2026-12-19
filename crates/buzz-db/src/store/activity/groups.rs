@@ -59,7 +59,7 @@ struct Branch {
 /// [`GROUPS_PER_BRANCH`]. Empty when the group source is off, or when the
 /// person is in none.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Groups {
+pub(crate) struct Groups {
     branches: Vec<Branch>,
 }
 
@@ -81,8 +81,16 @@ impl Groups {
     }
 
     /// How many branches the statement gets: `0` leaves it as a `p`-only one.
-    pub(super) fn branches(&self) -> usize {
+    pub(crate) fn branches(&self) -> usize {
         self.branches.len()
+    }
+
+    /// Each branch's two bind values, for a statement built without
+    /// [`Groups::bind`]: the containment tests, then the ids.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (&[serde_json::Value], &[String])> {
+        self.branches
+            .iter()
+            .map(|branch| (branch.containments.as_slice(), branch.ids.as_slice()))
     }
 
     /// Append the branches' bind values, two each, after a statement's own.
@@ -97,13 +105,15 @@ impl Groups {
     }
 }
 
-/// The groups `actor` is a current member of, newest membership first: not
+/// The groups `actor` is a current member of, most recently joined first: not
 /// deleted, and with a role that can read the group (not `writer`). Whether
-/// the group is mentionable, or archived, does not matter.
-pub(super) async fn of_reader(
+/// the group is mentionable, or archived, does not matter. `joined_at` is
+/// when the person first joined: a rejoin keeps it, and role changes never
+/// move it.
+pub(crate) async fn of_reader(
     conn: &mut PgConnection,
     community: CommunityId,
-    actor: &[u8; 32],
+    actor: &[u8],
 ) -> Result<Groups> {
     let rows = sqlx::query(
         "SELECT cm.channel_id FROM channel_members cm
@@ -111,11 +121,11 @@ pub(super) async fn of_reader(
             AND c.channel_type = 'group' AND c.deleted_at IS NULL
          WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
             AND cm.role::text <> 'writer'
-         ORDER BY cm.sync_modified_at DESC, cm.channel_id
+         ORDER BY cm.joined_at DESC, cm.channel_id
          LIMIT $3",
     )
     .bind(community.as_uuid())
-    .bind(actor.as_slice())
+    .bind(actor)
     .bind((GROUPS_PER_BRANCH * MAX_BRANCHES) as i64)
     .fetch_all(&mut *conn)
     .await?;

@@ -3009,6 +3009,15 @@ async fn ingest_scheduled_message(
 /// two in step.
 pub(crate) const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900;
 
+// The group-mention reads in `buzz-db` look for a message `LATE_ARRIVAL_SECS`
+// after its signed time and no further. A live event, and a scheduled
+// message released inside its window, must arrive within that, or a group
+// mention could be dropped from the count: raise the constant there first.
+const _: () = {
+    assert!(MAX_TIMESTAMP_DRIFT_SECS <= buzz_db::activity::LATE_ARRIVAL_SECS);
+    assert!(buzz_db::scheduled_send::RELEASE_WINDOW_SECS <= buzz_db::activity::LATE_ARRIVAL_SECS);
+};
+
 /// Maximum seconds in the future a kind:40100 canvas event may be timestamped.
 /// Tighter than the general ±900 s drift window to prevent a ceiling-timestamped
 /// head from producing a write at `head + 1` that the relay would accept (the

@@ -36,7 +36,8 @@
 ///
 /// The addressable path, the relay's member snapshot, and the kind:13534
 /// list writer (whose `member` tags index no mentions) supersede through
-/// this, so a head and its mention rows leave together when a newer head
+/// this, so a head and its mention rows (and any per-reader group-mention read
+/// markers, `group_mention_reads`) leave together when a newer head
 /// replaces it. NIP-33 parameterized replacement drops its superseded rows'
 /// mentions itself (`remove_coordinate_versions_in_tx`). Channel deletion
 /// (`soft_delete_discovery_events`) retires live heads without a
@@ -50,7 +51,10 @@ macro_rules! superseded_with_mentions_sql {
              gone AS (DELETE FROM event_mentions mention USING superseded \
              WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
              RETURNING mention.event_id, mention.event_created_at, mention.channel_id, \
-             mention.pubkey_hex) \
+             mention.pubkey_hex), \
+             gone_reads AS (DELETE FROM group_mention_reads marker USING superseded \
+             WHERE marker.community_id = $1 AND marker.event_id = superseded.id \
+             RETURNING marker.event_id) \
              SELECT event_id, event_created_at, channel_id, pubkey_hex FROM gone"
         )
     };
