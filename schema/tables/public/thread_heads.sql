@@ -15,5 +15,11 @@ CREATE TABLE thread_heads (
     -- the on-read fill has merged the thread's stored history.
     seen_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL,
+    -- The newest reply by anyone other than the head's author: its id,
+    -- author time and relay arrival. Unread for that author, whose own message
+    -- is the head. NULL: not known, or none. Without a CHECK, as migrated.
+    other_id BYTEA,
+    other_created_at TIMESTAMPTZ,
+    other_received_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, root_id)
 );

@@ -92,6 +92,47 @@ async fn account_deletion_forgets_cached_previews() {
     assert!(cached(&db, community).await.is_empty());
 }
 
+/// Her messages behind someone else's newest one are forgotten too: a row names
+/// the newest by anyone other than its head's author.
+///
+/// Mutation: drop `other_id` from either match of `forget_activity_previews` →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_forgets_messages_behind_the_newest() {
+    let (db, community, channel, alice, bob) = setup().await;
+    activity::set_writer_enabled(true);
+    let question = message(&db, community, channel, &alice, "alice asks", None).await;
+    let thread = Some((&question, &question, 1));
+    message(&db, community, channel, &alice, "alice adds", thread).await;
+    message(&db, community, channel, &bob, "bob answers", thread).await;
+    message(&db, community, channel, &bob, "bob moves on", None).await;
+    activity::flush().await;
+    let named = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM channel_heads \
+                    WHERE community_id = $1 AND other_id IS NOT NULL) \
+                + (SELECT count(*) FROM thread_heads \
+                    WHERE community_id = $1 AND other_id IS NOT NULL)",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("count rows that name another message")
+    };
+    assert_eq!(named().await, 2);
+    db.user_deletion_store()
+        .run_message_batches(
+            &options(community, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("delete alice's messages");
+    assert_eq!(named().await, 0);
+}
+
 /// A message the trusted relay signed for her keeps the relay's key in its
 /// preview. Only the batch that erases the message clears that preview; the
 /// last step looks for her key.

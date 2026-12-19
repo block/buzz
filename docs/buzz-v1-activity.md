@@ -642,8 +642,8 @@ relay and agree on every device.
 
 | Table | One row per | Holds |
 |---|---|---|
-| `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
-| `thread_heads` | thread with a reply | newest reply with its arrival and text |
+| `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit; which message is the newest by anyone other than its author |
+| `thread_heads` | thread with a reply | newest reply with its arrival and text; which reply is the newest by anyone other than its author |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
@@ -659,6 +659,10 @@ before these tables is filled once by an operator (Rollout, below) so that
 first reads do not have to. The 15-minute window bounds that check; it is not
 a proof that every row is fresh, so the shared rows are not guaranteed to be
 rebuildable from the log in every case (Limits).
+
+A row's newest message decides unread for everyone but its author, and the
+newest by anyone else decides it for them. Both are kept as messages are
+written, so no read looks through the log for an unread message.
 
 - **On a message.** The storing transaction only records in memory what it
   stored. After it commits, a background writer in the same process coalesces
@@ -782,11 +786,14 @@ These are accepted. Each is rare, and the counters above watch the first two.
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
   shows no preview until a new one arrives.
-- When the newest message is the reader's own and is past their read position,
-  as a scheduled one is, a read looks for someone else's in the first 512
-  events that arrived after the position (for a thread, the first 512 replies
-  signed from 15 minutes before it). If those hold only reactions, edits or
-  thread replies, the row reads as read. No other row pays for this look.
+- **An own post can read as unread for a moment.** A read that rebuilds a row
+  in the instant between a post and the write of its author's read position,
+  about 25 ms and longer while that write is retried, lists what came before
+  the post as unread for its author. The next read is right.
+- A row keeps the newest message by anyone other than its head's author only
+  from migration 20261219233015 on, and a relay from before it does not keep it
+  up to date. Where it is missing, the head's author reads the row as read, as
+  before. The next message from someone else fills it in.
 - The operator backfill (Rollout) cannot tell a scheduled reply from a live
   one: it counts its thread as read by its author up to it.
 - Each signal makes a device with the mention feed open read the feed's first
@@ -806,8 +813,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   deadlines and an eight-second request deadline bound the work.
 
 Apply every migration this build ships (or the equivalent desired schema),
-including 20261209170110. They include search's 0125 and 0126, described in
-[the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
+including 20261209170110 and 20261219233015. They include search's 0125 and
+0126, described in [the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
 adds nullable or defaulted columns to the three existing tables and makes
@@ -823,7 +830,10 @@ default, no CHECK and no index; only "mark unread from here" writes them, with
 the position it moved back to. A relay built before 20261209170110 never reads
 or writes them. A read returns the message only while the position is still
 that one, so a value left behind once a relay of either build moves the
-position is never returned.
+position is never returned. 20261219233015 adds three nullable columns to
+`channel_heads` and to `thread_heads`, `other_id`, `other_created_at` and
+`other_received_at`, with no default, no CHECK and no index. A relay from
+before it never reads or writes them, and nothing is rebuilt to fill them.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
