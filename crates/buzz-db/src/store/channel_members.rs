@@ -7154,7 +7154,12 @@ mod postgres_tests {
             .expect("plain read")
             .value;
         assert!(plain.group_starts.is_empty());
-        assert_eq!(plain.named_only, read.named_only);
+        // Neither read orders its rows: compare them as sets.
+        let sorted = |mut v: Vec<(Uuid, String)>| {
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(plain.named_only), sorted(read.named_only));
     }
 
     /// The member read that carries group starts is one statement on one
