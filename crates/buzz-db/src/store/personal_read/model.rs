@@ -120,12 +120,23 @@ pub enum ReadIntent {
     /// The one-time carryover of NIP-RS unread state at the switch to
     /// `/buzz/v1`: flag a context unread, as `MarkUnread` without a message
     /// does, but only while the person has made no mark or unread here; a
-    /// `set_state` or `set_follow` of any kind leaves it open. After their first mark or
-    /// unread it changes nothing, so a carryover retried late cannot undo what
-    /// they did since.
+    /// `carry_state`, `set_state` or `set_follow` of any kind leaves it open.
+    /// After their first mark or unread it changes nothing, so a carryover
+    /// retried late cannot undo what they did since.
     CarryUnread {
         /// Channel or canonical thread unread under NIP-RS.
         target: ReadTarget,
+    },
+    /// One-time carryover of mute state from an older client: sets `state`
+    /// only if this context has never had an explicit `set_state` (or
+    /// `set_follow`) recorded (`state_set_at IS NULL`). Leaves `state_set_at`
+    /// unset and leaves the NIP-RS unread carryover open.
+    /// Advertised as `buzz-v1-carry-state` in NIP-11 `supported_extensions`.
+    CarryState {
+        /// Channel or canonical thread.
+        target: ReadTarget,
+        /// The carried state.
+        state: ReadState,
     },
     /// Mute or reset a context. On a followed thread either one ends the
     /// follow.
@@ -154,6 +165,7 @@ impl ReadIntent {
             | ReadIntent::MarkRead { target, .. }
             | ReadIntent::MarkUnread { target, .. }
             | ReadIntent::CarryUnread { target }
+            | ReadIntent::CarryState { target, .. }
             | ReadIntent::SetState { target, .. }
             | ReadIntent::SetFollow { target, .. } => target,
         }
@@ -249,7 +261,27 @@ mod tests {
         ));
         assert!(parse(json!({"type":"set_follow","target":target,"follow":"on"})).is_err());
         assert!(parse(json!({"type":"set_follow","target":target})).is_err());
-        // The follow is not a state: `set_state` keeps its two values.
+        // The follow is not a state: `set_state` and `carry_state` keep their two values.
         assert!(parse(json!({"type":"set_state","target":target,"state":"followed"})).is_err());
+        assert!(matches!(
+            parse(json!({"type":"carry_state","target":target,"state":"muted"})),
+            Ok(ReadIntent::CarryState {
+                state: ReadState::Muted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(json!({"type":"carry_state","target":target,"state":"default"})),
+            Ok(ReadIntent::CarryState {
+                state: ReadState::Default,
+                ..
+            })
+        ));
+        assert!(parse(json!({"type":"carry_state","target":target,"state":"followed"})).is_err());
+        assert!(parse(json!({"type":"carry_state","target":target})).is_err());
+        assert!(parse(
+            json!({"type":"carry_state","target":target,"state":"muted","message_id":"ab"})
+        )
+        .is_err());
     }
 }

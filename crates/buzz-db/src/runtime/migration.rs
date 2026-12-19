@@ -1098,10 +1098,20 @@ mod postgres_tests {
         assert!(read_anchor.contains("ALTER TABLE personal_read_frontiers"));
         assert!(read_anchor.contains("ADD COLUMN unread_from_message_id BYTEA"));
         assert!(read_anchor.contains("ADD COLUMN unread_from_at TIMESTAMPTZ"));
+        // 20261219191535 records when `set_state` or `set_follow` last wrote `state`.
+        let state_set_at = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261219191535)
+            .expect("personal read state_set_at migration")
+            .sql
+            .as_str();
+        assert!(state_set_at.contains("ALTER TABLE personal_read_frontiers"));
+        assert!(state_set_at.contains("ADD COLUMN state_set_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, \
-            unread_from_message_id bytea, unread_from_at timestamptz, ";
+            unread_from_message_id bytea, unread_from_at timestamptz, \
+            state_set_at timestamptz, ";
         for (table, definition) in personal.tables {
             // `without_foreign_keys` also normalizes spacing, so apply it to both.
             let in_schema = schema.tables.get(&table).map(|schema_definition| {

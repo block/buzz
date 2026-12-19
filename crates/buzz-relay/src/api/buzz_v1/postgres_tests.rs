@@ -640,6 +640,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
+                    expected.push("buzz-v1-carry-state");
                 }
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");
@@ -1790,4 +1791,69 @@ async fn accessory_legacy_mention_read_and_retry() {
         ));
     }
     assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
+}
+
+/// HTTP contract for `carry_state`: applies on an unset channel, yields to
+/// explicit `set_state` mute/unmute without signalling, rejects invalid state
+/// without advancing `seq`, and returns `blocked` for an inaccessible channel.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_carry_state_guards_explicit_mutes_and_signals_only_changes() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    f.get("/buzz/v1/me/activity?kinds=channel").await;
+    let target = json!({ "channel_id": f.channel });
+    let carry = |state: &str| json!({"type":"carry_state","target":target,"state":state});
+    let set = |state: &str| json!({"type":"set_state","target":target,"state":state});
+
+    // Fresh channel: carry_state(muted) applies and signals once.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("muted"));
+    assert_eq!(f.signals(&mut phone).await.len(), 1);
+
+    // Repeat carry_state(muted): applied, no-op, zero signals.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("muted"));
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+
+    // Explicit set_state(default) unmutes and signals once.
+    let res = f.write(json!([set("default")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("default"));
+    assert_eq!(f.signals(&mut phone).await.len(), 1);
+
+    // Late carry_state(muted) after set_state(default): applied, no-op, stays default, zero signals.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("default"));
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+
+    // Invalid state and inaccessible channel return invalid/blocked without advancing seq.
+    let seq = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().to_bytes().as_slice())
+        .fetch_one(f.state.db.pool())
+        .await
+        .unwrap()
+    };
+    let before = seq().await;
+    let res = f
+        .write(json!([
+            carry("loud"),
+            {"type":"carry_state","target":{"channel_id":uuid::Uuid::new_v4()},"state":"muted"}
+        ]))
+        .await;
+    assert_eq!(
+        res["outcomes"],
+        json!([{"status":"invalid"}, {"status":"blocked"}])
+    );
+    assert_eq!(res["rows"], json!([]));
+    assert_eq!(seq().await, before);
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
 }
