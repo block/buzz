@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, PagerDuty, Rootly, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `pagerduty`, `rootly`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -94,9 +94,9 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
-registration first and give PagerDuty the returned webhook URL. Once PagerDuty
-provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
+Buildkite and GitHub registrations require a secret on creation. For PagerDuty and
+Rootly, create the registration first and give the provider the returned webhook URL.
+Once the provider generates the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
 it later through the same route. Use this route for immediate rotation.
 
@@ -541,6 +541,22 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
+
+Rootly integrations use `"provider":"rootly"`. Rootly generates the signing secret
+when you create the webhook endpoint and shows it once, so create the registration
+first, point the Rootly endpoint at the returned webhook URL, and add the secret with
+`PUT /v1/integrations/{id}/secret`. The gateway verifies
+`X-Rootly-Signature: t=<unix seconds>,v1=<hex>`, an HMAC-SHA256 of the `t` value
+immediately followed by the raw body (no separator). Rootly sends no delivery-id header:
+the delivery ID is `event.id` and the event type is `event.type`, for example
+`incident.created`, from the `{"event":{"id","type","issued_at"},"data":{...}}`
+envelope. Rootly resends the same payload on retry, so the repeated `event.id` is
+reported as a duplicate. Rootly retries after 15 seconds, 1 minute and 5 minutes and
+does not document whether `t` is refreshed, so the gateway accepts a `t` within 15
+minutes of the current time in either direction even when
+`BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS` is lower (a higher setting still applies).
+Filters and message expressions can use `event.type`, `payload.event`, and
+`payload.data`.
 
 Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
