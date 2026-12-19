@@ -1991,3 +1991,113 @@ async fn the_group_side_keeps_an_e_tag_restriction() {
 async fn the_group_side_keeps_an_extra_t_value() {
     constraint_case(Constraint::ExtraT).await;
 }
+
+/// Which newer, non-matching mention sits above the older, matching one.
+#[derive(Clone, Copy)]
+enum Newer {
+    /// A newer group mention without the extra `#t`, over an older direct
+    /// mention with it.
+    Group,
+    /// A newer direct mention without the extra `#t`, over an older group
+    /// mention with it.
+    Direct,
+    /// The marker alone (no groups): a newer direct mention without the extra
+    /// `#t`, over an older direct mention with it. Not the pair read, so its
+    /// page is main's.
+    DirectOnly,
+}
+
+/// Every predicate of the pair filter is evaluated before a branch's `LIMIT`: with
+/// an extra `#t` and `limit: 1`, a newer mention that fails the `#t` must not
+/// take the only slot and hide an older one that matches, on the REQ and on
+/// `/query`.
+async fn short_page_case(newer: Newer) {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let (h, g, p) = (
+        channel.to_string(),
+        team.to_string(),
+        bob.public_key().to_hex(),
+    );
+    let (hr, gr, pr) = (["h", h.as_str()], ["g", g.as_str()], ["p", p.as_str()]);
+    let topic = ["t", "topic"];
+    let (older_tags, newer_tags): (Vec<&[&str]>, Vec<&[&str]>) = match newer {
+        Newer::Group => (vec![&hr, &pr, &topic], vec![&hr, &gr]),
+        Newer::Direct => (vec![&hr, &gr, &topic], vec![&hr, &pr]),
+        Newer::DirectOnly => (vec![&hr, &pr, &topic], vec![&hr, &pr]),
+    };
+    let wanted = publish(&f, &alice, 9, "older, matches", &older_tags).await;
+    // The non-matching one must sort newer.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    publish(&f, &alice, 9, "newer, does not match", &newer_tags).await;
+
+    let mut filter = match newer {
+        Newer::DirectOnly => mentions(&bob),
+        _ => groups_mentions(&bob),
+    };
+    let mut tags = filter["#t"].as_array().expect("markers").clone();
+    tags.push(json!("topic"));
+    filter["#t"] = json!(tags);
+    filter["limit"] = json!(1);
+
+    let mut reader = Reader::connect(&f, &bob, None);
+    let frames = reader.req(&f, "s", vec![filter.clone()]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    if matches!(newer, Newer::DirectOnly) {
+        // The marker alone is not the pair read: its generic tags stay with
+        // the post-filter after the page is cut, exactly as on a relay
+        // without group mentions, so the newer mention that fails the `#t`
+        // takes the only slot and the page is empty. That short page is a
+        // separate fix; this pins that the pair read's pushdown does not
+        // change the marker-alone read.
+        assert!(ids(&frames).is_empty(), "{frames:?} wanted={wanted}");
+        return;
+    }
+    assert_eq!(
+        id_set(ids(&frames)),
+        id_set(vec![wanted.clone()]),
+        "{frames:?}"
+    );
+
+    let body = serde_json::to_vec(&[filter]).expect("body");
+    let Json(page) =
+        crate::api::bridge::query_as_member_for_test(&f.state, &f.tenant, &body, bob.public_key())
+            .await
+            .expect("query");
+    let listed: Vec<String> = page
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(id_set(listed), id_set(vec![wanted]));
+}
+
+/// Mutation: drop `push_remaining_tag_values` from the group-side and p-side
+/// queries (leave `#t` to the post-filter) → the newer group mention takes
+/// the only slot and the page is empty → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_newer_group_mention_that_fails_a_tag_does_not_hide_an_older_direct_one() {
+    short_page_case(Newer::Group).await;
+}
+
+/// Mutation: as above, for the other branch → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_newer_direct_mention_that_fails_a_tag_does_not_hide_an_older_group_one() {
+    short_page_case(Newer::Direct).await;
+}
+
+/// The marker alone is left as on main: its generic tags are not pushed, so
+/// the page is short (a separate fix).
+/// Mutation: push the tags for every addressed read, not only the pair →
+/// the page is no longer main's → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_marker_alone_keeps_its_generic_tags_for_the_post_filter() {
+    short_page_case(Newer::DirectOnly).await;
+}
