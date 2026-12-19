@@ -28,7 +28,7 @@ pub(crate) async fn community(state: &AppState, label: &str) -> TenantContext {
     let host = format!("{label}-{}.test", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -45,6 +45,7 @@ pub(crate) fn http_auth(keys: &Keys) -> IngestAuth {
             Scope::ChannelsRead,
         ],
         auth_method: HttpAuthMethod::Nip98,
+        issuer: None,
     }
 }
 
@@ -74,6 +75,49 @@ pub(crate) async fn create_channel(
     channel_id
 }
 
+/// Create a group named `name` by ingesting the kind:9007 that `creator`
+/// signs, with `members` as its initial `p` tags. `Err` is ingest's refusal,
+/// such as a taken group name.
+pub(crate) async fn try_make_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    name: &str,
+    members: &[&Keys],
+) -> Result<Uuid, String> {
+    let id = Uuid::new_v4();
+    let mut tags = vec![
+        Tag::parse(["h", &id.to_string()]).unwrap(),
+        Tag::parse(["name", name]).unwrap(),
+        Tag::parse(["channel_type", "group"]).unwrap(),
+    ];
+    for member in members {
+        tags.push(Tag::parse(["p", &member.public_key().to_hex()]).unwrap());
+    }
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags(tags)
+        .sign_with_keys(creator)
+        .expect("sign 9007");
+    match ingest_event(state, tenant, event, http_auth(creator)).await {
+        Ok(result) if result.accepted => Ok(id),
+        Ok(result) => Err(result.message),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+/// [`try_make_group`] with a fresh name, which must succeed.
+pub(crate) async fn make_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    members: &[&Keys],
+) -> Uuid {
+    let name = format!("group-{}", Uuid::new_v4().simple());
+    try_make_group(state, tenant, creator, &name, members)
+        .await
+        .expect("make group")
+}
+
 /// The current relay-signed group-state event of `kind` for `channel_id`.
 pub(crate) async fn group_state_tags(
     state: &AppState,
@@ -83,12 +127,15 @@ pub(crate) async fn group_state_tags(
 ) -> Vec<Vec<String>> {
     let events = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![kind]),
-            d_tag: Some(channel_id.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            buzz_db::Scope::Community(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![kind]),
+                d_tag: Some(channel_id.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query group state");
     let event = events
@@ -120,7 +167,7 @@ async fn metadata_carries_the_channel_creation_time() {
     };
     let stored = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel")
         .created_at
@@ -309,7 +356,7 @@ async fn create_publishes_labels_after_the_type() {
 
     let record = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert_eq!(record.labels, vec!["workspace", "team:core"]);
@@ -403,7 +450,7 @@ async fn invalid_labels_are_refused() {
         assert!(
             state
                 .db
-                .get_channel(tenant.community(), channel_id)
+                .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
                 .await
                 .is_err(),
             "no channel row for {bad:?}"
@@ -529,7 +576,7 @@ async fn racing_creates_resolve_to_the_same_oldest_channel() {
         async move {
             state
                 .db
-                .get_channel_for_event_write(tenant.community(), id)
+                .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), id))
                 .await
                 .expect("channel")
                 .created_at
@@ -571,12 +618,15 @@ async fn racing_creates_resolve_to_the_same_oldest_channel() {
     for id in [first, second] {
         let stored = state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(id.to_string()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                buzz_db::Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(id.to_string()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .expect("query 39000");
         let event = stored.into_iter().next().expect("39000").event;
@@ -624,7 +674,49 @@ pub(crate) fn test_conn(
     Arc<crate::connection::ConnectionState>,
     tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
 ) {
-    let (send_tx, send_rx) = tokio::sync::mpsc::channel(256);
+    test_conn_with_buffer(tenant, reader, 256)
+}
+
+/// A [`test_conn`] that local fan-out reaches: registered with the
+/// connection manager under `reader`'s pubkey.
+pub(crate) fn live_test_conn(
+    state: &crate::state::AppState,
+    tenant: &TenantContext,
+    reader: &Keys,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
+    let (conn, rx) = test_conn(tenant, reader);
+    state.conn_manager.register(
+        conn.conn_id,
+        conn.send_tx.clone(),
+        tokio::sync::mpsc::channel(4).0,
+        tokio::sync::mpsc::channel(1).0,
+        None,
+        conn.cancel.clone(),
+        tenant.community(),
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        Arc::new(tokio::sync::Mutex::new(Default::default())),
+        3,
+        crate::state::CommunityConnectionControl::new(conn.cancel.clone()),
+    );
+    state
+        .conn_manager
+        .set_authenticated_pubkey(conn.conn_id, reader.public_key().to_bytes().to_vec());
+    (conn, rx)
+}
+
+/// [`test_conn`] with an outbound buffer of `buffer` frames.
+pub(crate) fn test_conn_with_buffer(
+    tenant: &TenantContext,
+    reader: &Keys,
+    buffer: usize,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
+    let (send_tx, send_rx) = tokio::sync::mpsc::channel(buffer);
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
     let cancel = tokio_util::sync::CancellationToken::new();
     let conn = Arc::new(crate::connection::ConnectionState {
@@ -691,12 +783,15 @@ pub(crate) async fn metadata_event_id(
 ) -> String {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![39000]),
-            d_tag: Some(channel_id.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            buzz_db::Scope::Community(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![39000]),
+                d_tag: Some(channel_id.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query 39000")
         .first()
@@ -923,7 +1018,10 @@ async fn create_without_h_tag_is_refused_before_it_is_stored() {
     assert!(
         state
             .db
-            .get_event_by_id(tenant.community(), event_id.as_bytes())
+            .get_event_by_id(
+                buzz_db::Scope::Community(tenant.community()),
+                event_id.as_bytes()
+            )
             .await
             .unwrap()
             .is_none(),
@@ -958,8 +1056,7 @@ async fn removed_creator_join_racing_a_private_switch_is_refused() {
     state
         .db
         .put_member(
-            community_id,
-            channel_id,
+            buzz_db::Scope::Channel(community_id, channel_id),
             &other_bytes,
             Some(buzz_db::channel::MemberRole::Owner),
             Some(&creator_bytes),
@@ -968,7 +1065,11 @@ async fn removed_creator_join_racing_a_private_switch_is_refused() {
         .expect("add a second owner");
     state
         .db
-        .remove_member(community_id, channel_id, &creator_bytes, &other_bytes)
+        .remove_member(
+            buzz_db::Scope::Channel(community_id, channel_id),
+            &creator_bytes,
+            &other_bytes,
+        )
         .await
         .expect("remove the creator");
     state.invalidate_membership(&tenant, channel_id, &creator_bytes);
@@ -1037,7 +1138,10 @@ async fn removed_creator_join_racing_a_private_switch_is_refused() {
 
     let role = state
         .db
-        .get_member_role(community_id, channel_id, &creator_bytes)
+        .get_member_role(
+            buzz_db::Scope::Channel(community_id, channel_id),
+            &creator_bytes,
+        )
         .await
         .expect("read creator role");
     assert_eq!(
@@ -1072,15 +1176,15 @@ enum HoldPublisher {
 /// holds the join after its read behind the lock until the edit is waiting
 /// for that lock, so the edit must still win with its own state.
 ///
-/// Both legs also check the timestamps: every kind:39000 publication for
-/// the coordinate, replaced rows included, leaves exactly one row, and
-/// their `created_at` strictly increase in storage order. The live event is
-/// first pinned an hour ahead, so each publication's timestamp is the live
-/// one plus a second and the clock cannot separate the two publishers.
-/// Mutation: take the live `created_at` before the lock → RED every time:
-/// the publisher that locks second computes the same second as the first,
-/// and either loses the id tie and leaves no row, or wins it and repeats
-/// the second.
+/// Both legs also check the timestamps. A superseded kind:39000 is deleted,
+/// so the coordinate stores exactly one row, and it is two seconds past the
+/// pinned one: each of the two publications stored the live `created_at`
+/// plus a second. The live event is first pinned an hour ahead, so the clock
+/// cannot separate the two publishers. Mutation: take the live `created_at`
+/// before the lock → RED every time: the publisher that locks second
+/// computes the same second as the first, and either loses the id tie and
+/// stores nothing, or wins it and repeats the second; either way the live
+/// row is one second past the pinned one.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_publisher_that_read_before_an_edit_cannot_replace_it() {
@@ -1089,8 +1193,10 @@ async fn a_publisher_that_read_before_an_edit_cannot_replace_it() {
     }
 }
 
-/// `created_at` of every relay-signed kind:39000 row for `channel_id`,
-/// replaced rows included, in storage order.
+/// `created_at` of every stored relay-signed kind:39000 row for
+/// `channel_id`, in storage order. Superseded rows are deleted, so a
+/// soft-deleted row here would come only from channel deletion or an older
+/// relay.
 async fn stored_metadata_created_at(
     state: &AppState,
     tenant: &TenantContext,
@@ -1117,7 +1223,7 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -1150,14 +1256,21 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
     assert!(
         state
             .db
-            .replace_addressable_event(tenant.community(), &pinned, Some(channel_id))
+            .replace_addressable_event(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &pinned
+            )
             .await
             .expect("store pinned kind:39000")
             .1
     );
-    let rows_before = stored_metadata_created_at(&state, &tenant, channel_id)
-        .await
-        .len();
+    let pinned_at = chrono::DateTime::from_timestamp(pinned.created_at.as_secs() as i64, 0)
+        .expect("pinned created_at");
+    assert_eq!(
+        stored_metadata_created_at(&state, &tenant, channel_id).await,
+        [pinned_at],
+        "{hold:?}: the pinned kind:39000 deleted the heads it superseded"
+    );
 
     let (arrived, release) = match hold {
         HoldPublisher::BeforeLock => {
@@ -1233,15 +1346,11 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
         !tags.contains(&vec!["auto_join".to_string()]),
         "{hold:?}: the join's stale kind:39000 replaced the edit's: {tags:?}"
     );
-    let created_at = stored_metadata_created_at(&state, &tenant, channel_id).await;
     assert_eq!(
-        created_at.len(),
-        rows_before + 2,
-        "{hold:?}: the join and the edit each leave one kind:39000 row: {created_at:?}"
-    );
-    assert!(
-        created_at.windows(2).all(|pair| pair[0] < pair[1]),
-        "{hold:?}: kind:39000 timestamps must strictly increase in storage order: {created_at:?}"
+        stored_metadata_created_at(&state, &tenant, channel_id).await,
+        [pinned_at + chrono::Duration::seconds(2)],
+        "{hold:?}: the join and the edit each publish one second past the live kind:39000, \
+         and each deletes the head it supersedes"
     );
 }
 
@@ -1287,7 +1396,7 @@ async fn a_taken_open_name_is_refused_as_a_client_error() {
     assert!(
         state
             .db
-            .get_channel(tenant.community(), second)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), second))
             .await
             .is_err(),
         "the refused create stores no channel"
@@ -1296,7 +1405,7 @@ async fn a_taken_open_name_is_refused_as_a_client_error() {
     let other = create_channel(&state, &tenant, &owner, &[]).await;
     let before = state
         .db
-        .get_channel(tenant.community(), other)
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), other))
         .await
         .expect("channel")
         .name;
@@ -1319,7 +1428,7 @@ async fn a_taken_open_name_is_refused_as_a_client_error() {
     assert_eq!(
         state
             .db
-            .get_channel(tenant.community(), other)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), other))
             .await
             .expect("channel")
             .name,
@@ -1358,6 +1467,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     for (keys, role) in [(&operator, "operator"), (&moderator, "moderator")] {
         state
             .db
+            .control_plane()
             .upsert_relay_operator(
                 &keys.public_key().to_bytes(),
                 role,
@@ -1382,7 +1492,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     let name = |state: Arc<AppState>| async move {
         state
             .db
-            .get_channel(community_id, channel)
+            .get_channel(buzz_db::Scope::Channel(community_id, channel))
             .await
             .expect("channel")
             .name
@@ -1410,7 +1520,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     // owner still may not edit it while it is archived.
     state
         .db
-        .archive_channel(community_id, channel)
+        .archive_channel(buzz_db::Scope::Channel(community_id, channel))
         .await
         .expect("archive");
     match ingest_event(
@@ -1440,7 +1550,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     assert!(
         state
             .db
-            .get_channel(community_id, channel)
+            .get_channel(buzz_db::Scope::Channel(community_id, channel))
             .await
             .expect("channel")
             .archived_at
@@ -1459,7 +1569,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     let owned = create_channel(&state, &tenant, &operator, &[]).await;
     state
         .db
-        .archive_channel(community_id, owned)
+        .archive_channel(buzz_db::Scope::Channel(community_id, owned))
         .await
         .expect("archive");
     let rename = EventBuilder::new(Kind::Custom(9002), "")
@@ -1475,7 +1585,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     assert!(renamed.accepted, "{}", renamed.message);
     let owned = state
         .db
-        .get_channel(community_id, owned)
+        .get_channel(buzz_db::Scope::Channel(community_id, owned))
         .await
         .expect("channel");
     assert_eq!(owned.name, "renamed-by-owning-operator");
@@ -1486,7 +1596,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     let hidden = create_channel(&state, &tenant, &operator, &[&["unlisted", "true"]]).await;
     state
         .db
-        .archive_channel(community_id, hidden)
+        .archive_channel(buzz_db::Scope::Channel(community_id, hidden))
         .await
         .expect("archive");
     let rename = EventBuilder::new(Kind::Custom(9002), "")
@@ -1504,7 +1614,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     assert_ne!(
         state
             .db
-            .get_channel(community_id, hidden)
+            .get_channel(buzz_db::Scope::Channel(community_id, hidden))
             .await
             .expect("channel")
             .name,
@@ -1528,6 +1638,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
     let operator = Keys::generate();
     state
         .db
+        .control_plane()
         .upsert_relay_operator(
             &operator.public_key().to_bytes(),
             "operator",
@@ -1550,7 +1661,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         let channel = create_channel(&state, &tenant, &owner, &[]).await;
         let before = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel")
             .name;
@@ -1569,7 +1680,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         .unwrap_or_else(|error| panic!("{change:?}: owner change: {error:?}"));
         assert!(hidden.accepted, "{change:?}: {}", hidden.message);
 
-        let error = super::side_effects::persist_edit_metadata(&tenant, &rename, &state)
+        let error = super::side_effects::persist_edit_metadata(&tenant, &rename, &state, false)
             .await
             .err()
             .unwrap_or_else(|| panic!("{change:?}: the rename must be refused"));
@@ -1579,7 +1690,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         );
         let after = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel")
             .name;
@@ -1601,6 +1712,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     let operator = Keys::generate();
     state
         .db
+        .control_plane()
         .upsert_relay_operator(
             &operator.public_key().to_bytes(),
             "operator",
@@ -1614,12 +1726,14 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     let (dm, _) = state
         .db
         .open_dm(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &[
                 &owner.public_key().to_bytes(),
                 &other.public_key().to_bytes(),
             ],
             &owner.public_key().to_bytes(),
+            false,
+            &|_: &str, _: &[u8]| Ok(()),
         )
         .await
         .expect("open dm");
@@ -1627,7 +1741,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     for (label, channel) in [("private", private), ("unlisted", unlisted), ("dm", dm.id)] {
         let before = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel");
         if label == "unlisted" {
@@ -1647,9 +1761,235 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
         }
         let after = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel");
         assert_eq!(after.name, before.name, "{label}");
     }
+}
+
+/// Ingest a kind:9000 from `actor` putting `target` in `channel_id` as `role`.
+async fn put_role(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    actor: &Keys,
+    channel_id: Uuid,
+    target: &Keys,
+    role: &str,
+) {
+    let event = EventBuilder::new(Kind::Custom(9000), "")
+        .tags([
+            Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+            Tag::parse(["p", &target.public_key().to_hex()]).unwrap(),
+            Tag::parse(["role", role]).unwrap(),
+        ])
+        .sign_with_keys(actor)
+        .unwrap();
+    ingest_event(state, tenant, event, http_auth(actor))
+        .await
+        .unwrap_or_else(|error| panic!("put {role}: {error:?}"));
+}
+
+async fn workflow_enabled(state: &AppState, tenant: &TenantContext, id: Uuid) -> bool {
+    state
+        .db
+        .get_workflow(buzz_db::Scope::Community(tenant.community()), id)
+        .await
+        .expect("workflow")
+        .enabled
+}
+
+/// A member demoted to writer (or guest) stops running its workflows in the
+/// channel, as after a removal or a leave, so a run waiting on approval cannot
+/// resume. A member who keeps a writing role, and the demoted member's other
+/// channels, are untouched.
+/// Mutation: delete the `disable_departed_member_workflows` call in
+/// `persist_put_user` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn demotion_to_a_role_that_cannot_write_disables_the_workflows() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-demote-workflows").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let other_channel = create_channel(&state, &tenant, &owner, &[]).await;
+
+    let members = [Keys::generate(), Keys::generate(), Keys::generate()];
+    let [writer, guest, stays] = &members;
+    let mut workflows = Vec::new();
+    for member in &members {
+        put_role(&state, &tenant, &owner, channel_id, member, "member").await;
+        state
+            .db
+            .ensure_user(
+                buzz_db::Scope::Home(tenant.community()),
+                &member.public_key().to_bytes(),
+            )
+            .await
+            .expect("ensure workflow owner");
+        let mut ids = Vec::new();
+        for channel in [channel_id, other_channel] {
+            ids.push(
+                state
+                    .db
+                    .create_workflow(
+                        buzz_db::Scope::Channel(tenant.community(), channel),
+                        &member.public_key().to_bytes(),
+                        "wf",
+                        "{}",
+                        &[7u8; 32],
+                    )
+                    .await
+                    .expect("create workflow"),
+            );
+        }
+        workflows.push(ids);
+    }
+    for ids in &workflows {
+        for id in ids {
+            assert!(workflow_enabled(&state, &tenant, *id).await);
+        }
+    }
+
+    put_role(&state, &tenant, &owner, channel_id, writer, "writer").await;
+    put_role(&state, &tenant, &owner, channel_id, guest, "guest").await;
+    put_role(&state, &tenant, &owner, channel_id, stays, "admin").await;
+
+    assert!(!workflow_enabled(&state, &tenant, workflows[0][0]).await);
+    assert!(!workflow_enabled(&state, &tenant, workflows[1][0]).await);
+    assert!(workflow_enabled(&state, &tenant, workflows[2][0]).await);
+    for ids in &workflows {
+        assert!(
+            workflow_enabled(&state, &tenant, ids[1]).await,
+            "workflows in another channel keep running"
+        );
+    }
+}
+
+/// A writer's kind:9021 in an open channel is a no-op: it keeps its writer
+/// role and the join is not announced again (no second `member_joined` notice,
+/// group state or kind:44100).
+/// Mutation: delete the writer check in `join_channel_as_self` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_rejoining_an_open_channel_is_not_announced_again() {
+    use crate::handlers::side_effects::{join_channel_as_self, SelfJoinOutcome};
+    let state = state().await;
+    let tenant = community(&state, "group-state-writer-rejoin").await;
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    put_role(&state, &tenant, &owner, channel_id, &writer, "writer").await;
+
+    let writer_hex = writer.public_key().to_hex();
+    let announcements = || async {
+        let notifications = state
+            .db
+            .count_events(
+                buzz_db::Scope::Home(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
+                    p_tag_hex: Some(writer_hex.clone()),
+                    global_only: true,
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
+            .await
+            .expect("count 44100");
+        let joined = state
+            .db
+            .query_events(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &EventQuery {
+                    kinds: Some(vec![40099]),
+                    channel_id: Some(channel_id),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
+            .await
+            .expect("query 40099")
+            .iter()
+            .filter_map(|stored| {
+                serde_json::from_str::<serde_json::Value>(&stored.event.content).ok()
+            })
+            .filter(|content| content["type"] == "member_joined" && content["target"] == writer_hex)
+            .count();
+        (notifications, joined)
+    };
+    let before = announcements().await;
+    assert_eq!(before, (1, 1), "the grant announced itself once");
+
+    for _ in 0..2 {
+        let outcome =
+            join_channel_as_self(&tenant, &state, channel_id, &writer.public_key().to_bytes())
+                .await
+                .expect("a writer's self-join");
+        assert!(matches!(outcome, SelfJoinOutcome::AlreadyMember));
+    }
+
+    assert_eq!(announcements().await, before, "no repeated announcement");
+    assert_eq!(
+        state
+            .db
+            .get_member_role(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &writer.public_key().to_bytes()
+            )
+            .await
+            .expect("role")
+            .as_deref(),
+        Some("writer"),
+        "the writer keeps its role"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_counts_its_own_entry_only_where_its_token_reaches() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-writer-self-count").await;
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel_a = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let channel_b = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    put_role(&state, &tenant, &owner, channel_a, &writer, "writer").await;
+
+    let own_entry: nostr::Filter = serde_json::from_value(serde_json::json!({
+        "kinds": [39002],
+        "#d": [channel_a.to_string()],
+        "#p": [writer.public_key().to_hex()],
+    }))
+    .expect("filter");
+    let count_scoped_to = |channels: Option<Vec<Uuid>>| {
+        let (conn, mut rx) = test_conn(&tenant, &writer);
+        if channels.is_some() {
+            let mut auth = conn.auth_state.lock().expect("auth state");
+            let crate::connection::AuthState::Authenticated(ctx) = &mut *auth else {
+                panic!("test connection is authenticated");
+            };
+            ctx.channel_ids = channels;
+        }
+        let (state, filter) = (state.clone(), own_entry.clone());
+        async move {
+            crate::handlers::count::handle_count("c".into(), vec![filter], conn, state).await;
+            let axum::extract::ws::Message::Text(text) = rx.try_recv().expect("COUNT reply") else {
+                panic!("expected a text frame");
+            };
+            let reply: serde_json::Value = serde_json::from_str(&text).expect("relay frame");
+            assert_eq!(reply[0], "COUNT", "{reply}");
+            reply[2]["count"].as_u64().expect("count")
+        }
+    };
+
+    assert_eq!(count_scoped_to(None).await, 1, "an unscoped token");
+    assert_eq!(
+        count_scoped_to(Some(vec![channel_a])).await,
+        1,
+        "a token scoped to the channel"
+    );
+    assert_eq!(
+        count_scoped_to(Some(vec![channel_b])).await,
+        0,
+        "a token scoped to another channel must not learn the membership"
+    );
 }

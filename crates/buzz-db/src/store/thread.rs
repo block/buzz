@@ -17,7 +17,7 @@ use buzz_core::CommunityId;
 
 use crate::{
     error::Result, event::row_to_stored_event, route_proof::ChannelScoped, Db, ReadSession,
-    ReadSessionInner, RouteDecision, RoutePredicate,
+    ReadSessionInner, RouteDecision, RoutePredicate, Scope,
 };
 
 /// [`THREAD_PARTICIPANT_SCAN_LIMIT`] as a literal, so SQL can `concat!` it.
@@ -196,6 +196,10 @@ pub async fn insert_thread_metadata(
     )
     .await?;
 
+    // Every row written below names `channel_id`. A missing channel returns
+    // `DbError::NotFound` and writes nothing.
+    crate::store::reference_check::require_channel(tx.conn(), community_id, channel_id).await?;
+
     let result = sqlx::query(
         r#"
         INSERT INTO thread_metadata
@@ -330,6 +334,27 @@ pub async fn get_thread_replies(
     limit: u32,
     cursor: Option<&[u8]>,
 ) -> Result<Vec<ThreadReply>> {
+    get_thread_replies_scoped(
+        pool,
+        community_id,
+        None,
+        root_event_id,
+        depth_limit,
+        limit,
+        cursor,
+    )
+    .await
+}
+
+pub(crate) async fn get_thread_replies_scoped(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Option<Uuid>,
+    root_event_id: &[u8],
+    depth_limit: Option<u32>,
+    limit: u32,
+    cursor: Option<&[u8]>,
+) -> Result<Vec<ThreadReply>> {
     let mut conn = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::SubscriptionHistory,
@@ -338,6 +363,7 @@ pub async fn get_thread_replies(
     get_thread_replies_on(
         &mut conn,
         community_id,
+        channel_id,
         root_event_id,
         depth_limit,
         limit,
@@ -353,6 +379,7 @@ pub async fn get_thread_replies(
 pub(crate) async fn get_thread_replies_on(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     root_event_id: &[u8],
     depth_limit: Option<u32>,
     limit: u32,
@@ -417,6 +444,10 @@ pub(crate) async fn get_thread_replies_on(
         "#,
         );
 
+        if channel_id.is_some() {
+            sql.push_str(&format!(" AND tm.channel_id = ${param_idx}"));
+            param_idx += 1;
+        }
         if depth_limit.is_some() {
             sql.push_str(&format!(" AND tm.depth <= ${param_idx}"));
             param_idx += 1;
@@ -444,10 +475,14 @@ pub(crate) async fn get_thread_replies_on(
             " ORDER BY tm.event_created_at ASC, tm.event_id ASC LIMIT ${param_idx}"
         ));
 
+        // scope-lint: manual: base SQL has tm.community_id = $1; pushes only append AND terms
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community_id.as_uuid())
             .bind(root_event_id);
 
+        if let Some(ch) = channel_id {
+            q = q.bind(ch);
+        }
         if let Some(dl) = depth_limit {
             q = q.bind(dl as i32);
         }
@@ -525,6 +560,7 @@ pub async fn get_thread_summary(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
     let row = sqlx::query(concat!(
         "SELECT root.reply_count, root.descendant_count, root.last_reply_at, ",
         recent_thread_participants_sql!(""),
@@ -637,10 +673,13 @@ pub(crate) async fn get_channel_window_on(
     if cursor.is_some() {
         // Composite keyset: with ORDER BY created_at DESC, id ASC, the page
         // after (ts, id) is created_at < ts OR (created_at = ts AND id > id).
+        // The redundant upper bound gives PostgreSQL an index range start
+        // instead of filtering every newer row at a deep cursor.
         let ts_idx = param_idx;
         let id_idx = param_idx + 1;
         sql.push_str(&format!(
-            " AND (e.created_at < ${ts_idx} OR (e.created_at = ${ts_idx} AND e.id > ${id_idx}))"
+            " AND e.created_at <= ${ts_idx} \
+             AND (e.created_at < ${ts_idx} OR (e.created_at = ${ts_idx} AND e.id > ${id_idx}))"
         ));
         param_idx += 2;
     }
@@ -677,6 +716,7 @@ pub(crate) async fn get_channel_window_on(
         pass_sql.push_str(&format!(
             " ORDER BY e.created_at DESC, e.id ASC LIMIT ${param_idx}"
         ));
+        // scope-lint: manual: base SQL has e.community_id = $1; passes only append AND terms
         let mut q = sqlx::query(sqlx::AssertSqlSafe(pass_sql))
             .bind(community_id.as_uuid())
             .bind(channel_id);
@@ -765,6 +805,7 @@ pub(crate) async fn get_channel_window_on(
         .map(|r| r.stored_event.event.id.as_bytes().to_vec())
         .collect();
     if !roots.is_empty() {
+        // scope-lint: manual: macro subselects on thread_metadata and events bind community_id = $1
         let participant_rows = sqlx::query(concat!(
             "SELECT root.event_id, ",
             recent_thread_participants_sql!(""),
@@ -866,14 +907,15 @@ pub async fn get_thread_metadata_by_event(
 
 impl Db {
     /// Insert thread metadata.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "insert_thread_metadata", system = "postgresql")]
     pub async fn insert_thread_metadata(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: DateTime<Utc>,
-        channel_id: Uuid,
         parent_event_id: Option<&[u8]>,
         parent_event_created_at: Option<DateTime<Utc>>,
         root_event_id: Option<&[u8]>,
@@ -881,6 +923,7 @@ impl Db {
         depth: i32,
         broadcast: bool,
     ) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::thread::insert_thread_metadata(
             &self.pool,
             community_id,
@@ -918,20 +961,28 @@ impl Db {
     /// A head fetch routed under Predicate A skips the re-run: bounded
     /// staleness (missing at most the freshest budget-window of replies) is
     /// exactly the semantic the head gate accepts.
+    ///
+    /// Scope: any community scope (lookup by root event id). The caller passes
+    /// the most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_thread_replies", system = "postgresql")]
     pub async fn get_thread_replies(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         root_event_id: &[u8],
         depth_limit: Option<u32>,
         limit: u32,
         cursor: Option<&[u8]>,
     ) -> Result<Vec<crate::thread::ThreadReply>> {
+        let community_id = scope.community_key()?;
+        let channel_id = match scope {
+            Scope::Channel(_, ch) => Some(ch),
+            _ => None,
+        };
         let (path, predicate): (&'static str, RoutePredicate) = match cursor {
             Some(_) => (
                 "thread_cursor",
                 RoutePredicate::CoveredPostVerified {
-                    proof: ChannelScoped::from_thread_metadata_join(),
+                    proof: ChannelScoped::from_thread_metadata_join(community_id, channel_id),
                 },
             ),
             None => ("thread_head", RoutePredicate::Bounded),
@@ -947,6 +998,7 @@ impl Db {
             match crate::thread::get_thread_replies_on(
                 &mut tx,
                 community_id,
+                channel_id,
                 root_event_id,
                 depth_limit,
                 limit,
@@ -984,7 +1036,7 @@ impl Db {
                     // Mid-request replica failure (e.g. a hot-standby
                     // recovery conflict) fails closed to the writer.
                     tracing::warn!(
-                        error = %e,
+                        error_kind = %e.kind(),
                         path,
                         "replica thread query failed; re-running on writer"
                     );
@@ -992,9 +1044,10 @@ impl Db {
                 }
             }
         }
-        crate::thread::get_thread_replies(
+        crate::thread::get_thread_replies_scoped(
             &self.pool,
             community_id,
+            channel_id,
             root_event_id,
             depth_limit,
             limit,
@@ -1004,29 +1057,36 @@ impl Db {
     }
 
     /// Fetch aggregated thread stats.
+    ///
+    /// Scope: any community scope (lookup by event id). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_thread_summary", system = "postgresql")]
     pub async fn get_thread_summary(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
     ) -> Result<Option<crate::thread::ThreadSummary>> {
+        let community_id = scope.community_key()?;
         crate::thread::get_thread_summary(&self.pool, community_id, event_id).await
     }
 
     /// Resolve channel-scoped reply IDs, including tombstones, to current root
     /// summaries on the writer. Returns metadata only, never target payloads.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "resolve_thread_root_summaries", system = "postgresql")]
     pub async fn resolve_thread_root_summaries(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         target_ids: &[Vec<u8>],
     ) -> Result<Vec<(Vec<u8>, ThreadSummary)>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
+        // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
         let rows = sqlx::query(concat!(
             "SELECT root.event_id, root.reply_count, root.descendant_count, root.last_reply_at, ",
             recent_thread_participants_sql!("AND tm.channel_id = root.channel_id"),
@@ -1065,15 +1125,16 @@ impl Db {
     ///
     /// Convenience wrapper over [`Db::get_channel_window_with_session`] for
     /// callers with no follow-up queries; the serving session is released.
+    ///
+    /// Scope: [`Scope::Channel`].
     pub async fn get_channel_window(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         limit: u32,
         cursor: Option<(DateTime<Utc>, Vec<u8>)>,
         kind_filter: Option<&[u32]>,
     ) -> Result<crate::thread::ChannelWindow> {
-        self.get_channel_window_with_session(community_id, channel_id, limit, cursor, kind_filter)
+        self.get_channel_window_with_session(scope, limit, cursor, kind_filter)
             .await
             .map(|(window, _session)| window)
     }
@@ -1106,15 +1167,17 @@ impl Db {
     /// writer would only repeat) fails closed to the writer and is recorded
     /// in `buzz_db_route_decision`. A busy reader rejects the read as
     /// retryable instead (see [`Db::route_read`]).
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "get_channel_window", system = "postgresql")]
     pub async fn get_channel_window_with_session(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         limit: u32,
         cursor: Option<(DateTime<Utc>, Vec<u8>)>,
         kind_filter: Option<&[u32]>,
     ) -> Result<(crate::thread::ChannelWindow, ReadSession)> {
+        let (community_id, channel_id) = scope.channel_key()?;
         let path: &'static str = if cursor.is_some() {
             "channel_cursor"
         } else {
@@ -1123,7 +1186,7 @@ impl Db {
         match self
             .route_read(
                 path,
-                RoutePredicate::from_channel_cursor(channel_id, &cursor),
+                RoutePredicate::from_channel_cursor(community_id, channel_id, &cursor),
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
             .await?
@@ -1166,7 +1229,7 @@ impl Db {
                         // answered. Dropping `tx` rolls the reader
                         // transaction back.
                         tracing::warn!(
-                            error = %e,
+                            error_kind = %e.kind(),
                             path,
                             "replica window query failed; re-running on writer"
                         );
@@ -1194,12 +1257,16 @@ impl Db {
     }
 
     /// Look up a single thread_metadata row by event_id.
+    ///
+    /// Scope: any community scope (lookup by event id). The caller passes the
+    /// most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_thread_metadata_by_event", system = "postgresql")]
     pub async fn get_thread_metadata_by_event(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
     ) -> Result<Option<crate::thread::ThreadMetadataRecord>> {
+        let community_id = scope.community_key()?;
         crate::thread::get_thread_metadata_by_event(&self.pool, community_id, event_id).await
     }
 }
@@ -1351,7 +1418,7 @@ mod postgres_tests {
             }
         }
         db.soft_delete_event_and_update_thread(
-            communities[0],
+            Scope::Community(communities[0]),
             reply.id.as_bytes(),
             Some(root.id.as_bytes()),
             Some(root.id.as_bytes()),
@@ -1360,7 +1427,10 @@ mod postgres_tests {
         .expect("delete only A");
         for (community, expected) in [(communities[0], 0), (communities[1], 1)] {
             let summaries = db
-                .resolve_thread_root_summaries(community, channel, &[reply.id.as_bytes().to_vec()])
+                .resolve_thread_root_summaries(
+                    Scope::Channel(community, channel),
+                    &[reply.id.as_bytes().to_vec()],
+                )
                 .await
                 .expect("metadata query");
             assert_eq!(summaries.len(), 1);
@@ -1369,8 +1439,7 @@ mod postgres_tests {
         }
         assert!(db
             .resolve_thread_root_summaries(
-                communities[0],
-                Uuid::new_v4(),
+                Scope::Channel(communities[0], Uuid::new_v4()),
                 &[reply.id.as_bytes().to_vec()]
             )
             .await
@@ -2815,7 +2884,7 @@ mod postgres_tests {
         let latest_reply = reply_at(&latest, window + 1);
         insert_reply(&pool, community, channel.id, &root, &latest_reply, false).await;
         db.soft_delete_event_and_update_thread(
-            community,
+            Scope::Community(community),
             deleted_reply.id.as_bytes(),
             Some(root.id.as_bytes()),
             Some(root.id.as_bytes()),
@@ -2853,8 +2922,7 @@ mod postgres_tests {
 
         let resolved = db
             .resolve_thread_root_summaries(
-                community,
-                channel.id,
+                Scope::Channel(community, channel.id),
                 &[deleted_reply.id.as_bytes().to_vec()],
             )
             .await

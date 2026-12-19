@@ -2,6 +2,7 @@ use super::revocation_postgres_tests::{
     claim_relay_invite_outcome, fixture, named_pool, wait_for_lock,
 };
 use super::*;
+use crate::Scope;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -13,12 +14,18 @@ async fn authorization_owner_writer_waits_before_claim_owner_row_and_links_once(
             .await
             .unwrap();
     }
-    let mut claim = pool.begin().await.unwrap();
-    lock_admission(&mut claim, community).await.unwrap();
+    let mut claim = crate::begin_community_write_transaction(
+        &pool,
+        community,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await
+    .unwrap();
+    lock_admission(claim.conn(), community).await.unwrap();
     let (writer_pool, name) = named_pool().await;
     let setter = tokio::spawn(async move {
         Db::from_pool(writer_pool)
-            .set_agent_owner_for_authorization(community, &[2; 32], &[4; 32])
+            .set_agent_owner_for_authorization(Scope::Home(community), &[2; 32], &[4; 32])
             .await
     });
     wait_for_lock(&pool, &name, "advisory", &setter).await;
@@ -26,7 +33,7 @@ async fn authorization_owner_writer_waits_before_claim_owner_row_and_links_once(
     // If the setter locks the user first, this bounded operation cannot finish.
     let written = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        super::claim_owner::persist_claim_owner(&mut claim, community, &claimant, Some(&owner)),
+        super::claim_owner::persist_claim_owner(&mut claim, &claimant, Some(&owner)),
     )
     .await
     .unwrap()
@@ -105,9 +112,15 @@ async fn linking_banned_owner_revokes_agent_invites_but_timeout_does_not() {
                 .await
                 .unwrap();
         }
-        let invite = mint_relay_invite(&pool, community, &issuer, 3600, Some(1))
-            .await
-            .unwrap();
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            Some(1),
+        )
+        .await
+        .unwrap();
         if banned {
             crate::moderation::ban_member(&pool, community, &[4; 32], &[3; 32], None, None)
                 .await
@@ -189,9 +202,15 @@ async fn linking_banned_owner_revokes_agent_invites_but_timeout_does_not() {
 async fn marker_writers_serialize_before_rows_and_commit_revocation_with_marker() {
     for timeout in [false, true] {
         let (pool, community, issuer, _) = fixture().await;
-        let invite = mint_relay_invite(&pool, community, &issuer, 3600, None)
-            .await
-            .unwrap();
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .unwrap();
         for key in [[1; 32], [4; 32]] {
             crate::user::ensure_user(&pool, community, &key)
                 .await
@@ -200,9 +219,15 @@ async fn marker_writers_serialize_before_rows_and_commit_revocation_with_marker(
         crate::user::set_agent_owner(&pool, community, &[4; 32], &[1; 32])
             .await
             .unwrap();
-        let agent_invite = mint_relay_invite(&pool, community, &hex::encode([4; 32]), 3600, None)
-            .await
-            .unwrap();
+        let agent_invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &hex::encode([4; 32]),
+            InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .unwrap();
         if timeout {
             // A timeout must also repair revocation for an existing active ban,
             // rather than revoking invites for timeout-only principals.
@@ -340,7 +365,7 @@ async fn linked_authorization_owner_and_missing_agent_do_not_wait_on_admission()
     for owner in [[4; 32], [6; 32]] {
         assert!(!tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            db.set_agent_owner_for_authorization(community, &[2; 32], &owner)
+            db.set_agent_owner_for_authorization(Scope::Home(community), &[2; 32], &owner)
         )
         .await
         .unwrap()
@@ -349,7 +374,7 @@ async fn linked_authorization_owner_and_missing_agent_do_not_wait_on_admission()
     assert!(matches!(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            db.set_agent_owner_for_authorization(community, &[7; 32], &[4; 32])
+            db.set_agent_owner_for_authorization(Scope::Home(community), &[7; 32], &[4; 32])
         )
         .await
         .unwrap(),
@@ -375,4 +400,61 @@ async fn unknown_claim_code_is_rejected_without_waiting_on_admission() {
     .unwrap();
     assert_eq!(outcome, ClaimOutcome::Invalid);
     held.rollback().await.unwrap();
+}
+
+/// While the owner writer waits for the agent row, a concurrent removal
+/// must already be excluded. A standalone grant read would leave it free.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn virtual_owner_writer_holds_grant_while_waiting_for_agent() {
+    let (pool, community, _, _) = fixture().await;
+    let agent = [2; 32];
+    let owner = [4; 32];
+    for key in [agent, owner] {
+        crate::user::ensure_user(&pool, community, &key)
+            .await
+            .unwrap();
+    }
+    let generation = sqlx::query_scalar(
+        "INSERT INTO nip_fi_virtual_grants (community_id, pubkey, generation)
+         VALUES ($1, $2, nextval('nip_fi_virtual_grant_generation')) RETURNING generation",
+    )
+    .bind(community.as_uuid())
+    .bind(owner.as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2 FOR UPDATE")
+        .bind(community.as_uuid())
+        .bind(agent.as_slice())
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let (writer, name) = named_pool().await;
+    let setter = tokio::spawn(async move {
+        Db::from_pool(writer)
+            .set_agent_owner_for_virtual_grant(
+                Scope::Home(community),
+                &agent,
+                crate::nip_fi_virtual::VirtualGrant {
+                    principal: owner,
+                    generation,
+                },
+            )
+            .await
+    });
+    wait_for_lock(&pool, &name, "transactionid", &setter).await;
+    let unlocked = sqlx::query(
+        "SELECT 1 FROM nip_fi_virtual_grants WHERE community_id = $1 AND pubkey = $2
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(community.as_uuid())
+    .bind(owner.as_slice())
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    held.rollback().await.unwrap();
+    assert!(setter.await.unwrap().unwrap());
+    assert!(unlocked.is_none(), "grant lock must span the owner write");
 }

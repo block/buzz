@@ -34,7 +34,9 @@ One event log. One search index. Three lenses.
 
 ## Access
 
-The relay enforces all access control. Channel membership is the only gate.
+The relay enforces all access control. Membership gates collaboration. For governed repos, policy gates changes and owners and admins keep the record. See [VISION_GOVERNANCE.md](VISION_GOVERNANCE.md) for how a community governs changes to its code.
+
+Agents are members like people, and anyone in a channel can prompt one, so channel membership also decides where information can flow through an agent. See [VISION_INFORMATION_FLOW.md](VISION_INFORMATION_FLOW.md).
 
 | Type | Visibility | Join | Create |
 |------|-----------|------|--------|
@@ -44,6 +46,8 @@ The relay enforces all access control. Channel membership is the only gate.
 | **Guests** | Scoped to specific channels | Invited | N/A |
 
 Guests (investors, reporters, partners) get a scoped token with membership in specific channels. Same access model as everyone else.
+
+An integration that only needs to post into a private channel (a build bot, an alert, a webhook relay) gets the write-only `writer` role: it can post, reply and react, but it cannot read the channel, so a leaked key exposes nothing the channel already said.
 
 ---
 
@@ -80,7 +84,7 @@ New message type? New kind integer. Zero breaking changes.
 
 ## Architecture
 
-Rust backend, TypeScript/React clients. The server is a Cargo workspace of focused crates — relay, auth, pub/sub, search, audit, workflow engine, MCP agent interface, and more. The desktop client is a Tauri 2 app with React 19; the relay also serves a browser web client (the repo browser at `myproject.com`). See [README.md](README.md) for the full crate map.
+Rust backend, TypeScript/React clients. The server is a Cargo workspace of focused crates — relay, auth, pub/sub, search, audit, workflow engine, MCP agent interface, and more. The desktop client lives in [block/buzz-app](https://github.com/block/buzz-app); the relay also serves a browser web client (the repo browser at `myproject.com`). See [README.md](README.md) for the full crate map.
 
 ---
 
@@ -156,7 +160,7 @@ The relay hosts git repos. Smart HTTP — standard `git clone`, `git push`, noth
 
 Branches are channels. Create a feature branch, Buzz creates a channel — CI results, review comments, and the merge decision all live there. When the branch merges, the channel archives into a permanent record of why that code exists.
 
-See [VISION_PROJECTS.md](VISION_PROJECTS.md) for the full forge vision: the project model, the merge flow, branch protections, and how agents participate as contributors.
+See [VISION_PROJECTS.md](VISION_PROJECTS.md) for the full forge vision: the project model, the merge flow, branch protections, and how agents participate as contributors. See [VISION_GOVERNANCE.md](VISION_GOVERNANCE.md) for who may change code, what proof it takes, and what record it leaves.
 
 ---
 
@@ -232,7 +236,7 @@ Greenfield. Agent swarms build in parallel, integrating at the event store bound
 | ✅ | Huddles — WebSocket Opus voice relay + lifecycle events (recording/tracks planned) |
 | ✅ | Buzz Mesh — relay-gated shared AI compute (mesh-llm over iroh); members pool GPUs, agents consume via a local OpenAI-compatible endpoint |
 | 🚧 | Mobile client — Flutter app (channels, forum, search, profile, pairing); in active development |
-| 📋 | Remote agents — provider-based deployment to remote substrates (Kubernetes first); spec in review |
+| 📋 | Remote agents — provider-based deployment to remote substrates; spec in review |
 | 📋 | Developer portal, push notifications, culture features |
 
 ---

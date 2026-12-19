@@ -3,7 +3,7 @@
 //! This store is distinct from NIP-43 relay membership. Membership backfill
 //! orchestration remains with the relay-membership invariant owner.
 
-use buzz_core::CommunityId;
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::Row;
@@ -26,8 +26,11 @@ pub struct AllowlistEntry {
 
 impl Db {
     /// Check if a pubkey is in the allowlist for `community`.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "is_pubkey_allowed", system = "postgresql")]
-    pub async fn is_pubkey_allowed(&self, community: CommunityId, pubkey: &[u8]) -> Result<bool> {
+    pub async fn is_pubkey_allowed(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let community = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authentication,
@@ -45,8 +48,11 @@ impl Db {
     }
 
     /// Check if the community allowlist has any entries (i.e. is enforcement active).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "has_allowlist_entries", system = "postgresql")]
-    pub async fn has_allowlist_entries(&self, community: CommunityId) -> Result<bool> {
+    pub async fn has_allowlist_entries(&self, scope: Scope) -> Result<bool> {
+        let community = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authentication,
@@ -62,14 +68,17 @@ impl Db {
     }
 
     /// Add a pubkey to the community allowlist.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "add_to_allowlist", system = "postgresql")]
     pub async fn add_to_allowlist(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         added_by: &[u8],
         note: Option<&str>,
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -91,12 +100,11 @@ impl Db {
     }
 
     /// Remove a pubkey from the community allowlist.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "remove_from_allowlist", system = "postgresql")]
-    pub async fn remove_from_allowlist(
-        &self,
-        community: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<bool> {
+    pub async fn remove_from_allowlist(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -114,8 +122,11 @@ impl Db {
     }
 
     /// List all pubkeys in the community allowlist.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_allowlist", system = "postgresql")]
-    pub async fn list_allowlist(&self, community: CommunityId) -> Result<Vec<AllowlistEntry>> {
+    pub async fn list_allowlist(&self, scope: Scope) -> Result<Vec<AllowlistEntry>> {
+        let community = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -144,6 +155,7 @@ impl Db {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_core::CommunityId;
     use sqlx::PgPool;
     use uuid::Uuid;
 
@@ -180,58 +192,63 @@ mod postgres_tests {
         let added_by = [9u8; 32];
 
         assert!(db
-            .add_to_allowlist(community_a, &pubkey, &added_by, Some("a-only"))
+            .add_to_allowlist(Scope::Home(community_a), &pubkey, &added_by, Some("a-only"))
             .await
             .expect("add allowlist row"));
         assert!(!db
-            .add_to_allowlist(community_a, &pubkey, &added_by, Some("duplicate"))
+            .add_to_allowlist(
+                Scope::Home(community_a),
+                &pubkey,
+                &added_by,
+                Some("duplicate")
+            )
             .await
             .expect("duplicate allowlist row is idempotent"));
 
         assert!(
-            db.is_pubkey_allowed(community_a, &pubkey)
+            db.is_pubkey_allowed(Scope::Home(community_a), &pubkey)
                 .await
                 .expect("allowlist check A"),
             "pubkey added to A must be allowed in A"
         );
         assert!(
-            !db.is_pubkey_allowed(community_b, &pubkey)
+            !db.is_pubkey_allowed(Scope::Home(community_b), &pubkey)
                 .await
                 .expect("allowlist check B"),
             "pubkey added only to A must not be allowed in B"
         );
         assert!(db
-            .has_allowlist_entries(community_a)
+            .has_allowlist_entries(Scope::Home(community_a))
             .await
             .expect("A has entries"));
         assert!(!db
-            .has_allowlist_entries(community_b)
+            .has_allowlist_entries(Scope::Home(community_b))
             .await
             .expect("B has no entries"));
 
         let listed = db
-            .list_allowlist(community_a)
+            .list_allowlist(Scope::Home(community_a))
             .await
             .expect("list A allowlist");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].pubkey, pubkey);
 
         assert!(
-            !db.remove_from_allowlist(community_b, &pubkey)
+            !db.remove_from_allowlist(Scope::Home(community_b), &pubkey)
                 .await
                 .expect("remove from B is no-op"),
             "removing from B must not delete A's row"
         );
         assert!(db
-            .is_pubkey_allowed(community_a, &pubkey)
+            .is_pubkey_allowed(Scope::Home(community_a), &pubkey)
             .await
             .expect("A still allowed after B remove"));
         assert!(db
-            .remove_from_allowlist(community_a, &pubkey)
+            .remove_from_allowlist(Scope::Home(community_a), &pubkey)
             .await
             .expect("remove from A"));
         assert!(!db
-            .is_pubkey_allowed(community_a, &pubkey)
+            .is_pubkey_allowed(Scope::Home(community_a), &pubkey)
             .await
             .expect("A not allowed after remove"));
     }

@@ -1,4 +1,4 @@
-//! Serialized, bounded partition DDL for `events` and `delivery_log`.
+//! Serialized, bounded partition DDL for `events`.
 //!
 //! The manager issues only two kinds of change: creating a month that no
 //! partition covers, and replacing an empty right-edge catch-all with
@@ -25,6 +25,9 @@ use serde::Serialize;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use tracing::{info, warn};
 
+use super::gin_tuning::{
+    apply_gin_tuning_to_new_children, collect_inherited_gin_tuning, GinIndexTuning,
+};
 use super::{
     add_months, audit_partition_catalog_at, audit_table_on, month_start, partition_name,
     pin_catalog_rendering, qualified_relation_name, validated_months_ahead, MonthCoverageKind,
@@ -361,6 +364,24 @@ pub async fn maintain_partitions(
     maintain_partitions_at(pool, months_ahead, policy, Utc::now()).await
 }
 
+#[cfg(test)]
+pub(super) async fn maintain_partitions_with_gin_tuning(
+    pool: &PgPool,
+    months_ahead: u32,
+    policy: PartitionMaintenancePolicy,
+    gin_tags_tuning: Option<GinIndexTuning>,
+) -> Result<PartitionAudit> {
+    maintain_partitions_with_deadline_and_gin_tuning(
+        pool,
+        months_ahead,
+        policy,
+        Utc::now(),
+        MAINTENANCE_TABLE_DEADLINE,
+        gin_tags_tuning,
+    )
+    .await
+}
+
 pub(super) async fn maintain_partitions_at(
     pool: &PgPool,
     months_ahead: u32,
@@ -378,8 +399,39 @@ async fn maintain_partitions_with_deadline(
     now: DateTime<Utc>,
     table_deadline: Duration,
 ) -> Result<PartitionAudit> {
+    maintain_partitions_with_deadline_and_gin_tuning(
+        pool,
+        months_ahead,
+        policy,
+        now,
+        table_deadline,
+        None,
+    )
+    .await
+}
+
+async fn maintain_partitions_with_deadline_and_gin_tuning(
+    pool: &PgPool,
+    months_ahead: u32,
+    policy: PartitionMaintenancePolicy,
+    now: DateTime<Utc>,
+    table_deadline: Duration,
+    gin_tags_tuning: Option<GinIndexTuning>,
+) -> Result<PartitionAudit> {
+    if let Some(tuning) = gin_tags_tuning {
+        tuning.validate()?;
+    }
     let audit = audit_partition_catalog_at(pool, months_ahead, now).await?;
-    maintain_audited(pool, audit, months_ahead, policy, now, table_deadline).await
+    maintain_audited(
+        pool,
+        audit,
+        months_ahead,
+        policy,
+        now,
+        table_deadline,
+        gin_tags_tuning,
+    )
+    .await
 }
 
 /// Maintain each table described by `audit`, which may be stale by now.
@@ -390,6 +442,7 @@ async fn maintain_audited(
     policy: PartitionMaintenancePolicy,
     now: DateTime<Utc>,
     table_deadline: Duration,
+    gin_tags_tuning: Option<GinIndexTuning>,
 ) -> Result<PartitionAudit> {
     let horizon = validated_months_ahead(months_ahead)?;
     let mut errors = Vec::new();
@@ -408,6 +461,7 @@ async fn maintain_audited(
             policy,
             now,
             table_deadline,
+            gin_tags_tuning,
         )
         .await;
         emit_maintenance_metrics(table_audit, &result);
@@ -443,6 +497,7 @@ async fn maintain_audited(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn maintain_table(
     pool: &PgPool,
     audit: &PartitionTableAudit,
@@ -451,6 +506,7 @@ async fn maintain_table(
     policy: PartitionMaintenancePolicy,
     now: DateTime<Utc>,
     table_deadline: Duration,
+    gin_tags_tuning: Option<GinIndexTuning>,
 ) -> TableMaintenance {
     let change = match plan {
         MaintenancePlan::Noop => return TableMaintenance::done(PartitionMaintenanceOutcome::Noop),
@@ -501,7 +557,14 @@ async fn maintain_table(
     };
     let attempt = tokio::time::timeout_at(
         deadline,
-        apply_change(&mut connection, audit.table, months_ahead, policy, now),
+        apply_change(
+            &mut connection,
+            audit.table,
+            months_ahead,
+            policy,
+            now,
+            gin_tags_tuning,
+        ),
     )
     .await;
     let Ok(attempt) = attempt else {
@@ -553,9 +616,18 @@ async fn apply_change(
     months_ahead: i32,
     policy: PartitionMaintenancePolicy,
     now: DateTime<Utc>,
+    gin_tags_tuning: Option<GinIndexTuning>,
 ) -> Result<LockedAttempt> {
     let mut transaction = connection.begin().await?;
-    let attempt = attempt_change(&mut transaction, table, months_ahead, policy, now).await;
+    let attempt = attempt_change(
+        &mut transaction,
+        table,
+        months_ahead,
+        policy,
+        now,
+        gin_tags_tuning,
+    )
+    .await;
     // End the transaction before the next table starts, on failure too.
     // PostgreSQL sends a failed statement's error before its backend aborts
     // and releases the advisory lock, and a dropped transaction only queues
@@ -589,6 +661,7 @@ async fn attempt_change(
     months_ahead: i32,
     policy: PartitionMaintenancePolicy,
     now: DateTime<Utc>,
+    gin_tags_tuning: Option<GinIndexTuning>,
 ) -> Result<LockedAttempt> {
     configure_maintenance_transaction(transaction).await?;
 
@@ -637,6 +710,7 @@ async fn attempt_change(
             return Ok(LockedAttempt::Refused(reason));
         }
     }
+    // scope-lint: fleet: partition maintenance locks a partitioned table and its counterparts for every community
     // Parent first, in the order writers lock: an insert takes the parent and
     // then the foreign-key counterparts its constraint check reads. Waiting on
     // a counterpart while holding the parent could deadlock with such a writer.
@@ -705,6 +779,17 @@ async fn attempt_change(
         }
     }
 
+    let inherited_gin_tuning = collect_inherited_gin_tuning(
+        transaction,
+        parent.oid,
+        expected
+            .catch_all
+            .as_ref()
+            .map(|catch_all| catch_all.name.as_str()),
+        gin_tags_tuning,
+    )
+    .await?;
+
     let parent_relation = qualified_relation_name(&parent.schema, table);
     if let Some(catch_all) = &expected.catch_all {
         execute_ddl(
@@ -744,6 +829,13 @@ async fn attempt_change(
     }
 
     let new_children = expected.target_names(table);
+    apply_gin_tuning_to_new_children(
+        transaction,
+        parent.oid,
+        &new_children,
+        &inherited_gin_tuning,
+    )
+    .await?;
     grant_parent_readers(transaction, parent.oid, &parent.schema, &new_children).await?;
 
     let after = audit_table_on(transaction, table, months_ahead, now).await?;
@@ -809,6 +901,7 @@ async fn configure_maintenance_transaction(connection: &mut PgConnection) -> Res
 }
 
 async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
+    // scope-lint: fleet: partition maintenance LOCK/DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .execute(&mut *connection)
         .await?;
@@ -816,6 +909,7 @@ async fn lock(connection: &mut PgConnection, sql: &str) -> Result<()> {
 }
 
 async fn execute_ddl(connection: &mut PgConnection, sql: String) -> Result<()> {
+    // scope-lint: fleet: partition maintenance DDL covers whole tables, all communities
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
         .await?;
@@ -1132,14 +1226,19 @@ async fn verify_inheritance(
 
 fn classify_error(error: &DbError) -> PartitionMaintenanceOutcome {
     match error {
-        DbError::Sqlx(sqlx::Error::Database(database)) => match database.code().as_deref() {
-            // A deadlock victim lost a lock race; the next pass retries.
-            Some("55P03" | "40P01") => PartitionMaintenanceOutcome::LockTimeout,
-            Some("57014" | "25P03") => PartitionMaintenanceOutcome::Deadline,
+        // A deadlock victim lost a lock race; the next pass retries.
+        DbError::LockTimeout(_) | DbError::Deadlock(_) => PartitionMaintenanceOutcome::LockTimeout,
+        DbError::Cancelled(_) => PartitionMaintenanceOutcome::Deadline,
+        _ => match error.driver() {
+            // idle_in_transaction_session_timeout
+            Some(sqlx::Error::Database(database))
+                if database.code().as_deref() == Some("25P03") =>
+            {
+                PartitionMaintenanceOutcome::Deadline
+            }
+            Some(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
             _ => PartitionMaintenanceOutcome::Error,
         },
-        DbError::Sqlx(sqlx::Error::PoolTimedOut) => PartitionMaintenanceOutcome::Deadline,
-        _ => PartitionMaintenanceOutcome::Error,
     }
 }
 

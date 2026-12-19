@@ -3,9 +3,9 @@
 //! Channel write permission is checked by the relay's ordinary ingest gates
 //! before this transaction; here the relay only serializes each identity and
 //! compares the expected head.
-use crate::{Db, DbError, Result};
+use crate::{Db, DbError, Result, Scope};
 use buzz_core::artifact::{ArtifactEnvelope, ArtifactOp};
-use buzz_core::{CommunityId, StoredEvent};
+use buzz_core::StoredEvent;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::Row;
 use uuid::Uuid;
@@ -55,7 +55,12 @@ fn removal_marker(keys: &Keys, artifact: Uuid, source: Uuid, prev: &[u8]) -> Res
 
 impl Db {
     /// Check the durable acceptance ledger, which survives redaction and retention.
-    pub async fn artifact_accepted(&self, community: CommunityId, id: &[u8]) -> Result<bool> {
+    ///
+    /// Scope: any community scope (lookup by artifact or event id). The caller
+    /// passes the most specific scope it knows; this is a remaining cross-scope
+    /// query.
+    pub async fn artifact_accepted(&self, scope: Scope, id: &[u8]) -> Result<bool> {
+        let community = scope.community_key()?;
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -71,11 +76,12 @@ impl Db {
     }
 
     /// Current home channel, read before authorizing a move's source.
-    pub async fn artifact_home(
-        &self,
-        community: CommunityId,
-        artifact: Uuid,
-    ) -> Result<Option<Uuid>> {
+    ///
+    /// Scope: any community scope (lookup by artifact or event id). The caller
+    /// passes the most specific scope it knows; this is a remaining cross-scope
+    /// query.
+    pub async fn artifact_home(&self, scope: Scope, artifact: Uuid) -> Result<Option<Uuid>> {
+        let community = scope.community_key()?;
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -94,15 +100,25 @@ impl Db {
     /// the head, and on a move store the source removal. `authorized_source` is
     /// the move source the caller authorized; a head that has since moved elsewhere
     /// conflicts. Relay keys only sign removals.
+    ///
+    /// Scope: [`Scope::Channel`] of the artifact's home, `env.home`; any other
+    /// channel is rejected. A move also writes the source channel, so this is
+    /// a remaining cross-scope write.
     pub async fn accept_artifact(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event: &Event,
         env: &ArtifactEnvelope,
         authorized_source: Option<Uuid>,
         relay_keys: &Keys,
     ) -> Result<ArtifactOutcome> {
-        let mut tx = self.begin_event_write_transaction(community).await?;
+        let (community, home) = scope.channel_key()?;
+        if home != env.home {
+            return Err(invalid("artifact scope is not the artifact home channel"));
+        }
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Channel(community, home))
+            .await?;
         sqlx::query("SET LOCAL statement_timeout='5s'")
             .execute(tx.conn())
             .await?;

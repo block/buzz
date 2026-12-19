@@ -111,17 +111,34 @@ impl fmt::Debug for RevalidationDependencies {
     }
 }
 
+/// Who the verified key acts as, decided by the verifier from the token class,
+/// the owner claim and the OAuth subject class. Never from profile evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorClass {
+    /// A person acting for themselves: `nip-fi+jwt`, or `at+jwt` for a
+    /// resource owner.
+    Person,
+    /// An agent key acting for a verified owner (`nip-fi-agent+jwt`).
+    Agent,
+    /// An OAuth client acting as itself (`at+jwt` client subject).
+    Client,
+}
+
 /// The closed normalized result of a successful assertion validation.
 ///
 /// Origin-sealed: only [`super::verifier`] can construct one.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedAssertion {
     identity: FederatedIdentity,
+    virtual_issuer: bool,
+    grant_generation: Option<i64>,
     profile_assertion: Option<super::public_profile::ProfileAssertion>,
     asserted_key: Option<PublicKey>,
     owner: Option<PublicKey>,
+    actor_class: ActorClass,
     capabilities: CanonicalCapabilities,
     authority_deadlines: Vec<DateTime<Utc>>,
+    issued_at: DateTime<Utc>,
     assertion_policy_id: AssertionPolicyId,
     transport_contract_id: TransportContractId,
     revalidation_dependencies: RevalidationDependencies,
@@ -136,8 +153,10 @@ impl VerifiedAssertion {
         subject: String,
         asserted_key: Option<PublicKey>,
         owner: Option<PublicKey>,
+        actor_class: ActorClass,
         capabilities: CanonicalCapabilities,
         authority_deadlines: Vec<DateTime<Utc>>,
+        issued_at: DateTime<Utc>,
         assertion_policy_id: AssertionPolicyId,
         transport_contract_id: TransportContractId,
         revalidation_dependencies: RevalidationDependencies,
@@ -148,11 +167,51 @@ impl VerifiedAssertion {
         );
         Self {
             identity: FederatedIdentity { issuer, subject },
+            virtual_issuer: false,
+            grant_generation: None,
             profile_assertion: None,
             asserted_key,
             owner,
+            actor_class,
             capabilities,
             authority_deadlines,
+            issued_at,
+            assertion_policy_id,
+            transport_contract_id,
+            revalidation_dependencies,
+        }
+    }
+
+    /// Crate-private constructor invoked only by [`super::virtual_issuer`]
+    /// after every virtual-issuer verification check has passed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seal_virtual(
+        issuer: String,
+        subject: String,
+        asserted_key: PublicKey,
+        owner: Option<PublicKey>,
+        actor_class: ActorClass,
+        authority_deadlines: Vec<DateTime<Utc>>,
+        issued_at: DateTime<Utc>,
+        assertion_policy_id: AssertionPolicyId,
+        transport_contract_id: TransportContractId,
+        revalidation_dependencies: RevalidationDependencies,
+    ) -> Self {
+        debug_assert!(
+            !authority_deadlines.is_empty(),
+            "authority_deadlines must be non-empty"
+        );
+        Self {
+            identity: FederatedIdentity { issuer, subject },
+            virtual_issuer: true,
+            grant_generation: None,
+            profile_assertion: None,
+            asserted_key: Some(asserted_key),
+            owner,
+            actor_class,
+            capabilities: CanonicalCapabilities::from_pairs(Vec::new()),
+            authority_deadlines,
+            issued_at,
             assertion_policy_id,
             transport_contract_id,
             revalidation_dependencies,
@@ -177,6 +236,29 @@ impl VerifiedAssertion {
         &self.identity
     }
 
+    /// Returns `true` when this assertion was verified by the NIP-FI Nostr
+    /// virtual issuer rather than an external JWT issuer.
+    pub const fn is_virtual_issuer(&self) -> bool {
+        self.virtual_issuer
+    }
+
+    /// The generation of the durable grant that admitted a virtual-issuer
+    /// assertion, recorded by the relay after its authoritative grant read.
+    /// Always `None` for a JWT issuer.
+    pub const fn grant_generation(&self) -> Option<i64> {
+        self.grant_generation
+    }
+
+    /// Record the grant generation the relay read for this virtual-issuer
+    /// assertion. A JWT assertion is returned unchanged, so it can never carry
+    /// one.
+    pub fn with_grant_generation(mut self, generation: i64) -> Self {
+        if self.virtual_issuer {
+            self.grant_generation = Some(generation);
+        }
+        self
+    }
+
     /// The key the assertion attests, when present. In attested-key enrollment
     /// this must equal the proven actor.
     pub const fn asserted_key(&self) -> Option<PublicKey> {
@@ -187,6 +269,11 @@ impl VerifiedAssertion {
     /// key acting for itself.
     pub const fn owner(&self) -> Option<PublicKey> {
         self.owner
+    }
+
+    /// The verifier's class for the asserted key.
+    pub const fn actor_class(&self) -> ActorClass {
+        self.actor_class
     }
 
     /// The canonical closed claims/capabilities carried by the assertion.
@@ -207,6 +294,12 @@ impl VerifiedAssertion {
             .copied()
             .min()
             .expect("authority_deadlines is non-empty by construction")
+    }
+
+    /// The verified signed `iat`: the time-checked claim, never optional
+    /// profile evidence.  A `revoke_through` cutoff compares against this.
+    pub const fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
     }
 
     /// The stable assertion-policy identity.
@@ -237,8 +330,10 @@ impl VerifiedAssertion {
             "test-subject".to_owned(),
             Some(asserted_key),
             None,
+            ActorClass::Person,
             CanonicalCapabilities::from_pairs(vec![]),
             vec![Utc::now() + Duration::seconds(3600)],
+            Utc::now(),
             AssertionPolicyId::zero(),
             TransportContractId::zero(),
             RevalidationDependencies::new(
@@ -282,11 +377,15 @@ impl VerifiedAssertion {
                 issuer: "test-issuer".to_string(),
                 subject: "test-subject".to_string(),
             },
+            virtual_issuer: false,
+            grant_generation: None,
             asserted_key,
             profile_assertion: None,
             owner: None,
+            actor_class: ActorClass::Person,
             capabilities: CanonicalCapabilities::from_pairs(vec![]),
             authority_deadlines,
+            issued_at: Utc::now(),
             assertion_policy_id: AssertionPolicyId::zero(),
             transport_contract_id: TransportContractId::zero(),
             revalidation_dependencies: RevalidationDependencies {
@@ -304,6 +403,14 @@ impl VerifiedAssertion {
     #[must_use]
     pub fn with_owner_for_test(mut self, owner: PublicKey) -> Self {
         self.owner = Some(owner);
+        self.actor_class = ActorClass::Agent;
+        self
+    }
+
+    /// Test-only: the same assertion with verified signed `iat` `issued_at`.
+    #[must_use]
+    pub fn with_issued_at_for_test(mut self, issued_at: DateTime<Utc>) -> Self {
+        self.issued_at = issued_at;
         self
     }
 }

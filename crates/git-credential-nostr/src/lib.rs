@@ -5,6 +5,9 @@
 //! event as the credential value.  Git then sends:
 //!   Authorization: Nostr <credential>
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::io::{self, BufRead, Write};
 
 use base64::Engine as _;

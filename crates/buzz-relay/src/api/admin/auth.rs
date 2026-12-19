@@ -405,15 +405,39 @@ pub async fn lookup_admin_principal(
     state: &AppState,
     pubkey: [u8; 32],
 ) -> Result<Option<AdminPrincipal>, ApiError> {
-    let pubkey_hex = hex::encode(pubkey);
     let cfg = &state.config;
-
-    // 1. Config Operator check.
-    if cfg
-        .relay_operator_pubkeys
-        .iter()
-        .any(|pk| pk == &pubkey_hex)
+    if cfg.relay_operator_pubkeys.is_empty()
+        && cfg
+            .relay_owner_pubkey
+            .as_ref()
+            .is_some_and(|owner| owner == &hex::encode(pubkey))
     {
+        return Ok(Some(AdminPrincipal {
+            pubkey,
+            role: AdminRole::Operator,
+            source: AdminSource::OwnerFallback,
+        }));
+    }
+    lookup_explicit_principal(state, pubkey).await
+}
+
+/// Management requests require a configured or roster-granted Operator.
+/// The admin console's implicit relay-owner fallback does not qualify.
+pub(crate) async fn is_explicit_relay_operator(
+    state: &AppState,
+    pubkey: [u8; 32],
+) -> Result<bool, ApiError> {
+    Ok(lookup_explicit_principal(state, pubkey)
+        .await?
+        .is_some_and(|principal| principal.role == AdminRole::Operator))
+}
+
+async fn lookup_explicit_principal(
+    state: &AppState,
+    pubkey: [u8; 32],
+) -> Result<Option<AdminPrincipal>, ApiError> {
+    let pubkey_hex = hex::encode(pubkey);
+    if state.config.relay_operator_pubkeys.contains(&pubkey_hex) {
         return Ok(Some(AdminPrincipal {
             pubkey,
             role: AdminRole::Operator,
@@ -421,26 +445,15 @@ pub async fn lookup_admin_principal(
         }));
     }
 
-    // 2. Owner fallback B: only when configured RELAY_OPERATOR_PUBKEYS is empty.
-    //    Evaluated from config only, never runtime DB rows.
-    if cfg.relay_operator_pubkeys.is_empty() {
-        if let Some(ref owner_hex) = cfg.relay_owner_pubkey {
-            if owner_hex == &pubkey_hex {
-                return Ok(Some(AdminPrincipal {
-                    pubkey,
-                    role: AdminRole::Operator,
-                    source: AdminSource::OwnerFallback,
-                }));
-            }
-        }
-    }
-
-    // 3. DB lookup — config-backed Operators are already returned above, so
-    //    any row we find here is a genuine DB-only grant.
-    let row = state.db.get_relay_operator(&pubkey).await.map_err(|e| {
-        tracing::error!(error = %e, "relay_operators DB lookup failed");
-        ApiError::internal()
-    })?;
+    let row = state
+        .db
+        .control_plane()
+        .get_relay_operator(&pubkey)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "relay_operators DB lookup failed");
+            ApiError::internal()
+        })?;
 
     if let Some(row) = row {
         let role = match row.role.as_str() {
@@ -462,7 +475,6 @@ pub async fn lookup_admin_principal(
         }));
     }
 
-    // 4. No grant found.
     Ok(None)
 }
 
@@ -501,6 +513,30 @@ impl AdminAccess {
             Err(ApiError::forbidden_with_message(
                 "staffing endpoints require operator role",
             ))
+        }
+    }
+
+    /// The management check: a signed Operator granted by
+    /// `RELAY_OPERATOR_PUBKEYS` or the `relay_operators` roster, like
+    /// [`is_explicit_relay_operator`]. The implicit relay-owner fallback
+    /// does not qualify on its own.
+    pub async fn explicit_operator(
+        self,
+        state: &AppState,
+        slot: &AccessSlot,
+    ) -> Result<AdminPrincipal, ApiError> {
+        let principal = self.operator(slot)?;
+        if principal.source != AdminSource::OwnerFallback {
+            return Ok(principal);
+        }
+        match lookup_explicit_principal(state, principal.pubkey).await? {
+            Some(explicit) if explicit.role == AdminRole::Operator => Ok(explicit),
+            _ => {
+                slot.finish(AuthResult::Denied(AuthReason::NotOperator));
+                Err(ApiError::forbidden_with_message(
+                    "this endpoint requires a configured or roster-granted operator",
+                ))
+            }
         }
     }
 }

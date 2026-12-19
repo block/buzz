@@ -14,8 +14,10 @@
 //! full-table scan with an indexed lookup, keeping feed queries
 //! sub-millisecond at scale (>100k events).
 //!
-//! **Phase 2 implemented**: the `event_mentions` table is populated by
-//! [`crate::insert_mentions`] on every event insert.  `query_mentions` and
+//! **Phase 2 implemented**: event writes populate the `event_mentions` table
+//! inside their own transaction (`insert_mentions_in_transaction`). Huddle
+//! mention events (kind 48101) index after commit through
+//! [`crate::Db::insert_mentions`].  `query_mentions` and
 //! `query_needs_action` now use `INNER JOIN event_mentions` instead of
 //! scanning tags JSON.
 //!
@@ -43,7 +45,7 @@ use buzz_core::kind::{
 use buzz_core::{CommunityId, StoredEvent};
 
 use crate::event::row_to_stored_event;
-use crate::{error::Result, Db, RouteDecision, RoutePredicate};
+use crate::{error::Result, Db, RouteDecision, RoutePredicate, Scope};
 
 /// Column list shared by every feed subquery that aliases the `events` table as `e`.
 const EVENT_COLS: &str =
@@ -53,6 +55,7 @@ const EVENT_COLS: &str =
 const EVENT_COLS_UNALIASED: &str =
     "id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id";
 
+// scope-lint: manual: pushes a channel_id test only; reads no table
 /// Append channel visibility filtering for feed queries.
 ///
 /// Feed reads may include channel-less community-global events, plus events in
@@ -60,11 +63,13 @@ const EVENT_COLS_UNALIASED: &str =
 /// means "global only", never "all channels".
 fn push_visible_channel_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col: &str, ids: &[Uuid]) {
     if ids.is_empty() {
-        qb.push(format!(" AND {col} IS NULL"));
+        qb.push(" AND ").push(crate::channel_less_sql(col));
         return;
     }
 
-    qb.push(format!(" AND ({col} IS NULL OR {col} IN ("));
+    qb.push(" AND (")
+        .push(crate::channel_less_sql(col))
+        .push(format!(" OR {col} IN ("));
     let mut sep = qb.separated(", ");
     for id in ids {
         sep.push_bind(*id);
@@ -93,6 +98,7 @@ fn build_mentions_query(
     let limit = limit.min(FEED_MAX_LIMIT);
     let pubkey_hex = hex::encode(pubkey_bytes);
 
+    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
@@ -183,6 +189,7 @@ fn build_needs_action_query(
     let limit = limit.min(FEED_MAX_LIMIT);
     let pubkey_hex = hex::encode(pubkey_bytes);
 
+    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
@@ -267,6 +274,7 @@ fn build_activity_query(
     limit: i64,
 ) -> QueryBuilder<sqlx::Postgres> {
     let limit = limit.min(FEED_MAX_LIMIT);
+    // scope-lint: manual: events filtered by WHERE community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS_UNALIASED} FROM events WHERE community_id = "
     ));
@@ -322,15 +330,21 @@ pub(crate) async fn query_activity_on(
 
 impl Db {
     /// Find events that @mention the given pubkey.
+    ///
+    /// Scope: [`Scope::User`] of the pubkey whose mentions are read;
+    /// `accessible_channel_ids` bounds the channels, and channel-less rows are
+    /// included. This is a remaining cross-scope read.
     #[datastore_span(name = "query_feed_mentions", system = "postgresql")]
     pub async fn query_feed_mentions(
         &self,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
+        scope: Scope,
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         crate::feed::query_mentions(
             &self.pool,
             community,
@@ -345,6 +359,8 @@ impl Db {
     /// [`Db::query_feed_mentions`] with replica routing — same contract and
     /// classification-table requirement as [`Db::query_events_routed`].
     ///
+    /// Scope: as [`Db::query_feed_mentions`].
+    ///
     /// Feed queries route on the BOUNDED arm only: the `accessible_channel_ids`
     /// parameter admits community-global rows alongside channel rows, so no
     /// single channel's fence floor can prove completeness — the covered arm
@@ -352,13 +368,15 @@ impl Db {
     #[datastore_span(name = "query_feed_mentions_routed", system = "postgresql")]
     pub async fn query_feed_mentions_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         match self
             .route_read(
                 path,
@@ -388,7 +406,7 @@ impl Db {
                     Err(e)
                 }
                 Err(e) => {
-                    tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                    tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                     Self::record_route(path, "writer", "replica_error");
                     // Release the reader and its history permit before the
                     // writer re-run, so a replica-error burst can't fill the cap.
@@ -419,15 +437,21 @@ impl Db {
     }
 
     /// Find events that require action from the given pubkey.
+    ///
+    /// Scope: [`Scope::User`] of the pubkey whose needs-action events are read;
+    /// `accessible_channel_ids` bounds the channels, and channel-less rows are
+    /// included. This is a remaining cross-scope read.
     #[datastore_span(name = "query_feed_needs_action", system = "postgresql")]
     pub async fn query_feed_needs_action(
         &self,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
+        scope: Scope,
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         crate::feed::query_needs_action(
             &self.pool,
             community,
@@ -442,16 +466,20 @@ impl Db {
     /// [`Db::query_feed_needs_action`] with replica routing — BOUNDED arm
     /// only; see [`Db::query_feed_mentions_routed`] for why the covered arm
     /// is structurally unavailable to feed queries.
+    ///
+    /// Scope: as [`Db::query_feed_needs_action`].
     #[datastore_span(name = "query_feed_needs_action_routed", system = "postgresql")]
     pub async fn query_feed_needs_action_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
-        pubkey_bytes: &[u8],
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, pubkey) = scope.user_key()?;
+        let pubkey_bytes = pubkey.to_bytes();
+        let pubkey_bytes = pubkey_bytes.as_slice();
         match self
             .route_read(
                 path,
@@ -482,7 +510,7 @@ impl Db {
                         Err(e)
                     }
                     Err(e) => {
-                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
                         // Release the reader and its history permit before the
                         // writer re-run, so a replica-error burst can't fill the cap.
@@ -514,14 +542,17 @@ impl Db {
     }
 
     /// Find recent activity across accessible channels.
+    ///
+    /// Scope: [`Scope::Channels`] listing the accessible channels; channel-less
+    /// rows are included. This is a remaining cross-scope read.
     #[datastore_span(name = "query_feed_activity", system = "postgresql")]
     pub async fn query_feed_activity(
         &self,
-        community: CommunityId,
-        accessible_channel_ids: &[Uuid],
+        scope: Scope,
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, accessible_channel_ids) = scope.channels_key()?;
         crate::feed::query_activity(&self.pool, community, accessible_channel_ids, since, limit)
             .await
     }
@@ -529,15 +560,17 @@ impl Db {
     /// [`Db::query_feed_activity`] with replica routing — BOUNDED arm only;
     /// see [`Db::query_feed_mentions_routed`] for why the covered arm is
     /// structurally unavailable to feed queries.
+    ///
+    /// Scope: as [`Db::query_feed_activity`].
     #[datastore_span(name = "query_feed_activity_routed", system = "postgresql")]
     pub async fn query_feed_activity_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
-        accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
+        let (community, accessible_channel_ids) = scope.channels_key()?;
         match self
             .route_read(
                 path,
@@ -566,7 +599,7 @@ impl Db {
                     Err(e)
                 }
                 Err(e) => {
-                    tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                    tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                     Self::record_route(path, "writer", "replica_error");
                     // Release the reader and its history permit before the
                     // writer re-run, so a replica-error burst can't fill the cap.
@@ -660,9 +693,13 @@ mod postgres_tests {
         crate::event::insert_event(pool, community, &event, channel_id)
             .await
             .expect("insert feed event");
-        crate::insert_mentions(pool, community, &event, channel_id)
-            .await
-            .expect("insert mentions");
+        crate::runtime::insert_mentions(
+            pool,
+            crate::Scope::channel_or_home(community, channel_id),
+            &event,
+        )
+        .await
+        .expect("insert mentions");
         event
     }
 
@@ -1082,7 +1119,7 @@ mod postgres_tests {
             "activity feed must bind the tenant community: {sql}"
         );
         assert!(
-            sql.contains("AND channel_id IS NULL"),
+            sql.contains("AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid)"),
             "empty accessible-channel list must mean global-only, not all tenant channels: {sql}"
         );
         assert!(
@@ -1101,7 +1138,9 @@ mod postgres_tests {
         let sql = sql_str.as_str();
 
         assert!(
-            sql.contains("AND (channel_id IS NULL OR channel_id IN ("),
+            sql.contains(
+                "AND ((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) OR channel_id IN ("
+            ),
             "feed should include community-global events plus accessible channels: {sql}"
         );
     }

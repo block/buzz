@@ -25,11 +25,9 @@ pub async fn handle_count(
 ) {
     let mut access = crate::access::ReadLog::count(&conn, &sub_id, &filters);
     // Require auth
-    let (pubkey_bytes, token_channel_ids) = {
+    let (pubkey, token_channel_ids) = {
         match conn.auth_state_snapshot() {
-            AuthState::Authenticated(ctx) => {
-                (ctx.pubkey.to_bytes().to_vec(), ctx.channel_ids.clone())
-            }
+            AuthState::Authenticated(ctx) => (ctx.pubkey.to_bytes(), ctx.channel_ids.clone()),
             _ => {
                 conn.send(RelayMessage::closed(
                     &sub_id,
@@ -43,6 +41,7 @@ pub async fn handle_count(
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
+    let pubkey_bytes = pubkey.to_vec();
     let authed_pubkey_hex = hex::encode(&pubkey_bytes);
     if !super::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
         conn.send(RelayMessage::closed(
@@ -88,11 +87,11 @@ pub async fn handle_count(
         };
 
     // Get channels this user can access — same enforcement as WS REQ handler.
-    let mut accessible_channels = match state
-        .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
+    let (mut accessible_channels, cached_access) = match state
+        .get_channel_access_cached(conn.tenant.community(), &pubkey_bytes)
         .await
     {
-        Ok(ids) => ids,
+        Ok(mut access) => (std::mem::take(&mut access.implicit), access),
         Err(e) => {
             warn!(sub_id = %sub_id, error_kind = %e.kind(), "Failed to get accessible channels");
             conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
@@ -117,6 +116,7 @@ pub async fn handle_count(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
+        &cached_access,
         token_channel_ids.as_deref(),
     )
     .await
@@ -156,10 +156,6 @@ pub async fn handle_count(
     // For each filter, count matching events with channel access enforcement.
     let mut total: u64 = 0;
     for (filter, requested_channels) in filters.iter().zip(requested_channel_sets) {
-        // Determine if this filter can match author-only kinds — if so, the
-        // fast-path count_events() cannot be used because it doesn't do
-        // per-event author filtering.
-        let needs_author_only_filtering = super::req::filter_can_match_author_only_kinds(filter);
         // Determine if this filter can match a shared-gated kind (30175, 30178)
         // — if so, the fast path must be bypassed because it has no per-event
         // shared-tag check. A fast count over those kinds would include foreign
@@ -173,6 +169,32 @@ pub async fn handle_count(
         // reader's own pubkey.
         let needs_result_gated_filtering = filter_can_match_result_gated_kinds(filter)
             && !result_gated_count_safe_for_pushdown(filter, &authed_pubkey_hex);
+
+        if let Some(channel) =
+            self_membership_channel(filter, &authed_pubkey_hex).filter(|channel| {
+                token_channel_ids
+                    .as_deref()
+                    .is_none_or(|ids| ids.contains(channel))
+            })
+        {
+            match self_membership_count(&state, conn.tenant.community(), channel, &pubkey_bytes)
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => {
+                    total += n;
+                    continue;
+                }
+                Err(e) => {
+                    conn.send(RelayMessage::closed(
+                        &sub_id,
+                        &super::req::db_read_closed_reason(&e),
+                    ));
+                    access.db_failed(&e);
+                    return;
+                }
+            }
+        }
 
         if let Some(requested_channels) = requested_channels {
             let repaired_from = accessible_channels.len();
@@ -228,29 +250,24 @@ pub async fn handle_count(
             // Channel is accessible — count with pushability check.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey,
+                token_channel_ids.as_deref(),
                 &state,
                 conn.tenant.community(),
             )
             .await;
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
-            // Shared-gated visibility pushdown: pre-filter the fallback
-            // query_events candidate page before ORDER/LIMIT.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
             if super::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
-                match state.db.count_events_routed("count_req", &query).await {
+                match state
+                    .db
+                    .count_events_routed(query.scope(), "count_req", &query)
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         conn.send(RelayMessage::closed(
@@ -267,7 +284,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut q);
                 match state
                     .db
-                    .query_events_routed_bounded("count_req_fallback", &q)
+                    .query_events_routed_bounded(q.scope(), "count_req_fallback", &q)
                     .await
                 {
                     Ok(stored_events) => {
@@ -310,7 +327,8 @@ pub async fn handle_count(
             // query + post-filter to avoid overcounting.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey,
+                token_channel_ids.as_deref(),
                 &state,
                 conn.tenant.community(),
             )
@@ -323,24 +341,20 @@ pub async fn handle_count(
                 )
                 .into_owned(),
             );
-            // Shared-gated visibility pushdown for the fallback query_events path.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
+            super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
 
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
             if super::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
                 query.limit = None; // COUNT doesn't need a row limit
-                match state.db.count_events_routed("count_req", &query).await {
+                match state
+                    .db
+                    .count_events_routed(query.scope(), "count_req", &query)
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         conn.send(RelayMessage::closed(
@@ -356,7 +370,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut query);
                 match state
                     .db
-                    .query_events_routed_bounded("count_req_fallback", &query)
+                    .query_events_routed_bounded(query.scope(), "count_req_fallback", &query)
                     .await
                 {
                     Ok(stored_events) => {
@@ -396,9 +410,179 @@ pub async fn handle_count(
     access.counted(total);
 }
 
+/// The channel a COUNT names when it asks only whether the caller is in that
+/// channel's member list: kind:39002 for one channel (`#d`), filtered to the
+/// caller's own pubkey (`#p`), with no other constraint but `limit`.
+///
+/// A writer cannot read the member list of a private channel, so the stored
+/// kind:39002 never counts for it. It may still learn its own membership, which
+/// its kind:44100 notice already tells it, so a client can check before it
+/// posts. REQ and `/query` stay refused: only the count answers.
+pub(crate) fn self_membership_channel(filter: &Filter, caller_hex: &str) -> Option<uuid::Uuid> {
+    let kinds = filter.kinds.as_ref()?;
+    let members_only = kinds.len() == 1
+        && kinds
+            .iter()
+            .all(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS);
+    if !members_only
+        || filter.ids.is_some()
+        || filter.authors.is_some()
+        || filter.search.is_some()
+        || filter.since.is_some()
+        || filter.until.is_some()
+        || filter.generic_tags.len() != 2
+    {
+        return None;
+    }
+    let only = |letter| {
+        let values = filter
+            .generic_tags
+            .get(&nostr::SingleLetterTag::lowercase(letter))?;
+        let mut values = values.iter();
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    if !only(nostr::Alphabet::P)?.eq_ignore_ascii_case(caller_hex) {
+        return None;
+    }
+    let d = only(nostr::Alphabet::D)?;
+    // Only the hyphenated form a 39002 carries in its `d` tag: `parse` also
+    // takes the braced, simple and urn forms, which name no stored entry.
+    d.parse::<uuid::Uuid>()
+        .ok()
+        .filter(|channel| channel.to_string() == *d)
+}
+
+/// 1 when `pubkey` holds an active role in `channel`, a writer's included;
+/// otherwise 0.
+pub(crate) async fn self_membership_count(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    channel: uuid::Uuid,
+    pubkey: &[u8],
+) -> buzz_db::Result<u64> {
+    let role = state
+        .db
+        .get_member_role(buzz_db::Scope::Channel(community, channel), pubkey)
+        .await?;
+    Ok(u64::from(role.is_some()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_self_only_member_list_count_names_its_channel() {
+        let me = nostr::Keys::generate().public_key();
+        let other = nostr::Keys::generate().public_key();
+        let channel = uuid::Uuid::new_v4();
+        let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+        let d = nostr::SingleLetterTag::lowercase(nostr::Alphabet::D);
+        let members = nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as u16);
+        let probe = || {
+            Filter::new()
+                .kind(members)
+                .custom_tag(d, channel.to_string())
+                .custom_tag(p, me.to_hex())
+        };
+        let me_hex = me.to_hex();
+        assert_eq!(self_membership_channel(&probe(), &me_hex), Some(channel));
+        assert_eq!(
+            self_membership_channel(&probe().limit(1), &me_hex),
+            Some(channel),
+            "limit does not widen a count"
+        );
+        assert_eq!(
+            self_membership_channel(&probe(), &me_hex.to_uppercase()),
+            Some(channel)
+        );
+        let refused = [
+            ("someone else's pubkey", probe(), other.to_hex()),
+            (
+                "the whole list",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, channel.to_string()),
+                me_hex.clone(),
+            ),
+            (
+                "two pubkeys",
+                probe().custom_tag(p, other.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "two channels",
+                probe().custom_tag(d, uuid::Uuid::new_v4().to_string()),
+                me_hex.clone(),
+            ),
+            (
+                "another kind too",
+                probe().kind(nostr::Kind::Custom(39000)),
+                me_hex.clone(),
+            ),
+            (
+                "another tag",
+                probe().custom_tag(
+                    nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+                    channel.to_string(),
+                ),
+                me_hex.clone(),
+            ),
+            (
+                "an id",
+                probe().id(nostr::EventId::all_zeros()),
+                me_hex.clone(),
+            ),
+            ("an author", probe().author(other), me_hex.clone()),
+            ("a search", probe().search("x"), me_hex.clone()),
+            (
+                "a time bound",
+                probe().since(nostr::Timestamp::from(1)),
+                me_hex.clone(),
+            ),
+            (
+                "an upper time bound",
+                probe().until(nostr::Timestamp::from(1)),
+                me_hex.clone(),
+            ),
+            (
+                "no kinds at all",
+                Filter::new()
+                    .kinds(Vec::<nostr::Kind>::new())
+                    .custom_tag(d, channel.to_string())
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "a channel in another uuid form",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, channel.simple().to_string())
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "a channel in braces",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, channel.braced().to_string())
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+            (
+                "a channel that is not a uuid",
+                Filter::new()
+                    .kind(members)
+                    .custom_tag(d, "general")
+                    .custom_tag(p, me.to_hex()),
+                me_hex.clone(),
+            ),
+        ];
+        for (what, filter, caller) in refused {
+            assert_eq!(self_membership_channel(&filter, &caller), None, "{what}");
+        }
+    }
 
     // ── W4: B2 COUNT gate — barrier expiry mid-flight blocks count query ────────
     //

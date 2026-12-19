@@ -4,6 +4,7 @@
 //! (WebSocket fan-out, Redis pub/sub, search indexing, audit logging) to the
 //! existing [`dispatch_persistent_event`] helper.
 
+use buzz_db::Scope;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -208,6 +209,129 @@ impl RelayActionSink {
 }
 
 impl ActionSink for RelayActionSink {
+    fn send_dm(
+        &self,
+        community_id: CommunityId,
+        recipient_pubkey: &str,
+        text: &str,
+        authored_text: &str,
+        may_direct_agents: bool,
+        author_pubkey: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<SentMessage, ActionSinkError>> + Send + '_>> {
+        let recipient = nostr::PublicKey::from_hex(recipient_pubkey)
+            .map_err(|e| ActionSinkError::InvalidInput(format!("invalid recipient pubkey: {e}")));
+        let author = nostr::PublicKey::from_hex(author_pubkey)
+            .map_err(|e| ActionSinkError::InvalidInput(format!("invalid author pubkey: {e}")));
+        let text = text.to_owned();
+        let authored_text = authored_text.to_owned();
+        Box::pin(async move {
+            use crate::handlers::side_effects::{
+                emit_group_discovery_events, emit_membership_notification,
+                publish_dm_visibility_snapshot,
+            };
+            let recipient = recipient?.to_bytes();
+            let author = author?.to_bytes();
+            if text.trim().is_empty() {
+                return Err(ActionSinkError::EmptyContent);
+            }
+            if recipient == author {
+                return Err(ActionSinkError::InvalidInput(
+                    "DM requires another participant".into(),
+                ));
+            }
+            let state = self
+                .state
+                .upgrade()
+                .ok_or_else(|| ActionSinkError::Database("relay is shutting down".into()))?;
+            let host = state
+                .db
+                .lookup_community_host(Scope::Fleet, community_id)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?
+                .ok_or_else(|| {
+                    ActionSinkError::Database("workflow community has no host".into())
+                })?;
+            let tenant = buzz_core::tenant::TenantContext::resolved(community_id, host);
+            if state
+                .db
+                .get_user(Scope::Home(community_id), &recipient)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?
+                .is_none()
+                || state
+                    .db
+                    .moderation_restriction_state(Scope::Home(community_id), &recipient)
+                    .await
+                    .map_err(|e| ActionSinkError::Database(e.to_string()))?
+                    .banned
+            {
+                return Err(ActionSinkError::InvalidInput(
+                    "DM recipient must be an existing, unbanned community user".into(),
+                ));
+            }
+            // Check attachment access before creating a conversation or notices.
+            // Use the same relay signature and owner attribution as send_message;
+            // the destination h-tag is not part of media publication authorization.
+            let preflight = EventBuilder::new(Kind::from(KIND_STREAM_MESSAGE as u16), &text)
+                .tags([
+                    Tag::parse(["p", &hex::encode(author), "", "owner"])
+                        .map_err(|e| ActionSinkError::EventBuild(e.to_string()))?,
+                    Tag::parse(["buzz:workflow", "true"])
+                        .map_err(|e| ActionSinkError::EventBuild(e.to_string()))?,
+                ])
+                .sign_with_keys(&state.relay_keypair)
+                .map_err(|e| ActionSinkError::EventBuild(e.to_string()))?;
+            crate::handlers::media_access::validate_media_references(&tenant, &state, &preflight)
+                .await
+                .map_err(|e| {
+                    ActionSinkError::InvalidInput(format!("media reference denied: {e:?}"))
+                })?;
+            let participants = vec![author.to_vec(), recipient.to_vec()];
+            // Sending to an existing DM must not reopen a conversation the
+            // owner hid. Only the interactive open command changes visibility.
+            let (channel, was_created) = state
+                .db
+                .create_dm_if_missing(Scope::Home(community_id), &[&author, &recipient], &author)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+            // Refresh on every attempt: a prior attempt may have persisted the
+            // channel but failed before publishing its discovery events.
+            for participant in &participants {
+                state.invalidate_membership(&tenant, channel.id, participant);
+            }
+            emit_group_discovery_events(&tenant, &state, channel.id)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+            publish_dm_visibility_snapshot(&tenant, &state, &author)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+            if was_created {
+                for participant in &participants {
+                    emit_membership_notification(
+                        &tenant,
+                        &state,
+                        channel.id,
+                        participant,
+                        &author,
+                        buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION,
+                    )
+                    .await
+                    .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+                }
+            }
+            self.send_message(
+                community_id,
+                &channel.id.to_string(),
+                &text,
+                &authored_text,
+                may_direct_agents,
+                &hex::encode(author),
+                None,
+            )
+            .await
+        })
+    }
+
     fn send_message(
         &self,
         community_id: CommunityId,
@@ -241,7 +365,7 @@ impl ActionSink for RelayActionSink {
             // closed if the community no longer maps to a host.
             let host = state
                 .db
-                .lookup_community_host(community_id)
+                .lookup_community_host(Scope::Fleet, community_id)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?
                 .ok_or_else(|| {
@@ -263,7 +387,7 @@ impl ActionSink for RelayActionSink {
 
             let channel = state
                 .db
-                .get_channel_for_event_write(tenant.community(), channel_uuid)
+                .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_uuid))
                 .await
                 .map_err(|e| match &e {
                     buzz_db::DbError::ChannelNotFound(_) | buzz_db::DbError::NotFound(_) => {
@@ -275,6 +399,11 @@ impl ActionSink for RelayActionSink {
             if channel.archived_at.is_some() {
                 return Err(ActionSinkError::ChannelArchived(
                     channel_id_canonical.clone(),
+                ));
+            }
+            if crate::handlers::groups::is_group(&channel.channel_type) {
+                return Err(ActionSinkError::InvalidInput(
+                    crate::handlers::groups::GROUP_TAKES_NO_POSTS.into(),
                 ));
             }
 
@@ -299,6 +428,7 @@ impl ActionSink for RelayActionSink {
                 &author_pubkey_bytes,
                 &channel,
                 is_member,
+                crate::handlers::ingest::ChannelWrite::Post,
             )
             .await
             .map_err(|e| ActionSinkError::Database(e.to_string()))?
@@ -307,21 +437,6 @@ impl ActionSink for RelayActionSink {
                     "workflow owner cannot post in destination channel".into(),
                 ));
             }
-            crate::handlers::ingest::check_agent_dm_write(
-                tenant.community(),
-                &state,
-                channel_uuid,
-                &author_pubkey_bytes,
-                &channel,
-            )
-            .await
-            .map_err(|e| {
-                if e == crate::handlers::ingest::AGENT_DM_REFUSED {
-                    ActionSinkError::InvalidInput(e)
-                } else {
-                    ActionSinkError::Database(e)
-                }
-            })?;
 
             // 3. Build kind:9 Nostr event
             //    - Signed by relay keypair (event.pubkey = relay pubkey)
@@ -405,13 +520,13 @@ impl ActionSink for RelayActionSink {
             // must not drop the message, so log and proceed with the base tags.
             let members = state
                 .db
-                .get_members_for_event_write(tenant.community(), channel_uuid)
+                .get_members_for_event_write(Scope::Channel(tenant.community(), channel_uuid))
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?;
             let member_pubkeys: Vec<Vec<u8>> = members.iter().map(|m| m.pubkey.clone()).collect();
             let users = state
                 .db
-                .get_users_bulk_for_event_write(tenant.community(), &member_pubkeys)
+                .get_users_bulk_for_event_write(Scope::Home(tenant.community()), &member_pubkeys)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?;
             let named_members: Vec<(String, String)> = users
@@ -478,20 +593,39 @@ impl ActionSink for RelayActionSink {
                 },
             });
 
-            let (stored_event, was_inserted) = state
-                .db
-                .insert_event_with_thread_metadata(
-                    tenant.community(),
+            // As in ingest, a DM message commits with the hides it clears.
+            let (stored_event, was_inserted, dm_snapshots) = if channel.channel_type == "dm" {
+                crate::handlers::side_effects::persist_dm_message(
+                    &tenant,
+                    &state,
                     &event,
-                    Some(channel_uuid),
+                    channel_uuid,
                     thread_meta,
                 )
                 .await
-                .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?
+            } else {
+                let (stored_event, inserted) = state
+                    .db
+                    .insert_event_with_thread_metadata(
+                        Scope::Channel(tenant.community(), channel_uuid),
+                        &event,
+                        thread_meta,
+                    )
+                    .await
+                    .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+                (stored_event, inserted, Vec::new())
+            };
 
             // 5. Post-persist side effects (fan-out, search, audit)
             //    Only if actually inserted (idempotency guard).
             if was_inserted {
+                for snapshot in &dm_snapshots {
+                    crate::handlers::side_effects::dispatch_dm_visibility_snapshot(
+                        &tenant, &state, snapshot,
+                    )
+                    .await;
+                }
                 let _ = dispatch_persistent_event(
                     &tenant,
                     &state,
@@ -528,6 +662,30 @@ impl ActionSink for RelayActionSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn send_dm_rejects_invalid_inputs_before_accessing_storage() {
+        let sink = RelayActionSink { state: Weak::new() };
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let author = nostr::Keys::generate().public_key().to_hex();
+        let recipient = nostr::Keys::generate().public_key().to_hex();
+        for (to, from) in [
+            ("invalid", author.as_str()),
+            (recipient.as_str(), "invalid"),
+            (author.as_str(), author.as_str()),
+        ] {
+            assert!(matches!(
+                sink.send_dm(community, to, "hello", "hello", false, from)
+                    .await,
+                Err(ActionSinkError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            sink.send_dm(community, &recipient, "  ", "  ", false, &author)
+                .await,
+            Err(ActionSinkError::EmptyContent)
+        ));
+    }
 
     fn m(name: &str, pubkey: &str) -> (String, String) {
         (name.to_string(), pubkey.to_string())
@@ -859,6 +1017,7 @@ mod postgres_tests {
     use super::*;
     use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
     use buzz_db::CreateCommunityWithOwnerResult;
+    use buzz_db::Scope;
     use std::sync::Arc;
 
     /// Real-PG state mirroring `handlers::event::tests::test_state_with_redis_url`.
@@ -870,6 +1029,7 @@ mod postgres_tests {
         agent_mentions: buzz_workflow::AgentMentions,
     ) -> Arc<AppState> {
         let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
+        config.media_read_mode = crate::api::media_access::MediaReadMode::Enforce;
         config.require_relay_membership = false;
         config.redis_url = "redis://127.0.0.1:1".to_string();
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
@@ -880,9 +1040,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig {
@@ -960,8 +1120,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 owner_pubkey,
                 &name,
                 &definition.to_string(),
@@ -978,7 +1137,7 @@ mod postgres_tests {
         let run_id = state
             .db
             .create_workflow_run(
-                community,
+                Scope::Community(community),
                 workflow_id,
                 None,
                 Some(&trigger_ctx_json),
@@ -999,7 +1158,7 @@ mod postgres_tests {
         }
         let stored_workflow = state
             .db
-            .get_workflow(community, workflow_id)
+            .get_workflow(Scope::Community(community), workflow_id)
             .await
             .expect("load stored workflow");
         let stored_definition: buzz_workflow::WorkflowDef =
@@ -1066,6 +1225,284 @@ mod postgres_tests {
         result.step_outputs["send"].clone()
     }
 
+    async fn check_workflow_send_dm(mode: buzz_workflow::AgentMentions) {
+        let state = test_state_with_agent_mentions(mode).await;
+        let owner = nostr::Keys::generate().public_key();
+        let recipient = nostr::Keys::generate().public_key();
+        let host = format!("wf-dm-{}.example.org", Uuid::new_v4().simple());
+        let community = match state
+            .db
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.to_hex(),
+                &nostr::Keys::generate(),
+            )
+            .await
+            .expect("create community")
+            .outcome
+        {
+            CreateCommunityWithOwnerResult::Created(rec) => rec.id,
+            other => panic!("expected new community: {other:?}"),
+        };
+        for key in [owner, recipient] {
+            state
+                .db
+                .ensure_user(Scope::Home(community), &key.to_bytes())
+                .await
+                .expect("ensure user");
+        }
+        state
+            .db
+            .update_user_profile(
+                Scope::Home(community),
+                &recipient.to_bytes(),
+                Some("Receiver"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("recipient name");
+        let sink = RelayActionSink::new(&state);
+        let unknown = nostr::Keys::generate().public_key();
+        assert!(matches!(
+            sink.send_dm(
+                community,
+                &unknown.to_hex(),
+                "hi",
+                "hi",
+                false,
+                &owner.to_hex()
+            )
+            .await,
+            Err(ActionSinkError::InvalidInput(_))
+        ));
+        state
+            .db
+            .ban_community_member(
+                Scope::Home(community),
+                &recipient.to_bytes(),
+                &owner.to_bytes(),
+                None,
+                None,
+            )
+            .await
+            .expect("ban recipient");
+        assert!(matches!(
+            sink.send_dm(
+                community,
+                &recipient.to_hex(),
+                "hi",
+                "hi",
+                false,
+                &owner.to_hex()
+            )
+            .await,
+            Err(ActionSinkError::InvalidInput(_))
+        ));
+        state
+            .db
+            .unban_community_member(
+                Scope::Home(community),
+                &recipient.to_bytes(),
+                &owner.to_bytes(),
+            )
+            .await
+            .expect("unban recipient");
+        // The publication cap rejects before touching media storage, so this
+        // regression needs neither an S3 service nor seeded upload sidecars.
+        let oversized = serde_json::to_string(
+            &(0..513)
+                .map(|n| format!("http://{host}/media/{n:064x}.bin"))
+                .collect::<Vec<_>>(),
+        )
+        .expect("attachment list");
+        assert!(
+            matches!(sink.send_dm(community, &recipient.to_hex(), &oversized, &oversized, false, &owner.to_hex()).await,
+            Err(ActionSinkError::InvalidInput(message)) if message.contains("too many attachment"))
+        );
+        assert!(
+            state
+                .db
+                .list_dms_for_user(Scope::User(community, owner), 10, None)
+                .await
+                .expect("DM list")
+                .is_empty(),
+            "rejected sends must not create empty DMs"
+        );
+        let definition = serde_json::json!({
+            "name": "dm-test", "trigger": {"on": "message_posted"},
+            "steps": [{"id": "send", "action": "send_dm",
+                       "to": "{{trigger.author}}", "text": "Notice: {{trigger.text}} @Receiver"}],
+            "enabled": true,
+        });
+        let workflow_id = state
+            .db
+            .create_workflow(
+                Scope::Home(community),
+                &owner.to_bytes(),
+                "dm-test",
+                &definition.to_string(),
+                &[0; 32],
+            )
+            .await
+            .expect("create workflow");
+        state
+            .workflow_engine
+            .set_action_sink(Arc::new(RelayActionSink::new(&state)));
+        let def: buzz_workflow::WorkflowDef = serde_json::from_value(
+            state
+                .db
+                .get_workflow(Scope::Community(community), workflow_id)
+                .await
+                .expect("workflow")
+                .definition,
+        )
+        .expect("definition");
+        let mut channel_id = None;
+        for text in ["first", "second"] {
+            if let Some(channel) = channel_id {
+                state
+                    .db
+                    .hide_dm(Scope::Channel(community, channel), &owner.to_bytes())
+                    .await
+                    .expect("hide DM");
+            }
+            // Catch a repeated notice even if it would deduplicate against a
+            // first-send notice signed in the same second.
+            let mut notices = (text == "second")
+                .then(|| crate::handlers::side_effects::notice_barrier::install(&owner.to_bytes()));
+            let trigger = buzz_workflow::executor::TriggerContext {
+                author: recipient.to_hex(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let run_id = state
+                .db
+                .create_workflow_run(
+                    Scope::Community(community),
+                    workflow_id,
+                    None,
+                    None,
+                    &buzz_db::workflow::RunCause::Webhook,
+                )
+                .await
+                .expect("create run");
+            let execution = buzz_workflow::executor::execute_run(
+                &state.workflow_engine,
+                community,
+                run_id,
+                &def,
+                &trigger,
+            );
+            let result = if let Some(barrier) = notices.as_mut() {
+                tokio::select! {
+                    result = execution => result,
+                    _ = barrier.next() => panic!("existing DM send must not emit member-added notices"),
+                }
+            } else {
+                execution.await
+            }.expect("execute DM workflow");
+            assert_eq!(result.step_outputs["send"]["sent"], true);
+            let id = nostr::EventId::from_hex(
+                result.step_outputs["send"]["event_id"]
+                    .as_str()
+                    .expect("event id"),
+            )
+            .expect("parse id");
+            let stored = state
+                .db
+                .get_event_by_id_for_event_write(Scope::Community(community), id.as_bytes())
+                .await
+                .expect("load event")
+                .expect("persisted DM");
+            assert_eq!(stored.event.content, format!("Notice: {text} @Receiver"));
+            assert_eq!(stored.event.kind, Kind::from(KIND_STREAM_MESSAGE as u16));
+            assert_eq!(stored.event.pubkey, state.relay_keypair.public_key());
+            stored.event.verify().expect("valid signature");
+            let secure = mode == buzz_workflow::AgentMentions::Owner;
+            assert_eq!(
+                stored
+                    .event
+                    .tags
+                    .iter()
+                    .any(|tag| tag.as_slice().first().map(String::as_str)
+                        == Some("buzz:workflow-mention")),
+                !secure
+            );
+            assert_eq!(
+                result.step_outputs["send"].get("agent_mentions").is_some(),
+                secure
+            );
+            let channel = stored.channel_id.expect("DM channel");
+            if let Some(previous) = channel_id {
+                assert_eq!(channel, previous, "reuse the two-party DM");
+            }
+            channel_id = Some(channel);
+            if text == "second" {
+                assert!(
+                    state
+                        .db
+                        .list_hidden_dms(Scope::User(community, owner))
+                        .await
+                        .expect("hidden DMs")
+                        .contains(&channel),
+                    "sending must preserve hidden state"
+                );
+            }
+            let mut query = buzz_db::event::EventQuery::for_community(community);
+            query.kinds = Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]);
+            assert_eq!(
+                state
+                    .db
+                    .query_events_for_event_write(query.scope(), &query)
+                    .await
+                    .expect("notices")
+                    .len(),
+                2
+            );
+            let row = state
+                .db
+                .get_channel_for_event_write(Scope::Channel(community, channel))
+                .await
+                .expect("channel");
+            assert_eq!(row.channel_type, "dm");
+            assert_eq!(row.visibility, "private");
+            let members = state
+                .db
+                .get_members_for_event_write(Scope::Channel(community, channel))
+                .await
+                .expect("members");
+            assert_eq!(members.len(), 2);
+            for key in [owner, recipient] {
+                assert!(members.iter().any(|m| m.pubkey == key.to_bytes()));
+            }
+            assert!(stored
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice() == ["buzz:workflow", "true"]));
+            assert!(stored
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice() == ["buzz:workflow-owner", &owner.to_hex()]));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn workflow_send_dm_resolves_templates_and_reuses_private_channel() {
+        check_workflow_send_dm(buzz_workflow::AgentMentions::Any).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn workflow_send_dm_respects_owner_only_agent_mentions() {
+        check_workflow_send_dm(buzz_workflow::AgentMentions::Owner).await;
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn workflow_send_message_binds_authority_to_authored_mentions() {
@@ -1080,7 +1517,7 @@ mod postgres_tests {
         let host = format!("wf-ptag-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1093,13 +1530,13 @@ mod postgres_tests {
         let author_bytes = author.public_key().to_bytes().to_vec();
         state
             .db
-            .ensure_user(community, &author_bytes)
+            .ensure_user(Scope::Home(community), &author_bytes)
             .await
             .expect("ensure workflow owner user row");
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-ptag",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1113,19 +1550,25 @@ mod postgres_tests {
         // The mentioned agent is a real member with a resolvable display name.
         state
             .db
-            .ensure_user(community, &agent_bytes)
+            .ensure_user(Scope::Home(community), &agent_bytes)
             .await
             .expect("ensure agent user row");
         state
             .db
-            .update_user_profile(community, &agent_bytes, Some("Robby"), None, None, None)
+            .update_user_profile(
+                Scope::Home(community),
+                &agent_bytes,
+                Some("Robby"),
+                None,
+                None,
+                None,
+            )
             .await
             .expect("set agent display name");
         state
             .db
             .add_member(
-                community,
-                channel.id,
+                Scope::Channel(community, channel.id),
                 &agent_bytes,
                 MemberRole::Bot,
                 Some(&author.public_key().to_bytes()),
@@ -1167,7 +1610,7 @@ mod postgres_tests {
                     .to_vec();
                 state
                     .db
-                    .get_event_by_id_for_event_write(community, &id_bytes)
+                    .get_event_by_id_for_event_write(Scope::Community(community), &id_bytes)
                     .await
                     .expect("query event")
                     .expect("event persisted")
@@ -1245,7 +1688,7 @@ mod postgres_tests {
         let host = format!("wf-thread-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1257,7 +1700,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-thread",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1308,7 +1751,7 @@ mod postgres_tests {
             .to_vec();
         let stored = state
             .db
-            .get_event_by_id_for_event_write(community, &reply_id_bytes)
+            .get_event_by_id_for_event_write(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query reply")
             .expect("reply persisted");
@@ -1336,7 +1779,7 @@ mod postgres_tests {
         // Thread metadata reflects a depth-1 reply parented on the root.
         let meta = state
             .db
-            .get_thread_metadata_by_event(community, &reply_id_bytes)
+            .get_thread_metadata_by_event(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query meta")
             .expect("reply has thread metadata");
@@ -1367,7 +1810,7 @@ mod postgres_tests {
         let host = format!("wf-legacy-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1379,7 +1822,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-legacy",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1400,7 +1843,7 @@ mod postgres_tests {
         let root_hex = root_event.id.to_hex();
         state
             .db
-            .insert_event(community, &root_event, Some(channel.id))
+            .insert_event(Scope::Channel(community, channel.id), &root_event)
             .await
             .expect("insert root");
 
@@ -1418,13 +1861,16 @@ mod postgres_tests {
         let parent_hex = parent_event.id.to_hex();
         state
             .db
-            .insert_event(community, &parent_event, Some(channel.id))
+            .insert_event(Scope::Channel(community, channel.id), &parent_event)
             .await
             .expect("insert parent");
         assert!(
             state
                 .db
-                .get_thread_metadata_by_event(community, parent_event.id.as_bytes())
+                .get_thread_metadata_by_event(
+                    Scope::Community(community),
+                    parent_event.id.as_bytes()
+                )
                 .await
                 .expect("query parent meta")
                 .is_none(),
@@ -1452,7 +1898,7 @@ mod postgres_tests {
             .to_vec();
         let meta = state
             .db
-            .get_thread_metadata_by_event(community, &reply_id_bytes)
+            .get_thread_metadata_by_event(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query meta")
             .expect("reply has thread metadata");
@@ -1480,7 +1926,7 @@ mod postgres_tests {
         // reply→the immediate parent (matching the ingest resolver).
         let stored = state
             .db
-            .get_event_by_id_for_event_write(community, &reply_id_bytes)
+            .get_event_by_id_for_event_write(Scope::Community(community), &reply_id_bytes)
             .await
             .expect("query reply")
             .expect("reply persisted");
@@ -1512,7 +1958,7 @@ mod postgres_tests {
         let root_only_parent_bytes = root_only_parent.id.as_bytes().to_vec();
         state
             .db
-            .insert_event(community, &root_only_parent, Some(channel.id))
+            .insert_event(Scope::Channel(community, channel.id), &root_only_parent)
             .await
             .expect("insert root-only parent");
 
@@ -1535,7 +1981,7 @@ mod postgres_tests {
             .to_vec();
         let root_only_meta = state
             .db
-            .get_thread_metadata_by_event(community, &root_only_reply_bytes)
+            .get_thread_metadata_by_event(Scope::Community(community), &root_only_reply_bytes)
             .await
             .expect("query root-only reply meta")
             .expect("root-only reply has thread metadata");
@@ -1549,24 +1995,22 @@ mod postgres_tests {
             Some(root_only_parent_bytes.as_slice())
         );
     }
-
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn workflow_send_message_keeps_agents_out_of_dms() {
+    async fn workflow_replies_find_a_metadata_less_parents_root_in_another_channel() {
+        // The legacy fallback reads the root id from the parent's tags, so
+        // the root can be in another channel. The root lookup is by id across
+        // the community: the reply's root partition timestamp must be the
+        // root's, not the parent's fallback.
         let state = test_state().await;
-        let (owner, agent, stranger) = (
-            nostr::Keys::generate(),
-            nostr::Keys::generate(),
-            nostr::Keys::generate(),
-        );
-        let host = format!("wf-agent-dm-{}.example", uuid::Uuid::new_v4().simple());
+
+        let author = nostr::Keys::generate();
+        let author_hex = author.public_key().to_hex();
+
+        let host = format!("wf-legacy-cross-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(
-                &host,
-                &owner.public_key().to_hex(),
-                &nostr::Keys::generate(),
-            )
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1574,68 +2018,92 @@ mod postgres_tests {
             CreateCommunityWithOwnerResult::Created(rec) => rec.id,
             other => panic!("expected fresh community, got {other:?}"),
         };
-        for keys in [&owner, &agent, &stranger] {
-            state
+        let mut channels = Vec::new();
+        for name in ["wf-legacy-root", "wf-legacy-parent"] {
+            let channel = state
                 .db
-                .ensure_user(community, &keys.public_key().to_bytes())
+                .create_channel(
+                    Scope::Home(community),
+                    name,
+                    ChannelType::Stream,
+                    ChannelVisibility::Open,
+                    None,
+                    &author.public_key().to_bytes(),
+                    None,
+                )
                 .await
-                .expect("ensure user");
+                .expect("create channel");
+            channels.push(channel.id);
         }
+        let (root_channel, parent_channel) = (channels[0], channels[1]);
+
+        // The root is older than the parent, so a lookup that misses it falls
+        // back to the parent's timestamp and the assertion below fails. It
+        // stays inside the channel write floor.
+        let root_created = nostr::Timestamp::now().as_secs() - 300;
+        let root_event = EventBuilder::new(Kind::from(KIND_STREAM_MESSAGE as u16), "root")
+            .tags([Tag::parse(["h", &root_channel.to_string()]).expect("h tag")])
+            .custom_created_at(nostr::Timestamp::from(root_created))
+            .sign_with_keys(&author)
+            .expect("sign root");
+        let root_hex = root_event.id.to_hex();
         state
             .db
-            .set_agent_owner_for_authorization(
-                community,
-                &agent.public_key().to_bytes(),
-                &owner.public_key().to_bytes(),
-            )
+            .insert_event(Scope::Channel(community, root_channel), &root_event)
             .await
-            .expect("link agent owner");
-        let open_dm = |members: [&nostr::Keys; 2]| {
-            let state = state.clone();
-            let keys: Vec<[u8; 32]> = members.iter().map(|k| k.public_key().to_bytes()).collect();
-            async move {
-                let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-                state
-                    .db
-                    .open_dm(community, &refs, refs[0])
-                    .await
-                    .expect("open dm")
-                    .0
-                    .id
-            }
-        };
-        let stranger_dm = open_dm([&agent, &stranger]).await;
-        let owner_dm = open_dm([&agent, &owner]).await;
-        let sink = RelayActionSink::new(&state);
-        let agent_hex = agent.public_key().to_hex();
+            .expect("insert root");
 
-        let err = sink
+        let parent_channel_hex = parent_channel.to_string();
+        let parent_event =
+            EventBuilder::new(Kind::from(KIND_STREAM_MESSAGE as u16), "nested parent")
+                .tags([
+                    Tag::parse(["h", &parent_channel_hex]).expect("h tag"),
+                    Tag::parse(["e", &root_hex, "", "root"]).expect("root tag"),
+                    Tag::parse(["e", &root_hex, "", "reply"]).expect("reply tag"),
+                ])
+                .sign_with_keys(&author)
+                .expect("sign parent");
+        state
+            .db
+            .insert_event(Scope::Channel(community, parent_channel), &parent_event)
+            .await
+            .expect("insert parent");
+
+        let reply_hex = RelayActionSink::new(&state)
             .send_message(
                 community,
-                &stranger_dm.to_string(),
-                "hi",
-                "hi",
+                &parent_channel_hex,
+                "workflow reply",
+                "workflow reply",
                 true,
-                &agent_hex,
-                None,
+                &author_hex,
+                Some(&parent_event.id.to_hex()),
             )
             .await
-            .expect_err("an agent's workflow must not post in a DM with a stranger");
-        assert!(
-            matches!(&err, ActionSinkError::InvalidInput(m) if m == crate::handlers::ingest::AGENT_DM_REFUSED),
-            "{err:?}"
+            .expect("send reply")
+            .event_id;
+        let reply_id_bytes = nostr::EventId::from_hex(&reply_hex)
+            .expect("reply id")
+            .as_bytes()
+            .to_vec();
+
+        let (depth, root_id, stored_root_created): (i32, Vec<u8>, chrono::DateTime<chrono::Utc>) =
+            sqlx::query_as(
+                "SELECT depth, root_event_id, root_event_created_at FROM thread_metadata \
+                 WHERE community_id = $1 AND event_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(&reply_id_bytes)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("reply thread metadata");
+        assert_eq!(depth, 2);
+        assert_eq!(root_id, root_event.id.as_bytes().to_vec());
+        assert_eq!(
+            stored_root_created.timestamp(),
+            root_created as i64,
+            "the root in another channel is found by id"
         );
-        sink.send_message(
-            community,
-            &owner_dm.to_string(),
-            "hi",
-            "hi",
-            true,
-            &agent_hex,
-            None,
-        )
-        .await
-        .expect("an agent's workflow may post in its owner-only DM");
     }
 
     #[tokio::test]
@@ -1647,7 +2115,7 @@ mod postgres_tests {
         let host = format!("wf-missing-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1658,7 +2126,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-missing",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1700,7 +2168,7 @@ mod postgres_tests {
         let host = format!("wf-unusable-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &owner_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1715,7 +2183,7 @@ mod postgres_tests {
                 state
                     .db
                     .create_channel(
-                        community,
+                        Scope::Home(community),
                         name,
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -1740,7 +2208,7 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .insert_event(community, &event, Some(channel_id))
+                    .insert_event(Scope::Channel(community, channel_id), &event)
                     .await
                     .expect("insert parent");
                 event.id.to_hex()
@@ -1832,7 +2300,7 @@ mod postgres_tests {
         let host = format!("wf-secure-{}.example", uuid::Uuid::new_v4().simple());
         let community = match setup_state
             .db
-            .create_community_with_owner(&host, &owner_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1843,14 +2311,14 @@ mod postgres_tests {
         for pubkey in [&owner_bytes, &agent_bytes] {
             setup_state
                 .db
-                .ensure_user(community, pubkey)
+                .ensure_user(Scope::Home(community), pubkey)
                 .await
                 .expect("ensure user row");
         }
         let channel = setup_state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-secure",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1862,14 +2330,20 @@ mod postgres_tests {
             .expect("create channel");
         setup_state
             .db
-            .update_user_profile(community, &agent_bytes, Some("Robby"), None, None, None)
+            .update_user_profile(
+                Scope::Home(community),
+                &agent_bytes,
+                Some("Robby"),
+                None,
+                None,
+                None,
+            )
             .await
             .expect("set agent display name");
         setup_state
             .db
             .add_member(
-                community,
-                channel.id,
+                Scope::Channel(community, channel.id),
                 &agent_bytes,
                 MemberRole::Bot,
                 Some(&owner_bytes),
@@ -1881,19 +2355,25 @@ mod postgres_tests {
             let twin = nostr::Keys::generate().public_key().to_bytes().to_vec();
             setup_state
                 .db
-                .ensure_user(community, &twin)
+                .ensure_user(Scope::Home(community), &twin)
                 .await
                 .expect("ensure twin user row");
             setup_state
                 .db
-                .update_user_profile(community, &twin, Some("Twin"), None, None, None)
+                .update_user_profile(
+                    Scope::Home(community),
+                    &twin,
+                    Some("Twin"),
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .expect("set twin display name");
             setup_state
                 .db
                 .add_member(
-                    community,
-                    channel.id,
+                    Scope::Channel(community, channel.id),
                     &twin,
                     MemberRole::Bot,
                     Some(&owner_bytes),
@@ -2013,7 +2493,7 @@ mod postgres_tests {
                 .to_vec();
             let stored = state
                 .db
-                .get_event_by_id_for_event_write(community, &id_bytes)
+                .get_event_by_id_for_event_write(Scope::Community(community), &id_bytes)
                 .await
                 .expect("query event")
                 .expect("event persisted");
@@ -2135,7 +2615,7 @@ mod postgres_tests {
             state
                 .db
                 .update_workflow_run(
-                    community,
+                    Scope::Community(community),
                     run_id,
                     buzz_db::workflow::RunStatus::WaitingApproval,
                     1,
@@ -2157,7 +2637,7 @@ mod postgres_tests {
             .await;
             let resumed = state
                 .db
-                .get_workflow_run(community, run_id)
+                .get_workflow_run(Scope::Community(community), run_id)
                 .await
                 .expect("load resumed run");
             let resumed_output = resumed

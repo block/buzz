@@ -12,6 +12,7 @@
 //! ```
 
 use crate::access::{auth_error_code, AuthAttempt, AuthLine, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -123,15 +124,27 @@ pub async fn ws_audio_handler(
         }
     };
 
+    // A verified virtual-issuer event owes one terminal admission; every
+    // refusal from here on drops the trace, which records it.
+    let raw_host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let trace = |assertion: Option<&VerifiedAssertion>| {
+        crate::conformance::nip_fi::upgrade_trace(
+            &state,
+            buzz_conformance::nip_fi::FiTransport::Audio,
+            raw_host,
+            assertion,
+        )
+    };
+    let mut nip_fi_trace = trace(nip_fi_assertion.as_ref());
+
     // Row zero: bind this huddle-audio connection to its community from the
     // request host BEFORE the WebSocket upgrade, identical to the main relay
     // door. An unmapped host or lookup failure fails closed with a generic 404
     // — never a default tenant — so an unauthenticated caller cannot probe
     // which communities exist on this deployment.
-    let raw_host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     let (tenant, bound_mode) = match crate::nip_fi_policy::bind_for_upgrade(&state, raw_host).await
     {
         Ok(binding) => binding,
@@ -156,7 +169,8 @@ pub async fn ws_audio_handler(
                     shadow_assertion,
                     nip_fi_deadline,
                     shadow_line,
-                ) = assertions
+                ) = assertions;
+                nip_fi_trace = trace(nip_fi_assertion.as_ref());
             }
             Err(response) => return (*response).into_response(),
         }
@@ -228,6 +242,7 @@ pub async fn ws_audio_handler(
             shadow_line,
             connection_time,
             client_ip,
+            nip_fi_trace,
         )
     })
 }
@@ -279,6 +294,7 @@ pub(crate) async fn handle_audio_connection(
     shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
     connection_time: chrono::DateTime<chrono::Utc>,
     client_ip: Option<std::net::IpAddr>,
+    nip_fi_trace: Option<crate::conformance::nip_fi::AdmitTrace>,
 ) {
     let cancel = CancellationToken::new();
 
@@ -307,11 +323,14 @@ pub(crate) async fn handle_audio_connection(
         tokio::sync::mpsc::channel::<axum::extract::ws::Message>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
-        control.attach_nip_fi_enforce(crate::nip_fi_shadow::EnforceSession::new(
-            "audio",
-            crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
-            assertion.asserted_key(),
-        ));
+        control.attach_nip_fi_enforce(
+            crate::nip_fi_shadow::EnforceSession::new(
+                "audio",
+                crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
+                assertion.asserted_key(),
+            )
+            .traced(nip_fi_trace),
+        );
     }
     control.attach_nip_fi_shadow(nip_fi_shadow);
     // Its first verified AUTH writes it; else the read loop's end does.
@@ -894,19 +913,37 @@ async fn run_active_audio_connection(
             .as_ref()
             .map(crate::nip_fi_core::NipFiSession::from_assertion),
     );
+    let live_grant =
+        crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, tenant.community(), &control);
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_deny_set_check(tenant.community()).await;
     if let Some(assertion) = &nip_fi_assertion {
         if let Some(deny_map) = state.nip_fi_deny_map.as_deref() {
-            if crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now()) {
+            if let Some(refusal) =
+                crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now())
+            {
                 warn!(
                     channel_id = %channel_id,
                     pubkey = %pubkey_hex,
-                    "NIP-FI deny-set hit at audio post-registration check — denying"
+                    class = ?refusal.class,
+                    "NIP-FI deny-set check refused audio post-registration — denying"
                 );
-                control.deny_nip_fi_enforce(crate::nip_fi_shadow::DENY_SET.by(Some(pubkey)));
-                auth_line.finish(AuthResult::Denied(crate::access::AuthReason::DenySet));
-                deny_audio_authorization(&mut ws_send, &control, &mut terminal_ctrl_rx).await;
+                control.deny_nip_fi_enforce(refusal.by(Some(pubkey)));
+                auth_line.finish(AuthResult::Denied(match refusal.class {
+                    buzz_auth::DenialClass::AuthorizationDenied => {
+                        crate::access::AuthReason::DenySet
+                    }
+                    _ => crate::access::AuthReason::AuthorizationUnavailable,
+                }));
+                exit_authorization_refusal(
+                    &mut ws_send,
+                    &control,
+                    &mut terminal_ctrl_rx,
+                    true,
+                    refusal.class,
+                    serde_json::Value::Null,
+                )
+                .await;
                 return;
             }
         }
@@ -964,7 +1001,7 @@ async fn run_active_audio_connection(
     let mut nip_oa_owner = None;
     let relay_refusal = match crate::api::relay_members::check_relay_membership(
         &state,
-        tenant.community(),
+        &tenant,
         pubkey.as_bytes(),
         auth_tag_json.as_deref(),
         Some(signed_auth_created_at),
@@ -995,6 +1032,13 @@ async fn run_active_audio_connection(
             Some(buzz_auth::DenialClass::AuthorizationUnavailable)
         }
     };
+    let relay_refusal = relay_refusal.or_else(|| {
+        crate::nip_fi_core::virtual_owner_conflict(
+            nip_fi_assertion.as_ref(),
+            nip_oa_owner.is_some(),
+        )
+        .then_some(buzz_auth::DenialClass::AuthorizationDenied)
+    });
     if let Some(class) = relay_refusal {
         auth_line.finish(AuthResult::Denied(match class {
             buzz_auth::DenialClass::AuthorizationUnavailable => {
@@ -1085,7 +1129,14 @@ async fn run_active_audio_connection(
                     return;
                 }
             };
-            crate::api::relay_members::link_agent_owner(&state, &tenant, &pubkey, &owner).await
+            crate::api::relay_members::link_admission_owner(
+                &state,
+                &tenant,
+                &pubkey,
+                &owner,
+                nip_fi_assertion.as_ref(),
+            )
+            .await
         };
         if let Some(denial) = crate::handlers::auth::owner_link_denial(link, token_owner.is_some())
         {
@@ -1119,6 +1170,9 @@ async fn run_active_audio_connection(
     // either closes this socket or is seen by the read.
     if let Some(owner) = nip_oa_owner {
         control.bind_owner(owner.to_bytes());
+        if token_owner.is_none() {
+            control.bind_nip_oa_owner(owner.to_bytes());
+        }
     }
     control.bind_pubkey(pubkey.to_bytes());
     let owner =
@@ -1127,8 +1181,20 @@ async fn run_active_audio_connection(
     if let Ok(Some(owner)) = owner {
         control.bind_owner(owner);
     }
+    let virtual_denial = match (&owner, &nip_fi_assertion) {
+        (Ok(owner), Some(assertion)) => crate::nip_fi_core::virtual_admission_denial(
+            &state,
+            tenant.community(),
+            assertion,
+            *owner,
+        )
+        .await
+        .map(crate::handlers::auth::virtual_denial),
+        _ => None,
+    };
     let denial = match owner {
         Err(denial) => Some(denial),
+        Ok(_) if virtual_denial.is_some() => virtual_denial,
         Ok(_) => {
             crate::handlers::auth::final_admission_denial(
                 &state,
@@ -1314,7 +1380,11 @@ async fn run_active_audio_connection(
     // handles the same-room case.
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_room_archive_recheck(tenant.community()).await;
-    match state.db.get_channel(tenant.community(), channel_id).await {
+    match state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
+        .await
+    {
         Ok(ch) if ch.archived_at.is_some() => {
             shadow_attempt.refused();
             debug!(channel_id = %channel_id, "channel archived before room join");
@@ -1411,8 +1481,6 @@ async fn run_active_audio_connection(
         peer_id: None,
         room: Arc::clone(&room),
         audio_rooms: Arc::clone(&state.audio_rooms),
-        community: tenant.community(),
-        channel_id,
     };
 
     // Remote registration happens before ingress admission. The owner-assigned
@@ -1783,7 +1851,13 @@ async fn run_active_audio_connection(
         // Same-pod joins pass None — room.roster_snapshot() is authoritative there.
         guard.remote_session.as_ref().map(|s| s.roster()),
         control.nip_fi_shadow().map(Arc::as_ref),
-        control.nip_fi_enforce().map(|session| (session, pubkey)),
+        control.nip_fi_enforce().map(|session| EnforcedJoin {
+            session,
+            pubkey,
+            grant: nip_fi_assertion
+                .as_ref()
+                .and_then(crate::nip_fi_core::captured_grant),
+        }),
     )
     .await;
     if committed.is_err() {
@@ -2045,7 +2119,11 @@ async fn run_active_audio_connection(
             .await;
             return;
         }
-        Err(refusal @ (JoinCommitError::MembershipLost | JoinCommitError::WriteRoleLost)) => {
+        Err(
+            refusal @ (JoinCommitError::MembershipLost
+            | JoinCommitError::WriteRoleLost
+            | JoinCommitError::GrantRetired),
+        ) => {
             // Membership revoked (IMPORTANT 4), or the channel's write rule no
             // longer lets the joiner write, between pre-join check and commit.
             // No `joined` frame was sent — commit-won invariant holds.
@@ -2054,6 +2132,7 @@ async fn run_active_audio_connection(
                 JoinCommitError::WriteRoleLost => {
                     "error: only members can join huddles in this channel"
                 }
+                JoinCommitError::GrantRetired => "error: authorization denied",
                 _ => "error: not a member",
             };
             // IMPORTANT 3: cancel + await expiry task before peer/room teardown.
@@ -2149,6 +2228,19 @@ async fn run_active_audio_connection(
     let remote_stream = guard.take_remote_stream();
     let _ = guard.take_peer_id(); // peer_id was taken for the commit path
 
+    // The owner installs lifecycle context before advertising owner readiness.
+    // Remote last-peer teardown must publish the same ending as a local exit.
+    if remote_session.is_none() {
+        let _ = room.end_handler.set(Arc::new(CommittedRoomEnd {
+            state: Arc::downgrade(&state),
+            tenant: tenant.clone(),
+            parent: parent_id_for_event,
+            participant: pubkey_hex.clone(),
+            generation: lifecycle_generation.clone(),
+            owner_generation,
+        }));
+    }
+
     // I1 mandated: transfer-after-commit-won. Now that the join is committed,
     // take the lease from the guard and install the registry renewer. Every
     // exit after this point is in the live runtime (no pre-commit resources
@@ -2207,6 +2299,7 @@ async fn run_active_audio_connection(
         ctrl_tx.clone(),
         fwd_cancel,
         cancel.clone(),
+        live_grant.clone(),
     ));
 
     // NIP-FI session-lifetime enforcement task was armed before admission
@@ -2241,6 +2334,7 @@ async fn run_active_audio_connection(
             .roster()
             .revision;
         let roster_ctrl_tx = ctrl_tx.clone();
+        let owner_live_grant = live_grant.clone();
         tokio::spawn(async move {
             tokio::select! {
                 cause = crate::audio::join::read_owner_control(
@@ -2248,7 +2342,16 @@ async fn run_active_audio_connection(
                     fenced,
                     roster_revision,
                     &roster_ctrl_tx,
+                    owner_live_grant.as_ref(),
                 ) => {
+                    // The owner only says goodbye with Draining or
+                    // StaleGeneration, so SessionEnded here means the local
+                    // client's control sink closed: the client is leaving.
+                    // Unregister it, or the owner treats the bare stream end
+                    // as transport loss and keeps the Huddle open for rejoin.
+                    if matches!(cause, crate::audio::join::HuddleTeardownCause::SessionEnded) {
+                        crate::audio::join::send_clean_close(&mut stream, fenced, &pubkey).await;
+                    }
                     teardown_remote_huddle(cause, channel_id, &reader_cancel, &fence);
                 }
                 _ = reader_cancel.cancelled() => {
@@ -2320,6 +2423,7 @@ async fn run_active_audio_connection(
             Arc::clone(&missed_pongs),
             cancel.clone(),
             remote_session.as_mut(),
+            live_grant.as_ref(),
         )
         .await;
     }
@@ -2401,46 +2505,20 @@ async fn run_active_audio_connection(
     )
     .await;
 
-    let room_emptied;
-    if should_auto_end {
-        info!(channel_id = %channel_id, "audio room empty — auto-ending huddle");
-
-        match state
-            .db
-            .archive_channel(tenant.community(), channel_id)
-            .await
-        {
-            Err(e) => {
-                warn!(channel_id = %channel_id, "auto-archive failed, huddle stays alive: {e}");
-                room.clear_ended();
-                room_emptied = false;
+    let room_emptied = if should_auto_end {
+        match room.end_handler.get() {
+            Some(handler) if handler.finish(&room, Some(&pubkey_hex)).await => {
+                state.audio_rooms.cleanup_ended_room(&room)
             }
-            Ok(()) => {
-                room_emptied = state
-                    .audio_rooms
-                    .cleanup_if_empty(tenant.community(), channel_id);
-
-                emit_participant_event(
-                    &state,
-                    &tenant,
-                    channel_id,
-                    parent_id_for_event,
-                    ParticipantLifecycle {
-                        kind: Kind::Custom(48103),
-                        participant_pubkey: &pubkey_hex,
-                        roster_revision: None,
-                        admission_id: None,
-                        generation: &lifecycle_generation,
-                    },
-                )
-                .await;
-            }
+            _ => false,
         }
+    } else if remote_session.is_some() {
+        state.audio_rooms.cleanup_ended_room(&room)
     } else {
-        room_emptied = state
-            .audio_rooms
-            .cleanup_if_empty(tenant.community(), channel_id);
-    }
+        // Another leaver owns finalization. Keep its ended admission gate
+        // installed while archival is in flight.
+        false
+    };
 
     // Owner path: release this room's lease when the room empties, so a new
     // owner can acquire and the renewer stops cleanly (silent, not owner-loss).
@@ -2459,6 +2537,98 @@ async fn run_active_audio_connection(
         pubkey = %pubkey_hex,
         "audio peer left"
     );
+}
+
+struct CommittedRoomEnd {
+    state: std::sync::Weak<AppState>,
+    tenant: TenantContext,
+    parent: Uuid,
+    participant: String,
+    generation: String,
+    owner_generation: Option<u64>,
+}
+
+#[async_trait::async_trait]
+impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
+    async fn finish(&self, room: &crate::audio::room::Room, participant: Option<&str>) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return true;
+        };
+        // Draining/retired owners release local resources but cannot end the
+        // shared call that another owner may already be serving.
+        if let Some(generation) = self.owner_generation {
+            if !state
+                .mesh()
+                .is_some_and(|mesh| mesh.owners.owns_generation(room.channel_id, generation))
+            {
+                return true;
+            }
+        }
+        match state
+            .db
+            .archive_channel_if(
+                Scope::Channel(self.tenant.community(), room.channel_id),
+                || async {
+                    let Some(generation) = self.owner_generation else {
+                        return Ok(true);
+                    };
+                    let Some(mesh) = state.mesh() else {
+                        return Ok(false);
+                    };
+                    if !mesh.owners.owns_generation(room.channel_id, generation) {
+                        return Ok(false);
+                    }
+                    let fenced = buzz_relay_mesh::FencedHeader {
+                        session_id: room.channel_id,
+                        generation,
+                        owner_runtime_id: mesh.local_runtime_id,
+                    };
+                    let checked = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        mesh.effective_directory()
+                            .validate(self.tenant.community(), &fenced),
+                    )
+                    .await;
+                    match checked {
+                        Ok(Ok(())) => Ok(mesh.owners.owns_generation(room.channel_id, generation)),
+                        Ok(Err(
+                            buzz_relay_mesh::MeshError::StaleGeneration { .. }
+                            | buzz_relay_mesh::MeshError::NoActiveLease { .. }
+                            | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
+                            | buzz_relay_mesh::MeshError::FutureGeneration { .. },
+                        )) => Ok(false),
+                        _ => Err(buzz_db::DbError::AccessDenied(
+                            "Huddle ownership could not be verified".into(),
+                        )),
+                    }
+                },
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(error) => {
+                warn!(channel_id = %room.channel_id, %error, "auto-archive failed, huddle stays alive");
+                room.clear_ended();
+                return false;
+            }
+        }
+        emit_participant_event(
+            &state,
+            &self.tenant,
+            room.channel_id,
+            self.parent,
+            ParticipantLifecycle {
+                kind: Kind::Custom(48103),
+                participant_pubkey: participant.unwrap_or(&self.participant),
+                roster_revision: None,
+                admission_id: None,
+                generation: &self.generation,
+            },
+        )
+        .await;
+        true
+    }
 }
 
 /// React to a non-owner huddle teardown signal read off the owner's control
@@ -2530,6 +2700,7 @@ async fn recv_loop(
     missed_pongs: Arc<AtomicU8>,
     cancel: CancellationToken,
     mut remote_session: Option<&mut crate::audio::join::RemoteHuddleSession>,
+    live_grant: Option<&crate::nip_fi_virtual_trust::AudioLiveGrant>,
 ) {
     use crate::audio::wire::{FrameHeader, V2_HEADER_LEN};
 
@@ -2588,6 +2759,12 @@ async fn recv_loop(
                                     continue;
                                 }
                             }
+                        }
+
+                        match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant).await {
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {}
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => break,
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => continue,
                         }
 
                         // Non-owner path forwards the client's Opus to the
@@ -2792,6 +2969,7 @@ async fn audio_forward_loop(
     ctrl_tx: mpsc::Sender<WsMessage>,
     cancel: CancellationToken,
     connection_cancel: CancellationToken,
+    live_grant: Option<crate::nip_fi_virtual_trust::AudioLiveGrant>,
 ) {
     loop {
         tokio::select! {
@@ -2801,6 +2979,18 @@ async fn audio_forward_loop(
             msg = peer_ctrl_rx.recv() => {
                 match msg {
                     Some(PeerCtrl::Json(json)) => {
+                        match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant.as_ref())
+                            .await
+                        {
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {}
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => break,
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => {
+                                // State-bearing roster control may neither bypass trust
+                                // verification nor be silently dropped (desyncing peer_index).
+                                connection_cancel.cancel();
+                                break;
+                            }
+                        }
                         if ctrl_tx.try_send(WsMessage::Text(json.into())).is_err() {
                             // State-bearing roster control may not be dropped.
                             // Closing the connection forces admission to replay
@@ -2817,8 +3007,29 @@ async fn audio_forward_loop(
             }
             frame = audio_rx.recv() => {
                 match frame {
-                    Some(bytes) => {
-                        let _ = data_tx.try_send(WsMessage::Binary(bytes));
+                    Some(first) if live_grant.is_none() => {
+                        let _ = data_tx.try_send(WsMessage::Binary(first));
+                    }
+                    Some(first) => {
+                        // Drain every frame already queued for this listener before
+                        // issuing one fresh authoritative grant check, sharing that
+                        // read across the drained batch with zero TTL.
+                        let batch = crate::nip_fi_virtual_trust::drain_audio_batch(
+                            first,
+                            &mut audio_rx,
+                            crate::audio::room::AUDIO_CHANNEL_CAPACITY,
+                        );
+                        match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant.as_ref())
+                            .await
+                        {
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {
+                                for bytes in batch {
+                                    let _ = data_tx.try_send(WsMessage::Binary(bytes));
+                                }
+                            }
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => break,
+                            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => continue,
+                        }
                     }
                     None => break,
                 }
@@ -2918,9 +3129,6 @@ struct HuddleAdmissionGuard {
     room: std::sync::Arc<crate::audio::room::Room>,
     /// Back-reference to the room manager for `cleanup_if_empty`.
     audio_rooms: std::sync::Arc<crate::audio::room::AudioRoomManager>,
-    /// Community + channel for `cleanup_if_empty`.
-    community: buzz_core::CommunityId,
-    channel_id: Uuid,
 }
 
 impl HuddleAdmissionGuard {
@@ -2958,6 +3166,7 @@ impl HuddleAdmissionGuard {
         {
             crate::audio::join::send_clean_close(stream, session.fenced(), session.pubkey()).await;
         }
+        let was_remote = self.remote_session.is_some();
         self.remote_session = None;
         self.remote_stream = None;
         // Remove the peer from the room.
@@ -2967,11 +3176,20 @@ impl HuddleAdmissionGuard {
         // avoid emitting a phantom `left` delta.
         // [Fix B: FI-TRACE-COMMIT-BEFORE-PUBLISH]
         if let Some(pid) = self.peer_id.take() {
-            self.room.remove_peer_silent(pid);
-            let cleaned = self
-                .audio_rooms
-                .cleanup_if_empty(self.community, self.channel_id);
-            return cleaned;
+            if was_remote {
+                self.room.remove_peer_silent(pid);
+                return self.audio_rooms.cleanup_ended_room(&self.room);
+            }
+            let (_, should_end) = self.room.remove_peer_silent_and_check_ended(pid);
+            if !should_end {
+                return false;
+            }
+            if let Some(handler) = self.room.end_handler.get() {
+                if !handler.finish(&self.room, None).await {
+                    return false;
+                }
+            }
+            return self.audio_rooms.cleanup_ended_room(&self.room);
         }
         false
     }
@@ -3004,9 +3222,6 @@ impl HuddleAdmissionGuard {
 
 /// Why [`check_membership_for_admission`] refused: the caller lacks the
 /// authority, or a dependency that decides it could not be read.
-const AGENT_DM_HUDDLE_REFUSED: &str =
-    "agents cannot join huddles in direct messages except with their owner";
-
 #[derive(Debug)]
 enum AdmissionRefusal {
     Denied(&'static str),
@@ -3131,7 +3346,7 @@ async fn check_membership_for_admission(
     // Load channel first — reject archived channels before any membership check.
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| match e {
             buzz_db::DbError::ChannelNotFound(_) => AdmissionRefusal::Denied("channel not found"),
@@ -3150,8 +3365,7 @@ async fn check_membership_for_admission(
         let linked = state
             .db
             .huddle_started_link_exists(
-                tenant.community(),
-                parent_id,
+                Scope::Channel(tenant.community(), parent_id),
                 channel_id,
                 &channel.created_by,
             )
@@ -3177,7 +3391,7 @@ async fn check_membership_for_admission(
     } else {
         parent_record = state
             .db
-            .get_channel(tenant.community(), lifecycle_parent_id)
+            .get_channel(Scope::Channel(tenant.community(), lifecycle_parent_id))
             .await
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNotFound(_) => {
@@ -3187,6 +3401,13 @@ async fn check_membership_for_admission(
             })?;
         &parent_record
     };
+    // A group takes no posts. This is the channel itself, or the parent that
+    // an ephemeral huddle's lifecycle events go to (a group never has a ttl).
+    if crate::handlers::groups::is_group(&write_scope.channel_type) {
+        return Err(AdmissionRefusal::Denied(
+            crate::handlers::groups::GROUP_TAKES_NO_POSTS,
+        ));
+    }
     let scope_member = state
         .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
         .await
@@ -3199,6 +3420,7 @@ async fn check_membership_for_admission(
             pubkey_bytes,
             write_scope,
             scope_member,
+            crate::handlers::ingest::ChannelWrite::Post,
         )
         .await
         .map_err(AdmissionRefusal::Dependency)?
@@ -3206,20 +3428,6 @@ async fn check_membership_for_admission(
         return Err(AdmissionRefusal::Denied(
             "only members can join huddles in this channel",
         ));
-    }
-    for (scope_id, scope) in [(lifecycle_parent_id, write_scope), (channel_id, &channel)] {
-        if !crate::handlers::ingest::agent_dm_write_allowed(
-            tenant.community(),
-            state,
-            scope_id,
-            pubkey_bytes,
-            scope,
-        )
-        .await
-        .map_err(AdmissionRefusal::Dependency)?
-        {
-            return Err(AdmissionRefusal::Denied(AGENT_DM_HUDDLE_REFUSED));
-        }
     }
 
     // Fast path: already a member.
@@ -3241,6 +3449,7 @@ async fn check_membership_for_admission(
             pubkey_bytes,
             &channel,
             is_member,
+            crate::handlers::ingest::ChannelWrite::Post,
         )
         .await
         .map_err(AdmissionRefusal::Dependency)?
@@ -3263,7 +3472,9 @@ async fn check_membership_for_admission(
     }
 
     // Auto-add path: private ephemeral channel + caller is member of parent.
-    if channel.ttl_seconds.is_some() {
+    // With `admin_adds` on, only the huddle's owners and admins add anyone,
+    // so nobody is auto-added on the parent's authority.
+    if channel.ttl_seconds.is_some() && !channel.admin_adds {
         let parent_member = state
             .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
             .await
@@ -3315,6 +3526,8 @@ pub(crate) enum JoinCommitError {
     /// huddle or its lifecycle parent, between pre-join check and commit
     /// (IMPORTANT 4).
     MembershipLost,
+    /// The grant captured on upgrade was retired before commit.
+    GrantRetired,
     /// The joiner's role in the huddle or its lifecycle parent no longer
     /// allows writing (for example, they were made a guest) between the
     /// pre-join check and commit.
@@ -3328,6 +3541,7 @@ impl std::fmt::Display for JoinCommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             JoinCommitError::Db(e) => write!(f, "db error: {e}"),
+            JoinCommitError::GrantRetired => write!(f, "virtual grant retired before commit"),
             JoinCommitError::Expired => write!(f, "session expired before commit"),
             JoinCommitError::Archived => write!(f, "channel archived before commit"),
             JoinCommitError::MembershipLost => {
@@ -3347,6 +3561,13 @@ impl From<buzz_db::DbError> for JoinCommitError {
     fn from(e: buzz_db::DbError) -> Self {
         JoinCommitError::Db(e)
     }
+}
+
+#[derive(Clone, Copy)]
+struct EnforcedJoin<'a> {
+    session: &'a crate::nip_fi_shadow::EnforceSession,
+    pubkey: nostr::PublicKey,
+    grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
 }
 
 /// Atomically commit the participant join: auto-add membership (if needed) +
@@ -3370,7 +3591,7 @@ impl From<buzz_db::DbError> for JoinCommitError {
 ///    d. (ALL paths) Apply the pre-join write rule again in the huddle and
 ///    its parent — fail `WriteRoleLost` or `MembershipLost`.
 /// 5. Insert kind `48101` in the same transaction (uncommitted).
-/// 6. Acquire a session effect permit (or rollback + return `Err(Expired)`).
+/// 6. Lock the virtual grant if present, then acquire a session effect permit.
 /// 7. Commit the transaction while holding the permit.
 /// 8. While the same permit is held: mark the event locally, fan out to local
 ///    subscribers, publish to Redis, and broadcast `joined` to all peers
@@ -3408,13 +3629,13 @@ async fn commit_participant_join(
     // Admitted the instant the join commits, before publication awaits;
     // retired at each refusal below, before its rollback awaits.
     shadow: Option<&crate::nip_fi_shadow_session::ShadowSession>,
-    enforce: Option<(&crate::nip_fi_shadow::EnforceSession, nostr::PublicKey)>,
+    enforce: Option<EnforcedJoin<'_>>,
 ) -> Result<CommitJoinOutcome, JoinCommitError> {
     let retire_shadow = || {
         if let Some(shadow) = shadow {
             shadow.retire_pending();
         }
-        if let Some((session, _)) = enforce {
+        if let Some(EnforcedJoin { session, .. }) = enforce {
             session.retire();
         }
     };
@@ -3454,9 +3675,11 @@ async fn commit_participant_join(
 
     // 2. Begin a caller-owned DB transaction admitted for this community,
     //    before any channel-row or huddle-link lock below.
+    //    The join writes the 48101 to the parent and locks both channels,
+    //    so it is a whole-community write.
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await?;
 
     // 3. Lock order. Every writer that takes more than one of a channel's
@@ -3503,11 +3726,23 @@ async fn commit_participant_join(
     // is held only for the duration of the join transaction (typically
     // sub-millisecond). See `lock_channel_archived_at_in_transaction` for why
     // the lock is `FOR NO KEY UPDATE` rather than `FOR UPDATE`.
-    let channel_archived = buzz_db::channel_members::lock_channel_archived_at_in_transaction(
+    let channel_archived = match buzz_db::channel_members::lock_channel_archived_at_in_transaction(
         membership.tx(),
         channel_id,
     )
-    .await?;
+    .await
+    {
+        Ok(archived_at) => archived_at,
+        // The channel row is gone (purged since the pre-join check). There is
+        // nothing to join and nothing to auto-add the joiner to: refuse like a
+        // joiner who lost their membership, before any write.
+        Err(buzz_db::DbError::ChannelNotFound(_)) => {
+            retire_shadow();
+            let _ = tx.rollback().await;
+            return Err(JoinCommitError::MembershipLost);
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     // Test hook: fires after the FOR UPDATE lock is acquired but before the
     // archived check / any write. A test can attempt a concurrent archive here
@@ -3570,16 +3805,32 @@ async fn commit_participant_join(
             return Err(JoinCommitError::HuddleLinkGone);
         }
 
-        // Re-read child membership — a concurrent legitimate add may have
-        // already provided access; do not overwrite role/provenance.
-        let still_absent = !buzz_db::channel_members::is_member_in_transaction(
+        // Re-read the child's row — a concurrent legitimate add may have
+        // already provided access; do not overwrite role/provenance. Absence
+        // is "no active row", not "not a reader": a `writer` row is active but
+        // `is_member_in_transaction` hides it, and the upsert below would
+        // overwrite its role as `member`. A writer falls through to 4e.
+        let still_absent = buzz_db::channel_members::active_role_in_transaction(
             membership.tx(),
             channel_id,
             pubkey_bytes,
         )
-        .await?;
+        .await?
+        .is_none();
 
         if still_absent {
+            // `admin_adds` turned on since the pre-join check: no auto-add.
+            let admin_adds = buzz_db::channel_members::channel_write_settings_in_transaction(
+                membership.tx(),
+                channel_id,
+            )
+            .await?
+            .is_none_or(|settings| settings.admin_adds);
+            if admin_adds {
+                retire_shadow();
+                let _ = tx.rollback().await;
+                return Err(JoinCommitError::MembershipLost);
+            }
             membership
                 .insert_auto_membership(channel_id, pubkey_bytes, channel_created_by.as_slice())
                 .await?;
@@ -3590,7 +3841,7 @@ async fn commit_participant_join(
     // 4e. Joining is a write. Apply the pre-join write rule again, to the
     //     state these locks hold: in the huddle and in its lifecycle parent,
     //     an active member needs a role that may post, and a non-member needs
-    //     an open channel whose `join_role` is `member`. A non-member of a
+    //     an open channel whose `join_role` is `member`, without `admin_adds`. A non-member of a
     //     private scope has lost the membership the pre-join check saw (the
     //     auto-add above already made a private huddle's joiner a member).
     for scope in locked_channels.iter().copied() {
@@ -3601,8 +3852,11 @@ async fn commit_participant_join(
         )
         .await?;
         let refusal = match role.as_deref() {
-            Some(role) => (!crate::handlers::ingest::role_may_post(Some(role)))
-                .then_some(JoinCommitError::WriteRoleLost),
+            Some(role) => (!crate::handlers::ingest::role_may_post(
+                Some(role),
+                crate::handlers::ingest::ChannelWrite::Post,
+            ))
+            .then_some(JoinCommitError::WriteRoleLost),
             None => {
                 let settings = buzz_db::channel_members::channel_write_settings_in_transaction(
                     membership.tx(),
@@ -3610,13 +3864,14 @@ async fn commit_participant_join(
                 )
                 .await?;
                 match settings {
-                    Some((visibility, _)) if visibility != "open" => {
+                    Some(settings) if settings.visibility != "open" => {
                         Some(JoinCommitError::MembershipLost)
                     }
-                    Some((visibility, join_role))
+                    Some(settings)
                         if crate::handlers::ingest::non_member_may_post(
-                            &visibility,
-                            &join_role,
+                            &settings.visibility,
+                            &settings.join_role,
+                            settings.admin_adds,
                         ) =>
                     {
                         None
@@ -3647,12 +3902,20 @@ async fn commit_participant_join(
     // [nip_fi_test_hooks::audio_participant_commit_hook]
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_participant_commit(tenant.community()).await;
+    // Lock before taking the deadline permit so time spent waiting counts.
+    if let Some(grant) = enforce.and_then(|join| join.grant) {
+        if !grant.lock_current(&mut tx).await? {
+            retire_shadow();
+            let _ = tx.rollback().await;
+            return Err(JoinCommitError::GrantRetired);
+        }
+    }
     let _permit = match gate.acquire_effect().await {
         Ok(permit) => permit,
         Err(crate::nip_fi_gate::SessionExpired) => {
             // A deadline the gate saw first is claimed before the caller's
             // refusal retirement; cancellation alone stays quiet.
-            if let Some((session, _)) = enforce.filter(|_| gate.deadline_passed()) {
+            if let Some(EnforcedJoin { session, .. }) = enforce.filter(|_| gate.deadline_passed()) {
                 session.expire();
             }
             // Rollback explicitly — no 48101 or membership write committed.
@@ -3668,7 +3931,10 @@ async fn commit_participant_join(
     if let Some(shadow) = shadow {
         shadow.admit();
     }
-    if let Some((session, pubkey)) = enforce {
+    if let Some(EnforcedJoin {
+        session, pubkey, ..
+    }) = enforce
+    {
         session.admit(pubkey);
     }
 
@@ -3797,13 +4063,13 @@ async fn commit_participant_join(
         }
 
         // Best-effort mention insertion — outside the gate, failure is a warn.
-        if let Err(e) = buzz_db::insert_mentions(
-            state.db.pool(),
-            tenant.community(),
-            &event,
-            Some(parent_channel_id),
-        )
-        .await
+        if let Err(e) = state
+            .db
+            .insert_mentions(
+                buzz_db::Scope::Channel(tenant.community(), parent_channel_id),
+                &event,
+            )
+            .await
         {
             warn!(event_id = %event_id_hex, "audio: failed to insert 48101 mentions: {e}");
         }
@@ -3942,7 +4208,10 @@ async fn emit_participant_event(
     //    for the duration of the Redis pub/sub delivery and are lost forever.
     let stored = match state
         .db
-        .insert_event(tenant.community(), &event, Some(parent_channel_id))
+        .insert_event(
+            Scope::Channel(tenant.community(), parent_channel_id),
+            &event,
+        )
         .await
     {
         Ok((stored, true)) => stored,
@@ -4111,6 +4380,105 @@ mod tests {
         );
     }
 
+    /// A failed grant read drops the frame without closing the socket, the
+    /// same fail-closed rule as the root per-frame gate.
+    #[tokio::test]
+    async fn audio_grant_read_failure_drops_media_and_keeps_the_socket() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let control = CommunityConnectionControl::new(CancellationToken::new());
+        control.set_proven_identity(
+            vec![2; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                "urn:buzz:nip-fi:allowlist:https://a.example.org",
+                None,
+                7,
+            )),
+        );
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(7));
+        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &control)
+            .expect("virtual session is gated");
+        assert_eq!(
+            gate.check().await,
+            crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable,
+            "an unreadable grant must drop the frame"
+        );
+        assert!(
+            control.is_open(),
+            "a read failure must not close the socket"
+        );
+
+        let jwt = CommunityConnectionControl::new(CancellationToken::new());
+        jwt.set_proven_identity(
+            vec![1; 32],
+            Some(crate::nip_fi_core::NipFiSession::new(
+                "https://idp.example.org",
+                None,
+            )),
+        );
+        assert!(
+            crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &jwt).is_none(),
+            "a JWT session is not gated"
+        );
+    }
+
+    /// A failed grant read before a state-bearing `PeerCtrl::Json` roster
+    /// update withholds the roster frame and closes the socket so admission
+    /// resyncs rather than silently desyncing peer indices.
+    #[tokio::test]
+    async fn audio_roster_update_fails_closed_on_db_error() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let control = CommunityConnectionControl::new(cancel.clone());
+        control.set_proven_identity(
+            vec![2; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                "urn:buzz:nip-fi:allowlist:https://a.example.org",
+                None,
+                7,
+            )),
+        );
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(7));
+        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &control)
+            .expect("virtual session is gated");
+        let (_audio_tx, audio_rx) = mpsc::channel(4);
+        let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(4);
+        let (data_tx, _data_rx) = mpsc::channel(4);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let forward = tokio::spawn(audio_forward_loop(
+            audio_rx,
+            peer_ctrl_rx,
+            data_tx,
+            ctrl_tx,
+            CancellationToken::new(),
+            cancel.clone(),
+            Some(gate),
+        ));
+        peer_ctrl_tx
+            .send(crate::audio::room::PeerCtrl::Json(
+                r#"{"type":"joined","pubkey":"alice"}"#.to_owned(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("forward loop exits on unreadable roster grant")
+            .unwrap();
+        assert!(
+            ctrl_rx.try_recv().is_err(),
+            "roster update must not be delivered when grant read fails"
+        );
+        assert!(
+            cancel.is_cancelled(),
+            "connection must close so state-bearing roster does not desync"
+        );
+    }
+
     async fn handler_receives_message_of_size(size: usize) -> bool {
         let (received_tx, received_rx) = oneshot::channel();
         let received_tx = Arc::new(Mutex::new(Some(received_tx)));
@@ -4185,6 +4553,7 @@ mod tests {
             ctrl_tx,
             task_cancel,
             connection_cancel.clone(),
+            None,
         )
         .await;
 
@@ -4210,6 +4579,7 @@ mod tests {
             ctrl_tx,
             task_cancel,
             connection_cancel.clone(),
+            None,
         ));
         drop(peer_ctrl_tx);
 
@@ -4362,9 +4732,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4382,6 +4752,10 @@ mod tests {
             nostr::Keys::generate(),
             media_storage,
         );
+        // The nil community these tests bind is open, so the members-only
+        // read never reaches the unreachable database.
+        let mut state = state;
+        state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
         Arc::new(state)
     }
 
@@ -4814,6 +5188,40 @@ mod tests {
         );
     }
 
+    /// While the deny map restores, audio AUTH refuses as
+    /// `authorization unavailable` with a bare close, for a revoked key and
+    /// an unknown one, never `authorization denied`.
+    #[tokio::test]
+    async fn audio_restoring_deny_map_emits_authorization_unavailable() {
+        use tokio_tungstenite::tungstenite::Message;
+        let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+        let denied = nostr::Keys::generate();
+        for (state_key, signer) in [(Some(denied.public_key()), &denied), (None, &denied)] {
+            let state = audio_deny_state(state_key.as_ref()).await;
+            state
+                .nip_fi_deny_map
+                .as_deref()
+                .expect("deny map")
+                .begin_restore();
+            let assertion =
+                buzz_auth::VerifiedAssertion::for_test(Some(signer.public_key()), vec![deadline]);
+            let (wire, _) = run_audio_auth_wire(state, Some(assertion), signer, true).await;
+            assert_eq!(
+                wire.first(),
+                Some(&Message::Text(
+                    audio_denial(buzz_auth::DenialClass::AuthorizationUnavailable).into()
+                ))
+            );
+            assert!(
+                !wire.iter().any(|m| matches!(
+                    m,
+                    Message::Close(Some(f)) if f.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy
+                )),
+                "a bare close, never the 1008 of a revocation: {wire:?}"
+            );
+        }
+    }
+
     /// Records every frame the denial writer emits for a registered audio
     /// control, then lets a registry scan race it in `scan_first` order.
     async fn audio_denial_with_concurrent_scan(
@@ -4834,11 +5242,14 @@ mod tests {
 
         let mut wire = Vec::new();
         if scan_first {
-            assert_eq!(registry.disconnect_nip_fi("test-issuer", &key), 1);
+            assert_eq!(
+                registry.disconnect_nip_fi("test-issuer", &key, buzz_auth::DenyScope::WholeKey),
+                1
+            );
         }
         deny_audio_authorization(&mut wire, &control, &mut terminal_rx).await;
         if !scan_first {
-            registry.disconnect_nip_fi("test-issuer", &key);
+            registry.disconnect_nip_fi("test-issuer", &key, buzz_auth::DenyScope::WholeKey);
         }
         (wire, terminal_rx)
     }
@@ -5396,7 +5807,10 @@ mod tests {
         let assertion = deadline.map(|deadline| {
             buzz_auth::VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline])
         });
-        let state = audio_test_state().await;
+        let mut state = audio_test_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy = Arc::new(crate::nip_fi_policy::OpenPolicy(community_uuid));
         let community = buzz_core::tenant::CommunityId::from_uuid(community_uuid);
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
@@ -5950,9 +6364,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -6134,8 +6548,6 @@ mod tests {
             peer_id: None,
             room,
             audio_rooms,
-            community,
-            channel_id,
         };
 
         let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
@@ -6244,8 +6656,6 @@ mod tests {
             peer_id: None,
             room,
             audio_rooms,
-            community,
-            channel_id,
         };
 
         let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
@@ -6685,6 +7095,7 @@ mod tests {
                                     None,
                                     conn_time,
                                     None,
+                                    None,
                                 )
                                 .await
                             })
@@ -6765,8 +7176,7 @@ mod tests {
 
         if let Some(key) = denied_key {
             let until = chrono::Utc::now() + chrono::Duration::seconds(3600);
-            let result =
-                deny_map.merge_cross_pod_deny("test-issuer", key, until, chrono::Utc::now());
+            let result = deny_map.merge_cross_pod_deny("test-issuer", key, until, chrono::Utc::now);
             assert!(
                 matches!(result, buzz_auth::CrossPodMergeResult::Merged),
                 "audio_deny_state: deny entry must be inserted for test setup"
@@ -7051,7 +7461,7 @@ mod tests {
     //   - `after_deny_set_check_passed` hook holds the handler AFTER the terminal
     //     sender is registered and the deny-set check has passed (so the direct
     //     map-denial branch is not what produces the frame).
-    //   - Test calls `registry.disconnect_nip_fi("test-issuer", &pubkey)` while the hook holds.
+    //   - Test calls `registry.disconnect_nip_fi("test-issuer", &pubkey, buzz_auth::DenyScope::WholeKey)` while the hook holds.
     //     `CommunityConnectionControl::disconnect_nip_fi` enqueues the denial frame
     //     on `terminal_frame_tx`, publishes `AuthorizationDenied`, then cancels.
     //   - Hook is released; handler observes cancellation, drains the denial
@@ -7088,10 +7498,14 @@ mod tests {
         let assertion = VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline]);
 
         // State with deny map; key is absent (not denied).
-        let state = audio_deny_state(None).await;
+        let mut state = audio_deny_state(None).await;
 
         // Unique community so hook and registry slots don't collide with parallel tests.
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        std::sync::Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy =
+            std::sync::Arc::new(crate::nip_fi_policy::OpenPolicy(*community.as_uuid()));
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
 
@@ -7215,9 +7629,11 @@ mod tests {
         // CommunityConnectionControl::disconnect_nip_fi enqueues the denial frame on
         // the registered terminal sender, publishes AuthorizationDenied, then cancels.
         let pubkey_bytes = key.public_key().to_bytes().to_vec();
-        let closed = state
-            .community_connections
-            .disconnect_nip_fi("test-issuer", &pubkey_bytes);
+        let closed = state.community_connections.disconnect_nip_fi(
+            "test-issuer",
+            &pubkey_bytes,
+            buzz_auth::DenyScope::WholeKey,
+        );
         assert_eq!(
             closed, 1,
             "W_admin_disconnect: registry scan must find exactly 1 audio session \
@@ -7293,18 +7709,42 @@ mod tests {
     //   B) Remove `set_terminal_frame_sender` entirely → same outcome as (A).
     #[tokio::test]
     async fn w_admin_disconnect_at_deny_check_delivers_payload_then_terminates() {
+        w_admin_disconnect_at_deny_check_body(false).await;
+    }
+
+    // Cutoff variants: the session registers through production
+    // `from_assertion` with a signed `iat` two minutes before registration.
+    // `iat == C` is seen by the scan, cancelled and never admitted;
+    // `iat == C + 0.5` is skipped, admitted and survives redelivery.
+    #[tokio::test]
+    async fn w_cutoff_disconnect_at_deny_check_cancels_old_token() {
+        w_admin_disconnect_at_deny_check_body(true).await;
+    }
+
+    async fn w_admin_disconnect_at_deny_check_body(cutoff: bool) {
         use buzz_auth::VerifiedAssertion;
         use chrono::{Duration, Utc};
         use std::sync::Arc;
 
         let key = nostr::Keys::generate();
         let deadline = Utc::now() + Duration::hours(1);
-        let assertion = VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline]);
+        let c = Utc::now().timestamp() - 120;
+        let mut assertion = VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline]);
+        let mut scope = buzz_auth::DenyScope::WholeKey;
+        if cutoff {
+            // iat == C: on the revoked side of the cutoff.
+            assertion =
+                assertion.with_issued_at_for_test(chrono::DateTime::from_timestamp(c, 0).unwrap());
+            scope = buzz_auth::DenyScope::IssuedThrough(c);
+        }
 
         // State with deny map; key is absent (not denied) — the check must pass.
-        let state = audio_deny_state(None).await;
+        let mut state = audio_deny_state(None).await;
 
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy = Arc::new(crate::nip_fi_policy::OpenPolicy(*community.as_uuid()));
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
 
@@ -7424,12 +7864,21 @@ mod tests {
 
         // Simulate admin-disconnect at the exact old-gap position.
         let pubkey_bytes = key.public_key().to_bytes().to_vec();
-        let closed = state
-            .community_connections
-            .disconnect_nip_fi("test-issuer", &pubkey_bytes);
+        if cutoff {
+            let entry = buzz_auth::DenyEntry {
+                until: Utc::now() + Duration::hours(1),
+                scope,
+            };
+            let deny_map = state.nip_fi_deny_map.as_ref().unwrap();
+            deny_map.merge_cross_pod_deny("test-issuer", &key.public_key(), entry, Utc::now);
+        }
+        let closed =
+            state
+                .community_connections
+                .disconnect_nip_fi("test-issuer", &pubkey_bytes, scope);
         assert_eq!(
             closed, 1,
-            "W_addc: registry scan must find exactly 1 audio session \
+            "W_addc: registry scan must find exactly the revoked-side audio session \
              (proves audio_post_auth_register ran before the hook)"
         );
 
@@ -8001,7 +8450,7 @@ mod tests {
         // Insert the deny entry — handler is between registration and check.
         let until = Utc::now() + Duration::seconds(3600);
         let merge =
-            deny_map_for_insert.merge_cross_pod_deny("test-issuer", &target, until, Utc::now());
+            deny_map_for_insert.merge_cross_pod_deny("test-issuer", &target, until, Utc::now);
         assert!(
             matches!(merge, buzz_auth::CrossPodMergeResult::Merged),
             "W_audio_deny_straddle: deny entry must be inserted during hook window"
@@ -8018,9 +8467,11 @@ mod tests {
         //   disconnect_nip_fi returns 0 (not yet registered) → assertion panics.
         //   Causally falsifies the registration-before-check invariant.
         let pubkey_bytes = target.to_bytes().to_vec();
-        let closed = state
-            .community_connections
-            .disconnect_nip_fi("test-issuer", &pubkey_bytes);
+        let closed = state.community_connections.disconnect_nip_fi(
+            "test-issuer",
+            &pubkey_bytes,
+            buzz_auth::DenyScope::WholeKey,
+        );
         assert_eq!(
             closed, 1,
             "W_audio_deny_straddle: close scan must find exactly 1 registered audio session \
@@ -8066,71 +8517,608 @@ mod tests {
 
     mod postgres_tests {
         use super::*;
+        use buzz_db::Scope;
 
+        /// A virtual-grant audio socket whose grant is removed in shared storage,
+        /// with no revocation notification, stops at the next media frame in both
+        /// directions: the listener's forwarder and the sender's receive loop.
+        /// Mutation: make `audio_frame_admitted` ignore either call site → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
-        async fn agent_joins_dm_huddles_only_with_its_owner() {
+        async fn removed_virtual_grant_stops_audio_media_before_any_notification() {
+            use buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied;
+            use buzz_db::CreateCommunityWithOwnerResult::Created;
+
+            let state = audio_test_state_real_db_with(|_| {})
+                .await
+                .expect("PostgreSQL must be available");
+            let (owner, listener, sender) = (
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+            );
+            let host = format!("fi-audio-{}.example.org", Uuid::new_v4().simple());
+            let issuer = format!("urn:buzz:nip-fi:allowlist:https://{host}");
+            let Created(community) = state
+                .db
+                .create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &owner.to_hex(),
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .expect("create community")
+                .outcome
+            else {
+                panic!("new community should be created");
+            };
+            let scope = Scope::Home(community.id);
+            state
+                .db
+                .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+                .await
+                .expect("enable allowlist");
+            let now = chrono::Utc::now().timestamp() as u64;
+            let edit = |key: nostr::PublicKey, id: u8, add: bool| {
+                let (state, scope, owner) = (Arc::clone(&state), scope.clone(), owner);
+                async move {
+                    let (_, outcome) = state
+                        .db
+                        .mutate_nip_fi_allowlist(
+                            scope,
+                            owner.as_bytes(),
+                            key.as_bytes(),
+                            &[id; 32],
+                            now,
+                            add,
+                        )
+                        .await
+                        .expect("allowlist edit");
+                    assert!(matches!(outcome, Applied { .. }), "edit must apply");
+                }
+            };
+            let gate = |key: nostr::PublicKey| {
+                let (state, issuer, scope) = (Arc::clone(&state), issuer.clone(), scope.clone());
+                async move {
+                    let generation = state
+                        .db
+                        .nip_fi_virtual_grant(scope, key.as_bytes())
+                        .await
+                        .expect("grant read")
+                        .expect("grant active");
+                    let control = CommunityConnectionControl::new(CancellationToken::new());
+                    control.set_proven_identity(
+                        key.to_bytes().to_vec(),
+                        Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                            issuer, None, generation,
+                        )),
+                    );
+                    let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(
+                        &state,
+                        community.id,
+                        &control,
+                    )
+                    .expect("virtual session is gated");
+                    (control, gate)
+                }
+            };
+            let denied = |control: &CommunityConnectionControl| {
+                *control.disconnect_reason().borrow()
+                    == Some(crate::state::CommunityDisconnectReason::AuthorizationDenied)
+                    && control.cancellation_token().is_cancelled()
+            };
+            edit(listener, 1, true).await;
+            edit(sender, 2, true).await;
+
+            // Listener: the forwarder delivers until the grant goes.
+            let (listener_control, listener_gate) = gate(listener).await;
+            let (audio_tx, audio_rx) = mpsc::channel(4);
+            let (_peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(1);
+            let (data_tx, mut data_rx) = mpsc::channel(4);
+            let forward = tokio::spawn(audio_forward_loop(
+                audio_rx,
+                peer_ctrl_rx,
+                data_tx,
+                mpsc::channel(1).0,
+                CancellationToken::new(),
+                listener_control.cancellation_token(),
+                Some(listener_gate),
+            ));
+            audio_tx.send(Bytes::from_static(b"before")).await.unwrap();
+            let delivered = tokio::time::timeout(Duration::from_secs(5), data_rx.recv())
+                .await
+                .expect("current grant delivers");
+            assert!(matches!(delivered, Some(WsMessage::Binary(b)) if b == "before"));
+            edit(listener, 3, false).await;
+            audio_tx.send(Bytes::from_static(b"after")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), forward)
+                .await
+                .expect("a removed listener's forward loop ends")
+                .unwrap();
+            assert!(
+                matches!(
+                    data_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ),
+                "the forwarder must close without queuing more media"
+            );
+            assert!(
+                denied(&listener_control),
+                "a removed listener closes as denied"
+            );
+
+            // Sender: the receive loop forwards until the grant goes.
+            let (sender_control, sender_gate) = gate(sender).await;
+            let room = Arc::new(crate::audio::room::Room::new(community.id, Uuid::new_v4()));
+            let (sender_id, ..) = room.add_peer(sender.to_hex(), 1).expect("sender joins");
+            let (_, _, _, mut heard, ..) = room.add_peer("peer".into(), 1).expect("peer joins");
+            let (socket_tx, socket_rx) = oneshot::channel::<WebSocket>();
+            let socket_tx = Arc::new(Mutex::new(Some(socket_tx)));
+            let app = {
+                let socket_tx = Arc::clone(&socket_tx);
+                Router::new().route(
+                    "/",
+                    get(move |ws: WebSocketUpgrade| {
+                        let socket_tx = Arc::clone(&socket_tx);
+                        async move {
+                            ws.on_upgrade(move |socket| async move {
+                                if let Some(tx) = socket_tx.lock().unwrap().take() {
+                                    let _ = tx.send(socket);
+                                }
+                            })
+                        }
+                    }),
+                )
+            };
+            let listener_socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener_socket.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener_socket, app).await });
+            let (mut client, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
+            let (_ws_send, mut ws_recv) = socket_rx.await.expect("server socket").split();
+            let recv = {
+                let (room, control) = (Arc::clone(&room), sender_control.clone());
+                tokio::spawn(async move {
+                    recv_loop(
+                        &mut ws_recv,
+                        room,
+                        sender_id,
+                        1,
+                        mpsc::channel(4).0,
+                        Arc::new(AtomicU8::new(0)),
+                        control.cancellation_token(),
+                        None,
+                        Some(&sender_gate),
+                    )
+                    .await;
+                })
+            };
+            client
+                .send(Message::Binary(b"before".to_vec().into()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), heard.recv())
+                .await
+                .expect("current grant forwards")
+                .expect("peer hears the sender");
+            edit(sender, 4, false).await;
+            client
+                .send(Message::Binary(b"after".to_vec().into()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), recv)
+                .await
+                .expect("a removed sender's receive loop ends")
+                .unwrap();
+            assert!(
+                heard.try_recv().is_err(),
+                "a removed sender's media must not reach peers"
+            );
+            assert!(denied(&sender_control), "a removed sender closes as denied");
+            server.abort();
+        }
+
+        /// A virtual audio socket whose grant is removed in shared storage
+        /// without notification receives no further `PeerCtrl::Json` huddle
+        /// roster updates and closes as `AuthorizationDenied`.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn removed_virtual_grant_stops_audio_roster_updates_before_any_notification() {
+            use buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied;
+            use buzz_db::CreateCommunityWithOwnerResult::Created;
+
+            let state = audio_test_state_real_db_with(|_| {})
+                .await
+                .expect("PostgreSQL must be available");
+            let (owner, listener) = (
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+            );
+            let host = format!("fi-roster-{}.example.org", Uuid::new_v4().simple());
+            let issuer = format!("urn:buzz:nip-fi:allowlist:https://{host}");
+            let Created(community) = state
+                .db
+                .create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &owner.to_hex(),
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .expect("create community")
+                .outcome
+            else {
+                panic!("community created");
+            };
+            let scope = Scope::Home(community.id);
+            state
+                .db
+                .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+                .await
+                .expect("enable allowlist");
+            let now = chrono::Utc::now().timestamp() as u64;
+            let edit = |id: u8, add: bool| {
+                let (state, scope) = (Arc::clone(&state), scope.clone());
+                async move {
+                    let (_, outcome) = state
+                        .db
+                        .mutate_nip_fi_allowlist(
+                            scope,
+                            owner.as_bytes(),
+                            listener.as_bytes(),
+                            &[id; 32],
+                            now,
+                            add,
+                        )
+                        .await
+                        .expect("allowlist edit");
+                    assert!(matches!(outcome, Applied { .. }));
+                }
+            };
+            edit(1, true).await;
+            let generation = state
+                .db
+                .nip_fi_virtual_grant(scope.clone(), listener.as_bytes())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let control = CommunityConnectionControl::new(CancellationToken::new());
+            control.set_proven_identity(
+                listener.to_bytes().to_vec(),
+                Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                    issuer, None, generation,
+                )),
+            );
+            let gate =
+                crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community.id, &control)
+                    .expect("virtual session is gated");
+            let (_audio_tx, audio_rx) = mpsc::channel(4);
+            let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(4);
+            let (data_tx, _data_rx) = mpsc::channel(4);
+            let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+            let forward = tokio::spawn(audio_forward_loop(
+                audio_rx,
+                peer_ctrl_rx,
+                data_tx,
+                ctrl_tx,
+                CancellationToken::new(),
+                control.cancellation_token(),
+                Some(gate),
+            ));
+
+            peer_ctrl_tx
+                .send(crate::audio::room::PeerCtrl::Json(
+                    r#"{"type":"joined","pubkey":"before"}"#.to_owned(),
+                ))
+                .await
+                .unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(5), ctrl_rx.recv())
+                .await
+                .expect("granted roster frame arrives");
+            assert!(matches!(first, Some(WsMessage::Text(t)) if t.contains("before")));
+
+            // Remove listener grant in Postgres with no disconnect signal.
+            edit(2, false).await;
+            peer_ctrl_tx
+                .send(crate::audio::room::PeerCtrl::Json(
+                    r#"{"type":"joined","pubkey":"after"}"#.to_owned(),
+                ))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), forward)
+                .await
+                .expect("forward loop exits after roster revocation")
+                .unwrap();
+            assert!(
+                matches!(
+                    ctrl_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ),
+                "removed listener must receive no further roster updates"
+            );
+            assert_eq!(
+                *control.disconnect_reason().borrow(),
+                Some(crate::state::CommunityDisconnectReason::AuthorizationDenied)
+            );
+            assert!(control.cancellation_token().is_cancelled());
+        }
+
+        /// iat > C straddling a cutoff at the deny check: the scan skips it, the
+        /// handler completes a real audio join, and redelivery never closes it.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn w_cutoff_disconnect_at_deny_check_keeps_fresh_token_across_redelivery() {
+            use buzz_auth::{DenyEntry, DenyScope, VerifiedAssertion};
+            use chrono::{Duration, Utc};
+            use std::sync::Arc;
+
+            let mut state = (*audio_test_state_real_db()
+                .await
+                .expect("W_cutoff: PostgreSQL must be available"))
+            .clone();
+            let deny_map = Arc::new(buzz_auth::NipFiDenyMap::new(
+                16,
+                vec![buzz_auth::IssuerCapacity {
+                    issuer: "test-issuer".to_owned(),
+                    capacity: 16,
+                }],
+            ));
+            state.nip_fi_deny_map = Some(Arc::clone(&deny_map));
+            let state = Arc::new(state);
+            let (tenant, channel_id, key) = seed_audio_fixture(&state.db.pool().clone()).await;
+            let community = tenant.community();
+            let relay_url = format!("ws://{}", tenant.host());
+
+            let c = Utc::now().timestamp() - 120;
+            let scope = DenyScope::IssuedThrough(c);
+            let assertion = VerifiedAssertion::for_test(
+                Some(key.public_key()),
+                vec![Utc::now() + Duration::hours(1)],
+            )
+            .with_issued_at_for_test(chrono::DateTime::from_timestamp(c, 500_000_000).unwrap());
+
+            let conn_cancel = CancellationToken::new();
+            let control = crate::state::CommunityConnectionControl::new(conn_cancel.clone());
+            let _conn_guard = state.community_connections.register(
+                uuid::Uuid::new_v4(),
+                community,
+                control.clone(),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("W_cutoff: bind");
+            let addr = listener.local_addr().expect("W_cutoff: addr");
+            let state_c = Arc::clone(&state);
+            let server = tokio::spawn(async move {
+                let app = Router::new().route(
+                    "/",
+                    get(move |ws: WebSocketUpgrade| async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_active_audio_connection(
+                                socket,
+                                state_c,
+                                tenant,
+                                channel_id,
+                                control,
+                                Some(assertion),
+                                Utc::now(),
+                                None,
+                            )
+                        })
+                    }),
+                );
+                axum::serve(listener, app).await.expect("W_cutoff: server");
+            });
+
+            let (mut client, _) = connect_async(format!("ws://{addr}/"))
+                .await
+                .expect("W_cutoff: connect");
+            let (hook_arrived_rx, hook_release) =
+                crate::nip_fi_test_hooks::deny_set_check_hook::arm(community);
+
+            let challenge =
+                match tokio::time::timeout(std::time::Duration::from_secs(2), client.next())
+                    .await
+                    .expect("W_cutoff: challenge timeout")
+                    .expect("W_cutoff: challenge item")
+                    .expect("W_cutoff: challenge message")
+                {
+                    tokio_tungstenite::tungstenite::Message::Text(t) => {
+                        serde_json::from_str::<serde_json::Value>(&t)
+                            .expect("W_cutoff: challenge JSON")["challenge"]
+                            .as_str()
+                            .expect("W_cutoff: challenge field")
+                            .to_string()
+                    }
+                    other => panic!("W_cutoff: expected text challenge; got {other:?}"),
+                };
+            let auth_event = nostr::EventBuilder::new(nostr::Kind::Authentication, "")
+                .tag(nostr::Tag::parse(["relay", &relay_url]).unwrap())
+                .tag(nostr::Tag::parse(["challenge", &challenge]).unwrap())
+                .sign_with_keys(&key)
+                .unwrap();
+            let auth_msg = serde_json::json!({
+                "type": "auth",
+                "event": auth_event,
+                "parent_channel_id": null,
+                "protocol_version": 2,
+            })
+            .to_string();
+            client
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    auth_msg.into(),
+                ))
+                .await
+                .expect("W_cutoff: send auth");
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), hook_arrived_rx)
+                .await
+                .expect("W_cutoff: handler must reach before_deny_set_check within 5s")
+                .expect("W_cutoff: hook arrived channel closed");
+            let entry = DenyEntry {
+                until: Utc::now() + Duration::hours(1),
+                scope,
+            };
+            assert!(matches!(
+                deny_map.merge_cross_pod_deny("test-issuer", &key.public_key(), entry, Utc::now),
+                buzz_auth::CrossPodMergeResult::Merged
+            ));
+            let pubkey_bytes = key.public_key().to_bytes().to_vec();
+            assert_eq!(
+                state
+                    .community_connections
+                    .disconnect_nip_fi("test-issuer", &pubkey_bytes, scope),
+                0,
+                "W_cutoff: the scan must skip iat > C"
+            );
+            hook_release.notify_one();
+
+            // Sync point: the handler's own `joined` proves the audio join completed.
+            let joined = loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+                    .await
+                    .expect("W_cutoff: `joined` must arrive within 10s")
+                    .expect("W_cutoff: stream closed before `joined`")
+                    .expect("W_cutoff: ws error")
+                {
+                    tokio_tungstenite::tungstenite::Message::Text(t) => break t.to_string(),
+                    _ => continue,
+                }
+            };
+            let joined: serde_json::Value = serde_json::from_str(&joined).expect("W_cutoff: JSON");
+            assert_eq!(
+                joined["type"], "joined",
+                "W_cutoff: iat > C must join: {joined}"
+            );
+            assert_eq!(
+                joined["pubkey"].as_str(),
+                Some(key.public_key().to_hex().as_str())
+            );
+
+            for _ in 0..3 {
+                assert_eq!(
+                    state.community_connections.disconnect_nip_fi(
+                        "test-issuer",
+                        &pubkey_bytes,
+                        scope
+                    ),
+                    0,
+                    "W_cutoff: redelivery must skip iat > C"
+                );
+            }
+            assert!(
+                !conn_cancel.is_cancelled(),
+                "W_cutoff: iat > C must stay open after redelivery"
+            );
+            server.abort();
+        }
+
+        /// A group takes no posts, and a huddle stores its audio events in its
+        /// channel, so nobody is admitted to a huddle in a group or in a
+        /// huddle whose lifecycle parent is a group, while the same joins in
+        /// a stream are admitted.
+        /// Mutation: drop the group check on the channel or on the lifecycle
+        /// parent in `check_membership_for_admission` → RED.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn a_group_admits_nobody_to_a_huddle() {
             let state = audio_test_state_real_db()
                 .await
                 .expect("postgres-ci provides a database");
             let pool = state.db.pool().clone();
-            let (tenant, _parent_id, _member_key) = seed_audio_fixture(&pool).await;
-            let community = tenant.community();
-            let (owner, agent, stranger) = (
-                nostr::Keys::generate().public_key().to_bytes(),
-                nostr::Keys::generate().public_key().to_bytes(),
-                nostr::Keys::generate().public_key().to_bytes(),
-            );
-            for key in [&owner, &agent, &stranger] {
-                state
-                    .db
-                    .ensure_user(community, key)
-                    .await
-                    .expect("ensure user");
-            }
-            state
-                .db
-                .set_agent_owner_for_authorization(community, &agent, &owner)
-                .await
-                .expect("link agent owner");
-            let open_dm = |members: [&[u8; 32]; 2]| {
-                let state = state.clone();
-                let members: Vec<[u8; 32]> = members.iter().map(|k| **k).collect();
-                async move {
-                    let refs: Vec<&[u8]> = members.iter().map(|k| k.as_slice()).collect();
-                    state
-                        .db
-                        .open_dm(community, &refs, refs[0])
-                        .await
-                        .expect("open dm")
-                        .0
-                        .id
-                }
-            };
-            let stranger_dm = open_dm([&agent, &stranger]).await;
-            let owner_dm = open_dm([&agent, &owner]).await;
+            let (tenant, parent_id, member_key) = seed_audio_fixture(&pool).await;
+            let community_uuid = *tenant.community().as_uuid();
+            let joiner = member_key.public_key().to_bytes().to_vec();
+            let creator: Vec<u8> = sqlx::query_scalar(
+                "SELECT created_by FROM channels WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_uuid)
+            .bind(parent_id)
+            .fetch_one(&pool)
+            .await
+            .expect("parent creator");
 
-            assert!(matches!(
-                check_membership_for_admission(&state, &tenant, stranger_dm, &agent, None).await,
-                Err(AdmissionRefusal::Denied(AGENT_DM_HUDDLE_REFUSED))
-            ));
-            assert!(
-                check_membership_for_admission(&state, &tenant, stranger_dm, &stranger, None)
-                    .await
-                    .is_ok(),
-                "a human still joins the DM huddle"
-            );
-            assert!(
-                check_membership_for_admission(&state, &tenant, owner_dm, &agent, None)
-                    .await
-                    .is_ok(),
-                "an agent joins its owner-only DM huddle"
-            );
+            // An ephemeral huddle linked to the parent by its creator.
+            let child_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO channels \
+                 (id, community_id, name, channel_type, visibility, created_by, ttl_seconds) \
+                 VALUES ($1, $2, 'huddle-group-child', 'stream', 'open', $3, 3600)",
+            )
+            .bind(child_id)
+            .bind(community_uuid)
+            .bind(&creator)
+            .execute(&pool)
+            .await
+            .expect("seed huddle channel");
+            sqlx::query(
+                "INSERT INTO events \
+                 (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+                 VALUES ($1, $2, $3, NOW(), 48100, '[]', $4, $5, $6)",
+            )
+            .bind(community_uuid)
+            .bind([Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat())
+            .bind(&creator)
+            .bind(serde_json::json!({ "ephemeral_channel_id": child_id.to_string() }).to_string())
+            .bind(vec![0u8; 64])
+            .bind(parent_id)
+            .execute(&pool)
+            .await
+            .expect("seed huddle_started link");
+
+            let joins = || async {
+                [
+                    check_membership_for_admission(&state, &tenant, parent_id, &joiner, None).await,
+                    check_membership_for_admission(
+                        &state,
+                        &tenant,
+                        child_id,
+                        &joiner,
+                        Some(parent_id),
+                    )
+                    .await,
+                ]
+            };
+            for (join, result) in ["the channel", "its huddle"].iter().zip(joins().await) {
+                assert!(
+                    result.is_ok(),
+                    "joining {join} of a stream: {:?}",
+                    result.err().map(|e| match e {
+                        AdmissionRefusal::Denied(reason) => reason.to_string(),
+                        AdmissionRefusal::Dependency(e) => e.to_string(),
+                    })
+                );
+            }
+
+            sqlx::query(
+                "UPDATE channels SET channel_type = 'group', admin_adds = true \
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_uuid)
+            .bind(parent_id)
+            .execute(&pool)
+            .await
+            .expect("make the parent a group");
+            for (join, result) in ["the group", "a huddle in it"].iter().zip(joins().await) {
+                assert!(
+                    matches!(
+                        result,
+                        Err(AdmissionRefusal::Denied(
+                            crate::handlers::groups::GROUP_TAKES_NO_POSTS
+                        ))
+                    ),
+                    "joining {join}"
+                );
+            }
         }
 
         /// Joining a huddle is a write. For an ephemeral huddle the joiner
         /// needs a writing role in the huddle itself and in its lifecycle
-        /// parent, at the pre-join check and again at commit.
+        /// parent, at the pre-join check and again at commit. A private
+        /// huddle with `admin_adds` on auto-adds nobody.
+        /// Mutation: drop either `admin_adds` auto-add guard → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn huddle_join_needs_a_write_role_in_the_huddle_and_its_parent() {
@@ -8405,6 +9393,91 @@ mod tests {
                     }
                 );
             }
+            // With `admin_adds` on in the private huddle, a parent member is
+            // not auto-added: refused at the pre-join check, and at commit
+            // when it was turned on after that check.
+            let set_child_admin_adds = |admin_adds: bool| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query(
+                        "UPDATE channels SET admin_adds = $3 \
+                         WHERE community_id = $1 AND id = $2",
+                    )
+                    .bind(community_uuid)
+                    .bind(child_id)
+                    .bind(admin_adds)
+                    .execute(&pool)
+                    .await
+                    .expect("set huddle admin_adds");
+                }
+            };
+            set_role(parent_id, Some("member")).await;
+            set_role(child_id, None).await;
+            set_child_admin_adds(true).await;
+            assert!(matches!(
+                admit().await,
+                Err(AdmissionRefusal::Denied("not a member"))
+            ));
+            set_child_admin_adds(false).await;
+            let Ok(admission @ MembershipAdmission::AutoAddRequired { .. }) = admit().await else {
+                panic!("a parent member is auto-added while admin_adds is off");
+            };
+            set_child_admin_adds(true).await;
+            let result = commit(child_id, parent_id, admission).await;
+            assert!(
+                matches!(result, Err(JoinCommitError::MembershipLost)),
+                "admin_adds turned on before the commit: {result:?}"
+            );
+            assert_eq!(
+                state
+                    .db
+                    .get_member_role(
+                        buzz_db::Scope::Channel(tenant.community(), child_id),
+                        &joiner
+                    )
+                    .await
+                    .expect("read huddle role"),
+                None,
+                "no auto-added huddle membership"
+            );
+            set_child_admin_adds(false).await;
+            // A member of the private parent who holds a `writer` row in the
+            // private huddle is not a reader of it, so the pre-join check
+            // sends them down the auto-add path. The commit must see the
+            // active row, refuse the join, and leave the role as granted: an
+            // auto-add would overwrite it as `member`.
+            //
+            // Mutation: decide `still_absent` in `commit_participant_join`
+            // with `is_member_in_transaction` and the role below becomes
+            // `member` and the join commits.
+            set_parent_settings("private", "member").await;
+            set_role(parent_id, Some("member")).await;
+            set_role(child_id, Some("writer")).await;
+            let Ok(admission @ MembershipAdmission::AutoAddRequired { .. }) = admit().await else {
+                panic!("a writer of the huddle takes the auto-add path");
+            };
+            let result = commit(child_id, parent_id, admission).await;
+            assert!(
+                matches!(result, Err(JoinCommitError::WriteRoleLost)),
+                "a huddle writer's join is refused: {result:?}"
+            );
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT role::text FROM channel_members \
+                 WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+                   AND removed_at IS NULL",
+            )
+            .bind(community_uuid)
+            .bind(child_id)
+            .bind(&joiner)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the huddle role");
+            assert_eq!(
+                role.as_deref(),
+                Some("writer"),
+                "the refused join leaves the writer row alone"
+            );
+
             let rows: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM events \
                  WHERE community_id = $1 AND channel_id = $2 AND kind = 48101",
@@ -8495,7 +9568,7 @@ mod tests {
                             state
                                 .db
                                 .ban_community_member(
-                                    community,
+                                    Scope::Home(community),
                                     &owner_bytes,
                                     &owner_bytes,
                                     None,
@@ -8509,14 +9582,14 @@ mod tests {
                             for key in [agent.public_key(), prior] {
                                 state
                                     .db
-                                    .ensure_user(community, key.as_bytes())
+                                    .ensure_user(Scope::Home(community), key.as_bytes())
                                     .await
                                     .expect("ensure user");
                             }
                             assert!(state
                                 .db
                                 .set_agent_owner(
-                                    community,
+                                    Scope::Home(community),
                                     agent.public_key().as_bytes(),
                                     prior.as_bytes()
                                 )
@@ -8995,6 +10068,7 @@ mod tests {
                 Committed,
                 Archived,
                 GateFirst,
+                Revoked,
             }
             for (case, expected) in [
                 (
@@ -9002,10 +10076,12 @@ mod tests {
                     &["audio admit/admit", "audio end/expired"][..],
                 ),
                 (Case::Archived, &[][..]),
+                (Case::Revoked, &[][..]),
                 (Case::GateFirst, &["audio deadline/rejected"][..]),
             ] {
-                let (records, lines, _, ()) =
-                    crate::nip_fi_shadow::tests::enforce_observed(async {}, |()| async move {
+                let (records, lines, _, ()) = crate::nip_fi_shadow::tests::enforce_observed(
+                    async {},
+                    |()| async move {
                         let state = audio_test_state_real_db()
                             .await
                             .expect("postgres-ci provides a database");
@@ -9078,18 +10154,34 @@ mod tests {
                                 )),
                                 None,
                                 None,
-                                Some((&session, key)),
+                                Some(EnforcedJoin {
+                                    session: &session,
+                                    pubkey: key,
+                                    grant: (case == Case::Revoked).then_some(
+                                        buzz_db::nip_fi_virtual::VirtualGrant {
+                                            principal: key.to_bytes(),
+                                            generation: 7,
+                                        },
+                                    ),
+                                }),
                             )
                             .await
                         };
                         let (committed, ()) = tokio::join!(commit, held);
                         assert_eq!(committed.is_ok(), case == Case::Committed, "{committed:?}");
+                        if case == Case::Revoked {
+                            assert!(matches!(committed, Err(JoinCommitError::GrantRetired)));
+                            let joined: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48101)")
+                                .bind(tenant.community().as_uuid()).bind(channel_id).fetch_one(&pool).await.unwrap();
+                            assert!(!joined);
+                        }
                         // The caller's refusal retirement, then a later expiry.
                         if committed.is_err() {
                             session.retire();
                         }
                         session.expire();
-                    });
+                    },
+                );
                 assert_eq!(records, expected, "{case:?}: {lines:?}");
             }
         }
@@ -9429,7 +10521,10 @@ mod tests {
             );
 
             // ── Archive now succeeds — lock is released ───────────────────────
-            let archive_after_commit = state.db.archive_channel(community_id, channel_id).await;
+            let archive_after_commit = state
+                .db
+                .archive_channel(Scope::Channel(community_id, channel_id))
+                .await;
             assert!(
                 archive_after_commit.is_ok(),
                 "F2b: archive must succeed after join transaction commits; \
@@ -9637,7 +10732,7 @@ mod tests {
             // ── Archive now succeeds ──────────────────────────────────────────
             let archive_after_commit = state
                 .db
-                .archive_channel(community_id, child_channel_id)
+                .archive_channel(Scope::Channel(community_id, child_channel_id))
                 .await;
             assert!(
                 archive_after_commit.is_ok(),
@@ -11220,6 +12315,8 @@ mod tests {
             let (fanout_rx, fanout_release) =
                 crate::nip_fi_test_hooks::audio_participant_fanout_hook::arm(community);
 
+            let finished = Arc::new(tokio::sync::Notify::new());
+            let completion = Arc::clone(&finished);
             let server = tokio::spawn(async move {
                 let app = axum::Router::new().route(
                     "/",
@@ -11229,6 +12326,7 @@ mod tests {
                         let assertion_i = assertion_c.clone();
                         let cancel_i = conn_cancel_c.clone();
                         move |ws: axum::extract::ws::WebSocketUpgrade| {
+                            let completion = Arc::clone(&completion);
                             let state_i = Arc::clone(&state_i);
                             let tenant_i = tenant_i.clone();
                             let assertion_i = assertion_i.clone();
@@ -11247,7 +12345,8 @@ mod tests {
                                         conn_time,
                                         None,
                                     )
-                                    .await
+                                    .await;
+                                    completion.notify_one();
                                 })
                             }
                         }
@@ -11329,9 +12428,22 @@ mod tests {
             // Release hook → commit_participant_join returns → session enters recv_loop.
             fanout_release.notify_one();
 
-            // Give the session a moment to enter recv_loop before we disconnect.
-            tokio::task::yield_now().await;
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Wait for the actual admission acknowledgement before leaving.
+            // Cancelling at the fan-out hook instead exercises failed admission,
+            // before the live room lifecycle has been installed.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let message = client.next().await.expect("joined frame").unwrap();
+                    if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                        let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if payload["type"] == "joined" {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("client admitted before disconnect");
 
             // Trigger disconnect — cancelling conn_cancel signals the handler's
             // cancel token, which causes recv_loop, send_loop, and forward_loop to
@@ -11341,8 +12453,10 @@ mod tests {
             // Handler returns after teardown. Wait for the WS connection to close.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await;
 
-            // Wait a moment for the handler to finish emitting 48102.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // Socket close precedes persistence. Await the real teardown.
+            tokio::time::timeout(std::time::Duration::from_secs(10), finished.notified())
+                .await
+                .expect("handler teardown completed");
 
             // Exactly one 48102 row must exist — the "committed join ⇒ exactly one leave" invariant.
             let row_48102: i64 = sqlx::query_scalar(
@@ -11360,6 +12474,23 @@ mod tests {
                 "CW10-full: exactly 1 48102 must be committed after a committed join + disconnect; found {row_48102}"
             );
 
+            // The owner-installed finalizer persists the ending, not just the
+            // empty audio map. Remote removal invokes this same finalizer.
+            assert!(state
+                .db
+                .get_channel(Scope::Channel(community, channel_id))
+                .await
+                .unwrap()
+                .archived_at
+                .is_some());
+            let endings: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48103",
+            ).bind(community.as_uuid()).bind(channel_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(
+                endings, 1,
+                "a committed empty room must publish exactly one ending"
+            );
+
             // Room must be cleaned up.
             let room_after = audio_rooms.get(community, channel_id);
             assert!(
@@ -11371,6 +12502,205 @@ mod tests {
 
             server.abort();
             let _ = server.await;
+        }
+
+        /// The last participant leaves through another relay after the owner's
+        /// local participant has left. A clean remote leave ends the Huddle
+        /// once, and releases the owner room and lease even when the creator
+        /// already archived the channel (the mobile end flow archives first).
+        ///
+        /// Mutation: drop the already-archived early return in
+        /// `Db::archive_channel_if` → the archived row keeps the room and
+        /// live registry entry → the `archived` row fails.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn remote_last_leave_ends_huddle_and_releases_owner_resources() {
+            use crate::audio::join::{
+                decode_control, encode_control, send_clean_close, HuddleControlAcceptor,
+                HuddleControlMsg,
+            };
+            use buzz_relay_mesh::{Profile, StreamRole};
+
+            let redis_url =
+                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+            for archived_first in [false, true] {
+                let state = audio_test_state_real_db_with(|config| {
+                    config.redis_url = redis_url.clone();
+                })
+                .await
+                .expect("postgres-ci provides an isolated database");
+                let (tenant, channel_id, local_key) = seed_audio_fixture(state.db.pool()).await;
+                let community = tenant.community();
+                let owners = Arc::new(HuddleOwnerRegistry::new());
+                let mut mesh =
+                    crate::mesh_boot::MeshHandle::for_test_only(Arc::clone(&owners)).await;
+                mesh.directory = crate::tunnel::directory::SessionDirectory::with_db(
+                    state.redis_pool.clone(),
+                    state.db.clone(),
+                );
+                let directory = Arc::new(mesh.directory.clone());
+                let owner_runtime_id = mesh.local_runtime_id;
+                state.mesh.set(mesh).map_err(|_| ()).expect("fresh mesh");
+
+                // Real local admission installs the production finalizer.
+                let (mut local, server) = open_admitted_audio_socket(
+                    &state,
+                    tenant.clone(),
+                    channel_id,
+                    &local_key,
+                    None,
+                )
+                .await;
+                let room = state
+                    .audio_rooms
+                    .get(community, channel_id)
+                    .expect("owner room");
+                assert!(room.end_handler.get().is_some());
+                let generation = owners.generation_for(channel_id).expect("owner lease");
+                let fenced = FencedHeader {
+                    session_id: channel_id,
+                    generation,
+                    owner_runtime_id,
+                };
+                let remote_runtime_id = RuntimeId([37; 32]);
+                let remote_pubkey = nostr::Keys::generate().public_key().to_hex();
+                let (owner_tx, ingress_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (ingress_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+                let owner_stream = MeshStream::new(
+                    Box::new(ChanHalfSend(owner_tx)),
+                    Box::new(ChanHalfRecv(owner_rx)),
+                );
+                let mut remote = MeshStream::new(
+                    Box::new(ChanHalfSend(ingress_tx)),
+                    Box::new(ChanHalfRecv(ingress_rx)),
+                );
+                let acceptor = HuddleControlAcceptor::new(
+                    Arc::clone(&state.audio_rooms),
+                    Arc::new(NoopDatagramTransport),
+                    Arc::clone(&directory),
+                    owner_runtime_id,
+                    Arc::clone(&owners),
+                );
+                let served = tokio::spawn(async move {
+                    acceptor
+                        .accept_inbound(
+                            remote_runtime_id,
+                            StreamHello {
+                                sender: remote_runtime_id,
+                                role: StreamRole::Session {
+                                    fenced,
+                                    profile: Profile::HuddleControl,
+                                },
+                            },
+                            owner_stream,
+                        )
+                        .await
+                });
+                remote
+                    .send_frame(MeshStreamFrame::Data {
+                        fenced,
+                        payload: encode_control(&HuddleControlMsg::RegisterPeerCommitPhase {
+                            community_id: *community.as_uuid(),
+                            pubkey: remote_pubkey.clone(),
+                            protocol_version: 1,
+                        })
+                        .unwrap(),
+                    })
+                    .await
+                    .unwrap();
+                let reply = tokio::time::timeout(Duration::from_secs(5), remote.recv_frame())
+                    .await
+                    .expect("registration completes")
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(reply, MeshStreamFrame::Data { payload, .. }
+                    if matches!(decode_control(&payload).unwrap(), HuddleControlMsg::PeerRegistered { .. })));
+                remote
+                    .send_frame(MeshStreamFrame::Data {
+                        fenced,
+                        payload: encode_control(&HuddleControlMsg::CommitConfirmed {
+                            pubkey: remote_pubkey.clone(),
+                        })
+                        .unwrap(),
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while room.roster_snapshot().peers.len() != 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("remote committed before the owner's participant leaves");
+
+                local.close(None).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let leaves: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48102",
+                        )
+                        .bind(community.as_uuid())
+                        .bind(channel_id)
+                        .fetch_one(state.db.pool())
+                        .await
+                        .unwrap();
+                        if room.peer_pubkeys().len() == 1 && leaves == 1 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("local participant leaves first");
+                if archived_first {
+                    state
+                        .db
+                        .archive_channel(Scope::Channel(community, channel_id))
+                        .await
+                        .unwrap();
+                }
+                send_clean_close(&mut remote, fenced, &remote_pubkey).await;
+                tokio::time::timeout(Duration::from_secs(10), served)
+                    .await
+                    .expect("remote teardown finishes")
+                    .unwrap()
+                    .unwrap();
+
+                assert!(room.is_empty());
+                let endings: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48103",
+                )
+                .bind(community.as_uuid())
+                .bind(channel_id)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+                let retained = (
+                    state.audio_rooms.get(community, channel_id).is_some(),
+                    owners.owns_generation(channel_id, generation),
+                );
+                // Release before asserting so a failure leaves no live lease.
+                owners.release(channel_id, generation);
+                server.abort();
+                let _ = server.await;
+                assert_eq!(
+                    retained,
+                    (false, false),
+                    "archived_first={archived_first}: owner room or lease retained"
+                );
+                assert_eq!(
+                    endings,
+                    i64::from(!archived_first),
+                    "archived_first={archived_first}: the relay publishes one ending only when it archived"
+                );
+                assert!(state
+                    .db
+                    .get_channel(Scope::Channel(community, channel_id))
+                    .await
+                    .unwrap()
+                    .archived_at
+                    .is_some());
+            }
         }
 
         /// Answers the server's NIP-42 challenge with an audio `auth` message.
@@ -11491,6 +12821,7 @@ mod tests {
                                     None,
                                     line,
                                     Utc::now(),
+                                    None,
                                     None,
                                 )
                                 .await;
@@ -11773,6 +13104,7 @@ mod tests {
                                     None,
                                     None,
                                     Utc::now(),
+                                    None,
                                     None,
                                 )
                             })
@@ -12067,6 +13399,7 @@ mod tests {
             });
             let update = tokio::spawn({
                 let pool = pool.clone();
+                let sender = member_key.public_key().to_bytes();
                 async move {
                     buzz_db::channel::update_channel(
                         &pool,
@@ -12076,6 +13409,7 @@ mod tests {
                             join_role: Some("guest".into()),
                             ..Default::default()
                         },
+                        &sender,
                     )
                     .await
                 }
@@ -14014,9 +15348,10 @@ mod tests {
                     .await
                     .expect("pubsub"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -15727,7 +17062,7 @@ mod tests {
                 state
                     .db
                     .is_agent_owner(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -15802,7 +17137,7 @@ mod tests {
                     state
                         .db
                         .add_relay_member(
-                            community,
+                            Scope::Home(community),
                             &owner.public_key().to_hex(),
                             "member",
                             None,
@@ -15817,7 +17152,7 @@ mod tests {
                         state
                             .db
                             .add_relay_member(
-                                community,
+                                Scope::Home(community),
                                 &agent.public_key().to_hex(),
                                 "member",
                                 None,
@@ -15829,7 +17164,13 @@ mod tests {
                         let owner_bytes = owner.public_key().to_bytes();
                         state
                             .db
-                            .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                            .ban_community_member(
+                                Scope::Home(community),
+                                &owner_bytes,
+                                &owner_bytes,
+                                None,
+                                None,
+                            )
                             .await
                             .expect("ban owner");
                     }
@@ -15839,7 +17180,7 @@ mod tests {
                             state
                                 .db
                                 .ensure_user_for_authorization(
-                                    community,
+                                    Scope::Home(community),
                                     key.public_key().as_bytes(),
                                 )
                                 .await
@@ -15848,7 +17189,7 @@ mod tests {
                         assert!(state
                             .db
                             .set_agent_owner_for_authorization(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 prior.public_key().as_bytes(),
                             )
@@ -15873,7 +17214,7 @@ mod tests {
                     assert!(state
                         .db
                         .is_agent_owner(
-                            community,
+                            Scope::Home(community),
                             agent.public_key().as_bytes(),
                             owner.public_key().as_bytes(),
                         )
@@ -15898,7 +17239,7 @@ mod tests {
                         !state
                             .db
                             .is_agent_owner(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 owner.public_key().as_bytes(),
                             )
@@ -15908,6 +17249,47 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_client_audio_refuses_separate_owner_before_link() {
+            let f = crate::nip_fi_core::tests::postgres_tests::Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let client = nostr::Keys::generate();
+            f.edit(&client, true).await;
+            let key = client.public_key();
+            let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &key, "").unwrap();
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            let channel = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) VALUES ($1,$2,'client','stream','open',$3)")
+                .bind(channel).bind(f.community.as_uuid()).bind(key.as_bytes().as_slice()).execute(f.state.db.pool()).await.unwrap();
+            add_channel_member(f.state.db.pool(), &tenant, channel, &client).await;
+            let (frames, _) = run_audio_auth_tagged(
+                f.state.clone(),
+                tenant,
+                channel,
+                Some(f.assertion(&client, None).await),
+                &client,
+                true,
+                Some(serde_json::from_str(&tag).unwrap()),
+            )
+            .await;
+            assert_eq!(
+                frames,
+                vec![audio_denial(buzz_auth::DenialClass::AuthorizationDenied)]
+            );
+            assert!(
+                crate::handlers::auth::admitted_owner(&f.state, f.community, key, None)
+                    .await
+                    .unwrap_or_else(|_| panic!("read owner"))
+                    .is_none(),
+                "refused proof must not link an owner"
+            );
         }
 
         /// Audio refuses an agent whose owner link cannot be recorded (the
@@ -15931,14 +17313,17 @@ mod tests {
             for key in [&agent, &prior_owner] {
                 state
                     .db
-                    .ensure_user_for_authorization(tenant.community(), key.public_key().as_bytes())
+                    .ensure_user_for_authorization(
+                        Scope::Home(tenant.community()),
+                        key.public_key().as_bytes(),
+                    )
                     .await
                     .expect("seed user");
             }
             assert!(state
                 .db
                 .set_agent_owner_for_authorization(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     agent.public_key().as_bytes(),
                     prior_owner.public_key().as_bytes(),
                 )
@@ -15981,7 +17366,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &member_key.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16095,16 +17480,18 @@ mod tests {
 
             if issuer_first {
                 assert_eq!(
-                    state
-                        .community_connections
-                        .disconnect_nip_fi("test-issuer", &member_bytes),
+                    state.community_connections.disconnect_nip_fi(
+                        "test-issuer",
+                        &member_bytes,
+                        buzz_auth::DenyScope::WholeKey
+                    ),
                     1
                 );
             }
             state
                 .db
                 .ban_community_member(
-                    community,
+                    Scope::Home(community),
                     &member_bytes,
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16169,7 +17556,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &agent.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16251,7 +17638,7 @@ mod tests {
                 !state
                     .db
                     .is_agent_owner(
-                        community,
+                        Scope::Home(community),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -16833,6 +18220,7 @@ mod tests {
                                 None,
                                 None,
                                 chrono::Utc::now(),
+                                None,
                                 None,
                             )
                         })

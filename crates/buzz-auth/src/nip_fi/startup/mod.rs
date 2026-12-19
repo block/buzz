@@ -9,79 +9,7 @@
 use super::config::{FreshnessClass, IssuerRegistry};
 use super::jwks::IssuerJwksConfig;
 
-/// Variant names are stable contract values; do not rename without a
-/// `VERIFIER_CONTRACT_VERSION` bump.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NipFiMode {
-    /// NIP-FI is disabled. Protected ingresses are unreachable or absent.
-    Off,
-    /// Production enforcement: every protected ingress requires valid
-    /// federated assertion evidence. The relay MUST call
-    /// [`validate_nip_fi_config`] before accepting traffic in this mode.
-    Enforce,
-    /// All protected routes deny unconditionally. Used when a prior
-    /// enforce-mode deployment was misconfigured and must fail closed while
-    /// the operator repairs configuration. [FI-INV-14]
-    DenyProtected,
-    /// Evaluates evidence as `Enforce` would but only records the verdict;
-    /// admission is identical to `Off`.
-    Shadow,
-}
-
-impl NipFiMode {
-    /// Enforce stored community requirements only in Shadow; Off disables FI.
-    /// Repair mode remains unconditional.
-    pub const fn with_requirement(self, required: bool) -> Self {
-        if self.denies_unconditionally() {
-            self
-        } else if self.observes_only() && required {
-            Self::Enforce
-        } else {
-            self
-        }
-    }
-
-    /// Fail closed when a dependency needed to decide policy is unavailable.
-    pub const fn unavailable() -> Self {
-        Self::DenyProtected
-    }
-
-    /// NIP-FI is disabled.
-    pub const fn is_off(self) -> bool {
-        matches!(self, Self::Off)
-    }
-
-    /// Admission may deny on NIP-FI grounds; other modes admit as `Off`.
-    pub const fn restricts(self) -> bool {
-        match self {
-            Self::Enforce | Self::DenyProtected => true,
-            Self::Off | Self::Shadow => false,
-        }
-    }
-
-    /// The full enforce configuration is loaded and evidence is evaluated.
-    pub const fn evaluates(self) -> bool {
-        match self {
-            Self::Enforce | Self::Shadow => true,
-            Self::Off | Self::DenyProtected => false,
-        }
-    }
-
-    /// Evidence is evaluated and its verdict is authoritative.
-    pub const fn enforces(self) -> bool {
-        self.restricts() && self.evaluates()
-    }
-
-    /// Every protected request is denied without evaluating evidence.
-    pub const fn denies_unconditionally(self) -> bool {
-        self.restricts() && !self.evaluates()
-    }
-
-    /// Evidence is evaluated only to record its would-be verdict.
-    pub const fn observes_only(self) -> bool {
-        self.evaluates() && !self.restricts()
-    }
-}
+pub use buzz_core::nip_fi::NipFiMode;
 
 /// Every variant corresponds to a concrete, operator-actionable defect.
 /// No key material, token bytes, or raw claim values appear.
@@ -186,6 +114,31 @@ pub fn validate_nip_fi_config(
     }
 
     Ok(())
+}
+
+/// Validate NIP-FI startup configuration when an explicitly empty external JWT
+/// issuer registry is permitted (virtual-only database-sourced deployments
+/// configured with explicit `BUZZ_NIP_FI_ISSUERS=[]`).
+///
+/// An empty registry grants no external JWT access; stray `jwks_configs`
+/// against an empty registry still fail with
+/// [`NipFiStartupError::UnmatchedJwksConfig`]. Any non-empty registry enforces
+/// every check of [`validate_nip_fi_config`].
+pub fn validate_nip_fi_config_allow_empty_registry(
+    mode: NipFiMode,
+    registry: &IssuerRegistry,
+    jwks_configs: &[IssuerJwksConfig],
+) -> Result<(), NipFiStartupError> {
+    if !mode.evaluates() {
+        return Ok(());
+    }
+    if registry.is_empty() {
+        if !jwks_configs.is_empty() {
+            return Err(NipFiStartupError::UnmatchedJwksConfig);
+        }
+        return Ok(());
+    }
+    validate_nip_fi_config(mode, registry, jwks_configs)
 }
 
 #[cfg(test)]

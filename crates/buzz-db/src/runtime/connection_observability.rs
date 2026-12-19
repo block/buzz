@@ -17,8 +17,6 @@ pub enum DbConnectionStep {
     WriterPool,
     /// A physical connection has completed DNS/network/TLS/authentication.
     PhysicalConnect,
-    /// Install the created-at replica-fence floor.
-    CreatedAtFloor,
     /// Install lock, idle-transaction, and statement timeouts.
     SessionTimeouts,
     /// Verify READ COMMITTED transaction isolation.
@@ -29,10 +27,9 @@ pub enum DbConnectionStep {
 
 impl DbConnectionStep {
     /// Complete metric-label vocabulary.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::WriterPool,
         Self::PhysicalConnect,
-        Self::CreatedAtFloor,
         Self::SessionTimeouts,
         Self::Isolation,
         Self::Ready,
@@ -43,7 +40,6 @@ impl DbConnectionStep {
         match self {
             Self::WriterPool => "writer_pool",
             Self::PhysicalConnect => "physical_connect",
-            Self::CreatedAtFloor => "created_at_floor",
             Self::SessionTimeouts => "session_timeouts",
             Self::Isolation => "isolation",
             Self::Ready => "ready",
@@ -77,18 +73,19 @@ impl DbConnectionOutcome {
 }
 
 /// Valid role/step pairs with an explicit start counter.
-pub const CONNECTION_STARTED_STEPS: [(DbPoolRole, DbConnectionStep); 4] = [
+pub const CONNECTION_STARTED_STEPS: [(DbPoolRole, DbConnectionStep); 5] = [
     (DbPoolRole::Writer, DbConnectionStep::WriterPool),
-    (DbPoolRole::Writer, DbConnectionStep::CreatedAtFloor),
     (DbPoolRole::Writer, DbConnectionStep::SessionTimeouts),
     (DbPoolRole::Writer, DbConnectionStep::Isolation),
+    (DbPoolRole::SearchIndexer, DbConnectionStep::SessionTimeouts),
+    (DbPoolRole::SearchIndexer, DbConnectionStep::Isolation),
 ];
 
 /// Valid role/step pairs with a duration histogram.
-pub const CONNECTION_DURATION_STEPS: [(DbPoolRole, DbConnectionStep); 4] = CONNECTION_STARTED_STEPS;
+pub const CONNECTION_DURATION_STEPS: [(DbPoolRole, DbConnectionStep); 5] = CONNECTION_STARTED_STEPS;
 
 /// Valid role/step/outcome terminal combinations.
-pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutcome); 15] = [
+pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutcome); 20] = [
     (
         DbPoolRole::Writer,
         DbConnectionStep::WriterPool,
@@ -113,21 +110,6 @@ pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutc
         DbPoolRole::Writer,
         DbConnectionStep::PhysicalConnect,
         DbConnectionOutcome::Succeeded,
-    ),
-    (
-        DbPoolRole::Writer,
-        DbConnectionStep::CreatedAtFloor,
-        DbConnectionOutcome::Succeeded,
-    ),
-    (
-        DbPoolRole::Writer,
-        DbConnectionStep::CreatedAtFloor,
-        DbConnectionOutcome::Failed,
-    ),
-    (
-        DbPoolRole::Writer,
-        DbConnectionStep::CreatedAtFloor,
-        DbConnectionOutcome::Cancelled,
     ),
     (
         DbPoolRole::Writer,
@@ -164,10 +146,61 @@ pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutc
         DbConnectionStep::Ready,
         DbConnectionOutcome::Succeeded,
     ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::PhysicalConnect,
+        DbConnectionOutcome::Succeeded,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::SessionTimeouts,
+        DbConnectionOutcome::Succeeded,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::SessionTimeouts,
+        DbConnectionOutcome::Failed,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::SessionTimeouts,
+        DbConnectionOutcome::Cancelled,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Isolation,
+        DbConnectionOutcome::Succeeded,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Isolation,
+        DbConnectionOutcome::Failed,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Isolation,
+        DbConnectionOutcome::Cancelled,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Ready,
+        DbConnectionOutcome::Succeeded,
+    ),
 ];
 
-/// Four start counters + four 13-series histograms + fifteen terminal counters.
-pub const CONNECTION_RAW_SERIES_PER_POD: usize = 4 + (4 * 13) + 15;
+/// Five start counters + five 13-series histograms + twenty terminal counters.
+pub const CONNECTION_RAW_SERIES_PER_POD: usize = 5 + (5 * 13) + 20;
+
+/// The `pool_role` a writer-style pool's connection setup is counted under:
+/// the search indexer pool's own, and the serving writer's for every other
+/// (the audit pool's setup is counted with the writer's). The search indexer
+/// pool connects lazily, so it has no aggregate `writer_pool` step.
+pub(crate) const fn setup_role(pool_role: DbPoolRole) -> DbPoolRole {
+    match pool_role {
+        DbPoolRole::SearchIndexer => DbPoolRole::SearchIndexer,
+        _ => DbPoolRole::Writer,
+    }
+}
 
 pub(crate) struct DbConnectionStepAttempt {
     pool_role: DbPoolRole,
@@ -282,13 +315,23 @@ mod tests {
             [
                 "writer_pool",
                 "physical_connect",
-                "created_at_floor",
                 "session_timeouts",
                 "isolation",
                 "ready",
             ]
         );
-        assert_eq!(CONNECTION_RAW_SERIES_PER_POD, 71);
+        assert_eq!(CONNECTION_RAW_SERIES_PER_POD, 90);
+    }
+
+    #[test]
+    fn only_the_search_indexer_pool_counts_its_own_connection_setup() {
+        assert_eq!(
+            setup_role(DbPoolRole::SearchIndexer),
+            DbPoolRole::SearchIndexer
+        );
+        for role in [DbPoolRole::Writer, DbPoolRole::Audit] {
+            assert_eq!(setup_role(role), DbPoolRole::Writer);
+        }
     }
 
     #[test]
@@ -297,7 +340,7 @@ mod tests {
         let snapshotter = recorder.snapshotter();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let attempt =
-            DbConnectionStepAttempt::start(DbPoolRole::Writer, DbConnectionStep::CreatedAtFloor);
+            DbConnectionStepAttempt::start(DbPoolRole::Writer, DbConnectionStep::SessionTimeouts);
         drop(attempt);
 
         let metrics = snapshotter.snapshot().into_vec();
@@ -309,7 +352,7 @@ mod tests {
                 .map(|label| (label.key(), label.value()))
                 .collect::<std::collections::BTreeMap<_, _>>();
             assert_eq!(labels.get("pool_role"), Some(&"writer"));
-            assert_eq!(labels.get("step"), Some(&"created_at_floor"));
+            assert_eq!(labels.get("step"), Some(&"session_timeouts"));
             assert!(!labels.contains_key("reason"));
             assert!(!labels.contains_key("connection_ordinal"));
             match value {

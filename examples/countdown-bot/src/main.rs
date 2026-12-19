@@ -12,6 +12,9 @@
 //!   signed by the owner/agent key. On relays that allow NIP-OA membership,
 //!   the bot can connect because its owner is already a relay member.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};

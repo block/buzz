@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use buzz_ws_client::NostrWsConnection;
+use buzz_ws_client::{HeaderMap, NostrWsConnection};
 use nostr::{Event, JsonUtil, Keys, Tag};
 
 use super::identity;
@@ -24,7 +24,7 @@ pub struct Net {
 
 impl Net {
     pub async fn new(scenario: &Scenario) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = buzz_core::http::client_builder()
             .timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(1024);
         let mut plaintext_hosts = HashSet::new();
@@ -59,7 +59,8 @@ impl Net {
         let attempt = async {
             let mut conn = match (&self.connect_addr, &community.host) {
                 (Some(addr), Some(_)) => {
-                    NostrWsConnection::connect_to_addr(&community.ws_url, addr).await?
+                    NostrWsConnection::connect_to_addr(&community.ws_url, addr, HeaderMap::new())
+                        .await?
                 }
                 _ => NostrWsConnection::connect(&community.ws_url).await?,
             };

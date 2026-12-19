@@ -9,7 +9,7 @@
 
 CREATE TABLE channels (
     id              UUID NOT NULL DEFAULT gen_random_uuid(),
-    community_id    UUID NOT NULL REFERENCES communities(id),
+    community_id    UUID NOT NULL,
     name            VARCHAR(255) NOT NULL,
     channel_type    channel_type NOT NULL DEFAULT 'stream',
     visibility      channel_visibility NOT NULL DEFAULT 'open',
@@ -42,6 +42,20 @@ CREATE TABLE channels (
     -- channel listings for non-members. Matters only while the channel is open.
     unlisted        BOOLEAN NOT NULL DEFAULT FALSE,
     auto_join       BOOLEAN NOT NULL DEFAULT false,
+    -- Only owners and admins may add people; nobody may join on their own.
+    admin_adds      BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Groups only: whether a message may mention the group with a `g` tag,
+    -- and the lowercase `[a-z0-9-]` handle people type after `@`.
+    mentionable     BOOLEAN NOT NULL DEFAULT FALSE,
+    handle          VARCHAR(64),
+    -- Last access gain (opened, listed, or TTL cleared). Artifact sync replays
+    -- the channel's current artifacts to readers after it moves.
+    artifact_access_modified_at TIMESTAMPTZ NOT NULL DEFAULT 'epoch',
+    -- Last loss of broad listed access, explicit open access, and member
+    -- access when a permanent channel becomes temporary, respectively.
+    artifact_listed_access_lost_at TIMESTAMPTZ,
+    artifact_open_access_lost_at TIMESTAMPTZ,
+    artifact_member_access_lost_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
@@ -53,6 +67,9 @@ CREATE UNIQUE INDEX idx_channels_dm_hash ON channels (community_id, participant_
     WHERE participant_hash IS NOT NULL;
 CREATE INDEX idx_channels_community_type ON channels (community_id, channel_type);
 CREATE INDEX idx_channels_community_visibility ON channels (community_id, visibility);
+CREATE INDEX idx_channels_artifact_access_loss ON channels
+    (community_id, GREATEST(artifact_listed_access_lost_at, artifact_open_access_lost_at, artifact_member_access_lost_at))
+    WHERE GREATEST(artifact_listed_access_lost_at, artifact_open_access_lost_at, artifact_member_access_lost_at) IS NOT NULL;
 CREATE INDEX idx_channels_created_by ON channels (community_id, created_by);
 CREATE INDEX idx_channels_ttl_expiry ON channels (ttl_deadline)
     WHERE ttl_seconds IS NOT NULL AND archived_at IS NULL AND deleted_at IS NULL;
@@ -70,3 +87,23 @@ CREATE INDEX idx_channels_id_live ON channels (id) INCLUDE (community_id)
 CREATE UNIQUE INDEX idx_channels_listed_name ON channels (community_id, lower(name))
     WHERE visibility = 'open' AND NOT unlisted
       AND channel_type IN ('stream', 'forum') AND deleted_at IS NULL;
+-- Two groups in a community never share a name, ignoring case; an archived
+-- group still holds its name. A group may share a listed channel's name.
+-- Created by migration 0122; the relay maps a refused write to
+-- GroupNameTaken (GROUP_NAME_INDEX in crates/buzz-db/src/store/channel.rs).
+CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(name))
+    WHERE channel_type = 'group' AND deleted_at IS NULL;
+-- Two groups in a community never share a handle; an archived group keeps
+-- its handle. Handles are stored lowercase. Created by migration
+-- 20261215152500; the relay maps a refused write to GroupHandleTaken
+-- (GROUP_HANDLE_INDEX in crates/buzz-db/src/store/channel.rs).
+CREATE UNIQUE INDEX idx_channels_group_handle ON channels (community_id, handle)
+    WHERE channel_type = 'group' AND handle IS NOT NULL AND deleted_at IS NULL;
+-- Effective default channels (open, unarchived, flagged streams without
+-- admin_adds), read on every AUTH to a community that does not require relay
+-- membership. Partial, so it holds only flagged rows. Created by migration
+-- 20261209192103; must match list_auto_join_channels and
+-- list_never_joined_auto_join_channels in crates/buzz-db/src/store/channel.rs.
+CREATE INDEX idx_channels_auto_join ON channels (community_id)
+    WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
+      AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;

@@ -18,6 +18,9 @@
 //! RELAY_URL=ws://relay.example.com cargo test --test e2e_relay -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -223,22 +226,43 @@ async fn test_connect_and_authenticate() {
 #[tokio::test]
 #[ignore]
 async fn test_client_submitted_nip43_membership_snapshots_are_rejected() {
-    let url = relay_url();
     let keys = Keys::generate();
     // Prove this actor can submit a normal event so the rejection below is
     // specifically the relay-only invariant, not a broader authorization failure.
     create_test_channel(&keys).await;
-    let forged = EventBuilder::new(Kind::Custom(13_534), "")
-        .tags([Tag::parse(["member", &keys.public_key().to_hex(), "owner"]).unwrap()])
-        .sign_with_keys(&keys)
-        .expect("sign forged membership snapshot");
+    let member = Tag::parse(["member", &keys.public_key().to_hex(), "owner"]).unwrap();
+    assert_relay_only_snapshot_rejected(&keys, 13_534, member).await;
+}
 
-    let mut ws = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+/// NIP-IA's kind:13535 archived-identities list is relay-signed, like the
+/// kind:13534 membership list; a client-signed copy is rejected at ingest.
+#[tokio::test]
+#[ignore]
+async fn test_client_submitted_nip_ia_archive_snapshots_are_rejected() {
+    let keys = Keys::generate();
+    create_test_channel(&keys).await;
+    let archived = Tag::parse(["p", &Keys::generate().public_key().to_hex()]).unwrap();
+    assert_relay_only_snapshot_rejected(&keys, 13_535, archived).await;
+}
+
+/// Submit a `kind` snapshot signed by `keys` over WebSocket and HTTP and
+/// assert that both transports reject it as a relay-only kind.
+async fn assert_relay_only_snapshot_rejected(keys: &Keys, kind: u16, tag: Tag) {
+    let url = relay_url();
+    let forged = EventBuilder::new(Kind::Custom(kind), "")
+        .tags([tag])
+        .sign_with_keys(keys)
+        .expect("sign forged snapshot");
+
+    let mut ws = BuzzTestClient::connect(&url, keys).await.expect("connect");
     let ok = ws
         .send_event(forged.clone())
         .await
         .expect("submit forged snapshot via websocket");
-    assert!(!ok.accepted, "forged WebSocket snapshot must be rejected");
+    assert!(
+        !ok.accepted,
+        "forged WebSocket kind:{kind} snapshot must be rejected"
+    );
     assert_eq!(ok.message, "restricted: relay-only kind");
     ws.disconnect().await.expect("disconnect");
 
@@ -254,7 +278,7 @@ async fn test_client_submitted_nip43_membership_snapshots_are_rejected() {
     let body = response.text().await.expect("read HTTP rejection");
     assert!(
         body.contains("restricted: relay-only kind"),
-        "unexpected HTTP rejection: {body}"
+        "unexpected kind:{kind} HTTP rejection: {body}"
     );
 }
 
@@ -300,6 +324,39 @@ async fn test_invite_mint_and_claim_admits_new_pubkey() {
             .and_then(serde_json::Value::as_str),
         Some("already_member")
     );
+}
+
+/// A never-expiring link mints with a null expiry, admits a joiner, and stops
+/// admitting once revoked by its code.
+#[tokio::test]
+#[ignore]
+async fn test_never_expiring_invite_claims_then_revokes() {
+    let owner = test_owner_keys();
+    seed_relay_owner(&owner).await;
+
+    let mint_response = invite_post(&owner, "/api/invites", r#"{"never_expires":true}"#).await;
+    assert_eq!(mint_response.status(), reqwest::StatusCode::OK);
+    let mint_json: serde_json::Value = mint_response.json().await.expect("mint JSON");
+    assert_eq!(mint_json.get("expires_at"), Some(&serde_json::Value::Null));
+    let code = mint_json
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .expect("mint response includes code");
+    let claim_body = serde_json::json!({ "code": code }).to_string();
+
+    let claim_response = invite_post(&Keys::generate(), "/api/invites/claim", &claim_body).await;
+    assert_eq!(claim_response.status(), reqwest::StatusCode::OK);
+    let claim_json: serde_json::Value = claim_response.json().await.expect("claim JSON");
+    assert_eq!(
+        claim_json.get("status").and_then(serde_json::Value::as_str),
+        Some("joined")
+    );
+
+    let revoke_response = invite_post(&owner, "/api/invites/revoke", &claim_body).await;
+    assert_eq!(revoke_response.status(), reqwest::StatusCode::OK);
+
+    let refused = invite_post(&Keys::generate(), "/api/invites/claim", &claim_body).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
 }
 
 /// Claiming an invite joins the new member to the community's default
@@ -523,6 +580,110 @@ async fn test_send_event_and_receive_via_subscription() {
 
     client_a.disconnect().await.expect("disconnect A");
     client_b.disconnect().await.expect("disconnect B");
+}
+
+/// A live subscription naming the relay's full explicit-channel cap still
+/// delivers events from a channel it names.
+#[tokio::test]
+#[ignore]
+async fn test_live_subscription_at_channel_cap_delivers_named_channel() {
+    let url = relay_url();
+    let kind: u16 = 9;
+
+    let keys_a = Keys::generate();
+    let keys_b = Keys::generate();
+    let named = create_test_channel(&keys_a).await;
+
+    // One real channel among 2047 fixed IDs that don't exist.
+    let mut channels: Vec<String> = (1..=2047).map(|n| Uuid::from_u128(n).to_string()).collect();
+    channels.push(named.clone());
+
+    let mut client_a = BuzzTestClient::connect(&url, &keys_a)
+        .await
+        .expect("client A connect");
+    let sid = sub_id("channel-cap");
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), channels)
+        .limit(0);
+    client_a
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("client A subscribe");
+    client_a
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("client A EOSE");
+
+    let mut client_b = BuzzTestClient::connect(&url, &keys_b)
+        .await
+        .expect("client B connect");
+    let content = format!("named channel at {}", Uuid::new_v4());
+    let ok = client_b
+        .send_text_message(&keys_b, &named, &content, kind)
+        .await
+        .expect("client B send to named channel");
+    assert!(ok.accepted, "relay rejected event: {}", ok.message);
+
+    match client_a
+        .recv_event(Duration::from_secs(5))
+        .await
+        .expect("client A recv")
+    {
+        RelayMessage::Event { event, .. } => assert_eq!(event.content, content),
+        other => panic!("Expected Event, got {other:?}"),
+    }
+
+    client_a.disconnect().await.expect("disconnect A");
+    client_b.disconnect().await.expect("disconnect B");
+}
+
+/// Live events keep a subscription id that needs JSON escaping.
+#[tokio::test]
+#[ignore]
+async fn test_live_event_keeps_escaped_sub_id() {
+    let url = relay_url();
+    let kind: u16 = 9;
+    let keys = Keys::generate();
+    let channel = create_test_channel(&keys).await;
+    let mut client = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+
+    let sid = sub_id(r#"quote"back\slash"#);
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), [channel.as_str()]);
+    client
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("subscribe");
+    client
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("EOSE");
+
+    let content = format!("live {}", Uuid::new_v4());
+    let ok = client
+        .send_text_message(&keys, &channel, &content, kind)
+        .await
+        .expect("send");
+    assert!(ok.accepted, "relay rejected event: {}", ok.message);
+
+    match client
+        .recv_event(Duration::from_secs(5))
+        .await
+        .expect("recv")
+    {
+        RelayMessage::Event {
+            subscription_id,
+            event,
+        } => {
+            assert_eq!(subscription_id, sid);
+            assert_eq!(event.content, content);
+        }
+        other => panic!("Expected Event, got {other:?}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
 }
 
 #[tokio::test]
@@ -4985,4 +5146,598 @@ async fn test_nip29_announce_channel_wire_workflow_commands_need_write_role() {
 
         owner_client.disconnect().await.ok();
     }
+}
+
+/// The events one REQ returns to `keys`, or none when the relay closes the
+/// subscription. A reader sees the content it expects; a writer must see
+/// nothing, whether the relay answers with `CLOSED` or an empty `EOSE`.
+async fn read_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> Vec<nostr::Event> {
+    let mut ws = BuzzTestClient::connect(url, keys).await.expect("connect");
+    let sid = sub_id("writer-read");
+    ws.subscribe(&sid, vec![filter]).await.expect("subscribe");
+    let mut events = Vec::new();
+    loop {
+        match ws.recv_event(Duration::from_secs(5)).await.expect("reply") {
+            RelayMessage::Event { event, .. } => events.push(*event),
+            RelayMessage::Eose { .. } | RelayMessage::Closed { .. } => break,
+            _ => {}
+        }
+    }
+    ws.disconnect().await.ok();
+    events
+}
+
+/// What one COUNT returns to `keys`, or zero when the relay refuses it as
+/// restricted. Any other CLOSED, a database error say, fails the test, so it
+/// cannot pass for a zero count.
+async fn count_filter_lenient(url: &str, keys: &Keys, filter: Filter) -> u64 {
+    let mut ws = BuzzTestClient::connect(url, keys).await.expect("connect");
+    let sid = sub_id("writer-count");
+    ws.send_raw(&serde_json::json!(["COUNT", sid, filter]))
+        .await
+        .expect("COUNT");
+    let count = loop {
+        match ws.recv_event(Duration::from_secs(5)).await.expect("reply") {
+            RelayMessage::Count {
+                subscription_id,
+                count,
+            } if subscription_id == sid => break count,
+            RelayMessage::Closed {
+                subscription_id,
+                message,
+            } if subscription_id == sid => {
+                assert!(
+                    message.starts_with("restricted:"),
+                    "COUNT closed for another reason: {message}"
+                );
+                break 0;
+            }
+            _ => {}
+        }
+    };
+    ws.disconnect().await.ok();
+    count
+}
+
+/// The kind:9 contents a REQ for `channel_id` returns to `keys`.
+async fn read_channel_posts(url: &str, keys: &Keys, channel_id: &str) -> Vec<String> {
+    let filter = Filter::new()
+        .kind(Kind::Custom(9))
+        .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel_id);
+    read_filter_lenient(url, keys, filter)
+        .await
+        .into_iter()
+        .map(|event| event.content)
+        .collect()
+}
+
+/// A kind:9 reply to `root_id`, as NIP-10 marks it.
+fn writer_reply(signer: &Keys, channel_id: &str, root_id: &str, text: &str) -> nostr::Event {
+    EventBuilder::new(Kind::Custom(9), text)
+        .tags([
+            Tag::parse(["h", channel_id]).unwrap(),
+            Tag::parse(["e", root_id, "", "root"]).unwrap(),
+        ])
+        .sign_with_keys(signer)
+        .unwrap()
+}
+
+/// The write-only `writer` role through the real relay, in a private channel:
+/// only an owner or admin grants it; a writer posts, replies, reacts, and
+/// deletes its own events, and leaves; it reads nothing (REQ, member list,
+/// metadata) and cannot do any other write; demoting a member to writer
+/// closes its live subscription; `join_role` cannot be `writer`.
+#[tokio::test]
+#[ignore]
+async fn test_nip29_writer_role_wire_private_channel() {
+    let url = relay_url();
+    let owner = Keys::generate();
+    let member = Keys::generate();
+    let writer = Keys::generate();
+    let other = Keys::generate();
+
+    let mut owner_client = BuzzTestClient::connect(&url, &owner)
+        .await
+        .expect("connect owner");
+    let channel_id = create_private_channel_ws(&mut owner_client, &owner).await;
+    for (keys, role) in [(&member, "member"), (&writer, "writer")] {
+        let (accepted, msg) = add_member_with_role_ws(
+            &mut owner_client,
+            &channel_id,
+            &keys.public_key().to_hex(),
+            role,
+            &owner,
+        )
+        .await;
+        assert!(accepted, "owner adds {role}: {msg}");
+    }
+    owner_client.disconnect().await.ok();
+    assert_eq!(
+        member_role(&url, &owner, &channel_id, &writer.public_key().to_hex())
+            .await
+            .as_deref(),
+        Some("writer")
+    );
+
+    // Granting: a member cannot grant it, a writer cannot add anyone or change
+    // a role, and nobody can make it a join role.
+    let mut member_client = BuzzTestClient::connect(&url, &member)
+        .await
+        .expect("connect member");
+    let (accepted, msg) = add_member_with_role_ws(
+        &mut member_client,
+        &channel_id,
+        &other.public_key().to_hex(),
+        "writer",
+        &member,
+    )
+    .await;
+    assert!(!accepted, "a member must not grant writer: {msg}");
+    let ok = member_client
+        .send_text_message(&member, &channel_id, "member post", 9)
+        .await
+        .expect("member post");
+    assert!(ok.accepted, "member post: {}", ok.message);
+    let root_id = ok.event_id;
+    member_client.disconnect().await.ok();
+
+    let mut writer_client = BuzzTestClient::connect(&url, &writer)
+        .await
+        .expect("connect writer");
+    for role in ["member", "writer"] {
+        let (accepted, msg) = add_member_with_role_ws(
+            &mut writer_client,
+            &channel_id,
+            &other.public_key().to_hex(),
+            role,
+            &writer,
+        )
+        .await;
+        assert!(!accepted, "a writer must not add anyone as {role}: {msg}");
+    }
+    let (accepted, msg) = add_member_with_role_ws(
+        &mut writer_client,
+        &channel_id,
+        &writer.public_key().to_hex(),
+        "member",
+        &writer,
+    )
+    .await;
+    assert!(!accepted, "a writer must not promote itself: {msg}");
+    let (accepted, msg) = set_join_role_ws(&url, &channel_id, &owner, "writer").await;
+    assert!(!accepted, "join_role cannot be writer: {msg}");
+    assert!(msg.contains("invalid join_role value"), "{msg}");
+
+    // What a writer may write: a chat message, a reply by root id, a reaction,
+    // and the deletion of its own event.
+    let ok = writer_client
+        .send_text_message(&writer, &channel_id, "writer post", 9)
+        .await
+        .expect("writer post");
+    assert!(ok.accepted, "writer post: {}", ok.message);
+    let writer_post_id = ok.event_id;
+    let ok = writer_client
+        .send_event(writer_reply(&writer, &channel_id, &root_id, "writer reply"))
+        .await
+        .expect("writer reply");
+    assert!(ok.accepted, "writer reply: {}", ok.message);
+    let reaction = EventBuilder::new(Kind::Custom(7), "+")
+        .tags([
+            Tag::parse(["h", &channel_id]).unwrap(),
+            Tag::parse(["e", &root_id]).unwrap(),
+        ])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let ok = writer_client.send_event(reaction).await.expect("react");
+    assert!(ok.accepted, "writer reaction: {}", ok.message);
+    let delete = EventBuilder::new(Kind::Custom(5), "")
+        .tags([
+            Tag::parse(["e", &writer_post_id]).unwrap(),
+            Tag::parse(["h", &channel_id]).unwrap(),
+        ])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let ok = writer_client.send_event(delete).await.expect("delete");
+    assert!(ok.accepted, "writer deletes its own event: {}", ok.message);
+
+    // Every other write is refused: forum post, topic, and deleting an event
+    // that is not its own.
+    let forum_post = EventBuilder::new(Kind::Custom(45001), "forum")
+        .tags([Tag::parse(["h", &channel_id]).unwrap()])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let ok = writer_client.send_event(forum_post).await.expect("forum");
+    assert!(!ok.accepted, "a writer must not post to a forum");
+    let topic = EventBuilder::new(Kind::Custom(9002), "")
+        .tags([
+            Tag::parse(["h", &channel_id]).unwrap(),
+            Tag::parse(["topic", "from a writer"]).unwrap(),
+        ])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let ok = writer_client.send_event(topic).await.expect("topic");
+    assert!(
+        !ok.accepted,
+        "a writer must not set the topic: {}",
+        ok.message
+    );
+    let foreign_delete = EventBuilder::new(Kind::Custom(5), "")
+        .tags([
+            Tag::parse(["e", &root_id]).unwrap(),
+            Tag::parse(["h", &channel_id]).unwrap(),
+        ])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let ok = writer_client
+        .send_event(foreign_delete)
+        .await
+        .expect("foreign delete");
+    assert!(!ok.accepted, "a writer must not delete another's event");
+    // Reporting needs read authority: the member's post stays "not found".
+    let report = EventBuilder::new(Kind::Custom(1984), "")
+        .tags([
+            Tag::parse(["e", &root_id, "spam"]).unwrap(),
+            Tag::parse(["p", &member.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let ok = writer_client.send_event(report).await.expect("report");
+    assert!(
+        !ok.accepted && ok.message.contains("report target event not found"),
+        "a writer must not report what it cannot read: {}",
+        ok.message
+    );
+    writer_client.disconnect().await.ok();
+
+    // The writer reads nothing: no events, no member list, no metadata. The
+    // member still reads the writer's reply content.
+    assert!(
+        read_channel_posts(&url, &writer, &channel_id)
+            .await
+            .is_empty(),
+        "a writer must not read the channel's events"
+    );
+    for (kind, what) in [(39002u16, "member list"), (39000, "metadata")] {
+        let filter = Filter::new().kind(Kind::Custom(kind)).custom_tags(
+            SingleLetterTag::lowercase(Alphabet::D),
+            [channel_id.as_str()],
+        );
+        assert!(
+            read_filter_lenient(&url, &writer, filter).await.is_empty(),
+            "a writer must not read the channel's {what}"
+        );
+    }
+    let seen = read_channel_posts(&url, &member, &channel_id).await;
+    assert!(seen.contains(&"writer reply".to_string()), "{seen:?}");
+
+    // Every other read shape returns nothing from the channel to a writer,
+    // while the member reads it: by id, by `#e` reference, by author, by
+    // NIP-50 search, and as a COUNT.
+    let token = format!("writerprobe{}", uuid::Uuid::new_v4().simple());
+    let mut member_client = BuzzTestClient::connect(&url, &member)
+        .await
+        .expect("reconnect member");
+    let ok = member_client
+        .send_text_message(&member, &channel_id, &format!("secret {token}"), 9)
+        .await
+        .expect("member post with token");
+    assert!(ok.accepted, "member token post: {}", ok.message);
+    member_client.disconnect().await.ok();
+    let root_hex = nostr::EventId::from_hex(&root_id).expect("root id");
+    let h = SingleLetterTag::lowercase(Alphabet::H);
+    let e = SingleLetterTag::lowercase(Alphabet::E);
+    let shapes: Vec<(&str, Filter)> = vec![
+        ("ids", Filter::new().id(root_hex)),
+        (
+            "#e",
+            Filter::new()
+                .kinds([Kind::Custom(7), Kind::Custom(9)])
+                .custom_tag(e, root_id.as_str()),
+        ),
+        (
+            "authors",
+            Filter::new()
+                .author(member.public_key())
+                .kind(Kind::Custom(9)),
+        ),
+        (
+            "authors with #h",
+            Filter::new()
+                .author(member.public_key())
+                .kind(Kind::Custom(9))
+                .custom_tag(h, channel_id.as_str()),
+        ),
+        (
+            "search",
+            Filter::new().kind(Kind::Custom(9)).search(token.as_str()),
+        ),
+        (
+            "search with #h",
+            Filter::new()
+                .kind(Kind::Custom(9))
+                .search(token.as_str())
+                .custom_tag(h, channel_id.as_str()),
+        ),
+    ];
+    let in_channel = |events: &[nostr::Event]| {
+        events.iter().any(|event| {
+            event.tags.iter().any(|tag| {
+                tag.kind().to_string() == "h" && tag.content() == Some(channel_id.as_str())
+            })
+        })
+    };
+    for (what, filter) in &shapes {
+        // The member's read is the control; search indexes asynchronously.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if in_channel(&read_filter_lenient(&url, &member, filter.clone()).await) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the member must read the channel by {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let seen = read_filter_lenient(&url, &writer, filter.clone()).await;
+        assert!(
+            !in_channel(&seen),
+            "a writer must not read the channel by {what}: {} events",
+            seen.len()
+        );
+    }
+    for (what, filter) in shapes
+        .iter()
+        .filter(|(what, _)| !what.starts_with("search"))
+    {
+        assert!(
+            count_filter_lenient(&url, &member, filter.clone()).await > 0,
+            "the member counts the channel by {what}"
+        );
+        assert_eq!(
+            count_filter_lenient(&url, &writer, filter.clone()).await,
+            0,
+            "a writer must not count the channel by {what}"
+        );
+    }
+
+    // A writer may count its own entry in the member list, and nothing more,
+    // so an integration can check its membership before it posts. The list
+    // itself stays unreadable, and so does anyone else's entry.
+    let d = SingleLetterTag::lowercase(Alphabet::D);
+    let p = SingleLetterTag::lowercase(Alphabet::P);
+    let own_entry = |keys: &Keys| {
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .custom_tag(d, channel_id.as_str())
+            .custom_tag(p, keys.public_key().to_hex())
+    };
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry(&writer)).await,
+        1,
+        "a writer counts its own entry over COUNT"
+    );
+    let body = serde_json::json!([own_entry(&writer)]).to_string();
+    let response = invite_post(&writer, "/count", &body).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let counted: serde_json::Value = response.json().await.expect("count body");
+    assert_eq!(
+        counted["count"], 1,
+        "a writer counts its own entry over /count"
+    );
+    assert!(
+        read_filter_lenient(&url, &writer, own_entry(&writer))
+            .await
+            .is_empty(),
+        "a writer still cannot read its own entry"
+    );
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry(&member)).await,
+        0,
+        "a writer cannot count someone else's entry"
+    );
+    assert_eq!(
+        count_filter_lenient(&url, &other, own_entry(&other)).await,
+        0,
+        "a non-member counts no entry of its own"
+    );
+
+    // Live fan-out: a writer receives nothing the channel says afterwards.
+    // Demoting a member closes its open subscription.
+    let demoted = Keys::generate();
+    let mut owner_client = BuzzTestClient::connect(&url, &owner)
+        .await
+        .expect("reconnect owner");
+    let (accepted, msg) = add_member_with_role_ws(
+        &mut owner_client,
+        &channel_id,
+        &demoted.public_key().to_hex(),
+        "member",
+        &owner,
+    )
+    .await;
+    assert!(accepted, "owner adds the member to demote: {msg}");
+    let mut live = BuzzTestClient::connect(&url, &demoted)
+        .await
+        .expect("connect live reader");
+    let sid = sub_id("writer-live");
+    live.subscribe(
+        &sid,
+        vec![Filter::new()
+            .kind(Kind::Custom(9))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel_id.as_str())],
+    )
+    .await
+    .expect("live subscribe");
+    live.collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("live EOSE");
+    // What it writes as a member, to edit and delete once it is a writer.
+    let ok = live
+        .send_text_message(&demoted, &channel_id, "chat before demotion", 9)
+        .await
+        .expect("member chat");
+    assert!(ok.accepted, "member chat: {}", ok.message);
+    let old_chat_id = ok.event_id;
+    let mut old_forum_ids = Vec::new();
+    for content in ["forum to edit", "forum to delete"] {
+        let forum_post = EventBuilder::new(Kind::Custom(45001), content)
+            .tags([Tag::parse(["h", &channel_id]).unwrap()])
+            .sign_with_keys(&demoted)
+            .unwrap();
+        let ok = live
+            .send_event(forum_post)
+            .await
+            .expect("member forum post");
+        assert!(ok.accepted, "member forum post: {}", ok.message);
+        old_forum_ids.push(ok.event_id);
+    }
+    let (accepted, msg) = add_member_with_role_ws(
+        &mut owner_client,
+        &channel_id,
+        &demoted.public_key().to_hex(),
+        "writer",
+        &owner,
+    )
+    .await;
+    assert!(accepted, "owner demotes the member to writer: {msg}");
+    let ok = owner_client
+        .send_text_message(&owner, &channel_id, "after demotion", 9)
+        .await
+        .expect("owner post");
+    assert!(ok.accepted, "owner post: {}", ok.message);
+    owner_client.disconnect().await.ok();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        match live.recv_event(remaining).await {
+            Ok(RelayMessage::Event { event, .. }) => {
+                assert_ne!(
+                    event.content, "after demotion",
+                    "a demoted writer must not receive live events"
+                );
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let ok = live
+        .send_text_message(&demoted, &channel_id, "demoted post", 9)
+        .await
+        .expect("demoted post");
+    assert!(ok.accepted, "a demoted member still posts: {}", ok.message);
+
+    // A demoted author keeps the writer rule for what it wrote before: it may
+    // edit its chat message, but not edit or delete its forum posts.
+    let edit = |target: &str, content: &str| {
+        EventBuilder::new(Kind::Custom(40003), content)
+            .tags([
+                Tag::parse(["e", target]).unwrap(),
+                Tag::parse(["h", &channel_id]).unwrap(),
+            ])
+            .sign_with_keys(&demoted)
+            .unwrap()
+    };
+    let ok = live
+        .send_event(edit(&old_chat_id, "chat edited as a writer"))
+        .await
+        .expect("writer edits old chat");
+    assert!(ok.accepted, "a writer edits its own chat: {}", ok.message);
+    let ok = live
+        .send_event(edit(&old_forum_ids[0], "forum edited as a writer"))
+        .await
+        .expect("writer edits old forum post");
+    assert!(
+        !ok.accepted,
+        "a writer must not edit its forum post: {}",
+        ok.message
+    );
+    for kind in [5u16, 9005] {
+        let delete = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([
+                Tag::parse(["e", &old_forum_ids[1]]).unwrap(),
+                Tag::parse(["h", &channel_id]).unwrap(),
+            ])
+            .sign_with_keys(&demoted)
+            .unwrap();
+        let ok = live
+            .send_event(delete)
+            .await
+            .expect("writer deletes forum post");
+        assert!(
+            !ok.accepted,
+            "a writer must not delete its forum post with kind {kind}: {}",
+            ok.message
+        );
+    }
+    live.disconnect().await.ok();
+
+    // A writer can always leave, and then holds no role.
+    assert_eq!(
+        self_departure_ws(&url, &channel_id, &writer, 9022).await,
+        (true, String::new())
+    );
+    let (accepted, _) = post_ws(&url, &channel_id, &writer, "after leaving").await;
+    assert!(!accepted, "a writer that left must not post");
+    let own_entry = Filter::new()
+        .kind(Kind::Custom(39002))
+        .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id.as_str())
+        .custom_tag(
+            SingleLetterTag::lowercase(Alphabet::P),
+            writer.public_key().to_hex(),
+        );
+    assert_eq!(
+        count_filter_lenient(&url, &writer, own_entry).await,
+        0,
+        "a writer that left no longer counts its own entry"
+    );
+}
+
+/// In an open channel a writer reads what any non-member reads and keeps the
+/// writer write rules: the role changes nothing for reads there.
+#[tokio::test]
+#[ignore]
+async fn test_nip29_writer_role_wire_open_channel() {
+    let url = relay_url();
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel_id = create_test_channel(&owner).await;
+    let mut owner_client = BuzzTestClient::connect(&url, &owner)
+        .await
+        .expect("connect owner");
+    let (accepted, msg) = add_member_with_role_ws(
+        &mut owner_client,
+        &channel_id,
+        &writer.public_key().to_hex(),
+        "writer",
+        &owner,
+    )
+    .await;
+    assert!(accepted, "owner adds writer: {msg}");
+    let ok = owner_client
+        .send_text_message(&owner, &channel_id, "open post", 9)
+        .await
+        .expect("owner post");
+    assert!(ok.accepted, "owner post: {}", ok.message);
+    owner_client.disconnect().await.ok();
+
+    let seen = read_channel_posts(&url, &writer, &channel_id).await;
+    assert!(
+        seen.contains(&"open post".to_string()),
+        "an open channel stays readable to a writer, as to anyone: {seen:?}"
+    );
+    let (accepted, msg) = post_ws(&url, &channel_id, &writer, "writer post").await;
+    assert!(accepted, "writer post in an open channel: {msg}");
+    let forum_post = EventBuilder::new(Kind::Custom(45001), "forum")
+        .tags([Tag::parse(["h", &channel_id]).unwrap()])
+        .sign_with_keys(&writer)
+        .unwrap();
+    let mut writer_client = BuzzTestClient::connect(&url, &writer)
+        .await
+        .expect("connect writer");
+    let ok = writer_client.send_event(forum_post).await.expect("forum");
+    assert!(
+        !ok.accepted,
+        "a writer keeps the writer rules in an open channel"
+    );
+    writer_client.disconnect().await.ok();
 }

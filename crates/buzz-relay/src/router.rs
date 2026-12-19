@@ -72,8 +72,9 @@ use crate::state::AppState;
 //
 // ## Relationship to Off and Shadow
 //
-// Off skips FI policy reads and enforcement. Shadow preserves optional-community
-// admission and enforces stored requirements. Enforce requires FI everywhere.
+// Off skips FI policy reads and enforcement. Shadow preserves admission for
+// communities whose effective policy is optional and enforces those stored
+// Required or inside the enforce-percent cohort. Enforce requires FI everywhere.
 //
 // ## What this guard checks (and does NOT check)
 //
@@ -146,6 +147,8 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/favicon.svg",
     // Invite landing page (SPA) — subtree
     "/invite/",
+    // HTTPS front for buzz:// navigation links (SPA) — subtree
+    "/open/",
     // Git web GUI (SPA) — exact + subtree
     "/repos",
     // Internal HMAC/localhost control-plane endpoint for the pre-receive hook.
@@ -189,7 +192,9 @@ async fn nip_fi_assertion_guard(
     request: Request<Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
-    if state.config.nip_fi.mode.is_off() || nip_fi_guard_exempts(&state, &request) {
+    let global =
+        crate::nip_fi_policy::with_virtual_evidence(state.config.nip_fi.mode, request.headers());
+    if global.is_off() || nip_fi_guard_exempts(&state, &request) {
         return next.run(request).await;
     }
     if state.config.nip_fi.mode.denies_unconditionally() {
@@ -202,12 +207,12 @@ async fn nip_fi_assertion_guard(
             // retain its legacy rejection (e.g. Git's credential challenge).
             // The shared admission gate refuses this scope unconditionally;
             // this is never an optional-policy fallback or a data admission.
-            let mode = state.config.nip_fi.mode;
+            let mode = global;
             let policy = crate::nip_fi_policy::Policy {
                 community_id: uuid::Uuid::nil(),
                 mode,
                 required: mode.enforces(),
-                stored_required: false,
+                policy_required: false,
 
                 mapped: false,
             };
@@ -238,7 +243,7 @@ async fn nip_fi_assertion_guard(
             return response;
         }
     };
-    if policy.stored_required && state.nip_fi_deny_map.is_none() {
+    if policy.policy_required && !crate::nip_fi_policy::required_dependencies_ready(&state) {
         return nip_fi_unavailable(&slot);
     }
     crate::nip_fi_policy::with_policy(
@@ -275,7 +280,7 @@ async fn nip_fi_assertion_guard_with_policy(
     // Shadow resolves exactly as enforce does; enforce hands the binding to
     // the handler's admission, so a request costs one resolution.
     let community = state.nip_fi_communities().resolve(request.headers()).await;
-    let verdict = nip_fi_guard_steps(&state, request.headers(), community.as_deref());
+    let verdict = nip_fi_guard_steps(&state, request.headers(), community.as_ref());
     // Shadow: transparent, but the guard's verdict is recorded in enforce's
     // order, ahead of any handler step.
     // The resolved binding rides along so the handler's observed admission
@@ -346,7 +351,7 @@ fn guard_result(request: &Request<Body>, result: AuthResult) -> AuthResult {
 fn nip_fi_guard_steps(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-    community: Result<&buzz_auth::CommunityBinding, &buzz_auth::DenialClass>,
+    community: Result<&crate::nip_fi_core::ResolvedCommunity, &buzz_auth::DenialClass>,
 ) -> Result<(), (crate::nip_fi_shadow::WouldDeny, AuthResult)> {
     let community = community.map_err(|class| {
         (
@@ -375,6 +380,16 @@ fn nip_fi_guard_steps(
 /// Paths the assertion guard never checks.
 fn nip_fi_guard_exempts(state: &AppState, request: &Request<Body>) -> bool {
     let path = request.uri().path();
+    // The handler checks the tenant's JWT binding after NIP-98 and enforces
+    // JWT admission itself. Only an unbound tenant can bootstrap without it.
+    if path == api::nip_fi_allowlist::PATH
+        && matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::POST
+        )
+    {
+        return true;
+    }
 
     // Exempt paths bypass the assertion-token check.
     let exempt = NIP_FI_EXEMPT_PREFIXES.iter().any(|pattern| {
@@ -519,6 +534,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::operator::set_community_nip_fi_policy),
         )
         .route(
+            "/operator/communities/nip-fi-allowlist",
+            get(api::operator::read_community_nip_fi_allowlist)
+                .post(api::operator::set_community_nip_fi_allowlist),
+        )
+        .route(
+            api::nip_fi_allowlist::PATH,
+            get(api::nip_fi_allowlist::read).post(api::nip_fi_allowlist::write),
+        )
+        .route(
+            "/operator/communities/membership-policy",
+            get(api::operator::community_membership_policy)
+                .post(api::operator::set_community_membership_policy),
+        )
+        .route(
             "/operator/communities/transfer",
             post(api::operator::transfer_community),
         )
@@ -526,8 +555,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/operator/communities/invites",
             post(api::operator::mint_community_invite),
         )
-        // Relay invites: mint (owner/admin) + claim (membership-gate exempt)
-        .route("/api/invites", post(api::invites::mint_invite))
+        .route(
+            "/operator/communities/members",
+            get(api::operator::list_community_members).post(api::operator::write_community_member),
+        )
+        // Relay invites: mint/list (owner/admin), revoke (admin or creator) + claim (membership-gate exempt)
+        .route(
+            "/api/invites",
+            post(api::invites::mint_invite).get(api::invites::list_invites),
+        )
+        .route("/api/invites/revoke", post(api::invites::revoke_invite))
         .route("/api/join-policy", get(api::invites::join_policy))
         // Policy documents as standalone pages — desktop opens these in the
         // system browser instead of rendering the Markdown in-app.
@@ -745,8 +782,17 @@ fn is_invite_landing_path(path: &str) -> bool {
         .is_some_and(|code| !code.is_empty() && !code.contains('/'))
 }
 
+/// `/open/<rest>` is the HTTPS front for `buzz://<rest>`; the page decides
+/// which link forms it opens.
+fn is_open_link_path(path: &str) -> bool {
+    path.strip_prefix("/open/")
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 fn should_serve_spa(path: &str, serve_git_web_gui: bool) -> bool {
-    is_invite_landing_path(path) || (serve_git_web_gui && is_git_web_gui_path(path))
+    is_invite_landing_path(path)
+        || is_open_link_path(path)
+        || (serve_git_web_gui && is_git_web_gui_path(path))
 }
 
 fn is_git_web_gui_path(path: &str) -> bool {
@@ -922,6 +968,18 @@ async fn nip11_or_ws_handler(
         }
     };
 
+    // A verified virtual-issuer event owes one terminal admission; every
+    // refusal from here on drops the trace, which records it.
+    let trace = |assertion: Option<&buzz_auth::VerifiedAssertion>| {
+        crate::conformance::nip_fi::upgrade_trace(
+            &state,
+            buzz_conformance::nip_fi::FiTransport::Ws,
+            raw_host,
+            assertion,
+        )
+    };
+    let mut nip_fi_trace = trace(nip_fi_assertion.as_ref());
+
     // S4 deny-map early-bounce check: runs after assertion validation, before bind_community.
     //
     // This is an OPTIMIZATION (early HTTP bounce), not the correctness mechanism.
@@ -940,13 +998,15 @@ async fn nip11_or_ws_handler(
     // [FI-TRACE-DENY-SET]
     if let Some(assertion) = &nip_fi_assertion {
         if let Some(deny_map) = state.nip_fi_deny_map.as_deref() {
-            if crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now()) {
+            if let Some(refusal) =
+                crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now())
+            {
                 crate::nip_fi_shadow::record_denial(
                     "ws",
                     crate::nip_fi_shadow::enforce_label(&state, raw_host),
-                    crate::nip_fi_shadow::DENY_SET.by(assertion.asserted_key()),
+                    refusal,
                 );
-                return http_denial(buzz_auth::DenialClass::AuthorizationDenied).into_response();
+                return http_denial(refusal.class).into_response();
             }
         }
     }
@@ -992,7 +1052,8 @@ async fn nip11_or_ws_handler(
                     shadow_assertion,
                     nip_fi_deadline,
                     shadow_line,
-                ) = assertions
+                ) = assertions;
+                nip_fi_trace = trace(nip_fi_assertion.as_ref());
             }
             Err(response) => return (*response).into_response(),
         }
@@ -1040,6 +1101,7 @@ async fn nip11_or_ws_handler(
                     .into_assertions()
                 {
                     Ok((assertion, shadow, _deadline, line)) => {
+                        nip_fi_trace = trace(assertion.as_ref());
                         (assertion, shadow.map(|(a, c)| (a, c.shadow_label())), line)
                     }
                     Err(resp) => return (*resp).into_response(),
@@ -1083,6 +1145,7 @@ async fn nip11_or_ws_handler(
                         shadow,
                         shadow_line,
                         connection_time,
+                        nip_fi_trace,
                     )
                 })
                 .into_response()
@@ -1147,9 +1210,15 @@ async fn kubernetes_readiness_handler(State(state): State<Arc<AppState>>) -> imp
 /// until the database, migrations, Redis, and pub/sub are up (see
 /// `buzz-relay/src/main.rs`), so an answering process is a booted process and
 /// needs no separate startup state.
+///
+/// The one deployment-wide input is the automatic backfill gate
+/// (`docs/data-backfills.md`). The backfill worker evaluates it from Postgres
+/// and the probe only reads the flag, so a Postgres outage cannot flip it.
 fn readiness_reason(state: &AppState) -> ReadinessReason {
     if state.shutting_down.load(Ordering::Acquire) {
         ReadinessReason::ShuttingDown
+    } else if state.backfills_incomplete.load(Ordering::Acquire) {
+        ReadinessReason::BackfillsIncomplete
     } else {
         ReadinessReason::Ready
     }
@@ -1160,9 +1229,9 @@ fn readiness_response(reason: ReadinessReason) -> axum::response::Response {
         ReadinessReason::Ready => {
             (StatusCode::OK, Json(json!({"status": "ready"}))).into_response()
         }
-        ReadinessReason::ShuttingDown => (
+        ReadinessReason::ShuttingDown | ReadinessReason::BackfillsIncomplete => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "shutting_down"})),
+            Json(json!({"status": reason.label()})),
         )
             .into_response(),
     }
@@ -1289,6 +1358,11 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
 }
 
 #[cfg(test)]
+mod agent_tier_postgres_tests;
+#[cfg(test)]
+mod migration_postgres_tests;
+
+#[cfg(test)]
 mod tests {
     mod single_community_tests {
         include!("single_community_tests.rs");
@@ -1396,9 +1470,20 @@ mod tests {
     }
 
     #[test]
+    fn open_link_path_requires_a_nonempty_link() {
+        assert!(is_open_link_path("/open/message"));
+        assert!(is_open_link_path("/open/channel/general/abc"));
+        assert!(!is_open_link_path("/open/"));
+        assert!(!is_open_link_path("/open"));
+        assert!(!is_open_link_path("/opener/message"));
+    }
+
+    #[test]
     fn invite_is_always_served_but_git_gui_requires_opt_in() {
         assert!(should_serve_spa("/invite/payload.mac", false));
         assert!(should_serve_spa("/invite/payload.mac", true));
+        assert!(should_serve_spa("/open/message", false));
+        assert!(should_serve_spa("/open/message", true));
         assert!(!should_serve_spa("/", false));
         assert!(!should_serve_spa("/repos/example", false));
         assert!(should_serve_spa("/", true));
@@ -1426,9 +1511,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1472,9 +1557,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1564,6 +1649,43 @@ mod tests {
                 "a draining pod must still withdraw itself"
             );
         }
+    }
+
+    /// The automatic backfill gate withdraws the pod until the worker opens
+    /// it, on both listeners. Shutdown still wins.
+    #[tokio::test]
+    async fn incomplete_required_backfills_withdraw_the_pod() {
+        let state = unreachable_dependency_state().await;
+        state.backfills_incomplete.store(true, Ordering::Release);
+
+        for router in [
+            build_health_router(state.clone()),
+            build_router(state.clone()),
+        ] {
+            assert_eq!(
+                readiness_request(router).await,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"status": "backfills_incomplete"})
+                ),
+            );
+        }
+
+        state.backfills_incomplete.store(false, Ordering::Release);
+        assert_eq!(
+            readiness_request(build_health_router(state.clone())).await,
+            (StatusCode::OK, json!({"status": "ready"})),
+        );
+
+        state.backfills_incomplete.store(true, Ordering::Release);
+        state.begin_shutdown();
+        assert_eq!(
+            readiness_request(build_health_router(state.clone())).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "shutting_down"})
+            ),
+        );
     }
 
     #[tokio::test]
@@ -2026,6 +2148,22 @@ mod tests {
                     );
                 }
 
+                state.backfills_incomplete.store(true, Ordering::Release);
+                assert_eq!(
+                    readiness_request(health.clone()).await,
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"status": "backfills_incomplete"})
+                    )
+                );
+                state.backfills_incomplete.store(false, Ordering::Release);
+                // Reopen the gate on the private probe so the gauge reads ready
+                // again before the shutdown checks below.
+                assert_eq!(
+                    readiness_request(health.clone()).await,
+                    (StatusCode::OK, json!({"status": "ready"}))
+                );
+
                 let histogram_count_before = metric_value(
                     &handle.render(),
                     "buzz_readiness_check_duration_seconds_count{check=\"overall\"}",
@@ -2105,7 +2243,7 @@ mod tests {
                 assert_eq!(
                     readiness_metric_lines(&final_scrape).len(),
                     readiness::READINESS_RAW_SERIES_PER_POD,
-                    "readiness series contract must stay at or below its 87-series cap"
+                    "readiness series contract must stay at or below its 88-series cap"
                 );
             });
         });
@@ -2664,7 +2802,9 @@ mod tests {
         // Enforce that is the startup-race condition that must return 503 for
         // a token-carrying request.
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
             profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode,
             registry: IssuerRegistry::new(),
@@ -2672,6 +2812,8 @@ mod tests {
             max_connection_lifetime_secs: 3600,
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -2690,9 +2832,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3050,6 +3192,12 @@ mod tests {
 
     #[path = "policy_sweep_postgres_tests.rs"]
     mod policy_sweep;
+
+    #[path = "members_only_postgres_tests.rs"]
+    mod members_only;
+
+    #[path = "nip_fi_admission_trace_postgres_tests.rs"]
+    mod nip_fi_admission_trace;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
@@ -3467,9 +3615,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let auth = buzz_auth::AuthService::new();
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -3876,8 +4025,39 @@ mod tests {
         // SPA / assets
         assert!(is_exempt("/assets/main.js"));
         assert!(is_exempt("/invite/abc"));
+        assert!(is_exempt("/open/message"));
+        assert!(!is_exempt("/opener"), "/opener must not match /open/");
         assert!(is_exempt("/repos"));
         assert!(is_exempt("/repos/owner/name"));
+    }
+
+    #[tokio::test]
+    async fn nip_fi_allowlist_management_exemption_matches_only_get_and_post() {
+        use axum::http::Method;
+
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        for (method, path, exempt) in [
+            (Method::GET, "/api/nip-fi/allowlist", true),
+            (Method::POST, "/api/nip-fi/allowlist", true),
+            (Method::HEAD, "/api/nip-fi/allowlist", false),
+            (Method::DELETE, "/api/nip-fi/allowlist", false),
+            (Method::POST, "/api/nip-fi/allowlist/extra", false),
+            (Method::POST, "/events", false),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                nip_fi_guard_exempts(&state, &request),
+                exempt,
+                "{request:?}"
+            );
+        }
     }
 
     // Protected paths — guard must deny these in Enforce mode.
@@ -3940,6 +4120,10 @@ mod tests {
             !is_exempt("/api/new-feature/data"),
             "newly added unclassified path must default to NOT exempt; \
              if this fails, NIP_FI_EXEMPT_PREFIXES has an overly broad entry"
+        );
+        assert!(
+            !is_exempt("/api/invites/revoke"),
+            "POST /api/invites/revoke must be protected"
         );
         assert!(
             !is_exempt("/api/invites/new-endpoint"),
@@ -4050,9 +4234,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4149,9 +4333,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4329,8 +4514,7 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             assert_eq!(
-                www_auth,
-                "Nostr",
+                www_auth, "Nostr",
                 "Enforce: {path} on tenant host 401 must have WWW-Authenticate: Nostr header. \
                  Falsifying mutation: remove challenge from MissingEvidence denial → assertion fires."
             );
@@ -4447,8 +4631,7 @@ mod tests {
 
     // ── NIP-FI S4 deny witnesses ──
     // ES256 key pair — same as command.rs / api/nip_fi.rs test material.
-    const DENY_TEST_PRIVATE_KEY_PEM: &str =
-        "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- public ES256 test fixture
+    const DENY_TEST_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- public ES256 test fixture
 
     const DENY_TEST_ISS: &str = "https://nip-fi-deny-test.example.com";
     const DENY_TEST_AUD: &str = "https://relay.example";
@@ -4524,7 +4707,9 @@ mod tests {
         };
 
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
             profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode: NipFiMode::Enforce,
             registry: {
@@ -4536,6 +4721,8 @@ mod tests {
             command_configs: vec![],
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of
@@ -4551,9 +4738,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4611,7 +4798,7 @@ mod tests {
         ));
         let until = chrono::Utc::now() + chrono::Duration::seconds(3600);
         let merge_result =
-            deny_map.merge_cross_pod_deny(DENY_TEST_ISS, denied_key, until, chrono::Utc::now());
+            deny_map.merge_cross_pod_deny(DENY_TEST_ISS, denied_key, until, chrono::Utc::now);
         assert!(
             matches!(merge_result, buzz_auth::CrossPodMergeResult::Merged),
             "deny entry must be inserted for test setup"
@@ -4690,6 +4877,30 @@ mod tests {
             status, expected,
             "WS admission for a key NOT in the deny map must reach the no-map downstream outcome"
         );
+    }
+
+    /// While the deny map restores, the upgrade is refused
+    /// 503 `authorization unavailable`, for a revoked key and an unknown one.
+    #[tokio::test]
+    async fn restoring_deny_map_refuses_ws_admission_as_unavailable() {
+        let denied_key = nostr::Keys::generate().public_key();
+        for key in [denied_key, nostr::Keys::generate().public_key()] {
+            let state = nip_fi_deny_state(&denied_key).await;
+            state
+                .nip_fi_deny_map
+                .as_deref()
+                .expect("deny map")
+                .begin_restore();
+            let bearer = format!("Bearer {}", mint_deny_test_token(&key.to_hex()));
+            let resp =
+                nip_fi_gate_response(state, "/", Some("Nostr-Federated-Identity"), Some(&bearer))
+                    .await;
+            assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(resp.into_body(), 64)
+                .await
+                .expect("body");
+            assert_eq!(body.as_ref(), b"authorization unavailable\n");
+        }
     }
 
     #[tokio::test]
@@ -5109,6 +5320,38 @@ mod tests {
         );
         let resp = nip_fi_gate_response(state, "/health", None, None).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(verifier.calls(), 0);
+    }
+
+    // Pins: the `/open/` link front is public. With a web bundle, a request
+    // carrying no assertion gets the SPA document; a bare `/open/` does not.
+    // Mutation: dropping `/open/` from `NIP_FI_EXEMPT_PREFIXES` turns the 200
+    // into 401; dropping it from `should_serve_spa` turns it into 404.
+    #[tokio::test]
+    async fn open_link_front_is_public_under_enforce() {
+        let web_dir = tempfile::tempdir().unwrap();
+        write_bundle(web_dir.path());
+        let (state, verifier) = guard_state_with(Ok(None)).await;
+        let mut state = (*state).clone();
+        let mut config = (*state.config).clone();
+        config.web_dir = Some(web_dir.path().to_path_buf());
+        state.config = Arc::new(config);
+        let state = Arc::new(state);
+        for (path, status) in [
+            (
+                "/open/message?channel=general&id=abc",
+                axum::http::StatusCode::OK,
+            ),
+            ("/open/channel/general", axum::http::StatusCode::OK),
+            ("/open/", axum::http::StatusCode::NOT_FOUND),
+        ] {
+            let resp = nip_fi_gate_response(state.clone(), path, None, None).await;
+            let (actual, body) = status_and_body(resp).await;
+            assert_eq!(actual, status, "{path}");
+            if status == axum::http::StatusCode::OK {
+                assert_eq!(body, b"<!doctype html>", "{path}");
+            }
+        }
         assert_eq!(verifier.calls(), 0);
     }
 

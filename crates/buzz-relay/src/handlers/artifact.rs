@@ -4,6 +4,7 @@ use crate::state::AppState;
 use buzz_core::artifact::ArtifactOp;
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::artifact::ArtifactOutcome;
+use buzz_db::Scope;
 use nostr::Event;
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ pub(crate) async fn accept(
     let source = if env.op == ArtifactOp::Move {
         let source = state
             .db
-            .artifact_home(tenant.community(), env.id)
+            .artifact_home(Scope::Community(tenant.community()), env.id)
             .await
             .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
             .ok_or_else(head_unavailable)?;
@@ -39,7 +40,7 @@ pub(crate) async fn accept(
     let outcome = state
         .db
         .accept_artifact(
-            tenant.community(),
+            Scope::Channel(tenant.community(), env.home),
             event,
             &env,
             source,
@@ -55,10 +56,10 @@ pub(crate) async fn accept(
         }
         ArtifactOutcome::Duplicate => {}
         ArtifactOutcome::Conflict(message) => {
-            return Err(IngestError::CanvasConflict(format!("conflict: {message}")))
+            return Err(IngestError::CanvasConflict(format!("conflict: {message}")));
         }
         ArtifactOutcome::Rejected(message) => {
-            return Err(IngestError::Rejected(format!("invalid: {message}")))
+            return Err(IngestError::Rejected(format!("invalid: {message}")));
         }
     }
     Ok(IngestResult {

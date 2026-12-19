@@ -1,4 +1,4 @@
-//! App-floor regressions with every floor-trigger clone disabled in the
+//! App-floor regressions with no enabled floor-trigger clone in the
 //! nextest-provided per-test database, so the DB backstop cannot mask a bypass.
 
 use buzz_core::CommunityId;
@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::replica_fence::{
     probe_once, ReplicaFence, CREATED_AT_FLOOR_SECS, FENCE_CLOCK_MARGIN_SECS,
 };
-use crate::{event, AdmittedTx, Db, DbError};
+use crate::{event, CommunityTx, Db, DbError, Scope};
 
 async fn fixture() -> (Db, CommunityId, Uuid, Keys) {
     let pool = PgPoolOptions::new()
@@ -18,19 +18,14 @@ async fn fixture() -> (Db, CommunityId, Uuid, Keys) {
         .connect(&crate::test_support::database_url())
         .await
         .expect("isolated test database");
-    sqlx::query("ALTER TABLE events DISABLE TRIGGER events_created_at_floor")
-        .execute(&pool)
-        .await
-        .expect("disable floor trigger recursively on the partitioned table");
-    let (total, enabled): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE tgenabled <> 'D') FROM pg_trigger \
-         WHERE tgname = 'events_created_at_floor' \
+    let enabled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_trigger \
+         WHERE tgname = 'events_created_at_floor' AND tgenabled <> 'D' \
          AND tgrelid IN (SELECT relid FROM pg_partition_tree('events'))",
     )
     .fetch_one(&pool)
     .await
     .expect("check every trigger clone");
-    assert!(total > 0, "the test must disable an existing backstop");
     assert_eq!(enabled, 0, "no partition may mask a missing app check");
     let community = CommunityId::from_uuid(Uuid::new_v4());
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
@@ -77,8 +72,8 @@ async fn count(db: &Db, community: CommunityId, event: &Event) -> i64 {
         .expect("event count")
 }
 
-async fn begin(db: &Db, community: CommunityId) -> AdmittedTx {
-    db.begin_event_write_transaction(community)
+async fn begin(db: &Db, community: CommunityId) -> CommunityTx {
+    db.begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("admission")
 }
@@ -228,16 +223,24 @@ async fn parameterized_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     rejected(
-        db.replace_parameterized_event(community, &old, &channel.to_string(), Some(channel))
-            .await,
+        db.replace_parameterized_event(
+            Scope::Channel(community, channel),
+            &old,
+            &channel.to_string(),
+        )
+        .await,
     );
     assert_eq!(count(&db, community, &old).await, 0);
     let fresh = signed(&keys, 30078, channel, now);
     assert!(
-        db.replace_parameterized_event(community, &fresh, &channel.to_string(), Some(channel))
-            .await
-            .expect("fresh")
-            .1
+        db.replace_parameterized_event(
+            Scope::Channel(community, channel),
+            &fresh,
+            &channel.to_string()
+        )
+        .await
+        .expect("fresh")
+        .1
     );
     assert_eq!(count(&db, community, &fresh).await, 1);
 }
@@ -254,13 +257,13 @@ async fn addressable_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     rejected(
-        db.replace_addressable_event(community, &old, Some(channel))
+        db.replace_addressable_event(Scope::Channel(community, channel), &old)
             .await,
     );
     assert_eq!(count(&db, community, &old).await, 0);
     let fresh = signed(&keys, 39000, channel, now);
     assert!(
-        db.replace_addressable_event(community, &fresh, Some(channel))
+        db.replace_addressable_event(Scope::Channel(community, channel), &fresh)
             .await
             .expect("fresh")
             .1
@@ -299,7 +302,11 @@ async fn parameterized_replay_of_soft_deleted_aged_event_is_a_duplicate() {
     let (db, community, channel, keys) = fixture().await;
     let aged = soft_deleted_aged(&db, community, channel, &keys, 30078).await;
     let (_, stored) = db
-        .replace_parameterized_event(community, &aged, &channel.to_string(), Some(channel))
+        .replace_parameterized_event(
+            Scope::Channel(community, channel),
+            &aged,
+            &channel.to_string(),
+        )
         .await
         .expect("replay of a stored id is a duplicate, not a floor rejection");
     assert!(!stored);
@@ -312,7 +319,7 @@ async fn addressable_replay_of_soft_deleted_aged_event_is_a_duplicate() {
     let (db, community, channel, keys) = fixture().await;
     let aged = soft_deleted_aged(&db, community, channel, &keys, 39000).await;
     let (_, stored) = db
-        .replace_addressable_event(community, &aged, Some(channel))
+        .replace_addressable_event(Scope::Channel(community, channel), &aged)
         .await
         .expect("replay of a stored id is a duplicate, not a floor rejection");
     assert!(!stored);
@@ -331,7 +338,10 @@ async fn member_snapshot_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     let mut snapshot = db
-        .lock_member_snapshot(community, channel, &keys.public_key().to_bytes())
+        .lock_member_snapshot(
+            Scope::Channel(community, channel),
+            &keys.public_key().to_bytes(),
+        )
         .await
         .expect("snapshot");
     rejected(snapshot.replace_member_event(&old).await);

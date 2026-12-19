@@ -13,12 +13,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p_past'::regclass
     ) THEN
-        -- pgschema may copy parent triggers onto standalone children. Drop
-        -- those copies before ATTACH; PostgreSQL recreates inherited parent
-        -- triggers while attaching and rejects same-named child triggers.
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p_past;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p_past;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p_past;
         ALTER TABLE events ATTACH PARTITION events_p_past
             FOR VALUES FROM (MINVALUE) TO ('2026-01-01');
     END IF;
@@ -28,9 +22,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p2026_01'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p2026_01;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p2026_01;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p2026_01;
         ALTER TABLE events ATTACH PARTITION events_p2026_01
             FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
     END IF;
@@ -40,9 +31,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p2026_02'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p2026_02;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p2026_02;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p2026_02;
         ALTER TABLE events ATTACH PARTITION events_p2026_02
             FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
     END IF;
@@ -52,9 +40,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p2026_03'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p2026_03;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p2026_03;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p2026_03;
         ALTER TABLE events ATTACH PARTITION events_p2026_03
             FOR VALUES FROM ('2026-03-01') TO ('2026-04-01');
     END IF;
@@ -64,9 +49,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p2026_04'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p2026_04;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p2026_04;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p2026_04;
         ALTER TABLE events ATTACH PARTITION events_p2026_04
             FOR VALUES FROM ('2026-04-01') TO ('2026-05-01');
     END IF;
@@ -76,9 +58,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p2026_05'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p2026_05;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p2026_05;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p2026_05;
         ALTER TABLE events ATTACH PARTITION events_p2026_05
             FOR VALUES FROM ('2026-05-01') TO ('2026-06-01');
     END IF;
@@ -88,9 +67,6 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p2026_06'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p2026_06;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p2026_06;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p2026_06;
         ALTER TABLE events ATTACH PARTITION events_p2026_06
             FOR VALUES FROM ('2026-06-01') TO ('2026-07-01');
     END IF;
@@ -100,83 +76,7 @@ BEGIN
         WHERE inhparent = 'events'::regclass
           AND inhrelid = 'events_p_future'::regclass
     ) THEN
-        DROP TRIGGER IF EXISTS events_created_at_floor ON events_p_future;
-        DROP TRIGGER IF EXISTS community_write_fence_events ON events_p_future;
-        DROP TRIGGER IF EXISTS trg_events_guard_channel_roster_snapshot ON events_p_future;
         ALTER TABLE events ATTACH PARTITION events_p_future
-            FOR VALUES FROM ('2026-07-01') TO (MAXVALUE);
-    END IF;
-
-    -- When pgschema creates partition children as standalone tables, it also
-    -- preserves the parent's identity column on delivery_log children. PostgreSQL
-    -- rejects attaching a child table that has its own identity column, so each
-    -- delivery_log attach path drops that standalone identity first. Raw
-    -- schema-created partitions are already attached, so these branches do not
-    -- run against inherited partition columns.
-
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_inherits
-        WHERE inhparent = 'delivery_log'::regclass
-          AND inhrelid = 'delivery_log_p_past'::regclass
-    ) THEN
-        ALTER TABLE delivery_log_p_past ALTER COLUMN id DROP IDENTITY IF EXISTS;
-        DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log_p_past;
-        ALTER TABLE delivery_log ATTACH PARTITION delivery_log_p_past
-            FOR VALUES FROM (MINVALUE) TO ('2026-03-01');
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_inherits
-        WHERE inhparent = 'delivery_log'::regclass
-          AND inhrelid = 'delivery_log_p2026_03'::regclass
-    ) THEN
-        ALTER TABLE delivery_log_p2026_03 ALTER COLUMN id DROP IDENTITY IF EXISTS;
-        DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log_p2026_03;
-        ALTER TABLE delivery_log ATTACH PARTITION delivery_log_p2026_03
-            FOR VALUES FROM ('2026-03-01') TO ('2026-04-01');
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_inherits
-        WHERE inhparent = 'delivery_log'::regclass
-          AND inhrelid = 'delivery_log_p2026_04'::regclass
-    ) THEN
-        ALTER TABLE delivery_log_p2026_04 ALTER COLUMN id DROP IDENTITY IF EXISTS;
-        DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log_p2026_04;
-        ALTER TABLE delivery_log ATTACH PARTITION delivery_log_p2026_04
-            FOR VALUES FROM ('2026-04-01') TO ('2026-05-01');
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_inherits
-        WHERE inhparent = 'delivery_log'::regclass
-          AND inhrelid = 'delivery_log_p2026_05'::regclass
-    ) THEN
-        ALTER TABLE delivery_log_p2026_05 ALTER COLUMN id DROP IDENTITY IF EXISTS;
-        DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log_p2026_05;
-        ALTER TABLE delivery_log ATTACH PARTITION delivery_log_p2026_05
-            FOR VALUES FROM ('2026-05-01') TO ('2026-06-01');
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_inherits
-        WHERE inhparent = 'delivery_log'::regclass
-          AND inhrelid = 'delivery_log_p2026_06'::regclass
-    ) THEN
-        ALTER TABLE delivery_log_p2026_06 ALTER COLUMN id DROP IDENTITY IF EXISTS;
-        DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log_p2026_06;
-        ALTER TABLE delivery_log ATTACH PARTITION delivery_log_p2026_06
-            FOR VALUES FROM ('2026-06-01') TO ('2026-07-01');
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_inherits
-        WHERE inhparent = 'delivery_log'::regclass
-          AND inhrelid = 'delivery_log_p_future'::regclass
-    ) THEN
-        ALTER TABLE delivery_log_p_future ALTER COLUMN id DROP IDENTITY IF EXISTS;
-        DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log_p_future;
-        ALTER TABLE delivery_log ATTACH PARTITION delivery_log_p_future
             FOR VALUES FROM ('2026-07-01') TO (MAXVALUE);
     END IF;
 END $$;
@@ -188,8 +88,8 @@ END $$;
 -- events_pkey and each declared child's key, which fails once the children are
 -- attached because their keys are inherited. Rebuild the key on the parent in
 -- the declared order; PostgreSQL recreates each partition's key with it.
--- delivery_log already declares its partition key first. This block is a
--- verbatim copy of scripts/repair-events-pkey.sql; keep the two identical.
+-- This block is a verbatim copy of scripts/repair-events-pkey.sql; keep the two
+-- identical.
 DO $$
 DECLARE
     declared CONSTANT text := 'PRIMARY KEY (community_id, created_at, id)';
@@ -315,3 +215,14 @@ BEGIN
     END IF;
 END
 $$;
+
+INSERT INTO _operator_global_tables (table_name, reason)
+VALUES ('media_backfill_requests', 'Operator progress for the upload record import')
+ON CONFLICT DO NOTHING;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM _operator_global_tables WHERE table_name = 'media_backfill_requests') THEN
+        RAISE EXCEPTION 'media_backfill_requests must be registered as an operator-global table';
+    END IF;
+END $$;

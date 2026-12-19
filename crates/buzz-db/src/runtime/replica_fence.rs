@@ -5,10 +5,9 @@
 //!
 //! 1. **Insert-time floor**: supported channel-event writers check `created_at`
 //!    against database `clock_timestamp()` on their admitted transaction for
-//!    each new row. Duplicate INSERTs need no floor check. This is the primary
-//!    guard. Migration 0021's deferred trigger and the writer-pool
-//!    `buzz.created_at_floor` GUC remain the mixed-version backstop until phase 2;
-//!    they also reject rows that age below the floor before COMMIT.
+//!    each new row. Duplicate INSERTs need no floor check. This is the only
+//!    guard: migration 0089 retired 0021's deferred trigger and the
+//!    writer-pool `buzz.created_at_floor` GUC.
 //! 2. **Ordered heartbeat handshake** (this module): on one pinned writer
 //!    connection, one transaction first takes the exclusive replica-floor
 //!    advisory lock (draining compliant shared-lock channel writers), then
@@ -24,7 +23,8 @@
 //!    (a) finished before the activity scan — its commit precedes `M`'s
 //!    commit, so the replica session has replayed it;
 //!    (b) open at the activity scan — represented by `xact_start`, so it is
-//!    bounded by the `oldest_xact_start` term;
+//!    bounded by the `oldest_xact_start` term (a prepared transaction has
+//!    no `xact_start` to read, so one existing fails the sample closed);
 //!    (c) started after the activity scan — its insert-time app guard runs
 //!    after `S`, so it cannot commit a row with
 //!    `created_at < S - floor`.
@@ -57,14 +57,25 @@
 //! keeps failing, the newest entry ages past [`FENCE_STALENESS`] and the
 //! fence closes.
 //!
-//! Raw SQL without the armed GUC and `session_replication_role = replica`
-//! restores bypass the supported app writers. These operational bypasses are
-//! outside the proof and require holding the fence closed; see `migrations/0021`.
+//! Raw SQL and `session_replication_role = replica` restores bypass the
+//! application floor check. These operational bypasses are outside the proof
+//! and require holding the fence closed.
+//!
+//! Per-channel historical imports (`store/channel_import.rs`) deliberately
+//! bypass the `created_at` floor for backdated history. Covered reads stay
+//! sound with zero extra per-read queries: each writer probe collects active
+//! and recently-ended `channel_import_jobs` pins on the writer clock and
+//! publishes them into [`ReplicaFence`]. Any importing channel warms up for
+//! [`crate::channel_import::IMPORT_WARMUP_SECS`] (exceeding `FENCE_STALENESS`
+//! plus `PROBE_DEADLINE`) before admitting backdated rows, and covered reads
+//! for that channel route to the writer until the reader session proves a
+//! writer heartbeat committed strictly after the import ended.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
@@ -73,12 +84,12 @@ use uuid::Uuid;
 
 use buzz_datastore_tracing::datastore_span;
 
-/// Seconds of `created_at` history the app and mixed-version trigger tolerate.
+/// Seconds of `created_at` history the application floor check tolerates.
 ///
 /// Must exceed the relay's ingest envelope (±900 s) by enough slack that a
-/// legitimately accepted event still commits within the floor even under
-/// slow validation/lock waits. The writer pool arms the guard with this value
-/// and the fence subtracts it; the two uses must never diverge.
+/// legitimately accepted event still passes the check after slow
+/// validation/lock waits. Application checks and the fence wall use this
+/// same value; the two uses must never diverge.
 pub const CREATED_AT_FLOOR_SECS: i64 = 960;
 
 /// Enforce the channel-event floor on the admitted INSERT connection.
@@ -93,7 +104,7 @@ pub const CREATED_AT_FLOOR_SECS: i64 = 960;
 /// commit hook, candidate tracking or ordering against TTL refresh is needed.
 /// NULL-channel rows never enter covered channel windows and need no query.
 pub(crate) async fn guard_event_created_at_floor(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     created_at: DateTime<Utc>,
     channel_id: Option<Uuid>,
 ) -> crate::Result<()> {
@@ -113,17 +124,62 @@ pub(crate) async fn guard_event_created_at_floor(
     Ok(())
 }
 
+/// Replica-fence gate for historical per-channel import batch transactions.
+///
+/// Backdated channel events are admitted ONLY when `job_id` is currently
+/// active (`warming_up` or `active`) for `(tx.community(), channel_id)`,
+/// `session_expires_at` still has at least
+/// [`crate::channel_import::IMPORT_EXPIRY_COMMIT_MARGIN_SECS`] remaining on the
+/// database clock (leaving the full reader grace window untouched for lagging
+/// replicas), and its post-commit `warm_until` barrier has elapsed.
+pub(crate) async fn guard_event_created_at_floor_for_channel_import(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    job_id: Uuid,
+) -> crate::Result<()> {
+    let row = sqlx::query(
+        "SELECT \
+             COALESCE( \
+                 status IN ('warming_up', 'active') \
+                     AND session_expires_at > clock_timestamp() + make_interval(secs => $4::double precision), \
+                 false \
+             ) AS session_live, \
+             (warm_until <= clock_timestamp()) AS warmed \
+         FROM channel_import_jobs \
+         WHERE community_id = $1 \
+           AND channel_id = $2 \
+           AND id = $3 \
+         FOR SHARE",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(channel_id)
+    .bind(job_id)
+    .bind(crate::channel_import::IMPORT_EXPIRY_COMMIT_MARGIN_SECS as f64)
+    .fetch_optional(tx.conn())
+    .await?;
+
+    let Some(row) = row else {
+        return Err(crate::DbError::CreatedAtFloorRejected);
+    };
+    let session_live: bool = row.try_get("session_live")?;
+    let warmed: bool = row.try_get("warmed")?;
+    if !session_live || !warmed {
+        return Err(crate::DbError::CreatedAtFloorRejected);
+    }
+    Ok(())
+}
+
 /// Deployment-global advisory-lock key ordering compliant channel-event write
 /// transactions against the writer probe handshake.
 ///
 /// Shared holders are channel-event write transactions validating `created_at`
-/// under the armed floor contract; the probe takes the exclusive lock before
-/// sampling and publishing its heartbeat token.
+/// under the application floor contract; the probe takes the exclusive lock
+/// before sampling and publishing its heartbeat token.
 pub const REPLICA_FLOOR_LOCK_KEY: i64 = 0x62757a7a666c6f72;
 
 /// Safety margin subtracted from the fence on top of the floor.
 ///
-/// All proof timestamps (`clock_timestamp()`, `xact_start`, the guard's
+/// All proof timestamps (`clock_timestamp()`, `xact_start`, the floor check's
 /// clock) come from the writer host, so this only needs to absorb
 /// `created_at` second-truncation and scheduling noise, not clock skew
 /// between machines.
@@ -185,6 +241,19 @@ pub const fn min_read_budget(probe_interval: Duration) -> Duration {
 /// `<= fence_wall(M)` is present there) never decays. Closing on staleness
 /// just stops spending reader checkouts once the probe is evidently dead.
 pub const FENCE_STALENESS: Duration = Duration::from_secs(30);
+
+/// Maximum age of a retained heartbeat proof for which the writer-probe
+/// channel-import pin retention window (`IMPORT_PIN_RETENTION_SECS = 1800s`) is
+/// guaranteed to retain every recently-ended import. Strictly greater than the
+/// maximum possible ring span (`RING_CAPACITY * MAX_PROBE_INTERVAL = 1200s`) so
+/// lagging replicas on non-importing channels are never evicted, while failing
+/// closed on pathological >25-minute-old proofs.
+pub const MAX_IMPORT_RING_PROOF_AGE: Duration = Duration::from_secs(1500);
+
+const _: () = assert!(
+    MAX_IMPORT_RING_PROOF_AGE.as_secs() > RING_CAPACITY as u64 * MAX_PROBE_INTERVAL.as_secs(),
+    "MAX_IMPORT_RING_PROOF_AGE must exceed maximum ring span (RING_CAPACITY * MAX_PROBE_INTERVAL)"
+);
 
 /// `application_name` of the probe's dedicated connection, so it is
 /// identifiable in `pg_stat_activity` and database-side wait reports.
@@ -255,6 +324,26 @@ pub struct TokenEntry {
     pub fence_wall: DateTime<Utc>,
 }
 
+/// Channel-level historical import pin state sampled on the writer clock by
+/// [`probe_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelImportPinState {
+    /// An import session is currently warming up or active (`session_expires_at > db_now`).
+    Active,
+    /// The most recent import session on this channel ended (completed, aborted,
+    /// or reached `session_expires_at`) at `ended_at` on the writer clock.
+    EndedAt(DateTime<Utc>),
+}
+
+impl ChannelImportPinState {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Active, _) | (_, Self::Active) => Self::Active,
+            (Self::EndedAt(a), Self::EndedAt(b)) => Self::EndedAt(a.max(b)),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct FenceInner {
     /// Epoch the retained ring belongs to. `None` until the first probe —
@@ -263,6 +352,10 @@ struct FenceInner {
     epoch: Option<Uuid>,
     /// Retained entries in strictly increasing token order.
     ring: VecDeque<TokenEntry>,
+    /// Channel import pins captured on the writer during the most recent probe,
+    /// keyed by `(community_id, channel_id)`. Empty whenever no channel has an
+    /// active import or one within [`crate::channel_import::IMPORT_PIN_RETENTION_SECS`].
+    import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState>,
 }
 
 /// Outcome of recording one probe sample.
@@ -289,7 +382,7 @@ pub enum ResolveOutcome {
     /// different timeline (restore) or the ring was rotated under it.
     EpochMismatch,
     /// The observed token is below every retained entry: the reader lags
-    /// further than the ring's history (or the ring is empty).
+    /// further than the ring remembers (or the ring is empty).
     TokenBehind,
 }
 
@@ -308,6 +401,8 @@ impl ResolveOutcome {
 #[derive(Debug, Default)]
 pub struct ReplicaFence {
     inner: Mutex<FenceInner>,
+    /// Woken after every recorded entry, for readers waiting on a newer beat.
+    recorded: tokio::sync::Notify,
 }
 
 impl ReplicaFence {
@@ -335,6 +430,19 @@ impl ReplicaFence {
         committed_at: Instant,
         fence_wall: DateTime<Utc>,
     ) -> RecordOutcome {
+        self.record_with_import_pins(token, epoch, committed_at, fence_wall, HashMap::new())
+    }
+
+    /// Record one probe sample along with the writer-sampled channel-import pin
+    /// table observed before `token` committed.
+    pub fn record_with_import_pins(
+        &self,
+        token: i64,
+        epoch: Uuid,
+        committed_at: Instant,
+        fence_wall: DateTime<Utc>,
+        import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState>,
+    ) -> RecordOutcome {
         let mut inner = self.inner.lock().expect("fence lock poisoned");
         if inner.epoch != Some(epoch) {
             inner.ring.clear();
@@ -351,7 +459,74 @@ impl ReplicaFence {
             committed_at,
             fence_wall,
         });
+        inner.import_pins = import_pins;
+        drop(inner);
+        self.recorded.notify_waiters();
         RecordOutcome::Recorded
+    }
+
+    /// Check in memory (zero DB queries) whether covered reads for
+    /// `(community_id, channel_id)` — or any channel in `community_id` when
+    /// `channel_id` is `None` — must route to the writer for a reader session
+    /// that proved `entry`.
+    ///
+    /// Both `entry.fence_wall + CREATED_AT_FLOOR_SECS` (equal to
+    /// `min(oldest_xact_start, S) - FENCE_CLOCK_MARGIN_SECS`) and `ended_at`
+    /// originate from the writer's database clock, eliminating cross-host clock
+    /// skew.
+    pub fn is_channel_import_pinned(
+        &self,
+        community_id: CommunityId,
+        channel_id: Option<Uuid>,
+        entry: &TokenEntry,
+    ) -> bool {
+        if entry.committed_at.elapsed() > MAX_IMPORT_RING_PROOF_AGE {
+            return true;
+        }
+        let inner = self.inner.lock().expect("fence lock poisoned");
+        if inner.import_pins.is_empty() {
+            return false;
+        }
+        let entry_barrier = entry.fence_wall + chrono::Duration::seconds(CREATED_AT_FLOOR_SECS);
+        let pinned = |state: &ChannelImportPinState| match *state {
+            ChannelImportPinState::Active => true,
+            ChannelImportPinState::EndedAt(ended_at) => entry_barrier <= ended_at,
+        };
+        match channel_id {
+            Some(ch) => inner
+                .import_pins
+                .get(&(community_id, ch))
+                .is_some_and(pinned),
+            None => inner
+                .import_pins
+                .iter()
+                .any(|((cid, _), state)| *cid == community_id && pinned(state)),
+        }
+    }
+
+    /// Wait until the fence holds a heartbeat sent at or after `since`, or
+    /// until `deadline`. Returns whether it does. Wakes on each recorded
+    /// beat rather than polling, so a reconnect wave of waiters costs no
+    /// work between beats.
+    pub async fn wait_for_beat_sent_since(&self, since: Instant, deadline: Instant) -> bool {
+        loop {
+            let recorded = self.recorded.notified();
+            tokio::pin!(recorded);
+            // Register before checking, so a beat recorded in between wakes us.
+            recorded.as_mut().enable();
+            if self
+                .newest()
+                .is_some_and(|entry| entry.committed_at >= since)
+            {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline.into(), recorded)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
     }
 
     /// Resolve the strongest proof a reader session's observation supports:
@@ -434,209 +609,9 @@ impl ReplicaFence {
             committed_at,
             fence_wall: ts,
         });
+        drop(inner);
+        self.recorded.notify_waiters();
     }
-}
-
-/// Catalog-level verification that the commit-time floor guard (migration
-/// 0021) is present and correctly shaped on the `events` parent AND every
-/// partition: right function, `DEFERRABLE INITIALLY DEFERRED`, row-level,
-/// AFTER, firing on both INSERT and UPDATE (an UPDATE can move an exempt
-/// channel-NULL row into the guarded set, or rewrite `created_at` downward).
-///
-/// This is a name-and-shape check only; it cannot detect a sabotaged
-/// function body. [`verify_floor_guard_behavior`] proves the semantics.
-///
-/// Generic over the executor so the migration path can run it on the
-/// lock-holding connection while the startup probe keeps using the pool.
-#[datastore_span(name = "replica_fence_verify_catalog", system = "postgresql")]
-pub async fn verify_floor_guard_catalog<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-) -> crate::Result<()> {
-    // tgtype bits: 1 = ROW, 2 = BEFORE, 4 = INSERT, 16 = UPDATE, 64 = INSTEAD.
-    // Required: ROW + INSERT + UPDATE set, BEFORE + INSTEAD clear.
-    let missing: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT c.relname::text
-        FROM (
-            SELECT 'events'::regclass AS oid
-            UNION ALL
-            SELECT inhrelid FROM pg_inherits WHERE inhparent = 'events'::regclass
-        ) rels
-        JOIN pg_class c ON c.oid = rels.oid
-        WHERE NOT EXISTS (
-            SELECT 1 FROM pg_trigger t
-            WHERE t.tgrelid = rels.oid
-              AND t.tgname = 'events_created_at_floor'
-              AND t.tgfoid = 'events_created_at_floor_guard'::regproc
-              AND t.tgdeferrable
-              AND t.tginitdeferred
-              AND t.tgtype & 1 = 1      -- row-level
-              AND t.tgtype & 2 = 0      -- AFTER, not BEFORE
-              AND t.tgtype & 64 = 0     -- not INSTEAD OF
-              AND t.tgtype & 4 = 4      -- fires on INSERT
-              AND t.tgtype & 16 = 16    -- fires on UPDATE
-        )
-        "#,
-    )
-    .fetch_all(executor)
-    .await?;
-    if !missing.is_empty() {
-        return Err(crate::error::DbError::InvalidData(format!(
-            "created_at floor guard trigger missing or mis-shaped on: {} \
-             (replica fence must stay closed)",
-            missing.join(", ")
-        )));
-    }
-    Ok(())
-}
-
-/// Behavioral verification of the floor guard, end-to-end through the armed
-/// pool. A catalog check cannot detect a no-op function body or an unarmed
-/// pool; this proves the semantics the fence proof cites, inside one
-/// rolled-back transaction:
-///
-/// 1. the pool's session GUC equals [`CREATED_AT_FLOOR_SECS`] (arming);
-/// 2. an old channel-bearing INSERT raises `check_violation` (23514);
-/// 3. a fresh channel-bearing INSERT commits;
-/// 4. rewriting a fresh row's `created_at` below the floor raises;
-/// 5. an old channel-NULL INSERT is exempt, but flipping its `channel_id`
-///    on raises (the `UPDATE OF` arm).
-///
-/// `SET CONSTRAINTS ALL IMMEDIATE` makes the deferred trigger fire per
-/// statement so each adversary is observable under a savepoint; deferral to
-/// COMMIT is separately pinned by the held-transaction fixture.
-#[datastore_span(name = "replica_fence_verify_behavior", system = "postgresql")]
-pub async fn verify_floor_guard_behavior(pool: &PgPool) -> crate::Result<()> {
-    use crate::error::DbError;
-
-    let expect_violation = |res: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
-                            what: &str|
-     -> crate::Result<()> {
-        match res {
-            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23514") => Ok(()),
-            Ok(_) => Err(DbError::InvalidData(format!(
-                "floor guard is inert: {what} was accepted (replica fence must stay closed)"
-            ))),
-            Err(e) => Err(DbError::InvalidData(format!(
-                "floor guard verification failed unexpectedly on {what}: {e}"
-            ))),
-        }
-    };
-
-    let connection = crate::observability::acquire_writer(
-        pool,
-        crate::observability::WriterOperation::Bootstrap,
-    )
-    .await?;
-    let mut tx = sqlx::Transaction::begin(connection, None).await?;
-
-    // 1. Pool arming (Perci: assert the effective value, not the intent).
-    let armed: String = sqlx::query_scalar("SHOW buzz.created_at_floor")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| {
-            DbError::InvalidData(format!(
-                "buzz.created_at_floor GUC not set on this pool: {e}"
-            ))
-        })?;
-    if armed != CREATED_AT_FLOOR_SECS.to_string() {
-        return Err(DbError::InvalidData(format!(
-            "buzz.created_at_floor is '{armed}', expected '{CREATED_AT_FLOOR_SECS}': \
-             pool is not armed"
-        )));
-    }
-
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut *tx)
-        .await?;
-
-    // Scratch community satisfying the FK; the whole transaction rolls back.
-    let community = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
-        .bind(community)
-        .bind(format!("fence-verify-{}.invalid", community.simple()))
-        .execute(&mut *tx)
-        .await?;
-    let channel = uuid::Uuid::new_v4();
-
-    let insert = |tx_id: [u8; 32], age_secs: i64, ch: Option<uuid::Uuid>| {
-        sqlx::query(
-            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, \
-             content, sig, received_at, channel_id) \
-             VALUES ($1, $2, $3, clock_timestamp() - make_interval(secs => $4::double precision), \
-             9, '[]', 'fence-verify', $5, NOW(), $6)",
-        )
-        .bind(community)
-        .bind(tx_id.to_vec())
-        .bind(vec![0u8; 32])
-        .bind(age_secs as f64)
-        .bind(vec![0u8; 64])
-        .bind(ch)
-    };
-    let old_age = CREATED_AT_FLOOR_SECS + 60;
-
-    // 2. Old channel-bearing insert must raise.
-    sqlx::query("SAVEPOINT floor_probe")
-        .execute(&mut *tx)
-        .await?;
-    let res = insert(rand_id(), old_age, Some(channel))
-        .execute(&mut *tx)
-        .await;
-    expect_violation(res, "an old channel-bearing INSERT")?;
-    sqlx::query("ROLLBACK TO SAVEPOINT floor_probe")
-        .execute(&mut *tx)
-        .await?;
-
-    // 3. Fresh channel-bearing insert must pass.
-    let fresh_id = rand_id();
-    insert(fresh_id, 0, Some(channel)).execute(&mut *tx).await?;
-
-    // 4. Rewriting created_at below the floor must raise (in- or
-    //    cross-partition, either arm of the guard catches the NEW row).
-    sqlx::query("SAVEPOINT floor_probe")
-        .execute(&mut *tx)
-        .await?;
-    let res = sqlx::query(
-        "UPDATE events SET created_at = clock_timestamp() - make_interval(secs => $1::double precision) \
-         WHERE community_id = $2 AND id = $3",
-    )
-    .bind(old_age as f64)
-    .bind(community)
-    .bind(fresh_id.to_vec())
-    .execute(&mut *tx)
-    .await;
-    expect_violation(res, "rewriting created_at below the floor")?;
-    sqlx::query("ROLLBACK TO SAVEPOINT floor_probe")
-        .execute(&mut *tx)
-        .await?;
-
-    // 5. Old channel-NULL insert is exempt; flipping channel_id on must raise.
-    let null_id = rand_id();
-    insert(null_id, old_age, None).execute(&mut *tx).await?;
-    sqlx::query("SAVEPOINT floor_probe")
-        .execute(&mut *tx)
-        .await?;
-    let res = sqlx::query("UPDATE events SET channel_id = $1 WHERE community_id = $2 AND id = $3")
-        .bind(channel)
-        .bind(community)
-        .bind(null_id.to_vec())
-        .execute(&mut *tx)
-        .await;
-    expect_violation(res, "moving an old channel-NULL row into a channel")?;
-    sqlx::query("ROLLBACK TO SAVEPOINT floor_probe")
-        .execute(&mut *tx)
-        .await?;
-
-    tx.rollback().await?;
-    Ok(())
-}
-
-fn rand_id() -> [u8; 32] {
-    let mut id = [0u8; 32];
-    for chunk in id.chunks_mut(16) {
-        chunk.copy_from_slice(&uuid::Uuid::new_v4().into_bytes()[..chunk.len()]);
-    }
-    id
 }
 
 /// One writer-side sample of the ordered handshake.
@@ -654,6 +629,9 @@ struct WriterSample {
     /// Monotonic instant captured immediately before committing `M` — an
     /// upper bound on how old a session observing `token >= M` can be.
     committed_at: Instant,
+    /// Active and recently-ended channel import pins observed on the writer
+    /// before `M` committed.
+    import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState>,
 }
 
 /// Errors that fail one probe. All variants are logged and treated
@@ -672,6 +650,17 @@ pub enum ProbeError {
     MaskedActivity {
         /// Number of other client backends with masked/unknown state.
         masked: i64,
+    },
+    /// A prepared (2PC) transaction exists. Its rows were floor-checked at
+    /// insert time, which `pg_prepared_xacts` cannot bound, and no supported
+    /// writer prepares transactions — treat it as out-of-band.
+    #[error(
+        "{prepared} prepared transaction(s) in pg_prepared_xacts — out-of-band writer; \
+         replica floor cannot bound their rows"
+    )]
+    PreparedTransactions {
+        /// Number of prepared transactions in the cluster.
+        prepared: i64,
     },
     /// The single heartbeat row (migration 0026) is missing on the writer.
     #[error("replica_heartbeat row missing on the writer — migration 0026 not applied?")]
@@ -698,8 +687,28 @@ impl ProbeError {
             Self::Writer(sqlx::Error::Io(_)) => "io",
             Self::Writer(_) => "writer",
             Self::MaskedActivity { .. } => "masked_activity",
+            Self::PreparedTransactions { .. } => "prepared_transactions",
             Self::HeartbeatRowMissing => "heartbeat_row_missing",
             Self::Deadline(_) => "deadline",
+        }
+    }
+}
+
+impl crate::error::DatastoreSpanError for ProbeError {
+    fn span_error_type(&self) -> &'static str {
+        match self {
+            Self::Writer(e) => e.span_error_type(),
+            Self::MaskedActivity { .. } => "masked_activity",
+            Self::PreparedTransactions { .. } => "prepared_transactions",
+            Self::HeartbeatRowMissing => "heartbeat_row_missing",
+            Self::Deadline(_) => "deadline",
+        }
+    }
+
+    fn span_driver_error(&self) -> Option<crate::error::SpanDriverError<'_>> {
+        match self {
+            Self::Writer(e) => e.span_driver_error(),
+            _ => None,
         }
     }
 }
@@ -837,7 +846,7 @@ async fn sample_writer(
     })
     .await?;
 
-    let (sampled_at, oldest_xact_start) = timed(&mut timings.scan, async {
+    let (sampled_at, oldest_xact_start, import_pins) = timed(&mut timings.scan, async {
         // 1. S first.
         let sampled_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
@@ -860,26 +869,27 @@ async fn sample_writer(
         //      conservative direction (a long autovacuum merely holds the fence
         //      back), and it keeps the classification simple.
         //    Scope is every other backend regardless of role or application
-        //    name: an admin psql transaction writes under the same trigger and
-        //    must be representable in the oldest-xact term.
+        //    name: every open transaction must be representable in the
+        //    oldest-xact term. Out-of-band writes require a closed breaker.
         //
         //    Prepared transactions (2PC) are a bucket of their own: while
         //    prepared they have left `pg_stat_activity` but can still commit
-        //    after the token. Their deferred floor guard already ran at PREPARE,
-        //    so `pg_prepared_xacts.prepared` bounds their rows exactly like
-        //    `xact_start`; fold it into the same minimum. Only the retained
-        //    deferred trigger provides that PREPARE-time check: the insert-time
-        //    app guard runs earlier, and no app writer issues PREPARE TRANSACTION.
-        //    Dropping the trigger must keep this case covered.
+        //    after the token. Only the retired deferred trigger checked their
+        //    rows at PREPARE; the insert-time app guard runs earlier, at a clock
+        //    `pg_prepared_xacts` does not expose, so `prepared` no longer bounds
+        //    their rows. No supported writer issues PREPARE TRANSACTION (the
+        //    source policy enforces it) and `max_prepared_transactions` defaults
+        //    to 0, so any prepared transaction is out-of-band: fail closed. The
+        //    count is cluster-wide, like the activity scan: a prepared
+        //    transaction in any database on the writer is outside the supported
+        //    deploy, so it closes the fence rather than being scoped away.
         let row = sqlx::query(
             r#"
             SELECT
-                least(
-                    (SELECT min(xact_start)
-                       FROM pg_stat_activity
-                      WHERE pid <> pg_backend_pid()),
-                    (SELECT min(prepared) FROM pg_prepared_xacts)
-                ) AS oldest_xact_start,
+                (SELECT min(xact_start)
+                   FROM pg_stat_activity
+                  WHERE pid <> pg_backend_pid()) AS oldest_xact_start,
+                (SELECT count(*) FROM pg_prepared_xacts) AS prepared,
                 (SELECT count(*)
                    FROM pg_stat_activity
                   WHERE pid <> pg_backend_pid()
@@ -896,8 +906,50 @@ async fn sample_writer(
         if masked > 0 {
             return Err(ProbeError::MaskedActivity { masked });
         }
+        let prepared: i64 = row.get("prepared");
+        if prepared > 0 {
+            return Err(ProbeError::PreparedTransactions { prepared });
+        }
         let oldest_xact_start: Option<DateTime<Utc>> = row.get("oldest_xact_start");
-        Ok((sampled_at, oldest_xact_start))
+
+        // 2b. Collect active and recently-ended channel import pins on the
+        //     sampled writer clock (`sampled_at`). Binding `sampled_at` as a
+        //     parameter (instead of volatile `clock_timestamp()`) lets
+        //     `idx_channel_import_jobs_writer_pin` serve this as a narrow index
+        //     range scan regardless of historical job count, and excludes
+        //     long-expired abandoned sessions whose `writer_pinned_until` has
+        //     elapsed.
+        // scope-lint: fleet: deployment-wide replica-fence probe collects active/recent channel import pins across all communities
+        let pin_rows = sqlx::query(
+            "SELECT community_id, channel_id, \
+                    CASE \
+                        WHEN status IN ('warming_up', 'active') AND session_expires_at > $1 THEN NULL \
+                        WHEN status IN ('warming_up', 'active') THEN session_expires_at \
+                        ELSE COALESCE(completed_at, updated_at) \
+                    END AS ended_at \
+             FROM channel_import_jobs \
+             WHERE writer_pinned_until > $1",
+        )
+        .bind(sampled_at)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState> =
+            HashMap::with_capacity(pin_rows.len());
+        for pin_row in pin_rows {
+            let cid = CommunityId::from_uuid(pin_row.get::<Uuid, _>("community_id"));
+            let ch_id: Uuid = pin_row.get("channel_id");
+            let ended_at: Option<DateTime<Utc>> = pin_row.get("ended_at");
+            let state = match ended_at {
+                None => ChannelImportPinState::Active,
+                Some(ts) => ChannelImportPinState::EndedAt(ts),
+            };
+            import_pins
+                .entry((cid, ch_id))
+                .and_modify(|cur| *cur = cur.merge(state))
+                .or_insert(state);
+        }
+
+        Ok((sampled_at, oldest_xact_start, import_pins))
     })
     .await?;
 
@@ -923,6 +975,7 @@ async fn sample_writer(
         token: row.get("token"),
         epoch: row.get("epoch"),
         committed_at,
+        import_pins,
     };
     timed(&mut timings.commit, tx.commit()).await?;
     Ok(sample)
@@ -1018,7 +1071,14 @@ async fn probe_untraced(
 ) -> Result<TokenEntry, ProbeError> {
     let sample = sample_writer(writer, timings).await?;
     let wall = fence_wall(sample.sampled_at, sample.oldest_xact_start);
-    match fence.record(sample.token, sample.epoch, sample.committed_at, wall) {
+    let import_pins = sample.import_pins;
+    match fence.record_with_import_pins(
+        sample.token,
+        sample.epoch,
+        sample.committed_at,
+        wall,
+        import_pins.clone(),
+    ) {
         RecordOutcome::Recorded => Ok(TokenEntry {
             token: sample.token,
             committed_at: sample.committed_at,
@@ -1045,7 +1105,7 @@ async fn probe_untraced(
             let epoch: Uuid = row.get("epoch");
             // A fresh epoch always clears and records; regression is
             // impossible against an empty ring.
-            fence.record(token, epoch, committed_at, wall);
+            fence.record_with_import_pins(token, epoch, committed_at, wall, import_pins);
             Ok(TokenEntry {
                 token,
                 committed_at,
@@ -1072,9 +1132,11 @@ pub const AURORA_IDENTITY_FN: &str = "aurora_db_instance_identifier";
 /// a wrong answer.
 #[datastore_span(
     name = "replica_fence_reader_supports_aurora_identity",
-    system = "postgresql"
+    system = "postgresql",
+    pool = "reader"
 )]
 pub async fn reader_supports_aurora_identity(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    // scope-lint: manual: calls an Aurora identity function, touches no table
     match sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {AURORA_IDENTITY_FN}()"
     )))
@@ -1099,6 +1161,7 @@ pub async fn observe_heartbeat(
     conn: &mut PgConnection,
     aurora: bool,
 ) -> Result<Option<HeartbeatObservation>, sqlx::Error> {
+    // scope-lint: manual: reads replica_heartbeat only, not a tenant table
     const ADDR_PID: &str = "COALESCE(host(inet_server_addr()) || ':' || \
          inet_server_port()::text, 'local') || ' pid=' || pg_backend_pid()::text";
     let sql = if aurora {
@@ -1392,6 +1455,65 @@ mod postgres_tests {
         );
     }
 
+    /// Channel-import pins scope writer routing to the importing channel (or
+    /// community when channel is unknown), unpin once a post-completion writer
+    /// heartbeat advances past `ended_at`, never penalize non-importing
+    /// channels on lagging replicas, and fail closed past
+    /// `MAX_IMPORT_RING_PROOF_AGE`.
+    #[test]
+    fn channel_import_pin_scopes_by_channel_and_unpins_after_writer_heartbeat() {
+        let fence = ReplicaFence::new();
+        let epoch = Uuid::new_v4();
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let other_community = CommunityId::from_uuid(Uuid::new_v4());
+        let importing_ch = Uuid::new_v4();
+        let quiet_ch = Uuid::new_v4();
+
+        let now = Utc::now();
+        let wall_before = fence_wall(now - chrono::Duration::seconds(30), None);
+        let wall_after = fence_wall(now + chrono::Duration::seconds(10), None);
+
+        let mut active_pins = HashMap::new();
+        active_pins.insert((community, importing_ch), ChannelImportPinState::Active);
+        fence.record_with_import_pins(
+            10,
+            epoch,
+            Instant::now() - Duration::from_secs(90),
+            wall_before,
+            active_pins,
+        );
+
+        // Lagging >60s proof STILL resolves on non-importing channels (no global 60s eviction).
+        let old_entry = fence
+            .resolve(10, epoch)
+            .proved()
+            .expect("90s proof still resolves");
+        assert!(fence.is_channel_import_pinned(community, Some(importing_ch), &old_entry));
+        assert!(fence.is_channel_import_pinned(community, None, &old_entry));
+        assert!(!fence.is_channel_import_pinned(community, Some(quiet_ch), &old_entry));
+        assert!(!fence.is_channel_import_pinned(other_community, None, &old_entry));
+
+        // Once the import ends at `now`, old_entry (sampled before `now`) stays pinned,
+        // while a new entry sampled past `now + FENCE_CLOCK_MARGIN_SECS` unpins immediately.
+        let mut ended_pins = HashMap::new();
+        ended_pins.insert(
+            (community, importing_ch),
+            ChannelImportPinState::EndedAt(now),
+        );
+        fence.record_with_import_pins(20, epoch, Instant::now(), wall_after, ended_pins);
+        let new_entry = fence.resolve(20, epoch).proved().expect("new entry");
+        assert!(fence.is_channel_import_pinned(community, Some(importing_ch), &old_entry));
+        assert!(!fence.is_channel_import_pinned(community, Some(importing_ch), &new_entry));
+
+        // Proof older than MAX_IMPORT_RING_PROOF_AGE fails closed for import pinning.
+        let ancient = TokenEntry {
+            token: 1,
+            committed_at: Instant::now() - (MAX_IMPORT_RING_PROOF_AGE + Duration::from_secs(1)),
+            fence_wall: wall_before,
+        };
+        assert!(fence.is_channel_import_pinned(other_community, Some(quiet_ch), &ancient));
+    }
+
     /// An epoch change clears the ring and starts a new one; a same-epoch
     /// token regression clears the ring and reports the fault.
     #[test]
@@ -1669,6 +1791,62 @@ mod postgres_tests {
 
         tx.rollback().await.expect("rollback");
         unpriv.close().await;
+    }
+
+    /// With the floor trigger retired, nothing bounds a prepared (2PC)
+    /// transaction's rows by `pg_prepared_xacts.prepared`, so the sample must
+    /// fail closed while one exists. On a server with the default
+    /// `max_prepared_transactions = 0` (CI, compose, chart) the test instead
+    /// pins that 2PC is unavailable, which is the supported-writer exclusion.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn cluster_global_sample_writer_fails_closed_on_prepared_transaction() {
+        let pool = PgPool::connect(&crate::test_support::database_url())
+            .await
+            .expect("connect");
+        let max_prepared: String = sqlx::query_scalar("SHOW max_prepared_transactions")
+            .fetch_one(&pool)
+            .await
+            .expect("show max_prepared_transactions");
+
+        let gid = format!("fence_probe_{}", uuid::Uuid::new_v4().simple());
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::query("BEGIN")
+            .execute(&mut *conn)
+            .await
+            .expect("begin");
+        sqlx::query("SELECT 1")
+            .execute(&mut *conn)
+            .await
+            .expect("touch tx");
+        let prepare = sqlx::query(sqlx::AssertSqlSafe(format!("PREPARE TRANSACTION '{gid}'")))
+            .execute(&mut *conn)
+            .await;
+
+        if max_prepared == "0" {
+            prepare.expect_err("PREPARE TRANSACTION must fail when 2PC is disabled");
+            sqlx::query("ROLLBACK")
+                .execute(&mut *conn)
+                .await
+                .expect("rollback");
+            return;
+        }
+
+        prepare.expect("prepare transaction");
+        drop(conn);
+        let result = sample_writer(&pool, &mut ProbeTimings::default()).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK PREPARED '{gid}'")))
+            .execute(&pool)
+            .await
+            .expect("rollback prepared");
+        let err = result.expect_err("a prepared transaction must fail the sample closed");
+        assert!(
+            matches!(err, ProbeError::PreparedTransactions { prepared } if prepared >= 1),
+            "expected PreparedTransactions, got {err:?}"
+        );
+        sample_writer(&pool, &mut ProbeTimings::default())
+            .await
+            .expect("sample succeeds once no transaction is prepared");
     }
 
     /// The Aurora PostgreSQL identity function name is exact — the

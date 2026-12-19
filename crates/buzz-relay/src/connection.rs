@@ -365,6 +365,26 @@ pub(crate) fn compute_session_deadline(
     }
 }
 
+fn build_nip_fi_gate(
+    state: &AppState,
+    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    cancel: &CancellationToken,
+) -> Arc<crate::nip_fi_gate::SessionAdmissionGate> {
+    let Some(deadline) = deadline else {
+        return crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone());
+    };
+    // Capture `Instant::now()` unconditionally so WebSocket cancels remain
+    // accepted even when Send Later is disabled for a community.
+    let adm_mono = Some(std::time::Instant::now());
+    let adm_storage = adm_mono.and_then(|mono| state.project_storage_admission_time(mono));
+    crate::nip_fi_gate::SessionAdmissionGate::new_with_admitted_times(
+        deadline,
+        adm_mono,
+        adm_storage,
+        cancel.clone(),
+    )
+}
+
 /// Acquires a connection semaphore permit, sends the NIP-42 AUTH challenge,
 /// then drives the send, heartbeat, and receive loops until the connection closes.
 #[allow(clippy::too_many_arguments)]
@@ -378,6 +398,7 @@ pub(crate) async fn handle_connection(
     nip_fi_shadow: Option<Arc<crate::nip_fi_shadow_session::ShadowSession>>,
     shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
     connection_time: chrono::DateTime<chrono::Utc>,
+    nip_fi_trace: Option<crate::conformance::nip_fi::AdmitTrace>,
 ) {
     // Held through bootstrap, the active handler and any refusal drain, so a
     // socket counts against `BUZZ_MAX_CONNECTIONS` for as long as it is open.
@@ -411,19 +432,18 @@ pub(crate) async fn handle_connection(
             state.config.nip_fi.max_connection_lifetime(),
         )
     });
-    let pre_gate = if let Some(deadline) = pre_session_deadline {
-        crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone())
-    } else {
-        crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
-    };
+    let pre_gate = build_nip_fi_gate(&state, pre_session_deadline, &cancel);
     let (pre_terminal_ctrl_tx, pre_terminal_ctrl_rx) = mpsc::channel::<WsMessage>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
-        control.attach_nip_fi_enforce(crate::nip_fi_shadow::EnforceSession::new(
-            "ws",
-            crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
-            assertion.asserted_key(),
-        ));
+        control.attach_nip_fi_enforce(
+            crate::nip_fi_shadow::EnforceSession::new(
+                "ws",
+                crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
+                assertion.asserted_key(),
+            )
+            .traced(nip_fi_trace),
+        );
     }
     control.attach_nip_fi_shadow(nip_fi_shadow);
     // Its first verified AUTH writes it; else the read loop's end does.
@@ -611,13 +631,8 @@ async fn handle_active_connection(
     // Fix 3: when pre_built, use the already-armed pre_nip_fi_gate (created
     // before bootstrap in `handle_connection`) so the deadline is enforced
     // across the full session lifecycle.
-    let nip_fi_gate = pre_nip_fi_gate.unwrap_or_else(|| {
-        if let Some(deadline) = session_deadline {
-            crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone())
-        } else {
-            crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone())
-        }
-    });
+    let nip_fi_gate =
+        pre_nip_fi_gate.unwrap_or_else(|| build_nip_fi_gate(&state, session_deadline, &cancel));
 
     let conn = Arc::new(ConnectionState {
         refusal_budget: Arc::clone(&close.refusals),
@@ -1409,11 +1424,25 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         }
     };
 
-    match &msg {
-        ClientMessage::Req { .. } => crate::metrics::record_ws_read("req"),
-        ClientMessage::Count { .. } => crate::metrics::record_ws_read("count"),
-        ClientMessage::ArtifactSync { .. } => crate::metrics::record_ws_read("sync"),
-        _ => {}
+    use crate::metrics::ReadShape;
+    let read = match &msg {
+        ClientMessage::Req { filters, .. } => Some(("req", Some(ReadShape::of_filters(filters)))),
+        ClientMessage::Count { filters, .. } => {
+            Some(("count", Some(ReadShape::of_filters(filters))))
+        }
+        // An invalid sync is answered with CLOSED and is not counted as a
+        // read, like a REQ whose filters fail to parse.
+        ClientMessage::ArtifactSync { filter, .. } => {
+            Some(("sync", filter.as_ref().ok().map(ReadShape::of_sync)))
+        }
+        _ => None,
+    };
+    if let Some((kind, shape)) = read {
+        crate::metrics::record_ws_read(kind);
+        if let Some(shape) = shape {
+            let actor = crate::metrics::actor_type(state.conn_manager.admitted_agent(conn.conn_id));
+            crate::metrics::record_read("ws", actor, shape);
+        }
     }
 
     if let Err(reason) = enforce_ws_admission(&msg, &conn, &state).await {
@@ -2332,6 +2361,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     chrono::Utc::now(),
+                    None,
                 )
                 .await
             }
@@ -2365,6 +2395,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     chrono::Utc::now(),
+                    None,
                 )
                 .await
             }
@@ -3173,6 +3204,105 @@ pub(crate) mod tests {
                 "{scrape}"
             );
         }
+    }
+
+    /// Each WebSocket read counts in `buzz_reads_total` by the socket's
+    /// admission (`agent` with an admitted owner, `human` without one,
+    /// `unknown` before AUTH) and by its filter shape, `#p` first. A NIP-AR
+    /// sync is shaped by its predicates like any other filter; an invalid
+    /// sync is not counted.
+    /// Mutations: drop the `admitted` check or the owner check in
+    /// `admitted_agent`, drop the `record_read` call, or shape every sync as
+    /// `channel` → RED.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_reads_are_counted_by_actor_and_shape() {
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let state = crate::state::tests::test_state().await;
+        let permits = state.handler_semaphore.available_permits();
+        let _held = Arc::clone(&state.handler_semaphore)
+            .acquire_many_owned(permits as u32)
+            .await
+            .expect("hold every handler permit");
+        let register = |conn: &ConnectionState| {
+            state.conn_manager.register(
+                conn.conn_id,
+                conn.send_tx.clone(),
+                conn.ctrl_tx.clone(),
+                conn.terminal_ctrl_tx.clone(),
+                None,
+                conn.cancel.clone(),
+                conn.tenant.community(),
+                Arc::clone(&conn.backpressure_count),
+                Arc::clone(&conn.subscriptions),
+                conn.grace_limit,
+                conn.community_control.clone(),
+            );
+        };
+
+        // Registered but never admitted, as during AUTH.
+        let (pending, _pending_rx) = test_conn_with_auth(pending_state());
+        register(&pending);
+        let (human, _human_rx) = test_conn_with_auth(authenticated_state());
+        register(&human);
+        state.conn_manager.mark_admitted(human.conn_id);
+        let (agent, _agent_rx) = test_conn_with_auth(authenticated_state());
+        register(&agent);
+        state
+            .conn_manager
+            .set_admitted_owner(agent.conn_id, Keys::generate().public_key().to_bytes());
+        state.conn_manager.mark_admitted(agent.conn_id);
+
+        let channel = uuid::Uuid::new_v4().to_string();
+        let mention = serde_json::json!(["REQ", "m", {"kinds": [9], "#h": [channel]}, {"kinds": [9], "#p": ["abababababababababababababababababababababababababababababababab"]}]);
+        let frames = [
+            (&pending, serde_json::json!(["REQ", "r", {"kinds": [1]}]), 1),
+            (
+                &human,
+                serde_json::json!(["REQ", "d", {"kinds": [39000], "#d": [channel]}]),
+                2,
+            ),
+            (&agent, mention, 3),
+            (
+                &agent,
+                serde_json::json!(["COUNT", "c", {"kinds": [7], "#e": ["abababababababababababababababababababababababababababababababab"]}]),
+                1,
+            ),
+            (
+                &agent,
+                serde_json::json!(["REQ", "s", {"artifact": "current", "#h": [channel], "#d": [channel]}]),
+                1,
+            ),
+            (
+                &agent,
+                serde_json::json!(["REQ", "x", {"artifact": "current", "#d": [channel]}]),
+                1,
+            ),
+        ];
+        for (conn, frame, n) in frames {
+            for _ in 0..n {
+                handle_text_message(frame.to_string(), Arc::clone(conn), Arc::clone(&state)).await;
+            }
+        }
+
+        let scrape = handle.render();
+        let mut counted: Vec<&str> = scrape
+            .lines()
+            .filter(|line| {
+                line.starts_with(r#"buzz_reads_total{transport="ws""#) && !line.ends_with(" 0")
+            })
+            .collect();
+        counted.sort_unstable();
+        assert_eq!(
+            counted,
+            [
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="dtag"} 1"#,
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="etag_atag"} 1"#,
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="mentions"} 3"#,
+                r#"buzz_reads_total{transport="ws",actor_type="human",shape="dtag"} 2"#,
+                r#"buzz_reads_total{transport="ws",actor_type="unknown",shape="other"} 1"#,
+            ]
+        );
     }
 
     #[derive(Debug, Default)]
@@ -5235,6 +5365,7 @@ pub(crate) mod tests {
                                     None,
                                     None,
                                     conn_time,
+                                    None,
                                 )
                                 .await
                             })
@@ -5767,8 +5898,10 @@ pub(crate) mod terminal_close_delivery_tests {
                     ws.on_upgrade(move |socket| async move {
                         let addr = "127.0.0.1:1234".parse().expect("client address");
                         let now = chrono::Utc::now();
-                        handle_connection(socket, state, addr, None, tenant, None, None, line, now)
-                            .await;
+                        handle_connection(
+                            socket, state, addr, None, tenant, None, None, line, now, None,
+                        )
+                        .await;
                         notify.notify_one();
                     })
                 }),
@@ -5992,6 +6125,7 @@ pub(crate) mod terminal_close_delivery_tests {
                             None,
                             None,
                             chrono::Utc::now(),
+                            None,
                         )
                     })
                 }
@@ -6156,7 +6290,7 @@ pub(crate) mod terminal_close_delivery_tests {
                             let addr = "127.0.0.1:1234".parse().expect("client address");
                             let now = chrono::Utc::now();
                             handle_connection(
-                                socket, state, addr, None, tenant, None, None, line, now,
+                                socket, state, addr, None, tenant, None, None, line, now, None,
                             )
                             .await;
                             notify.notify_one();

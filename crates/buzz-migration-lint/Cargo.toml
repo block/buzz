@@ -1,0 +1,9 @@
+[package]
+name = "buzz-migration-lint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static lint for the docs/database.md migration and schema rules"
+publish = false
