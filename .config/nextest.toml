@@ -42,6 +42,13 @@ test-group = "postgres-cluster-global"
 # activity; claim every worker so they run alone.
 threads-required = "num-test-threads"
 
+[[profile.postgres-ci.overrides]]
+filter = "binary(=boot_lifecycle) & test(/^nip_fi_/)"
+# Each NIP-FI boot test starts two or three relays with full connection pools
+# and shares one Redis and fixture host, so overlapping runs exhaust
+# PostgreSQL's connections and can revoke each other's sockets; run them alone.
+threads-required = "num-test-threads"
+
 [[profile.postgres-ci.scripts]]
 # Script filters are separate from default-filter: they attach the setup and
 # isolation wrapper to the same automatically discovered test set.
