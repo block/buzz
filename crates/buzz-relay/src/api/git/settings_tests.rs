@@ -4055,18 +4055,19 @@ mod external_infra {
             .execute(&f.pool)
             .await
             .unwrap();
-        for (level, expires_in) in [("manage", 2), ("push", 500)] {
+        let (issuer, grantee) = (f.owner.public_key(), agent.public_key());
+        let give = |level: &'static str, expires_in: i64| {
             super::super::super::authority::test_grants::give(
                 &f.pool,
                 f.tenant.community(),
-                f.owner.public_key().as_bytes(),
-                agent.public_key().as_bytes(),
+                issuer.as_bytes(),
+                grantee.as_bytes(),
                 Some(&repo),
                 level,
                 Some(expires_in),
             )
-            .await;
-        }
+        };
+        give("push", 500).await;
         for (needs, verdict, credited) in [
             (MemberRole::Admin, Verdict::Superseded, None),
             (MemberRole::Member, Verdict::Landed, Some("member")),
@@ -4078,6 +4079,11 @@ mod external_infra {
             )
             .await
             .unwrap();
+            // Recorded just before the land judges it, so it is live then
+            // however long the steps before took.
+            if needs == MemberRole::Admin {
+                give("manage", 2).await;
+            }
             let landed = super::super::super::land::land(
                 &f.state,
                 serving.lease(),
@@ -4111,8 +4117,18 @@ mod external_infra {
                         }
                         role => assert_eq!(left, None, "{role:?}"),
                     }
-                    if permitted {
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    // Hold the admin land until the database's clock passes
+                    // the manage grant's deadline, which the swap checks.
+                    if permitted && authority.role == Some(MemberRole::Admin) {
+                        let until = authority.valid_until.expect("the manage grant's deadline");
+                        while !sqlx::query_scalar::<_, bool>("SELECT clock_timestamp() >= $1")
+                            .bind(until)
+                            .fetch_one(&f.pool)
+                            .await
+                            .unwrap()
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
                     }
                     Ok(super::super::super::gate::Decision {
                         verdict: if permitted {
