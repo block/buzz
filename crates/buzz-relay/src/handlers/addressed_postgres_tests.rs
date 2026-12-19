@@ -1608,11 +1608,12 @@ async fn a_reader_in_forty_groups_reads_the_mentions_of_all_of_them() {
     let query = |filter: Value| {
         let (f, bob) = (&f, &bob);
         async move {
-            let page = crate::api::bridge::reader_mentions::query(
+            let body = serde_json::to_vec(&[filter]).expect("body");
+            let page = crate::api::bridge::query_as_member_for_test(
                 &f.state,
                 &f.tenant,
-                &bob.public_key(),
-                &[filter],
+                &body,
+                bob.public_key(),
             )
             .await
             .expect("query");
@@ -2100,4 +2101,188 @@ async fn a_newer_direct_mention_that_fails_a_tag_does_not_hide_an_older_group_on
 #[ignore = "requires Postgres and Redis"]
 async fn the_marker_alone_keeps_its_generic_tags_for_the_post_filter() {
     short_page_case(Newer::DirectOnly).await;
+}
+
+/// The statements of the pair that the writer served under the strong-read
+/// cap: the `bridge_query` route decisions recorded while `read` runs.
+async fn strong_statements<F, T>(read: F) -> (T, u64)
+where
+    F: std::future::Future<Output = T>,
+{
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let out = {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        read.await
+    };
+    let strong = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(key, _, _, value)| {
+            let labels = key
+                .key()
+                .labels()
+                .map(|label| (label.key(), label.value()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let counted = key.key().name() == "buzz_db_route_decision"
+                && labels.get("path") == Some(&"bridge_query")
+                && labels.get("decision") == Some(&"writer")
+                && labels.get("reason") == Some(&"strong");
+            match value {
+                metrics_util::debugging::DebugValue::Counter(n) if counted => Some(n),
+                _ => None,
+            }
+        })
+        .sum();
+    (out, strong)
+}
+
+/// `POST /query` for the pair, as `who`, with the `consistency` of the filter.
+async fn pair_query(
+    f: &Fixture,
+    who: &Keys,
+    consistency: Option<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut filter = groups_mentions(who);
+    if let Some(consistency) = consistency {
+        filter["consistency"] = consistency;
+    }
+    let body = serde_json::to_vec(&[filter]).expect("body");
+    crate::api::bridge::query_as_member_for_test(&f.state, &f.tenant, &body, who.public_key()).await
+}
+
+/// `consistency: "strong"` pins the whole pair to the writer, as it pins any
+/// other `/query` filter: the `p` side and every chunk of the group side
+/// (40 groups are two chunks) each read from the writer under the strong-read
+/// cap, one permit per statement; absent, none does. The rows are the same.
+/// Mutation: read the `p` side routed, or the group side routed, or ignore
+/// the field in the pair dispatcher → the count of strong statements is
+/// wrong → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn consistency_strong_pins_both_sides_of_the_pair_to_the_writer() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let mut expected = Vec::new();
+    for _ in 0..40 {
+        let team = new_group(&f, &alice, &[&bob]).await;
+        expected.push(group_mention(&f, &alice, channel, &[team]).await);
+    }
+    expected.push(
+        publish(
+            &f,
+            &alice,
+            9,
+            "direct",
+            &[
+                &["h", &channel.to_string()],
+                &["p", &bob.public_key().to_hex()],
+            ],
+        )
+        .await,
+    );
+    let listed = |page: Json<Value>| {
+        id_set(
+            page.0
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|e| e["id"].as_str().expect("id").to_owned())
+                .collect(),
+        )
+    };
+
+    // The `p` side and two group chunks.
+    let (page, strong) = strong_statements(pair_query(&f, &bob, Some(json!("strong")))).await;
+    assert_eq!(listed(page.expect("strong read")), id_set(expected.clone()));
+    assert_eq!(strong, 3, "every statement of the pair reads the writer");
+
+    let (page, strong) = strong_statements(pair_query(&f, &bob, None)).await;
+    assert_eq!(listed(page.expect("routed read")), id_set(expected));
+    assert_eq!(strong, 0, "absent, no statement takes a strong permit");
+
+    // A reader in no group reads only the `p` side.
+    let carol = Keys::generate();
+    let (page, strong) = strong_statements(pair_query(&f, &carol, Some(json!("strong")))).await;
+    assert!(page
+        .expect("strong read")
+        .0
+        .as_array()
+        .expect("array")
+        .is_empty());
+    assert_eq!(strong, 1, "the p side alone reads the writer");
+}
+
+/// A strong pair read the writer cannot serve is shed as a plain strong read
+/// is: 503 `database unavailable`, retryable; a routed pair read under the
+/// same full cap still serves.
+/// Mutation: take no permit on either side (read routed) → the strong read
+/// is served → RED; map the error to a 500 → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_pair_read_is_shed_when_the_strong_read_cap_is_full() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let wanted = group_mention(&f, &alice, channel, &[team]).await;
+
+    let gate = f.state.db.strong_read_gate().clone();
+    let mut held = Vec::new();
+    while let Some(permit) = gate.admit(Duration::ZERO).await {
+        held.push(permit);
+    }
+    assert!(!held.is_empty(), "the gate had permits to take");
+
+    let started = std::time::Instant::now();
+    let (status, Json(body)) = pair_query(&f, &bob, Some(json!("strong")))
+        .await
+        .expect_err("a full cap sheds the strong read");
+    assert!(started.elapsed() < Duration::from_secs(5), "shed fast");
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(crate::api::DATABASE_UNAVAILABLE)
+        ),
+        "{body}"
+    );
+
+    let Json(page) = pair_query(&f, &bob, None)
+        .await
+        .expect("a routed read needs no permit");
+    assert_eq!(page.as_array().expect("array").len(), 1, "{page}");
+    assert_eq!(page[0]["id"], json!(wanted));
+
+    drop(held);
+    let _ = pair_query(&f, &bob, Some(json!("strong")))
+        .await
+        .expect("released permits admit the strong read");
+}
+
+/// A `consistency` other than `"strong"` is a client error for the pair, as
+/// on every other `/query` filter, before any read.
+/// Mutation: ignore the field in the pair dispatcher → served, not 400 → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_unknown_consistency_on_the_pair_is_a_bad_request() {
+    let f = relay_with_groups(true).await;
+    let bob = Keys::generate();
+    for bad in [json!("eventual"), json!(true), json!(["strong"])] {
+        let (status, Json(body)) = pair_query(&f, &bob, Some(bad.clone()))
+            .await
+            .expect_err("rejected");
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                Some("consistency must be \"strong\" when present")
+            ),
+            "{bad}: {body}"
+        );
+    }
 }
