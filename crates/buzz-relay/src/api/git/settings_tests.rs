@@ -4097,57 +4097,58 @@ mod external_infra {
             )
             .await
             .unwrap();
-            super::super::super::land::swap_hooks::lapse(
-                f.tenant.community(),
-                needs == MemberRole::Admin,
-            );
-            let landed = super::super::super::land::land(
-                &f.state,
-                serving.lease(),
-                super::super::super::land::Change {
-                    kind: "push",
-                    repo: &repo,
-                    actor: agent.public_key().as_bytes(),
-                    seen: before.as_deref(),
-                    new: before.as_deref().unwrap(),
-                    updates: &[],
-                    brought: Some(&[]),
-                    issuer_until: None,
-                    virtual_grant: None,
-                    notice: None,
-                },
-                async |_tx, authority| {
-                    let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
-                    // Each route carries the latest expiry among the grants
-                    // that reach it: the manage grant's for admin, the push
-                    // grant's for member and guest, and none for the agent's
-                    // own (absent) role.
-                    let until = authority.valid_until;
-                    match authority.role {
-                        Some(MemberRole::Admin) => {
-                            assert_eq!(until, Some(manage_until), "admin")
-                        }
-                        Some(MemberRole::Member | MemberRole::Guest) => {
-                            assert_eq!(until, Some(push_until), "member")
-                        }
-                        role => assert_eq!(until, None, "{role:?}"),
-                    }
-                    Ok(super::super::super::gate::Decision {
-                        verdict: if permitted {
-                            Ok(())
-                        } else {
-                            Err(vec![buzz_core::git_perms::Denial {
-                                ref_name: "HEAD".into(),
-                                reason: "role required".into(),
-                            }])
+            // The manage grant lapses between the decision and the swap.
+            let landed = super::super::super::land::swap_hooks::LAPSED
+                .scope(
+                    manage_until,
+                    super::super::super::land::land(
+                        &f.state,
+                        serving.lease(),
+                        super::super::super::land::Change {
+                            kind: "push",
+                            repo: &repo,
+                            actor: agent.public_key().as_bytes(),
+                            seen: before.as_deref(),
+                            new: before.as_deref().unwrap(),
+                            updates: &[],
+                            brought: Some(&[]),
+                            issuer_until: None,
+                            virtual_grant: None,
+                            notice: None,
                         },
-                        counted: Default::default(),
-                        heads: None,
-                    })
-                },
-            )
-            .await
-            .unwrap();
+                        async |_tx, authority| {
+                            let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
+                            // Each route carries the latest expiry among the grants
+                            // that reach it: the manage grant's for admin, the push
+                            // grant's for member and guest, and none for the agent's
+                            // own (absent) role.
+                            let until = authority.valid_until;
+                            match authority.role {
+                                Some(MemberRole::Admin) => {
+                                    assert_eq!(until, Some(manage_until), "admin")
+                                }
+                                Some(MemberRole::Member | MemberRole::Guest) => {
+                                    assert_eq!(until, Some(push_until), "member")
+                                }
+                                role => assert_eq!(until, None, "{role:?}"),
+                            }
+                            Ok(super::super::super::gate::Decision {
+                                verdict: if permitted {
+                                    Ok(())
+                                } else {
+                                    Err(vec![buzz_core::git_perms::Denial {
+                                        ref_name: "HEAD".into(),
+                                        reason: "role required".into(),
+                                    }])
+                                },
+                                counted: Default::default(),
+                                heads: None,
+                            })
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
             assert_eq!(landed, verdict, "needs {needs:?}");
             if let Some(credited) = credited {
                 let role: Option<String> = sqlx::query_scalar(
@@ -4163,7 +4164,6 @@ mod external_infra {
             }
             serving.finish().await.unwrap();
         }
-        super::super::super::land::swap_hooks::lapse(f.tenant.community(), false);
         assert_eq!(
             f.state
                 .db

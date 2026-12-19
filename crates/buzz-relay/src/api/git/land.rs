@@ -210,7 +210,7 @@ pub(super) async fn land(
                 crate::nip_fi_test_hooks::before_git_swap(tx.community()).await;
                 let grant_until = authority.valid_until;
                 #[cfg(test)]
-                let grant_until = swap_hooks::grant_until(tx.community(), grant_until);
+                let grant_until = swap_hooks::grant_until(grant_until);
                 let swapped = git_land::swap(
                     &mut tx,
                     change.repo,
@@ -355,35 +355,21 @@ async fn commit_notice(
     Ok(stored)
 }
 
+/// Test-only: inside a future scoped with `LAPSED`, a swap deadline equal to
+/// the carried one has already passed, as if that grant lapsed after the
+/// decision. Other deadlines are untouched.
 #[cfg(test)]
 pub(crate) mod swap_hooks {
-    use buzz_core::CommunityId;
-    use std::collections::HashSet;
-    use std::sync::{LazyLock, Mutex};
+    use chrono::{DateTime, Utc};
 
-    static LAPSED: LazyLock<Mutex<HashSet<CommunityId>>> = LazyLock::new(Default::default);
-
-    /// While `on`, every grant deadline `community`'s swap checks has
-    /// already passed, as if the grant lapsed after the decision.
-    pub(crate) fn lapse(community: CommunityId, on: bool) {
-        let mut lapsed = LAPSED.lock().unwrap();
-        if on {
-            lapsed.insert(community);
-        } else {
-            lapsed.remove(&community);
-        }
+    tokio::task_local! {
+        pub(crate) static LAPSED: DateTime<Utc>;
     }
 
-    pub(crate) fn grant_until(
-        community: CommunityId,
-        until: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Option<chrono::DateTime<chrono::Utc>> {
-        until.map(|until| {
-            if LAPSED.lock().unwrap().contains(&community) {
-                chrono::DateTime::UNIX_EPOCH
-            } else {
-                until
-            }
+    pub(crate) fn grant_until(until: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        until.map(|until| match LAPSED.try_with(|lapsed| *lapsed == until) {
+            Ok(true) => DateTime::UNIX_EPOCH,
+            _ => until,
         })
     }
 }
