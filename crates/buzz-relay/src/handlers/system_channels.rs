@@ -960,6 +960,7 @@ mod tests {
                     (member_system, "system".to_owned()),
                     (listed_system, "system".to_owned()),
                 ],
+                ..Default::default()
             },
         );
         state.open_channels_cache.insert(

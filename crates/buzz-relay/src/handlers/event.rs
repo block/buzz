@@ -466,7 +466,14 @@ async fn gate_addressed_recipients(
             continue;
         }
         match member_groups.get(pubkey) {
-            Some(Some(mine)) if found.groups.iter().any(|group| mine.contains(group)) => {
+            // Only a group the reader was in when the relay received the event
+            // counts: joining never brings in a group's earlier mentions.
+            Some(Some(mine))
+                if found.groups.iter().any(|group| {
+                    mine.get(group)
+                        .is_some_and(|start| *start <= stored_event.received_at)
+                }) =>
+            {
                 passed.push(found)
             }
             // Not in any group the event names: no mention for this reader.
@@ -489,7 +496,10 @@ async fn reader_group_sets(
     community_id: CommunityId,
     readers: &[Option<Vec<u8>>],
     matches: &[FanoutMatch],
-) -> std::collections::HashMap<Vec<u8>, Option<std::collections::HashSet<uuid::Uuid>>> {
+) -> std::collections::HashMap<
+    Vec<u8>,
+    Option<std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>>>,
+> {
     use futures_util::StreamExt as _;
     let mut by_reader: std::collections::HashMap<Vec<u8>, Vec<uuid::Uuid>> =
         std::collections::HashMap::new();

@@ -144,7 +144,12 @@ The filter is the one above, with these differences:
 
 The relay delivers, from channels the reader may read, the events of the `#p`
 side that `p`-tag the reader and the events of the group side that `g`-tag a
-group the reader is a member of now. A group counts whether or not it is
+group the reader is a member of. A group mention counts for a reader only if
+the relay received it during the reader's current membership of the group,
+which begins at their most recent join. Joining a group never brings in its
+earlier mentions, and leaving and rejoining moves the start to the rejoin: what
+the relay received while the reader was not a member never counts. A mention
+that `p`-tags the reader is not affected. A group counts whether or not it is
 mentionable now, so mentions already received stay when `mentionable` is
 turned off. Nothing is written per member when a message is sent. History can
 include events stored before a group became mentionable, or while group
@@ -165,7 +170,8 @@ more than 1024 groups is refused with `"restricted: ..."` rather than read in
 part.
 
 Live delivery gives an event of the group side that names a group to the
-reader only while the reader is a member of one of the event's groups. The
+reader only if it counts for the reader through one of the event's groups, as
+above. The
 relay may read membership with a short delay, so delivery may continue briefly
 after the reader leaves a group, and a group joined while subscribed may take
 a moment to start delivering, which a client's periodic read of history
@@ -173,7 +179,8 @@ a moment to start delivering, which a client's periodic read of history
 when a group is left.
 
 History reads membership the same way, so leaving a group takes its earlier
-group mentions out of history too (after the same short delay), while the
+group mentions out of history too (after the same short delay), and joining
+one adds none from before the join, while the
 mentions that `p`-tag the reader stay. A client that keeps what it has already
 received, and reads history only to catch up, does not lose them.
 

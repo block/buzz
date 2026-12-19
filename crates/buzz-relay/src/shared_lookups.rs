@@ -77,6 +77,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         global_only,
         authors,
         exclude_author,
+        group_starts,
         ids,
         e_tags,
         a_tags,
@@ -103,6 +104,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || p_tag_hex.is_some()
         || before_id.is_some()
         || exclude_author.is_some()
+        || group_starts.is_some()
         || p_tag_literal.is_some()
         || ids.is_some()
         || e_tags.is_some()
