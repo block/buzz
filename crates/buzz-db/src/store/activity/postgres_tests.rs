@@ -3903,8 +3903,8 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
 /// Mutations: drop `counted` from the totals → RED (the hidden DM and the
 /// archived channel's channel, thread and mention unread are counted); drop
 /// the hide or archive stamps from `since` → RED (their row is missing); drop
-/// the `channel_heads` stamp in `unhide_dm_for_recipients` → RED (the
-/// resurfacing reply is not reported and no totals come back).
+/// the `unhidden_at` stamp in `unhide_dm_for_recipients` or in `unhide_dm`, or
+/// its check in `since` → RED (the DM coming back is not reported).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
@@ -4046,4 +4046,33 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     );
     let totals = resurfaced.totals.expect("fresh totals");
     assert_eq!((totals.dm, totals.channel), (1, 1));
+
+    // Hidden again, then re-opened without a message: reported too.
+    let me = f.me.public_key().to_bytes();
+    f.db.hide_dm(crate::Scope::Channel(f.community, dm), &me)
+        .await
+        .expect("hide dm");
+    f.age().await;
+    sqlx::query(
+        "UPDATE channel_members SET hidden_at = hidden_at - interval '1 hour', \
+             unhidden_at = unhidden_at - interval '1 hour' \
+         WHERE community_id = $1 AND hidden_at IS NOT NULL",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("age hide");
+    let marker = f.list().await.marker.expect("marker");
+    assert!(f.read(&since(marker)).await.totals.is_none(), "quiet again");
+    f.db.unhide_dm(crate::Scope::Channel(f.community, dm), &me)
+        .await
+        .expect("re-open dm");
+    let reopened = f.read(&since(marker)).await;
+    let ids: Vec<&str> = reopened.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [dm.to_string().as_str()],
+        "the re-opened DM is reported"
+    );
+    assert_eq!(reopened.totals.expect("fresh totals").dm, 1);
 }
