@@ -2369,7 +2369,7 @@ async fn assert_preview_test_database(pool: &sqlx::PgPool) {
 #[ignore = "requires Postgres and Redis"]
 async fn eligible_pushes_release_the_writer_when_first_owner_link_is_blocked() {
     for statement_timeout in ["0", "250ms"] {
-        check_first_owner_lock(statement_timeout).await;
+        check_first_owner_lock(statement_timeout, None).await;
     }
 }
 
@@ -2390,7 +2390,20 @@ async fn preview_writer(pool: &sqlx::PgPool, statement_timeout: &'static str) ->
         .unwrap()
 }
 
-async fn check_first_owner_lock(statement_timeout: &'static str) {
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_invite_revocation_after_owner_update() {
+    check_first_owner_lock("0", Some("LOCK TABLE relay_invites IN SHARE MODE")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_search_enqueue_after_owner_update() {
+    check_first_owner_lock("0", Some("LOCK TABLE search_outbox IN SHARE MODE")).await;
+}
+
+async fn check_first_owner_lock(statement_timeout: &'static str, second: Option<&'static str>) {
+    use tokio::time::{sleep, timeout, Duration};
     let mut room = Accessory::new().await;
     let pool = room.state.db.pool().clone();
     assert_preview_test_database(&pool).await;
@@ -2439,24 +2452,68 @@ async fn check_first_owner_lock(statement_timeout: &'static str) {
     };
 
     let mut lock = pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2 FOR UPDATE")
-        .bind(room.community.as_uuid())
-        .bind(agent.public_key().to_bytes().as_slice())
-        .fetch_one(&mut *lock)
-        .await
-        .unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(4), lookup())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+    if let Some(sql) = second {
+        room.state.db.enable_search_outbox().await.unwrap();
+        sqlx::query(sql).execute(&mut *lock).await.unwrap();
+        let mut first = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE users IN SHARE MODE")
+            .execute(&mut *first)
+            .await
+            .unwrap();
+        let pending = tokio::spawn(lookup());
+        sleep(Duration::from_millis(1250)).await;
+        assert!(!pending.is_finished());
+        first.rollback().await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        // Confirm the second write is blocked by this transaction.
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap(),
+            "{sql}"
+        );
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('invite-admission:' || $1::text, 0))"
+        ).bind(room.community.as_uuid()).fetch_one(&mut *lock).await.unwrap());
+        let response = timeout(Duration::from_millis(1200), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    } else {
+        sqlx::query("SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2 FOR UPDATE")
+            .bind(room.community.as_uuid())
+            .bind(agent.public_key().to_bytes().as_slice())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+        let response = timeout(Duration::from_secs(4), lookup())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let reused = timeout(
+        Duration::from_millis(750),
         sqlx::query("SELECT 1").execute(&writer),
     )
+    .await;
+    let released = sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('invite-admission:' || $1::text, 0))",
+    )
+    .bind(room.community.as_uuid())
+    .fetch_one(&mut *lock)
     .await
-    .expect("writer still busy after timeout linking the agent owner")
     .unwrap();
+    assert!(
+        matches!(reused, Ok(Ok(_))) && released,
+        "writer {reused:?}, admission released {released}"
+    );
     lock.rollback().await.unwrap();
     let stored_owner = || async {
         sqlx::query_scalar::<_, Option<Vec<u8>>>(
@@ -2475,4 +2532,106 @@ async fn check_first_owner_lock(statement_timeout: &'static str) {
         Some(owner.as_bytes().as_slice())
     );
     writer.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_lifecycle_read_after_advisory_wait() {
+    use tokio::time::{sleep, timeout, Duration, Instant};
+    let room = Accessory::new().await;
+    let pool = room.state.db.pool();
+    assert_preview_test_database(pool).await;
+    let writer = preview_writer(pool, "0").await;
+    let db = buzz_db::Db::from_pool(writer.clone());
+    let community = room.community;
+    let key = buzz_db::deletion::community_deletion_lock_key(community);
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&key)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let mut second = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE communities IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *second)
+        .await
+        .unwrap();
+    let pending = tokio::spawn(async move {
+        buzz_db::with_request_deadline(
+            Instant::now() + Duration::from_secs(2),
+            db.ensure_user_for_authorization(
+                Scope::Home(community),
+                Keys::generate().public_key().as_bytes(),
+            ),
+        )
+        .await
+    });
+    sleep(Duration::from_millis(1250)).await;
+    assert!(!pending.is_finished());
+    first.rollback().await.unwrap();
+    assert!(!matches!(pending.await.unwrap(), Ok(Ok(_))));
+    timeout(
+        Duration::from_millis(750),
+        sqlx::query("SELECT 1").execute(&writer),
+    )
+    .await
+    .expect("lifecycle read held writer")
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))"
+    )
+    .bind(key)
+    .fetch_one(&mut *second)
+    .await
+    .unwrap());
+    second.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_cold_issuer_lookup() {
+    use crate::nip_fi_resolver::{DatabaseResolver, ResolverBounds};
+    use tokio::time::{timeout, Duration, Instant};
+    let room = Accessory::new().await;
+    let pool = room.state.db.pool();
+    assert_preview_test_database(pool).await;
+    let writer = preview_writer(pool, "0").await;
+    let db = buzz_db::Db::from_pool(writer.clone());
+    const ISS: &str = "https://app.builderlab.xyz/api/goose";
+    let host = "preview.communities.buzz.xyz";
+    let policy = buzz_auth::ProvisionBindingPolicy::parse(
+        &json!({"host_suffix":"communities.buzz.xyz","authorized_issuers":[ISS]}).to_string(),
+        &json!([{"issuer":ISS,"command_audiences":["https://communities.buzz.xyz"],"token_class":"nip-fi+jwt"}]).to_string()
+    ).unwrap();
+    db.ensure_configured_community_with_nip_fi_issuers(Scope::Fleet, host, &[ISS.to_owned()])
+        .await
+        .unwrap();
+    let resolver = Arc::new(DatabaseResolver::new(
+        Arc::new(db),
+        policy,
+        vec![ISS.to_owned()],
+        ResolverBounds::default(),
+    ));
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE community_nip_fi_issuers IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    assert!(
+        buzz_db::with_request_deadline(start + Duration::from_secs(2), resolver.resolve(host))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    timeout(
+        Duration::from_millis(750),
+        sqlx::query("SELECT 1").execute(&writer),
+    )
+    .await
+    .expect("issuer lookup held writer")
+    .unwrap();
+    lock.rollback().await.unwrap();
+    assert!(resolver.resolve(host).await.is_ok());
 }

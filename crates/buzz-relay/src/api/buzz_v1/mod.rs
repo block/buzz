@@ -32,15 +32,10 @@ pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 /// The installation-scoped push preview lookup.
 pub const PUSH_ELIGIBLE_EXTENSION: &str = "buzz-v1-push-eligible";
 
-/// Start the budget outside the NIP-FI guard, before the first policy read.
-pub(crate) async fn preview_with_deadline(
-    request: impl std::future::Future<Output = axum::response::Response>,
-) -> axum::response::Response {
+/// Application timeout for a preview outside protected NIP-FI admission.
+pub(crate) fn preview_unavailable() -> axum::response::Response {
     use axum::response::IntoResponse;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    buzz_db::with_request_deadline(deadline, request)
-        .await
-        .unwrap_or_else(|_| auth::Error::unavailable().into_response())
+    auth::Error::unavailable().into_response()
 }
 
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.

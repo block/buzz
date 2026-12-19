@@ -1882,6 +1882,11 @@ impl Db {
                     return Err("reader_validation_error");
                 }
             };
+            // Dropping the proof future alone leaves a blocked heartbeat
+            // running on the reader. Bound it before the first table read.
+            request_deadline::limit(&mut tx)
+                .await
+                .map_err(|_| "reader_validation_error")?;
             let obs = match replica_fence::observe_heartbeat(&mut tx, aurora).await {
                 Ok(Some(observation)) => observation,
                 Ok(None) => return Err("reader_validation_error"),

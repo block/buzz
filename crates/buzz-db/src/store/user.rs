@@ -435,6 +435,8 @@ pub(super) async fn write_agent_owner_in_transaction(
     if updated == 0 {
         return Ok(false);
     }
+    // PostgreSQL restarts statement_timeout for every statement.
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
     crate::relay_invite::revoke_restricted_agent_invites(
         tx.conn(),
         community,

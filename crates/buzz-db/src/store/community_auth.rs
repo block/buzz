@@ -255,6 +255,7 @@ impl Db {
                 "community policy transition".into(),
             ));
         }
+        crate::runtime::request_deadline::limit(&mut tx).await?;
         let policy = sqlx::query_as(super::community::SERVING_HOST_QUERY)
             .bind(&host)
             .fetch_optional(&mut *tx)

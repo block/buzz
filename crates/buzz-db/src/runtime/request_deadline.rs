@@ -21,13 +21,19 @@ pub async fn with_request_deadline<F: std::future::Future>(
     tokio::time::timeout_at(deadline, DEADLINE.scope(deadline, request)).await
 }
 
+/// Capture before spawning request-owned work. A task joining existing
+/// work must leave its original deadline intact.
+pub fn current_request_deadline() -> Option<Instant> {
+    DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
 /// Whether the current operation runs under a request deadline.
 pub fn has_request_deadline() -> bool {
-    DEADLINE.try_with(|_| ()).is_ok()
+    current_request_deadline().is_some()
 }
 
 pub(crate) async fn limit(tx: &mut PgConnection) -> crate::Result<()> {
-    if let Ok(deadline) = DEADLINE.try_with(|deadline| *deadline) {
+    if let Some(deadline) = current_request_deadline() {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
