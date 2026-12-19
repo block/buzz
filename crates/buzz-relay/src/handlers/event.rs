@@ -864,8 +864,20 @@ pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::Cha
 /// The publishing relay resolved the channel id: the `Channel(id)` topic's own
 /// id, the addressed envelope's id, or none for a channel-less event, which
 /// selects the global subscriber index. It never comes from the event's tags.
+///
+/// `received_at` is the publisher's receive time when the message carries it
+/// (an addressed envelope from a relay that sends it): the group-mention gate
+/// compares it with the reader's membership start, and a delayed delivery must
+/// not look newer than the commit. Without it (a bare channel or global event,
+/// or an envelope from a relay that predates the field) it is this relay's
+/// clock, as before the field existed.
 pub(crate) fn pubsub_stored_event(channel_event: buzz_pubsub::ChannelEvent) -> StoredEvent {
-    StoredEvent::new(channel_event.event, channel_event.channel_id)
+    StoredEvent::with_received_at(
+        channel_event.event,
+        channel_event.received_at.unwrap_or_else(chrono::Utc::now),
+        channel_event.channel_id,
+        false,
+    )
 }
 
 /// Which subscription scopes the topic `channel_event` arrived on delivers to.
@@ -3073,6 +3085,7 @@ mod tests {
                             topic: EventTopic::Global,
                             channel_id: None,
                             event,
+                            received_at: None,
                         },
                     )
                     .await;
@@ -3169,6 +3182,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3193,6 +3207,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3236,6 +3251,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3266,6 +3282,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3860,6 +3877,7 @@ mod tests {
                     topic: buzz_pubsub::EventTopic::Channel(channel_id),
                     channel_id: Some(channel_id),
                     event: artifact(channel_id).event,
+                    received_at: None,
                 },
             )
             .await;

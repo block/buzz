@@ -110,6 +110,7 @@ async fn schedule_events_reach_only_their_author() {
                 topic: buzz_pubsub::EventTopic::Global,
                 channel_id: None,
                 event: event.clone(),
+                received_at: None,
             },
         )
         .await;

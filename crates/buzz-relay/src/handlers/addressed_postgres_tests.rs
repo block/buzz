@@ -1783,6 +1783,127 @@ async fn the_start_floor_applies_before_limit_and_to_live_delivery() {
     assert_eq!(live_carol.next_event().await, ("live".to_owned(), later));
 }
 
+/// A group mention that another relay delivers over Redis is dated by when
+/// its publisher stored it, not by when this relay reads the message: a
+/// delivery that lags past the reader's join must not make an earlier mention
+/// count. The time rides the addressed envelope through the real Redis link.
+/// An envelope from a relay that predates the field has no time, and is dated
+/// by this relay's clock, as it was before the field existed.
+/// Mutation: publish the envelope without the time, drop it when decoding, or
+/// build the live event with `StoredEvent::new` in `pubsub_stored_event` → the
+/// old mention is delivered → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_group_mention_from_redis_is_dated_by_its_publishers_receive_time() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, carol) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&carol]).await;
+    let mut live = Reader::connect(&f, &carol, None);
+    let frames = live.req(&f, "live", vec![groups_mentions(&carol)]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+
+    // A group mention by alice that is not stored: only its delivery is tested.
+    let mention = || {
+        let (h, g) = (channel.to_string(), team.to_string());
+        nostr::EventBuilder::new(nostr::Kind::Custom(9), "group mention")
+            .tags([
+                nostr::Tag::parse(["h", &h]).expect("h"),
+                nostr::Tag::parse(["g", &g]).expect("g"),
+            ])
+            .sign_with_keys(&alice)
+            .expect("sign")
+    };
+    let publish_stored_at = |received_at: chrono::DateTime<chrono::Utc>| {
+        let event = mention();
+        let (state, tenant) = (Arc::clone(&f.state), f.tenant.clone());
+        async move {
+            state
+                .pubsub
+                .publish_addressed_event(&tenant, channel, &event, received_at)
+                .await
+                .expect("publish");
+            event.id.to_hex()
+        }
+    };
+
+    // Stored a day ago, read now: carol joined after it, and the late read does
+    // not change that.
+    publish_stored_at(chrono::Utc::now() - chrono::Duration::days(1)).await;
+    assert!(
+        live.events_within(Duration::from_secs(1)).await.is_empty(),
+        "stored before her start: not delivered, however late it arrives"
+    );
+    // Stored after her start: delivered, so the path above is live.
+    let current = publish_stored_at(chrono::Utc::now()).await;
+    assert_eq!(live.next_event().await, ("live".to_owned(), current));
+    // No time in the envelope (an older relay): this relay's clock, as before.
+    let event = mention();
+    let absent = event.id.to_hex();
+    super::event::fan_out_pubsub_event(
+        &f.state,
+        buzz_pubsub::ChannelEvent {
+            community_id: f.tenant.community(),
+            topic: EventTopic::Addressed,
+            channel_id: Some(channel),
+            event,
+            received_at: None,
+        },
+    )
+    .await;
+    assert_eq!(live.next_event().await, ("live".to_owned(), absent));
+}
+
+/// The relay publishes the time it stored an addressed event, not the time
+/// it published it, on the addressed envelope: what the receivers of the
+/// test above date the mention by.
+/// Mutation: publish `Utc::now()` instead of the stored event's
+/// `received_at` in `publish_reliably` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_addressed_copy_carries_the_time_the_event_was_stored() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, carol) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&carol]).await;
+    let mut live = Reader::connect(&f, &carol, None);
+    let frames = live.req(&f, "live", vec![groups_mentions(&carol)]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    let mut link = f.state.pubsub.subscribe_local();
+
+    let (h, g) = (channel.to_string(), team.to_string());
+    let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "group mention")
+        .tags([
+            nostr::Tag::parse(["h", &h]).expect("h"),
+            nostr::Tag::parse(["g", &g]).expect("g"),
+        ])
+        .sign_with_keys(&alice)
+        .expect("sign");
+    let stored_at = chrono::Utc::now() - chrono::Duration::days(1);
+    let stored =
+        buzz_core::StoredEvent::with_received_at(event.clone(), stored_at, Some(channel), true);
+    super::artifact_sync::publish_reliably(
+        &f.state,
+        &f.tenant,
+        EventTopic::Channel(channel),
+        &stored,
+    )
+    .await;
+    let addressed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let message = link.recv().await.expect("link open");
+            if message.topic == EventTopic::Addressed && message.event.id == event.id {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the addressed copy arrives");
+    assert_eq!(addressed.received_at, Some(stored_at));
+}
+
 /// The group side is always bounded in time: with no `since` it reads the
 /// last week; with one it reads from there.
 /// Mutation: leave the group side without a `since` when the client sends
