@@ -1447,6 +1447,64 @@ async fn activity_mention_scans_skip_home_mentions() {
     assert!(feed.next.is_none());
 }
 
+/// A forced reset makes a `since` read from an older marker rebuild the list
+/// exactly once: the fresh marker carries the reset's counter, so later reads,
+/// however soon, are ordinary. A reset committed before a marker was taken
+/// never reaches it, and an actor without one is never reset.
+///
+/// Mutation: compare the marker with `reset_seq` by time, or drop the check →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_forced_reset_rebuilds_the_list_once() {
+    let f = fixture().await;
+    f.post(&f.other, "first", 10).await;
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let (pool, community) = (f.pool.clone(), f.community);
+    let force = |actors: Vec<Vec<u8>>| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = crate::begin_community_write_transaction(
+                &pool,
+                community,
+                crate::observability::WriterOperation::EventWrite,
+            )
+            .await
+            .expect("tx");
+            super::force_reset(&mut tx, &actors)
+                .await
+                .expect("force reset");
+            tx.commit().await.expect("commit");
+        }
+    };
+    let me = f.me.public_key().to_bytes().to_vec();
+
+    // No reset: an ordinary read.
+    let marker = f.list().await.marker.expect("marker");
+    assert!(!f.read(&since(marker)).await.reset);
+
+    // A reset after the marker rebuilds once, then never again.
+    force(vec![me.clone()]).await;
+    assert!(
+        f.read(&since(marker)).await.reset,
+        "the older marker resets"
+    );
+    let fresh = f.list().await.marker.expect("fresh marker");
+    assert!(fresh.seq > marker.seq);
+    for _ in 0..3 {
+        let page = f.read(&since(fresh)).await;
+        assert!(!page.reset, "the fresh marker never resets again");
+    }
+
+    // Someone else's reset leaves my list alone.
+    let other = f.other.public_key().to_bytes().to_vec();
+    force(vec![other]).await;
+    assert!(!f.read(&since(fresh)).await.reset);
+}
+
 /// A `since` read returns what changed after its marker, and what left.
 #[tokio::test]
 #[ignore = "requires Postgres"]

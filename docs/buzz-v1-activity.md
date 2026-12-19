@@ -248,7 +248,10 @@ change is that it aged out. `reset: true` means the marker is older than 30
 days, more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
 would not fit in a 1 MiB response plus room for 1,000 rows' read anchors
-(about 0.19 MiB more): discard the list and read page one.
+(about 0.19 MiB more), or the relay asked every marker issued before a change
+to your list to start over (a change `since` cannot describe as rows). Discard
+the list and read page one; the marker that page returns is not reset again by
+the same change.
 
 `kinds` filters `rows` and the threads in `removed`. `removed` names the
 conversations you left whatever `kinds` asks for, so a view of threads alone
@@ -630,7 +633,7 @@ relay and agree on every device.
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
 | `thread_heads` | thread with a reply | newest reply with its arrival and text |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
-| `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
+| `personal_read_accounts` | person | when unread tracking started, their change counter, the counter value below which markers must reset, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
 
 The event log is the truth. The two shared tables are caches of it that prove
