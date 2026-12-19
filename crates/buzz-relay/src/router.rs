@@ -201,12 +201,18 @@ async fn nip_fi_assertion_guard(
     // Keep the resolved mode outside the cancelled future. Its task-local
     // policy is gone by the time the outer deadline returns.
     let mut protected = false;
-    let guarded = guard_request(state, slot, request, next, &mut protected);
-    if !preview {
-        return guarded.await;
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    match buzz_db::with_request_deadline(deadline, guarded).await {
+    let result = {
+        // Pass only a pinned reference through the timeout and task-local
+        // wrappers. Moving the full guard through them also grows the stack
+        // for ordinary requests, including nested scheduled event ingestion.
+        let guarded = std::pin::pin!(guard_request(state, slot, request, next, &mut protected));
+        if !preview {
+            return guarded.await;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        buzz_db::with_request_deadline(deadline, guarded).await
+    };
+    match result {
         Ok(response) => response,
         Err(_) if protected => http_denial(buzz_auth::DenialClass::AuthorizationUnavailable),
         Err(_) => api::buzz_v1::preview_unavailable(),
