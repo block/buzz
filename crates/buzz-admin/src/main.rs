@@ -24,6 +24,7 @@
 
 mod backfills;
 mod clean_gin;
+mod clear_carried_threads;
 mod communities;
 mod deletions;
 mod media_backfill;
@@ -111,6 +112,9 @@ enum Command {
     /// Safe while the relay serves, and safe to run again: it rebuilds only
     /// rows that are missing or behind.
     WarmActivity,
+    /// Inspect or safely clear carried thread unread markers without touching
+    /// manual "Mark as unread" flags (dry-run by default; pass `--apply`).
+    ClearCarriedThreads(clear_carried_threads::ClearCarriedThreadsArgs),
     /// Generate a new Nostr keypair (for bootstrapping).
     GenerateKey,
     /// Run pending database migrations.
@@ -275,6 +279,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::RepublishMembers => cmd_republish_members().await,
         Command::ListMembers => cmd_list_members().await,
         Command::WarmActivity => cmd_warm_activity().await,
+        Command::ClearCarriedThreads(args) => clear_carried_threads::run(args).await,
         Command::ProductFeedback {
             command: ProductFeedbackCommand::List { limit },
         } => cmd_list_product_feedback(limit).await,

@@ -5,8 +5,10 @@
 //! read through. Only fixed intents and the person's own posts move it.
 //! `crate::store::activity` reads these rows into the activity list.
 
+mod cleanup;
 mod model;
 mod writes;
 
+pub use cleanup::*;
 pub use model::*;
 pub(crate) use writes::deadlines;

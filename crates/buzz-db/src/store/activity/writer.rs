@@ -1324,10 +1324,11 @@ async fn apply_people(
             AS t(actor, root, read_at, read_id) \
          ORDER BY t.actor, t.root \
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE SET \
-            through_message_id = CASE WHEN NOT f.marked_unread AND EXCLUDED.through_timestamp \
-                    > COALESCE(f.through_timestamp, '-infinity') \
+            through_message_id = CASE WHEN NOT f.marked_unread AND f.carried_unread_at IS NULL \
+                    AND EXCLUDED.through_timestamp > COALESCE(f.through_timestamp, '-infinity') \
                 THEN EXCLUDED.through_message_id ELSE f.through_message_id END, \
-            through_timestamp = CASE WHEN f.marked_unread THEN f.through_timestamp \
+            through_timestamp = CASE WHEN f.marked_unread OR f.carried_unread_at IS NOT NULL \
+                THEN f.through_timestamp \
                 ELSE GREATEST(f.through_timestamp, EXCLUDED.through_timestamp) END, \
             engaged_at = EXCLUDED.engaged_at",
     )

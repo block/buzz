@@ -12,6 +12,11 @@ use crate::{observability, CommunityTx, Db, Result, Scope};
 /// retry, or a second device upgrading after the first.
 const CARRY_AFTER_CLOSE: &str = "buzz_db_activity_carry_unread_after_close_total";
 
+/// Thread `carry_unread` intents skipped because the thread had no reply
+/// inside the 30-day activity window or the person was neither part of the
+/// thread within that window nor following it.
+const CARRY_THREAD_SKIPPED: &str = "buzz_db_activity_carry_unread_thread_skipped_total";
+
 /// An intent's ids, decoded before any database work: a malformed one is
 /// `invalid`, never `blocked`, and takes no lock.
 struct Operands {
@@ -289,27 +294,35 @@ macro_rules! frontier_upsert {
         // scope-lint: manual: `prev` filters community_id = $1 and each upsert writes it
         concat!(
             "WITH prev AS (
-                SELECT through_timestamp, through_message_id, marked_unread, state
+                SELECT through_timestamp, through_message_id, marked_unread,
+                       carried_unread_at IS NOT NULL AS carried_unread, state
                 FROM personal_read_frontiers
                 WHERE community_id=$1 AND actor=$2 AND channel_id=$3 AND root_id=$4),
              written AS (",
             $upsert,
-            " RETURNING through_timestamp, through_message_id, marked_unread, state)
+            " RETURNING through_timestamp, through_message_id, marked_unread,
+                        carried_unread_at IS NOT NULL AS carried_unread, state)
              SELECT NOT EXISTS (SELECT 1 FROM prev) OR EXISTS (
                 SELECT 1 FROM prev, written
                 WHERE (prev.through_timestamp, prev.through_message_id,
-                       prev.marked_unread, prev.state)
+                       prev.marked_unread, prev.carried_unread, prev.state)
                    IS DISTINCT FROM (written.through_timestamp, written.through_message_id,
-                       written.marked_unread, written.state))"
+                       written.marked_unread, written.carried_unread, written.state))"
         )
     };
 }
 
 /// What an applied intent does to the context's row.
 enum Change<'a> {
-    /// Advance through a message and clear a manual unread.
+    /// Advance through a message and clear both manual and carried unread.
     Through(&'a Message),
+    /// Manual "Mark as unread": sets `marked_unread = true` and clears any
+    /// carried unread marker so explicit user intent supersedes carryover.
     Unread,
+    /// One-time NIP-RS carryover: stamps `carried_unread_at` without setting
+    /// `marked_unread`, so carried thread marks expire with the 30-day window
+    /// and stay distinguishable from manual unread marks.
+    Carry,
     State(&'static str),
     /// Stamp the row with the counter only, so `since` reports a change
     /// made beside it (a mention read on its own).
@@ -333,19 +346,21 @@ async fn write(
     context: Context<'_>,
     change: Change<'_>,
 ) -> Result<bool> {
-    let (through, unread, state) = match change {
-        Change::Through(msg) => (Some(msg), Some(false), None),
-        Change::Unread => (None, Some(true), None),
-        Change::State(state) => (None, None, Some(state)),
-        Change::Touch => (None, None, None),
+    let (through, unread, state, clear_carried, set_carried) = match change {
+        Change::Through(msg) => (Some(msg), Some(false), None, true, false),
+        Change::Unread => (None, Some(true), None, true, false),
+        Change::Carry => (None, None, None, false, true),
+        Change::State(state) => (None, None, Some(state), false, false),
+        Change::Touch => (None, None, None, false, false),
     };
     // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
     sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
-            marked_unread, state, seq, engaged_at)
+            marked_unread, state, seq, engaged_at, carried_unread_at)
          VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9,
-            CASE WHEN $8 = 'followed' THEN 'epoch'::timestamptz END)
+            CASE WHEN $8 = 'followed' THEN 'epoch'::timestamptz END,
+            CASE WHEN $11 THEN now() END)
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
          SET through_message_id=CASE
                 WHEN EXCLUDED.through_timestamp > COALESCE(f.through_timestamp,'-infinity')
@@ -354,6 +369,10 @@ async fn write(
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
             engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
+            carried_unread_at=CASE
+                WHEN $10 THEN NULL
+                WHEN $11 AND NOT f.marked_unread THEN COALESCE(f.carried_unread_at, now())
+                ELSE f.carried_unread_at END,
             seq=EXCLUDED.seq"
     ))
     .bind(account.community.as_uuid())
@@ -365,6 +384,8 @@ async fn write(
     .bind(unread)
     .bind(state)
     .bind(account.seq)
+    .bind(clear_carried)
+    .bind(set_carried)
     .fetch_one(tx.conn())
     .await
     .map_err(Into::into)
@@ -404,7 +425,7 @@ async fn before(
                 THEN $5 ELSE f.unread_from_at END,
             through_timestamp=CASE WHEN f.through_timestamp > $5
                 THEN $5 ELSE f.through_timestamp END,
-            marked_unread=true, seq=EXCLUDED.seq"
+            marked_unread=true, carried_unread_at=NULL, seq=EXCLUDED.seq"
     ))
     .bind(account.community.as_uuid())
     .bind(account.actor)
@@ -566,6 +587,41 @@ async fn mark_read(
     Ok(IntentResult::applied(true))
 }
 
+/// Whether a thread `carry_unread` is permitted: the thread has a reply inside
+/// the 30-day activity window and the person was part of it inside that window
+/// (or follows it). Anything outside this set is never listed or unread under
+/// `/buzz/v1`, so refusing to carry it prevents client carryover bugs from
+/// resurrecting stale or unengaged threads.
+async fn thread_carry_eligible(
+    conn: &mut PgConnection,
+    account: Account<'_>,
+    context: Context<'_>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM personal_read_frontiers f
+            JOIN thread_heads h
+              ON h.community_id = $1 AND h.root_id = f.root_id
+                 AND h.channel_id = f.channel_id
+            WHERE f.community_id = $1
+              AND f.actor = $2
+              AND f.channel_id = $3
+              AND f.root_id = $4
+              AND h.activity_at >= now() - make_interval(secs => $5)
+              AND (f.state = 'followed'
+                   OR f.engaged_at >= now() - make_interval(secs => $5))
+        )",
+    )
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
+    .bind(crate::store::activity::HORIZON_SECONDS as f64)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 async fn apply_one(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -590,7 +646,15 @@ async fn apply_one(
             metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
             return Ok(IntentResult::applied(false));
         }
-        Op::Carry => Change::Unread,
+        Op::Carry => {
+            if !context.root.is_empty()
+                && !thread_carry_eligible(tx.conn(), account, context).await?
+            {
+                metrics::counter!(CARRY_THREAD_SKIPPED).increment(1);
+                return Ok(IntentResult::applied(false));
+            }
+            Change::Carry
+        }
         Op::State(state) => Change::State(state),
     };
     let changed = write(tx, account, context, change).await?;

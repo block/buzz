@@ -86,6 +86,7 @@ fn conversations_sql() -> String {
                 h.head_pubkey AS preview_pubkey, h.head_created_at AS preview_created_at,
                 h.head_text AS preview_text,
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
+                    OR f.carried_unread_at IS NOT NULL
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                             COALESCE($4::timestamptz, 'infinity')))) AS unread,
@@ -123,9 +124,11 @@ fn threads_sql() -> String {
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
             OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
-                AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
-                    GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                        COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                AND ((f.carried_unread_at IS NOT NULL
+                        AND h.activity_at >= $8::timestamptz - make_interval(secs => $9))
+                    OR (e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
+                        GREATEST(COALESCE(f.through_timestamp, '-infinity'),
+                            COALESCE($4::timestamptz, 'infinity')))))) AS unread,
         f.state, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
