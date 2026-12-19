@@ -1967,7 +1967,9 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
 #[ignore = "requires Postgres and Redis"]
 async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
     use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
-    let room = Accessory::new().await;
+    let mut room = Accessory::new().await;
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+    config.push_enabled = true;
     let reader = room.actor.public_key();
     let author = reader.to_bytes();
     let pool = room.state.db.pool();
@@ -2004,10 +2006,12 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
         let mut tags = vec![
             Tag::parse(["h", &room.channel.to_string()]).unwrap(),
             Tag::parse(["padding", &padding]).unwrap(),
+            Tag::parse(["audience", "agents"]).unwrap(),
         ];
         match index % 4 {
             0 => tags.push(Tag::public_key(reader)),
             1 => tags.push(Tag::parse(["p", &reader.to_hex().to_uppercase()]).unwrap()),
+            2 if index == 2 => {} // Plain agents-only reply without a mention.
             2 => {
                 // Distinct relay hints keep the owner tags separate. Put the
                 // workflow marker last to exercise the whole tag list.
@@ -2019,7 +2023,6 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
             }
             _ => {
                 tags.push(Tag::public_key(reader));
-                tags.push(Tag::parse(["audience", "agents"]).unwrap());
                 tags.push(Tag::parse(["thread-title", "1"]).unwrap());
             }
         }
@@ -2073,9 +2076,37 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
         assert_eq!(row.id, ids[index]);
         assert_eq!(row.mentioned, matches!(index % 4, 0 | 3));
         assert_eq!(row.tagged, index % 4 != 2);
-        assert_eq!(row.reader_tag, index % 4 != 1);
+        assert_eq!(row.reader_tag, index != 2 && index % 4 != 1);
         assert_eq!(row.title, index % 4 == 3);
-        assert_eq!(row.agents_only, index % 4 == 3);
+        assert!(row.agents_only);
+    }
+    let path = "/buzz/v1/push/eligible";
+    let candidates: Vec<_> = ids.iter().map(hex::encode).collect();
+    let bytes =
+        serde_json::to_vec(&json!({"installation_id":"phone", "event_ids":candidates})).unwrap();
+    // Identical completed wakes must reach the handler in both modes.
+    // With suppression on, only direct mentions (including uppercase keys)
+    // qualify. In particular, a tagged agents-only title stays quiet.
+    let mentions: Vec<_> = candidates
+        .chunks_exact(4)
+        .flat_map(|chunk| &chunk[..2])
+        .cloned()
+        .collect();
+    for (enabled, expected) in [(true, &mentions), (false, &candidates)] {
+        Arc::make_mut(&mut Arc::make_mut(&mut room.state).config).push_skip_agents_only_enabled =
+            enabled;
+        let auth = proof(&room.actor, &room.host, path, "POST", Some(&bytes));
+        let (status, result) = request(
+            room.state.clone(),
+            &room.host,
+            path,
+            "POST",
+            Some(&auth),
+            &bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result, json!({"eligible_event_ids":expected}));
     }
 }
 
