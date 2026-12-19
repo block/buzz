@@ -78,7 +78,6 @@ pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
 }
 
 pub(super) struct Principal {
-    deadline: Option<tokio::time::Instant>,
     pub(super) tenant: TenantContext,
     pub(super) actor: nostr::PublicKey,
     signed_at: Option<u64>,
@@ -93,21 +92,18 @@ pub(super) async fn authorize(
     method: &'static str,
     body: Option<&[u8]>,
 ) -> Result<Principal, Error> {
-    authorize_with_deadline(state, slot, headers, uri, method, body, None).await
-}
-
-pub(super) async fn authorize_with_deadline(
-    state: &Arc<AppState>,
-    slot: &crate::access::AccessSlot,
-    headers: &HeaderMap,
-    uri: &Uri,
-    method: &'static str,
-    body: Option<&[u8]>,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<Principal, Error> {
-    let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
-        .await
-        .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
+    let tenant = match crate::nip_fi_shadow::bind_tenant_result(state, headers).await {
+        Ok(Some(tenant)) => tenant,
+        Err(error)
+            if buzz_db::has_request_deadline()
+                && (error.is_statement_cancelled()
+                    || error.is_lock_timeout()
+                    || error.is_connection_unavailable()) =>
+        {
+            return Err(Error::unavailable())
+        }
+        _ => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+    };
     let path = uri
         .path_and_query()
         .map(|p| p.as_str())
@@ -145,7 +141,6 @@ pub(super) async fn authorize_with_deadline(
         .await
         .map_err(bridge_error)?;
     let principal = Principal {
-        deadline,
         tenant,
         actor: caller.pubkey,
         signed_at: caller.signed_at,
@@ -190,6 +185,10 @@ async fn admission_checks(
     .map_err(|refusal| {
         let result = refusal.auth_result();
         let error = match refusal {
+            relay_members::MembershipRefusal::Api(
+                crate::access::AuthReason::MembershipUnavailable,
+                _,
+            ) if buzz_db::has_request_deadline() => Error::unavailable(),
             relay_members::MembershipRefusal::Api(_, refusal) => bridge_error(refusal),
             // Preserve the shared NIP-FI wire contract, as admission does.
             refusal => Error::Admission(Box::new(refusal.into_response())),
@@ -207,28 +206,24 @@ async fn admission_checks(
     };
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(principal.tenant.community()).await;
-    let scope = Scope::Home(principal.tenant.community());
-    let actor = principal.actor.to_bytes();
-    let restrictions = match principal.deadline {
-        Some(deadline) => {
-            state
-                .db
-                .push_preview_restrictions(scope, &actor, deadline)
-                .await
-        }
-        None => state.db.moderation_restriction_state(scope, &actor).await,
-    }
-    .map_err(|_| {
-        crate::nip_fi_http::owner_refused(
-            DenialClass::AuthorizationUnavailable,
-            "owner_ban_unavailable",
-        );
-        refuse(
-            DenialClass::AuthorizationUnavailable,
-            Error::unavailable(),
-            crate::access::AuthReason::BanCheckUnavailable,
+    let restrictions = state
+        .db
+        .moderation_restriction_state(
+            Scope::Home(principal.tenant.community()),
+            &principal.actor.to_bytes(),
         )
-    })?;
+        .await
+        .map_err(|_| {
+            crate::nip_fi_http::owner_refused(
+                DenialClass::AuthorizationUnavailable,
+                "owner_ban_unavailable",
+            );
+            refuse(
+                DenialClass::AuthorizationUnavailable,
+                Error::unavailable(),
+                crate::access::AuthReason::BanCheckUnavailable,
+            )
+        })?;
     if restrictions.banned {
         if !restrictions.own_banned {
             crate::nip_fi_http::owner_refused(DenialClass::AuthorizationDenied, "owner_banned");

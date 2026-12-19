@@ -113,6 +113,8 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "artifact_revisions",
     "audit_log",
     "channel_heads",
+    "channel_import_event_map",
+    "channel_import_jobs",
     "channel_members",
     "channels",
     "community_bans",
@@ -234,6 +236,8 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "media_uploaders",
     "media_publications",
     "channel_heads",
+    "channel_import_event_map",
+    "channel_import_jobs",
     "thread_heads",
     "moderation_reports",
     "api_tokens",
@@ -3480,97 +3484,45 @@ impl DeletionStore {
         lease_duration: Duration,
         actor: Option<&[u8]>,
     ) -> Result<ServingWriteLease> {
+        let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
             let mut tx = serving_lease_transaction(connection).await?;
             // Admit under the same shared lock as ordinary serving writes.
             // The lease INSERT remains in this transaction and rechecks active
             // state after admission, so a fence cannot interleave.
             guard_community_write(&mut tx, community).await?;
-            let lease = Self::insert_serving_lease(
-                &mut tx,
-                community,
-                operation,
-                owner,
-                lease_duration,
-                actor,
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(lease)
-        })
-        .await
-    }
-
-    /// Admit dispatch and mark its claim atomically. None means the wake
-    /// no longer passes its delivery fences. Never hold the transaction over I/O.
-    pub async fn acquire_push_delivery_lease(
-        &self,
-        wake: &crate::push::ClaimedWake,
-        admission: crate::operator_listener::DeliveryAdmission,
-        owner: &str,
-        lease_duration: Duration,
-    ) -> Result<Option<(ServingWriteLease, bool)>> {
-        self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
-            let mut tx = serving_lease_transaction(connection).await?;
-            guard_community_write(&mut tx, wake.community).await?;
-            let Some(replay) = crate::push::begin_push_dispatch(&mut tx, wake, admission).await?
-            else {
-                tx.rollback().await?;
-                return Ok(None);
-            };
-            let lease = Self::insert_serving_lease(
-                &mut tx,
-                wake.community,
-                "push_delivery",
-                owner,
-                lease_duration,
-                None,
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(Some((lease, replay)))
-        })
-        .await
-    }
-
-    async fn insert_serving_lease(
-        connection: &mut PgConnection,
-        community: CommunityId,
-        operation: &str,
-        owner: &str,
-        lease_duration: Duration,
-        actor: Option<&[u8]>,
-    ) -> Result<ServingWriteLease> {
-        let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
-        let row = sqlx::query(
-            "INSERT INTO community_serving_write_leases \
+            let row = sqlx::query(
+                "INSERT INTO community_serving_write_leases \
              (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
              SELECT id, $2, $3, deletion_fence_generation, \
                     now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
              RETURNING id, generation, fence_generation, lease_until",
-        )
-        .bind(community.as_uuid())
-        .bind(operation)
-        .bind(owner)
-        .bind(lease_seconds)
-        .bind(actor)
-        .fetch_optional(connection)
-        .await?
-        .ok_or_else(|| {
-            DbError::AccessDenied(format!("community {community} is write-fenced or missing"))
-        })?;
-        let lease = ServingWriteLease {
-            id: row.try_get("id")?,
-            community_id: community,
-            operation: operation.to_owned(),
-            owner: owner.to_owned(),
-            generation: row.try_get("generation")?,
-            fence_generation: row.try_get("fence_generation")?,
-            lease_until: row.try_get("lease_until")?,
-        };
-        Ok(lease)
+            )
+            .bind(community.as_uuid())
+            .bind(operation)
+            .bind(owner)
+            .bind(lease_seconds)
+            .bind(actor)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                DbError::AccessDenied(format!("community {community} is write-fenced or missing"))
+            })?;
+            let lease = ServingWriteLease {
+                id: row.try_get("id")?,
+                community_id: community,
+                operation: operation.to_owned(),
+                owner: owner.to_owned(),
+                generation: row.try_get("generation")?,
+                fence_generation: row.try_get("fence_generation")?,
+                lease_until: row.try_get("lease_until")?,
+            };
+            tx.commit().await?;
+            Ok(lease)
+        })
+        .await
     }
 
     /// Renew an already-admitted external side-effect lease while the community
@@ -11020,6 +10972,149 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("bindings");
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("agent_grant_admissions"), Some(&1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_import_tables_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::channel_import::{
+            ChannelImportAuth, PreparedImportBatch, PreparedImportItem, StartImportSessionParams,
+        };
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        let (_, scratch) = scratch_desired_state_database("deletion_channel_import").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let owner = nostr::Keys::generate();
+        let owner_key = owner.public_key().to_bytes();
+        crate::user::ensure_user(db.pool(), community, &owner_key)
+            .await
+            .expect("owner");
+        let channel_id = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            db.pool(),
+            community,
+            channel_id,
+            "import-purge",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner_key,
+            None,
+            &[],
+        )
+        .await
+        .expect("channel");
+        let auth = ChannelImportAuth {
+            requester_pubkey: &owner_key,
+            allow_operator_override: false,
+            nip_fi: None,
+            nip_fi_modes: &[],
+        };
+        let session = db
+            .start_or_resume_channel_import_session(
+                crate::Scope::Channel(community, channel_id),
+                &auth,
+                StartImportSessionParams {
+                    channel_id,
+                    resume_job_id: None,
+                    source_namespace: "slack".into(),
+                    source_channel_id: "C1".into(),
+                    source_channel_name: "general".into(),
+                    total_messages: 1,
+                    require_private_target: false,
+                },
+            )
+            .await
+            .expect("start import session");
+        sqlx::query(
+            "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .bind(session.id)
+        .execute(db.pool())
+        .await
+        .expect("fast-forward warmup");
+        let ev = nostr::EventBuilder::new(nostr::Kind::Custom(9), "hello")
+            .tags([nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h")])
+            .custom_created_at(nostr::Timestamp::from(1_700_000_000))
+            .sign_with_keys(&owner)
+            .expect("sign");
+        let outcome = db
+            .commit_channel_import_batch(
+                crate::Scope::Channel(community, channel_id),
+                session.id,
+                &auth,
+                1,
+                [7u8; 32],
+                PreparedImportBatch {
+                    items: vec![PreparedImportItem {
+                        source_message_id: "1700000000.000100".into(),
+                        event: ev,
+                        thread_meta: None,
+                    }],
+                    media_publication_hashes: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit batch");
+        assert!(matches!(
+            outcome,
+            crate::channel_import::BatchCommitOutcome::Committed { .. }
+        ));
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        db.start_or_resume_channel_import_session(
+            crate::Scope::Channel(community, channel_id),
+            &auth,
+            StartImportSessionParams {
+                channel_id,
+                resume_job_id: Some(session.id),
+                source_namespace: "slack".into(),
+                source_channel_id: "C1".into(),
+                source_channel_name: "general".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect_err("a fenced community admits no channel import session writes");
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("channel_import_jobs"), Some(&1));
+        assert_eq!(deleted.get("channel_import_event_map"), Some(&1));
     }
 
     async fn grant_deletion_subjects(

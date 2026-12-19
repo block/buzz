@@ -67,7 +67,7 @@ pub struct PreviewCandidate {
     pub reader_tag: bool,
     /// Exact non-attribution tag for listed channel access.
     pub mentioned: bool,
-    /// Case-insensitive non-attribution tag for mute overrides.
+    /// Case-insensitive non-attribution tag for agents-only exceptions.
     pub tagged: bool,
     /// Whether this message is addressed only to agents.
     pub agents_only: bool,
@@ -75,63 +75,9 @@ pub struct PreviewCandidate {
     pub title: bool,
     /// The reader needs the listed-channel mention exception.
     pub needs_mention: bool,
-    /// Quiet by the same frontier rules as final delivery, before tag overrides.
-    pub quiet: bool,
 }
 
 impl Db {
-    /// Bound the initial and final accessory ban reads by the preview deadline.
-    ///
-    /// Scope: [`Scope::Home`]. Checks the actor and their recorded owner.
-    #[datastore_span(name = "push_preview_restrictions", system = "postgresql")]
-    pub async fn push_preview_restrictions(
-        &self,
-        scope: Scope,
-        actor: &[u8],
-        deadline: tokio::time::Instant,
-    ) -> Result<crate::store::moderation::RestrictionState> {
-        use sqlx::Connection as _;
-        let community = scope.home_key()?;
-        let mut connection = acquire_operation_connection(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
-        )
-        .await?;
-        let mut tx = connection.begin().await?;
-        set_mute_timeout(&mut tx, deadline).await?;
-        let restrictions =
-            crate::store::moderation::restriction_state_on(&mut tx, community, actor).await?;
-        tx.commit().await?;
-        Ok(restrictions)
-    }
-
-    /// Check the same connection gate as dispatch within the preview budget.
-    /// Keep selection in its own transaction so lease expiry is evaluated
-    /// after admission, even if admission waits for a lock.
-    ///
-    /// Scope: [`Scope::User`]. Reads allowlist, ban and membership for the
-    /// author and the applicable restrictions for their recorded owner.
-    #[datastore_span(name = "push_preview_admitted", system = "postgresql")]
-    pub async fn push_preview_admitted(
-        &self,
-        scope: Scope,
-        admission: crate::operator_listener::DeliveryAdmission,
-        deadline: tokio::time::Instant,
-    ) -> Result<bool> {
-        use sqlx::Connection as _;
-        let (community, author) = scope.user_key()?;
-        let mut connection = acquire_operation_connection(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
-        )
-        .await?;
-        let mut tx = connection.begin().await?;
-        set_mute_timeout(&mut tx, deadline).await?;
-        let allowed = author_admitted_on(&mut tx, community, author.as_bytes(), admission).await?;
-        tx.commit().await?;
-        Ok(allowed)
-    }
-
     /// Find current delivery candidates in request order for one installation.
     ///
     /// Scope: [`Scope::User`]. Cross-scope read of the user's current lease,
@@ -142,8 +88,6 @@ impl Db {
         scope: Scope,
         installation: &str,
         ids: &[Vec<u8>],
-        mutes: bool,
-        deadline: tokio::time::Instant,
     ) -> Result<Vec<PreviewCandidate>> {
         let (community, actor) = scope.user_key()?;
         if ids.len() > 64 {
@@ -151,16 +95,11 @@ impl Db {
                 "too many push candidates".into(),
             ));
         }
-        let (columns, joins) = if mutes {
-            (read_state::MUTE_COLUMNS, read_state::MUTE_JOINS)
-        } else {
-            ("", "")
-        };
         // Aggregate once per candidate, so large tags and message bodies never
         // cross the writer connection. The one-hour lower bound follows the
         // event deadline in match_job and prunes older monthly partitions.
-        // The endpoint/event unique index bounds each candidate. A wake can
-        // reach the device before the gateway acknowledges it to the worker.
+        // A worker claims a batch before sending its first wake. Only a
+        // completed outbox entry excludes messages still waiting to send.
         // scope-lint: manual: all joins use the lease's community bound by $1
         let sql = format!(
             r#"
@@ -169,7 +108,6 @@ impl Db {
                    facts.folded OR (facts.any_case AND NOT facts.workflow) AS tagged,
                    (e.kind = 9 AND facts.single_title AND NOT facts.reply) AS title,
                    (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $6) AS needs_mention
-                   {columns}
               FROM push_leases l
               CROSS JOIN unnest($5::bytea[]) WITH ORDINALITY AS wanted(id, position)
               JOIN push_wake_outbox o ON o.community_id = l.community_id
@@ -199,28 +137,22 @@ impl Db {
               LEFT JOIN channel_members cm ON cm.community_id = ch.community_id
                AND cm.channel_id = ch.id AND cm.pubkey = o.author
                AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
-              {joins}
              WHERE l.community_id = $1 AND l.author = $2 AND l.installation_id = $3
                AND l.active AND l.endpoint_enabled AND l.skip_aware_generation = l.generation
                AND l.expires_at > EXTRACT(EPOCH FROM now())::bigint
                AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint
-               AND (o.state = 'delivered' OR (o.state = 'sending' AND o.lease_until >= now()))
+               AND o.state = 'delivered'
                AND (cm.pubkey IS NOT NULL OR e.channel_id IS NULL OR e.channel_id = $6
                     OR EXISTS (SELECT 1 FROM channels WHERE community_id = $1
                          AND id = e.channel_id AND {listed}))
              ORDER BY wanted.position LIMIT 64"#,
             listed = crate::store::channel::LISTED_CHANNEL_SQL
         );
-        let mut connection = acquire_operation_connection(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
-        // The HTTP timeout alone leaves PostgreSQL holding the writer.
-        // Account for admission and checkout even when mute joins are off.
-        use sqlx::Connection as _;
-        let mut tx = connection.begin().await?;
-        set_mute_timeout(&mut tx, deadline).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(actor.to_bytes().as_slice())
@@ -228,14 +160,12 @@ impl Db {
             .bind(crate::store::activity::HORIZON_SECONDS as f64)
             .bind(ids)
             .bind(crate::channel_to_db(None))
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *connection)
             .await?;
-        tx.commit().await?;
         drop(connection);
         let mut candidates = Vec::with_capacity(rows.len());
         for row in rows {
             let needs_mention = row.try_get("needs_mention")?;
-            let quiet = mutes && read_state::quiet_at_send(&row)?;
             if let Ok(kind) = u16::try_from(row.try_get::<i32, _>("kind")?) {
                 candidates.push(PreviewCandidate {
                     id: row.try_get("id")?,
@@ -246,7 +176,6 @@ impl Db {
                     agents_only: row.try_get("agents_only")?,
                     title: row.try_get("title")?,
                     needs_mention,
-                    quiet,
                 });
             }
         }

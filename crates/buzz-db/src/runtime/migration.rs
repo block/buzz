@@ -1603,8 +1603,6 @@ mod postgres_tests {
             "scheduled_workflow_fires",
             "push_gateway_installations",
             "push_leases",
-            "push_match_queue",
-            "push_wake_outbox",
             "search_outbox",
             "search_backfill",
             "search_index_generations",
@@ -1620,6 +1618,8 @@ mod postgres_tests {
             "reactions",
             "backfills",
             "backfill_audit",
+            "channel_import_jobs",
+            "channel_import_event_map",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2712,7 +2712,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2774,7 +2774,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

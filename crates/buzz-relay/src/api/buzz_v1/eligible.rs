@@ -1,5 +1,5 @@
 use super::auth::{self, Error};
-use crate::{push_runtime::preview_allowed, state::AppState};
+use crate::state::AppState;
 use axum::{
     body::Bytes,
     extract::{OriginalUri, State},
@@ -8,7 +8,7 @@ use axum::{
 };
 use buzz_db::{personal_read::parse_event_id, Scope};
 use serde::Deserialize;
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +40,12 @@ impl Candidates {
     }
 }
 
+fn preview_allowed(row: &buzz_db::push::PreviewCandidate, skip_agents_only: bool) -> bool {
+    buzz_core::filter::reader_authorized_for_kind(row.kind, || row.reader_tag)
+        && (!row.needs_mention || row.mentioned)
+        && !(skip_agents_only && row.agents_only && (row.title || !row.tagged))
+}
+
 pub(super) async fn lookup(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
@@ -51,57 +57,35 @@ pub(super) async fn lookup(
     if uri.query().is_some() || body.len() > 8192 {
         return Err(Error::invalid());
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    tokio::time::timeout_at(deadline, async {
-        let principal = auth::authorize_with_deadline(
-            &state,
-            &slot,
-            &headers,
-            &uri,
-            "POST",
-            Some(&body),
-            Some(deadline),
-        )
-        .await?;
-        let request: Candidates = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
-        let ids = request.ids()?;
-        let scope = Scope::User(principal.tenant.community(), principal.actor);
-        if !state
-            .db
-            .push_preview_admitted(
-                scope.clone(),
-                crate::push_runtime::push_admission(&state),
-                deadline,
-            )
-            .await
-            .map_err(|_| Error::unavailable())?
-        {
-            return auth::response(serde_json::json!({"eligible_event_ids":[]}));
-        }
-        let rows = state
-            .db
-            .push_preview_candidates(
-                scope,
-                &request.installation_id,
-                &ids,
-                state.config.push_v1_mutes_enabled,
-                deadline,
-            )
-            .await
-            .map_err(|err| {
-                tracing::warn!(%err, "push eligibility lookup failed");
-                Error::unavailable()
-            })?;
-        let eligible: Vec<_> = rows
-            .into_iter()
-            .filter(|row| preview_allowed(row, state.config.push_skip_agents_only_enabled))
-            .map(|row| hex::encode(row.id))
-            .collect();
-        auth::recheck(&state, &headers, &principal).await?;
-        auth::response(serde_json::json!({"eligible_event_ids":eligible}))
-    })
-    .await
-    .map_err(|_| Error::unavailable())?
+    let principal = auth::authorize(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
+    let request: Candidates = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
+    let ids = request.ids()?;
+    let scope = Scope::User(principal.tenant.community(), principal.actor);
+    if !state
+        .db
+        .push_author_admitted(scope.clone(), crate::push_runtime::push_admission(&state))
+        .await
+        .map_err(|_| Error::unavailable())?
+    {
+        return auth::response(serde_json::json!({"eligible_event_ids":[]}));
+    }
+    let rows = state
+        .db
+        .push_preview_candidates(scope, &request.installation_id, &ids)
+        .await
+        .map_err(|err| {
+            tracing::warn!(%err, "push eligibility lookup failed");
+            Error::unavailable()
+        })?;
+    let eligible: Vec<_> = rows
+        .into_iter()
+        .filter(|row| preview_allowed(row, state.config.push_skip_agents_only_enabled))
+        .map(|row| hex::encode(row.id))
+        .collect();
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_preview_recheck(principal.tenant.community()).await;
+    auth::recheck(&state, &headers, &principal).await?;
+    auth::response(serde_json::json!({"eligible_event_ids":eligible}))
 }
 
 #[cfg(test)]

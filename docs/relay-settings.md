@@ -93,7 +93,7 @@ Read once at startup.
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
-| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. |
+| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 
@@ -178,7 +178,6 @@ Read once at startup.
 | Env var | Default | Description |
 | --- | --- | --- |
 | `BUZZ_PUSH_ENABLED` | `false` | Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL. |
-| `BUZZ_PUSH_V1_MUTES_ENABLED` | `false` | Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true; needs BUZZ_V1_ENABLED). Applies only to NIP-PL v2 leases that set skip_aware. |
 | `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` | `false` | Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Applies only to NIP-PL v2 leases that set skip_aware. |
 | `BUZZ_PUSH_LEASE_V2_ADVERTISED` | `false` | List buzz-push-lease-v2 in NIP-11, so phones send NIP-PL lease v2 with skip_aware (exactly true). Keep off until every node behind the origin accepts v2 and serves the signed preview eligibility lookup. Disable advertisement before rolling back and keep serving lookups for existing v2 leases. |
 | `BUZZ_PUSH_EXECUTOR_KEY_ID` | `relay-v1` | Key id the relay signs push deliveries with (1..=64 bytes). |

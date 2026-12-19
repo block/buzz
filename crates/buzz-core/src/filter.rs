@@ -16,13 +16,9 @@ use crate::event::StoredEvent;
 /// other `p` tags with a fourth field, such as NIP-29 roster roles. An author
 /// who marks a tag only withholds a mention they could have left out.
 pub fn is_workflow_owner_attribution(event: &nostr::Event, tag: &nostr::Tag) -> bool {
-    workflow_owner_tag(&event.tags, tag)
-}
-
-/// Check workflow attribution when only message tags are available.
-pub fn workflow_owner_tag(tags: &nostr::Tags, tag: &nostr::Tag) -> bool {
     matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
-        && tags
+        && event
+            .tags
             .iter()
             .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
 }

@@ -25,12 +25,7 @@ pub const AGENTS_AUDIENCE: &str = "agents";
 
 /// Whether `event` earns a person's attention.
 pub fn earns_attention(event: &Event) -> bool {
-    tags_earn_attention(&event.tags)
-}
-
-/// Apply the attention rule to stored tags without loading message content.
-pub fn tags_earn_attention(tags: &nostr::Tags) -> bool {
-    !tags.iter().any(|tag| {
+    !event.tags.iter().any(|tag| {
         let parts = tag.as_slice();
         parts.first().map(String::as_str) == Some(AUDIENCE_TAG)
             && parts.get(1).map(String::as_str) == Some(AGENTS_AUDIENCE)

@@ -192,6 +192,25 @@ async fn nip_fi_assertion_guard(
     request: Request<Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
+    // Host policy can hit PostgreSQL before the handler binds its tenant.
+    // Include it and the final access check in the same preview budget.
+    let preview = request.method() == axum::http::Method::POST
+        && request.uri().path() == "/buzz/v1/push/eligible"
+        && state.config.buzz_v1_enabled
+        && state.config.push_enabled;
+    let guarded = guard_request(state, slot, request, next);
+    if !preview {
+        return guarded.await;
+    }
+    api::buzz_v1::preview_with_deadline(guarded).await
+}
+
+async fn guard_request(
+    state: Arc<AppState>,
+    slot: crate::access::AccessSlot,
+    request: Request<Body>,
+    next: middleware::Next,
+) -> axum::response::Response {
     let global =
         crate::nip_fi_policy::with_virtual_evidence(state.config.nip_fi.mode, request.headers());
     if global.is_off() || nip_fi_guard_exempts(&state, &request) {

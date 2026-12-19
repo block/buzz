@@ -76,8 +76,8 @@ the messages it fetched after a wake. The phone may preview any returned
 message it has not already shown. If the lookup fails or returns no IDs,
 the phone must leave the message preview empty.
 
-The relay reports which messages currently qualify. A worker can claim
-several wakes before sending them, and a retry can end without confirmation
+The relay excludes pending, claimed and failed wakes. A phone that checks
+before completion may get no preview. A retry can end without confirmation
 from the gateway. A returned ID therefore proves neither acceptance nor
 delivery. The wake carries no message ID, so the phone cannot tell which
 message triggered it. Neither the gateway nor the push provider receives

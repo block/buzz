@@ -48,11 +48,8 @@ pub struct LeasePlaintext {
     pub transport: Option<String>,
     pub endpoint: Option<String>,
     pub subscriptions: Option<Vec<Subscription>>,
-    /// Optional on an active v2 lease: the installation presents a wake only
-    /// from what the executor would itself wake it for, so the executor may
-    /// skip messages from the lease author's own relay-local state (muted or
-    /// unfollowed scopes, agents-only messages). Absent means false, and the
-    /// executor applies no such skip to this lease.
+    /// The installation can exclude skipped messages from opaque previews.
+    /// Only an active v2 lease can opt in, and the default is false.
     #[serde(default)]
     pub skip_aware: bool,
 }
