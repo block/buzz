@@ -16,7 +16,53 @@ use serde_json::Value;
 use crate::api::{api_error, db_read_error, internal_error};
 use crate::state::AppState;
 
-use super::{event_in_accessible_channel, extract_before_id, BeforeId};
+use super::{
+    event_in_accessible_channel, extract_before_id, resolve_read_route, BeforeId, ProvenCaller,
+    ReadRoute,
+};
+
+/// One branch's statement, on the pool the client's `consistency` chose:
+/// `"strong"` pins the writer under the per-pod strong-read cap (one permit
+/// per statement), absent takes the replica-eligible path. The same two
+/// directions as every other `/query` read.
+async fn read(
+    db: &buzz_db::Db,
+    route: ReadRoute,
+    query: &buzz_db::EventQuery,
+) -> Result<Vec<buzz_core::StoredEvent>, buzz_db::DbError> {
+    match route {
+        ReadRoute::Writer => {
+            db.query_events_strong("bridge_query", query.scope(), query)
+                .await
+        }
+        ReadRoute::Routed => {
+            db.query_events_routed(query.scope(), "bridge_query", query)
+                .await
+        }
+    }
+}
+
+/// The error of a failed branch read, as the general path answers it. A strong
+/// read the writer could not serve (a full cap or a writer acquire timeout) is
+/// also named by the filter's shape and the caller's actor type.
+fn read_failed(
+    e: &buzz_db::DbError,
+    route: ReadRoute,
+    filter: &nostr::Filter,
+    caller: &ProvenCaller,
+) -> (StatusCode, Json<Value>) {
+    if route == ReadRoute::Writer && e.is_connection_unavailable() {
+        let kinds: Vec<u16> = filter.kinds.iter().flatten().map(|k| k.as_u16()).collect();
+        let tag_keys: String = filter.generic_tags.keys().map(|t| t.as_char()).collect();
+        tracing::warn!(
+            ?kinds,
+            tag_keys,
+            actor = crate::metrics::actor_type(caller.admitted_agent),
+            "strong read failed: database unavailable"
+        );
+    }
+    db_read_error("query error", e)
+}
 
 /// Whether a filter of the request carries `buzz:mentions-groups`, which counts
 /// only while group mentions are on (`mentionable_groups`): with the switch off
@@ -40,6 +86,7 @@ pub(crate) async fn query(
     state: &AppState,
     tenant: &TenantContext,
     pubkey: &nostr::PublicKey,
+    caller: &ProvenCaller,
     raw_filters: &[Value],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let bad = |message: &str| api_error(StatusCode::BAD_REQUEST, message);
@@ -61,6 +108,11 @@ pub(crate) async fn query(
         BeforeId::Valid(id) if filter.until.is_some() => Some(id),
         BeforeId::Valid(_) => return Err(bad("before_id requires until to be set")),
     };
+    // Read-your-writes opt-in, rejected before any DB work as on the general
+    // path. The pair is one filter, so its `consistency` governs every
+    // statement of both sides.
+    let route = resolve_read_route(&raw_filters[0])
+        .map_err(|()| bad("consistency must be \"strong\" when present"))?;
 
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
@@ -107,17 +159,15 @@ pub(crate) async fn query(
     }
 
     let db = state.db.clone();
-    let own_read = db.query_events_routed(own.scope(), "bridge_query", &own);
+    let own_read = read(&db, route, &own);
     let group_read = crate::reader_groups::read_branches(group_queries, |query| {
         let db = db.clone();
-        async move {
-            db.query_events_routed(query.scope(), "bridge_query", &query)
-                .await
-        }
+        async move { read(&db, route, &query).await }
     });
     let (own, groups) = tokio::join!(own_read, group_read);
-    let mut branches = groups.map_err(|e| db_read_error("query error", &e))?;
-    branches.push(own.map_err(|e| db_read_error("query error", &e))?);
+    let fail = |e: &buzz_db::DbError| read_failed(e, route, &filter, caller);
+    let mut branches = groups.map_err(|e| fail(&e))?;
+    branches.push(own.map_err(|e| fail(&e))?);
     let page = crate::reader_groups::merge(branches, filter.limit);
 
     let events = page
