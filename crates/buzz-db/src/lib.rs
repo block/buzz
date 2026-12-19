@@ -64,6 +64,9 @@ mod store;
 /// Concurrency caps whose limit can change at runtime.
 pub mod concurrency_gate;
 
+/// The channels a reader may read a kind of without reading the channel.
+pub mod grant_set;
+
 /// Database error types.
 pub mod error;
 
@@ -133,6 +136,7 @@ pub use concurrency_gate::{ConcurrencyGate, GatePermit};
 pub use error::{DbError, Result};
 pub use event::{ChannelHeadPrecondition, ChannelHeadWriteStatus, DeletionTarget};
 pub use event::{EventQuery, DEFAULT_MAX_PAGE_LIMIT};
+pub use grant_set::GrantSet;
 pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};
 pub use nip_fi_disconnect::{

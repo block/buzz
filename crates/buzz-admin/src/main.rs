@@ -1011,8 +1011,9 @@ async fn reconcile_channels(
             }
         }
 
-        // kind:39002 — members
-        {
+        // kind:39002 — members. The relay signs no member list for a channel
+        // with a membership authority: its list is the authority's.
+        if channel.membership_authority.is_none() {
             let tags = buzz_db::channel::group_members_tags(
                 &channel_id_str,
                 Some(&channel.identity()),

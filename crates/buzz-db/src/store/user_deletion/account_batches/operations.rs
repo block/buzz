@@ -126,7 +126,7 @@ pub(super) const OPERATIONS: &[Operation] = &[
     delete("agent_grant_admissions", "owner=decode($2,'hex')",
         "jsonb_build_object('event_id',encode(event_id,'hex'))", "event_id=decode($3->>'event_id','hex')"),
     delete("relay_invites", "created_by=$2", ID_KEY, ID_MATCH),
-    delete("channel_members", "pubkey=decode($2,'hex')", MEMBER_KEY, MEMBER_MATCH),
+    delete("channel_members", account_memberships!("pubkey=decode($2,'hex')"), MEMBER_KEY, MEMBER_MATCH),
     delete("join_policy_acceptances", "pubkey=$2",
         "jsonb_build_object('pubkey',pubkey,'policy_version',policy_version)",
         "pubkey=$3->>'pubkey' AND policy_version=$3->>'policy_version'"),
