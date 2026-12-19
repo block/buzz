@@ -158,9 +158,10 @@ The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
 the conversation preview, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
-events to its rows uses the same rule (below). A thread's unread and push do
-not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+events to its rows uses the same rule (below). A thread you are part of
+still goes unread on an agents-only reply. Such a reply can also wake a
+phone unless [agents-only filtering](#push) is enabled and the lease opts
+in. A direct mention in a reply still qualifies.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -603,8 +604,9 @@ permission to preview a message. Keep excluded candidates unmarked.
 Apply the nullable lease migration before deploying the relay. A renewal
 by an older relay changes the generation, so the previous opt-in no
 longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
-node accepts v2 and serves the signed preview lookup. On rollback stop
-advertising first and serve existing leases until they expire.
+node accepts v2 and serves signed `POST /buzz/v1/push/eligible` requests.
+On rollback stop advertising first and serve existing leases until they
+expire.
 
 ## Moving over from NIP-RS
 

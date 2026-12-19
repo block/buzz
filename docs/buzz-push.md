@@ -9,7 +9,9 @@ stable specification after validating the design through launch and use.
   clients must distinguish gets a new version.
 - A relay lists `buzz-push-lease-v2` only while
   `BUZZ_PUSH_LEASE_V2_ADVERTISED=true` (off by default; turn it on once every
-  node behind the origin accepts v2 and serves the signed preview lookup).
+  node behind the origin accepts v2 and serves the signed
+  [`POST /buzz/v1/push/eligible`](buzz-v1-activity.md#push-preview-eligibility)
+  lookup).
   Keep it off during mixed-version deployment. A client sends a NIP-PL v2 lease, the
   only version with the optional `skip_aware` member, only where it is listed,
   and retries once as v1 if a node rejects it. It is an extension name, not a
