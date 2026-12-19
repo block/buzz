@@ -76,7 +76,7 @@ async fn try_create_group(
 }
 
 /// A person, and an agent whose NIP-OA owner the relay has recorded.
-async fn person_and_agent(state: &AppState, tenant: &TenantContext) -> (Keys, Keys) {
+pub(super) async fn person_and_agent(state: &AppState, tenant: &TenantContext) -> (Keys, Keys) {
     let (owner, agent) = (Keys::generate(), Keys::generate());
     for keys in [&owner, &agent] {
         state

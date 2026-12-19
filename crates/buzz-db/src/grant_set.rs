@@ -144,6 +144,83 @@ impl<'a> IntoIterator for &'a GrantSet {
     }
 }
 
+/// The member lists (kind:39002, NIP-MA) a reader may read without reading
+/// their channels, which carry the list each grant is bound to, with the
+/// channels they cover as a [`GrantSet`] built once: the same owner as the
+/// other grants, so no caller scans a list of grants per name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListGrants {
+    grants: Vec<crate::membership_authority::ListGrant>,
+    channels: GrantSet,
+}
+
+impl ListGrants {
+    /// No grants.
+    pub const fn new() -> Self {
+        Self {
+            grants: Vec::new(),
+            channels: GrantSet::new(),
+        }
+    }
+
+    /// The grants, and the set of the channels they cover.
+    pub fn from_grants(grants: Vec<crate::membership_authority::ListGrant>) -> Self {
+        let channels = GrantSet::from_ids(grants.iter().map(|grant| grant.channel));
+        Self { grants, channels }
+    }
+
+    /// Whether there is no grant.
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+
+    /// The channels the grants cover.
+    pub fn channels(&self) -> &GrantSet {
+        &self.channels
+    }
+
+    /// The grants, in the order they were given.
+    pub fn as_slice(&self) -> &[crate::membership_authority::ListGrant] {
+        &self.grants
+    }
+
+    /// The grants of the channels among `names`: what a filter that names
+    /// channels reads of them. The channels are found by one lookup per name;
+    /// only when some grant is dropped are the grants walked once. Returns
+    /// before allocating when there are no names or no grants.
+    pub fn named_in(&self, names: &[Uuid]) -> Self {
+        if self.is_empty() || names.is_empty() {
+            return Self::new();
+        }
+        let wanted = self.channels.named_in(names);
+        if wanted.len() == self.channels.len() {
+            return self.clone();
+        }
+        Self::from_grants(
+            self.grants
+                .iter()
+                .filter(|grant| wanted.contains(&grant.channel))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Keep only the grants of channels in `allowed` (a token's channels).
+    pub fn retain_in(&mut self, allowed: &[Uuid]) {
+        if self.is_empty() {
+            return;
+        }
+        let allowed: HashSet<&Uuid> = allowed.iter().collect();
+        *self = Self::from_grants(
+            self.grants
+                .iter()
+                .filter(|grant| allowed.contains(&grant.channel))
+                .cloned()
+                .collect(),
+        );
+    }
+}
+
 /// Whether any of `names` is among `channels`. One name is a direct scan of
 /// `channels`; several are indexed once and `channels` is scanned once, so the
 /// cost is `names + channels`, not their product. Returns before allocating

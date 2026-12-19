@@ -85,10 +85,15 @@ pub async fn handle_admitted_req(
     state: Arc<AppState>,
 ) {
     let mut access = crate::access::ReadLog::req(&conn, &sub_id, &filters);
-    let (conn_id, pubkey, token_channel_ids) = {
+    let (conn_id, pubkey, token_channel_ids, authority_only) = {
         match conn.auth_state_snapshot() {
             AuthState::Authenticated(ctx) => {
-                if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
+                // A key admitted only as a named authority holds no scope; its
+                // reads are narrowed to its grants below.
+                if !ctx.scopes.is_empty()
+                    && !ctx.scopes.contains(&Scope::MessagesRead)
+                    && !crate::api::relay_members::is_authority_only(&ctx.scopes)
+                {
                     super::close::refuse_if_owner_with_notice(
                         &sub_id,
                         owner,
@@ -102,7 +107,12 @@ pub async fn handle_admitted_req(
                     return;
                 }
 
-                (conn.conn_id, ctx.pubkey.to_bytes(), ctx.channel_ids.clone())
+                (
+                    conn.conn_id,
+                    ctx.pubkey.to_bytes(),
+                    ctx.channel_ids.clone(),
+                    crate::api::relay_members::is_authority_only(&ctx.scopes),
+                )
             }
             _ => {
                 super::close::refuse_if_owner_with_notice(
@@ -120,6 +130,27 @@ pub async fn handle_admitted_req(
         }
     };
     let pubkey_bytes = pubkey.to_vec();
+
+    // A key admitted only as a channel's named membership authority (NIP-MA)
+    // reads that channel's metadata and member list, through the grants below,
+    // and nothing else: any other kind is refused as to any non-member.
+    if authority_only
+        && !filters
+            .iter()
+            .all(super::membership_authority::authority_only_may_read_filter)
+    {
+        super::close::refuse_if_owner_with_notice(
+            &sub_id,
+            owner,
+            super::membership_authority::NOT_A_RELAY_MEMBER,
+            super::membership_authority::NOT_A_RELAY_MEMBER,
+            &conn,
+            &state,
+        )
+        .await;
+        access.deny("not_relay_member");
+        return;
+    }
 
     // A live mention subscription (see `crate::addressed`): validate it and
     // match on the filter without its opt-in marker, which events do not carry.
@@ -315,26 +346,73 @@ pub async fn handle_admitted_req(
     // The metadata this reader may read without the channel (NIP-MA), looked
     // up once when any filter reads kind:39000: history reads it, and live
     // routing follows it.
-    let group_metadata_channels = within_token_scope(
-        resolve_group_metadata_channels(filters.iter(), &cached_access, &named_only),
+    let group_metadata_channels = match resolve_group_metadata_channels(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        &cached_access,
+        &named_only,
+        authority_only,
+    )
+    .await
+    {
+        Ok(channels) => within_token_scope(channels, token_channel_ids.as_deref()),
+        Err(e) => {
+            warn!(
+                conn_id = %conn_id,
+                sub_id = %sub_id,
+                error_kind = %e.kind(),
+                "Group metadata lookup failed"
+            );
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some(history_read_closed_reason(&e, addressed)),
+                &conn,
+                &state,
+            )
+            .await;
+            access.error("database_error");
+            return;
+        }
+    };
+    // The lists this reader may read without the channel (NIP-MA), from the
+    // same access read as the metadata above, so that both are known before
+    // an explicit channel is authorized.
+    let member_list_grants = list_grants_within_token_scope(
+        resolve_member_list_grants(filters.iter(), &cached_access, &named_only, authority_only),
         token_channel_ids.as_deref(),
     );
-    // A channel a filter names with `#h` for kind:39000 that this reader may
-    // read the metadata of without reading the channel (NIP-MA) counts as
-    // authorized below, so an explicit `#h` read is not refused; the filter's
-    // own query then reads only that kind from it ([`grant_group_metadata`]).
-    // Only a metadata filter that names channels asks, and with no grants no
-    // name is looked at.
-    let metadata_read_channels: HashSet<uuid::Uuid> = if group_metadata_channels.is_empty() {
+    // A channel a filter names for kind:39000 or kind:39002 that this reader
+    // may read that kind of without reading the channel (NIP-MA) counts as
+    // authorized below, `#h` and `#d` alike, so an explicit read is not
+    // refused; the filter's own query then reads only that kind from it
+    // ([`grant_group_metadata`], [`grant_member_lists`]). With no grant no name
+    // is looked at; with some, each name is one lookup.
+    let grants = Grants {
+        metadata: &group_metadata_channels,
+        lists: member_list_grants.channels(),
+    };
+    let granted_read_channels: HashSet<uuid::Uuid> = if grants.is_empty() {
         HashSet::new()
     } else {
         filters
             .iter()
-            .filter(|filter| filter_reads_group_metadata(filter))
-            .flat_map(super::system_channels::h_named_channels)
-            .filter(|channel| group_metadata_channels.contains(channel))
+            .flat_map(|filter| {
+                super::system_channels::named_channels(filter)
+                    .filter(|channel| grants.covers(filter, channel))
+                    .collect::<Vec<_>>()
+            })
             .collect()
     };
+    // It has no channel access of its own: whatever the membership rows or the
+    // open-channel rules would have given it is dropped, so only the grants
+    // below reach anything.
+    if authority_only {
+        accessible_channels.clear();
+        named_only = Default::default();
+    }
     let authorized_requested_channels = requested_channel_ids.as_ref().map(|requested| {
         // The requested names are the short side: they are indexed, and the
         // reader's channel lists are scanned once, not hashed whole.
@@ -346,7 +424,7 @@ pub async fn handle_admitted_req(
             .iter()
             .copied()
             .filter(|channel_id| {
-                covered.contains(channel_id) || metadata_read_channels.contains(channel_id)
+                covered.contains(channel_id) || granted_read_channels.contains(channel_id)
             })
             .collect::<Vec<_>>()
     });
@@ -609,6 +687,7 @@ pub async fn handle_admitted_req(
                     &named_only,
                     live_names,
                     &group_metadata_channels,
+                    member_list_grants.channels(),
                 )
             };
             (filter.clone(), scope)
@@ -689,7 +768,11 @@ pub async fn handle_admitted_req(
                     &accessible_channels,
                     &named_only,
                 );
-                if names_only_unreadable_channels(filter, &filter_scope, &group_metadata_channels) {
+                let grants = Grants {
+                    metadata: &group_metadata_channels,
+                    lists: member_list_grants.channels(),
+                };
+                if names_only_unreadable_channels(filter, &filter_scope, &grants) {
                     return None;
                 }
                 let mut params = filter_to_query_params(
@@ -714,6 +797,7 @@ pub async fn handle_admitted_req(
                 // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
                 params.reader = Some(pubkey_bytes.clone());
                 grant_group_metadata(&mut params, filter, &group_metadata_channels, &filter_scope);
+                grant_member_lists(&mut params, filter, &member_list_grants, &filter_scope);
                 Some((idx, per_filter_channel, params))
             })
             .collect();
@@ -722,6 +806,10 @@ pub async fn handle_admitted_req(
         let mut admits_group_metadata = vec![false; filters.len()];
         for (idx, _, params) in &filter_queries {
             admits_group_metadata[*idx] = params.admits_group_metadata();
+        }
+        let mut admits_member_lists = vec![false; filters.len()];
+        for (idx, _, params) in &filter_queries {
+            admits_member_lists[*idx] = params.admits_member_lists();
         }
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
@@ -841,12 +929,15 @@ pub async fn handle_admitted_req(
                 }
 
                 if let Some(ch_id) = stored.channel_id {
-                    // A kind:39000 the reader may read without reading the
-                    // channel (NIP-MA) was admitted by the query itself.
-                    let metadata_admitted = admits_group_metadata[idx]
-                        && stored.event.kind.as_u16() as u32
-                            == buzz_core::kind::KIND_NIP29_GROUP_METADATA;
-                    if !filter_scope.contains(&ch_id) && !metadata_admitted {
+                    // A kind:39000 or a member list the reader may read without
+                    // reading the channel (NIP-MA) was admitted by the query
+                    // itself.
+                    let kind = stored.event.kind.as_u16() as u32;
+                    let admitted = (admits_group_metadata[idx]
+                        && kind == buzz_core::kind::KIND_NIP29_GROUP_METADATA)
+                        || (admits_member_lists[idx]
+                            && kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS);
+                    if !filter_scope.contains(&ch_id) && !admitted {
                         continue;
                     }
                 }
@@ -1567,25 +1658,86 @@ pub(crate) fn filter_reads_group_metadata(filter: &Filter) -> bool {
 /// Every other grant is the reader's cached one, which comes with its
 /// memberships (`access`, [`crate::state::ChannelAccess::metadata_grants`]), so
 /// a reader with no authority channel costs nothing extra.
-pub(crate) fn resolve_group_metadata_channels<'a>(
+///
+/// A key admitted only as a channel's named authority (NIP-MA) reads the
+/// metadata of every channel it is the authority of, open or private (an open
+/// channel's is readable by members, which it is not), and no other.
+pub(crate) async fn resolve_group_metadata_channels<'a>(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8],
     mut filters: impl Iterator<Item = &'a Filter>,
     access: &crate::state::ChannelAccess,
     named_only: &super::system_channels::NamedOnlyChannels,
-) -> std::sync::Arc<buzz_db::GrantSet> {
+    authority_only: bool,
+) -> Result<std::sync::Arc<buzz_db::GrantSet>, buzz_db::DbError> {
     if !filters.any(filter_reads_group_metadata) {
-        return std::sync::Arc::default();
+        return Ok(std::sync::Arc::default());
     }
-    std::sync::Arc::new(buzz_db::GrantSet::from_ids(
+    if authority_only {
+        let Ok(reader) = nostr::PublicKey::from_slice(reader) else {
+            return Ok(std::sync::Arc::default());
+        };
+        return Ok(std::sync::Arc::new(buzz_db::GrantSet::from_ids(
+            state
+                .db
+                .authority_channels(buzz_db::Scope::User(community, reader))
+                .await?,
+        )));
+    }
+    Ok(std::sync::Arc::new(buzz_db::GrantSet::from_ids(
         named_only.grants().metadata_with(access.metadata_grants()),
-    ))
+    )))
+}
+
+/// The channels a reader may read of a filter's kind past its channel scope:
+/// each grant opens its channel to the kinds it covers, and to no other.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Grants<'a> {
+    /// Channels whose kind:39000 it may read ([`resolve_group_metadata_channels`]).
+    pub(crate) metadata: &'a buzz_db::GrantSet,
+    /// Channels whose kind:39002 it may read ([`resolve_member_list_grants`]).
+    pub(crate) lists: &'a buzz_db::GrantSet,
+}
+
+/// No grant at all, for `Grants::default()`.
+static NO_GRANTS: buzz_db::GrantSet = buzz_db::GrantSet::new();
+
+impl Default for Grants<'_> {
+    fn default() -> Self {
+        Self {
+            metadata: &NO_GRANTS,
+            lists: &NO_GRANTS,
+        }
+    }
+}
+
+impl Grants<'_> {
+    /// No kind is granted for any channel.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.metadata.is_empty() && self.lists.is_empty()
+    }
+
+    /// Whether a grant of `channel` covers what `filter` asks for.
+    pub(crate) fn covers(&self, filter: &Filter, channel: &uuid::Uuid) -> bool {
+        (filter_reads_group_metadata(filter) && self.metadata.contains(channel))
+            || (filter_reads_member_lists(filter) && self.lists.contains(channel))
+    }
+
+    /// Whether a grant covers any of `names` for what `filter` asks: one
+    /// lookup per name.
+    pub(crate) fn any_covers(&self, filter: &Filter, names: &[uuid::Uuid]) -> bool {
+        (filter_reads_group_metadata(filter) && self.metadata.any_of(names))
+            || (filter_reads_member_lists(filter) && self.lists.any_of(names))
+    }
 }
 
 /// Whether `filter` names channels (`#h`, or `#d` of a group-state filter) and
 /// the reader may read none of them for what the filter asks, so it reads
 /// nothing and is not queried. `readable` is the filter's own channel scope
 /// ([`super::system_channels::filter_channel_scope`], computed once for the
-/// filter); for a filter that reads kind:39000, one of the reader's
-/// `metadata_grants` (NIP-MA) is readable too.
+/// filter); a channel one of the reader's [`Grants`] covers for the filter's
+/// kinds (NIP-MA) is readable too.
 ///
 /// A row has to match every tag the filter names, so `#h` and `#d` each need a
 /// readable channel of their own: a readable `#h` channel does not admit a
@@ -1594,20 +1746,15 @@ pub(crate) fn resolve_group_metadata_channels<'a>(
 pub(crate) fn names_only_unreadable_channels(
     filter: &Filter,
     readable: &[uuid::Uuid],
-    metadata_grants: &buzz_db::GrantSet,
+    grants: &Grants<'_>,
 ) -> bool {
-    let grants = if filter_reads_group_metadata(filter) {
-        metadata_grants
-    } else {
-        &buzz_db::GrantSet::new()
-    };
     // The names a filter holds are tested against the grants by lookup and
     // against the readable channels by one scan with the names indexed: a
     // roster filter that names nothing allocates nothing, and a filter that
     // names thousands of channels costs names plus channels, not their product.
     let unreadable = |names: Vec<uuid::Uuid>| {
         !names.is_empty()
-            && !grants.any_of(&names)
+            && !grants.any_covers(filter, &names)
             && !buzz_db::grant_set::any_named_in(&names, readable)
     };
     unreadable(super::system_channels::h_named_channels(filter).collect())
@@ -1688,6 +1835,106 @@ pub(crate) fn grant_group_metadata(
     query.group_metadata_channels = Some(granted);
 }
 
+/// Whether `filter` asks for kind:39002, a channel's member list.
+pub(crate) fn filter_reads_member_lists(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    })
+}
+
+/// The member lists `reader` may read without reading the channel (NIP-MA, see
+/// `Db::member_list_grants`) for a request when any of its `filters` reads
+/// kind:39002; empty otherwise. Pass the result to [`grant_member_lists`] for
+/// each query built from those filters.
+///
+/// Like the metadata grants they come with the reader's `access`, in the read
+/// of its memberships, and share its cache entry and drops (a list that
+/// removes the reader drops its membership entry), and the grants of the
+/// channels the request names outside its cached access come from the named
+/// access lookup (`named_only`), which answers for exactly those, so there is
+/// no read of their own. A key admitted only as a channel's named authority reads the
+/// lists of the channels it is the authority of, not those of a channel it was
+/// removed from: the grants that cover the current list, not a removing one.
+pub(crate) fn resolve_member_list_grants<'a>(
+    mut filters: impl Iterator<Item = &'a Filter>,
+    access: &crate::state::ChannelAccess,
+    named_only: &super::system_channels::NamedOnlyChannels,
+    authority_only: bool,
+) -> buzz_db::grant_set::ListGrants {
+    if !filters.any(filter_reads_member_lists) {
+        return buzz_db::grant_set::ListGrants::new();
+    }
+    buzz_db::grant_set::ListGrants::from_grants(
+        named_only
+            .grants()
+            .lists_with(access.list_grants())
+            .into_iter()
+            .filter(|grant| !authority_only || grant.list_id.is_none())
+            .collect(),
+    )
+}
+
+/// `grants` narrowed to what a channel-scoped token may touch, as
+/// [`within_token_scope`] does for channels.
+pub(crate) fn list_grants_within_token_scope(
+    mut grants: buzz_db::grant_set::ListGrants,
+    allowed: Option<&[uuid::Uuid]>,
+) -> buzz_db::grant_set::ListGrants {
+    if let Some(allowed) = allowed {
+        grants.retain_in(allowed);
+    }
+    grants
+}
+
+/// Let `query` read the kind:39002 `grants` cover (see
+/// [`resolve_member_list_grants`]) past its channel scope. Only a query that
+/// reads kind:39002 uses them, and only for that kind.
+///
+/// A filter that names channels with `#h` reads the grants of those only, as
+/// [`grant_group_metadata`] does: otherwise the grants of the reader's other
+/// channels would widen the filter's requested channel set again, counting in
+/// its COUNT and taking its page slots.
+pub(crate) fn grant_member_lists(
+    query: &mut EventQuery,
+    filter: &Filter,
+    grants: &buzz_db::grant_set::ListGrants,
+    scope: &[uuid::Uuid],
+) {
+    // Narrowed to the channels the filter names with `#h` and, for a
+    // group-state filter, `#d`: a row has to match every tag it names.
+    let mut granted = grants.clone();
+    if !granted.is_empty() {
+        let by_h: Vec<uuid::Uuid> = super::system_channels::h_named_channels(filter).collect();
+        if !by_h.is_empty() {
+            granted = granted.named_in(&by_h);
+        }
+        let by_d: Vec<uuid::Uuid> = super::system_channels::d_named_channels(filter).collect();
+        if !by_d.is_empty() {
+            granted = granted.named_in(&by_d);
+        }
+    }
+    let reads_lists = query
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains(&(buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as i32)));
+    if granted.is_empty() || !reads_lists {
+        return;
+    }
+    // One `#h` channel the reader may read only the list of: its other kinds
+    // stay unread (the channel scope is empty) and its list comes from the
+    // grant, as for [`grant_group_metadata`].
+    if let Some(channel) = query.channel_id {
+        if granted.channels().contains(&channel) && !scope.contains(&channel) {
+            query.channel_id = None;
+            query.channel_ids = Some(Vec::new());
+            query.channel_ids_include_global = false;
+        }
+    }
+    query.member_list_grants = granted.as_slice().to_vec();
+}
+
 /// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
 ///
 /// Each filter is queried independently so that per-filter `limit` and time
@@ -1737,6 +1984,12 @@ fn filter_to_query_params(
 
     // Push author filter into SQL. Single-author uses the indexed `pubkey` column;
     // multi-author uses the `authors` IN-list pushdown added in the pure-nostr PR.
+    //
+    // A group-state read without `authors` defaults to the relay's key, which
+    // signed every such row but one: a channel with a membership authority has
+    // that key's kind:39002 as its member list (NIP-MA), so a read that wants
+    // kind:39002 matches it too.
+    let reads_member_lists = filter_reads_member_lists(filter);
     let (pubkey, authors) = match filter.authors.as_ref() {
         Some(a) if a.len() == 1 => (a.iter().next().map(|pk| pk.to_bytes().to_vec()), None),
         Some(a) if !a.is_empty() => (
@@ -1752,6 +2005,8 @@ fn filter_to_query_params(
         }
         _ => (None, None),
     };
+    let pubkey_is_relay_default =
+        filter.authors.is_none() && super::system_channels::filter_is_group_state_only(filter);
 
     // Push event IDs into SQL via the `ids` IN-list pushdown.
     let ids = filter.ids.as_ref().and_then(|id_set| {
@@ -1858,6 +2113,7 @@ fn filter_to_query_params(
         channel_id,
         kinds,
         pubkey,
+        authority_lists: pubkey_is_relay_default && reads_member_lists,
         since,
         until,
         limit: Some(limit),
@@ -2832,11 +3088,11 @@ mod tests {
         let by_d: Filter =
             serde_json::from_value(serde_json::json!({"kinds": [39000], "#d": named})).unwrap();
         let started = std::time::Instant::now();
-        assert!(names_only_unreadable_channels(
-            &by_d,
-            &ids,
-            &buzz_db::GrantSet::from_ids(ids.clone())
-        ));
+        let grants = Grants {
+            metadata: &buzz_db::GrantSet::from_ids(ids.clone()),
+            lists: &buzz_db::GrantSet::new(),
+        };
+        assert!(names_only_unreadable_channels(&by_d, &ids, &grants));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "{:?}",
@@ -2888,17 +3144,16 @@ mod tests {
 
     /// Each channel pin on a history query maps to the scope that names it.
     /// A filter naming a channel the reader has no read of for what it asks
-    /// is skipped before its query. A private channel whose kind:39000 the
-    /// reader may read without the channel does not admit a filter for its
-    /// other kinds; one that names no channel is never skipped. A filter that
-    /// names channels with both `#h` and `#d` needs a readable channel under
-    /// each: a readable `#h` channel does not admit a `#d` lookup of a private
-    /// one, and the reverse.
-    /// Mutation: ignore the kind (`reads_metadata` true always) → the kind:39001
-    /// filter is queried (RED); skip only filters naming no readable channel
-    /// when `metadata_grants` is empty → the 39000 grant is dropped (RED); take
-    /// `#h` and `#d` names as one set again (`any` over both) → the sibling
-    /// filter is queried (RED).
+    /// is skipped before its query. A private channel whose kind:39000 or
+    /// kind:39002 the reader may read without the channel does not admit a
+    /// filter for its other kinds; one that names no channel is never skipped. A
+    /// filter that names channels with both `#h` and `#d` needs a readable
+    /// channel under each: a readable `#h` channel does not admit a `#d` lookup
+    /// of a private one, and the reverse.
+    /// Mutation: ignore the kind in `Grants::covers` → the kind:39001 filter is
+    /// queried (RED); drop the metadata or the list branch → its grant is lost
+    /// (RED); take `#h` and `#d` names as one set again (`any` over both) → the
+    /// sibling filter is queried (RED).
     #[test]
     fn a_filter_naming_only_unreadable_channels_is_not_queried() {
         let private = uuid::Uuid::new_v4();
@@ -2907,38 +3162,55 @@ mod tests {
         let by_h = |kinds: serde_json::Value, channel: uuid::Uuid| {
             filter(serde_json::json!({"kinds": kinds, "#h": [channel.to_string()]}))
         };
-        let grants = buzz_db::GrantSet::from_ids([private]);
-        // The metadata grant admits the kind:39000 filter, not the others.
-        assert!(!names_only_unreadable_channels(
-            &by_h(serde_json::json!([39000]), private),
-            &[],
-            &grants
-        ));
-        assert!(names_only_unreadable_channels(
-            &by_h(serde_json::json!([39001]), private),
-            &[],
-            &grants
-        ));
+        let metadata = Grants {
+            metadata: &buzz_db::GrantSet::from_ids([private]),
+            ..Grants::default()
+        };
+        let lists = Grants {
+            lists: &buzz_db::GrantSet::from_ids([private]),
+            ..Grants::default()
+        };
+        let none = Grants::default();
+        // The metadata grant admits the kind:39000 filter, the list grant the
+        // kind:39002 one, and neither the other's, nor any other kind.
+        for (grants, kind, skipped) in [
+            (&metadata, 39000, false),
+            (&metadata, 39001, true),
+            (&metadata, 39002, true),
+            (&lists, 39002, false),
+            (&lists, 39000, true),
+            (&lists, 9, true),
+            (&none, 39000, true),
+        ] {
+            assert_eq!(
+                names_only_unreadable_channels(
+                    &by_h(serde_json::json!([kind]), private),
+                    &[],
+                    grants
+                ),
+                skipped,
+                "kind {kind}"
+            );
+        }
         // A readable channel admits any kind; a mixed list is read for the readable one.
         assert!(!names_only_unreadable_channels(
             &by_h(serde_json::json!([9]), readable),
             &[readable],
-            &buzz_db::GrantSet::new()
+            &none
         ));
         let both = filter(
             serde_json::json!({"kinds": [9], "#h": [private.to_string(), readable.to_string()]}),
         );
-        assert!(!names_only_unreadable_channels(&both, &[readable], &grants));
-        // Naming no channel is never skipped, nor is a grant-less reader of nothing named.
+        assert!(!names_only_unreadable_channels(
+            &both,
+            &[readable],
+            &metadata
+        ));
+        // Naming no channel is never skipped.
         assert!(!names_only_unreadable_channels(
             &filter(serde_json::json!({"kinds": [9]})),
             &[],
-            &buzz_db::GrantSet::new()
-        ));
-        assert!(names_only_unreadable_channels(
-            &by_h(serde_json::json!([9]), private),
-            &[],
-            &buzz_db::GrantSet::new()
+            &none
         ));
     }
 
@@ -2962,36 +3234,42 @@ mod tests {
         assert!(names_only_unreadable_channels(
             &mixed(serde_json::json!([39000]), readable, private),
             &[readable],
-            &buzz_db::GrantSet::new()
+            &Grants::default()
         ));
         assert!(names_only_unreadable_channels(
             &mixed(serde_json::json!([39000]), private, readable),
             &[readable],
-            &buzz_db::GrantSet::new()
+            &Grants::default()
         ));
         // A readable channel under each tag is read.
         assert!(!names_only_unreadable_channels(
             &mixed(serde_json::json!([39000]), readable, readable),
             &[readable],
-            &buzz_db::GrantSet::new()
+            &Grants::default()
         ));
         // The metadata grant is a read of the `#d` channel's kind:39000 only
         // while the `#h` side is readable too; for another kind it is not.
         assert!(!names_only_unreadable_channels(
             &mixed(serde_json::json!([39000]), readable, private),
             &[readable],
-            &buzz_db::GrantSet::from_ids([private])
+            &Grants {
+                metadata: &buzz_db::GrantSet::from_ids([private]),
+                ..Grants::default()
+            }
         ));
         assert!(names_only_unreadable_channels(
             &mixed(serde_json::json!([39001]), readable, private),
             &[readable],
-            &buzz_db::GrantSet::from_ids([private])
+            &Grants {
+                metadata: &buzz_db::GrantSet::from_ids([private]),
+                ..Grants::default()
+            }
         ));
         // `#d` of a filter that is not group-state only names no channel.
         assert!(!names_only_unreadable_channels(
             &mixed(serde_json::json!([39000, 9]), readable, private),
             &[readable],
-            &buzz_db::GrantSet::new()
+            &Grants::default()
         ));
     }
 
@@ -4647,6 +4925,13 @@ mod tests {
             );
             assert_eq!(q.pubkey.as_ref(), Some(&relay), "kinds {kinds}");
             assert_eq!(q.authors, None, "kinds {kinds}");
+            // Only a read that wants kind:39002 also matches an authority
+            // channel's list (NIP-MA).
+            assert_eq!(
+                q.authority_lists,
+                kinds.as_array().is_some_and(|k| k.contains(&39002.into())),
+                "kinds {kinds}"
+            );
         }
 
         let named = query_params(
@@ -4656,6 +4941,13 @@ mod tests {
         );
         assert_ne!(named.pubkey.as_ref(), Some(&relay), "named author wins");
         assert!(named.pubkey.is_some());
+        assert!(!named.authority_lists, "a named author reads only its own");
+        let named_lists = query_params(
+            &parse(serde_json::json!({"kinds": [39002], "authors": [author]})),
+            None,
+            community,
+        );
+        assert!(!named_lists.authority_lists);
 
         for other in [
             serde_json::json!({"kinds": [39000, 1], "#d": ["a"]}),
@@ -4665,6 +4957,7 @@ mod tests {
             let q = query_params(&parse(other.clone()), None, community);
             assert_eq!(q.pubkey, None, "{other}");
             assert_eq!(q.authors, None, "{other}");
+            assert!(!q.authority_lists, "{other}");
         }
     }
 

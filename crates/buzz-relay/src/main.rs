@@ -1332,6 +1332,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     ));
     info!("Admin outbox delivery worker started");
 
+    // Authority discovery worker: re-signs a channel's discovery events when
+    // the refresh that follows an accepted authority list failed, retrying
+    // until it succeeds (NIP-MA).
+    outbox_workers.push((
+        "authority discovery worker",
+        tokio::spawn(
+            buzz_relay::handlers::authority_discovery_worker::worker(&state)
+                .run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Authority discovery worker started");
+
     // Relays that predate the generic outbox queued deliveries in
     // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
     // what is left there until a later release drops the table.
