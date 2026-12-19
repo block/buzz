@@ -237,8 +237,9 @@ change (rows changed in the 30 seconds before the marker are sent again).
   position your own post moved;
 - a new preview: a top-level message in a conversation, a reply in a thread,
   or an edit of a conversation's preview;
-- archiving a channel or hiding a DM: it returns the conversation's row and
-  fresh `totals`, whatever `kinds` asks for. Unarchiving, and unhiding a DM
+- archiving a channel or hiding a DM: it returns fresh `totals`, and the
+  conversation's row when `kinds` asks for its kind. A read of threads alone
+  does not see it. Unarchiving, and unhiding a DM
   without a new message (re-opening it), are not reported: read page one
   after either if the totals matter.
 - joining or leaving a channel. Joining returns the conversation's row however

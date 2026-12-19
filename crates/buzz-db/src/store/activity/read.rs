@@ -261,8 +261,9 @@ fn mentioned_since_sql() -> String {
 /// author's read position without their counter, and an `audience=agents` post
 /// does not move the shared row, so a read position moved to a message that
 /// arrived since the marker reports it too. Archiving a channel or hiding a
-/// DM changes only what the totals count, so either reports its conversation
-/// whatever `kinds` asks for: the read then recounts. Only channels of the types the
+/// DM changes what the totals count, so either reports its conversation and
+/// the read recounts. A read of threads alone does not look for it. Only
+/// channels of the types the
 /// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
 /// shows it. A conversation also changed when the person's position in its
