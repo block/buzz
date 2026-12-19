@@ -20,6 +20,17 @@ use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_A
 Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
 one second.
 
+The private metrics endpoint exposes `webhook_gateway_delivery_outcomes_total`
+with one label, `outcome`. Each settled delivery counts once as `queued`,
+`no_matching_rule`, `render_failed` (including partial failures), or `failed`.
+Each retryable deferral counts as `deferred`, so a delivery can contribute more
+than once across attempts. Use `webhook_gateway_forward_total` for relay attempts.
+
+To trace queued and unmatched deliveries by ID, temporarily set
+`RUST_LOG=error,buzz_webhook_gateway=warn,buzz_webhook_gateway::delivery_outcome=debug`.
+By default, failures log warnings and deferred warnings are limited to one
+per minute per gateway process. The counter excludes IDs and payloads.
+
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
 expressions. Send a new `operation_id`, a higher `revision`, and the desired
 `channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.

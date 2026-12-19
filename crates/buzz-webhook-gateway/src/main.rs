@@ -217,7 +217,7 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "buzz_webhook_gateway", "gateway-info");
-            tracing::info!(target: "buzz_webhook_gateway::delivery_outcome", "delivery-outcome");
+            tracing::debug!(target: "buzz_webhook_gateway::delivery_outcome", "delivery-outcome");
             tracing::warn!(target: "buzz_webhook_gateway", "gateway-warn");
             tracing::warn!(target: "sqlx", "dependency-warn");
             tracing::error!(target: "sqlx", "dependency-error");
@@ -232,7 +232,7 @@ mod tests {
     fn default_log_filter_keeps_gateway_warnings_and_dependency_errors() {
         let logs = emitted(None);
         assert!(logs.contains("gateway-warn"), "{logs}");
-        assert!(logs.contains("delivery-outcome"), "{logs}");
+        assert!(!logs.contains("delivery-outcome"), "{logs}");
         assert!(logs.contains("dependency-error"), "{logs}");
         assert!(!logs.contains("gateway-info"), "{logs}");
         assert!(!logs.contains("dependency-warn"), "{logs}");

@@ -28,10 +28,13 @@ async fn settled_delivery_logs_outcomes_without_payloads() {
             self.0.make_writer()
         }
     }
+    let handle = buzz_webhook_gateway::metrics::install().unwrap();
     let logs = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .json()
-        .with_env_filter(log_env_filter(None))
+        .with_env_filter(log_env_filter(Some(
+            "buzz_webhook_gateway=warn,buzz_webhook_gateway::delivery_outcome=debug",
+        )))
         .with_writer(LogWriter(logs.clone()))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -113,6 +116,17 @@ async fn settled_delivery_logs_outcomes_without_payloads() {
         failure(unbound),
         "caller-selected routing requires a registered source-agent"
     );
+    let scrape = handle.render();
+    for (name, count) in [
+        ("queued", 1),
+        ("no_matching_rule", 1),
+        ("render_failed", 2),
+        ("failed", 2),
+    ] {
+        let expected =
+            format!("webhook_gateway_delivery_outcomes_total{{outcome=\"{name}\"}} {count}");
+        assert!(scrape.lines().any(|line| line == expected), "{scrape}");
+    }
     let bytes = logs.lock().unwrap();
     let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
         .into_iter()
@@ -120,8 +134,8 @@ async fn settled_delivery_logs_outcomes_without_payloads() {
         .collect();
     assert_eq!(events.len(), 6);
     for (id, class, count, level, error) in [
-        (empty, "no_matching_rule", 0, "WARN", None),
-        (queued, "queued", 1, "INFO", None),
+        (empty, "no_matching_rule", 0, "DEBUG", None),
+        (queued, "queued", 1, "DEBUG", None),
         (
             broken,
             "render_failed",
