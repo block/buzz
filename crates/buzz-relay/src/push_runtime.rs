@@ -132,6 +132,7 @@ async fn matcher_loop(state: &AppState) {
 /// batch's named-only channels (system channels and any type added later), and
 /// its listed channels, where a mention reaches a non-member.
 struct MatchContext {
+    skip_agents_only: bool,
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
@@ -178,6 +179,7 @@ async fn load_match_context(
         .into_iter()
         .collect();
     Ok(MatchContext {
+        skip_agents_only: state.config.push_skip_agents_only_enabled,
         leases,
         memberships,
         named_only,
@@ -320,6 +322,19 @@ fn match_job(
         Some(channel) if context.listed.contains(&channel) => mentioned_readers(&job.event.event),
         _ => HashSet::new(),
     };
+    // Only remove wakes. A mention never bypasses membership, filters,
+    // ignore rules or the subscription's p-tag limit.
+    let event = &job.event.event;
+    let agents_only = context.skip_agents_only && !buzz_core::attention::earns_attention(event);
+    let title = agents_only && is_thread_title(event.kind.as_u16(), &event.tags);
+    let tagged: HashSet<_> = if agents_only && !title {
+        mentioned_readers(event)
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     for lease in &context.leases {
         let author_hex = hex::encode(&lease.author);
         if !reader_authorized_for_event(&job.event.event, &author_hex) {
@@ -372,6 +387,9 @@ fn match_job(
             }
         }
         let Some(class) = class else { continue };
+        if agents_only && lease.skip_aware && (title || !tagged.contains(&author_hex)) {
+            continue;
+        }
         let event_deadline = job.event.event.created_at.as_secs() as i64 + EVENT_USEFUL_SECS;
         let expires_at = lease.expires_at.min(event_deadline);
         if expires_at <= Utc::now().timestamp() {
@@ -387,6 +405,22 @@ fn match_job(
         });
     }
     Ok(wakes)
+}
+
+/// Whether `event` claims to be a thread title (NIP-TT): a top-level kind 9
+/// with exactly one tag named `thread-title`, and that tag is
+/// `["thread-title", "1"]`.
+fn is_thread_title(kind: u16, tags: &nostr::Tags) -> bool {
+    let mut titles = tags.iter().filter(|tag| {
+        tag.as_slice()
+            .first()
+            .is_some_and(|name| name == "thread-title")
+    });
+    let one_claim = titles
+        .next()
+        .is_some_and(|tag| tag.as_slice() == ["thread-title", "1"])
+        && titles.next().is_none();
+    kind == 9 && one_claim && buzz_core::nip10::parse_thread_markers(tags).reply.is_none()
 }
 
 /// The pubkeys `event` mentions with a `p` tag. Workflow owner attribution
@@ -926,6 +960,90 @@ mod tests {
     use tokio::sync::Mutex;
 
     #[test]
+    fn agents_only_match_respects_each_installation_and_real_mentions() {
+        let reader = nostr::Keys::generate().public_key();
+        let channel = uuid::Uuid::new_v4();
+        let lease = |id: &str, skip_aware| buzz_db::push::MatchLease {
+            author: reader.to_bytes().to_vec(),
+            installation_id: id.to_owned(),
+            generation: 1,
+            subscriptions: serde_json::json!([{"filter":{"kinds":[9]}, "class":"default"}]),
+            expires_at: Utc::now().timestamp() + 3600,
+            skip_aware,
+        };
+        let mut context = MatchContext {
+            skip_agents_only: true,
+            leases: vec![lease("phone", true), lease("tablet", false)],
+            memberships: [(channel, reader.to_bytes().to_vec())]
+                .into_iter()
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+        };
+        let wakes = |ctx: &MatchContext, tags: &[&[&str]]| {
+            let job = channel_job(channel, tags);
+            match_job(&job, ctx)
+                .unwrap()
+                .into_iter()
+                .map(|w| w.installation_id)
+                .collect::<Vec<_>>()
+        };
+        let agents: &[&str] = &["audience", "agents"];
+        let me = reader.to_hex();
+        let other = nostr::Keys::generate().public_key().to_hex();
+        let mention: &[&str] = &["p", &me];
+        let title: &[&str] = &["thread-title", "1"];
+        assert_eq!(wakes(&context, &[]), ["phone", "tablet"]);
+        assert_eq!(wakes(&context, &[agents]), ["tablet"]);
+        assert_eq!(wakes(&context, &[agents, &["p", &other]]), ["tablet"]);
+        assert_eq!(wakes(&context, &[agents, mention]), ["phone", "tablet"]);
+        assert_eq!(
+            wakes(&context, &[agents, &["p", &me.to_ascii_uppercase()]]),
+            ["phone", "tablet"]
+        );
+        assert_eq!(wakes(&context, &[agents, mention, title]), ["tablet"]);
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, mention, title, &["e", "bad", "", "reply"]]
+            ),
+            ["tablet"]
+        );
+        let root = "ab".repeat(32);
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, mention, title, &["e", &root, "", "reply"]]
+            ),
+            ["phone", "tablet"]
+        );
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, &["buzz:workflow", "true"], &["p", &me, "", "owner"]]
+            ),
+            ["tablet"]
+        );
+        context.skip_agents_only = false;
+        assert_eq!(wakes(&context, &[agents, title]), ["phone", "tablet"]);
+    }
+
+    fn channel_job(channel: uuid::Uuid, tags: &[&[&str]]) -> buzz_db::push::BatchedMatch {
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tags(
+                tags.iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+            )
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        buzz_db::push::BatchedMatch {
+            event: buzz_core::StoredEvent::new(event, Some(channel)),
+            attempt: 1,
+        }
+    }
+
+    #[test]
     fn gift_wrap_match_requires_self_p_filter_and_recipient() {
         let recipient = nostr::Keys::generate();
         let other = nostr::Keys::generate();
@@ -968,7 +1086,9 @@ mod tests {
         let future = uuid::Uuid::new_v4();
         let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
         let context = |keys: &nostr::Keys, filter: Value| MatchContext {
+            skip_agents_only: false,
             leases: vec![buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: author(keys),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -1058,6 +1178,7 @@ mod tests {
         let lease = |keys: &nostr::Keys| {
             let me = keys.public_key().to_hex();
             buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: author(keys),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -1070,6 +1191,7 @@ mod tests {
             }
         };
         let context = MatchContext {
+            skip_agents_only: false,
             leases: vec![lease(&owner), lease(&agent)],
             memberships: [&owner, &agent]
                 .into_iter()
@@ -1115,6 +1237,7 @@ mod tests {
         let gated = |mentioned: &[&nostr::Keys]| {
             let me = agent.public_key().to_hex();
             let context = MatchContext {
+                skip_agents_only: false,
                 leases: vec![buzz_db::push::MatchLease {
                     subscriptions: serde_json::json!([{
                         "filter": {"kinds": [9], "#p": [me]},
@@ -1164,7 +1287,9 @@ mod tests {
         let system = uuid::Uuid::new_v4();
         let me = outsider.public_key().to_hex();
         let context = |filter: Value| MatchContext {
+            skip_agents_only: false,
             leases: vec![buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: outsider.public_key().to_bytes().to_vec(),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -1433,6 +1558,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: &[n as u8 + 42; 32],
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -1596,6 +1722,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: &[n as u8 + 42; 32],
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -1728,6 +1855,7 @@ mod postgres_tests {
                     expires_at: i64::MAX / 2,
                 },
                 buzz_db::push::ActiveLease {
+                    skip_aware: false,
                     endpoint_hash: &[42; 32],
                     endpoint_grant: "opaque-grant",
                     max_class: "default",

@@ -561,6 +561,27 @@ user actually saw. `mark_through` takes the greatest; only
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
 
+### Push
+
+Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
+`BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
+relay skips messages tagged `["audience","agents"]` unless they mention
+the lease author. Workflow owner attribution is not a mention. An
+agents-only thread title stays quiet even when it mentions the reader.
+Subscriptions, including the phone's DM mute choices, still determine
+which messages can match. Already queued wakes keep their delivery rules.
+
+#### Older phones and deploy order
+
+Apply the nullable lease migration before deploying the relay. A renewal
+by an older relay changes the generation, so the previous opt-in no
+longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
+node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
+extension signals lease support alone. Before opting in, clients that
+need signed preview lookups must also check for `buzz-v1-push-eligible`.
+On rollback stop advertising first and serve existing leases until they
+expire.
+
 ## Moving over from NIP-RS
 
 The relay cannot read NIP-RS: its blobs are encrypted to their owner. Every
