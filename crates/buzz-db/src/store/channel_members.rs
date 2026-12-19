@@ -498,6 +498,19 @@ pub struct ChannelIdentity {
     pub created_by: Vec<u8>,
 }
 
+/// What a roster check compares: the relay's live kind:39002 of a channel and
+/// the rows it must say, read on one connection.
+/// See [`Db::relay_roster_state`].
+#[derive(Debug, Clone)]
+pub struct RelayRosterState {
+    /// The channel's identity tags, as the roster publishes them.
+    pub identity: Option<ChannelIdentity>,
+    /// The active members, in the order the roster lists them.
+    pub members: Vec<MemberRecord>,
+    /// The tags of the relay's live kind:39002.
+    pub live_tags: Vec<Vec<String>>,
+}
+
 /// Why the relay may not sign the member list of a channel with a membership
 /// authority: only the authority's own list is the roster (NIP-MA).
 const RELAY_SIGNED_LIST_REFUSAL: &str =
@@ -539,6 +552,28 @@ impl LockedMemberSnapshot {
         .fetch_optional(self.tx.conn())
         .await?;
         Ok(value.map(|timestamp| timestamp.timestamp() as u64))
+    }
+
+    /// The tags of the relay's live kind:39002 of this channel, read behind the
+    /// lock, or `None` when it has none. A refresh compares them with the
+    /// roster it would sign and leaves a list that already says so alone.
+    pub async fn live_member_event_tags(&mut self) -> Result<Option<Vec<Vec<String>>>> {
+        let community_id = self.tx.community();
+        let tags: Option<String> = sqlx::query_scalar(
+            "SELECT tags::text FROM events WHERE community_id = $1 AND kind = 39002 \
+             AND pubkey = $2 AND channel_id = $3 AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(self.relay_pubkey.as_slice())
+        .bind(self.channel_id)
+        .fetch_optional(self.tx.conn())
+        .await?;
+        tags.map(|tags| {
+            serde_json::from_str::<Vec<Vec<String>>>(&tags)
+                .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))
+        })
+        .transpose()
     }
 
     /// Replace the relay-authored member snapshot on this guard's existing
@@ -1029,6 +1064,9 @@ pub(crate) async fn put_members_with_event(
             results.into_iter().filter_map(Result::err).collect(),
         ));
     }
+    // The relay re-signs the channel's roster after the commit, best effort; a
+    // failure is retried from this item, which commits with the membership.
+    crate::membership_authority::queue_discovery_refresh(&mut tx, channel_id).await?;
     tx.commit().await?;
     Ok(MemberPutEventWrite::Applied { stored, results })
 }
@@ -3313,6 +3351,10 @@ impl Db {
                 )
                 .await?);
         remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
+        // The relay re-signs the channel's roster after the commit, best
+        // effort; a failure is retried from this item, which commits with the
+        // removal.
+        crate::membership_authority::queue_discovery_refresh(&mut tx, channel_id).await?;
         tx.commit().await?;
         Ok((stored, true))
     }
@@ -3401,6 +3443,64 @@ impl Db {
     pub async fn get_members(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
         let (community_id, channel_id) = scope.channel_key()?;
         get_members(&self.pool, community_id, channel_id).await
+    }
+
+    /// The facts a roster check needs: the relay's live kind:39002 of the
+    /// channel and the rows behind it. `None` when the relay's list is not the
+    /// channel's roster (the channel names a membership authority, whose lists
+    /// are the roster and which the table follows), when the relay has no live
+    /// list (nothing is served, which a taken-down list also is), or when the
+    /// channel is gone. Three statements on one writer connection.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "relay_roster_state", system = "postgresql")]
+    pub async fn relay_roster_state(
+        &self,
+        scope: Scope,
+        relay_pubkey: &[u8],
+    ) -> Result<Option<RelayRosterState>> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let channel = sqlx::query_as::<_, (String, Vec<String>, Vec<u8>, Option<Vec<u8>>)>(
+            "SELECT channel_type::text, labels, created_by, membership_authority \
+             FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((channel_type, labels, created_by, None)) = channel else {
+            return Ok(None);
+        };
+        let members = select_active_members(&mut conn, community_id, channel_id).await?;
+        let tags: Option<String> = sqlx::query_scalar(
+            "SELECT tags::text FROM events WHERE community_id = $1 AND kind = 39002 \
+             AND pubkey = $2 AND channel_id = $3 AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(relay_pubkey)
+        .bind(channel_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(tags) = tags else {
+            return Ok(None);
+        };
+        let live_tags = serde_json::from_str::<Vec<Vec<String>>>(&tags)
+            .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))?;
+        Ok(Some(RelayRosterState {
+            identity: Some(ChannelIdentity {
+                channel_type,
+                labels,
+                created_by,
+            }),
+            members,
+            live_tags,
+        }))
     }
 
     /// Return a channel roster used to build or validate an event mutation.

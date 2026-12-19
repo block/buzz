@@ -1,17 +1,21 @@
-//! The durable follow-up of an accepted authority list: re-signing the
+//! The durable follow-up of a committed membership change: re-signing the
 //! channel's discovery events (kind:39000 and kind:39001, whose admins follow
-//! the list).
+//! the membership, and the relay's kind:39002 roster).
 //!
-//! The relay re-signs them after the list commits, best effort. A list that
-//! changes membership also queues an item of the generic outbox
+//! The relay re-signs them after the change commits, best effort. An accepted
+//! authority list that changes membership, and an ordinary kind:9000 or
+//! kind:9001 applied to a channel, also queue an item of the generic outbox
 //! (`buzz_db::outbox`, kind [`KIND`]) in the same transaction, due after a
-//! short grace. [`worker`] runs it by re-signing from the channel's current
+//! short grace. A strong read of the channel's member list runs the same
+//! refresh while the item is pending, so it never serves a roster the refresh
+//! has not caught up. [`worker`] runs it by re-signing from the channel's current
 //! roster, retrying with backoff until it succeeds, so a failed refresh never
 //! leaves the relay's admin list disagreeing with the accepted membership. It
 //! does not take a live event's timestamp as proof of a refresh (each
 //! replacement is stamped past the last, so two changes in one second can leave
 //! a newer event that still shows the older roster); it compares tags, and
-//! leaves an event that already carries the current ones alone.
+//! leaves an event, the roster included, that already carries the current ones
+//! alone.
 
 use buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND;
 use buzz_db::Scope;
