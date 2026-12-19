@@ -783,6 +783,33 @@ fn reject_home_id_h_tag(event: &Event) -> Result<(), IngestError> {
     Ok(())
 }
 
+/// Refuse any event submitted through non-import admission carrying the
+/// reserved `buzz:import-source` tag (or any `buzz:import-*` provenance tag).
+///
+/// Historical import events are signed only by the relay inside
+/// `/buzz/v1/imports` and are excluded from activity previews, unread counts,
+/// and DM resurfacing (`buzz_core::attention::earns_attention`). Rejecting the
+/// reserved tag in common non-import admission — covering live WebSocket/HTTP
+/// events and scheduled inner messages alike, even when
+/// `BUZZ_CHANNEL_IMPORT_ENABLED=false` — prevents members from forging quiet
+/// live messages or suppressing live DM resurfacing.
+fn reject_reserved_import_tags(event: &Event) -> Result<(), IngestError> {
+    let has_reserved_import_tag = event.tags.iter().any(|tag| {
+        tag.as_slice()
+            .first()
+            .map(String::as_str)
+            .is_some_and(|name| {
+                name == buzz_core::attention::IMPORT_SOURCE_TAG || name.starts_with("buzz:import-")
+            })
+    });
+    if has_reserved_import_tag {
+        return Err(IngestError::Rejected(
+            "invalid: import provenance tag is reserved".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Extract a channel UUID from the `"h"` NIP-29 group tag.
 pub(crate) fn extract_channel_id(event: &Event) -> Option<Uuid> {
     for tag in event.tags.iter() {
@@ -3152,8 +3179,10 @@ async fn ingest_event_in_mode(
     }
 
     // Before any store read or write: the all-zero id marks channel-less rows,
-    // so a client may not name it as a channel.
+    // so a client may not name it as a channel, and `buzz:import-*` provenance
+    // tags are reserved for relay-signed historical imports.
     reject_home_id_h_tag(&event)?;
+    reject_reserved_import_tags(&event)?;
 
     // Scheduled inner messages were already verified by `open_scheduled_message`;
     // skip a second Schnorr verification on the check and release paths.
@@ -9867,5 +9896,38 @@ mod postgres_tests {
         let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await;
+    }
+
+    #[test]
+    fn non_import_admission_rejects_reserved_import_provenance_tags() {
+        let keys = nostr::Keys::generate();
+        let plain = EventBuilder::new(Kind::Custom(9), "hello")
+            .tags([nostr::Tag::parse(["h", &Uuid::new_v4().to_string()]).expect("h")])
+            .sign_with_keys(&keys)
+            .expect("sign");
+        assert!(reject_reserved_import_tags(&plain).is_ok());
+
+        for tag in [
+            vec![buzz_core::attention::IMPORT_SOURCE_TAG, "slack"],
+            vec![buzz_core::attention::IMPORT_SOURCE_TAG],
+            vec!["buzz:import-channel", "deadbeef"],
+            vec!["buzz:import-id", "1700000000.000100"],
+            vec!["buzz:import-author", "U1"],
+        ] {
+            let forged = EventBuilder::new(Kind::Custom(9), "forged")
+                .tags([
+                    nostr::Tag::parse(["h", &Uuid::new_v4().to_string()]).expect("h"),
+                    nostr::Tag::parse(tag.clone()).expect("tag"),
+                ])
+                .sign_with_keys(&keys)
+                .expect("sign");
+            assert!(
+                matches!(
+                    reject_reserved_import_tags(&forged),
+                    Err(IngestError::Rejected(msg)) if msg == "invalid: import provenance tag is reserved"
+                ),
+                "expected reserved tag rejection for {tag:?}"
+            );
+        }
     }
 }

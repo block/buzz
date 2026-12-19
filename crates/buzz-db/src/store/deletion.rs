@@ -11045,7 +11045,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .await
         .expect("fast-forward warmup");
         let ev = nostr::EventBuilder::new(nostr::Kind::Custom(9), "hello")
-            .tags([nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h")])
+            .tags([
+                nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h"),
+                nostr::Tag::parse([buzz_core::attention::IMPORT_SOURCE_TAG, "slack"])
+                    .expect("import tag"),
+            ])
             .custom_created_at(nostr::Timestamp::from(1_700_000_000))
             .sign_with_keys(&owner)
             .expect("sign");

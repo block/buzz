@@ -100,10 +100,15 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
    - Enforces a per-pod concurrency semaphore (`429 Too Many Requests` with
      `Retry-After` when busy), runs authorization, session-state, and
      idempotent duplicate-ack preflight before any media I/O or signing, and
-     checks the search outbox backfill queue bound (`429 Too Many Requests`
-     with `Retry-After` and `code: "search_outbox_busy"` when the outbox is at
-     or above the indexer's backfill bound so imports cannot queue an archive
-     ahead of fresh posts while search indexing is paused).
+     checks the search outbox backfill queue bound using the live effective
+     worker count (`BUZZ_SEARCH_INDEXER_WORKERS` capped by
+     `buzz.relay.search.indexer-workers`, or the conservative 1-worker bound
+     before flags initialize), returning `429 Too Many Requests` with
+     `Retry-After` and `code: "search_outbox_busy"` when at or above the bound
+     so imports cannot queue an archive ahead of fresh posts while search
+     indexing is paused. This check is a preflight threshold rather than a
+     queue reservation, so batches already admitted concurrently across pods
+     can briefly overshoot the bound.
    - Requires every imported message `created_at` to be older than
      `IMPORT_MIN_AGE_SECS` (30 days + 15-minute clock-skew margin); recent or
      future timestamps are rejected with `400 Bad Request` (`invalid_timestamp`).
