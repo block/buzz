@@ -111,6 +111,14 @@ pub struct EventQuery {
     /// `values` (NIP-01 tag matching), before SQL `LIMIT`. Entries with no
     /// values are ignored.
     pub tag_values: Vec<(String, Vec<String>)>,
+    /// Restrict results to events with a `p` tag whose value is exactly this
+    /// string and that is not a workflow's owner attribution
+    /// ([`buzz_core::filter::is_workflow_owner_attribution`]), before SQL
+    /// `LIMIT`: the match `filters_match` makes for `#p`. The
+    /// [`EventQuery::p_tag_hex`] join compares the lowercased value the mention
+    /// index stores, so a `p` tag signed in another case joins but does not
+    /// match here. Unset leaves the join as the only `#p` test.
+    pub p_tag_literal: Option<String>,
     /// Restrict results to events in any of these channels. By default,
     /// channel-less global events are retained so this can enforce a viewer's
     /// accessible-channel scope without hiding global events. Set
@@ -180,6 +188,7 @@ impl EventQuery {
             d_tag_values: None,
             custom_tag: None,
             tag_values: Vec::new(),
+            p_tag_literal: None,
             channel_ids: None,
             channel_ids_include_global: true,
             max_limit: None,
@@ -935,6 +944,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     }
 
     push_tag_value_filters(qb, col_prefix, &q.tag_values);
+    push_p_tag_literal(qb, col_prefix, q);
 
     push_d_tag_filter(qb, col_prefix, q);
 
@@ -1463,6 +1473,32 @@ fn push_author_only_visibility(
     qb.push(")");
 }
 
+// scope-lint: manual: pushes a tag test on the caller's row; reads no table
+/// AND [`EventQuery::p_tag_literal`]: a `p` tag with exactly that value that
+/// is not a workflow owner attribution, as `filters_match` reads `#p`. An
+/// attribution is `["p", <owner>, "", "owner"]` on an event that carries the
+/// exact tag `["buzz:workflow", "true"]`
+/// ([`buzz_core::filter::is_workflow_owner_attribution`]).
+///
+/// No containment prefilter: the rows reaching this test are already bounded
+/// by the `event_mentions` join, so the test only walks each candidate's tags.
+fn push_p_tag_literal(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    let Some(ref literal) = q.p_tag_literal else {
+        return;
+    };
+    qb.push(format!(
+        " AND EXISTS (SELECT 1 FROM jsonb_array_elements({col_prefix}tags) AS tag \
+         WHERE tag->>0 = 'p' AND tag->>1 = "
+    ))
+    .push_bind(literal.clone())
+    .push(format!(
+        " AND NOT (jsonb_array_length(tag) >= 4 AND tag->>3 = 'owner' \
+         AND EXISTS (SELECT 1 FROM jsonb_array_elements({col_prefix}tags) AS marker \
+         WHERE jsonb_array_length(marker) = 2 \
+         AND marker->>0 = 'buzz:workflow' AND marker->>1 = 'true')))"
+    ));
+}
+
 // scope-lint: manual: pushes a d_tag test only; reads no table
 /// AND the NIP-33 `d` match: one value, or any of [`EventQuery::d_tags`] as
 /// one array bind, so the number of values does not change the SQL text.
@@ -1821,6 +1857,7 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
     }
 
     push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);
+    push_p_tag_literal(&mut qb, col_prefix, q);
 
     // A `#p` count bounds time on the mention row only (see `push_mention_join`).
     let created = if q.p_tag_hex.is_some() {
@@ -6048,6 +6085,125 @@ mod postgres_tests {
             page,
             vec![newest[1].clone(), mid.clone(), oldest.clone()],
             "cursor page keeps the same-second sibling"
+        );
+    }
+
+    /// `p_tag_literal` keeps, before `LIMIT`, only the events `filters_match`
+    /// would keep for the same `#p`: a `p` tag with exactly that value that is
+    /// not a workflow owner attribution. The `#p` join alone also returns an
+    /// event whose `p` was signed in capitals (the mention index lowercases
+    /// it) and one whose only matching tag is an attribution beside a
+    /// capitalised plain one. The page and the COUNT agree, and a limit of one
+    /// is filled by the matching event, not by a newer one that fails.
+    ///
+    /// Mutations: drop `push_p_tag_literal` from either statement, or its
+    /// attribution clause → a row the matcher discards is returned, or the
+    /// workflow attribution case is kept → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn p_tag_literal_matches_the_post_filter_before_limit() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let author = Keys::generate();
+        let reader = Keys::generate().public_key().to_hex();
+        let upper = reader.to_ascii_uppercase();
+        let now = nostr::Timestamp::now().as_secs();
+        let workflow = || Tag::parse(["buzz:workflow", "true"]).unwrap();
+        let attribution = |value: &str| Tag::parse(["p", value, "", "owner"]).unwrap();
+        // Oldest first; the label is the case.
+        let cases: Vec<(&str, Vec<Tag>, bool)> = vec![
+            ("lowercase", vec![Tag::parse(["p", &reader]).unwrap()], true),
+            // A roster role on a plain event is a mention, not an attribution.
+            ("role", vec![attribution(&reader)], true),
+            ("capitals", vec![Tag::parse(["p", &upper]).unwrap()], false),
+            (
+                "attribution then capitals",
+                vec![
+                    workflow(),
+                    attribution(&reader),
+                    Tag::parse(["p", &upper]).unwrap(),
+                ],
+                false,
+            ),
+            (
+                "attribution then lowercase",
+                vec![
+                    workflow(),
+                    attribution(&reader),
+                    Tag::parse(["p", &reader]).unwrap(),
+                ],
+                true,
+            ),
+        ];
+        let mut expected = Vec::new();
+        let mut label_of = std::collections::HashMap::new();
+        for (i, (label, tags, kept)) in cases.into_iter().enumerate() {
+            let event = EventBuilder::new(Kind::Custom(9), format!("case {i}"))
+                .tags(tags)
+                .custom_created_at(nostr::Timestamp::from(now - 800 + i as u64 * 10))
+                .sign_with_keys(&author)
+                .unwrap();
+            insert_event(&pool, community, &event, Some(channel))
+                .await
+                .unwrap();
+            // The production mention insert: lowercases the value and skips
+            // an owner attribution.
+            crate::runtime::insert_mentions(
+                &pool,
+                crate::Scope::Channel(community, channel),
+                &event,
+            )
+            .await
+            .unwrap();
+            label_of.insert(event.id.as_bytes().to_vec(), label);
+            if kept {
+                expected.push(label);
+            }
+        }
+        expected.reverse();
+
+        let mut q = EventQuery::for_community(community);
+        q.p_tag_hex = Some(reader.clone());
+        q.channel_id = Some(channel);
+        q.kinds = Some(vec![9]);
+        let labels = |rows: Vec<StoredEvent>| -> Vec<&str> {
+            rows.iter()
+                .map(|row| label_of[&row.event.id.as_bytes().to_vec()])
+                .collect()
+        };
+        // Without the literal, the join returns every case, newest first; the
+        // matcher the relay applies afterwards keeps exactly the expected ones.
+        let joined = query_events(&pool, &q).await.unwrap();
+        assert_eq!(
+            joined.len(),
+            5,
+            "the join alone does not tell the cases apart"
+        );
+        let post_filter = nostr::Filter::new().custom_tag(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::P),
+            reader.clone(),
+        );
+        let kept_by_matcher: Vec<&str> = joined
+            .iter()
+            .filter(|row| buzz_core::filter::filters_match(std::slice::from_ref(&post_filter), row))
+            .map(|row| label_of[&row.event.id.as_bytes().to_vec()])
+            .collect();
+        assert_eq!(kept_by_matcher, expected, "the cases are the matcher's");
+
+        q.p_tag_literal = Some(reader.clone());
+        assert_eq!(labels(query_events(&pool, &q).await.unwrap()), expected);
+        assert_eq!(
+            count_events(&pool, &q).await.unwrap(),
+            expected.len() as i64,
+            "the COUNT applies the same test"
+        );
+        // The newest case fails; a page of one is the newest that matches.
+        q.limit = Some(1);
+        assert_eq!(
+            labels(query_events(&pool, &q).await.unwrap()),
+            [expected[0]]
         );
     }
 
