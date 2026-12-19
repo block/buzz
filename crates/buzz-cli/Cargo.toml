@@ -46,6 +46,7 @@ httpdate = { workspace = true }
 
 # Typed event builders for all write operations
 buzz-sdk = { workspace = true }
+buzz-import = { workspace = true, features = ["slack-zip"] }
 buzz-core = { workspace = true, features = ["http-client"] }
 
 # Base64 encoding — NIP-98 event serialization for Authorization header
