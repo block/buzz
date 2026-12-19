@@ -194,7 +194,6 @@ pub async fn create_channel(
     .await
     .map_err(|e| name_or_handle_taken(e, Some(name), handle.as_deref()))?;
 
-    // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
     sqlx::query(concat!(
         r#"
         INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -202,7 +201,7 @@ pub async fn create_channel(
         ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
             sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
             "#,
-        member_since_on_rejoin_sql!(),
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
         r#",
             removed_at = NULL,
             removed_by = NULL,
@@ -495,7 +494,6 @@ async fn insert_initial_channel_members(
     let community_id = tx.community();
 
     // Bootstrap the creator as owner.
-    // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
     sqlx::query(concat!(
         r#"
         INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -503,7 +501,7 @@ async fn insert_initial_channel_members(
         ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
             sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
             "#,
-        member_since_on_rejoin_sql!(),
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
         r#",
             removed_at = NULL,
             removed_by = NULL,

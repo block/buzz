@@ -257,7 +257,6 @@ impl ChannelMembershipLocks<'_> {
         let community_id = self.tx.community();
         crate::store::reference_check::require_channel(self.tx.conn(), community_id, channel_id)
             .await?;
-        // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
         sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -268,7 +267,7 @@ impl ChannelMembershipLocks<'_> {
                         AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
                     THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 "#,
-            member_since_on_rejoin_sql!(),
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
             r#",
                 removed_at = NULL,
                 removed_by = NULL,
@@ -1184,7 +1183,6 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
         let rows = sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -1196,7 +1194,7 @@ async fn put_members_on(
                         AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
                     THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 "#,
-            member_since_on_rejoin_sql!(),
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
             r#",
                 removed_at = NULL,
                 removed_by = NULL,
