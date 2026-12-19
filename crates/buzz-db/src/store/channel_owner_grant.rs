@@ -196,6 +196,7 @@ async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant>
     if let Some(stored) = find_grant(tx.conn(), request).await? {
         return Ok(stored);
     }
+    // scope-lint: manual: binds c.community_id = $1 before the grantable!() predicate
     let grantable: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2 AND ",
         grantable!(),
@@ -439,6 +440,7 @@ impl Db {
         name: &str,
     ) -> Result<Vec<ChannelCandidate>> {
         let community = scope.whole_community_key()?;
+        // scope-lint: manual: binds c.community_id = $1 before the grantable!() predicate
         let rows = sqlx::query(concat!(
             "SELECT c.id, c.created_by, c.created_at FROM channels c \
              WHERE c.community_id = $1 AND c.name = $2 AND ",
