@@ -15,6 +15,10 @@ mod artifact_sync_postgres_tests;
 pub mod auth;
 /// Pure NIP-29 channel membership-authority decisions (kinds 9000/9001/9022).
 pub mod channel_authz;
+/// Publishes the roster and channel notice of an operator's channel owner grant.
+pub mod channel_owner_grant_notice;
+#[cfg(test)]
+mod channel_owner_grant_notice_postgres_tests;
 /// Subscription close (CLOSE) handler.
 pub mod close;
 /// Per-key single-flight refresh with a minimum interval.
