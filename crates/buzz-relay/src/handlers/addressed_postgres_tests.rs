@@ -1868,3 +1868,126 @@ async fn a_message_does_not_mention_its_own_author_through_a_group() {
     let later = group_mention(&f, &bob, channel, &[team]).await;
     assert_eq!(reader.next_event().await, ("g".to_owned(), later));
 }
+
+/// Which constraint of the pair filter a group-side scenario checks.
+#[derive(Clone, Copy)]
+enum Constraint {
+    Authors,
+    ETag,
+    ExtraT,
+}
+
+/// The group side keeps every constraint of the pair filter except `#p` and
+/// the markers: with `authors`, `#e` or an extra `#t`, a reader gets, on the
+/// REQ, on `/query` and live, only the group mentions that satisfy it, as the
+/// `p` side does.
+async fn constraint_case(which: Constraint) {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let (h, g) = (channel.to_string(), team.to_string());
+    let anchor = publish(&f, &carol, 9, "anchor", &[&["h", &h]]).await;
+
+    // A group mention by `author`, with the extra tags a scenario asks for.
+    let post = |author: &Keys, e: bool, t: bool| {
+        let (f, h, g, anchor) = (&f, h.clone(), g.clone(), anchor.clone());
+        let author = author.clone();
+        async move {
+            let mut tags: Vec<Vec<&str>> = vec![vec!["h", &h], vec!["g", &g]];
+            if e {
+                tags.push(vec!["e", &anchor]);
+            }
+            if t {
+                tags.push(vec!["t", "topic"]);
+            }
+            let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+            publish(f, &author, 9, &format!("post {}", Uuid::new_v4()), &tags).await
+        }
+    };
+    // The scenario's filter, and which posts satisfy it.
+    let mut filter = groups_mentions(&bob);
+    let (hit, miss): (Box<dyn Fn() -> _>, Box<dyn Fn() -> _>) = match which {
+        Constraint::Authors => {
+            filter["authors"] = json!([alice.public_key().to_hex()]);
+            (
+                Box::new(|| post(&alice, false, false)),
+                Box::new(|| post(&carol, false, false)),
+            )
+        }
+        Constraint::ETag => {
+            filter["#e"] = json!([anchor]);
+            (
+                Box::new(|| post(&alice, true, false)),
+                Box::new(|| post(&alice, false, false)),
+            )
+        }
+        Constraint::ExtraT => {
+            filter["#t"] = json!([
+                crate::addressed::MARKER,
+                crate::addressed::GROUPS_MARKER,
+                "topic"
+            ]);
+            (
+                Box::new(|| post(&alice, false, true)),
+                Box::new(|| post(&alice, false, false)),
+            )
+        }
+    };
+    let (hit_old, _miss_old) = (hit().await, miss().await);
+
+    // Stored REQ.
+    let mut reader = Reader::connect(&f, &bob, None);
+    let frames = reader.req(&f, "g", vec![filter.clone()]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(
+        id_set(ids(&frames)),
+        id_set(vec![hit_old.clone()]),
+        "{frames:?}"
+    );
+
+    // `POST /query`.
+    let body = serde_json::to_vec(&[filter]).expect("body");
+    let Json(page) =
+        crate::api::bridge::query_as_member_for_test(&f.state, &f.tenant, &body, bob.public_key())
+            .await
+            .expect("query");
+    let listed: Vec<String> = page
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(id_set(listed), id_set(vec![hit_old]));
+
+    // Live: the post that fails the constraint is never delivered, the one
+    // that satisfies it is (and arrives first, so nothing leaked before it).
+    miss().await;
+    let live = hit().await;
+    assert_eq!(reader.next_event().await, ("g".to_owned(), live));
+}
+
+/// Mutation: build the group side without the filter's other constraints
+/// (`GroupSide::new` keeping only the kinds) → the stored REQ, `/query` and
+/// live delivery all return the post that fails the `authors` restriction →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_group_side_keeps_an_authors_restriction() {
+    constraint_case(Constraint::Authors).await;
+}
+
+/// Mutation: as above, for `#e` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_group_side_keeps_an_e_tag_restriction() {
+    constraint_case(Constraint::ETag).await;
+}
+
+/// Mutation: as above, for a `#t` value beside the markers → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_group_side_keeps_an_extra_t_value() {
+    constraint_case(Constraint::ExtraT).await;
+}
