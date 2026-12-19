@@ -45,6 +45,12 @@ const WARM_ATTEMPTS: u8 = 4;
 /// The span of history one step of the thread pass covers.
 const WARM_WINDOW_HOURS: i64 = 24;
 
+macro_rules! late_arrival_secs {
+    () => {
+        900
+    };
+}
+
 /// How long after its signed time an event may still arrive. Ingest refuses
 /// an event signed more than 900 s from the relay's clock
 /// (`MAX_TIMESTAMP_DRIFT_SECS` in `buzz-relay`'s ingest handler).
@@ -53,7 +59,12 @@ const WARM_WINDOW_HOURS: i64 = 24;
 /// its outbox row's time, so a notice retried or delayed by an outage can
 /// arrive later than this. Repair can miss such a notice only when its
 /// hand-off to the writer was lost too.
-pub(super) const LATE_ARRIVAL: &str = "interval '900 seconds'";
+pub(super) const LATE_ARRIVAL: &str = concat!("interval '", late_arrival_secs!(), " seconds'");
+/// [`LATE_ARRIVAL`] in seconds. The relay asserts at compile time that its
+/// live-ingest drift limit and the scheduled-send release window fit inside
+/// it, since the group-mention window drops a live message that arrives later.
+/// Both forms come from one macro, so they cannot differ.
+pub const LATE_ARRIVAL_SECS: i64 = late_arrival_secs!();
 
 /// A channel row `h` of channel `c` that is missing, behind the log, or names
 /// a deleted message or edit. "Behind" is one index probe, pruned to the

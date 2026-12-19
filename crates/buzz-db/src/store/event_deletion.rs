@@ -225,7 +225,7 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
         .await?
         .rows_affected(),
         CoordinateRemoval::Supersede => {
-            // scope-lint: manual: the UPDATE and the mention DELETE both bind community_id = $1; the macro tests the row only
+            // scope-lint: manual: the UPDATE and both mention DELETEs bind community_id = $1; the macro tests the row only
             let superseded: Vec<RetiredRow> = sqlx::query_as(concat!(
                 "WITH superseded AS ( \
                      UPDATE events SET deleted_at = NOW() \
@@ -237,6 +237,10 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
                      DELETE FROM event_mentions mention USING superseded \
                      WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
                      RETURNING mention.event_id, mention.pubkey_hex \
+                 ), superseded_reads AS ( \
+                     DELETE FROM group_mention_reads marker USING superseded \
+                     WHERE marker.community_id = $1 AND marker.event_id = superseded.id \
+                     RETURNING marker.event_id \
                  ) \
                  SELECT superseded.id, superseded.created_at, superseded.channel_id, \
                         superseded_mentions.pubkey_hex \
@@ -263,7 +267,7 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
     Ok(purged > 0 || soft_deleted > 0)
 }
 
-// scope-lint: manual: DELETE events and event_mentions both bind community_id = $1
+// scope-lint: manual: DELETE events, event_mentions and group_mention_reads all bind community_id = $1
 /// Purge live retention-free rows matching `$target`, plus their mention rows,
 /// and return the number of events removed.
 macro_rules! purge_retention_free_sql {
@@ -280,6 +284,10 @@ macro_rules! purge_retention_free_sql {
                  DELETE FROM event_mentions mention USING purged \
                  WHERE mention.community_id = $1 AND mention.event_id = purged.id \
                  RETURNING mention.event_id, mention.pubkey_hex \
+             ), purged_reads AS ( \
+                 DELETE FROM group_mention_reads marker USING purged \
+                 WHERE marker.community_id = $1 AND marker.event_id = purged.id \
+                 RETURNING marker.event_id \
              ) \
              SELECT purged.id, purged.created_at, purged.channel_id, purged_mentions.pubkey_hex \
              FROM purged LEFT JOIN purged_mentions ON purged_mentions.event_id = purged.id"

@@ -93,7 +93,7 @@ Read once at startup.
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
-| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups, and count a group mention in the `/buzz/v1` mention feed, unread total and read marker (docs/buzz-v1-activity.md). Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label. |
+| `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups, and count a group mention in the `/buzz/v1` mention feed, unread total and read marker, and in the bridge's `mentions` feed (docs/buzz-v1-activity.md). Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS` | `any` | Which agents a workflow may mention. |
 

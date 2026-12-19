@@ -229,12 +229,22 @@ no `event_mentions` row to stamp, so the relay keeps your read marker for it in
 `group_mention_reads`, written only when you read that one message; "mark unread
 from here" takes the markers back like a `p` mention's `read_at`. Reading the
 channel or thread through a later message clears it with no marker, as for `p`.
+A marker goes with its message, as a `p` mention's row does: when the message
+is purged, replaced by a newer version, or erased with its author's content.
+
+The mentions feed of the bridge (`feed_types: ["mentions"]`) lists group
+mentions too, with the same switch: the events that tag a group you are a
+member of now, in a channel you can access, in the same kinds as its `p`
+mentions, not your own and not deleted. It reads them back no further than
+`since` or the retention window, whichever is later, and lists a message that
+tags you and your group once.
 
 The group source is bounded as the `p` one is: it shares the 2,000-mention
 scan bound, always reads a time window (the retention window, or the account's
 start for the unread total), and names at most 32 groups per statement, in up
 to four statements. A person in more than 128 groups gets mentions of their
-128 most recently joined.
+128 most recently joined (by the time they first joined each group; a rejoin
+keeps it).
 
 A page examines at most 2,000 of the person's mentions. With `unread=true`, or
 when many of them cannot be shown (deleted, or in a channel the person left),

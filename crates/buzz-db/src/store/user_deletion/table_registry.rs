@@ -147,10 +147,10 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("git_repo_names", Keep, &[],
         "Repositories survive the user because other people use them; their names stay \
          registered to the owner's key."),
-    t("group_mention_reads", Handled, &[PurgeAccount],
-        "Account deletes the user's own read markers for messages that mentioned them \
-         through a group. A marker holds no content, and one left for another person \
-         names only an event id; it is never read once the event is deleted."),
+    t("group_mention_reads", Handled, &[PurgeContent, PurgeAccount],
+        "Content deletes other readers' read markers for the messages it erases or \
+         scrubs, as it does their mention rows. Account deletes the user's own read \
+         markers for messages that mentioned them through a group."),
     t("join_policy_acceptances", Handled, &[PurgeAccount],
         "Delete the user's policy acceptances."),
     t("media_backfill_requests", NotUserData, &[],

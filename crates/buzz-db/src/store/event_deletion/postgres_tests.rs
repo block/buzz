@@ -97,6 +97,35 @@ async fn counts(db: &Db, community: CommunityId, id: &[u8]) -> (i64, i64, i64) {
     (rows, live, mentions)
 }
 
+/// Give `id` one reader's group-mention read marker, as reading the message
+/// through a group mention does.
+async fn mark_read(db: &Db, community: CommunityId, id: &[u8]) {
+    sqlx::query(
+        "INSERT INTO group_mention_reads \
+         (community_id, actor, event_id, event_created_at, channel_id, received_at, read_at) \
+         SELECT community_id, $3, id, created_at, \
+                 COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid), created_at, NOW() \
+         FROM events WHERE community_id = $1 AND id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .bind(vec![9_u8; 32])
+    .execute(&db.pool)
+    .await
+    .expect("seed read marker");
+}
+
+async fn markers(db: &Db, community: CommunityId, id: &[u8]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM group_mention_reads WHERE community_id=$1 AND event_id=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("marker counts")
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn known_targets_across_months_are_exact_and_tenant_scoped() {
@@ -191,6 +220,8 @@ async fn retention_free_contract() {
                 // storing it is the whole replacement.
                 seed(&db, tenant, &ev, ch).await;
                 assert_eq!(counts(&db, tenant, ev.id.as_bytes()).await, (1, 1, 1));
+                mark_read(&db, tenant, ev.id.as_bytes()).await;
+                assert_eq!(markers(&db, tenant, ev.id.as_bytes()).await, 1);
             }
             let deletion = event(5, JAN - 1, vec![]);
             let wrong = DeletionTarget {
@@ -224,6 +255,7 @@ async fn retention_free_contract() {
                 .await
                 .is_err());
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
+            assert_eq!(markers(&db, community, ev.id.as_bytes()).await, 1);
             assert_eq!(
                 db.insert_deletion_event(
                     Scope::Home(community),
@@ -239,6 +271,10 @@ async fn retention_free_contract() {
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (0, 0, 0));
             assert_eq!(counts(&db, other, ev.id.as_bytes()).await, (1, 1, 1));
+            // The purge takes the read marker with the event, and only in the
+            // purged community.
+            assert_eq!(markers(&db, community, ev.id.as_bytes()).await, 0);
+            assert_eq!(markers(&db, other, ev.id.as_bytes()).await, 1);
             assert_eq!(
                 db.insert_deletion_event(
                     Scope::Home(community),
@@ -262,6 +298,7 @@ async fn retention_free_contract() {
             .await
             .expect("ID-only purge"));
             assert_eq!(counts(&db, other, ev.id.as_bytes()).await, (0, 0, 0));
+            assert_eq!(markers(&db, other, ev.id.as_bytes()).await, 0);
         }
     }
 }
