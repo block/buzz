@@ -107,9 +107,9 @@ impl Db {
                    facts.exact OR (facts.reader_tag AND NOT facts.workflow) AS mentioned,
                    facts.folded OR (facts.any_case AND NOT facts.workflow) AS tagged,
                    (e.kind = 9 AND facts.single_title AND NOT facts.reply) AS title,
-                   (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $6) AS needs_mention
+                   (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $5) AS needs_mention
               FROM push_leases l
-              CROSS JOIN unnest($5::bytea[]) WITH ORDINALITY AS wanted(id, position)
+              CROSS JOIN unnest($4::bytea[]) WITH ORDINALITY AS wanted(id, position)
               JOIN push_wake_outbox o ON o.community_id = l.community_id
                AND o.endpoint_hash = l.endpoint_hash AND o.event_id = wanted.id
                AND o.author = l.author AND o.installation_id = l.installation_id
@@ -142,7 +142,7 @@ impl Db {
                AND l.expires_at > EXTRACT(EPOCH FROM now())::bigint
                AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint
                AND o.state = 'delivered'
-               AND (cm.pubkey IS NOT NULL OR e.channel_id IS NULL OR e.channel_id = $6
+               AND (cm.pubkey IS NOT NULL OR e.channel_id IS NULL OR e.channel_id = $5
                     OR EXISTS (SELECT 1 FROM channels WHERE community_id = $1
                          AND id = e.channel_id AND {listed}))
              ORDER BY wanted.position LIMIT 64"#,
@@ -157,7 +157,6 @@ impl Db {
             .bind(community.as_uuid())
             .bind(actor.to_bytes().as_slice())
             .bind(installation)
-            .bind(crate::store::activity::HORIZON_SECONDS as f64)
             .bind(ids)
             .bind(crate::channel_to_db(None))
             .fetch_all(&mut *connection)
