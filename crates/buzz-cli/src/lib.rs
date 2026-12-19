@@ -296,6 +296,14 @@ enum Cmd {
     /// agents) that by default only their owners and admins can add to
     #[command(subcommand)]
     Groups(GroupsCmd),
+    /// Publish a channel's member list as its membership authority (NIP-MA),
+    /// hand the channel on, or give a channel one
+    #[command(subcommand)]
+    Members(MembersCmd),
+    /// List and decide the pending membership requests of a channel with a
+    /// membership authority (NIP-MA)
+    #[command(subcommand)]
+    Requests(RequestsCmd),
     /// Get and set channel canvas documents
     #[command(subcommand)]
     Canvas(CanvasCmd),
@@ -968,6 +976,149 @@ impl GroupRoleArg {
     }
 }
 
+/// `buzz members`: the member list (kind:39002) of a channel with a
+/// membership authority (NIP-MA). Only the authority signs it; the relay
+/// applies the newest one it accepts.
+#[derive(Subcommand)]
+pub enum MembersCmd {
+    /// Sign and publish a channel's whole member list as its membership authority
+    ///
+    /// Every list is the whole list: people left off are removed. Name the
+    /// members with the role flags, or start from the channel's current list
+    /// with --from-current and change it with role flags and --remove. The
+    /// channel type, creator and community come from the channel's kind:39000,
+    /// which the authority reads even in a private channel it isn't a member
+    /// of (the community from the relay's NIP-11 when an older relay leaves
+    /// the tag off); --type, --creator and --community override them. When
+    /// this identity created the channel, the list names its own key as the
+    /// authority, as NIP-MA requires.
+    ///
+    /// --hand-off gives the channel to another key, or back to the relay with
+    /// `none`. --upgrade, signed by an owner of a channel without an authority,
+    /// gives it one. Prints {event_id, accepted, message}.
+    #[command(
+        after_help = "Examples:\n  buzz members publish --channel <uuid> --owner <hex> --member <hex> --valid-until 7d\n  buzz members publish --channel <uuid> --from-current --member <hex> --remove <hex> --valid-until 7d\n  buzz members publish --channel <uuid> --from-current --valid-until 7d --hand-off <hex>\n  buzz members publish --channel <uuid> --from-current --valid-until 7d --hand-off none\n  buzz members publish --channel <uuid> --from-current --valid-until 7d --upgrade <hex>  # an owner gives the channel an authority"
+    )]
+    Publish {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Owner pubkey (64-char hex); repeatable. Every list names at least one owner.
+        #[arg(long)]
+        owner: Vec<String>,
+        /// Admin pubkey; repeatable
+        #[arg(long)]
+        admin: Vec<String>,
+        /// Member pubkey; repeatable
+        #[arg(long)]
+        member: Vec<String>,
+        /// Guest pubkey (reads, can't write); repeatable
+        #[arg(long)]
+        guest: Vec<String>,
+        /// Bot pubkey; repeatable
+        #[arg(long)]
+        bot: Vec<String>,
+        /// Writer pubkey (writes, can't read); repeatable
+        #[arg(long)]
+        writer: Vec<String>,
+        /// Start from the channel's newest member list; role flags then set
+        /// roles and --remove drops people
+        #[arg(long)]
+        from_current: bool,
+        /// Pubkey to drop from the current list; repeatable
+        #[arg(long, requires = "from_current")]
+        remove: Vec<String>,
+        /// How long a reader outside the relay may rely on this list: a unix
+        /// timestamp or a duration like 12h, 7d. Republish before then.
+        #[arg(long, value_name = "UNIX|DURATION")]
+        valid_until: String,
+        /// Hand the channel to this key (64-char hex), or back to the relay
+        /// with `none`
+        #[arg(long, value_name = "KEY|none", conflicts_with = "upgrade")]
+        hand_off: Option<String>,
+        /// As an owner of a channel without a membership authority, give it
+        /// this one (64-char hex; may be your own key)
+        #[arg(long, value_name = "KEY")]
+        upgrade: Option<String>,
+        /// Override the channel's community UUID instead of taking it from
+        /// the relay (with --type and --creator, publish without reading the
+        /// channel's kind:39000)
+        #[arg(long, value_name = "UUID")]
+        community: Option<String>,
+        /// Override the channel type from its kind:39000
+        #[arg(long = "type", value_parser = ["stream", "forum", "group"])]
+        channel_type: Option<String>,
+        /// Override the channel's creator (64-char hex) from its kind:39000
+        #[arg(long, value_name = "KEY")]
+        creator: Option<String>,
+    },
+}
+
+/// `buzz requests`: in a channel with a membership authority, joins (9021),
+/// adds (9000), removals (9001) and leaves (9022) are stored as requests,
+/// and the relay answers them `pending:`. The authority decides them.
+#[derive(Subcommand)]
+pub enum RequestsCmd {
+    /// List a channel's pending membership requests
+    ///
+    /// Prints [{request_id, kind, action, pubkey, targets, role, content,
+    /// created_at, pending_confirmed}], oldest first. Refused for a channel
+    /// that names no membership authority.
+    ///
+    /// The authority of a private channel that its list doesn't name reads
+    /// the relay's pending set itself (`pending_confirmed: true`). Anyone who
+    /// reads the channel (a member, or anyone in an open channel) reads its
+    /// events as they are, so the list is a best effort
+    /// (`pending_confirmed: false`, with a note on stderr): requests newer
+    /// than the channel's most recent upgrade list that no decision names.
+    /// Events the relay applied before an upgrade aren't requests, and the
+    /// relay refuses a decision on anything that isn't pending.
+    #[command(after_help = "Examples:\n  buzz requests list --channel <uuid>")]
+    List {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Most requests to read [default: 500, max: 500]
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Decide a pending request as the channel's membership authority (kind 9023)
+    ///
+    /// Give every person the request names one verdict: the requester for a
+    /// join or leave, every named person for an add or removal. An approval
+    /// cites the list that carries the change: by default your newest list
+    /// for the channel, so publish it first with `members publish`. Refused
+    /// unless the channel's kind:39000 names this identity as its authority.
+    /// Prints {event_id, accepted, message}.
+    #[command(
+        after_help = "Examples:\n  buzz requests decide --request <id> --approve-all\n  buzz requests decide --request <id> --approve <hex> --decline <hex> --reason \"welcome\"\n  buzz requests decide --request <id> --decline-all\n  buzz requests decide --request <id> --approve <hex> --list <list event id>"
+    )]
+    Decide {
+        /// The request's event id
+        #[arg(long)]
+        request: String,
+        /// Approve this person (64-char hex); repeatable
+        #[arg(long, conflicts_with_all = ["approve_all", "decline_all"])]
+        approve: Vec<String>,
+        /// Decline this person (64-char hex); repeatable
+        #[arg(long, conflicts_with_all = ["approve_all", "decline_all"])]
+        decline: Vec<String>,
+        /// Approve everyone the request names
+        #[arg(long, conflicts_with = "decline_all")]
+        approve_all: bool,
+        /// Decline everyone the request names
+        #[arg(long)]
+        decline_all: bool,
+        /// The event id of your list that carries the approved changes
+        /// [default: your newest list for the channel]
+        #[arg(long)]
+        list: Option<String>,
+        /// Reason, sent as the decision's content
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum ChannelsCmd {
     /// List channels visible to the current identity
@@ -1027,7 +1178,7 @@ pub enum ChannelsCmd {
     },
     /// Create a new channel
     #[command(
-        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open\n  buzz channels create --name leads --type stream --visibility open --admin-adds  # only owners and admins add people"
+        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open\n  buzz channels create --name leads --type stream --visibility open --admin-adds  # only owners and admins add people\n  buzz channels create --name ops --type stream --visibility private --membership-authority <hex>  # members set by that key's signed list"
     )]
     Create {
         /// Channel name
@@ -1069,6 +1220,14 @@ pub enum ChannelsCmd {
         /// app's prod app-data dir). Mainly for the dev store or testing.
         #[arg(long, value_name = "PATH")]
         templates_file: Option<String>,
+        /// Give the channel a membership authority (NIP-MA): this key
+        /// (64-char hex; your own to be the authority yourself) signs its
+        /// member list, and joins and adds become requests it decides. The
+        /// channel starts with no members, you included, until the authority
+        /// publishes a list (`members publish`). Refused if the relay does
+        /// not advertise `buzz-membership-authority`.
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["template", "admin_adds"])]
+        membership_authority: Option<String>,
     },
     /// Update channel name, description, visibility, join role, unlisted, admin-only adds, auto-join, or ephemeral TTL
     #[command(
@@ -2984,6 +3143,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
         Cmd::Groups(sub) => commands::groups::dispatch(sub, &client, &cli.format).await,
+        Cmd::Members(sub) => commands::membership_authority::dispatch_members(sub, &client).await,
+        Cmd::Requests(sub) => commands::membership_authority::dispatch_requests(sub, &client).await,
         Cmd::Canvas(sub) => commands::channels::dispatch_canvas(sub, &client).await,
         Cmd::Sidebar(sub) => commands::sidebar::dispatch(sub, &client).await,
         Cmd::Reactions(sub) => commands::reactions::dispatch(sub, &client).await,
@@ -3083,6 +3244,106 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// NIP-MA commands: the flags that can't go together, the ones that are
+    /// required, and their place in `buzz --help`.
+    #[test]
+    fn membership_authority_commands_parse() {
+        let channel = "326d56bc-c96c-4af0-86a1-5e804cd1b467";
+        let key = "ab".repeat(32);
+        let parses = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("buzz").chain(args.iter().copied())).is_ok()
+        };
+        let publish = ["members", "publish", "--channel", channel, "--owner", &key];
+        assert!(parses(&[&publish[..], &["--valid-until", "7d"]].concat()));
+        assert!(!parses(&publish), "--valid-until is required");
+        assert!(parses(
+            &[&publish[..], &["--valid-until", "7d", "--hand-off", "none"]].concat()
+        ));
+        assert!(!parses(
+            &[
+                &publish[..],
+                &[
+                    "--valid-until",
+                    "7d",
+                    "--hand-off",
+                    "none",
+                    "--upgrade",
+                    &key
+                ]
+            ]
+            .concat()
+        ));
+        assert!(!parses(
+            &[&publish[..], &["--valid-until", "7d", "--remove", &key]].concat()
+        ));
+        assert!(parses(
+            &[
+                &publish[..],
+                &["--valid-until", "7d", "--from-current", "--remove", &key]
+            ]
+            .concat()
+        ));
+
+        assert!(parses(&["requests", "list", "--channel", channel]));
+        let decide = ["requests", "decide", "--request", &key];
+        assert!(parses(&[&decide[..], &["--approve-all"]].concat()));
+        assert!(parses(
+            &[
+                &decide[..],
+                &["--approve", &key, "--decline", &key, "--list", &key]
+            ]
+            .concat()
+        ));
+        assert!(!parses(
+            &[&decide[..], &["--approve-all", "--decline-all"]].concat()
+        ));
+        assert!(!parses(
+            &[&decide[..], &["--approve-all", "--approve", &key]].concat()
+        ));
+
+        let create = [
+            "channels",
+            "create",
+            "--name",
+            "ops",
+            "--type",
+            "stream",
+            "--visibility",
+            "open",
+        ];
+        assert!(parses(
+            &[&create[..], &["--membership-authority", &key]].concat()
+        ));
+        assert!(!parses(
+            &[
+                &create[..],
+                &["--membership-authority", &key, "--admin-adds"]
+            ]
+            .concat()
+        ));
+        assert!(!parses(
+            &[
+                &create[..],
+                &["--membership-authority", &key, "--template", "x"]
+            ]
+            .concat()
+        ));
+
+        let tree = help_tree::render(&Cli::command(), usize::MAX);
+        for line in [
+            "  members",
+            "    publish",
+            "  requests",
+            "    list",
+            "    decide",
+        ] {
+            assert!(
+                tree.lines().any(|l| l.starts_with(line)),
+                "{line} in\n{tree}"
+            );
+        }
     }
 
     /// Relay selection asks only what a command needs: an explicit key never
@@ -3329,6 +3590,7 @@ mod tests {
             "issues",
             "media",
             "mem",
+            "members",
             "messages",
             "moderation",
             "notes",
@@ -3339,6 +3601,7 @@ mod tests {
             "raw",
             "reactions",
             "repos",
+            "requests",
             "sidebar",
             "social",
             "upload",
@@ -3409,6 +3672,8 @@ mod tests {
                 "vote"
             ]
         );
+        assert_eq!(names(&cmd, "members"), vec!["publish"]);
+        assert_eq!(names(&cmd, "requests"), vec!["decide", "list"]);
         assert_eq!(
             names(&cmd, "channels"),
             vec![

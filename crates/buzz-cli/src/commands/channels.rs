@@ -771,6 +771,7 @@ pub async fn cmd_create_channel(
     ttl: Option<i64>,
     unlisted: bool,
     admin_adds: bool,
+    membership_authority: Option<&str>,
 ) -> Result<(), CliError> {
     match channel_type {
         "stream" | "forum" => {}
@@ -790,11 +791,29 @@ pub async fn cmd_create_channel(
     }
 
     let ttl = ttl.map(validate_ttl_seconds).transpose()?;
+    let membership_authority = membership_authority
+        .map(|key| {
+            validate_hex64(key).map_err(|_| {
+                CliError::Usage(format!(
+                    "--membership-authority must be a 64-character hex pubkey (got: {key})"
+                ))
+            })?;
+            Ok::<_, CliError>(key.to_ascii_lowercase())
+        })
+        .transpose()?;
+    if membership_authority.is_some() && admin_adds {
+        return Err(CliError::Usage(
+            "--admin-adds does not apply to a channel with a membership authority: every add is a request it decides".into(),
+        ));
+    }
     if unlisted {
         require_unlisted_support(client).await?;
     }
     if admin_adds {
         require_admin_adds_support(client).await?;
+    }
+    if membership_authority.is_some() {
+        super::membership_authority::require_support(client).await?;
     }
 
     let channel_uuid = Uuid::new_v4();
@@ -809,20 +828,44 @@ pub async fn cmd_create_channel(
         "forum" => buzz_sdk::ChannelKind::Forum,
         _ => unreachable!(),
     };
-    let builder = buzz_sdk::build_create_channel(
-        channel_uuid,
-        name,
-        Some(vis),
-        Some(ct),
-        description,
-        ttl,
-        unlisted,
-        admin_adds,
-    )
-    .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?;
+    let builder = match membership_authority.as_deref() {
+        Some(authority) => buzz_sdk::build_create_authority_channel(
+            channel_uuid,
+            name,
+            Some(vis),
+            ct,
+            description,
+            ttl,
+            unlisted,
+            authority,
+        )
+        .map_err(crate::validate::sdk_err)?,
+        None => buzz_sdk::build_create_channel(
+            channel_uuid,
+            name,
+            Some(vis),
+            Some(ct),
+            description,
+            ttl,
+            unlisted,
+            admin_adds,
+        )
+        .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?,
+    };
 
     let event = client.sign_event(builder).await?;
     let resp = client.submit_event(event).await?;
+    if let Some(authority) = membership_authority.as_deref() {
+        let accepted = serde_json::from_str::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|v| v.get("accepted").and_then(serde_json::Value::as_bool))
+            == Some(true);
+        if accepted {
+            // A relay that ignored the tag made an ordinary channel: that is
+            // a failure, not a channel the caller should rely on.
+            super::membership_authority::confirm_created(client, channel_uuid, authority).await?;
+        }
+    }
     print_create_response(&resp, "channel_id", &channel_uuid.to_string());
     Ok(())
 }
@@ -2044,6 +2087,11 @@ struct AddMembersReport {
     /// People in a one-person chunk: the relay accepted them without saying
     /// whether they were added, updated or already members.
     accepted: Vec<String>,
+    /// People in a chunk that a channel with a membership authority stored as
+    /// a request (`pending:`, NIP-MA), with the request's event id: nothing
+    /// was applied, and the authority decides. Not added, whatever else the
+    /// relay says of the others.
+    pending: Vec<serde_json::Value>,
     /// Outcome uncertain: people the relay's reply doesn't account for (a
     /// multi-person chunk accepted without per-person results, a key missing
     /// from the results, or a reply that isn't JSON), people in a chunk whose
@@ -2079,6 +2127,23 @@ impl AddMembersReport {
         let message = resp["message"].as_str().unwrap_or("");
         if resp["accepted"] != true {
             self.fail(chunk, format!("relay rejected the event: {message}"));
+            return true;
+        }
+        // A channel with a membership authority stores the add as a request
+        // the authority decides: the whole chunk waits, the request's id says
+        // which, and the later chunks go out as requests of their own.
+        if let Some(answer) = message.strip_prefix("pending:") {
+            // The relay names the stored request after the prefix: for a resend
+            // of one still pending, the earlier request, not the event just
+            // sent. An answer that names none falls back to the submitted id.
+            let stored = answer
+                .split_whitespace()
+                .next()
+                .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            self.pending.push(serde_json::json!({
+                "request_id": stored.map_or_else(|| resp["event_id"].clone(), |id| id.to_ascii_lowercase().into()),
+                "pubkeys": chunk,
+            }));
             return true;
         }
         let Some(members) = message
@@ -2128,8 +2193,24 @@ impl AddMembersReport {
     }
 
     fn to_json(&self) -> serde_json::Value {
+        let status = if !self.is_ok() {
+            "partial"
+        } else if self.pending.is_empty() {
+            "ok"
+        } else {
+            // Nothing was claimed as added for the pending chunks.
+            "pending"
+        };
+        let mut out = self.json_body(status);
+        if !self.pending.is_empty() {
+            out["pending"] = serde_json::Value::Array(self.pending.clone());
+        }
+        out
+    }
+
+    fn json_body(&self, status: &str) -> serde_json::Value {
         serde_json::json!({
-            "status": if self.is_ok() { "ok" } else { "partial" },
+            "status": status,
             "added": self.added,
             "updated": self.updated,
             "already_member": self.already_member,
@@ -2341,6 +2422,7 @@ pub async fn dispatch(
             admin_adds,
             template,
             templates_file,
+            membership_authority,
         } => {
             if let Some(template_name) = template {
                 cmd_create_channel_from_template(
@@ -2372,6 +2454,7 @@ pub async fn dispatch(
                     ttl,
                     unlisted,
                     admin_adds,
+                    membership_authority.as_deref(),
                 )
                 .await
             }
@@ -5453,9 +5536,11 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"["buzz-gif"]"#).await;
         let client = client(&url);
 
-        let err = cmd_create_channel(&client, "solo", "stream", "open", None, None, true, false)
-            .await
-            .unwrap_err();
+        let err = cmd_create_channel(
+            &client, "solo", "stream", "open", None, None, true, false, None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("buzz-unlisted-channels"), "{err}");
 
         let err = cmd_update_channel(
@@ -5483,9 +5568,11 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"["buzz-unlisted-channels"]"#).await;
         let client = client(&url);
 
-        cmd_create_channel(&client, "solo", "stream", "open", None, None, true, false)
-            .await
-            .unwrap();
+        cmd_create_channel(
+            &client, "solo", "stream", "open", None, None, true, false, None,
+        )
+        .await
+        .unwrap();
         cmd_update_channel(
             &client,
             CHANNEL,
@@ -5527,9 +5614,11 @@ mod unlisted_support_tests {
             )
         };
 
-        let err = cmd_create_channel(&buzz, "group", "stream", "open", None, None, false, true)
-            .await
-            .unwrap_err();
+        let err = cmd_create_channel(
+            &buzz, "group", "stream", "open", None, None, false, true, None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("buzz-admin-adds"), "{err}");
         let err = update(Some(true)).await.unwrap_err();
         assert!(err.to_string().contains("buzz-admin-adds"), "{err}");
@@ -5539,9 +5628,11 @@ mod unlisted_support_tests {
 
         let (url, submitted) = relay(r#"["buzz-admin-adds"]"#).await;
         let buzz = client(&url);
-        cmd_create_channel(&buzz, "group", "stream", "open", None, None, false, true)
-            .await
-            .unwrap();
+        cmd_create_channel(
+            &buzz, "group", "stream", "open", None, None, false, true, None,
+        )
+        .await
+        .unwrap();
         cmd_update_channel(
             &buzz,
             CHANNEL,
@@ -5568,9 +5659,11 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"[]"#).await;
         let client = client(&url);
 
-        cmd_create_channel(&client, "solo", "stream", "open", None, None, false, false)
-            .await
-            .unwrap();
+        cmd_create_channel(
+            &client, "solo", "stream", "open", None, None, false, false, None,
+        )
+        .await
+        .unwrap();
         cmd_update_channel(
             &client,
             CHANNEL,
@@ -5697,6 +5790,58 @@ mod add_members_tests {
                 "unknown": [],
                 "rejected": [{ "reason": "archived", "pubkeys": [pk(7)] }],
                 "failed": [{ "error": "relay error 403: denied", "pubkeys": [pk(4), pk(5)] }],
+            })
+        );
+    }
+
+    /// A channel with a membership authority answers an add `pending:`: the
+    /// chunk is a request the authority decides. The report names the request
+    /// per chunk, claims nobody was added, goes on to the later chunks, and the
+    /// run is no failure.
+    /// Mutation: treat `pending:` as an unknown receipt (drop the arm in
+    /// `record`) → the people are unknown, the run fails and stops (RED).
+    ///
+    /// The request id is the stored request's, from the answer's `pending: <id>`,
+    /// not the id of the event sent (a resend of a pending request is told the
+    /// earlier request's), and the submitted id only when the answer names none.
+    /// Mutation: report `event_id` always → the retried chunk names its own
+    /// event (RED).
+    #[test]
+    fn a_pending_chunk_is_a_request_not_an_add_and_later_chunks_go_on() {
+        let mut report = AddMembersReport::default();
+        let stored = "ab".repeat(32);
+        let pending = |sent: &str, message: &str| {
+            json!({ "event_id": sent, "accepted": true, "message": message }).to_string()
+        };
+        // Named: the stored request, which is not the event sent in a retry.
+        assert!(report.record(
+            &[pk(1), pk(2)],
+            Ok(pending("r1", &format!("pending: {stored}")))
+        ));
+        // An answer that names none: the submitted id.
+        assert!(report.record(
+            &[pk(3), pk(4)],
+            Ok(pending(
+                "r2",
+                "pending: stored for the channel's membership authority to decide"
+            ))
+        ));
+        assert!(report.is_ok(), "a stored request is no failure");
+        assert_eq!(
+            report.to_json(),
+            json!({
+                "status": "pending",
+                "added": [],
+                "updated": [],
+                "already_member": [],
+                "accepted": [],
+                "unknown": [],
+                "rejected": [],
+                "failed": [],
+                "pending": [
+                    { "request_id": stored, "pubkeys": [pk(1), pk(2)] },
+                    { "request_id": "r2", "pubkeys": [pk(3), pk(4)] },
+                ],
             })
         );
     }
