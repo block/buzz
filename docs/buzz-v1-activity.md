@@ -576,21 +576,22 @@ clocks. When two clocks differ, or two messages share a second, the later
 arrival can sort above the earlier one. A position at the bottom message's own
 arrival would then leave the row unread for the message just above it. So
 `mark_through` also looks at the scope's newest arrival, the row's `preview`.
-When it was written before the anchor and arrived at most 5 seconds after it,
-the position moves to its arrival.
+When it is dated before the anchor by at most 5 seconds, and arrived at most 5
+seconds after it, the position moves to its arrival.
 
 - **Written before** is the order Buzz's apps show: `created_at`, then the
   milliseconds in the `ms` tag (0 without one), then the id.
-- **5 seconds** is measured by the relay's clock. The author's time alone
-  cannot decide: it can be up to 15 minutes from the relay's. A message dated
-  ahead would stay at the bottom while others arrive above it, and one queued
-  offline for minutes arrives far above the bottom. Neither means the person
-  was shown it, so both stay unread.
+- **Both limits are needed**, because an author's time can be up to 15 minutes
+  from the relay's. A message dated ahead stays at the bottom while others
+  arrive above it, and one queued offline, or dated back, arrives far above the
+  bottom, sometimes right after the anchor. Neither means the person was shown
+  the late one, so it stays unread.
 - **Nothing written later is passed.** A position is one time, so it reads
   everything that arrived up to it. If any message of the scope that arrived
   between the two was written after the anchor, the position stays at the
   anchor's arrival. It also does when more than 512 stored events follow the
-  anchor.
+  anchor. A message dated well before the anchor does not stop it: like any
+  mark, it reads whatever arrived before the position it moves to.
 
 Any other message that sorts above the bottom is the client's to report: only
 the client knows it was shown. Send its id, the row's `preview.id`, once it has

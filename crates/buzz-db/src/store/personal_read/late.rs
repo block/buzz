@@ -16,14 +16,16 @@ use super::{
 };
 use crate::Result;
 
-/// How long after the marked message a late arrival still counts as clock
-/// skew, by the relay's own clock: when two authors' clocks differ by some
-/// time, their messages can only swap places within that time. Buzz's desktop
-/// app allows other authors' clocks the same lead.
+/// How far from the marked message a late arrival still counts as clock skew:
+/// it arrived at most this long after it, by the relay's clock, and is dated
+/// at most this long before it. When two authors' clocks differ by some time,
+/// their messages can only swap places within that time. Buzz's desktop app
+/// allows other authors' clocks the same lead.
 ///
-/// The author's time alone cannot decide. A message dated minutes ahead sits
-/// at the bottom while others arrive above it, and one queued for minutes
-/// arrives far above the bottom: neither says the person was shown it.
+/// Neither bound is enough alone. A message dated minutes ahead sits at the
+/// bottom while others arrive above it, and one queued for minutes, or dated
+/// back, arrives far above the bottom, even right after the marked message:
+/// neither says the person was shown it.
 const MAX_SKEW_SECONDS: i64 = 5;
 /// Stored events, or thread replies, examined after the marked message. Past
 /// it the mark reads only its own message.
@@ -59,8 +61,8 @@ fn offset_ms(value: &str) -> Option<u16> {
 }
 
 /// The arrival a mark through `msg` reads to. It is `msg`'s own, unless the
-/// context's newest message arrived within [`MAX_SKEW_SECONDS`] after it and
-/// was written before it: then it is that message's. Only the newest decides
+/// context's newest message is a late arrival, written before `msg` and
+/// within [`MAX_SKEW_SECONDS`] of it: then it is that message's. Only the newest decides
 /// unread, so one behind a newer unread message changes nothing until the
 /// newer one is read.
 ///
@@ -82,8 +84,8 @@ pub(super) async fn reads_to(
 }
 
 /// The arrival of the context's newest message, when it arrived just after
-/// `msg` and was signed no later than `msg`'s second. One lookup by primary
-/// key.
+/// `msg` and is dated in `msg`'s second or just before it. One lookup by
+/// primary key.
 async fn late_newest(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -93,19 +95,23 @@ async fn late_newest(
     let sql = if context.root.is_empty() {
         "SELECT head_received_at FROM channel_heads
          WHERE community_id=$1 AND channel_id=$2 AND $3=''::bytea
-             AND head_received_at > $4 AND head_received_at <= $6 AND head_created_at <= $5"
+             AND head_received_at > $4 AND head_received_at <= $6
+             AND head_created_at <= $5 AND head_created_at >= $7"
     } else {
         "SELECT activity_at FROM thread_heads
          WHERE community_id=$1 AND channel_id=$2 AND root_id=$3
-             AND activity_at > $4 AND activity_at <= $6 AND activity_created_at <= $5"
+             AND activity_at > $4 AND activity_at <= $6
+             AND activity_created_at <= $5 AND activity_created_at >= $7"
     };
+    let skew = chrono::Duration::seconds(MAX_SKEW_SECONDS);
     Ok(sqlx::query_scalar(sql)
         .bind(community.as_uuid())
         .bind(context.channel)
         .bind(context.root)
         .bind(msg.received_at)
         .bind(msg.written.second)
-        .bind(msg.received_at + chrono::Duration::seconds(MAX_SKEW_SECONDS))
+        .bind(msg.received_at + skew)
+        .bind(msg.written.second - skew)
         .fetch_optional(&mut *conn)
         .await?)
 }

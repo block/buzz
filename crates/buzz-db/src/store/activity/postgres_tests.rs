@@ -3754,14 +3754,14 @@ async fn activity_a_mark_reads_late_arrivals_written_before_it() {
     // the row unread.
     let cases = [
         (
-            "delayed send",
-            vec![late("live", 30), late("queued", 10)],
+            "clocks apart",
+            vec![late("ahead", 30), late("behind", 27)],
             0,
             false,
         ),
         (
-            "two delayed sends",
-            vec![late("live", 30), late("queued", 10), late("also", 20)],
+            "three clocks apart",
+            vec![late("ahead", 30), late("behind", 26), late("also", 28)],
             0,
             false,
         ),
@@ -3773,7 +3773,7 @@ async fn activity_a_mark_reads_late_arrivals_written_before_it() {
         ),
         (
             "a reaction in between",
-            vec![late("live", 30), reaction, late("queued", 10)],
+            vec![late("ahead", 30), reaction, late("behind", 27)],
             0,
             false,
         ),
@@ -3791,19 +3791,19 @@ async fn activity_a_mark_reads_late_arrivals_written_before_it() {
         ),
         (
             "a later message in between",
-            vec![late("shown", 30), late("not yet", 40), late("queued", 10)],
+            vec![late("shown", 30), late("not yet", 32), late("behind", 28)],
             0,
             true,
         ),
         (
             "that later message, once marked",
-            vec![late("shown", 30), late("not yet", 40), late("queued", 10)],
+            vec![late("shown", 30), late("not yet", 32), late("behind", 28)],
             1,
             false,
         ),
         (
             "an older message, scrolled up",
-            vec![late("old", 5), late("live", 30), late("queued", 1)],
+            vec![late("old", 5), late("live", 30), late("behind", 3)],
             0,
             true,
         ),
@@ -3856,18 +3856,24 @@ async fn activity_a_mark_reads_a_late_arrival_of_its_second_by_id() {
     }
 }
 
-/// A message that arrives more than a few seconds after the marked one is not
-/// clock skew, whatever its author's time says, and stays unread with its
-/// mention: one queued offline sorts far above the bottom, and one that only
-/// sorts above a message dated ahead may never have been shown.
+/// A late arrival further than clock skew from the marked message stays
+/// unread with its mention, whichever way it is far: it arrived later, it was
+/// queued offline or dated back and so sorts far above the bottom, or the
+/// marked message is dated ahead and holds the bottom.
 ///
-/// Mutation: drop the upper arrival bound in `late_newest` → RED.
+/// Mutations: drop the upper arrival bound in `late_newest` → RED on
+/// "arrives later"; drop the lower written bound → RED on the other two.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn activity_a_mark_leaves_a_later_arrival_unread_whatever_its_date() {
-    // When the bottom message and the later arrival were written, from the
-    // fixture's base, ten minutes ago.
-    for (case, bottom, later) in [("queued offline", 590, 10), ("dated ahead", 1400, 600)] {
+async fn activity_a_mark_leaves_arrivals_beyond_clock_skew_unread() {
+    // When the bottom message and the late arrival were written, from the
+    // fixture's base ten minutes ago, and the seconds between their arrivals.
+    let cases = [
+        ("arrives later", 590, 588, 6),
+        ("queued offline", 590, 10, 0),
+        ("bottom dated ahead", 1400, 600, 0),
+    ];
+    for (case, bottom, later, apart) in cases {
         for in_thread in [false, true] {
             let f = fixture().await;
             f.list().await;
@@ -3878,14 +3884,15 @@ async fn activity_a_mark_leaves_a_later_arrival_unread_whatever_its_date() {
             let root = root.as_ref();
             let bottom = f.arrive(root, &[late("bottom", bottom)]).await.remove(0);
             sqlx::query(
-                "UPDATE events SET received_at = received_at - interval '6 seconds' \
+                "UPDATE events SET received_at = received_at - make_interval(secs => $3) \
                  WHERE community_id = $1 AND id = $2",
             )
             .bind(f.community.as_uuid())
             .bind(bottom.id.as_bytes().as_slice())
+            .bind(f64::from(apart))
             .execute(&f.pool)
             .await
-            .expect("arrive six seconds earlier");
+            .expect("arrive earlier");
             let ping = f.event(&f.other, 9, "ping", later, vec![f.tag_me()]);
             f.store(&ping, f.channel, root.map(|root| (root, false)))
                 .await;
@@ -3925,7 +3932,7 @@ async fn activity_a_repeated_mark_reads_a_message_that_came_late() {
     f.reply(&f.other, &bottom, "in a thread", 50).await;
     let deleted = f.post(&f.other, "deleted", 60).await;
     f.delete(&deleted).await;
-    let ping = f.event(&f.other, 9, "queued ping", 10, vec![f.tag_me()]);
+    let ping = f.event(&f.other, 9, "late ping", 27, vec![f.tag_me()]);
     f.store(&ping, f.channel, None).await;
     assert!(f.conversation().await.unread);
     assert_eq!(f.mention_ids(true).await, [(ping.id.to_hex(), true)]);
@@ -3968,7 +3975,7 @@ async fn activity_a_late_arrival_past_the_scan_stays_unread() {
     .execute(&f.pool)
     .await
     .expect("a burst of reactions");
-    f.post(&f.other, "queued", 10).await;
+    f.post(&f.other, "behind", 27).await;
     assert_eq!(f.mark_through(None, &bottom).await, IntentOutcome::Applied);
     assert!(f.conversation().await.unread);
 }
