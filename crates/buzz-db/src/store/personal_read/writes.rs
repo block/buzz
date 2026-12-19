@@ -548,7 +548,8 @@ async fn read_mention(
 
 /// Write the person's read marker for a message that mentions them through a
 /// group, if it does: an eligible, live message of someone else, in `channel`,
-/// with a `g` tag naming a group they are a current member of. Whether
+/// with a `g` tag naming a group they are a current member of and have been
+/// since the relay received it (the Activity reads' start test). Whether
 /// anything changed, as for [`read_mention`]. A message that has a `p`
 /// mention row of theirs is that mention, and is left to it.
 async fn read_group_mention(
@@ -569,8 +570,23 @@ async fn read_group_mention(
     if has_row {
         return Ok(false);
     }
-    let was_unread: Option<bool> = sqlx::query_scalar(
-        "INSERT INTO group_mention_reads AS r
+    // The marker exists only for a mention that counts: the message must name
+    // a group the person is in now AND have been received at or after the
+    // start of that membership, by the one `start_test` the Activity reads
+    // use. Without it, a member who joined after the message could be marked
+    // as having read, and told they had unread, a mention that never counted.
+    let [open, middle, close] = crate::store::activity::groups::start_test("e");
+    let counts = format!("{open}(SELECT ids FROM mine){middle}(SELECT starts FROM mine){close}");
+    // scope-lint: manual: mine (channel_members cm, channels c), events e, thread_metadata tm and the marker each bind community_id = $1; member_start_sql!() reads only cm
+    let sql = format!(
+        "WITH mine AS (
+            SELECT array_agg(cm.channel_id::text) AS ids, array_agg({start}) AS starts
+            FROM channel_members cm
+            JOIN channels c ON c.community_id=$1 AND c.id=cm.channel_id
+                AND c.channel_type = 'group' AND c.deleted_at IS NULL
+            WHERE cm.community_id=$1 AND cm.pubkey=$4 AND cm.removed_at IS NULL
+                AND cm.role::text <> 'writer')
+         INSERT INTO group_mention_reads AS r
             (community_id, actor, event_id, event_created_at, channel_id, received_at, root_id, read_at)
          SELECT $1, $4, e.id, e.created_at, e.channel_id, e.received_at,
             CASE WHEN tm.depth >= 1 THEN tm.root_event_id END, now()
@@ -579,13 +595,7 @@ async fn read_group_mention(
             AND tm.event_created_at=e.created_at AND tm.event_id=e.id
          WHERE e.community_id=$1 AND e.id=$3 AND e.channel_id=$5 AND e.kind=ANY($6)
             AND e.deleted_at IS NULL AND e.pubkey <> $4
-            AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag
-                WHERE tag->>0 = 'g' AND tag->>1 IN (
-                    SELECT cm.channel_id::text FROM channel_members cm
-                    JOIN channels c ON c.community_id=$1 AND c.id=cm.channel_id
-                        AND c.channel_type = 'group' AND c.deleted_at IS NULL
-                    WHERE cm.community_id=$1 AND cm.pubkey=$4 AND cm.removed_at IS NULL
-                        AND cm.role::text <> 'writer'))
+            AND {counts}
          ON CONFLICT (community_id, actor, event_id) DO NOTHING
          RETURNING r.received_at > GREATEST(
              COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f
@@ -593,15 +603,17 @@ async fn read_group_mention(
                    AND f.root_id=COALESCE(r.root_id, ''::bytea)), '-infinity'),
              COALESCE((SELECT a.started_at FROM personal_read_accounts a
                  WHERE a.community_id=$1 AND a.actor=$4), 'infinity'))",
-    )
-    .bind(account.community.as_uuid())
-    .bind(hex::encode(account.actor))
-    .bind(msg.id.as_slice())
-    .bind(account.actor)
-    .bind(channel)
-    .bind(ELIGIBLE_KINDS.to_vec())
-    .fetch_optional(tx.conn())
-    .await?;
+        start = member_start_sql!("cm"),
+    );
+    let was_unread: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(account.community.as_uuid())
+        .bind(hex::encode(account.actor))
+        .bind(msg.id.as_slice())
+        .bind(account.actor)
+        .bind(channel)
+        .bind(ELIGIBLE_KINDS.to_vec())
+        .fetch_optional(tx.conn())
+        .await?;
     Ok(was_unread == Some(true))
 }
 
