@@ -42,6 +42,25 @@ pub struct BackfillStep {
     pub completed: bool,
 }
 
+/// Queue ceiling below which backfill and historical imports may enqueue more
+/// rows for `workers` concurrent search indexer workers.
+///
+/// Defaults to four batches for one worker, or two batches per worker
+/// (whichever is larger) when multiple workers drain concurrently.
+pub fn effective_backfill_bound(
+    batch_size: i64,
+    workers: usize,
+    explicit_bound: Option<i64>,
+) -> i64 {
+    let batch_size = batch_size.max(1);
+    let base = explicit_bound.unwrap_or(4 * batch_size);
+    if workers > 1 {
+        base.max(2 * workers as i64 * batch_size)
+    } else {
+        base
+    }
+}
+
 /// Whether the outbox holds fewer than `bound` active (unparked) rows the
 /// indexer can drain. Rows of a community fenced for deletion and parked
 /// rows are left out: normal claims skip them, so counting them could hold

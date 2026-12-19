@@ -8,7 +8,7 @@ use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use super::{
-    attention::earns_attention_sql,
+    attention::{earns_attention_sql, not_imported_sql},
     model::{FILL_SCAN, HORIZON_SECONDS, PREVIEW_CHARS},
     writer::{channel_merge_sql, not_future, thread_merge_sql},
 };
@@ -113,11 +113,13 @@ fn thread_wanting(root: &str, channel: &str) -> String {
         JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
             AND e.id = n.event_id
         WHERE e.received_at > COALESCE(h.activity_at, '-infinity')
-            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel})
+            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
+            AND {not_imported})
     OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
             AND e.id = h.activity_id AND e.deleted_at IS NULL)))",
         kinds = eligible_sql(),
+        not_imported = not_imported_sql("e.tags"),
     )
 }
 
@@ -603,6 +605,7 @@ async fn fill_threads(
                 JOIN events e ON e.community_id = $1 AND e.created_at = recent.event_created_at
                     AND e.id = recent.event_id
                 WHERE e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
+                    AND {not_imported}
                 ORDER BY e.received_at DESC, e.id LIMIT 1
             ) a ON true
             WHERE EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = t.channel)
@@ -612,6 +615,7 @@ async fn fill_threads(
             &not_future("EXCLUDED.seen_at"),
             &not_future("EXCLUDED.seen_at")
         ),
+        not_imported = not_imported_sql("e.tags"),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())

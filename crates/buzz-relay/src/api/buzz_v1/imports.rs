@@ -57,6 +57,11 @@ static IMPORT_BATCH_PERMITS: Semaphore = Semaphore::const_new(2);
 /// import batch permits are currently occupied.
 const BATCH_BUSY_RETRY_AFTER_SECS: &str = "2";
 
+/// Retry-After seconds returned with `429 Too Many Requests` when the search
+/// outbox has reached the backfill queue ceiling so imports never queue an
+/// archive ahead of fresh posts while the indexer is paused or catching up.
+const SEARCH_OUTBOX_BUSY_RETRY_AFTER_SECS: &str = "5";
+
 /// Retry-After seconds returned with `425 Too Early` when a floor check fails
 /// because the session warm-up barrier has not yet elapsed.
 const FLOOR_WARMUP_RETRY_AFTER_SECS: &str = "5";
@@ -431,6 +436,18 @@ fn warming_up_response(warm_until: chrono::DateTime<Utc>, retry_after_secs: u64)
     resp
 }
 
+fn search_outbox_busy_response() -> Response {
+    let mut resp = no_store_json(
+        StatusCode::TOO_MANY_REQUESTS,
+        &json!({ "error": { "code": "search_outbox_busy" } }),
+    );
+    resp.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static(SEARCH_OUTBOX_BUSY_RETRY_AFTER_SECS),
+    );
+    resp
+}
+
 fn sequence_conflict_response(expected_seq: i64) -> Response {
     no_store_json(
         StatusCode::CONFLICT,
@@ -722,6 +739,24 @@ pub(super) async fn commit_batch(
                 return Err(Error::new(StatusCode::CONFLICT, "session_closed").into());
             }
         };
+
+        // Step 1.5: Apply the search indexer's backfill queue bound before
+        // admitting more work (after duplicate-ack preflight so idempotent
+        // retries still succeed), returning 429 + Retry-After when the outbox
+        // is already at or above the bound (e.g. while the indexer is paused).
+        let search_bound = buzz_db::search_backfill::effective_backfill_bound(
+            state.config.search_indexer_batch_size,
+            state.config.search_indexer_workers,
+            None,
+        );
+        if !state
+            .db
+            .search_outbox_has_backfill_headroom(search_bound)
+            .await
+            .map_err(|err| map_db_error(err, has_token_owner))?
+        {
+            return Ok(search_outbox_busy_response());
+        }
 
         // Step 2: Authorize referenced local Blossom media once (only after
         // session/role/duplicate-ack checks have passed).
@@ -1075,5 +1110,17 @@ mod tests {
         let floor = map_db_error(DbError::CreatedAtFloorRejected, false).into_response();
         assert_eq!(floor.status(), StatusCode::TOO_EARLY);
         assert!(floor.headers().contains_key(header::RETRY_AFTER));
+
+        let ts = map_db_error(DbError::InvalidTimestamp(1_700_000_000), false).into_response();
+        assert_eq!(ts.status(), StatusCode::BAD_REQUEST);
+
+        let busy = search_outbox_busy_response();
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            busy.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some(SEARCH_OUTBOX_BUSY_RETRY_AFTER_SECS)
+        );
     }
 }

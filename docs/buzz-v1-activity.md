@@ -143,24 +143,33 @@ not this API.
 
 ### What earns attention
 
-A message earns attention unless it is tagged `["audience","agents"]`: a
-message meant only for agents, such as coordination between them. One that
-earns none is stored, delivered and shown like any other, and a thread's row
-still moves to it and previews it. It never makes a conversation unread, is
-never a mention row or counted in `totals.mention`, and does not bring back a
-hidden DM (NIP-DV). That holds even when it tags you: agents use this tag
-exactly when people need not look. Any other `audience` value, or none, is for
-everyone. A reply for agents only does not make anyone but its author part of
-its thread: tagging you, or answering your message, puts no thread on your
-list.
+A message earns attention unless it carries one of two quiet tags:
+
+- `["audience","agents"]`: a message meant only for agents, such as
+  coordination between them. One that earns none is stored, delivered and shown
+  like any other, and a thread's row still moves to it and previews it. It
+  never makes a conversation unread, is never a mention row or counted in
+  `totals.mention`, and does not bring back a hidden DM (NIP-DV). That holds
+  even when it tags you: agents use this tag exactly when people need not look.
+  Any other `audience` value, or none, is for everyone. A reply for agents only
+  does not make anyone but its author part of its thread: tagging you, or
+  answering your message, puts no thread on your list.
+- `["buzz:import-source", ...]`: a historically imported message written via
+  `/buzz/v1/imports`. Like an agents-only message, it is stored and shown in
+  channel history and search, but never becomes a conversation preview, never
+  makes a conversation unread, is never a mention row or counted in
+  `totals.mention`, does not pull anyone into a thread, and does not bring back
+  a hidden DM — even past the 30-day unread cutoff when activity repair scans
+  older history. Imported replies are also excluded from thread repair probes
+  and thread previews.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
 the conversation preview, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
 events to its rows uses the same rule (below). A thread's unread and push do
-not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+not use `["audience","agents"]` yet: a thread you are part of still goes unread
+on a reply for agents only, and push still wakes for one.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and

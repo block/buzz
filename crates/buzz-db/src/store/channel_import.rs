@@ -66,9 +66,14 @@ const _: () = assert!(
 /// publication before step 2 anchors `warm_until` strictly after commit.
 const IMPORT_WARMUP_PLACEHOLDER_SECS: i64 = 3600;
 
-/// Maximum future skew permitted for imported `kind:9` `created_at` timestamps
-/// (matching regular relay ingest and strictly inside `recent_pass::MAX_FUTURE`).
-pub const IMPORT_MAX_FUTURE_SECS: i64 = 900;
+/// Minimum historical age (seconds) required for imported `kind:9` `created_at`
+/// timestamps: the 30-day unread retention horizon
+/// ([`crate::activity::HORIZON_SECONDS`]) plus a 15-minute
+/// clock-skew margin. Gating recent imports keeps mobile unread catch-up (which
+/// scans up to 30 days back and enforces a per-channel page limit) from
+/// counting imported posts as unread or overflowing its catch-up window, and
+/// strictly rejects future-dated imports.
+pub const IMPORT_MIN_AGE_SECS: i64 = crate::activity::HORIZON_SECONDS + 900;
 
 /// Idle lifetime of an open import session in seconds. If a client abandons a
 /// session without completing or aborting it, resuming it re-arms the full
@@ -641,7 +646,7 @@ async fn insert_imported_events_batch_tx(
         .await?;
 
     // Validate all events and skipped markers up front before executing any batch write.
-    let max_future_ts = db_now + chrono::Duration::seconds(IMPORT_MAX_FUTURE_SECS);
+    let max_created_at_ts = db_now - chrono::Duration::seconds(IMPORT_MIN_AGE_SECS);
     let mut seen_source_ids: HashSet<&str> = HashSet::with_capacity(total_source_entries);
     let mut in_batch_ids: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
 
@@ -674,13 +679,16 @@ async fn insert_imported_events_batch_tx(
                 "imported channel event must be kind 9, got kind {kind_u16}"
             )));
         }
+        if !buzz_core::attention::is_imported(event) {
+            return Err(DbError::InvalidData(
+                "imported channel event must carry buzz:import-source tag".into(),
+            ));
+        }
         let created_at_secs = event.created_at.as_secs() as i64;
         let created_at = DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
-        if created_at > max_future_ts {
-            return Err(DbError::InvalidData(
-                "imported event created_at exceeds maximum future skew".into(),
-            ));
+        if created_at > max_created_at_ts {
+            return Err(DbError::InvalidTimestamp(created_at_secs));
         }
 
         let id_arr = event.id.to_bytes();
@@ -836,15 +844,15 @@ async fn insert_imported_events_batch_tx(
     let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(items.len());
     if !items.is_empty() {
-        // Set `received_at = created_at` for historical imports so activity rebuilds
-        // (`store/activity/fill.rs`) never rank years-old posts above live messages
-        // or mark backfilled history unread today.
+        // Set `received_at = LEAST(created_at, clock_timestamp())` for historical
+        // imports so activity reads never rank imported posts ahead of live
+        // messages or stamp an arrival time in the future of the writer's clock.
         let inserted_rows = sqlx::query(
             r#"
             INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
             SELECT
                 $1, u.id, u.pubkey, u.created_at, u.kind, u.tags, u.content, u.sig,
-                u.created_at, $2, u.d_tag, u.not_before
+                LEAST(u.created_at, clock_timestamp()), $2, u.d_tag, u.not_before
             FROM UNNEST(
                 $3::bytea[],
                 $4::bytea[],
@@ -2268,6 +2276,17 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(ts.map(|dt| dt.timestamp()))
+    }
+
+    /// Whether the search outbox has headroom below `bound` (the search
+    /// indexer's backfill queue ceiling) before admitting another historical
+    /// import batch. Returns `true` immediately when search outbox enqueueing
+    /// is disabled on this process.
+    pub async fn search_outbox_has_backfill_headroom(&self, bound: i64) -> Result<bool> {
+        if !crate::search_outbox::is_enabled() {
+            return Ok(true);
+        }
+        crate::search_backfill::outbox_below(&self.pool, bound).await
     }
 }
 
