@@ -477,6 +477,9 @@ async fn add_agent_owner_as_co_owner(
     .bind(created_by)
     .execute(tx.conn())
     .await?;
+    // A membership change like a kind:9000's: the roster re-sign is retried
+    // from this item if the one after the commit fails.
+    crate::membership_authority::queue_discovery_refresh(tx, channel_id).await?;
     Ok((!named).then_some(owner))
 }
 
