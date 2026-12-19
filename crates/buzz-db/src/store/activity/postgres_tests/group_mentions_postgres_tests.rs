@@ -317,6 +317,51 @@ async fn reading_one_group_mention_marks_it_read() {
     assert_eq!(f.markers().await, 1);
 }
 
+/// Marking read a group mention that was received before the reader's current
+/// membership began writes no marker and reports nothing unread: a marker
+/// exists only for a mention that counts. The one received during the
+/// membership is marked, and a rejoin moves the start past what was read.
+/// Mutation: drop the start test from `read_group_mention`'s `INSERT ...
+/// SELECT` → the early mention is marked and reported unread → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn reading_a_group_mention_from_before_the_join_writes_no_marker() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.other]).await;
+    let early = f.post_g("before I joined", 20, &[group]).await;
+    f.join(group, &f.me).await;
+    assert_eq!(f.total_g().await, 0, "it never counted");
+
+    let result = f.intent_g(f.read_one(&early), true).await;
+    assert_eq!(result.outcome, IntentOutcome::Applied);
+    assert!(!result.changed, "not reported as unread");
+    assert_eq!(f.markers().await, 0, "no marker for what never counted");
+
+    // A mention received during the membership is marked, so the check above
+    // is not a read that cannot write at all.
+    let counted = f.post_g("after I joined", 21, &[group]).await;
+    assert_eq!(f.total_g().await, 1);
+    let result = f.intent_g(f.read_one(&counted), true).await;
+    assert!(result.changed);
+    assert_eq!(f.markers().await, 1);
+
+    // A rejoin moves the start past it: reading it again, or one received
+    // while away, writes nothing more.
+    f.leave(group, &f.me).await;
+    let away = f.post_g("while I was away", 22, &[group]).await;
+    f.join(group, &f.me).await;
+    for message in [&counted, &away] {
+        let result = f.intent_g(f.read_one(message), true).await;
+        assert!(!result.changed);
+    }
+    assert_eq!(
+        f.markers().await,
+        1,
+        "only the marker written during the first membership"
+    );
+}
+
 /// The channel's read position clears a group mention, as it clears a `p`
 /// one, and no marker is written.
 /// Mutation: join the group source's `received_at` to a constant → RED.
