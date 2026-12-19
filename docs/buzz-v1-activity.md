@@ -286,8 +286,8 @@ change (rows changed in the 30 seconds before the marker are sent again).
 It returns no mention rows. A mention that arrived since the marker brings
 fresh `totals`, and nothing else: the feed is read on its own. With
 `BUZZ_MENTIONABLE_GROUPS` on, so does a change to the groups you are in that
-count for you: joining or leaving a group, being removed from one, a move to
-or from `writer`, or the deletion of a group you are in. No row or `removed`
+count for you: joining or leaving a group, being removed from one, or the
+deletion of a group you are in. No row or `removed`
 entry names the group, since the list does not show groups; only `totals`
 change.
 
