@@ -1,4 +1,10 @@
-use super::auth::{self, Error};
+use super::{
+    auth::{self, Error},
+    metrics::{
+        self as v1_metrics, ActivityReadMode, MarkIntent, MarkOutcome, SinceResetReason,
+        UnavailableReason,
+    },
+};
 use crate::state::AppState;
 use axum::{
     body::Bytes,
@@ -184,10 +190,18 @@ impl Shape {
     }
 }
 
+/// Serialized response body and whether a `since` read had to reset because
+/// the serialized payload exceeded its byte limit.
+struct SerializedBody {
+    bytes: Vec<u8>,
+    since_oversize_reset: bool,
+}
+
 /// The serialized response body, at most `limit` bytes unless a single row
 /// is larger. A page too large is cut and continues from `next`; a `since`
 /// read too large asks the caller to start over.
-fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<u8>, Error> {
+fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<SerializedBody, Error> {
+    let mut since_oversize_reset = false;
     loop {
         let next = page
             .next
@@ -207,15 +221,19 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
                 reset: page.reset,
             }),
         }
-        .map_err(|_| Error::unavailable())?;
+        .map_err(|_| Error::unavailable_with(UnavailableReason::Other))?;
         if bytes.len() <= limit || page.rows.len() <= 1 {
-            return Ok(bytes);
+            return Ok(SerializedBody {
+                bytes,
+                since_oversize_reset,
+            });
         }
         if shape == Shape::Since {
             page = Page {
                 reset: true,
                 ..Page::default()
             };
+            since_oversize_reset = true;
             continue;
         }
         page.rows.truncate(page.rows.len() / 2);
@@ -235,14 +253,26 @@ pub(super) async fn activity(
         let Query(query) = query.map_err(|_| Error::invalid())?;
         let (query, filter) = parse_query(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
+        let db_reset = page.reset;
         let shape = match query.select {
             Select::Since(_) => Shape::Since,
             _ => Shape::Page,
         };
-        auth::json_response(body(page, &filter, shape, shape.limit())?, shape.limit())
+        let serialized = body(page, &filter, shape, shape.limit())?;
+        let response = auth::json_response(serialized.bytes, shape.limit())?;
+        let (mode, reset_reason) = match shape {
+            Shape::Since if serialized.since_oversize_reset => {
+                (ActivityReadMode::Reset, Some(SinceResetReason::Oversize))
+            }
+            Shape::Since if db_reset => (ActivityReadMode::Reset, Some(SinceResetReason::Query)),
+            Shape::Since => (ActivityReadMode::Since, None),
+            Shape::Page | Shape::Mentions => (ActivityReadMode::Fill, None),
+        };
+        v1_metrics::record_activity_read(mode, reset_reason);
+        Ok(response)
     })
     .await
-    .map_err(|_| Error::unavailable())?
+    .map_err(|_| Error::unavailable_with(UnavailableReason::Timeout))?
 }
 
 /// `GET /me/mentions`: the person's mentions, newest first.
@@ -259,10 +289,11 @@ pub(super) async fn mentions(
         let (query, filter) = parse_mentions(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
         let shape = Shape::Mentions;
-        auth::json_response(body(page, filter, shape, shape.limit())?, shape.limit())
+        let serialized = body(page, filter, shape, shape.limit())?;
+        auth::json_response(serialized.bytes, shape.limit())
     })
     .await
-    .map_err(|_| Error::unavailable())?
+    .map_err(|_| Error::unavailable_with(UnavailableReason::Timeout))?
 }
 
 /// Read rows and release them only after admission and the actor's
@@ -287,7 +318,7 @@ async fn read(
             buzz_db::DbError::InvalidData(_) | buzz_db::DbError::InvalidTimestamp(_) => {
                 Error::invalid()
             }
-            _ => Error::unavailable(),
+            error => Error::unavailable_with(v1_metrics::classify_db_error(&error)),
         })?;
     auth::recheck(state, headers, principal).await?;
     let channels: Vec<Uuid> = page
@@ -304,9 +335,9 @@ async fn read(
             &[principal.actor.to_bytes().to_vec()],
         )
         .await
-        .map_err(|_| Error::unavailable())?;
+        .map_err(|error| Error::unavailable_with(v1_metrics::classify_db_error(&error)))?;
     if memberships.len() != channels.len() {
-        return Err(Error::unavailable());
+        return Err(Error::unavailable_with(UnavailableReason::Other));
     }
     Ok(page)
 }
@@ -369,7 +400,9 @@ pub(super) async fn write(
     let mut applied = Vec::new();
     let mut changed = false;
     for item in batch.intents {
+        let intent_label = MarkIntent::from_wire_type(item.get("type").and_then(Value::as_str));
         let Ok(intent) = serde_json::from_value::<ReadIntent>(item) else {
+            v1_metrics::record_mark(intent_label, MarkOutcome::Invalid);
             outcomes.push(json!({"status":"invalid"}));
             continue;
         };
@@ -381,7 +414,10 @@ pub(super) async fn write(
         )
         .await
         .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false));
-        if outcome["status"] == "applied" && !applied.contains(intent.target()) {
+        let outcome_label =
+            MarkOutcome::from_wire_status(outcome.get("status").and_then(Value::as_str));
+        v1_metrics::record_mark(intent_label, outcome_label);
+        if outcome_label == MarkOutcome::Applied && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
         }
         changed |= intent_changed;
@@ -493,14 +529,17 @@ mod tests {
         };
         let filter = filter_tag(&RowKind::LIST);
         let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap();
-        let whole =
-            body(page(), &filter, Shape::Page, usize::MAX).unwrap_or_else(|_| panic!("body"));
+        let whole = body(page(), &filter, Shape::Page, usize::MAX)
+            .unwrap_or_else(|_| panic!("body"))
+            .bytes;
         assert_eq!(parse(&whole)["rows"].as_array().unwrap().len(), 40);
         assert!(parse(&whole)["next"].is_null());
         let limit = whole.len() / 3;
 
         // A page keeps the newest rows that fit and continues after the last.
         let cut = body(page(), &filter, Shape::Page, limit).unwrap_or_else(|_| panic!("body"));
+        assert!(!cut.since_oversize_reset);
+        let cut = cut.bytes;
         assert!(cut.len() <= limit, "{} > {limit}", cut.len());
         let cut = parse(&cut);
         let kept: Vec<&str> = cut["rows"]
@@ -520,8 +559,10 @@ mod tests {
         );
 
         // A `since` read that does not fit starts over.
-        let since =
-            parse(&body(page(), &filter, Shape::Since, limit).unwrap_or_else(|_| panic!("body")));
+        let since_body =
+            body(page(), &filter, Shape::Since, limit).unwrap_or_else(|_| panic!("body"));
+        assert!(since_body.since_oversize_reset);
+        let since = parse(&since_body.bytes);
         assert_eq!(
             since,
             json!({"rows":[],"removed":[],"totals":null,"next":null,"marker":null,
@@ -529,8 +570,11 @@ mod tests {
         );
 
         // The mention feed is only rows and where they continue, cut the same way.
-        let feed =
-            parse(&body(page(), "m", Shape::Mentions, limit).unwrap_or_else(|_| panic!("body")));
+        let feed = parse(
+            &body(page(), "m", Shape::Mentions, limit)
+                .unwrap_or_else(|_| panic!("body"))
+                .bytes,
+        );
         let mut fields: Vec<&String> = feed.as_object().unwrap().keys().collect();
         fields.sort();
         assert_eq!(fields, ["next", "rows"]);
@@ -557,6 +601,7 @@ mod tests {
         let size = |page: Page| {
             body(page, &filter, Shape::Since, usize::MAX)
                 .unwrap_or_else(|_| panic!("body"))
+                .bytes
                 .len()
         };
 
@@ -596,8 +641,10 @@ mod tests {
 
         // A `since` read returns every row, each with the largest anchor.
         let since = Shape::Since.limit();
-        let bytes = body(page(&text, Some(&largest)), &filter, Shape::Since, since)
+        let serialized = body(page(&text, Some(&largest)), &filter, Shape::Since, since)
             .unwrap_or_else(|_| panic!("body"));
+        assert!(!serialized.since_oversize_reset);
+        let bytes = serialized.bytes;
         let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
         assert_eq!(parsed["reset"], json!(false));
         assert_eq!(

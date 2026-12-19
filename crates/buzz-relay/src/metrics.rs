@@ -179,6 +179,12 @@ const SEARCH_DURATION_BUCKETS_S: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0,
 ];
 
+/// Seconds buckets for `/buzz/v1` accessory requests; spans sub-10ms fast paths
+/// past the 8-second handler deadline.
+const BUZZ_V1_DURATION_BUCKETS_S: [f64; 12] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0,
+];
+
 /// Seconds buckets for message-to-search visibility, dense from one second
 /// to the two-minute alert target and up to the five-minute probe deadline
 /// (a probe that gives up records at least that), with one edge past it.
@@ -227,6 +233,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_search_duration_seconds".to_owned()),
             &SEARCH_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(crate::api::buzz_v1::metrics::REQUEST_DURATION_SECONDS.to_owned()),
+            &BUZZ_V1_DURATION_BUCKETS_S,
         )?
         .set_buckets_for_metric(
             Matcher::Full(buzz_search::indexer::VISIBILITY_HISTOGRAM.to_owned()),
@@ -384,9 +394,11 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_ws_read_metrics();
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
+    crate::api::buzz_v1::metrics::describe_metrics();
     initialize_auth_metric_series();
     initialize_ws_read_metric_series();
     initialize_partition_audit_metric_series();
+    crate::api::buzz_v1::metrics::initialize_series();
     tokio::spawn(exporter);
     Ok(())
 }

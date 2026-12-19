@@ -2,6 +2,7 @@
 
 mod auth;
 mod handlers;
+pub(crate) mod metrics;
 mod signal;
 
 use crate::state::AppState;

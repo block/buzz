@@ -1,3 +1,4 @@
+use super::metrics::UnavailableReason;
 use crate::{
     api::{bridge, relay_members},
     state::AppState,
@@ -17,15 +18,24 @@ pub(super) enum Error {
     Application {
         status: StatusCode,
         code: &'static str,
+        unavailable_reason: Option<UnavailableReason>,
     },
     Admission(Box<Response>),
 }
 impl Error {
     pub(super) fn new(status: StatusCode, code: &'static str) -> Self {
-        Self::Application { status, code }
+        Self::Application {
+            status,
+            code,
+            unavailable_reason: None,
+        }
     }
-    pub(super) fn unavailable() -> Self {
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    pub(super) fn unavailable_with(reason: UnavailableReason) -> Self {
+        Self::Application {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "unavailable",
+            unavailable_reason: Some(reason),
+        }
     }
     pub(super) fn terminal_denial(&self) -> bool {
         let status = match self {
@@ -41,8 +51,20 @@ impl Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let mut response = match self {
-            Self::Admission(response) => *response,
-            Self::Application { status, code } => {
+            Self::Admission(response) => {
+                let mut response = *response;
+                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    response
+                        .extensions_mut()
+                        .insert(UnavailableReason::AuthUnavailable);
+                }
+                response
+            }
+            Self::Application {
+                status,
+                code,
+                unavailable_reason,
+            } => {
                 let mut response = (
                     status,
                     Json(json!({"error":{"code":code,
@@ -56,6 +78,11 @@ impl IntoResponse for Error {
                         .headers_mut()
                         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
                 }
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    response
+                        .extensions_mut()
+                        .insert(unavailable_reason.unwrap_or(UnavailableReason::Other));
+                }
                 response
             }
         };
@@ -68,6 +95,9 @@ impl IntoResponse for Error {
 }
 
 pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Error::unavailable_with(UnavailableReason::AuthUnavailable);
+    }
     let code = match status {
         StatusCode::UNAUTHORIZED => "unauthorized",
         StatusCode::FORBIDDEN => "forbidden",
@@ -207,7 +237,7 @@ async fn admission_checks(
             );
             refuse(
                 DenialClass::AuthorizationUnavailable,
-                Error::unavailable(),
+                Error::unavailable_with(UnavailableReason::AuthUnavailable),
                 crate::access::AuthReason::BanCheckUnavailable,
             )
         })?;
@@ -231,7 +261,8 @@ pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(super) fn response(value: impl serde::Serialize) -> Result<Response, Error> {
     json_response(
-        serde_json::to_vec(&value).map_err(|_| Error::unavailable())?,
+        serde_json::to_vec(&value)
+            .map_err(|_| Error::unavailable_with(UnavailableReason::Other))?,
         MAX_RESPONSE_BYTES,
     )
 }
@@ -239,7 +270,7 @@ pub(super) fn response(value: impl serde::Serialize) -> Result<Response, Error> 
 /// A response of JSON already serialized; a 503 when longer than `limit`.
 pub(super) fn json_response(bytes: Vec<u8>, limit: usize) -> Result<Response, Error> {
     if bytes.len() > limit {
-        return Err(Error::unavailable());
+        return Err(Error::unavailable_with(UnavailableReason::Other));
     }
     Ok((
         [
