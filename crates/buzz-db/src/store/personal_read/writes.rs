@@ -201,9 +201,9 @@ async fn message(
 
 /// Whose write this is, and what `lock_account` read for it.
 #[derive(Clone, Copy)]
-struct Account<'a> {
-    community: CommunityId,
-    actor: &'a [u8],
+pub(super) struct Account<'a> {
+    pub(super) community: CommunityId,
+    pub(super) actor: &'a [u8],
     /// The value of their change counter this write takes.
     seq: i64,
     /// Whether their NIP-RS carryover is still open.
@@ -617,7 +617,7 @@ async fn at_message(
     };
     let changed = match at.what {
         AtMessage::Through => {
-            let to = late::reads_to(tx.conn(), account.community, context, &msg).await?;
+            let to = late::reads_to(tx.conn(), account, context, &msg).await?;
             write(tx, account, context, Change::Through(&msg, to)).await?
         }
         AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
@@ -629,8 +629,9 @@ async fn at_message(
 impl Db {
     /// Apply one independent intent. A malformed id is `invalid` before the
     /// transaction starts. Blocked/invalid intents roll back *all* private
-    /// account changes, the counter included. Retrying after an
-    /// ambiguous commit is safe because only fixed operands are used.
+    /// account changes, the counter included. Retrying after an ambiguous
+    /// commit is safe because its operands are fixed: a retried mark through
+    /// may also read a late arrival stored since, but never moves back.
     ///
     /// Scope: [`Scope::User`] naming the actor. The intent's channel is part of
     /// the intent, so the caller does not repeat it. A cross-scope read: it

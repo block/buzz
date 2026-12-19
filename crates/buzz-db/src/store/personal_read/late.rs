@@ -6,13 +6,12 @@
 //! sort above the earlier one. A position at the bottom message's arrival
 //! would then leave the conversation unread for the message just above it.
 
-use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 
 use super::{
     model::ELIGIBLE_KINDS,
-    writes::{Context, Message},
+    writes::{Account, Context, Message},
 };
 use crate::Result;
 
@@ -71,47 +70,62 @@ fn offset_ms(value: &str) -> Option<u16> {
 /// was also written before `msg`: one written later may never have been shown.
 pub(super) async fn reads_to(
     conn: &mut PgConnection,
-    community: CommunityId,
+    account: Account<'_>,
     context: Context<'_>,
     msg: &Message,
 ) -> Result<DateTime<Utc>> {
     let own = msg.received_at;
-    let Some(newest) = late_newest(conn, community, context, msg).await? else {
+    let Some(newest) = late_newest(conn, account, context, msg).await? else {
         return Ok(own);
     };
-    let passes_later = arrived_later(conn, community, context, msg, newest).await?;
+    let passes_later = arrived_later(conn, account, context, msg, newest).await?;
     Ok(if passes_later { own } else { newest })
 }
 
 /// The arrival of the context's newest message, when it arrived just after
-/// `msg` and is dated in `msg`'s second or just before it. One lookup by
-/// primary key.
+/// `msg` and is dated in `msg`'s second or just before it. Nothing when the
+/// person's position already covers it, as on a repeated mark.
+///
+/// A deleted message stays in the shared row until a read rebuilds it, and
+/// nobody can be shown it, so it moves no position: the mark reads only `msg`.
+/// Every lookup is by primary key.
 async fn late_newest(
     conn: &mut PgConnection,
-    community: CommunityId,
+    account: Account<'_>,
     context: Context<'_>,
     msg: &Message,
 ) -> Result<Option<DateTime<Utc>>> {
     let sql = if context.root.is_empty() {
-        "SELECT head_received_at FROM channel_heads
-         WHERE community_id=$1 AND channel_id=$2 AND $3=''::bytea
-             AND head_received_at > $4 AND head_received_at <= $6
-             AND head_created_at <= $5 AND head_created_at >= $7"
+        "SELECT h.head_received_at FROM channel_heads h
+         JOIN events e ON e.community_id=$1 AND e.created_at=h.head_created_at
+             AND e.id=h.head_id AND e.deleted_at IS NULL
+         LEFT JOIN personal_read_frontiers f ON f.community_id=$1 AND f.actor=$8
+             AND f.channel_id=$2 AND f.root_id=$3
+         WHERE h.community_id=$1 AND h.channel_id=$2
+             AND h.head_received_at > $4 AND h.head_received_at <= $6
+             AND h.head_created_at <= $5 AND h.head_created_at >= $7
+             AND h.head_received_at > COALESCE(f.through_timestamp, '-infinity')"
     } else {
-        "SELECT activity_at FROM thread_heads
-         WHERE community_id=$1 AND channel_id=$2 AND root_id=$3
-             AND activity_at > $4 AND activity_at <= $6
-             AND activity_created_at <= $5 AND activity_created_at >= $7"
+        "SELECT h.activity_at FROM thread_heads h
+         JOIN events e ON e.community_id=$1 AND e.created_at=h.activity_created_at
+             AND e.id=h.activity_id AND e.deleted_at IS NULL
+         LEFT JOIN personal_read_frontiers f ON f.community_id=$1 AND f.actor=$8
+             AND f.channel_id=$2 AND f.root_id=$3
+         WHERE h.community_id=$1 AND h.channel_id=$2 AND h.root_id=$3
+             AND h.activity_at > $4 AND h.activity_at <= $6
+             AND h.activity_created_at <= $5 AND h.activity_created_at >= $7
+             AND h.activity_at > COALESCE(f.through_timestamp, '-infinity')"
     };
     let skew = chrono::Duration::seconds(MAX_SKEW_SECONDS);
     Ok(sqlx::query_scalar(sql)
-        .bind(community.as_uuid())
+        .bind(account.community.as_uuid())
         .bind(context.channel)
         .bind(context.root)
         .bind(msg.received_at)
         .bind(msg.written.second)
         .bind(msg.received_at + skew)
         .bind(msg.written.second - skew)
+        .bind(account.actor)
         .fetch_optional(&mut *conn)
         .await?)
 }
@@ -120,9 +134,10 @@ async fn late_newest(
 /// to `newest`. Also true when the scan's bounds leave that unknown. Each
 /// scanned row's other half is a `LATERAL ... LIMIT 1` lookup by key: a plain
 /// join lets the planner merge with every event the community stored since.
+/// None run once the scan is full, since the answer is then known.
 async fn arrived_later(
     conn: &mut PgConnection,
-    community: CommunityId,
+    account: Account<'_>,
     context: Context<'_>,
     msg: &Message,
     newest: DateTime<Utc>,
@@ -134,13 +149,13 @@ async fn arrived_later(
              ORDER BY created_at LIMIT $8)
          SELECT s.scanned, n.id, n.created_at, n.tags
          FROM (SELECT count(*) AS scanned FROM later) s
-         LEFT JOIN (
+         LEFT JOIN LATERAL (
              SELECT l.id, l.created_at, l.tags FROM later l
              LEFT JOIN LATERAL (
                  SELECT depth, broadcast FROM thread_metadata
                  WHERE community_id=$1 AND event_created_at=l.created_at AND event_id=l.id
                  LIMIT 1) tm ON true
-             WHERE l.received_at > $5 AND l.received_at <= $6
+             WHERE s.scanned < $8 AND l.received_at > $5 AND l.received_at <= $6
                  AND l.kind=ANY($7) AND l.deleted_at IS NULL
                  AND (tm.depth IS NULL OR tm.depth=0 OR (tm.depth=1 AND tm.broadcast))
              ORDER BY l.created_at DESC LIMIT $9) n ON true"
@@ -152,18 +167,18 @@ async fn arrived_later(
              ORDER BY event_created_at LIMIT $8)
          SELECT s.scanned, n.id, n.created_at, n.tags
          FROM (SELECT count(*) AS scanned FROM later) s
-         LEFT JOIN (
+         LEFT JOIN LATERAL (
              SELECT e.id, e.created_at, e.tags FROM later l
              CROSS JOIN LATERAL (
                  SELECT id, created_at, received_at, kind, deleted_at, tags FROM events
                  WHERE community_id=$1 AND created_at=l.event_created_at AND id=l.event_id
                  LIMIT 1) e
-             WHERE e.received_at > $5 AND e.received_at <= $6
+             WHERE s.scanned < $8 AND e.received_at > $5 AND e.received_at <= $6
                  AND e.kind=ANY($7) AND e.deleted_at IS NULL
              ORDER BY e.created_at DESC LIMIT $9) n ON true"
     };
     let rows = sqlx::query(sql)
-        .bind(community.as_uuid())
+        .bind(account.community.as_uuid())
         .bind(context.channel)
         .bind(context.root)
         .bind(msg.written.second)

@@ -3911,6 +3911,91 @@ async fn activity_a_mark_leaves_arrivals_beyond_clock_skew_unread() {
     }
 }
 
+/// Both limits include exactly five seconds: a late arrival dated that far
+/// before the marked message, or arriving that long after it, is read, and
+/// one any further is not.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_mark_reads_late_arrivals_up_to_five_seconds_away() {
+    // How long before the bottom message the late one was written, the
+    // microseconds between their arrivals, and whether it stays unread.
+    let cases = [
+        (5, 1_000_000, false),
+        (6, 1_000_000, true),
+        (1, 5_000_000, false),
+        (1, 5_000_001, true),
+    ];
+    for in_thread in [false, true] {
+        for (earlier, apart, unread) in cases {
+            let f = fixture().await;
+            f.list().await;
+            let root = match in_thread {
+                true => Some(f.post(&f.me, "root", 0).await),
+                false => None,
+            };
+            let root = root.as_ref();
+            let stored = f
+                .arrive(root, &[late("bottom", 30), late("behind", 30 - earlier)])
+                .await;
+            sqlx::query("UPDATE events SET received_at = $3 WHERE community_id = $1 AND id = $2")
+                .bind(f.community.as_uuid())
+                .bind(stored[0].id.as_bytes().as_slice())
+                .bind(f.received(&stored[1]).await - chrono::Duration::microseconds(apart))
+                .execute(&f.pool)
+                .await
+                .expect("set the arrivals apart");
+            assert_eq!(
+                f.mark_through(root, &stored[0]).await,
+                IntentOutcome::Applied
+            );
+            assert_eq!(
+                f.scope_row(root).await.unread,
+                unread,
+                "{earlier} s earlier, {apart} us apart, in_thread: {in_thread}"
+            );
+        }
+    }
+}
+
+/// A deleted message stays in the shared row until a read rebuilds it. It
+/// moves no position: nobody can be shown it, and what arrived before it,
+/// here a mention dated ten minutes back, may never have been shown either.
+///
+/// Mutation: drop `e.deleted_at IS NULL` from `late_newest` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_mark_reads_nothing_through_a_deleted_late_arrival() {
+    let deleted = [late("deleted", 598), late_ms("written later", 599, "999")];
+    for in_thread in [false, true] {
+        for deleted in &deleted {
+            let f = fixture().await;
+            f.list().await;
+            let root = match in_thread {
+                true => Some(f.post(&f.me, "root", 0).await),
+                false => None,
+            };
+            let root = root.as_ref();
+            let bottom = f.arrive(root, &[late("bottom", 599)]).await.remove(0);
+            let ping = f.event(&f.other, 9, "dated back", 5, vec![f.tag_me()]);
+            f.store(&ping, f.channel, root.map(|root| (root, false)))
+                .await;
+            let gone = f
+                .arrive(root, std::slice::from_ref(deleted))
+                .await
+                .remove(0);
+            f.delete(&gone).await;
+            assert_eq!(f.mark_through(root, &bottom).await, IntentOutcome::Applied);
+            let case = format!("{}, in_thread: {in_thread}", deleted.name);
+            assert!(f.scope_row(root).await.unread, "{case}");
+            assert_eq!(
+                f.mention_ids(true).await,
+                [(ping.id.to_hex(), true)],
+                "{case}"
+            );
+        }
+    }
+}
+
 /// A late arrival comes in after the mark: the row is unread for it, and
 /// marking the same bottom message again reads it. A mention in it is read
 /// with it. "Mark unread from here" still moves back past it, and a mute, a
