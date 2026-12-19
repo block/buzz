@@ -1,4 +1,7 @@
-use super::model::*;
+use super::{
+    late::{self, Written},
+    model::*,
+};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
@@ -144,9 +147,10 @@ async fn access(
     }
 }
 
-struct Message {
+pub(super) struct Message {
     id: Vec<u8>,
-    received_at: DateTime<Utc>,
+    pub(super) received_at: DateTime<Utc>,
+    pub(super) written: Written,
     root: Option<Vec<u8>>,
     /// A depth-1 reply broadcast to the channel: part of both timelines.
     broadcast: bool,
@@ -162,7 +166,7 @@ async fn message(
     kinds: Option<&[i32]>,
 ) -> Result<Option<Message>> {
     let row = sqlx::query(
-        "SELECT e.id, e.received_at, e.tags, tm.root_event_id,
+        "SELECT e.id, e.created_at, e.received_at, e.tags, tm.root_event_id,
              COALESCE(tm.depth = 1 AND tm.broadcast, false) AS broadcast
          FROM events e LEFT JOIN thread_metadata tm ON tm.community_id=e.community_id
              AND tm.event_created_at=e.created_at AND tm.event_id=e.id AND tm.channel_id=e.channel_id
@@ -185,6 +189,7 @@ async fn message(
             ));
         }
         Ok(Message {
+            written: Written::new(row.try_get("created_at")?, &tags, id.clone()),
             id,
             received_at,
             root,
@@ -208,9 +213,9 @@ struct Account<'a> {
 /// What an intent changes: a channel's timeline, or one thread of it (`root`
 /// is empty for the timeline).
 #[derive(Clone, Copy)]
-struct Context<'a> {
-    channel: Uuid,
-    root: &'a [u8],
+pub(super) struct Context<'a> {
+    pub(super) channel: Uuid,
+    pub(super) root: &'a [u8],
 }
 
 impl Context<'_> {
@@ -307,8 +312,9 @@ macro_rules! frontier_upsert {
 
 /// What an applied intent does to the context's row.
 enum Change<'a> {
-    /// Advance through a message and clear a manual unread.
-    Through(&'a Message),
+    /// Advance through a message, to an arrival at or after its own, and clear
+    /// a manual unread.
+    Through(&'a Message, DateTime<Utc>),
     Unread,
     State(&'static str),
     /// Stamp the row with the counter only, so `since` reports a change
@@ -317,9 +323,10 @@ enum Change<'a> {
 }
 
 /// Write the person's row for a context, stamped with their counter. A read
-/// position only advances: the anchor follows the greatest arrival, and an
-/// equal arrival keeps the existing anchor. Whether the row's read state
-/// changed: the counter is stamped either way, so `since` repeats the row.
+/// position only advances: the anchor is the message marked when it last did,
+/// and an equal arrival keeps the existing anchor. Whether the row's read
+/// state changed: the counter is stamped either way, so `since` repeats the
+/// row.
 ///
 /// A follow fills a missing engagement time with the epoch and keeps a real
 /// one. A relay older than follows computes a thread's unread from
@@ -334,7 +341,7 @@ async fn write(
     change: Change<'_>,
 ) -> Result<bool> {
     let (through, unread, state) = match change {
-        Change::Through(msg) => (Some(msg), Some(false), None),
+        Change::Through(msg, to) => (Some((msg, to)), Some(false), None),
         Change::Unread => (None, Some(true), None),
         Change::State(state) => (None, None, Some(state)),
         Change::Touch => (None, None, None),
@@ -360,8 +367,8 @@ async fn write(
     .bind(account.actor)
     .bind(context.channel)
     .bind(context.root)
-    .bind(through.map(|msg| msg.received_at))
-    .bind(through.map(|msg| msg.id.as_slice()))
+    .bind(through.map(|(_, to)| to))
+    .bind(through.map(|(msg, _)| msg.id.as_slice()))
     .bind(unread)
     .bind(state)
     .bind(account.seq)
@@ -609,7 +616,10 @@ async fn at_message(
         return Ok(IntentResult::BLOCKED);
     };
     let changed = match at.what {
-        AtMessage::Through => write(tx, account, context, Change::Through(&msg)).await?,
+        AtMessage::Through => {
+            let to = late::reads_to(tx.conn(), account.community, context, &msg).await?;
+            write(tx, account, context, Change::Through(&msg, to)).await?
+        }
         AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
         AtMessage::Read => return mark_read(tx, account, context, &msg).await,
     };

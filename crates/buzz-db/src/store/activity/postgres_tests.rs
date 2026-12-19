@@ -3677,3 +3677,298 @@ async fn activity_an_intent_reports_whether_it_changed_anything() {
         assert_eq!(f.changed(intent).await, changed, "{what}");
     }
 }
+
+/// One message of a late-arrival case, in arrival order: its name, when it
+/// was written (seconds from the fixture's base, and the `ms` tag if any),
+/// and whether it only sits in the log, in no timeline (a reaction).
+struct Late {
+    name: &'static str,
+    second: u64,
+    ms: Option<&'static str>,
+    reaction: bool,
+}
+
+const fn late(name: &'static str, second: u64) -> Late {
+    Late {
+        name,
+        second,
+        ms: None,
+        reaction: false,
+    }
+}
+
+const fn late_ms(name: &'static str, second: u64, ms: &'static str) -> Late {
+    Late {
+        name,
+        second,
+        ms: Some(ms),
+        reaction: false,
+    }
+}
+
+impl Fixture {
+    /// Store `messages` in order, in the channel or as replies to `root`.
+    async fn arrive(&self, root: Option<&Event>, messages: &[Late]) -> Vec<Event> {
+        let mut stored = Vec::new();
+        for message in messages {
+            let tags = message
+                .ms
+                .map(|ms| Tag::parse(["ms", ms]).expect("ms tag"))
+                .into_iter()
+                .collect();
+            let kind = if message.reaction { 7 } else { 9 };
+            let event = self.event(&self.other, kind, message.name, message.second, tags);
+            self.store(&event, self.channel, root.map(|root| (root, false)))
+                .await;
+            stored.push(event);
+        }
+        stored
+    }
+
+    /// The row of the channel, or of `root`'s thread.
+    async fn scope_row(&self, root: Option<&Event>) -> Row {
+        match root {
+            Some(root) => self.row(&root.id.to_hex()).await,
+            None => self.conversation().await,
+        }
+    }
+}
+
+/// People read to the bottom of a list ordered by when messages were written,
+/// while a read position is an arrival time. A mark through the bottom reads
+/// a message that was written before it and arrived just after it, in the
+/// channel and in a thread. It never reads one written after it, nor passes one that
+/// arrived in between: the position is one time, so it would read that too.
+///
+/// Mutations: return `newest` without `arrived_later` → RED on "a later
+/// message in between"; compare seconds only → RED on the `ms` cases; drop
+/// either head lookup → RED on every read case of that scope.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_mark_reads_late_arrivals_written_before_it() {
+    let reaction = Late {
+        reaction: true,
+        ..late("a reaction", 40)
+    };
+    // Each case: what arrives, the message marked, and whether that leaves
+    // the row unread.
+    let cases = [
+        (
+            "delayed send",
+            vec![late("live", 30), late("queued", 10)],
+            0,
+            false,
+        ),
+        (
+            "two delayed sends",
+            vec![late("live", 30), late("queued", 10), late("also", 20)],
+            0,
+            false,
+        ),
+        (
+            "slow clock within the second",
+            vec![late_ms("on time", 30, "600"), late_ms("slow", 30, "300")],
+            0,
+            false,
+        ),
+        (
+            "a reaction in between",
+            vec![late("live", 30), reaction, late("queued", 10)],
+            0,
+            false,
+        ),
+        (
+            "written later in the same second",
+            vec![late_ms("shown", 30, "300"), late_ms("not yet", 30, "600")],
+            0,
+            true,
+        ),
+        (
+            "written later",
+            vec![late("shown", 30), late("not yet", 40)],
+            0,
+            true,
+        ),
+        (
+            "a later message in between",
+            vec![late("shown", 30), late("not yet", 40), late("queued", 10)],
+            0,
+            true,
+        ),
+        (
+            "that later message, once marked",
+            vec![late("shown", 30), late("not yet", 40), late("queued", 10)],
+            1,
+            false,
+        ),
+        (
+            "an older message, scrolled up",
+            vec![late("old", 5), late("live", 30), late("queued", 1)],
+            0,
+            true,
+        ),
+    ];
+    for in_thread in [false, true] {
+        for (case, messages, marked, unread) in &cases {
+            let f = fixture().await;
+            f.list().await;
+            let root = match in_thread {
+                true => Some(f.post(&f.me, "root", 0).await),
+                false => None,
+            };
+            let root = root.as_ref();
+            let stored = f.arrive(root, messages).await;
+            let case = format!("{case}, in_thread: {in_thread}");
+            assert!(f.scope_row(root).await.unread, "{case}: before the mark");
+            assert_eq!(
+                f.mark_through(root, &stored[*marked]).await,
+                IntentOutcome::Applied,
+                "{case}"
+            );
+            let row = f.scope_row(root).await;
+            assert_eq!(row.unread, *unread, "{case}");
+            // The line stays below the message the person read through, not
+            // below one that sorts above it.
+            assert_eq!(anchor(&row).0, hex(&stored[*marked]), "{case}");
+        }
+    }
+}
+
+/// Two messages of one second with no `ms` tag sort by id, as the apps show
+/// them: a mark through the greater id reads both whichever arrived last, and
+/// one through the lesser reads only itself when the greater arrives after it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_mark_reads_a_late_arrival_of_its_second_by_id() {
+    for greater_first in [true, false] {
+        let f = fixture().await;
+        f.list().await;
+        let mut pair = ["a", "b"].map(|text| f.event(&f.other, 9, text, 30, vec![]));
+        pair.sort_by_key(|event| event.id);
+        if greater_first {
+            pair.reverse();
+        }
+        for event in &pair {
+            f.store(event, f.channel, None).await;
+        }
+        assert_eq!(f.mark_through(None, &pair[0]).await, IntentOutcome::Applied);
+        assert_eq!(f.conversation().await.unread, !greater_first);
+    }
+}
+
+/// A message that arrives more than a few seconds after the marked one is not
+/// clock skew, whatever its author's time says, and stays unread with its
+/// mention: one queued offline sorts far above the bottom, and one that only
+/// sorts above a message dated ahead may never have been shown.
+///
+/// Mutation: drop the upper arrival bound in `late_newest` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_mark_leaves_a_later_arrival_unread_whatever_its_date() {
+    // When the bottom message and the later arrival were written, from the
+    // fixture's base, ten minutes ago.
+    for (case, bottom, later) in [("queued offline", 590, 10), ("dated ahead", 1400, 600)] {
+        for in_thread in [false, true] {
+            let f = fixture().await;
+            f.list().await;
+            let root = match in_thread {
+                true => Some(f.post(&f.me, "root", 0).await),
+                false => None,
+            };
+            let root = root.as_ref();
+            let bottom = f.arrive(root, &[late("bottom", bottom)]).await.remove(0);
+            sqlx::query(
+                "UPDATE events SET received_at = received_at - interval '6 seconds' \
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(f.community.as_uuid())
+            .bind(bottom.id.as_bytes().as_slice())
+            .execute(&f.pool)
+            .await
+            .expect("arrive six seconds earlier");
+            let ping = f.event(&f.other, 9, "ping", later, vec![f.tag_me()]);
+            f.store(&ping, f.channel, root.map(|root| (root, false)))
+                .await;
+            assert_eq!(f.mark_through(root, &bottom).await, IntentOutcome::Applied);
+            let case = format!("{case}, in_thread: {in_thread}");
+            assert!(f.scope_row(root).await.unread, "{case}");
+            assert_eq!(
+                f.mention_ids(true).await,
+                [(ping.id.to_hex(), true)],
+                "{case}"
+            );
+            // The client says it was shown.
+            assert_eq!(f.mark_through(root, &ping).await, IntentOutcome::Applied);
+            assert!(!f.scope_row(root).await.unread, "{case}");
+        }
+    }
+}
+
+/// A late arrival comes in after the mark: the row is unread for it, and
+/// marking the same bottom message again reads it. A mention in it is read
+/// with it. "Mark unread from here" still moves back past it, and a mute, a
+/// thread reply and a deleted message in between leave the rule as it is.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_repeated_mark_reads_a_message_that_came_late() {
+    let f = fixture().await;
+    f.list().await;
+    let bottom = f.post(&f.other, "bottom", 30).await;
+    let through = || ReadIntent::MarkThrough {
+        target: f.target(None),
+        message_id: bottom.id.to_hex(),
+    };
+    assert!(f.changed(through()).await);
+    assert!(!f.conversation().await.unread);
+
+    // Neither is a message of the channel's timeline that could be unread.
+    f.reply(&f.other, &bottom, "in a thread", 50).await;
+    let deleted = f.post(&f.other, "deleted", 60).await;
+    f.delete(&deleted).await;
+    let ping = f.event(&f.other, 9, "queued ping", 10, vec![f.tag_me()]);
+    f.store(&ping, f.channel, None).await;
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.mention_ids(true).await, [(ping.id.to_hex(), true)]);
+
+    assert!(f.changed(through()).await, "the repeat read a new message");
+    assert!(!f.conversation().await.unread);
+    assert!(f.mention_ids(true).await.is_empty());
+    assert_eq!(
+        anchor(&f.conversation().await),
+        (hex(&bottom), f.arrival(&ping).await, None)
+    );
+    assert!(!f.changed(through()).await, "nothing is left to read");
+
+    f.mark_unread_from(None, &ping).await;
+    let row = f.conversation().await;
+    assert!(row.unread);
+    assert_eq!(
+        anchor(&row),
+        (None, f.before_arrival(&ping).await, hex(&ping))
+    );
+}
+
+/// The scan behind a late arrival is bounded: past the bound the mark reads
+/// only its own message, and the row stays unread rather than hide one.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_late_arrival_past_the_scan_stays_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let bottom = f.post(&f.other, "bottom", 30).await;
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+            received_at, channel_id) \
+         SELECT community_id, sha256(n::text::bytea), pubkey, created_at + interval '1 second', \
+            7, '[]', '+', sig, received_at, channel_id \
+         FROM events, generate_series(1, 512) n WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(bottom.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("a burst of reactions");
+    f.post(&f.other, "queued", 10).await;
+    assert_eq!(f.mark_through(None, &bottom).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+}

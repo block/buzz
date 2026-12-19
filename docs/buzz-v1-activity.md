@@ -133,7 +133,9 @@ not this API.
   the scope, in Unix seconds of relay arrival like the row's `at` (rounded
   down, so a message of that same second may be read or not), floored at
   the moment your account started; `id` is the message the position was read
-  through. Everything in the scope that arrived after the position is unread.
+  through, the one you marked. `at` is later than that message's own arrival
+  when the mark also read a [late arrival](#late-arrivals). Everything in the
+  scope that arrived after the position is unread.
   `id` is null when the relay does not know that message: the scope was never
   marked, the position is the floor, or "mark unread from here" moved it back.
 - **`unread_from`** is the message "mark unread from here" named, while the
@@ -310,7 +312,8 @@ request sends one signal however many intents changed something. An intent
 changed read state when it moved a read position, set a state, a follow or
 the unread flag, read a mention that was unread, or made mentions unread again. An intent
 that is `applied` on the wire but left everything as it was changed nothing:
-a repeated `mark_through` or an older one that clears no unread flag, a
+a repeated `mark_through` or an older one that clears no unread flag and
+reads no [late arrival](#late-arrivals), a
 `mark_read` of a mention already read, on its own or by the read position or
 the account's start, or a `carry_unread` after the carryover closed. A
 request in which no intent changed anything sends no signal: all of them
@@ -382,7 +385,8 @@ again.
   from the event that carries it.
 - **When you mark a row read, mark its mention rows read locally**: those in
   the same channel timeline, or the same thread, that arrived at or before the
-  message you marked through.
+  message you marked through, or before the returned row's `read_through.at`
+  when that is later.
 - **Place the "New messages" line from the row**, and take it when the
   conversation or thread opens, before sending any mark, so it stays put for
   the visit. On an unread row: above `unread_from` when it is set; otherwise
@@ -458,8 +462,10 @@ The two keep independent read positions.
   and clears a manual unread. It never moves back: an anchor that arrived at or
   before the current position changes only the flag. A channel anchor is a
   message of the channel's timeline (top-level, or a broadcast reply); a thread
-  anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`.
+  anchor is the thread's root or one of its replies. A message written before
+  the anchor that arrived just after it is read with it
+  ([Late arrivals](#late-arrivals)). To mark a row read, send its
+  `preview.id`.
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -554,12 +560,42 @@ updated `totals`. `rows` is omitted when the rows could not be read after the
 writes committed: the request's deadline passed, or the read or its access
 recheck failed. The outcomes stand either way.
 
-A read position is the relay arrival time of its anchor, never the author's
-time, which the sender chooses. The order is the relay's: send the anchors the
-user actually saw. `mark_through` takes the greatest; only
-`mark_unread` with a message moves a position back. Arrival is the accepting
-relay process's clock: it is not commit order, processes can differ by their
-clock skew, and messages with the identical stamp are read together.
+A read position is a relay arrival time, never the author's time, which the
+sender chooses: its anchor's, or that of a late arrival read with it (below).
+The order is the relay's: send the anchors the user actually saw.
+`mark_through` takes the greatest; only `mark_unread` with a message moves a
+position back. Arrival is the accepting relay process's clock: it is not commit
+order, processes can differ by their clock skew, and messages with the
+identical stamp are read together.
+
+<a id="late-arrivals"></a>
+### Late arrivals
+
+People read a list ordered by when messages were written, by their authors'
+clocks. When two clocks differ, or two messages share a second, the later
+arrival can sort above the earlier one. A position at the bottom message's own
+arrival would then leave the row unread for the message just above it. So
+`mark_through` also looks at the scope's newest arrival, the row's `preview`.
+When it was written before the anchor and arrived at most 5 seconds after it,
+the position moves to its arrival.
+
+- **Written before** is the order Buzz's apps show: `created_at`, then the
+  milliseconds in the `ms` tag (0 without one), then the id.
+- **5 seconds** is measured by the relay's clock. The author's time alone
+  cannot decide: it can be up to 15 minutes from the relay's. A message dated
+  ahead would stay at the bottom while others arrive above it, and one queued
+  offline for minutes arrives far above the bottom. Neither means the person
+  was shown it, so both stay unread.
+- **Nothing written later is passed.** A position is one time, so it reads
+  everything that arrived up to it. If any message of the scope that arrived
+  between the two was written after the anchor, the position stays at the
+  anchor's arrival. It also does when more than 512 stored events follow the
+  anchor.
+
+Any other message that sorts above the bottom is the client's to report: only
+the client knows it was shown. Send its id, the row's `preview.id`, once it has
+been. A message that arrives after the mark is unread until the scope is marked
+again.
 
 ## Moving over from NIP-RS
 

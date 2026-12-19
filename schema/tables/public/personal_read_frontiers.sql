@@ -5,7 +5,8 @@ CREATE TABLE personal_read_frontiers (
     root_id BYTEA NOT NULL DEFAULT ''::bytea CHECK (octet_length(root_id) IN (0, 32)),
     -- NULL: never read. The account's started_at is the floor.
     through_timestamp TIMESTAMPTZ,
-    -- The message whose arrival is through_timestamp; NULL before 0058.
+    -- The message marked: through_timestamp is its arrival, or that of one
+    -- written before it that arrived just after; NULL before 0058.
     through_message_id BYTEA CHECK (octet_length(through_message_id) = 32),
     -- 'default' or 'muted'; a thread also 'followed' (set_follow). No CHECK,
     -- so a new value needs no migration.
