@@ -18,10 +18,15 @@ ingest deliberately enforces:
 - single-event transactions rather than resumable, sequence-checked batches.
 
 All imported messages are stored as standard relay-signed NIP-29 `kind:9`
-events with NIP-10 thread tags and original historical `created_at` timestamps
-(with `received_at = created_at` so activity rebuilds never surface old history
-as unread today), so every client reads and searches imported history through
-ordinary Nostr `REQ` filters and full-text search.
+events with NIP-10 thread tags, `["buzz:import-source", ...]` provenance, and
+original historical `created_at` timestamps older than the 30-day unread
+retention horizon (plus a 15-minute clock-skew margin, with `received_at`
+capped at `LEAST(created_at, clock_timestamp())`). Imported messages do not
+earn attention (see `docs/buzz-v1-activity.md`), so activity repair never
+selects them as channel or thread previews and mobile unread catch-up never
+counts them toward unread totals or its per-channel page limit. Every client
+reads and searches imported history through ordinary Nostr `REQ` filters and
+full-text search.
 
 ## Enabling & Configuration
 
@@ -93,8 +98,15 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
      session's status and cursor (`404 Not Found` if missing or unreadable).
 4. **Stream sequential batches:** `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/batches` (2 MiB body limit)
    - Enforces a per-pod concurrency semaphore (`429 Too Many Requests` with
-     `Retry-After` when busy) and runs authorization, session-state, and
-     idempotent duplicate-ack preflight before any media I/O or signing.
+     `Retry-After` when busy), runs authorization, session-state, and
+     idempotent duplicate-ack preflight before any media I/O or signing, and
+     checks the search outbox backfill queue bound (`429 Too Many Requests`
+     with `Retry-After` and `code: "search_outbox_busy"` when the outbox is at
+     or above the indexer's backfill bound so imports cannot queue an archive
+     ahead of fresh posts while search indexing is paused).
+   - Requires every imported message `created_at` to be older than
+     `IMPORT_MIN_AGE_SECS` (30 days + 15-minute clock-skew margin); recent or
+     future timestamps are rejected with `400 Bad Request` (`invalid_timestamp`).
    - Before `warm_until` elapses, returns `425 Too Early` with `Retry-After`.
    - Each batch carries a 1-based monotonic `seq` and up to 100 canonical
      `ImportMessage` items (`buzz-import` crate).
@@ -105,11 +117,13 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
    - Retrying `seq == last_batch_seq` with the identical payload returns
      `200 OK` with `duplicate: true` without duplicating rows or re-checking
      media storage.
-   - Status codes: `409 Conflict` (sequence conflict, duplicate source ID, or
-     closed session), `410 Gone` (idle expiry past 5 minutes — call `POST /jobs`
-     with `resume_job_id` to re-arm warm-up), `413 Payload Too Large` (body
-     limit exceeded), `425 Too Early` (warming up), `429 Too Many Requests`
-     (pod batch permits saturated).
+   - Status codes: `400 Bad Request` (invalid request or `invalid_timestamp`
+     for recent/future messages), `409 Conflict` (sequence conflict, duplicate
+     source ID, or closed session), `410 Gone` (idle expiry past 5 minutes —
+     call `POST /jobs` with `resume_job_id` to re-arm warm-up),
+     `413 Payload Too Large` (body limit exceeded), `425 Too Early` (warming
+     up), `429 Too Many Requests` (pod batch permits saturated or search outbox
+     at/above its backfill queue bound).
 5. **Complete or abort:** `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/complete`
    or `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/abort` (1 KiB body limit)
    - Idempotent when already in the target terminal state; returns `409 Conflict`

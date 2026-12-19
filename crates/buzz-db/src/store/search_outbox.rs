@@ -65,6 +65,11 @@ const CLAIM_LOCK_CLASS: i32 = 0x5345_4152;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Whether process-wide search outbox enqueueing is currently enabled.
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// Start writing outbox rows on admission, for the life of the process.
 ///
 /// Process-wide because the outbox follows every event insert path. Call it

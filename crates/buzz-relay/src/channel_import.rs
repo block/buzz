@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use buzz_core::attention::IMPORT_SOURCE_TAG;
 use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_db::channel_import::{
     ChannelImportSession, ImportedThreadMeta, MappedImportEvent, PreparedImportBatch,
-    PreparedImportItem, IMPORT_MAX_FUTURE_SECS,
+    PreparedImportItem, IMPORT_MIN_AGE_SECS,
 };
 use buzz_db::DbError;
 use buzz_import::{ImportAttachment, ImportMessage, ImportReaction};
@@ -43,8 +44,8 @@ pub struct SigningPolicy {
     /// Local Blossom SHA-256 hashes pre-authorized for the authenticated
     /// importer via `media_storage.get_sidecar` + `db.media_access`.
     pub authorized_media_hashes: HashSet<String>,
-    /// Reference Unix-second timestamp for the future-skew upper bound
-    /// (`now_secs + IMPORT_MAX_FUTURE_SECS`).
+    /// Reference Unix-second timestamp for the historical minimum-age upper
+    /// bound (`now_secs - IMPORT_MIN_AGE_SECS`).
     pub now_secs: i64,
 }
 
@@ -216,7 +217,7 @@ fn materialize_message_parts(
     msg: &ImportMessage,
     parent_ref: Option<&MappedImportEvent>,
     policy: &SigningPolicy,
-    max_future_secs: i64,
+    max_created_at_secs: i64,
     media_publications: &mut BTreeSet<String>,
 ) -> buzz_db::Result<(
     i64,
@@ -235,15 +236,14 @@ fn materialize_message_parts(
     }
 
     // Clamp reply created_at to >= parent created_at so thread timeline
-    // ordering remains monotonic, then enforce the future-skew upper bound.
+    // ordering remains monotonic, then enforce the historical minimum-age
+    // cutoff (which also strictly rejects future-dated messages).
     let effective_secs = match parent_ref {
         Some(parent) => msg.created_at.max(parent.created_at.timestamp()),
         None => msg.created_at,
     };
-    if effective_secs > max_future_secs {
-        return Err(DbError::InvalidData(
-            "message created_at is too far in the future".into(),
-        ));
+    if effective_secs > max_created_at_secs {
+        return Err(DbError::InvalidTimestamp(effective_secs));
     }
     let created_dt = DateTime::from_timestamp(effective_secs, 0)
         .ok_or(DbError::InvalidTimestamp(effective_secs))?;
@@ -321,7 +321,7 @@ fn materialize_message_parts(
         );
     }
     tags.push(
-        Tag::parse(["buzz:import-source", session.source_namespace.as_str()])
+        Tag::parse([IMPORT_SOURCE_TAG, session.source_namespace.as_str()])
             .map_err(|e| DbError::InvalidData(format!("invalid import-source tag: {e}")))?,
     );
     tags.push(
@@ -433,7 +433,7 @@ pub fn compute_in_batch_parent_ids(
     let channel_id_str = session.channel_id.to_string();
     let channel_disc = source_channel_discriminator(session);
     let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
-    let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
+    let max_created_at_secs = policy.now_secs.saturating_sub(IMPORT_MIN_AGE_SECS);
     let mut dummy_media = BTreeSet::new();
     let mut in_batch_parents: HashMap<String, MappedImportEvent> =
         HashMap::with_capacity(referenced.len());
@@ -493,7 +493,7 @@ pub fn compute_in_batch_parent_ids(
             msg,
             parent_ref.as_ref(),
             policy,
-            max_future_secs,
+            max_created_at_secs,
             &mut dummy_media,
         )?;
         let id = build_unsigned_event_id(
@@ -540,7 +540,7 @@ pub fn prepare_import_batch(
     let channel_id_str = session.channel_id.to_string();
     let channel_disc = source_channel_discriminator(session);
     let kind = Kind::Custom(KIND_STREAM_MESSAGE as u16);
-    let max_future_secs = policy.now_secs.saturating_add(IMPORT_MAX_FUTURE_SECS);
+    let max_created_at_secs = policy.now_secs.saturating_sub(IMPORT_MIN_AGE_SECS);
 
     let mut in_batch_parents: HashMap<String, MappedImportEvent> =
         HashMap::with_capacity(messages.len());
@@ -610,7 +610,7 @@ pub fn prepare_import_batch(
             msg,
             parent_ref.as_ref(),
             policy,
-            max_future_secs,
+            max_created_at_secs,
             &mut media_publications,
         )?;
 
@@ -872,34 +872,44 @@ mod tests {
         .expect_err("unauthorized local media blob must be rejected");
         assert!(matches!(err, DbError::AccessDenied(_)));
 
-        // Far-future message timestamp must be rejected.
-        let future_msg = ImportMessage {
-            source_message_id: "m5".to_string(),
-            created_at: policy.now_secs + IMPORT_MAX_FUTURE_SECS + 1,
-            created_at_ms: None,
-            author: ImportAuthor {
-                source_id: "U5".to_string(),
-                display_name: "Future".to_string(),
-                trusted_actor_pubkey: None,
-            },
-            content: "From tomorrow".to_string(),
-            parent_source_message_id: None,
-            broadcast: false,
-            attachments: Vec::new(),
-            reactions: Vec::new(),
-            is_synthetic_stub: false,
-        };
-        let err = prepare_import_batch(
-            &keys,
-            &session,
-            &[future_msg],
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashSet::new(),
-            &policy,
-        )
-        .expect_err("far-future message must be rejected");
-        assert!(matches!(err, DbError::InvalidData(_)));
+        // Recent messages within the 30-day unread catch-up window and any
+        // future-dated message must be rejected with `InvalidTimestamp`.
+        for (id, bad_ts) in [
+            ("m5-recent", policy.now_secs - 86_400),
+            ("m5-boundary", policy.now_secs - IMPORT_MIN_AGE_SECS + 1),
+            ("m5-future", policy.now_secs + 300),
+        ] {
+            let bad_msg = ImportMessage {
+                source_message_id: id.to_string(),
+                created_at: bad_ts,
+                created_at_ms: None,
+                author: ImportAuthor {
+                    source_id: "U5".to_string(),
+                    display_name: "RecentOrFuture".to_string(),
+                    trusted_actor_pubkey: None,
+                },
+                content: "Too recent or future".to_string(),
+                parent_source_message_id: None,
+                broadcast: false,
+                attachments: Vec::new(),
+                reactions: Vec::new(),
+                is_synthetic_stub: false,
+            };
+            let err = prepare_import_batch(
+                &keys,
+                &session,
+                &[bad_msg],
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                &policy,
+            )
+            .expect_err("recent and future messages must be rejected");
+            assert!(
+                matches!(err, DbError::InvalidTimestamp(ts) if ts == bad_ts),
+                "unexpected error for {id}: {err:?}"
+            );
+        }
     }
 
     #[test]

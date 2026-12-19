@@ -85,6 +85,17 @@ fn signed_msg(keys: &Keys, channel_id: Uuid, created_at: i64, content: &str) -> 
         .expect("sign kind 9")
 }
 
+fn signed_imported_msg(keys: &Keys, channel_id: Uuid, created_at: i64, content: &str) -> Event {
+    EventBuilder::new(Kind::Custom(9), content)
+        .tags([
+            Tag::parse(["h", &channel_id.to_string()]).expect("h tag"),
+            Tag::parse([buzz_core::attention::IMPORT_SOURCE_TAG, "slack"]).expect("import tag"),
+        ])
+        .custom_created_at(Timestamp::from(created_at as u64))
+        .sign_with_keys(keys)
+        .expect("sign imported kind 9")
+}
+
 async fn route_covered_channel(
     db: &Db,
     community: CommunityId,
@@ -213,8 +224,8 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
     // Commit batch 1 with root + depth-1 reply + media publication hash.
     let root_ts = 1_700_000_100i64;
     let reply1_ts = 1_700_000_200i64;
-    let root_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts, "root");
-    let reply1_ev = signed_msg(&f.relay_keys, f.channel_id, reply1_ts, "reply 1");
+    let root_ev = signed_imported_msg(&f.relay_keys, f.channel_id, root_ts, "root");
+    let reply1_ev = signed_imported_msg(&f.relay_keys, f.channel_id, reply1_ts, "reply 1");
     let root_id = root_ev.id.as_bytes().to_vec();
     let reply1_id = reply1_ev.id.as_bytes().to_vec();
     let media_hash = "a".repeat(64);
@@ -314,7 +325,7 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
     assert_eq!(p.depth, 1);
 
     let reply2_ts = 1_700_000_300i64;
-    let reply2_ev = signed_msg(&f.relay_keys, f.channel_id, reply2_ts, "nested reply 2");
+    let reply2_ev = signed_imported_msg(&f.relay_keys, f.channel_id, reply2_ts, "nested reply 2");
     let b2 =
         f.db.commit_channel_import_batch(
             scope.clone(),
@@ -471,7 +482,7 @@ async fn activity_rebuild_after_import_preserves_newer_live_head() {
     .expect("warmup");
 
     let old_ts = 1_650_000_000i64;
-    let old_ev = signed_msg(&f.relay_keys, f.channel_id, old_ts, "old slack history");
+    let old_ev = signed_imported_msg(&f.relay_keys, f.channel_id, old_ts, "old slack history");
     f.db.commit_channel_import_batch(
         scope,
         session.id,
@@ -678,7 +689,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     .expect("warmup");
 
     let root_ts = 1_700_000_500i64;
-    let root_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts, "orig");
+    let root_ev = signed_imported_msg(&f.relay_keys, f.channel_id, root_ts, "orig");
     let root_id = root_ev.id.as_bytes().to_vec();
     f.db.commit_channel_import_batch(
         scope.clone(),
@@ -700,7 +711,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     .expect("batch 1");
 
     // Batch 2 reusing source_message_id "dup-id" must return ChannelImportConflict.
-    let dup_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 1, "changed");
+    let dup_ev = signed_imported_msg(&f.relay_keys, f.channel_id, root_ts + 1, "changed");
     let dup_err =
         f.db.commit_channel_import_batch(
             scope.clone(),
@@ -757,7 +768,8 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
         "soft-deleted parent must report is_live = false"
     );
 
-    let reply_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "reply to deleted");
+    let reply_ev =
+        signed_imported_msg(&f.relay_keys, f.channel_id, root_ts + 2, "reply to deleted");
     let stale =
         f.db.commit_channel_import_batch(
             scope.clone(),
@@ -787,7 +799,8 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     assert!(matches!(stale, BatchCommitOutcome::ParentStale));
 
     // Degrading the orphaned reply to a root (thread_meta: None) succeeds and advances seq.
-    let degraded_ev = signed_msg(&f.relay_keys, f.channel_id, root_ts + 2, "orphan degraded");
+    let degraded_ev =
+        signed_imported_msg(&f.relay_keys, f.channel_id, root_ts + 2, "orphan degraded");
     let degraded =
         f.db.commit_channel_import_batch(
             scope.clone(),
@@ -841,7 +854,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     // and return `BatchCommitOutcome::ParentStale` rather than committing a reply
     // against a deleted root.
     let live_root_ts = 1_700_000_600i64;
-    let live_root_ev = signed_msg(&f.relay_keys, f.channel_id, live_root_ts, "live root");
+    let live_root_ev = signed_imported_msg(&f.relay_keys, f.channel_id, live_root_ts, "live root");
     let live_root_id = live_root_ev.id.as_bytes().to_vec();
     let live_root_dt = DateTime::from_timestamp(live_root_ts, 0).unwrap();
     f.db.commit_channel_import_batch(
@@ -879,7 +892,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
     let scope_clone = scope.clone();
     let owner_key = f.owner_key;
     let session_id = session.id;
-    let child_ev = signed_msg(&f.relay_keys, f.channel_id, live_root_ts + 5, "new reply");
+    let child_ev = signed_imported_msg(&f.relay_keys, f.channel_id, live_root_ts + 5, "new reply");
     let commit_task = tokio::spawn(async move {
         let task_auth = auth_for(&owner_key);
         db_clone
@@ -979,7 +992,7 @@ async fn duplicate_source_id_conflicts_and_deleted_parent_returns_stale() {
         "skipped source_message_id must report is_live = false"
     );
 
-    let resubmit_ev = signed_msg(
+    let resubmit_ev = signed_imported_msg(
         &f.relay_keys,
         f.channel_id,
         live_root_ts + 20,
@@ -1289,4 +1302,315 @@ async fn privacy_private_to_open_refusal_nip_fi_moderation_and_abort_after_archi
         .await
         .expect_err("solo-member private channel with require_private_target import must refuse private-to-open");
     assert!(matches!(open_err, DbError::AccessDenied(_)));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn rejects_recent_future_and_untagged_imported_events() {
+    let f = fixture().await;
+    let auth = auth_for(&f.owner_key);
+    let scope = Scope::Channel(f.community, f.channel_id);
+
+    let session =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "C-GATE".into(),
+                source_channel_name: "gate".into(),
+                total_messages: 3,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect("start");
+    sqlx::query(
+        "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(session.id)
+    .execute(f.db.pool())
+    .await
+    .expect("warmup");
+
+    let now_ts = Utc::now().timestamp();
+    // Yesterday's post (inside the 30-day unread catch-up window) must be rejected.
+    let recent_ev = signed_imported_msg(&f.relay_keys, f.channel_id, now_ts - 86_400, "yesterday");
+    let recent_err =
+        f.db.commit_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            1,
+            [11u8; 32],
+            PreparedImportBatch {
+                items: vec![PreparedImportItem {
+                    source_message_id: "recent-1".into(),
+                    event: recent_ev,
+                    thread_meta: None,
+                }],
+                skipped_source_message_ids: Vec::new(),
+                media_publication_hashes: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("recent import inside 30-day horizon must be rejected");
+    assert!(matches!(recent_err, DbError::InvalidTimestamp(_)));
+
+    // Future-dated post (+5 min) must be rejected.
+    let future_ev = signed_imported_msg(&f.relay_keys, f.channel_id, now_ts + 300, "future");
+    let future_err =
+        f.db.commit_channel_import_batch(
+            scope.clone(),
+            session.id,
+            &auth,
+            1,
+            [12u8; 32],
+            PreparedImportBatch {
+                items: vec![PreparedImportItem {
+                    source_message_id: "future-1".into(),
+                    event: future_ev,
+                    thread_meta: None,
+                }],
+                skipped_source_message_ids: Vec::new(),
+                media_publication_hashes: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("future import must be rejected");
+    assert!(matches!(future_err, DbError::InvalidTimestamp(_)));
+
+    // An event missing the `buzz:import-source` tag must be rejected so it can
+    // never leak into activity repair or unread candidates.
+    let untagged_ev = signed_msg(&f.relay_keys, f.channel_id, 1_650_000_000, "untagged");
+    let untagged_err =
+        f.db.commit_channel_import_batch(
+            scope,
+            session.id,
+            &auth,
+            1,
+            [13u8; 32],
+            PreparedImportBatch {
+                items: vec![PreparedImportItem {
+                    source_message_id: "untagged-1".into(),
+                    event: untagged_ev,
+                    thread_meta: None,
+                }],
+                skipped_source_message_ids: Vec::new(),
+                media_publication_hashes: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("untagged import must be rejected");
+    assert!(matches!(untagged_err, DbError::InvalidData(_)));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_repair_excludes_imported_channel_and_thread_previews() {
+    let f = fixture().await;
+    let auth = auth_for(&f.owner_key);
+    let scope = Scope::Channel(f.community, f.channel_id);
+
+    let session =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "slack".into(),
+                source_channel_id: "C-EMPTY".into(),
+                source_channel_name: "empty-import".into(),
+                total_messages: 2,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect("start");
+    sqlx::query(
+        "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(session.id)
+    .execute(f.db.pool())
+    .await
+    .expect("warmup");
+
+    let root_ts = 1_650_000_000i64;
+    let root_dt = DateTime::from_timestamp(root_ts, 0).expect("root dt");
+    let reply_ts = 1_650_000_100i64;
+    let root_ev = signed_imported_msg(&f.relay_keys, f.channel_id, root_ts, "imported root");
+    let reply_ev = signed_imported_msg(&f.relay_keys, f.channel_id, reply_ts, "imported reply");
+    let root_id = root_ev.id.as_bytes().to_vec();
+
+    f.db.commit_channel_import_batch(
+        scope,
+        session.id,
+        &auth,
+        1,
+        [21u8; 32],
+        PreparedImportBatch {
+            items: vec![
+                PreparedImportItem {
+                    source_message_id: "imp-root".into(),
+                    event: root_ev,
+                    thread_meta: None,
+                },
+                PreparedImportItem {
+                    source_message_id: "imp-reply".into(),
+                    event: reply_ev,
+                    thread_meta: Some(ImportedThreadMeta {
+                        parent_event_id: Some(root_id.clone()),
+                        parent_event_created_at: Some(root_dt),
+                        root_event_id: Some(root_id.clone()),
+                        root_event_created_at: Some(root_dt),
+                        depth: 1,
+                        broadcast: false,
+                    }),
+                },
+            ],
+            skipped_source_message_ids: Vec::new(),
+            media_publication_hashes: Vec::new(),
+        },
+    )
+    .await
+    .expect("commit historical root + reply");
+
+    // In a channel with only imported messages (past the 30-day cutoff),
+    // activity repair must NOT pick an imported preview as `channel_heads.head_id`.
+    f.db.warm_activity(f.community)
+        .await
+        .expect("warm_activity on imported-only channel");
+    let (head_id, head_text): (Option<Vec<u8>>, Option<String>) = sqlx::query_as(
+        "SELECT head_id, head_text FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("channel_heads row");
+    assert!(
+        head_id.is_none(),
+        "imported root must not become channel preview"
+    );
+    assert!(head_text.is_none());
+
+    // Now add a live reply on the imported thread root, warm activity, then
+    // soft-delete the live reply and re-warm: thread repair must clear
+    // `activity_id` rather than falling back to the imported reply.
+    let live_reply_ts = Utc::now().timestamp() - 30;
+    let live_reply_dt = DateTime::from_timestamp(live_reply_ts, 0).expect("live reply dt");
+    let live_reply_ev = signed_msg(&f.relay_keys, f.channel_id, live_reply_ts, "live reply");
+    sqlx::query(
+        "INSERT INTO events \
+             (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id) \
+         VALUES ($1, $2, $3, $4, 9, $5, $6, $7, NOW(), $8)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(live_reply_ev.id.as_bytes().as_slice())
+    .bind(live_reply_ev.pubkey.to_bytes().as_slice())
+    .bind(live_reply_dt)
+    .bind(serde_json::to_value(&live_reply_ev.tags).expect("tags"))
+    .bind(&live_reply_ev.content)
+    .bind(live_reply_ev.sig.serialize().as_slice())
+    .bind(f.channel_id)
+    .execute(f.db.pool())
+    .await
+    .expect("insert live reply");
+    sqlx::query(
+        "INSERT INTO thread_metadata \
+             (community_id, event_created_at, event_id, channel_id, parent_event_id, \
+              parent_event_created_at, root_event_id, root_event_created_at, depth, broadcast) \
+         VALUES ($1, $2, $3, $4, $5, $6, $5, $6, 1, false)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(live_reply_dt)
+    .bind(live_reply_ev.id.as_bytes().as_slice())
+    .bind(f.channel_id)
+    .bind(&root_id)
+    .bind(root_dt)
+    .execute(f.db.pool())
+    .await
+    .expect("insert live thread_metadata");
+
+    f.db.warm_activity(f.community)
+        .await
+        .expect("warm_activity with live reply");
+    let live_head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT activity_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&root_id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("thread_heads with live reply");
+    assert_eq!(
+        live_head.as_deref(),
+        Some(live_reply_ev.id.as_bytes().as_slice())
+    );
+
+    sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(live_reply_ev.id.as_bytes().as_slice())
+        .execute(f.db.pool())
+        .await
+        .expect("soft-delete live reply");
+
+    f.db.warm_activity(f.community)
+        .await
+        .expect("warm_activity after deleting live reply");
+    let after_delete: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT activity_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&root_id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("thread_heads after live reply delete");
+    assert!(
+        after_delete.is_none(),
+        "thread repair must not fall back to an imported reply preview"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn search_backfill_outbox_below_bounds_import_queue() {
+    let f = fixture().await;
+    let bound = crate::search_backfill::effective_backfill_bound(2, 1, Some(2));
+    assert_eq!(bound, 2);
+
+    let ev1 = signed_imported_msg(&f.relay_keys, f.channel_id, 1_650_000_000, "q1");
+    let ev2 = signed_imported_msg(&f.relay_keys, f.channel_id, 1_650_000_010, "q2");
+    for (idx, ev) in [&ev1, &ev2].into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(f.community.as_uuid())
+        .bind(ev.id.as_bytes().as_slice())
+        .bind(DateTime::from_timestamp(ev.created_at.as_secs() as i64, 0).expect("ts"))
+        .execute(f.db.pool())
+        .await
+        .expect("insert outbox row");
+        if idx == 0 {
+            // Other parallel tests may share the DB; assert at least that once
+            // `bound` rows exist for this community, `outbox_below(bound)` is false.
+            continue;
+        }
+    }
+    assert!(
+        !crate::search_backfill::outbox_below(f.db.pool(), bound)
+            .await
+            .expect("outbox_below at bound"),
+        "outbox with >= bound active rows must fail the backfill bound check"
+    );
 }

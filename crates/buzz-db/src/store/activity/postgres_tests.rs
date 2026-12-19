@@ -1167,7 +1167,7 @@ async fn activity_a_dm_thread_cannot_be_unfollowed() {
 #[ignore = "requires Postgres"]
 async fn activity_attention_sql_matches_the_rule() {
     let f = fixture().await;
-    let shapes: [&[&[&str]]; 9] = [
+    let shapes: [&[&[&str]]; 13] = [
         &[],
         &[&["audience", "details"]],
         &[&["audience"]],
@@ -1177,6 +1177,10 @@ async fn activity_attention_sql_matches_the_rule() {
         &[&["t", "x"], &["audience", "agents", "extra"]],
         &[&["audience", "details"], &["audience", "agents"]],
         &[&["Audience", "agents"]],
+        &[&["buzz:import-source", "slack:T01"]],
+        &[&["buzz:import-source"]],
+        &[&["t", "x"], &["buzz:import-source", "slack"]],
+        &[&["Buzz:import-source", "slack"]],
     ];
     for (offset, shape) in shapes.into_iter().enumerate() {
         let tags = shape
