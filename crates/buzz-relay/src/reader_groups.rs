@@ -181,7 +181,7 @@ impl GroupSide {
     pub fn matches(&self, event: &StoredEvent) -> bool {
         self.reader.as_slice() != event.event.pubkey.to_bytes().as_slice()
             && buzz_core::filter::filters_match(std::slice::from_ref(&self.base), event)
-            && crate::handlers::groups::mentioned_groups_lenient(event)
+            && crate::handlers::groups::mentioned_groups_uncapped(event)
                 .iter()
                 .any(|group| self.member_of.contains(group))
     }
@@ -518,5 +518,27 @@ mod tests {
             !side.matches(&post(&author, vec![tags_ok().remove(1)])),
             "#t"
         );
+    }
+
+    /// A stored read keeps a row the SQL `#g` match kept, however late in a
+    /// long tag list the reader's group comes: the final match must not drop
+    /// after `LIMIT` what the statement returned.
+    /// Mutation: read only the first 32 groups in `matches` → RED.
+    #[test]
+    fn matches_a_group_named_after_thirty_two_others() {
+        let mine = Uuid::new_v4();
+        let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"], "since": 100}));
+        let side =
+            GroupSide::new(&f, &HashSet::from([mine]), READER, Timestamp::from(1_000)).unwrap();
+        let mut tags: Vec<nostr::Tag> = (0..40)
+            .map(|_| nostr::Tag::parse(["g", &Uuid::new_v4().to_string()]).unwrap())
+            .collect();
+        tags.push(nostr::Tag::parse(["g", &mine.to_string()]).unwrap());
+        let built = nostr::EventBuilder::new(Kind::Custom(9), "long")
+            .tags(tags)
+            .custom_created_at(Timestamp::from(150))
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        assert!(side.matches(&StoredEvent::new(built, Some(Uuid::new_v4()))));
     }
 }

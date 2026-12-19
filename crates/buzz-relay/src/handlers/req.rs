@@ -171,10 +171,14 @@ pub async fn handle_admitted_req(
     // reader's groups: `filters` is then the `p` side only, and `group_side`
     // the group side (see `crate::reader_groups`).
     let mut group_side = None;
+    // Whether this is the pair read (`buzz:mentions-groups` accepted), as
+    // opposed to the marker alone, which reads as it always has.
+    let mut by_groups = false;
     let (filters, addressed) =
         if crate::addressed::any_marker(&filters, state.config.mentionable_groups) {
             let wants_groups =
                 crate::addressed::wants_reader_groups(&filters, state.config.mentionable_groups);
+            by_groups = wants_groups;
             let refusal = if state.config.live_mentions_enabled {
                 crate::addressed::parse_req(
                     &filters,
@@ -1848,10 +1852,10 @@ fn filter_to_query_params(
 
 /// Push every tag constraint of `filter` that `filter_to_query_params` leaves
 /// to the NIP-01 post-filter into `query`'s SQL, so it applies before `LIMIT`.
-/// A mentions read (the `buzz:mentions` filter) cuts its page at the limit
-/// in SQL, so a constraint evaluated only afterwards, such as an extra `#t`
-/// value, would leave a page short while older matches exist, and a client
-/// would stop paging.
+/// A mentions read (the `buzz:mentions` filter and its group side) merges
+/// branch pages and cuts them at the limit, so a constraint evaluated only
+/// afterwards, such as an extra `#t` value, would leave a page short while
+/// older matches exist, and a client would stop paging.
 ///
 /// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
 /// value in the set), through the same GIN-prefiltered containment as

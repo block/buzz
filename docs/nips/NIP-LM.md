@@ -154,7 +154,9 @@ share with it.
 
 History reads both sides as one page, ordered `created_at` descending then
 `id` ascending and cut at the limit, with each event once, so paging with
-`until` plus `before_id` works as for the plain filter. The group side is
+`until` plus `before_id` works as for the plain filter. Every constraint of
+the filter, an extra `#t` value included, is applied before each side's page is
+cut, so a page is short only when no older event matches. The group side is
 always bounded in time: it reads from the filter's `since`, or from seven
 days before the read when the filter has none. A client that wants older group
 mentions sends its own `since`; the `#p` side has no such bound. A reader in
