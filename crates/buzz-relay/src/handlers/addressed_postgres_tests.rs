@@ -1302,3 +1302,39 @@ async fn nip11_advertises_live_mentions_only_when_enabled() {
         assert_eq!(json.get("live_mentions").is_some(), enabled);
     }
 }
+
+/// Every tag constraint of a mentions read is evaluated before the page's
+/// `LIMIT`: with an extra `#t` and `limit: 1`, a newer mention that fails the
+/// `#t` must not take the only slot and hide an older one that matches.
+///
+/// Mutation: drop the `push_remaining_tag_values` call for addressed reads in
+/// `handle_admitted_req` (leave `#t` to the post-filter) → the newer mention
+/// takes the slot, the post-filter drops it and the page is empty → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_newer_mention_that_fails_a_tag_does_not_hide_an_older_one() {
+    let f = relay(None).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let (h, p) = (channel.to_string(), bob.public_key().to_hex());
+    let wanted = publish(
+        &f,
+        &alice,
+        9,
+        "older, tagged",
+        &[&["h", &h], &["p", &p], &["t", "topic"]],
+    )
+    .await;
+    // The mention that fails the `#t` must sort newer.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    publish(&f, &alice, 9, "newer, untagged", &[&["h", &h], &["p", &p]]).await;
+
+    let mut filter = mentions(&bob);
+    filter["#t"] = json!([crate::addressed::MARKER, "topic"]);
+    filter["limit"] = json!(1);
+    let mut reader = Reader::connect(&f, &bob, None);
+    let frames = reader.req(&f, "s", vec![filter]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(ids(&frames), vec![wanted], "{frames:?}");
+}
