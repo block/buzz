@@ -119,6 +119,10 @@ The filter is the one above, with these differences:
 - `#t` contains `buzz:mentions-groups` as well as `buzz:mentions`. The second
   value is valid only beside the first.
 - `#p` is exactly one value, the authenticated pubkey, and there is no `#g`.
+- Every other constraint of the filter (`authors`, `#e` or any other tag, an
+  extra `#t` value beside the markers, `since`, `until`, `limit`) applies to
+  both sides, in history and live. Only `#p`, which names the reader, and the
+  markers are not a constraint on the events.
 - `kinds` may be the union of the descriptor's `kinds` and
   `reader_groups.kinds`. Each side reads only its own kinds: the `#p` side the
   descriptor's `kinds`, the group side `reader_groups.kinds`.
