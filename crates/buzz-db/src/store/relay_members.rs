@@ -42,8 +42,11 @@ impl RelayMember {
 
 /// Returns `true` if `pubkey` (64-char hex) is a member of `community`.
 pub async fn is_relay_member(pool: &PgPool, community: CommunityId, pubkey: &str) -> Result<bool> {
-    let mut conn =
-        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
+    let mut conn = crate::runtime::request_deadline::acquire_read(
+        pool,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
     is_relay_member_on(&mut conn, community, pubkey).await
 }
 
@@ -1599,6 +1602,7 @@ impl Db {
             .await?
         {
             RouteDecision::Replica(mut tx, _entry, reason) => {
+                crate::runtime::request_deadline::limit(&mut tx).await?;
                 match is_relay_member_on(&mut tx, community, pubkey).await {
                     Ok(is_member) => {
                         Self::record_route(path, "replica", reason);

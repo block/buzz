@@ -461,6 +461,14 @@ fn push_filter_reads_channel(
     filter_channel_scope(filter, &[], named_only).contains(&channel)
 }
 
+pub(crate) fn push_admission(state: &AppState) -> buzz_db::operator_listener::DeliveryAdmission {
+    buzz_db::operator_listener::DeliveryAdmission {
+        require_membership: state.config.require_relay_membership,
+        allow_owner_membership: state.config.allow_nip_oa_auth,
+        require_allowlist: state.config.pubkey_allowlist_enabled,
+    }
+}
+
 /// Send-time authorization for every wake class: the lease author still
 /// passes the connection gate, and a channel wake still passes the channel
 /// rule.
@@ -468,11 +476,7 @@ async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
 ) -> buzz_db::Result<bool> {
-    let admission = buzz_db::operator_listener::DeliveryAdmission {
-        require_membership: state.config.require_relay_membership,
-        allow_owner_membership: state.config.allow_nip_oa_auth,
-        require_allowlist: state.config.pubkey_allowlist_enabled,
-    };
+    let admission = push_admission(state);
     if !state
         .db
         .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)

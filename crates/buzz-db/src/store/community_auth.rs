@@ -243,6 +243,7 @@ impl Db {
             )),
         )
         .await?;
+        crate::runtime::request_deadline::limit(&mut tx).await?;
         let acquired: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1, hashtext($2))")
                 .bind(POLICY_LEASE_NAMESPACE)
@@ -254,6 +255,7 @@ impl Db {
                 "community policy transition".into(),
             ));
         }
+        crate::runtime::request_deadline::limit(&mut tx).await?;
         let policy = sqlx::query_as(super::community::SERVING_HOST_QUERY)
             .bind(&host)
             .fetch_optional(&mut *tx)
@@ -274,7 +276,7 @@ impl Db {
         host: &str,
     ) -> Result<Option<(crate::CommunityRecord, CommunityAuthPolicy)>> {
         scope.fleet_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
         )
@@ -310,7 +312,7 @@ impl Db {
         host: &str,
     ) -> Result<Option<CommunityAuthPolicy>> {
         scope.fleet_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
@@ -328,7 +330,7 @@ impl Db {
     #[datastore_span(name = "community_requires_relay_membership", system = "postgresql")]
     pub async fn community_requires_relay_membership(&self, scope: Scope) -> Result<bool> {
         let community = scope.home_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
@@ -349,7 +351,7 @@ impl Db {
     #[datastore_span(name = "community_auth_policy", system = "postgresql")]
     pub async fn community_auth_policy(&self, scope: Scope) -> Result<Option<CommunityAuthPolicy>> {
         let community = scope.home_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
