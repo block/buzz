@@ -547,7 +547,7 @@ pub static MENTIONABLE_GROUPS: Startup<bool> = startup(
     "BUZZ_MENTIONABLE_GROUPS",
     ACCESS,
     strict_bool!("BUZZ_MENTIONABLE_GROUPS", false),
-    "Let messages mention mentionable groups. Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label.",
+    "Let messages mention mentionable groups, and count a group mention in the `/buzz/v1` mention feed, unread total and read marker, and in the bridge's `mentions` feed (docs/buzz-v1-activity.md). Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label.",
 );
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",

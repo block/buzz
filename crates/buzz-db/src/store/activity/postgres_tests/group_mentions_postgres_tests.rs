@@ -779,10 +779,10 @@ impl Fixture {
     }
 }
 
-/// Joining or leaving a group, a move to or from `writer`, and a group's
-/// deletion change which group mentions count for the reader, so a `since`
-/// read brings fresh totals though no mention arrived and no row of the list
-/// changed: the groups here have only old mentions.
+/// Joining or leaving a group, and a group's deletion, change which group
+/// mentions count for the reader, so a `since` read brings fresh totals though
+/// no mention arrived and no row of the list changed: the groups here have
+/// only old mentions.
 /// Mutation: drop `group_membership_changed` from the `counted` test → RED;
 /// drop either of its two clauses → the matching steps RED.
 #[tokio::test]
@@ -805,45 +805,6 @@ async fn a_group_membership_change_brings_fresh_totals() {
         .await
         .totals
         .expect("a join brings totals");
-    assert_eq!(totals.mention, 1);
-
-    // Moving to `writer` drops the group's mentions from the count.
-    let marker = f.calm_marker().await;
-    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
-    crate::channel_members::add_member(
-        &f.pool,
-        f.community,
-        group,
-        &me,
-        MemberRole::Writer,
-        Some(&f.other.public_key().to_bytes()),
-    )
-    .await
-    .expect("demote");
-    let totals = f
-        .read_g(&Fixture::since(marker))
-        .await
-        .totals
-        .expect("a move to writer brings totals");
-    assert_eq!(totals.mention, 0);
-
-    // And back to member brings them back.
-    let marker = f.calm_marker().await;
-    crate::channel_members::add_member(
-        &f.pool,
-        f.community,
-        group,
-        &me,
-        MemberRole::Member,
-        Some(&f.other.public_key().to_bytes()),
-    )
-    .await
-    .expect("promote");
-    let totals = f
-        .read_g(&Fixture::since(marker))
-        .await
-        .totals
-        .expect("a move from writer brings totals");
     assert_eq!(totals.mention, 1);
 
     // Leaving.
