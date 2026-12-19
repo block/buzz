@@ -79,11 +79,7 @@ pub async fn cmd_get_event(
     let filter = serde_json::json!({
         "ids": [event_id]
     });
-    let resp = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    let normalized = normalize_events(&events);
-    println!("{}", format_events(&normalized, format));
-    Ok(())
+    query_and_print_events(client, &filter, format).await
 }
 
 /// Get user notes (kind:1) by author pubkey.
@@ -114,11 +110,7 @@ pub async fn cmd_get_user_notes(
         filter["before_id"] = serde_json::json!(bid);
     }
 
-    let resp = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    let normalized = normalize_events(&events);
-    println!("{}", format_events(&normalized, format));
-    Ok(())
+    query_and_print_events(client, &filter, format).await
 }
 
 /// Get a user's contact list (kind:3) by pubkey.
@@ -133,11 +125,7 @@ pub async fn cmd_get_contact_list(
         "authors": [pubkey],
         "limit": 1
     });
-    let resp = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    let normalized = normalize_events(&events);
-    println!("{}", format_events(&normalized, format));
-    Ok(())
+    query_and_print_events(client, &filter, format).await
 }
 
 fn validate_social_list_kind(kind: u32) -> Result<(), CliError> {
@@ -220,11 +208,7 @@ pub async fn cmd_get_list(
     if let Some(d) = d_tag {
         filter["#d"] = serde_json::json!([d]);
     }
-    let resp = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    let normalized = normalize_events(&events);
-    println!("{}", format_events(&normalized, format));
-    Ok(())
+    query_and_print_events(client, &filter, format).await
 }
 
 pub async fn dispatch(
@@ -257,6 +241,18 @@ pub async fn dispatch(
             d_tag,
         } => cmd_get_list(client, &pubkey, kind, d_tag.as_deref(), format).await,
     }
+}
+
+async fn query_and_print_events(
+    client: &BuzzClient,
+    filter: &serde_json::Value,
+    format: &crate::OutputFormat,
+) -> Result<(), CliError> {
+    let resp = client.query(filter).await?;
+    let events: Vec<serde_json::Value> = serde_json::from_str(&resp)
+        .map_err(|e| CliError::Protocol(format!("invalid /query response: {e}")))?;
+    println!("{}", format_events(&normalize_events(&events), format));
+    Ok(())
 }
 
 #[cfg(test)]
