@@ -243,8 +243,9 @@ pub(crate) fn stage(
         keep_newer(&mut thread.newest, message);
     }
 
-    // The author has read their own message. A broadcast reply sits in both
-    // the thread and the channel timeline.
+    // The author has read their own message, unless the relay sent it for
+    // them ([`released`]). A broadcast reply sits in both the thread and the
+    // channel timeline.
     let mut scopes = vec![root];
     if root.is_some() && top_level {
         scopes.push(None);
@@ -264,6 +265,22 @@ pub(crate) fn stage(
         reply.and_then(|meta| Some((id32(meta.parent_event_id?)?, meta.parent_event_created_at?)))
     {
         staged.parent((root, parent, at));
+    }
+}
+
+/// The message stored on `tx` is one the relay sent for `author` at the time
+/// they had scheduled. They were not there to read what came before it, so
+/// it leaves their read position where it is. It still makes them part of
+/// its thread, as any message of theirs does.
+pub(crate) fn released(tx: &mut CommunityTx, author: &[u8]) {
+    for staged in tx.staged_activity() {
+        staged.people.retain(|(person, root), read| {
+            if person.as_slice() != author {
+                return true;
+            }
+            *read = None;
+            root.is_some()
+        });
     }
 }
 

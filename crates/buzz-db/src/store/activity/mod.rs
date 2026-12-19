@@ -20,8 +20,9 @@
 //!   newest message is deleted merges the stored history into it.
 //!
 //! The same background write records what a message does to people's own
-//! rows: it moves the author's read position, and it marks the thread as one
-//! the parent's author and the people tagged are part of.
+//! rows: it moves the author's read position, unless the relay sent the
+//! message for them at a scheduled time, and it marks the thread as one the
+//! parent's author and the people tagged are part of.
 //!
 //! Rows are display state. They never grant access: readers join current
 //! membership, and callers recheck it before release.
@@ -39,7 +40,7 @@ pub use model::*;
 #[cfg(test)]
 pub(crate) use writer::flush;
 pub use writer::{flush_pending, set_writer_enabled};
-pub(crate) use writer::{seen, stage, submit, Staged};
+pub(crate) use writer::{released, seen, stage, submit, Staged};
 
 #[cfg(test)]
 mod postgres_tests;

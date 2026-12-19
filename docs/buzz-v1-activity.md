@@ -110,12 +110,14 @@ not this API.
   it gets a reply, take the later of its `at` and its thread rows' `at`;
   thread rows carry `channel_id`.
 - **`unread`**
-  - conversation: its preview is someone else's and arrived after your read
-    position, or you flagged it unread. A reply that is not broadcast never
-    makes a conversation unread.
-  - thread: its newest reply is someone else's and arrived after your read
-    position, and you were last part of it (posted, were replied to, were
-    tagged, by a reply that [earns attention](#what-earns-attention)) within
+  - conversation: someone else's message arrived after your read position, or
+    you flagged it unread. Only a message that could be its preview counts, so
+    a reply that is not broadcast never makes a conversation unread. It is
+    usually the preview; when the preview is a message you had
+    [scheduled](#scheduled-messages), it is one before it.
+  - thread: someone else's reply arrived after your read position, and you
+    were last part of it (posted, were replied to, were tagged, by a reply
+    that [earns attention](#what-earns-attention)) within
     30 days, or you follow it, however long ago that was. Or you flagged it
     unread.
   - mention: it arrived after the read position of the channel timeline or
@@ -372,8 +374,10 @@ again.
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience. A message that tags you is a mention
-  only when it earns attention.
+  thread's row, whatever its audience. A message of yours becomes the preview
+  too, and reads the row, unless you had [scheduled](#scheduled-messages) it:
+  then `unread` stays as it was. A message that tags you is a mention only when
+  it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -500,7 +504,7 @@ its `state` column, so it needs no new table and no migration:
 
 | `follow` | Stored `state` | The thread |
 |---|---|---|
-| `followed` | `followed` | is listed, and unread when its newest reply is someone else's and after your read position, with no 30-day engagement window and whether or not you ever posted in it |
+| `followed` | `followed` | is listed, and unread when someone else's reply arrived after your read position, with no 30-day engagement window and whether or not you ever posted in it |
 | `unfollowed` | `muted` | is listed and never unread; a mention in it is still unread and counted. `invalid` on a thread in a DM: NIP-RS says an unfollow does not suppress DMs |
 | `auto` | `default` | goes back to the engagement rule |
 
@@ -536,6 +540,16 @@ top-level or broadcast message, in the channel. No intent is needed. It does not
 clear a manual unread, and while one is set, or a "mark unread from here"
 moved it back, it leaves the position alone too; only `mark_through` clears it.
 A retry of only the shared rows does not write it again either.
+
+<a id="scheduled-messages"></a>
+A message the relay sends for you at the time you had scheduled (NIP-SL) does
+not move your read position: you were not there. It is otherwise like any post
+of yours: it becomes the preview, makes you part of its thread and is never
+unread for you. So a row whose preview is your own message can be unread, for
+what others sent after `read_through`, and `mark_through` with its
+`preview.id` reads it as usual. The stored event looks like a live post; a
+client that applies live events knows it by its `id`, which the pending
+instruction the client holds contains.
 
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
@@ -650,9 +664,10 @@ rebuildable from the log in every case (Limits).
   per channel and writes the shared rows about 25 ms later, in its own
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
-  moves the author's read position and, for a reply that earns attention,
-  marks the thread as one the parent's author and the people tagged are part
-  of. Only a relay with
+  moves the author's read position (not for a
+  [scheduled](#scheduled-messages) message) and, for a reply that earns
+  attention, marks the thread as one the parent's author and the people tagged
+  are part of. Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -717,11 +732,11 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - **A lost write of a person's own row is not repaired.** People's own rows
   are written separately from the shared rows and before them, and nothing
   rebuilds them. If that write is lost (the process was killed before it ran,
-  or eight attempts failed), the author may see their own message as unread,
-  and a person replied to or tagged in it is not added to its thread: the
-  thread is missing from their list until its next reply. The mention row is
-  unaffected. These writes have no durable record; making them durable, or
-  rebuildable from the log, is follow-up work.
+  or eight attempts failed), what came before the author's message may stay
+  unread for them until they read or post again, and a person replied to or
+  tagged in it is not added to its thread: the thread is missing from their
+  list until its next reply. The mention row is unaffected. These writes have
+  no durable record; making them durable, or rebuildable from the log, is follow-up work.
 - **A lost write of a shared row is repaired by the next read, with a
   hole.** After eight failed attempts the rows are marked unverified and
   changed, so the next read of any kind rebuilds them. After a killed process
@@ -766,6 +781,13 @@ These are accepted. Each is rare, and the counters above watch the first two.
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
   shows no preview until a new one arrives.
+- When the newest message is the reader's own and is past their read position,
+  as a scheduled one is, a read looks for someone else's in the first 512
+  events that arrived after the position (for a thread, the first 512 replies
+  signed from 15 minutes before it). If those hold only reactions, edits or
+  thread replies, the row reads as read. No other row pays for this look.
+- The operator backfill (Rollout) cannot tell a scheduled reply from a live
+  one: it counts its thread as read by its author up to it.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
@@ -932,9 +954,9 @@ written. A read repairs a missed message only within the 15-minute window
 above, so before re-enabling after more than 15 minutes run
 `buzz-admin warm-activity` for each community to bring the shared rows up to
 date. Nothing rebuilds people's own rows for messages sent while it was off:
-authors may see those messages as unread, and threads they pulled people into
-are missing from those people's lists until their next reply (Limits). v1
-clients lose access to read state and keep their unsent intents until it
+what came before them may stay unread for their authors, and threads they
+pulled people into are missing from those people's lists until their next
+reply (Limits). v1 clients lose access to read state and keep their unsent intents until it
 returns. Neither setting changes NIP-RS state or how NIP-RS requests are
 processed. While enabled, v1 requests count against the signer's existing
 API-call quota and share the existing writer database pool with other relay

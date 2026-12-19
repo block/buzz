@@ -9,6 +9,10 @@ use crate::{
         Follow, IntentOutcome, IntentResult, ReadIntent, ReadState, ReadTarget,
         DEFAULT_RETENTION_SECONDS,
     },
+    scheduled_send::{
+        mark_schedule_sent_in_transaction, ActiveSchedule, InstructionOutcome, MarkSentOutcome,
+        OwnerProvenance, PendingSchedule, ScheduleInstruction,
+    },
     Db,
 };
 use buzz_core::{channel::MemberRole, CommunityId};
@@ -3676,4 +3680,271 @@ async fn activity_an_intent_reports_whether_it_changed_anything() {
     for (what, intent, changed) in steps {
         assert_eq!(f.changed(intent).await, changed, "{what}");
     }
+}
+
+impl Fixture {
+    /// My message at its scheduled time, as the relay sends it: stored in the
+    /// transaction that ends its schedule as sent.
+    async fn release(&self, event: &Event, reply: Option<(&Event, bool)>) {
+        let schedule_id = Uuid::new_v4().simple().to_string();
+        let due = event.created_at.as_secs() as i64;
+        let instruction = self.event(&self.me, 30360, &schedule_id, 0, vec![]);
+        let stored = self
+            .db
+            .store_schedule_instruction(
+                self.community,
+                &ScheduleInstruction {
+                    event: &instruction,
+                    schedule_id: &schedule_id,
+                    generation: 1,
+                    active: Some(ActiveSchedule {
+                        not_before: due,
+                        channel_id: self.channel,
+                        owner: None,
+                        owner_provenance: OwnerProvenance::None,
+                    }),
+                    max_pending: 100,
+                    nip_fi: None,
+                    disconnect_modes: &[],
+                },
+                due,
+            )
+            .await
+            .expect("store instruction");
+        assert_eq!(stored, InstructionOutcome::Stored);
+
+        let at = |event: &Event| {
+            DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+        };
+        let mut tx = self
+            .db
+            .begin_event_write_transaction(crate::WriteScope::Channel(self.community, self.channel))
+            .await
+            .expect("release transaction");
+        let (_, inserted) = crate::event::insert_event_with_thread_metadata_in_transaction(
+            &mut tx,
+            event,
+            Some(self.channel),
+            reply.map(|(parent, broadcast)| ThreadMetadataParams {
+                event_id: event.id.as_bytes(),
+                event_created_at: at(event),
+                channel_id: self.channel,
+                parent_event_id: Some(parent.id.as_bytes()),
+                parent_event_created_at: Some(at(parent)),
+                root_event_id: Some(parent.id.as_bytes()),
+                root_event_created_at: Some(at(parent)),
+                depth: 1,
+                broadcast,
+            }),
+        )
+        .await
+        .expect("store released message");
+        assert!(inserted);
+        let status = self.event(&self.other, 30361, &schedule_id, 0, vec![]);
+        let ended = mark_schedule_sent_in_transaction(
+            &mut tx,
+            &PendingSchedule {
+                author: &self.me.public_key().to_bytes(),
+                schedule_id: &schedule_id,
+                generation: 1,
+            },
+            None,
+            300,
+            || Ok((due, status)),
+        )
+        .await
+        .expect("end the schedule");
+        assert!(matches!(ended, MarkSentOutcome::Sent(_)), "{ended:?}");
+        tx.commit().await.expect("commit release");
+        flush().await;
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    /// My top-level message, sent for me at its scheduled time.
+    async fn release_post(&self, text: &str, offset: u64) -> Event {
+        let event = self.event(&self.me, 9, text, offset, vec![]);
+        self.release(&event, None).await;
+        event
+    }
+
+    /// `(preview, unread, id read through)` of a row.
+    async fn seen(&self, id: &str) -> (String, bool, Option<String>) {
+        let row = self.row(id).await;
+        let text = preview_text(&row).expect("a preview").to_owned();
+        (text, row.unread, anchor(&row).0)
+    }
+}
+
+/// A scheduled message goes out while its author is away. It is the
+/// conversation's preview and never unread for them, but it does not read what
+/// came before it, on any kind of read. A post they make themselves does.
+///
+/// Mutations: drop `activity::released` from the change that ends a schedule
+/// → RED (the first release moves the position); treat an own preview as read
+/// → RED (`unseen` reads as read once the release follows it).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_scheduled_message_leaves_earlier_messages_unread() {
+    let f = fixture().await;
+    let marker = f.list().await.marker.expect("marker");
+    let channel = f.channel.to_string();
+    let seen = |text: &str, unread: bool, through: &Event| (text.into(), unread, hex(through));
+
+    f.post(&f.other, "hello", 10).await;
+    let mine = f.post(&f.me, "mine", 20).await;
+    assert_eq!(f.seen(&channel).await, seen("mine", false, &mine));
+
+    // Nothing unread before it: the message itself is not unread for me.
+    f.release_post("on time", 30).await;
+    assert_eq!(f.seen(&channel).await, seen("on time", false, &mine));
+
+    let unseen = f.event(&f.other, 9, "unseen", 40, vec![f.tag_me()]);
+    f.store(&unseen, f.channel, None).await;
+    assert_eq!(f.seen(&channel).await, seen("unseen", true, &mine));
+    let later = f.release_post("later", 50).await;
+    assert_eq!(f.seen(&channel).await, seen("later", true, &mine));
+    assert_eq!(f.mention_ids(true).await, [(unseen.id.to_hex(), true)]);
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!((totals.channel, totals.mention), (1, 1));
+    // The same in a `since` read, and once the shared row is rebuilt.
+    let since = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert_eq!(since.rows.len(), 1);
+    assert!(since.rows[0].unread);
+    f.forget().await;
+    assert_eq!(f.seen(&channel).await, seen("later", true, &mine));
+
+    // Reading to the preview clears it, and so does a post of my own.
+    assert_eq!(f.mark_through(None, &later).await, IntentOutcome::Applied);
+    assert_eq!(f.seen(&channel).await, seen("later", false, &later));
+    f.post(&f.other, "more", 60).await;
+    f.release_post("again", 70).await;
+    assert_eq!(f.seen(&channel).await, seen("again", true, &later));
+    let back = f.post(&f.me, "back", 80).await;
+    assert_eq!(f.seen(&channel).await, seen("back", false, &back));
+    assert!(f.mention_ids(true).await.is_empty());
+}
+
+/// The same in a thread, and a scheduled reply still makes its author part of
+/// one they had not been in.
+///
+/// Mutations: drop the thread from `released`'s kept rows → RED (`theirs` is
+/// not listed); treat an own newest reply as read → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_scheduled_reply_leaves_earlier_replies_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let thread = root.id.to_hex();
+    let mine = f.reply(&f.me, &root, "a detail", 20).await;
+    f.reply(&f.other, &root, "an answer", 30).await;
+    let release = |text: &str, offset| f.event(&f.me, 9, text, offset, vec![]);
+
+    let bump = release("bump", 40);
+    f.release(&bump, Some((&root, false))).await;
+    assert_eq!(f.seen(&thread).await, ("bump".into(), true, hex(&mine)));
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!((totals.channel, totals.thread), (0, 1));
+    assert_eq!(
+        f.mark_through(Some(&root), &bump).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(f.seen(&thread).await, ("bump".into(), false, hex(&bump)));
+    // What was read before it stays read.
+    f.release(&release("nudge", 45), Some((&root, false))).await;
+    assert_eq!(f.seen(&thread).await, ("nudge".into(), false, hex(&bump)));
+
+    // A broadcast reply is in both timelines and moves neither.
+    f.reply(&f.other, &root, "one more", 50).await;
+    let theirs = f.post(&f.other, "a new topic", 60).await;
+    let both = release("to both", 70);
+    f.release(&both, Some((&root, true))).await;
+    assert_eq!(f.seen(&thread).await, ("to both".into(), true, hex(&bump)));
+    assert_eq!(
+        f.seen(&f.channel.to_string()).await,
+        ("to both".into(), true, hex(&root))
+    );
+
+    let first = release("my first here", 80);
+    f.release(&first, Some((&theirs, false))).await;
+    let joined = f.row(&theirs.id.to_hex()).await;
+    assert_eq!(preview_text(&joined), Some("my first here"));
+    assert!(!joined.unread, "no one else has replied");
+}
+
+/// Only what could have made the conversation unread counts behind a scheduled
+/// message: not my own posts, a reply inside a thread, a message for agents
+/// only, a deleted one, or one that arrived before my position.
+///
+/// Mutation: drop any one filter from `behind_own_message_sql` → RED at its
+/// case.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_only_unread_messages_count_behind_a_scheduled_one() {
+    let f = fixture().await;
+    f.list().await;
+    let channel = f.channel.to_string();
+    let root = f.post(&f.other, "read already", 10).await;
+    assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
+
+    f.release_post("mine", 20).await;
+    f.reply(&f.other, &root, "in the thread", 30).await;
+    let agents = Tag::parse(["audience", "agents"]).expect("tag");
+    let agents = f.event(&f.other, 9, "for agents", 40, vec![agents]);
+    f.store(&agents, f.channel, None).await;
+    f.post_arriving_before(&root).await;
+    let reaction = f.event(&f.other, 7, "+", 45, vec![]);
+    f.store(&reaction, f.channel, None).await;
+    let deleted = f.post(&f.other, "deleted", 50).await;
+    f.release_post("still mine", 60).await;
+    assert!(f.conversation().await.unread, "a live one counts");
+    f.delete(&deleted).await;
+    assert_eq!(
+        f.seen(&channel).await,
+        ("still mine".into(), false, hex(&root))
+    );
+}
+
+/// However busy the conversation was just before the author's position, or gets
+/// after their scheduled message, the unread message between them shows.
+///
+/// Mutations: count events from before the position toward the scan's bound, or
+/// scan newest first → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_busy_channel_keeps_what_a_scheduled_message_followed() {
+    let f = fixture().await;
+    f.list().await;
+    // More reactions than one scan reads, signed around `offset`.
+    let busy = async |offset: u64| {
+        sqlx::query(
+            "INSERT INTO events (community_id, id, pubkey, created_at, received_at, kind, tags, \
+                content, sig, channel_id) \
+             SELECT $1, sha256(convert_to($4::text || g, 'UTF8')), $2, to_timestamp($4), \
+                clock_timestamp(), 7, '[]', '+', ''::bytea, $3 \
+             FROM generate_series(1, $5) g",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.other.public_key().to_bytes().as_slice())
+        .bind(f.channel)
+        .bind((f.base + offset) as i64)
+        .bind(FILL_SCAN + 1)
+        .execute(&f.pool)
+        .await
+        .expect("a burst of reactions");
+    };
+    busy(10).await;
+    let mine = f.post(&f.me, "mine", 20).await;
+    f.post(&f.other, "unseen", 30).await;
+    f.release_post("later", 40).await;
+    busy(50).await;
+    assert_eq!(
+        f.seen(&f.channel.to_string()).await,
+        ("later".into(), true, hex(&mine))
+    );
 }

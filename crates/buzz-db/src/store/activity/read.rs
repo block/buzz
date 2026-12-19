@@ -5,7 +5,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{attention::earns_attention_sql, fill, model::*};
+use super::{
+    attention::earns_attention_sql,
+    fill::{self, eligible_sql, LATE_ARRIVAL},
+    model::*,
+};
 use crate::store::personal_read::FOLLOWED;
 use crate::{
     observability,
@@ -69,7 +73,63 @@ const ANCHOR_COLUMNS: &str = "true AS anchored, \
         AND f.through_timestamp = f.unread_from_at \
         THEN f.unread_from_message_id END AS unread_from_id";
 
-// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f binds community_id = $1
+/// What arrived after this in a scope is unread: the position of its frontier
+/// `f`, or the account's start `$4` when that is later. Never, before the
+/// account starts.
+const POSITION: &str = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
+    COALESCE($4::timestamptz, 'infinity'))";
+
+/// Whether someone else's message sits unread behind the reader's own newest
+/// one in conversation `c`. Posting moves the author's position to the post,
+/// so there is normally nothing behind it. A message the relay sent for them
+/// at a scheduled time leaves the position alone, and so does a post made
+/// while the conversation was flagged unread.
+///
+/// Callers ask only when the newest message is the reader's own and is past
+/// their position, so an ordinary row costs nothing. It reads forward from
+/// the position and stops at the first such message, or after [`FILL_SCAN`]
+/// events that arrived past it. The start stays put until the reader marks or
+/// posts, so what a busy conversation gets later cannot push an unread message
+/// out of reach.
+fn behind_own_message_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM (
+            SELECT id, created_at, pubkey, kind, deleted_at, tags FROM events
+            WHERE community_id = $1 AND channel_id = c.id
+                AND created_at > {POSITION} - {LATE_ARRIVAL} AND received_at > {POSITION}
+            ORDER BY created_at, id DESC LIMIT {FILL_SCAN}
+        ) n
+        LEFT JOIN thread_metadata tm ON tm.community_id = $1
+            AND tm.event_created_at = n.created_at AND tm.event_id = n.id
+        WHERE n.pubkey <> $2
+            AND n.kind IN ({kinds}) AND n.deleted_at IS NULL
+            AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
+            AND {earns})",
+        kinds = eligible_sql(),
+        earns = earns_attention_sql("n.tags"),
+    )
+}
+
+/// [`behind_own_message_sql`] for the replies of the thread of frontier `f`. Its
+/// bound also counts the replies signed in the [`LATE_ARRIVAL`] before the
+/// position.
+fn behind_own_reply_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM (
+            SELECT event_id, event_created_at FROM thread_metadata
+            WHERE community_id = $1 AND root_event_id = f.root_id
+                AND event_created_at > {POSITION} - {LATE_ARRIVAL}
+            ORDER BY event_created_at, event_id DESC LIMIT {FILL_SCAN}
+        ) n
+        JOIN events r ON r.community_id = $1 AND r.created_at = n.event_created_at
+            AND r.id = n.event_id
+        WHERE r.received_at > {POSITION} AND r.pubkey <> $2 AND r.channel_id = f.channel_id
+            AND r.kind IN ({kinds}) AND r.deleted_at IS NULL)",
+        kinds = eligible_sql(),
+    )
+}
+
+// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f and behind bind community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
 /// move it. The row shows no preview while its message, or the latest edit
@@ -86,9 +146,8 @@ fn conversations_sql() -> String {
                 h.head_pubkey AS preview_pubkey, h.head_created_at AS preview_created_at,
                 h.head_text AS preview_text,
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
-                    OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
-                        GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                            COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                    OR (e.id IS NOT NULL AND h.head_received_at > {POSITION}
+                        AND CASE WHEN h.head_pubkey <> $2 THEN true ELSE {behind} END)) AS unread,
                 COALESCE(f.state, 'default') AS state, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -104,12 +163,13 @@ fn conversations_sql() -> String {
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
+        behind = behind_own_message_sql(),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
     )
 }
 
-// scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: f, cm, c, h, e, behind all bind community_id = $1; legacy adds a constant type list
 /// Threads the person followed, muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history; a followed thread
@@ -123,9 +183,8 @@ fn threads_sql() -> String {
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
             OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
-                AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
-                    GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                        COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                AND e.id IS NOT NULL AND h.activity_at > {POSITION}
+                AND CASE WHEN h.activity_pubkey <> $2 THEN true ELSE {behind} END)) AS unread,
         f.state, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -140,6 +199,7 @@ fn threads_sql() -> String {
         AND (f.state <> 'default' OR f.marked_unread
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
+        behind = behind_own_reply_sql(),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
     )
