@@ -2088,7 +2088,9 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
     // With suppression on, only direct mentions (including uppercase keys)
     // qualify. In particular, a tagged agents-only title stays quiet.
     let mentions: Vec<_> = candidates
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|chunk| &chunk[..2])
         .cloned()
         .collect();
@@ -2393,16 +2395,39 @@ async fn preview_writer(pool: &sqlx::PgPool, statement_timeout: &'static str) ->
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn eligible_pushes_bound_invite_revocation_after_owner_update() {
-    check_first_owner_lock("0", Some("LOCK TABLE relay_invites IN SHARE MODE")).await;
+    check_first_owner_lock("0", Some(OwnerWrite::InviteRevocation)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn eligible_pushes_bound_search_enqueue_after_owner_update() {
-    check_first_owner_lock("0", Some("LOCK TABLE search_outbox IN SHARE MODE")).await;
+async fn eligible_pushes_bound_search_enqueue_after_invite_revocation() {
+    check_first_owner_lock("0", Some(OwnerWrite::SearchEnqueue)).await;
 }
 
-async fn check_first_owner_lock(statement_timeout: &'static str, second: Option<&'static str>) {
+enum OwnerWrite {
+    InviteRevocation,
+    SearchEnqueue,
+}
+
+async fn wait_for_owner_write(lock: &mut sqlx::PgConnection, statement: &str) {
+    use tokio::time::{sleep, timeout, Duration};
+    timeout(Duration::from_millis(700), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no blocked write for {statement}"));
+}
+
+async fn check_first_owner_lock(statement_timeout: &'static str, second: Option<OwnerWrite>) {
     use tokio::time::{sleep, timeout, Duration};
     let mut room = Accessory::new().await;
     let pool = room.state.db.pool().clone();
@@ -2452,30 +2477,41 @@ async fn check_first_owner_lock(statement_timeout: &'static str, second: Option<
     };
 
     let mut lock = pool.begin().await.unwrap();
-    if let Some(sql) = second {
+    if let Some(second) = second {
+        let (first_sql, second_sql) = match second {
+            OwnerWrite::InviteRevocation => {
+                // A table lock on users can delay an earlier upsert. Pause
+                // only the owner UPDATE, after its statement budget is set.
+                sqlx::raw_sql(
+                    "CREATE FUNCTION pause_owner_link() RETURNS trigger AS $$ BEGIN
+                         PERFORM pg_advisory_xact_lock(10564, 1);
+                         RETURN NEW; END $$ LANGUAGE plpgsql;
+                     CREATE TRIGGER pause_owner_link BEFORE UPDATE OF agent_owner_pubkey ON users
+                         FOR EACH ROW EXECUTE FUNCTION pause_owner_link();",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                (
+                    "SELECT pg_advisory_xact_lock(10564, 1)",
+                    "LOCK TABLE relay_invites IN SHARE MODE",
+                )
+            }
+            // Spend the invite budget before testing the search refresh.
+            OwnerWrite::SearchEnqueue => (
+                "LOCK TABLE relay_invites IN SHARE MODE",
+                "LOCK TABLE search_outbox IN SHARE MODE",
+            ),
+        };
         room.state.db.enable_search_outbox().await.unwrap();
-        sqlx::query(sql).execute(&mut *lock).await.unwrap();
+        sqlx::query(second_sql).execute(&mut *lock).await.unwrap();
         let mut first = pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE users IN SHARE MODE")
-            .execute(&mut *first)
-            .await
-            .unwrap();
+        sqlx::query(first_sql).execute(&mut *first).await.unwrap();
         let pending = tokio::spawn(lookup());
-        sleep(Duration::from_millis(1250)).await;
-        assert!(!pending.is_finished());
+        wait_for_owner_write(&mut first, first_sql).await;
+        sleep(Duration::from_millis(1100)).await;
         first.rollback().await.unwrap();
-        sleep(Duration::from_millis(200)).await;
-        // Confirm the second write is blocked by this transaction.
-        assert!(
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
-            )
-            .fetch_one(&mut *lock)
-            .await
-            .unwrap(),
-            "{sql}"
-        );
+        wait_for_owner_write(&mut lock, second_sql).await;
         assert!(!sqlx::query_scalar::<_, bool>(
             "SELECT pg_try_advisory_xact_lock(hashtextextended('invite-admission:' || $1::text, 0))"
         ).bind(room.community.as_uuid()).fetch_one(&mut *lock).await.unwrap());
