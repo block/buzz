@@ -2026,6 +2026,14 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
                 tags.push(Tag::parse(["thread-title", "1"]).unwrap());
             }
         }
+        // A real reply remains a mention even with a title tag. A malformed
+        // reply target leaves the event a top-level title, as at ingest.
+        if index == 4 {
+            tags.push(Tag::parse(["thread-title", "1"]).unwrap());
+            tags.push(Tag::parse(["e", &"AB".repeat(32), "", "reply"]).unwrap());
+        } else if index == 3 {
+            tags.push(Tag::parse(["e", "bad", "", "reply"]).unwrap());
+        }
         let event = EventBuilder::new(Kind::Custom(9), content.clone())
             .tags(tags)
             .custom_created_at(nostr::Timestamp::from(room.base + index))

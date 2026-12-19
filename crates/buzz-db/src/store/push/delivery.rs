@@ -126,7 +126,9 @@ impl Db {
                              AND tag->>3 IS DISTINCT FROM 'owner') > 0 AS folded,
                          count(*) FILTER (WHERE tag='["buzz:workflow","true"]'::jsonb) > 0 AS workflow,
                          count(*) FILTER (WHERE tag->>0='audience' AND tag->>1='agents') > 0 AS agents_only,
-                         count(*) FILTER (WHERE tag->>0='e' AND tag->>3='reply') > 0 AS reply,
+                         -- Match buzz_core::nip10::parse_thread_markers on malformed IDs.
+                         count(*) FILTER (WHERE tag->>0='e' AND tag->>3='reply'
+                             AND (tag->>1) COLLATE "C" ~ '^[0-9A-Fa-f]{{64}}$') > 0 AS reply,
                          (count(*) FILTER (WHERE tag->>0='thread-title') = 1 AND
                           count(*) FILTER (WHERE tag='["thread-title","1"]'::jsonb) = 1) AS single_title
                     FROM jsonb_array_elements(e.tags) AS tags(tag)
