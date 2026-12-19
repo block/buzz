@@ -1897,6 +1897,11 @@ pub struct ChannelSet {
     pub implicit: Vec<Uuid>,
     /// Channels of every other type, with the type as text.
     pub named_only: Vec<(Uuid, String)>,
+    /// When the current membership in each group of `named_only` began, read
+    /// only by [`get_member_channels_with_group_starts_read_at`] (empty from
+    /// every other read). A group mention counts only if the relay received it
+    /// at or after the reader's start in that group.
+    pub group_starts: Vec<(Uuid, DateTime<Utc>)>,
 }
 
 impl FromIterator<(Uuid, String)> for ChannelSet {
@@ -1966,6 +1971,59 @@ pub async fn get_member_channels_read_at(
         value: rows.into_iter().collect(),
         read_at,
     })
+}
+
+/// [`get_member_channels_read_at`] plus the start of the pubkey's current
+/// membership in each group it holds ([`ChannelSet::group_starts`]), for a
+/// relay that reads group mentions.
+///
+/// It is one statement on one checkout, so the member channels and their
+/// starts come from one snapshot and a reconnect storm pays no second
+/// round trip. The member rows are read once, as a CTE, and drive the same
+/// `channels.id = ANY(ARRAY(...))` primary-key lookups as the plain read: a
+/// reader with thousands of memberships does not scan every live channel.
+/// A group the reader left has no member row, so it is neither listed nor
+/// given a start.
+pub async fn get_member_channels_with_group_starts_read_at(
+    pool: &PgPool,
+    community_id: CommunityId,
+    pubkey: &[u8],
+) -> Result<ReadAt<ChannelSet>> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let read_at = std::time::Instant::now();
+    // scope-lint: manual: channels c and channel_members cm both WHERE community_id = $1; member_start_sql!() reads only cm
+    let rows: Vec<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(concat!(
+        "WITH m AS MATERIALIZED (\
+           SELECT cm.channel_id, ",
+        member_start_sql!("cm"),
+        " AS member_start FROM channel_members cm \
+           WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
+             AND cm.role::text <> 'writer') \
+         SELECT c.id, c.channel_type::text, m.member_start \
+         FROM channels c JOIN m ON m.channel_id = c.id \
+         WHERE c.community_id = $1 AND c.deleted_at IS NULL \
+           AND c.id = ANY(ARRAY(SELECT channel_id FROM m))"
+    ))
+    .bind(community_id.as_uuid())
+    .bind(pubkey)
+    .fetch_all(&mut *connection)
+    .await?;
+    let group = buzz_core::channel::ChannelType::Group.as_str();
+    let group_starts = rows
+        .iter()
+        .filter(|(_, channel_type, _)| channel_type == group)
+        .map(|(id, _, start)| (*id, *start))
+        .collect();
+    let mut value: ChannelSet = rows
+        .into_iter()
+        .map(|(id, channel_type, _)| (id, channel_type))
+        .collect();
+    value.group_starts = group_starts;
+    Ok(ReadAt { value, read_at })
 }
 
 /// The open half of [`get_accessible_channel_ids`]: listed open channels of
@@ -3346,6 +3404,21 @@ impl Db {
         let (community_id, pubkey) = scope.user_key()?;
         let pubkey = pubkey.to_bytes();
         get_member_channels_read_at(&self.pool, community_id, &pubkey).await
+    }
+
+    /// [`Self::get_member_channels_read_at`] with the start of the user's
+    /// membership in each group. See
+    /// [`get_member_channels_with_group_starts_read_at`].
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read, like the read it extends.
+    #[datastore_span(name = "get_member_channel_ids", system = "postgresql")]
+    pub async fn get_member_channels_with_group_starts_read_at(
+        &self,
+        scope: Scope,
+    ) -> Result<ReadAt<ChannelSet>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        get_member_channels_with_group_starts_read_at(&self.pool, community_id, &pubkey).await
     }
 
     /// Every listed open channel, split by type, with when its connection
@@ -6974,6 +7047,200 @@ mod postgres_tests {
         assert!(
             since.expect("the second rejoin stamps it") > first_rejoin,
             "each rejoin moves the start"
+        );
+    }
+
+    /// The member read the relay caches carries the start of the reader's
+    /// current membership in each of their groups: the first join for a
+    /// member who never rejoined, the rejoin otherwise. A channel that is not
+    /// a group, and a group the reader left, have none.
+    /// Mutation: read `joined_at` alone, or keep a removed member's row → RED.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn the_member_read_carries_the_start_of_each_group_membership() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let (owner, reader) = (random_pubkey(), random_pubkey());
+        for pk in [&owner, &reader] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let group = |name: &'static str, kind: ChannelType| {
+            let (pool, owner) = (pool.clone(), owner.clone());
+            async move {
+                create_test_channel(
+                    &pool,
+                    community_id,
+                    name,
+                    kind,
+                    ChannelVisibility::Open,
+                    None,
+                    &owner,
+                    None,
+                )
+                .await
+                .expect("create channel")
+                .id
+            }
+        };
+        let (kept, rejoined, left, stream) = (
+            group("starts-kept", ChannelType::Group).await,
+            group("starts-rejoined", ChannelType::Group).await,
+            group("starts-left", ChannelType::Group).await,
+            group("starts-stream", ChannelType::Stream).await,
+        );
+        for channel in [kept, rejoined, left, stream] {
+            add_member(
+                &pool,
+                community,
+                channel,
+                &reader,
+                MemberRole::Member,
+                Some(&owner),
+            )
+            .await
+            .expect("join");
+        }
+        for channel in [rejoined, left] {
+            remove_member(&pool, community, channel, &reader, &owner)
+                .await
+                .expect("leave");
+        }
+        add_member(
+            &pool,
+            community,
+            rejoined,
+            &reader,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("rejoin");
+
+        let read = get_member_channels_with_group_starts_read_at(&pool, community, &reader)
+            .await
+            .expect("read")
+            .value;
+        let starts: HashMap<Uuid, DateTime<Utc>> = read.group_starts.iter().copied().collect();
+        let stored = |channel: Uuid| {
+            let pool = pool.clone();
+            let reader = reader.clone();
+            async move {
+                sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+                    "SELECT joined_at, member_since FROM channel_members \
+                     WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+                )
+                .bind(community_id)
+                .bind(channel)
+                .bind(reader)
+                .fetch_one(&pool)
+                .await
+                .expect("row")
+            }
+        };
+        let (joined, since) = stored(kept).await;
+        assert_eq!(since, None);
+        assert_eq!(starts.get(&kept), Some(&joined), "the first join");
+        let (joined, since) = stored(rejoined).await;
+        let since = since.expect("stamped on rejoin");
+        assert!(since > joined);
+        assert_eq!(starts.get(&rejoined), Some(&since), "the rejoin");
+        assert_eq!(starts.len(), 2, "no start for the left group or the stream");
+        // The plain read is the one that predates starts.
+        let plain = get_member_channels_read_at(&pool, community, &reader)
+            .await
+            .expect("plain read")
+            .value;
+        assert!(plain.group_starts.is_empty());
+        // Neither read orders its rows: compare them as sets.
+        let sorted = |mut v: Vec<(Uuid, String)>| {
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(plain.named_only), sorted(read.named_only));
+    }
+
+    /// The member read that carries group starts is one statement on one
+    /// checkout, as the plain read is: a reconnect storm that misses the cache
+    /// for every group member pays one round trip each, not two. The pool
+    /// counts each checkout as it is returned (`after_release`, which SQLx
+    /// runs for a fresh connection too; `before_acquire` skips one).
+    /// Mutation: read the starts with a second checkout → RED.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn the_member_read_with_group_starts_checks_out_one_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let (owner, reader) = (random_pubkey(), random_pubkey());
+        for pk in [&owner, &reader] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let group = create_test_channel(
+            &pool,
+            community_id,
+            "one-checkout",
+            ChannelType::Group,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+        add_member(
+            &pool,
+            community,
+            group,
+            &reader,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("join");
+
+        let checkouts = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let checkouts = checkouts.clone();
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .after_release(move |_, _| {
+                    let checkouts = checkouts.clone();
+                    Box::pin(async move {
+                        checkouts.fetch_add(1, Ordering::SeqCst);
+                        Ok(true)
+                    })
+                })
+                .connect(&crate::test_support::database_url())
+                .await
+                .expect("connect counting pool")
+        };
+        let read = get_member_channels_with_group_starts_read_at(&counted, community, &reader)
+            .await
+            .expect("read")
+            .value;
+        // SQLx returns a connection to its pool on a spawned task, and runs
+        // the release hook first: every connection idle again means every
+        // release has been counted.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while counted.num_idle() != counted.size() as usize {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every connection is returned to the pool");
+        assert_eq!(read.group_starts.len(), 1, "the group's start is read");
+        assert_eq!(read.group_starts[0].0, group);
+        assert_eq!(
+            checkouts.load(Ordering::SeqCst),
+            1,
+            "one checkout for the member channels and their starts"
         );
     }
 

@@ -26,6 +26,20 @@ of its NIP-11 document and adds a `live_mentions` object:
 }
 ```
 
+A relay that also lists `buzz-mentionable-groups` (mentionable groups: a
+message that carries `["g", "<group id>"]` notifies the group's members) adds `reader_groups` to the descriptor, the opt-in for
+reading the mentions of the reader's groups (see "Mentions through your
+groups"):
+
+```json
+"reader_groups": {
+  "marker": { "tag": "t", "value": "buzz:mentions-groups" },
+  "kinds": [9, 40002, 40003, 45001, 45003]
+}
+```
+
+A relay with group mentions off leaves `reader_groups` out.
+
 A client MUST NOT send the marker to a relay that does not list the
 extension. A relay without this extension treats `#t: ["buzz:mentions"]` as an
 ordinary tag constraint, which matches nothing; it sends no error. (The
@@ -91,6 +105,89 @@ Outside that overlap, a live event is delivered once to each subscription ID.
 The same event can reach one connection through several subscription IDs,
 once for each.
 
+## Mentions through your groups
+
+A person can be mentioned through a group they are in: a message carries
+`["g", "<group id>"]` and notifies the group's members (the
+`buzz-mentionable-groups` extension). A client reads those mentions with the same filter
+and a second `#t` value, `buzz:mentions-groups`, beside `buzz:mentions`. It
+asks for "mentions of me", and the relay resolves the groups; the client
+neither tracks which groups it is in nor subscribes per group.
+
+The filter is the one above, with these differences:
+
+- `#t` contains `buzz:mentions-groups` as well as `buzz:mentions`. The second
+  value is valid only beside the first.
+- `#p` is exactly one value, the authenticated pubkey, and there is no `#g`.
+- Every other constraint of the filter (`authors`, `#e` or any other tag, an
+  extra `#t` value beside the markers, `since`, `until`) applies to both sides,
+  in history and live. Only `#p`, which names the reader, and the markers are
+  not a constraint on the events. `limit` caps the history page only; live
+  delivery has no limit.
+- `kinds` may be the union of the descriptor's `kinds` and
+  `reader_groups.kinds`. Each side reads only its own kinds: the `#p` side the
+  descriptor's `kinds`, the group side `reader_groups.kinds`.
+- The relay must have group mentions on, which it states by listing
+  `buzz-mentionable-groups` and `reader_groups` in its descriptor. With them
+  off, `buzz:mentions-groups` is not a marker: it is an ordinary `#t` value, a
+  filter that carries it alone is an ordinary read, and the pair is the
+  `buzz:mentions` filter above with one more `#t` constraint, exactly as on a
+  relay without group mentions.
+- A connection whose token is limited to some channels is refused with
+  `"restricted: ..."`: which groups the token's owner is in is not for a
+  channel-scoped credential to learn.
+
+```json
+["REQ", "mentions", {"kinds": [9, 40003, 40007, 46010], "#p": ["<pubkey>"],
+  "#t": ["buzz:mentions", "buzz:mentions-groups"], "since": 1760000000}]
+```
+
+The relay delivers, from channels the reader may read, the events of the `#p`
+side that `p`-tag the reader and the events of the group side that `g`-tag a
+group the reader is a member of. A group mention counts for a reader only if
+the relay received it during the reader's current membership of the group,
+which begins at their most recent join. Joining a group never brings in its
+earlier mentions, and leaving and rejoining moves the start to the rejoin: what
+the relay received while the reader was not a member never counts. A mention
+that `p`-tags the reader is not affected. A group counts whether or not it is
+mentionable now, so mentions already received stay when `mentionable` is
+turned off. Nothing is written per member when a message is sent. History can
+include events stored before a group became mentionable, or while group
+mentions were off, that carry a `g` for it; every event still comes from a
+channel the reader can read. A message does not mention its own author: the
+reader's own messages are not part of the group side, however many groups they
+share with it.
+
+History reads both sides as one page, ordered `created_at` descending then
+`id` ascending and cut at the limit, with each event once, so paging with
+`until` plus `before_id` works as for the plain filter. Every constraint of
+the filter, an extra `#t` value included, is applied before each side's page is
+cut, so a page is short only when no older event matches. The group side is
+always bounded in time: it reads from the filter's `since`, or from seven
+days before the read when the filter has none. A client that wants older group
+mentions sends its own `since`; the `#p` side has no such bound. A reader in
+more than 1024 groups is refused with `"restricted: ..."` rather than read in
+part.
+
+Live delivery gives an event of the group side that names a group to the
+reader only if it counts for the reader through one of the event's groups, as
+above. The
+relay may read membership with a short delay, so delivery may continue briefly
+after the reader leaves a group, and a group joined while subscribed may take
+a moment to start delivering, which a client's periodic read of history
+(below) also covers. The subscription stays open either way: nothing is closed
+when a group is left.
+
+History reads membership the same way, so leaving a group takes its earlier
+group mentions out of history too (after the same short delay), and joining
+one adds none from before the join, while the
+mentions that `p`-tag the reader stay. A client that keeps what it has already
+received, and reads history only to catch up, does not lose them.
+
+`POST /query` honors the same marker pair, as a history read only, with the
+same validation and the same page. A client uses it for the periodic read
+below and, once a page is full, to page back.
+
 ## Readiness and link loss
 
 Before the relay replays history it confirms that live delivery is in place on
@@ -127,9 +224,12 @@ subscription, and a mention it failed to publish to its other nodes is lost
 the same way (see below). A client MUST therefore keep a periodic read of
 history for the same filter as a safety net, deduplicating by event ID. That
 read is a REQ or a `POST /query`, and it MUST leave the `buzz:mentions` marker
-out of its filter: only a WebSocket REQ understands the marker, and `POST
+out of its filter, with one exception: `POST /query` understands the pair
+`buzz:mentions` plus `buzz:mentions-groups` (see "Mentions through your
+groups"). Otherwise only a WebSocket REQ understands the marker, and `POST
 /query` treats it as an ordinary `#t` constraint that no event satisfies, so
-the read would return nothing.
+the read would return nothing. A client that reads group mentions MUST read
+history with the pair, since without it the read would miss the group side.
 
 After a `["CLOSED", <sub id>, "error: live mention delivery unavailable"]`
 or an `error: live delivery interrupted; resubscribe`, or after its
@@ -157,9 +257,11 @@ subscription.
   well inside the send buffer that the connection's other backfills share, and
   a replay frame that still finds the buffer full waits for room (see above)
   before the connection ends. A client that gets a full page keeps the live
-  REQ open and reads the history separately, with `POST /query` requests that
-  leave out the `buzz:mentions` marker. A REQ would not do: with no `#h` it
-  also delivers live events, which can arrive among its page before EOSE. The
+  REQ open and reads the history separately, with `POST /query` requests. For
+  the plain filter they leave out the `buzz:mentions` marker; to read group
+  mentions they keep both markers, `buzz:mentions` and
+  `buzz:mentions-groups`. A REQ would not do: with no `#h` it also delivers
+  live events, which can arrive among its page before EOSE. The
   first query uses the same `since` as the marked REQ. Each later one adds
   `until` set to the `created_at` of the previous history-only page's last row
   and `before_id` set to its `id`. A cursor never comes from a REQ's frames: a
@@ -183,8 +285,10 @@ subscription.
 
 ## Limits of this extension
 
-- It is available on WebSocket REQ only. COUNT and `POST /query` treat
-  `buzz:mentions` as an ordinary `#t` value.
+- It is available on WebSocket REQ only, except that `POST /query` honors the
+  pair `buzz:mentions` plus `buzz:mentions-groups` as a history read. COUNT,
+  and `POST /query` without that pair, treat `buzz:mentions` as an ordinary
+  `#t` value.
 - Revocation is bounded by the relay's caches: a removed member can receive a
   mention for up to 10 seconds on a node that missed the invalidation, and for
   up to 1 second after an open channel becomes unlisted.

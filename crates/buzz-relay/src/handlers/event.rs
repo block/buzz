@@ -177,6 +177,7 @@ pub async fn filter_fanout_by_access(
             key,
             generation: 0,
             addressed: false,
+            groups: Vec::new(),
             holder_addressed: false,
         })
         .collect();
@@ -389,7 +390,7 @@ async fn gate_addressed_recipients(
             // answer for the ID: the lookups below await, and a same-ID REQ
             // may have replaced the holder (delivery is fenced on its
             // generation).
-            if !found.addressed {
+            if !found.addressed && found.groups.is_empty() {
                 return None;
             }
             let conn_id = found.conn_id();
@@ -402,7 +403,12 @@ async fn gate_addressed_recipients(
     // One access read per reader, however many of its subscriptions match,
     // and several readers at once, so a cold cache after a rollout does not
     // hold the worker for one read per reader in turn.
-    let distinct: std::collections::HashSet<Vec<u8>> = readers.iter().flatten().cloned().collect();
+    let distinct: std::collections::HashSet<Vec<u8>> = readers
+        .iter()
+        .zip(&matches)
+        .filter(|(_, found)| found.addressed)
+        .filter_map(|(reader, _)| reader.clone())
+        .collect();
     let lookups = distinct.into_iter().map(|pubkey| async move {
         let verdict = match state
             .can_read_channel_cached(community_id, &pubkey, channel_id)
@@ -425,23 +431,107 @@ async fn gate_addressed_recipients(
             .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
             .collect()
             .await;
+    let author = stored_event.event.pubkey.to_bytes();
+    let member_groups = reader_group_sets(state, community_id, &readers, &matches).await;
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
     for (found, reader) in matches.into_iter().zip(&readers) {
-        if !found.addressed {
+        if !found.addressed && found.groups.is_empty() {
             passed.push(found);
             continue;
         }
         let Some(pubkey) = reader else {
             continue;
         };
-        match readable.get(pubkey).copied().flatten() {
-            Some(true) => passed.push(found),
-            Some(false) => {}
-            None => unverified.push(found),
+        // A channel scope's match was gated by channel access already; only
+        // an addressed match must prove it here.
+        if found.addressed {
+            match readable.get(pubkey).copied().flatten() {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    unverified.push(found);
+                    continue;
+                }
+            }
+        }
+        // A match that came only through the reader's groups is a mention
+        // only while the reader is in one of the groups the event names, and
+        // never of the reader's own message.
+        if found.groups.is_empty() {
+            passed.push(found);
+            continue;
+        }
+        if pubkey.as_slice() == author.as_slice() {
+            continue;
+        }
+        match member_groups.get(pubkey) {
+            // Only a group the reader was in when the relay received the event
+            // counts: joining never brings in a group's earlier mentions.
+            Some(Some(mine))
+                if found.groups.iter().any(|group| {
+                    mine.get(group)
+                        .is_some_and(|start| *start <= stored_event.received_at)
+                }) =>
+            {
+                passed.push(found)
+            }
+            // Not in any group the event names: no mention for this reader.
+            // The subscription stays open; a reader who left a group simply
+            // stops receiving its events.
+            Some(Some(_)) => {}
+            // A failed lookup fails closed.
+            _ => unverified.push(found),
         }
     }
     (passed, unverified)
+}
+
+/// The groups each reader of a reader-groups match is in, among the groups
+/// the matches name: one check per reader, from the reader's cached member
+/// set (`groups::reader_groups_cached`, never a per-reader database confirm),
+/// several readers at once. `None` for a reader whose lookup failed.
+async fn reader_group_sets(
+    state: &AppState,
+    community_id: CommunityId,
+    readers: &[Option<Vec<u8>>],
+    matches: &[FanoutMatch],
+) -> std::collections::HashMap<
+    Vec<u8>,
+    Option<std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>>>,
+> {
+    use futures_util::StreamExt as _;
+    let mut by_reader: std::collections::HashMap<Vec<u8>, Vec<uuid::Uuid>> =
+        std::collections::HashMap::new();
+    for (reader, found) in readers.iter().zip(matches) {
+        if let (Some(pubkey), false) = (reader, found.groups.is_empty()) {
+            by_reader
+                .entry(pubkey.clone())
+                .or_default()
+                .extend(&found.groups);
+        }
+    }
+    let lookups = by_reader.into_iter().map(|(pubkey, groups)| async move {
+        let groups = match super::groups::reader_groups_cached(
+            state,
+            community_id,
+            &pubkey,
+            &groups,
+        )
+        .await
+        {
+            Ok(groups) => Some(groups),
+            Err(e) => {
+                warn!(error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
+                None
+            }
+        };
+        (pubkey, groups)
+    });
+    futures_util::stream::iter(lookups)
+        .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
+        .collect()
+        .await
 }
 
 /// The access gate behind [`check_fanout_access`] for channel and global
@@ -774,8 +864,20 @@ pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::Cha
 /// The publishing relay resolved the channel id: the `Channel(id)` topic's own
 /// id, the addressed envelope's id, or none for a channel-less event, which
 /// selects the global subscriber index. It never comes from the event's tags.
+///
+/// `received_at` is the publisher's receive time when the message carries it
+/// (an addressed envelope from a relay that sends it): the group-mention gate
+/// compares it with the reader's membership start, and a delayed delivery must
+/// not look newer than the commit. Without it (a bare channel or global event,
+/// or an envelope from a relay that predates the field) it is this relay's
+/// clock, as before the field existed.
 pub(crate) fn pubsub_stored_event(channel_event: buzz_pubsub::ChannelEvent) -> StoredEvent {
-    StoredEvent::new(channel_event.event, channel_event.channel_id)
+    StoredEvent::with_received_at(
+        channel_event.event,
+        channel_event.received_at.unwrap_or_else(chrono::Utc::now),
+        channel_event.channel_id,
+        false,
+    )
 }
 
 /// Which subscription scopes the topic `channel_event` arrived on delivers to.
@@ -2983,6 +3085,7 @@ mod tests {
                             topic: EventTopic::Global,
                             channel_id: None,
                             event,
+                            received_at: None,
                         },
                     )
                     .await;
@@ -3079,6 +3182,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3103,6 +3207,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3146,6 +3251,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3176,6 +3282,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3770,6 +3877,7 @@ mod tests {
                     topic: buzz_pubsub::EventTopic::Channel(channel_id),
                     channel_id: Some(channel_id),
                     event: artifact(channel_id).event,
+                    received_at: None,
                 },
             )
             .await;

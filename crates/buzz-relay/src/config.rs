@@ -409,9 +409,10 @@ pub struct Config {
     /// enforcing every group rule on groups that already exist.
     pub groups_enabled: bool,
 
-    /// Whether messages may mention groups (NOSTR.md, Mentionable groups).
-    /// Defaults to false. While it is off the relay refuses to turn a
-    /// group's `mentionable` on.
+    /// Whether messages may mention groups (NOSTR.md, Mentionable groups),
+    /// and NIP-11 advertises `buzz-mentionable-groups`. Defaults to false.
+    /// While it is off the relay refuses to turn a group's `mentionable` on
+    /// and ignores `g` tags.
     pub mentionable_groups: bool,
 
     /// Which workflow runs may direct agents. With `owner` (owner-only agent

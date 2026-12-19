@@ -205,15 +205,17 @@ pub(crate) const GROUP_MENTION_INVALID: &str =
 /// comments). Every other kind keeps `g` for its own uses, such as a NIP-52
 /// geohash or a NIP-PMA generation.
 pub(crate) fn mentions_groups(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_STREAM_MESSAGE
-            | KIND_STREAM_MESSAGE_V2
-            | KIND_STREAM_MESSAGE_EDIT
-            | KIND_FORUM_POST
-            | KIND_FORUM_COMMENT
-    )
+    MENTIONS_GROUPS_KINDS.contains(&kind)
 }
+
+/// The kinds [`mentions_groups`] names, for a NIP-11 descriptor.
+pub(crate) const MENTIONS_GROUPS_KINDS: [u32; 5] = [
+    KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_V2,
+    KIND_STREAM_MESSAGE_EDIT,
+    KIND_FORUM_POST,
+    KIND_FORUM_COMMENT,
+];
 
 /// The distinct group ids `event`'s `g` tags name, or why they are refused:
 /// a `g` tag whose value is not a UUID in its canonical lowercase,
@@ -261,6 +263,19 @@ fn canonical_group_id(value: &str) -> Option<uuid::Uuid> {
 /// failing, since an event stored by an older relay or with mentions off
 /// was never checked.
 pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    groups_named(event, MAX_GROUP_MENTIONS)
+}
+
+/// Every group a channel event of a kind that [`mentions_groups`] names, with
+/// no cap on the `g` tags read. A stored read matches any `g` tag, as `#g`
+/// does in SQL, so its final match must agree with the statement that read the
+/// row: a row the SQL kept must not be dropped after `LIMIT` for naming its
+/// group late in a long tag list.
+pub(crate) fn mentioned_groups_uncapped(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    groups_named(event, usize::MAX)
+}
+
+fn groups_named(event: &buzz_core::StoredEvent, cap: usize) -> Vec<uuid::Uuid> {
     if event.channel_id.is_none() || !mentions_groups(u32::from(event.event.kind.as_u16())) {
         return Vec::new();
     }
@@ -274,7 +289,7 @@ pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uu
         };
         if !ids.contains(&id) {
             ids.push(id);
-            if ids.len() == MAX_GROUP_MENTIONS {
+            if ids.len() == cap {
                 break;
             }
         }
@@ -345,6 +360,33 @@ pub(crate) async fn require_person_joining(
         .await?;
     let owner = policies.get(pubkey).and_then(|(_, owner)| owner.as_deref());
     Ok(put_error(None, owner))
+}
+
+/// Which of `groups` `pubkey` is a member of now, each with when the reader's
+/// current membership began, from the reader's cached member set (any role but
+/// `writer`, which a group never gives; see `AppState::member_groups_cached`):
+/// the one group-membership check behind a live mention delivery through the
+/// reader's groups. A caller delivers a group mention only if the start is at
+/// or before the event's `received_at`.
+///
+/// It never confirms a miss against the database. A reader is checked for
+/// every event that names a group, so a confirm for each reader who is not in
+/// it would turn one group mention into one database read per subscribed
+/// non-member. The cache bounds a join's delay (10 seconds at most, less when
+/// the invalidation arrives), and a leave takes effect at the next event
+/// after the cache drops the group.
+pub(crate) async fn reader_groups_cached(
+    state: &AppState,
+    community: CommunityId,
+    pubkey: &[u8],
+    groups: &[uuid::Uuid],
+) -> Result<std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>>, buzz_db::DbError>
+{
+    let cached = state.member_groups_cached(community, pubkey).await?;
+    Ok(groups
+        .iter()
+        .filter_map(|group| Some((*group, *cached.get(group)?)))
+        .collect())
 }
 
 /// Refuses a group create whose creator or initial members include an agent.

@@ -531,6 +531,35 @@ names a mentionable group with a `["g", "<group id>"]` tag.
   mentionable group always has a handle, and a published handle never
   changes unless an owner or admin changes it.
 
+Reads take `#g` as they take `#p`: a filter such as
+`{"kinds": [9], "#g": ["<group id>"], "#h": ["<channel>"]}` returns the
+events that tag the group, from channels the reader can read, whether or
+not the reader is in the group, as a `#p` filter may name anyone. History
+can include events stored before a group became mentionable, or while group
+mentions were off, that carry a `g` for it; the reader still sees only
+channels it can read.
+
+A reader does not need to know its groups to read the mentions that reach it
+through them. The live mentions filter (NIP-LM) takes a second `#t` value,
+`buzz:mentions-groups`, beside `buzz:mentions`, with `#p` set to the
+reader's own pubkey: the relay then also returns, stored and live, the
+events that tag a group the reader is a member of, from channels the
+reader can read, including channels the reader is not in. A group mention
+counts for a reader only if the relay received it during their current
+membership of the group, which begins at their most recent join: joining
+never brings in a group's earlier mentions, and leaving and rejoining moves
+the start to the rejoin. A group counts whether or not it is mentionable now,
+so mentions already received stay when `mentionable` is turned off. A member
+who leaves stops receiving the group's events, though delivery may continue
+briefly after leaving, and their earlier group mentions leave history too
+(after the same short delay), while the mentions that `p`-tag them stay. A
+message does not mention its own author through a group. `POST /query` reads
+the same pair as history.
+With group mentions off, `buzz:mentions-groups` is an ordinary `#t` value. A relay advertises it as
+`live_mentions.reader_groups` in NIP-11, only while group mentions are on.
+
+A relay with group mentions on advertises `buzz-mentionable-groups` in
+NIP-11 `supported_extensions`; a client offers group mentions only there.
 An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
 they are off by default. Turn them on only after a Stable desktop with group
 mentions has shipped: an older Stable desktop's Retry can resend a group
@@ -539,7 +568,12 @@ mention under a stale label. While they are off the relay refuses to turn
 relay`) and publishes no group as mentionable; handles, and turning
 `mentionable` off, still work. The flag is evaluated when kind:39000 is
 written, so a group's snapshot written before the switch changed keeps its
-old flag until the group's next edit.
+old flag until the group's next edit or until an operator runs the
+reconciliation (`buzz-admin reconcile-mentionable-groups --mentionable-groups
+<true|false>`, once, after the old relays of a rollout have drained, when the
+switch is turned on or back off). The reconciliation rewrites only
+kind:39000, and only for groups stored as mentionable or published as
+mentionable whose snapshot disagrees with the switch.
 
 While group mentions are on, a message (kind:9 and kind:40002), an edit
 (kind:40003), a forum post (kind:45001) or a forum comment (kind:45003) in a
