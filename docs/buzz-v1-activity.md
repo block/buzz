@@ -375,9 +375,11 @@ again.
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
   thread's row, whatever its audience. A message of yours becomes the preview
-  too, and reads the row, unless you had [scheduled](#scheduled-messages) it:
-  then `unread` stays as it was. A message that tags you is a mention only when
-  it earns attention.
+  too, and reads the row when this client sent it. One that came from elsewhere
+  may not have: you posted it on another device, or the relay sent it at its
+  [scheduled](#scheduled-messages) time. Leave `unread` as it is, and if it is
+  true, read `since` about a second later: the relay knows. A message that tags
+  you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -547,9 +549,8 @@ not move your read position: you were not there. It is otherwise like any post
 of yours: it becomes the preview, makes you part of its thread and is never
 unread for you. So a row whose preview is your own message can be unread, for
 what others sent after `read_through`, and `mark_through` with its
-`preview.id` reads it as usual. The stored event looks like a live post; a
-client that applies live events knows it by its `id`, which the pending
-instruction the client holds contains.
+`preview.id` reads it as usual. Nothing on the stored event tells it from a
+live post, since it is the author's own signed event, unchanged.
 
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
