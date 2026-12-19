@@ -1,13 +1,18 @@
 //! The group source of the mention reads: a message that tags a group the
 //! person is in now (`["g", <group channel id>]`) mentions them, as a `p` tag
-//! does.
+//! does, if the relay received it during their current membership of the
+//! group.
 //!
 //! Nothing is stored per member when such a message is sent. A read resolves
 //! the tag against the person's current groups, in the statement that reads
 //! their `p` mentions, so a mention is counted for whoever is a member when
-//! the read runs. It checks membership only, never whether the group may be
-//! mentioned now: a mention already received stays when `mentionable` is
-//! turned off.
+//! the read runs. Joining a group never brings in its earlier mentions: each
+//! branch carries the start of the person's current membership in each of its
+//! groups, and a row counts only if some group it names has a start at or
+//! before the row's `received_at` ([`start_test`]). The test is in the
+//! statement's `WHERE`, so it applies before every `LIMIT`. It checks
+//! membership only, never whether the group may be mentioned now: a mention
+//! already received stays when `mentionable` is turned off.
 //!
 //! The source is bounded like the `p` one:
 //!
@@ -33,6 +38,7 @@
 //! rows already hold.
 
 use buzz_core::CommunityId;
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
@@ -46,13 +52,19 @@ pub(super) const GROUPS_PER_BRANCH: usize = 32;
 /// out.
 pub(super) const MAX_BRANCHES: usize = 4;
 
-/// One branch's groups, as its two bind values.
+/// The binds one branch adds to a statement.
+const BINDS_PER_BRANCH: usize = 3;
+
+/// One branch's groups, as its three bind values.
 #[derive(Debug, Clone, Default)]
 struct Branch {
     /// `[["g","<id>"]]` per group: the containment tests of the index probe.
     containments: Vec<serde_json::Value>,
     /// The ids, for the positional check that makes the probe exact.
     ids: Vec<String>,
+    /// When the person's current membership in each of `ids` began, in the
+    /// same order: a mention counts only if it was received at or after it.
+    starts: Vec<DateTime<Utc>>,
 }
 
 /// The groups a person belongs to, split into branches of at most
@@ -64,17 +76,19 @@ pub(crate) struct Groups {
 }
 
 impl Groups {
-    /// The groups of `ids`, newest membership first, in branches.
-    pub(super) fn new(ids: &[Uuid]) -> Self {
-        let branches = ids
+    /// The groups, each with when the person's current membership in it
+    /// began, newest membership first, in branches.
+    pub(super) fn new(groups: &[(Uuid, DateTime<Utc>)]) -> Self {
+        let branches = groups
             .chunks(GROUPS_PER_BRANCH)
             .take(MAX_BRANCHES)
             .map(|chunk| Branch {
                 containments: chunk
                     .iter()
-                    .map(|id| serde_json::json!([["g", id.to_string()]]))
+                    .map(|(id, _)| serde_json::json!([["g", id.to_string()]]))
                     .collect(),
-                ids: chunk.iter().map(Uuid::to_string).collect(),
+                ids: chunk.iter().map(|(id, _)| id.to_string()).collect(),
+                starts: chunk.iter().map(|(_, start)| *start).collect(),
             })
             .collect();
         Self { branches }
@@ -85,21 +99,31 @@ impl Groups {
         self.branches.len()
     }
 
-    /// Each branch's two bind values, for a statement built without
-    /// [`Groups::bind`]: the containment tests, then the ids.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = (&[serde_json::Value], &[String])> {
-        self.branches
-            .iter()
-            .map(|branch| (branch.containments.as_slice(), branch.ids.as_slice()))
+    /// Each branch's three bind values, for a statement built without
+    /// [`Groups::bind`]: the containment tests, the ids, then the starts.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn parts(
+        &self,
+    ) -> impl Iterator<Item = (&[serde_json::Value], &[String], &[DateTime<Utc>])> {
+        self.branches.iter().map(|branch| {
+            (
+                branch.containments.as_slice(),
+                branch.ids.as_slice(),
+                branch.starts.as_slice(),
+            )
+        })
     }
 
-    /// Append the branches' bind values, two each, after a statement's own.
+    /// Append the branches' bind values, three each, after a statement's own.
     pub(super) fn bind<'q>(
         &'q self,
         mut query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
         for branch in &self.branches {
-            query = query.bind(&branch.containments).bind(&branch.ids);
+            query = query
+                .bind(&branch.containments)
+                .bind(&branch.ids)
+                .bind(&branch.starts);
         }
         query
     }
@@ -107,33 +131,65 @@ impl Groups {
 
 /// The groups `actor` is a current member of, most recently joined first: not
 /// deleted, and with a role that can read the group (not `writer`). Whether
-/// the group is mentionable, or archived, does not matter. `joined_at` is
-/// when the person first joined: a rejoin keeps it, and role changes never
-/// move it.
+/// the group is mentionable, or archived, does not matter. Each comes with
+/// when the person's current membership in it began, which is the floor of the
+/// mentions that count. Only the order, and so which groups a person in more
+/// than the cap's worth keeps, goes by `joined_at`, when the person first
+/// joined: a rejoin keeps it, and role changes never move it.
 pub(crate) async fn of_reader(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8],
 ) -> Result<Groups> {
-    let rows = sqlx::query(
-        "SELECT cm.channel_id FROM channel_members cm
+    // scope-lint: manual: channel_members cm and channels c bind community_id = $1; member_start_sql!() reads only cm
+    let rows = sqlx::query(concat!(
+        "SELECT cm.channel_id, ",
+        member_start_sql!("cm"),
+        " AS started FROM channel_members cm
          JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id
             AND c.channel_type = 'group' AND c.deleted_at IS NULL
          WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
             AND cm.role::text <> 'writer'
          ORDER BY cm.joined_at DESC, cm.channel_id
-         LIMIT $3",
-    )
+         LIMIT $3"
+    ))
     .bind(community.as_uuid())
     .bind(actor)
     .bind((GROUPS_PER_BRANCH * MAX_BRANCHES) as i64)
     .fetch_all(&mut *conn)
     .await?;
-    let ids = rows
+    let groups = rows
         .iter()
-        .map(|row| row.try_get("channel_id"))
-        .collect::<std::result::Result<Vec<Uuid>, _>>()?;
-    Ok(Groups::new(&ids))
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("started")?)))
+        .collect::<std::result::Result<Vec<(Uuid, DateTime<Utc>)>, sqlx::Error>>()?;
+    Ok(Groups::new(&groups))
+}
+
+/// The test, over the `events` row aliased `row`, that it names in a `g` tag a
+/// group whose start is at or before its `received_at`, as the three pieces
+/// around the two binds it takes: the ids (`text[]`), then the starts
+/// (`timestamptz[]`) in the same order. The `tags` containment probe beside
+/// it is what the index serves; this is the exact, positional check, and it
+/// is the one place the rule is written.
+pub(crate) fn start_test(row: &str) -> [String; 3] {
+    [
+        format!(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements({row}.tags) AS tag \
+             JOIN UNNEST("
+        ),
+        "::text[], ".to_owned(),
+        format!(
+            "::timestamptz[]) AS joined(group_id, since) ON tag->>1 = joined.group_id \
+             WHERE tag->>0 = 'g' AND joined.since <= {row}.received_at)"
+        ),
+    ]
+}
+
+/// [`start_test`] with its binds written as the placeholders `ids` and
+/// `starts`.
+fn start_test_with(row: &str, ids: &str, starts: &str) -> String {
+    let [open, middle, close] = start_test(row);
+    format!("{open}{ids}{middle}{starts}{close}")
 }
 
 /// The placeholders a statement's `p` source already uses, which the group
@@ -166,7 +222,12 @@ impl Source<'_> {
             return people.to_owned();
         }
         let branches = (0..groups.branches())
-            .map(|index| format!("({})", self.branch(self.first_free + 2 * index)))
+            .map(|index| {
+                format!(
+                    "({})",
+                    self.branch(self.first_free + BINDS_PER_BRANCH * index)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\nUNION\n");
         let scan = self.scan;
@@ -194,7 +255,7 @@ UNION
         } = self;
         let late = LATE_ARRIVAL;
         let containments = format!("${first}");
-        let ids = format!("${}", first + 1);
+        let started = start_test_with("e", &format!("${}", first + 1), &format!("${}", first + 2));
         let cursor = match self.cursor {
             Some((at, id)) => format!(
                 "AND e.received_at <= COALESCE({at}::timestamptz, 'infinity')
@@ -215,8 +276,7 @@ FROM (
         AND e.kind = ANY({kinds}) AND e.channel_id IS NOT NULL
         AND e.deleted_at IS NULL AND e.pubkey <> {actor}
         AND e.tags @> ANY({containments}::jsonb[])
-        AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag
-            WHERE tag->>0 = 'g' AND tag->>1 = ANY({ids}::text[]))
+        AND {started}
         {cursor}
         AND EXISTS (SELECT 1 FROM channel_members gcm WHERE gcm.community_id = $1
             AND gcm.channel_id = e.channel_id AND gcm.pubkey = {actor}
@@ -248,8 +308,10 @@ LEFT JOIN group_mention_reads r ON r.community_id = $1 AND r.actor = {actor}
         let late = LATE_ARRIVAL;
         (0..groups.branches())
             .map(|index| {
-                let first = first_free + 2 * index;
-                let (containments, ids) = (format!("${first}"), format!("${}", first + 1));
+                let first = first_free + BINDS_PER_BRANCH * index;
+                let containments = format!("${first}");
+                let started =
+                    start_test_with("e", &format!("${}", first + 1), &format!("${}", first + 2));
                 format!(
                     r#"EXISTS (SELECT 1 FROM events e
     JOIN channel_members gcm ON gcm.community_id = $1 AND gcm.channel_id = e.channel_id
@@ -260,8 +322,7 @@ LEFT JOIN group_mention_reads r ON r.community_id = $1 AND r.actor = {actor}
         AND e.received_at >= {since}::timestamptz
         AND e.kind = ANY({kinds}) AND e.deleted_at IS NULL AND e.pubkey <> {actor}
         AND e.tags @> ANY({containments}::jsonb[])
-        AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag
-            WHERE tag->>0 = 'g' AND tag->>1 = ANY({ids}::text[])))"#,
+        AND {started})"#,
                     legacy = crate::store::channel::legacy_channel_type_sql("gc.channel_type"),
                 )
             })
@@ -279,7 +340,11 @@ mod tests {
     /// Mutation: lift the `take(MAX_BRANCHES)` or the chunk size → RED.
     #[test]
     fn groups_split_into_bounded_branches() {
-        let ids = |n: usize| (0..n).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+        let ids = |n: usize| {
+            (0..n)
+                .map(|_| (Uuid::new_v4(), DateTime::<Utc>::UNIX_EPOCH))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(Groups::new(&[]).branches(), 0);
         let groups = Groups::new(&ids(70));
         assert_eq!(
