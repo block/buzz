@@ -436,6 +436,30 @@ fn warming_up_response(warm_until: chrono::DateTime<Utc>, retry_after_secs: u64)
     resp
 }
 
+/// Effective search indexer worker count for the backfill queue bound,
+/// applying the live `buzz.relay.search.indexer-workers` cap under the startup
+/// `BUZZ_SEARCH_INDEXER_WORKERS` ceiling (matching `buzz_search::Indexer`).
+fn effective_search_indexer_workers(startup_workers: usize, flag_limit: i64) -> usize {
+    let ceiling = startup_workers.max(1);
+    if flag_limit <= 0 {
+        return ceiling;
+    }
+    usize::try_from(flag_limit).map_or(ceiling, |limit| limit.min(ceiling))
+}
+
+/// Read the live effective search indexer worker count from `state`, falling
+/// back to the conservative one-worker bound while the flag provider has not
+/// initialized.
+fn live_search_indexer_workers(state: &AppState) -> usize {
+    let settings = state.feature_flags.settings();
+    if !settings.provider_initialized() {
+        return 1;
+    }
+    let context = crate::settings::flags::EvaluationContext::for_process();
+    let limit = settings.get(&crate::settings::SEARCH_INDEXER_WORKER_LIMIT, &context);
+    effective_search_indexer_workers(state.config.search_indexer_workers, limit)
+}
+
 fn search_outbox_busy_response() -> Response {
     let mut resp = no_store_json(
         StatusCode::TOO_MANY_REQUESTS,
@@ -740,13 +764,17 @@ pub(super) async fn commit_batch(
             }
         };
 
-        // Step 1.5: Apply the search indexer's backfill queue bound before
+        // Step 1.5: Apply the search indexer's live backfill queue bound before
         // admitting more work (after duplicate-ack preflight so idempotent
         // retries still succeed), returning 429 + Retry-After when the outbox
-        // is already at or above the bound (e.g. while the indexer is paused).
+        // is already at or above the bound (e.g. while the indexer is paused or
+        // its live worker cap is lowered). Note: this is a preflight threshold
+        // rather than a queue reservation, so batches already admitted
+        // concurrently across pods can briefly overshoot the bound.
+        let effective_workers = live_search_indexer_workers(&state);
         let search_bound = buzz_db::search_backfill::effective_backfill_bound(
             state.config.search_indexer_batch_size,
-            state.config.search_indexer_workers,
+            effective_workers,
             None,
         );
         if !state
@@ -1122,5 +1150,22 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(SEARCH_OUTBOX_BUSY_RETRY_AFTER_SECS)
         );
+    }
+
+    #[test]
+    fn search_indexer_worker_cap_bounds_import_backpressure() {
+        // 500-row batches with 8 startup workers lowered to 1 via live flag must
+        // stop at 2,000 rows (4 * 500), not 8,000 (2 * 8 * 500).
+        let capped = effective_search_indexer_workers(8, 1);
+        assert_eq!(capped, 1);
+        assert_eq!(
+            buzz_db::search_backfill::effective_backfill_bound(500, capped, None),
+            2_000
+        );
+        assert_eq!(effective_search_indexer_workers(8, 0), 8);
+        assert_eq!(effective_search_indexer_workers(8, -2), 8);
+        assert_eq!(effective_search_indexer_workers(8, 4), 4);
+        assert_eq!(effective_search_indexer_workers(8, 16), 8);
+        assert_eq!(effective_search_indexer_workers(0, 0), 1);
     }
 }

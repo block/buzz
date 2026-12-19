@@ -161,7 +161,11 @@ A message earns attention unless it carries one of two quiet tags:
   `totals.mention`, does not pull anyone into a thread, and does not bring back
   a hidden DM — even past the 30-day unread cutoff when activity repair scans
   older history. Imported replies are also excluded from thread repair probes
-  and thread previews.
+  and thread previews. Because activity repair keeps its bounded 512-row scan
+  (`FILL_SCAN`) and filters imports after taking those rows, 512 newer imported
+  messages ahead of an older live post can leave a rebuilt preview empty rather
+  than making repair unbounded. Ordinary non-import ingest (live and scheduled)
+  rejects `buzz:import-*` tags as reserved.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
