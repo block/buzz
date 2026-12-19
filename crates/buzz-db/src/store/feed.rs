@@ -185,7 +185,7 @@ fn build_mentions_query(
         limit,
     );
     qb.push(")");
-    for (containments, ids) in groups.parts() {
+    for (containments, ids, starts) in groups.parts() {
         qb.push(" UNION (SELECT e.id, e.created_at FROM events e WHERE e.community_id = ");
         qb.push_bind(*community.as_uuid());
         qb.push(" AND e.created_at >= ").push_bind(floor);
@@ -195,12 +195,16 @@ fn build_mentions_query(
         push_visible_channel_filter(&mut qb, "e.channel_id", accessible_channel_ids);
         qb.push(" AND e.tags @> ANY(")
             .push_bind(containments.to_vec());
-        qb.push(
-            "::jsonb[]) AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag \
-             WHERE tag->>0 = 'g' AND tag->>1 = ANY(",
-        )
-        .push_bind(ids.to_vec());
-        qb.push("::text[])) ORDER BY e.created_at DESC, e.id LIMIT ")
+        // The reader's start in each group is a floor on the mention's
+        // `received_at`, before the branch's LIMIT, so joining a group never
+        // lists its earlier mentions and they never crowd the page.
+        let [open, middle, close] = groups::start_test("e");
+        qb.push("::jsonb[]) AND ")
+            .push(open)
+            .push_bind(ids.to_vec());
+        qb.push(middle).push_bind(starts.to_vec());
+        qb.push(close);
+        qb.push(" ORDER BY e.created_at DESC, e.id LIMIT ")
             .push_bind(limit);
         qb.push(")");
     }

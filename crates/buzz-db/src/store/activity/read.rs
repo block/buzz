@@ -1248,13 +1248,16 @@ impl Db {
 }
 
 /// Whether the person's membership of a group changed since `at`: they
-/// joined, left or were removed, or a group they are in was deleted. The
-/// groups whose mentions count for them changed, so their unread mention
+/// joined, rejoined, left or were removed, or a group they are in was deleted.
+/// The groups whose mentions count for them changed, so their unread mention
 /// total may have, though no row of the list did.
 ///
 /// This is what [`changed_sql`] and [`removed`] do for a channel of the list:
-/// a membership row moved (`sync_modified_at`, which a join and a removal
-/// set) or the channel was deleted under a current member. Those two leave
+/// a membership row moved (`sync_modified_at`, which a join, a rejoin and a
+/// removal set) or the channel was deleted under a current member. A rejoin
+/// also moves the start of the membership (`member_since`), which is what
+/// decides which of the group's mentions count; it is asked for on its own so
+/// the recount does not depend on the writer moving both. Those two leave
 /// the group channel type out, because the list does not show it, so a join
 /// or leave of a group never made a `since` read recount. Only while the
 /// relay counts group mentions.
@@ -1270,7 +1273,8 @@ async fn group_membership_changed(
             JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id
                 AND c.channel_type = 'group'
             WHERE cm.community_id = $1 AND cm.pubkey = $2
-                AND ((cm.sync_modified_at >= $3 AND c.deleted_at IS NULL)
+                AND (((cm.sync_modified_at >= $3 OR cm.member_since >= $3)
+                        AND c.deleted_at IS NULL)
                     OR (c.deleted_at >= $3 AND cm.removed_at IS NULL
                         AND cm.role::text <> 'writer')))",
     )

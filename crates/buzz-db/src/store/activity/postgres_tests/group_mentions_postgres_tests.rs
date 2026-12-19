@@ -168,21 +168,66 @@ async fn a_non_member_has_no_group_mention() {
 }
 
 /// Membership is read now: a person who left the group is not mentioned, and
-/// rejoining brings its mentions back.
-/// Mutation: drop `removed_at IS NULL` from `of_reader` → RED.
+/// rejoining does not bring its mentions back: the start moves to the rejoin,
+/// so only what the relay receives from then on counts.
+/// Mutation: drop `removed_at IS NULL` from `of_reader`, or read the first
+/// join instead of the current start → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_former_member_has_no_group_mention() {
     let f = fixture().await;
     f.list().await;
     let group = f.group(&[&f.me, &f.other]).await;
-    let shout = f.post_g("while a member", 20, &[group]).await;
+    f.post_g("while a member", 20, &[group]).await;
     assert_eq!(f.total_g().await, 1);
     f.leave(group, &f.me).await;
     assert!(f.feed_g(false).await.is_empty());
     assert_eq!(f.total_g().await, 0);
     f.join(group, &f.me).await;
-    assert_eq!(f.feed_g(false).await, [(shout.id.to_hex(), true)]);
+    assert!(
+        f.feed_g(false).await.is_empty(),
+        "a rejoin moves the start past what was received before it"
+    );
+    assert_eq!(f.total_g().await, 0);
+    let after = f.post_g("after the rejoin", 21, &[group]).await;
+    assert_eq!(f.feed_g(false).await, [(after.id.to_hex(), true)]);
+    assert_eq!(f.total_g().await, 1);
+}
+
+/// Joining a group never brings in its earlier mentions: the list, the unread
+/// total and the unread-only list count a mention only if the relay received
+/// it during the reader's current membership. Leave, a mention while away,
+/// rejoin: the away mention is out, and the one after the rejoin is in.
+/// Mutation: drop the start test from the group branch (`Source::branch`) →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_mention_from_before_the_join_does_not_count() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.other]).await;
+    f.post_g("before I joined", 20, &[group]).await;
+    assert_eq!(f.total_g().await, 0);
+    f.join(group, &f.me).await;
+    assert!(f.feed_g(false).await.is_empty(), "the earlier mention");
+    assert_eq!(f.total_g().await, 0);
+    let after = f.post_g("after I joined", 21, &[group]).await;
+    assert_eq!(f.feed_g(false).await, [(after.id.to_hex(), true)]);
+    assert_eq!(f.feed_g(true).await, [(after.id.to_hex(), true)]);
+    assert_eq!(f.total_g().await, 1);
+
+    // Leave, a mention while away, rejoin.
+    f.leave(group, &f.me).await;
+    f.post_g("while I was away", 22, &[group]).await;
+    f.join(group, &f.me).await;
+    assert!(
+        f.feed_g(false).await.is_empty(),
+        "nothing before the rejoin counts, not even what came while a member"
+    );
+    assert_eq!(f.total_g().await, 0);
+    let back = f.post_g("after the rejoin", 23, &[group]).await;
+    assert_eq!(f.feed_g(false).await, [(back.id.to_hex(), true)]);
+    assert_eq!(f.total_g().await, 1);
 }
 
 /// A message of mine is not a mention of me, though it tags my group.
@@ -561,7 +606,8 @@ async fn the_group_branch_uses_the_tags_index() {
         .execute(&f.pool)
         .await
         .expect("analyze");
-    let groups = super::super::groups::Groups::new(&[group]);
+    let groups =
+        super::super::groups::Groups::new(&[(group, chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)]);
     let mut tx = f.pool.begin().await.expect("begin");
     // The tables are tiny, so the planner would not pick an index at all.
     // Leave it bitmap scans only: it still picks among the indexes the
@@ -720,6 +766,38 @@ async fn the_feed_group_source_keeps_the_activity_rules() {
     assert!(later.is_empty());
 }
 
+/// The mentions feed leaves out a group mention the relay received before the
+/// reader's current membership began, before its `LIMIT`: the newer-by-
+/// `created_at` mentions received before the join do not take the page of one
+/// that counts, and a rejoin moves the start.
+/// Mutation: drop the start test from the feed's group branch → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_feed_lists_no_group_mention_from_before_the_join() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.other]).await;
+    // Received first, but signed later than the one that counts.
+    for offset in [50, 51, 52] {
+        f.post_g("before I joined", offset, &[group]).await;
+    }
+    f.join(group, &f.me).await;
+    let counted = f.post_g("after I joined", 20, &[group]).await;
+    assert_eq!(
+        f.mentions_feed(true, &[f.channel], 1).await,
+        [counted.id.to_hex()],
+        "the page of one is the mention that counts"
+    );
+    assert_eq!(
+        f.mentions_feed(true, &[f.channel], 10).await,
+        [counted.id.to_hex()]
+    );
+    // A rejoin moves the start past it.
+    f.leave(group, &f.me).await;
+    f.join(group, &f.me).await;
+    assert!(f.mentions_feed(true, &[f.channel], 10).await.is_empty());
+}
+
 /// A reader in more groups than one branch holds still has the mention of a
 /// group in the later branch, once.
 /// Mutation: read only the first branch → RED.
@@ -761,6 +839,17 @@ impl Fixture {
         .execute(&self.pool)
         .await
         .expect("age events");
+        // Memberships too: a mention that was received while someone was a
+        // member stays one however old it all is.
+        sqlx::query(
+            "UPDATE channel_members SET joined_at = joined_at - interval '1 hour', \
+                member_since = member_since - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age memberships");
         sqlx::query(
             "UPDATE personal_read_accounts SET started_at = started_at - interval '3 hours' \
              WHERE community_id = $1",
@@ -779,12 +868,42 @@ impl Fixture {
     }
 }
 
-/// Joining or leaving a group, and a group's deletion, change which group
-/// mentions count for the reader, so a `since` read brings fresh totals though
-/// no mention arrived and no row of the list changed: the groups here have
-/// only old mentions.
+/// A message to a group that arrived before the reader's membership began is
+/// not a new mention to a `since` read: it asks for no recount. The start is
+/// moved ahead here without a membership change, which only the start test of
+/// the arrival check can tell from a counted arrival.
+/// Mutation: drop the start test from `Source::arrived_since` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn since_ignores_a_group_mention_from_before_the_start() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.me, &f.other]).await;
+    let marker = f.calm_marker().await;
+    sqlx::query(
+        "UPDATE channel_members SET joined_at = now() + interval '1 hour' \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(group)
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("move the start");
+    f.post_g("before the start", 20, &[group]).await;
+    f.quiet().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+}
+
+/// Joining, leaving or rejoining a group, and a group's deletion, change
+/// which group mentions count for the reader, so a `since` read brings fresh
+/// totals though no mention arrived and no row of the list changed. A join
+/// brings in none of the group's earlier mentions (the total stays 0); a
+/// leave takes the counted one out; a rejoin while a member moves the start
+/// past it, though the reader is a member before and after.
 /// Mutation: drop `group_membership_changed` from the `counted` test → RED;
-/// drop either of its two clauses → the matching steps RED.
+/// drop any of its clauses (`sync_modified_at`, `member_since`, the deletion)
+/// → the matching steps RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_group_membership_change_brings_fresh_totals() {
@@ -796,7 +915,7 @@ async fn a_group_membership_change_brings_fresh_totals() {
     f.post_g("old news", 20, &[group]).await;
     f.make_old().await;
 
-    // Joining: the count goes from 0 to 1 with nothing else happening.
+    // Joining: totals are reported, and the old mention is not in them.
     let marker = f.calm_marker().await;
     assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
     f.join(group, &f.me).await;
@@ -805,9 +924,53 @@ async fn a_group_membership_change_brings_fresh_totals() {
         .await
         .totals
         .expect("a join brings totals");
-    assert_eq!(totals.mention, 1);
+    assert_eq!(totals.mention, 0, "joining brings in no earlier mention");
+
+    // A mention received during the membership counts.
+    f.post_g("while a member", 21, &[group]).await;
+    f.make_old().await;
+    assert_eq!(f.total_g().await, 1);
+
+    // Rejoining while a member moves the start past it: the reader is in the
+    // group before and after, and the total changes.
+    let marker = f.calm_marker().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+    f.leave(group, &f.me).await;
+    f.join(group, &f.me).await;
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a rejoin brings totals");
+    assert_eq!(totals.mention, 0);
+
+    // The start alone moving is a change too, whichever writer moved it.
+    f.post_g("again", 22, &[group]).await;
+    f.make_old().await;
+    assert_eq!(f.total_g().await, 1);
+    let marker = f.calm_marker().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+    sqlx::query(
+        "UPDATE channel_members SET member_since = clock_timestamp() \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(group)
+    .bind(me.as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("move the start");
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a moved start brings totals");
+    assert_eq!(totals.mention, 0);
 
     // Leaving.
+    f.post_g("once more", 23, &[group]).await;
+    f.make_old().await;
+    assert_eq!(f.total_g().await, 1);
     let marker = f.calm_marker().await;
     assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
     crate::channel_members::remove_member(&f.pool, f.community, group, &me, &me)

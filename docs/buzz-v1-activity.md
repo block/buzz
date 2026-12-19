@@ -211,11 +211,14 @@ which the client that did it knows and other devices learn from the
 #### Group mentions
 
 A mention is a `p` tag naming you, or a `["g", <group channel id>]` tag naming
-a group you are in. The relay counts a `g` tag for every reader who is an
-active member of that group (not a `writer`) when the read runs. Nothing is
-written per member when the message is sent, so someone who joins a group sees
-its mentions that are still within `retention_seconds` and in a channel they
-are in, and someone who leaves stops seeing them. Whether the group may be
+a group you are in. The relay counts a `g` tag for a reader who is an
+active member of that group (not a `writer`) when the read runs, and only if it
+received the message during their current membership, which begins at their
+most recent join. Nothing is written per member when the message is sent.
+Joining a group never brings in its earlier mentions: someone who joins sees
+only the mentions received since, within `retention_seconds` and in a channel
+they are in. Leaving and rejoining moves the start to the rejoin, and someone
+who leaves stops seeing the group's mentions. Whether the group may be
 mentioned now does not matter: turning `mentionable` off stops new group
 mentions only, and the ones already received stay.
 
@@ -238,8 +241,8 @@ is purged, replaced by a newer version, or erased with its author's content.
 
 The mentions feed of the bridge (`feed_types: ["mentions"]`) lists group
 mentions too, with the same switch: the events that tag a group you are a
-member of now, in a channel you can access, in the same kinds as its `p`
-mentions, not your own and not deleted. It reads them back no further than
+member of now and was when the relay received them, in a channel you can
+access, in the same kinds as its `p` mentions, not your own and not deleted. It reads them back no further than
 `since` or the retention window, whichever is later, and lists a message that
 tags you and your group once. With no `since`, the group branches are floored
 at the retention window and the `p` source is not.
