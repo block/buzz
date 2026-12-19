@@ -995,10 +995,12 @@ mod tests {
         };
         let agents: &[&str] = &["audience", "agents"];
         let me = reader.to_hex();
+        let other = nostr::Keys::generate().public_key().to_hex();
         let mention: &[&str] = &["p", &me];
         let title: &[&str] = &["thread-title", "1"];
         assert_eq!(wakes(&context, &[]), ["phone", "tablet"]);
         assert_eq!(wakes(&context, &[agents]), ["tablet"]);
+        assert_eq!(wakes(&context, &[agents, &["p", &other]]), ["tablet"]);
         assert_eq!(wakes(&context, &[agents, mention]), ["phone", "tablet"]);
         assert_eq!(
             wakes(&context, &[agents, &["p", &me.to_ascii_uppercase()]]),
