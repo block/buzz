@@ -412,6 +412,7 @@ fn convert_mrkdwn_bounded(
     max_chars: usize,
 ) -> Result<String, usize> {
     let mut out = String::with_capacity(raw.len().min(64 * 1024));
+    let mut verbatim_url_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut char_count = 0usize;
     let mut rest = raw;
 
@@ -430,7 +431,8 @@ fn convert_mrkdwn_bounded(
         let after_open = &rest[open + 1..];
         let Some(close) = after_open.find('>') else {
             push_checked(&mut out, &unescape_slack_entities(&rest[open..]))?;
-            return Ok(out);
+            rest = "";
+            break;
         };
         let token = &after_open[..close];
         rest = &after_open[close + 1..];
@@ -486,16 +488,22 @@ fn convert_mrkdwn_bounded(
                 let clean_url = unescape_slack_entities(url);
                 let clean_label = unescape_slack_entities(label);
                 if clean_label.is_empty() || clean_label == clean_url {
+                    let url_start = out.len();
                     push_checked(&mut out, &clean_url)?;
+                    verbatim_url_ranges.push(url_start..out.len());
                 } else {
                     push_checked(&mut out, "[")?;
                     push_checked(&mut out, &clean_label)?;
                     push_checked(&mut out, "](")?;
+                    let url_start = out.len();
                     push_checked(&mut out, &clean_url)?;
+                    verbatim_url_ranges.push(url_start..out.len());
                     push_checked(&mut out, ")")?;
                 }
             } else {
+                let url_start = out.len();
                 push_checked(&mut out, &unescape_slack_entities(token))?;
+                verbatim_url_ranges.push(url_start..out.len());
             }
         } else {
             push_checked(&mut out, "<")?;
@@ -505,7 +513,7 @@ fn convert_mrkdwn_bounded(
     }
 
     push_checked(&mut out, &unescape_slack_entities(rest))?;
-    let styled = convert_slack_emphasis(&out);
+    let styled = convert_slack_emphasis(&out, &verbatim_url_ranges);
     let styled_chars = styled.chars().count();
     if styled_chars > max_chars {
         return Err(styled_chars);
@@ -513,48 +521,96 @@ fn convert_mrkdwn_bounded(
     Ok(styled)
 }
 
-/// Translate Slack `*bold*` -> `**bold**` and `~strike~` -> `~~strike~~` while
-/// skipping fenced code blocks (`` ```...``` ``) and inline code spans (`` `...` ``).
-fn convert_slack_emphasis(text: &str) -> String {
+/// Translate Slack `*bold*` -> `**bold**` and `~strike~` -> `~~strike~~` in
+/// prose and link labels while preserving fenced code blocks (`` ```...``` ``),
+/// inline code spans (`` `...` ``), and URL destinations verbatim.
+fn convert_slack_emphasis(text: &str, verbatim_url_ranges: &[std::ops::Range<usize>]) -> String {
     if !text.contains('*') && !text.contains('~') {
         return text.to_string();
     }
-    let mut out = String::with_capacity(text.len() + 16);
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut seg_start = 0usize;
+    let char_indices: Vec<(usize, char)> = text.char_indices().collect();
+    let n = char_indices.len();
+    let chars: Vec<char> = char_indices.iter().map(|(_, c)| *c).collect();
+    let mut protected = vec![false; n];
 
-    while i < len {
-        if text[i..].starts_with("```") {
-            out.push_str(&convert_inline_emphasis(&text[seg_start..i]));
-            let fence_start = i;
-            i += 3;
-            if let Some(rel_end) = text[i..].find("```") {
-                i += rel_end + 3;
-            } else {
-                i = len;
+    // 1. Mark emitted Slack URL destinations (exact byte ranges) as verbatim.
+    let mut range_idx = 0usize;
+    for (ci, (byte_pos, _)) in char_indices.iter().enumerate() {
+        while range_idx < verbatim_url_ranges.len()
+            && *byte_pos >= verbatim_url_ranges[range_idx].end
+        {
+            range_idx += 1;
+        }
+        if let Some(r) = verbatim_url_ranges.get(range_idx) {
+            if *byte_pos >= r.start && *byte_pos < r.end {
+                protected[ci] = true;
             }
-            out.push_str(&text[fence_start..i]);
-            seg_start = i;
-        } else if bytes[i] == b'`' {
-            out.push_str(&convert_inline_emphasis(&text[seg_start..i]));
-            let tick_start = i;
-            i += 1;
-            if let Some(rel_end) = text[i..].find('`') {
-                i += rel_end + 1;
-            } else {
-                i = len;
-            }
-            out.push_str(&text[tick_start..i]);
-            seg_start = i;
-        } else {
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
         }
     }
-    out.push_str(&convert_inline_emphasis(&text[seg_start..]));
-    out
+
+    // 2. Mark fenced code blocks, inline code spans, and bare prose URLs.
+    let mut i = 0usize;
+    while i < n {
+        if protected[i] {
+            i += 1;
+            continue;
+        }
+        let byte_pos = char_indices[i].0;
+        if i + 2 < n
+            && chars[i] == '`'
+            && chars[i + 1] == '`'
+            && chars[i + 2] == '`'
+            && !protected[i + 1]
+            && !protected[i + 2]
+        {
+            let start = i;
+            i += 3;
+            while i + 2 < n {
+                if !protected[i]
+                    && !protected[i + 1]
+                    && !protected[i + 2]
+                    && chars[i] == '`'
+                    && chars[i + 1] == '`'
+                    && chars[i + 2] == '`'
+                {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            if i + 2 >= n && !(i >= 3 && chars[i - 3..i] == ['`', '`', '`']) {
+                i = n;
+            }
+            for flag in &mut protected[start..i] {
+                *flag = true;
+            }
+        } else if chars[i] == '`' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if !protected[i] && chars[i] == '`' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            for flag in &mut protected[start..i] {
+                *flag = true;
+            }
+        } else if text[byte_pos..].starts_with("http://")
+            || text[byte_pos..].starts_with("https://")
+            || text[byte_pos..].starts_with("mailto:")
+        {
+            while i < n && !chars[i].is_whitespace() && !matches!(chars[i], ')' | '>' | ']' | '"') {
+                protected[i] = true;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    convert_inline_emphasis(&chars, &protected, text.len())
 }
 
 fn is_emphasis_boundary(ch: Option<char>) -> bool {
@@ -564,26 +620,26 @@ fn is_emphasis_boundary(ch: Option<char>) -> bool {
     }
 }
 
-fn convert_inline_emphasis(seg: &str) -> String {
-    let chars: Vec<char> = seg.chars().collect();
+fn convert_inline_emphasis(chars: &[char], protected: &[bool], capacity_hint: usize) -> String {
     let n = chars.len();
-    let mut out = String::with_capacity(seg.len() + 8);
+    let mut out = String::with_capacity(capacity_hint + 16);
     let mut i = 0usize;
     while i < n {
         let c = chars[i];
-        if (c == '*' || c == '~')
+        if !protected[i]
+            && (c == '*' || c == '~')
             && (i == 0 || chars[i - 1] != c)
             && (i + 1 < n && chars[i + 1] != c && !chars[i + 1].is_whitespace())
             && is_emphasis_boundary(i.checked_sub(1).and_then(|p| chars.get(p).copied()))
         {
-            // Look for matching single closing delimiter on the same line.
+            // Look for matching single unprotected closing delimiter on the same line.
             let mut j = i + 1;
             let mut matched = None;
             while j < n {
                 if chars[j] == '\n' {
                     break;
                 }
-                if chars[j] == c {
+                if !protected[j] && chars[j] == c {
                     let prev_ok = !chars[j - 1].is_whitespace();
                     let next_is_same = j + 1 < n && chars[j + 1] == c;
                     let after_ok = is_emphasis_boundary(chars.get(j + 1).copied());
@@ -1488,6 +1544,57 @@ mod tests {
                 messages: converted,
             })
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn emphasis_conversion_preserves_link_url_destinations_verbatim() {
+        let empty = HashMap::new();
+        // Labeled link with paired `*` in URL destination: URL stays verbatim.
+        assert_eq!(
+            convert_mrkdwn(
+                "<https://example.org/search?q=*error*|search logs>",
+                &empty,
+                &empty,
+            ),
+            "[search logs](https://example.org/search?q=*error*)"
+        );
+        // Labeled link with emphasis in label AND paired `*`/`~` in URL destination.
+        assert_eq!(
+            convert_mrkdwn(
+                "<https://example.org/search?q=*error*&tag=~old~|search *logs* and ~old~>",
+                &empty,
+                &empty,
+            ),
+            "[search **logs** and ~~old~~](https://example.org/search?q=*error*&tag=~old~)"
+        );
+        // Bare Slack links with paired `*` or `~` stay verbatim.
+        assert_eq!(
+            convert_mrkdwn(
+                "See <https://example.org/a~b~c> and <https://example.org/*foo*> for *details*",
+                &empty,
+                &empty,
+            ),
+            "See https://example.org/a~b~c and https://example.org/*foo* for **details**"
+        );
+        // Emphasis wrapping a link whose destination contains `*` still styles the outer text
+        // while keeping the URL verbatim.
+        assert_eq!(
+            convert_mrkdwn(
+                "*see <https://example.org/search?q=*error*|the docs>*",
+                &empty,
+                &empty,
+            ),
+            "**see [the docs](https://example.org/search?q=*error*)**"
+        );
+        // Plain prose URL outside `<...>` also stays verbatim.
+        assert_eq!(
+            convert_mrkdwn(
+                "Plain https://example.org/q=*err* and ~gone~",
+                &empty,
+                &empty,
+            ),
+            "Plain https://example.org/q=*err* and ~~gone~~"
         );
     }
 }
