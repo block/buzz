@@ -78,8 +78,12 @@ pub struct ActiveLease<'a> {
     pub endpoint_grant: &'a str,
     /// Highest delivery class this lease permits.
     pub max_class: &'a str,
-    /// Validated subscription array stored for matching.
+    /// Validated subscription array stored for matching, without the
+    /// `groups` opt-in (a relay that predates it refuses unknown keys there).
     pub subscriptions: &'a Value,
+    /// Whether the lease opted into group mentions (`buzz-push-groups`),
+    /// stored as `groups_generation`.
+    pub groups: bool,
 }
 
 /// Result of applying a lease replacement.
@@ -138,6 +142,9 @@ pub struct ClaimedWake {
     pub lease_generation: i64,
     /// Opaque endpoint capability for the stateless gateway.
     pub endpoint_grant: String,
+    /// Whether the lease generation the wake was queued for opted into group
+    /// mentions (`buzz-push-groups`), read from that exact lease row.
+    pub lease_groups: bool,
     /// Wake class sent to the gateway.
     pub class: String,
     /// Delivery deadline, in Unix seconds.
@@ -168,6 +175,8 @@ pub struct MatchLease {
     pub generation: i64,
     /// Validated restricted subscription array.
     pub subscriptions: Value,
+    /// Whether this generation of the lease opted into group mentions.
+    pub groups: bool,
     /// Lease expiry as a Unix timestamp.
     pub expires_at: i64,
 }
@@ -373,31 +382,34 @@ pub async fn accept_lease_event(
     )
     .await?;
 
-    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = active
-        .map_or((false, None, None, None, None), |active| {
+    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = active
+        .map_or((false, None, None, None, None, false), |active| {
             (
                 true,
                 Some(active.endpoint_hash),
                 Some(active.endpoint_grant),
                 Some(active.max_class),
                 Some(active.subscriptions),
+                active.groups,
             )
         });
     if let Err(error) = sqlx::query(
         r#"INSERT INTO push_leases (community_id,author,installation_id,source_event_id,
             source_created_at,generation,active,endpoint_hash,endpoint_grant,max_class,
-            subscriptions,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            subscriptions,expires_at,groups_generation)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $13 THEN $6 END)
         ON CONFLICT (community_id,author,installation_id) DO UPDATE SET
             source_event_id=EXCLUDED.source_event_id, source_created_at=EXCLUDED.source_created_at,
             generation=EXCLUDED.generation, active=EXCLUDED.active, endpoint_enabled=true,
             endpoint_hash=EXCLUDED.endpoint_hash,
             endpoint_grant=EXCLUDED.endpoint_grant, max_class=EXCLUDED.max_class,
-            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at, updated_at=now()"#,
+            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at,
+            groups_generation=EXCLUDED.groups_generation, updated_at=now()"#,
     )
     .bind(community.as_uuid()).bind(author).bind(installation_id)
     .bind(version.source_event_id).bind(version.source_created_at).bind(version.generation)
     .bind(is_active).bind(endpoint_hash).bind(endpoint_grant)
-    .bind(max_class).bind(subscriptions).bind(version.expires_at)
+    .bind(max_class).bind(subscriptions).bind(version.expires_at).bind(groups)
     .execute(tx.conn()).await
     {
         if let Some(outcome) = constraint_acceptance_outcome(&error) {
@@ -471,15 +483,17 @@ async fn replace_lease(
     version: LeaseVersion<'_>,
     active: Option<ActiveLease<'_>>,
 ) -> Result<ReplaceLeaseOutcome> {
-    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = match active {
+    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = match active
+    {
         Some(active) => (
             true,
             Some(active.endpoint_hash),
             Some(active.endpoint_grant),
             Some(active.max_class),
             Some(active.subscriptions),
+            active.groups,
         ),
-        None => (false, None, None, None, None),
+        None => (false, None, None, None, None, false),
     };
 
     // T1b: an activating replacement can flip the community from "no eligible
@@ -504,8 +518,8 @@ async fn replace_lease(
         INSERT INTO push_leases (
             community_id, author, installation_id, source_event_id,
             source_created_at, generation, active, endpoint_hash,
-            endpoint_grant, max_class, subscriptions, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            endpoint_grant, max_class, subscriptions, expires_at, groups_generation
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN $13 THEN $6 END)
         ON CONFLICT (community_id, author, installation_id) DO UPDATE SET
             source_event_id = EXCLUDED.source_event_id,
             source_created_at = EXCLUDED.source_created_at,
@@ -517,6 +531,7 @@ async fn replace_lease(
             max_class = EXCLUDED.max_class,
             subscriptions = EXCLUDED.subscriptions,
             expires_at = EXCLUDED.expires_at,
+            groups_generation = EXCLUDED.groups_generation,
             updated_at = now()
         WHERE (
                 EXCLUDED.source_created_at > push_leases.source_created_at
@@ -541,6 +556,7 @@ async fn replace_lease(
     .bind(max_class)
     .bind(subscriptions)
     .bind(version.expires_at)
+    .bind(groups)
     .fetch_optional(tx.conn())
     .await?;
 
@@ -1039,7 +1055,8 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
     let rows = sqlx::query(
-        "SELECT author, installation_id, generation, subscriptions, expires_at \
+        "SELECT author, installation_id, generation, subscriptions, expires_at, \
+         groups_generation IS NOT DISTINCT FROM generation AS groups \
          FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
          AND expires_at > EXTRACT(EPOCH FROM now())::bigint",
     )
@@ -1054,6 +1071,7 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
                 generation: row.try_get("generation")?,
                 subscriptions: row.try_get("subscriptions")?,
                 expires_at: row.try_get("expires_at")?,
+                groups: row.try_get("groups")?,
             })
         })
         .collect()
@@ -1125,6 +1143,42 @@ pub async fn retry_match_batch(
     Ok(affected)
 }
 
+/// Release claimed jobs for another try without spending the attempt their
+/// claim took: for work that waited on capacity rather than failed. Each
+/// job's attempts go back to what they were before this claim.
+pub async fn requeue_match_batch(
+    pool: &PgPool,
+    community: CommunityId,
+    claim_id: Uuid,
+    event_ids: &[Vec<u8>],
+    next: DateTime<Utc>,
+) -> Result<u64> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    let affected = sqlx::query(
+        "UPDATE push_match_queue \
+         SET state='pending', claim_id=NULL, lease_until=NULL, next_attempt_at=$4, \
+             attempts=GREATEST(attempts - 1, 0) \
+         WHERE community_id=$1 AND claim_id=$2 AND state='matching' AND event_id = ANY($3)",
+    )
+    .bind(community.as_uuid())
+    .bind(claim_id)
+    .bind(event_ids)
+    .bind(next)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(affected)
+}
+
 /// Claim due jobs for one community, recovering expired worker leases.
 ///
 /// Claiming performs an early lease check, but callers MUST invoke
@@ -1181,7 +1235,8 @@ pub async fn claim_due_wakes(
           AND l.endpoint_hash = o.endpoint_hash
         RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
-                  l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
+                  l.endpoint_grant, l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
+                  o.class, o.expires_at, o.created_at AS queued_at,
                   o.attempts
         "#,
     )
@@ -1214,7 +1269,8 @@ pub async fn revalidate_wake_for_send(
         r#"
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
-               l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
+               l.endpoint_grant, l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
+                  o.class, o.expires_at, o.created_at AS queued_at,
                o.attempts
         FROM push_wake_outbox o
         JOIN push_leases l
@@ -1454,6 +1510,7 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         installation_id: row.try_get("installation_id")?,
         lease_generation: row.try_get("lease_generation")?,
         endpoint_grant: row.try_get("endpoint_grant")?,
+        lease_groups: row.try_get("lease_groups")?,
         class: row.try_get("class")?,
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
@@ -1519,6 +1576,22 @@ impl Db {
     ) -> Result<u64> {
         let community = scope.whole_community_key()?;
         crate::push::retry_match_batch(&self.pool, community, claim_id, event_ids, next).await
+    }
+
+    /// Release claimed matcher jobs without spending their attempt. See
+    /// [`crate::push::requeue_match_batch`].
+    ///
+    /// Scope: [`Scope::Community`].
+    #[datastore_span(name = "requeue_push_match_batch", system = "postgresql")]
+    pub async fn requeue_push_match_batch(
+        &self,
+        scope: Scope,
+        claim_id: uuid::Uuid,
+        event_ids: &[Vec<u8>],
+        next: DateTime<Utc>,
+    ) -> Result<u64> {
+        let community = scope.whole_community_key()?;
+        crate::push::requeue_match_batch(&self.pool, community, claim_id, event_ids, next).await
     }
 
     /// Delete exhausted matcher jobs (periodic sweep, off the claim path).
@@ -1918,6 +1991,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    groups: false,
                 },
             )
             .await
@@ -1948,6 +2022,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    groups: false,
                 }),
             ),
             (&inactive, 2, None),
@@ -2023,6 +2098,7 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "not-a-class",
                 subscriptions: &subscriptions,
+                groups: false,
             }),
             16,
         )
@@ -2076,6 +2152,7 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    groups: false,
                 }),
                 16,
             )
@@ -2101,6 +2178,7 @@ mod postgres_tests {
                 endpoint_grant: "replacement-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                groups: false,
             }),
             16,
         )
@@ -2149,6 +2227,7 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                groups: false,
             },
         )
         .await
@@ -2210,6 +2289,7 @@ mod postgres_tests {
                     endpoint_grant: "grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    groups: false,
                 },
             )
             .await
@@ -3020,8 +3100,9 @@ mod postgres_tests {
 
     /// T2b batch contract: one claim returns jobs from exactly ONE community
     /// (so downstream lease/membership loads are single statements), the
-    /// set-wise complete and retry honor the claim fence, and a retried job
-    /// becomes claimable again.
+    /// set-wise complete, retry and requeue honor the claim fence, a retried
+    /// job becomes claimable again, and a requeued one keeps its attempts.
+    /// Mutation: let requeue count the attempt → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn batch_claim_is_single_community_and_setwise_ops_honor_the_fence() {
@@ -3138,15 +3219,44 @@ mod postgres_tests {
         assert_eq!(third.community, community_a);
         assert_eq!(third.jobs.len(), 1);
         assert_eq!(third.jobs[0].attempt, 2);
+
+        // A requeue honors the fence and refunds the attempt its claim took:
+        // claimed again, the job is still on its second attempt.
+        let third_id = vec![third.jobs[0].event.event.id.as_bytes().to_vec()];
         assert_eq!(
-            complete_match_batch(
+            requeue_match_batch(
+                &pool,
+                third.community,
+                Uuid::new_v4(),
+                &third_id,
+                Utc::now()
+            )
+            .await
+            .expect("stale requeue"),
+            0
+        );
+        assert_eq!(
+            requeue_match_batch(
                 &pool,
                 third.community,
                 third.claim_id,
-                &[third.jobs[0].event.event.id.as_bytes().to_vec()]
+                &third_id,
+                Utc::now()
             )
             .await
-            .expect("complete retried job"),
+            .expect("requeue"),
+            1
+        );
+        let fourth = claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
+            .await
+            .expect("claim requeued job")
+            .expect("requeued job present");
+        assert_eq!(fourth.jobs.len(), 1);
+        assert_eq!(fourth.jobs[0].attempt, 2, "a requeue spends no attempt");
+        assert_eq!(
+            complete_match_batch(&pool, fourth.community, fourth.claim_id, &third_id)
+                .await
+                .expect("complete requeued job"),
             1
         );
     }
@@ -3202,6 +3312,7 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions: &serde_json::json!([]),
+                        groups: false,
                     },
                 )
                 .await

@@ -59,3 +59,77 @@ losing community membership or their allowlist entry when the relay requires
 one. Private channels, unlisted channels, DMs and system channels still require
 membership. Anyone in the community can already read a listed channel with
 `REQ`, so the exception wakes no one for content they cannot read.
+
+### Group mentions (`buzz-push-groups`)
+
+Group fan-out is a versioned behavior a lease opts into. While the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch and push are both on, the relay advertises
+`buzz-push-groups` in NIP-11 and accepts `"groups": true` on lease
+subscriptions. The opt-in is the whole lease's: every subscription of a lease
+sets it or none does, since a queued wake records its lease, not the
+subscription that matched. Each `groups` subscription must also set
+`suppress.p_tags_max` to at most 20. A relay that does not advertise
+`buzz-push-groups` refuses `groups`; clients send it only where advertised.
+
+The relay does not store the opt-in in the lease's subscriptions: it records
+the lease generation that opted in (`push_leases.groups_generation`) and
+counts the opt-in only while that equals the lease's current generation.
+Stored subscriptions stay in the shape every relay version parses, so a
+rollback or an older pod keeps matching the lease's ordinary alerts. An older
+relay that rewrites the lease bumps its generation without the opt-in, so the
+lease falls back to literal matching until the client opts in again.
+
+A lease without `groups` keeps today's matching exactly: literal `p` tags for
+`#p` and ignore filters, for the non-member exception, and for the
+`p_tags_max` count. A `g` tag never wakes it or counts against it, so installed
+clients, which show a mention only when it names them in `p`, see no change.
+
+For a lease with `groups`, a message (kind:9, 40002) or forum post or comment
+(kind:45001, 45003), the kinds push admits, that tags a mentionable group with
+`g` counts every member of the group whose current membership began before
+the relay received the message, except its author, as `p`-tagged (NOSTR.md,
+Mentionable groups). Those members match `#p` and ignore filters, count toward `p_tags_max` beside the event's own `p` tags (each member
+the group adds once), and are woken in a listed channel they are not in
+exactly as a `p`-tagged non-member is. Everything else still reads the event as
+sent: a lease still needs to be eligible and to pass the event's own read
+gates, and leases cannot select by `#g`.
+
+Matching reads at most 22 members of each mentioned group, with the group's
+eligibility (mentionable, unarchived, undeleted) in the same statement, and
+only when some lease opted in. Only members who were in the group when the
+relay received the message count, and that applies before the 22 are taken, so
+people who joined later never use up a place. Leaving and rejoining moves a
+member's start to the rejoin. Because a `groups` subscription's
+`p_tags_max` is at most 20, a group that fills those 22 exceeds it even
+without the author, so a large group costs no more to match than a small one.
+The read reads only active non-writer members, from an index that holds just
+them, so a group's former members cost nothing. Group reads have their own
+small share of the writer pool (two at a time per relay) and a 2 s deadline
+covering the wait for a turn, getting a connection and the statement. The
+statement runs under a matching `statement_timeout`, and a read cut off by the
+deadline closes its connection, so a slow group read never holds a connection
+ordinary wakes need. If the capacity stays full for the whole deadline, the
+deferred group work goes back to the queue without spending an attempt (while
+the event can still wake anyone), so a burst only delays group wakes and never
+pushes a job to the literal fallback below. Each such requeue waits an eighth
+of the event's age, between 2 s and 60 s with ±20% jitter (so about once a
+minute at most once the cap is reached), and sustained saturation brings jobs
+back less often instead of adding load. If the read fails or times out, every
+lease that did not opt in
+is matched and woken at once, a direct `p` included, and only the opted-in
+leases a group could wake (the author is in the channel, or the channel is
+listed) wait for the job's retry; an opted-in outsider in a DM or private
+channel holds nothing back. On the job's last attempt the opted-in leases are
+matched on literal `p` tags instead, so a direct mention is never lost to the
+group read. Members are read when the event is matched, usually within seconds
+of it being stored, but a retry can run later. Someone who joined or rejoined
+the group after the relay received the message is not woken, however late the
+match runs.
+
+Delivery reads no group, just as it reads no roster for `p`. A wake for
+someone not in the channel is delivered while the channel is still listed and
+the stored event mentions them: by `p`, or, for a lease that opted into
+groups, by a `g` tag push reads. So someone removed from the group in the
+seconds before delivery can still get the push, for a listed channel they can
+read either way, and a channel member's queued wake is delivered even if they
+leave the group first.

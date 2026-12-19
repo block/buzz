@@ -12,9 +12,12 @@ CREATE TABLE channel_members (
     removed_by  BYTEA,
     hidden_at   TIMESTAMPTZ,
     sync_modified_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    member_since TIMESTAMPTZ,
     PRIMARY KEY (community_id, channel_id, pubkey)
 );
 
 CREATE INDEX idx_channel_members_pubkey ON channel_members (community_id, pubkey)
     WHERE removed_at IS NULL;
+CREATE INDEX idx_channel_members_active ON channel_members (community_id, channel_id, pubkey)
+    WHERE removed_at IS NULL AND role <> 'writer';
 CREATE INDEX channel_members_sync ON channel_members (community_id, pubkey, sync_modified_at, channel_id);
