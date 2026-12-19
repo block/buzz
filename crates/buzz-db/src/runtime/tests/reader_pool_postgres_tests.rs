@@ -1717,7 +1717,7 @@ async fn dirty_reader_session_is_caught_and_evicted_by_release_check() {
         read_min_connections: Some(1),
         ..DbConfig::default()
     };
-    let read_pool = Db::connect_read_pool(&config, scratch.url(), 2).expect("reader pool");
+    let read_pool = Db::connect_read_pool(&config, scratch.url(), 1).expect("reader pool");
 
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
