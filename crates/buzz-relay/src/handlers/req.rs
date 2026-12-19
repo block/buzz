@@ -154,10 +154,14 @@ pub async fn handle_admitted_req(
     // reader's groups: `filters` is then the `p` side only, and `group_side`
     // the group side (see `crate::reader_groups`).
     let mut group_side = None;
+    // Whether this is the pair read (`buzz:mentions-groups` accepted), as
+    // opposed to the marker alone, which reads as it always has.
+    let mut by_groups = false;
     let (filters, addressed) =
         if crate::addressed::any_marker(&filters, state.config.mentionable_groups) {
             let wants_groups =
                 crate::addressed::wants_reader_groups(&filters, state.config.mentionable_groups);
+            by_groups = wants_groups;
             let refusal = if state.config.live_mentions_enabled {
                 crate::addressed::parse_req(
                     &filters,
@@ -742,6 +746,11 @@ pub async fn handle_admitted_req(
                 conn.tenant.community(),
                 &state.relay_keypair.public_key(),
             );
+            // Only the pair read: the marker alone keeps its generic tags to
+            // the post-filter, as on a relay without group mentions.
+            if by_groups {
+                push_remaining_tag_values(&mut params, filter);
+            }
             params.git_reader = git_metadata_reader(
                 params.kinds.as_deref(),
                 &pubkey,
@@ -1822,6 +1831,46 @@ fn filter_to_query_params(
         d_tag_values,
         tag_values,
         ..EventQuery::for_community(community)
+    }
+}
+
+/// Push every tag constraint of `filter` that `filter_to_query_params` leaves
+/// to the NIP-01 post-filter into `query`'s SQL, so it applies before `LIMIT`.
+/// A mentions read (the `buzz:mentions` filter and its group side) merges
+/// branch pages and cuts them at the limit, so a constraint evaluated only
+/// afterwards, such as an extra `#t` value, would leave a page short while
+/// older matches exist, and a client would stop paging.
+///
+/// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
+/// value in the set), through the same GIN-prefiltered containment as
+/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e`, `#a` and a
+/// single `#p`, which `filter_to_query_params` already matches; a `#d` it
+/// already pushed; and a multi-value `#p`, which the post-filter reads
+/// without a workflow's owner attribution, so a plain tag match would not be
+/// the same predicate.
+pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter) {
+    for (key, values) in &filter.generic_tags {
+        let name = key.to_string();
+        let pushed = match key.as_char() {
+            'h' | 'e' | 'a' => true,
+            'p' if key.is_lowercase() => true,
+            'd' if key.is_lowercase() => {
+                query.d_tag.is_some() || query.d_tags.is_some() || query.d_tag_values.is_some()
+            }
+            _ => false,
+        };
+        if pushed
+            || values.is_empty()
+            || query
+                .tag_values
+                .iter()
+                .any(|(existing, _)| *existing == name)
+        {
+            continue;
+        }
+        query
+            .tag_values
+            .push((name, values.iter().map(|value| value.to_string()).collect()));
     }
 }
 
