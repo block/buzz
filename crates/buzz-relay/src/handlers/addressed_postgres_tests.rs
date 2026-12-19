@@ -221,6 +221,13 @@ fn ids(frames: &[Frame]) -> Vec<String> {
         .collect()
 }
 
+/// The topics a marker-alone mentions subscription retains: the addressed
+/// topic and the global one.
+fn mention_topics() -> crate::subscription::SubscriptionScope {
+    crate::subscription::SubscriptionScope::default()
+        .with_addressed(crate::subscription::AddressedAccess::new(None))
+}
+
 fn mentions(recipient: &Keys) -> Value {
     json!({"kinds": [9], "#p": [recipient.public_key().to_hex()], "#t": [crate::addressed::MARKER]})
 }
@@ -1183,7 +1190,9 @@ async fn readiness_is_confirmed_only_on_the_epoch_the_claim_was_read_on() {
 
     let link = *f.state.pubsub.link_state().borrow();
     assert!(link.up);
-    let confirm = |at_claim| super::req::confirm_addressed_live(at_claim, &reader.conn, &f.state);
+    let retained = mention_topics();
+    let confirm =
+        |at_claim| super::req::confirm_addressed_live(at_claim, &retained, &reader.conn, &f.state);
     assert!(confirm(link).await, "the current epoch is confirmed");
     assert!(
         !confirm(buzz_pubsub::LinkState {
@@ -1217,7 +1226,7 @@ async fn a_confirmation_after_the_last_release_is_not_live() {
     reader.req(&f, "m", vec![mentions(&bob)]).await;
     let link = *f.state.pubsub.link_state().borrow();
     assert!(
-        super::req::confirm_addressed_live(link, &reader.conn, &f.state).await,
+        super::req::confirm_addressed_live(link, &mention_topics(), &reader.conn, &f.state).await,
         "control: confirmed while the REQ holds its topics"
     );
 
@@ -1230,7 +1239,7 @@ async fn a_confirmation_after_the_last_release_is_not_live() {
         0
     );
     assert!(
-        !super::req::confirm_addressed_live(link, &reader.conn, &f.state).await,
+        !super::req::confirm_addressed_live(link, &mention_topics(), &reader.conn, &f.state).await,
         "a confirmation after the last release is not live"
     );
 }
@@ -2109,33 +2118,44 @@ async fn strong_statements<F, T>(read: F) -> (T, u64)
 where
     F: std::future::Future<Output = T>,
 {
+    let (out, counts) = route_decisions(read).await;
+    let served = counts
+        .get(&("writer".to_owned(), "strong".to_owned()))
+        .copied();
+    (out, served.unwrap_or(0))
+}
+
+/// The `bridge_query` route decisions recorded while `read` runs, counted by
+/// `(decision, reason)`.
+async fn route_decisions<F, T>(read: F) -> (T, std::collections::BTreeMap<(String, String), u64>)
+where
+    F: std::future::Future<Output = T>,
+{
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let out = {
         let _guard = metrics::set_default_local_recorder(&recorder);
         read.await
     };
-    let strong = snapshotter
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .filter_map(|(key, _, _, value)| {
-            let labels = key
-                .key()
-                .labels()
-                .map(|label| (label.key(), label.value()))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let counted = key.key().name() == "buzz_db_route_decision"
-                && labels.get("path") == Some(&"bridge_query")
-                && labels.get("decision") == Some(&"writer")
-                && labels.get("reason") == Some(&"strong");
-            match value {
-                metrics_util::debugging::DebugValue::Counter(n) if counted => Some(n),
-                _ => None,
-            }
-        })
-        .sum();
-    (out, strong)
+    let mut counts = std::collections::BTreeMap::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        let labels = key
+            .key()
+            .labels()
+            .map(|label| (label.key().to_owned(), label.value().to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if key.key().name() != "buzz_db_route_decision"
+            || labels.get("path").map(String::as_str) != Some("bridge_query")
+        {
+            continue;
+        }
+        if let metrics_util::debugging::DebugValue::Counter(n) = value {
+            let decision = labels.get("decision").cloned().unwrap_or_default();
+            let reason = labels.get("reason").cloned().unwrap_or_default();
+            *counts.entry((decision, reason)).or_default() += n;
+        }
+    }
+    (out, counts)
 }
 
 /// `POST /query` for the pair, as `who`, with the `consistency` of the filter.
@@ -2285,4 +2305,282 @@ async fn an_unknown_consistency_on_the_pair_is_a_bad_request() {
             "{bad}: {body}"
         );
     }
+}
+
+/// A reader that asks for forum posts only has no `p` side, so its
+/// subscription holds the addressed topic alone. With nothing else on the pod
+/// holding the global topic, Redis reports that topic unconfirmed, so readiness
+/// must be judged on the topics the subscription retained: the reader gets
+/// through to EOSE and its first live mention, rather than a CLOSED on a
+/// healthy relay.
+/// Mutation: confirm the global topic whatever the subscription retained →
+/// CLOSED `live mention delivery unavailable` instead of EOSE → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_lone_forum_reader_is_confirmed_on_the_topics_it_holds() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let forum = open_channel(&f, &alice, &[&["channel_type", "forum"]]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let (h, g) = (forum.to_string(), team.to_string());
+    let post = |text: &'static str| {
+        let (f, alice, h, g) = (&f, &alice, h.clone(), g.clone());
+        async move { publish(f, alice, 45001, text, &[&["h", &h], &["g", &g]]).await }
+    };
+
+    let mut filter = groups_mentions(&bob);
+    filter["kinds"] = json!([45001]);
+    let mut reader = Reader::connect(&f, &bob, None);
+    assert_eq!(
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Global)
+            .await,
+        0,
+        "nothing holds the global topic"
+    );
+    let frames = reader.req(&f, "forum", vec![filter]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert!(ids(&frames).is_empty(), "{frames:?}");
+    assert_eq!(
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Global)
+            .await,
+        0,
+        "the subscription never took the global topic"
+    );
+
+    let live = post("live").await;
+    assert_eq!(reader.next_event().await, ("forum".to_owned(), live));
+}
+
+/// The index that a `p` join reads lowercases the signed value, so a newer
+/// event whose only `p` is the reader's key in capitals joins, fills a page of
+/// one on the direct branch, and the final match (which compares the tag as
+/// signed) then discards it. The branch must apply the same literal `p` match
+/// before its `LIMIT`, so the older group mention is not hidden, on the REQ
+/// and on `/query`. The marker alone is main's read and is left as it is.
+/// Mutation: drop the literal `p` match from the pair's direct branch → the
+/// capitalised mention takes the slot and the page is empty → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_capitalised_p_does_not_hide_an_older_group_mention() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let wanted = group_mention(&f, &alice, channel, &[team]).await;
+    // The capitalised mention must sort newer.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    publish(
+        &f,
+        &alice,
+        9,
+        "newer, capitalised",
+        &[
+            &["h", &channel.to_string()],
+            &["p", &bob.public_key().to_hex().to_ascii_uppercase()],
+        ],
+    )
+    .await;
+
+    let mut filter = groups_mentions(&bob);
+    filter["limit"] = json!(1);
+    let mut reader = Reader::connect(&f, &bob, None);
+    let frames = reader.req(&f, "s", vec![filter.clone()]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert_eq!(
+        id_set(ids(&frames)),
+        id_set(vec![wanted.clone()]),
+        "{frames:?}"
+    );
+
+    let body = serde_json::to_vec(&[filter]).expect("body");
+    let Json(page) =
+        crate::api::bridge::query_as_member_for_test(&f.state, &f.tenant, &body, bob.public_key())
+            .await
+            .expect("query");
+    let listed: Vec<String> = page
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(id_set(listed), id_set(vec![wanted]));
+
+    // The marker alone keeps main's page: the capitalised mention takes the
+    // only slot and is dropped afterwards.
+    let mut plain = mentions(&bob);
+    plain["limit"] = json!(1);
+    let mut alone = Reader::connect(&f, &bob, None);
+    let frames = alone.req(&f, "p", vec![plain]).await;
+    assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    assert!(ids(&frames).is_empty(), "{frames:?}");
+}
+
+/// `POST /query` through the real router, as dev mode (no required token)
+/// serves it: `X-Pubkey` or a NIP-98 event without a payload tag would read
+/// the groups of whoever the caller names, so the pair needs a payload-bound
+/// NIP-98 proof, as the compact membership read does. Other reads keep dev
+/// mode, and with group mentions off the pair is an ordinary filter.
+/// Mutation: leave the pair out of the proof-bound check in `query_events` →
+/// the `X-Pubkey` read is served as bob → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_pair_needs_a_payload_bound_proof_in_dev_mode() {
+    use axum::body::{to_bytes, Body};
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    use tower::ServiceExt as _;
+
+    async fn post(
+        f: &Fixture,
+        body: &Value,
+        header: Option<(&'static str, String)>,
+    ) -> (StatusCode, Value) {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/query")
+            .header("host", &f.host);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let response = crate::router::build_router(Arc::clone(&f.state))
+            .oneshot(
+                request
+                    .body(Body::from(serde_json::to_vec(body).expect("body")))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 3 * 1024 * 1024)
+            .await
+            .expect("bytes");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    let nip98 = |f: &Fixture, who: &Keys, body: &Value, payload: bool| {
+        let mut tags = vec![
+            nostr::Tag::parse(["u", &format!("https://{}/query", f.host)]).unwrap(),
+            nostr::Tag::parse(["method", "POST"]).unwrap(),
+            nostr::Tag::parse(["nonce", &Uuid::new_v4().to_string()]).unwrap(),
+        ];
+        if payload {
+            tags.push(
+                nostr::Tag::parse([
+                    "payload",
+                    &hex::encode(Sha256::digest(serde_json::to_vec(body).unwrap())),
+                ])
+                .unwrap(),
+            );
+        }
+        let event = nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
+            .tags(tags)
+            .sign_with_keys(who)
+            .expect("sign");
+        format!(
+            "Nostr {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&event).expect("event"))
+        )
+    };
+
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let wanted = group_mention(&f, &alice, channel, &[team]).await;
+    let pair = json!([groups_mentions(&bob)]);
+
+    let (status, body) = post(&f, &pair, Some(("x-pubkey", bob.public_key().to_hex()))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "X-Pubkey: {body}");
+    let unbound = nip98(&f, &bob, &pair, false);
+    let (status, body) = post(&f, &pair, Some(("authorization", unbound))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no payload tag: {body}");
+    let bound = nip98(&f, &bob, &pair, true);
+    let (status, body) = post(&f, &pair, Some(("authorization", bound))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Vec<String> = body
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(listed, [wanted]);
+
+    // Dev mode is unchanged for every other read.
+    let plain = json!([{"kinds": [9], "limit": 1}]);
+    let (status, body) = post(&f, &plain, Some(("x-pubkey", bob.public_key().to_hex()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // With group mentions off the pair is an ordinary filter, as on main.
+    let off = relay_with_groups(false).await;
+    let (status, body) = post(&off, &pair, Some(("x-pubkey", bob.public_key().to_hex()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A strong pair read whose first group statement is shed stops there: the
+/// `p` side needs no permit here (a forum-only read has no kind for it), so
+/// the group chunks are the statements that meet the full cap, and the read
+/// fails on the first instead of waiting out a permit for each of the rest.
+/// Mutation: collect every chunk before returning the error (as
+/// `read_branches_at` did) → three shed statements, not one → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_pair_read_stops_at_the_first_shed_group_chunk() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    // 70 groups: three chunks of at most 32.
+    for _ in 0..70 {
+        new_group(&f, &alice, &[&bob]).await;
+    }
+    let mut filter = groups_mentions(&bob);
+    filter["kinds"] = json!([45001]);
+    filter["consistency"] = json!("strong");
+    let body = serde_json::to_vec(&[filter]).expect("body");
+
+    let gate = f.state.db.strong_read_gate().clone();
+    let mut held = Vec::new();
+    while let Some(permit) = gate.admit(Duration::ZERO).await {
+        held.push(permit);
+    }
+    assert!(!held.is_empty(), "the gate had permits to take");
+
+    let (result, counts) = route_decisions(crate::api::bridge::query_as_member_for_test(
+        &f.state,
+        &f.tenant,
+        &body,
+        bob.public_key(),
+    ))
+    .await;
+    let count = |decision: &str, reason: &str| {
+        counts
+            .get(&(decision.to_owned(), reason.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let (status, Json(error)) = result.expect_err("a full cap sheds the strong read");
+    assert_eq!(
+        (status, error["error"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(crate::api::DATABASE_UNAVAILABLE)
+        ),
+        "{error}"
+    );
+    assert_eq!(count("writer", "strong"), 0, "no statement ran");
+    assert_eq!(
+        count("rejected", "strong_read_cap"),
+        1,
+        "the read stopped at the first shed chunk"
+    );
+    drop(held);
 }

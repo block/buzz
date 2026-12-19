@@ -188,7 +188,8 @@ impl GroupSide {
 }
 
 /// Reads every query of the group side, [`STATEMENT_CONCURRENCY`] at a time,
-/// and returns each statement's rows; the first failure fails the read.
+/// and returns each statement's rows; the first failure fails the read and
+/// starts no further statement.
 pub async fn read_branches<F, Fut>(
     queries: Vec<buzz_db::EventQuery>,
     read: F,
@@ -210,13 +211,15 @@ where
     F: Fn(buzz_db::EventQuery) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<StoredEvent>, buzz_db::DbError>>,
 {
-    use futures_util::StreamExt as _;
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+    // The first failure ends the read: statements still waiting are never
+    // started (at concurrency 1 that is every later one, so a strong read shed
+    // on its first chunk does not wait out a permit for each of the rest), and
+    // those in flight are dropped.
     futures_util::stream::iter(queries.into_iter().map(read))
         .buffer_unordered(concurrency.max(1))
-        .collect::<Vec<_>>()
+        .try_collect()
         .await
-        .into_iter()
-        .collect()
 }
 
 /// One page from the branches of a groups read: the events of every branch,
@@ -583,5 +586,32 @@ mod tests {
             assert_eq!(rows.len(), 8);
             assert_eq!(peak.load(Ordering::SeqCst), peak_expected, "{concurrency}");
         }
+    }
+
+    /// The first failed statement ends a read: no statement starts after it at
+    /// concurrency 1, so a shed strong read pays for one permit wait, not one
+    /// per remaining chunk.
+    /// Mutation: collect every statement before returning the error → all 8
+    /// statements run → RED.
+    #[tokio::test]
+    async fn read_branches_at_starts_no_statement_after_the_first_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started = AtomicUsize::new(0);
+        let queries =
+            vec![
+                buzz_db::EventQuery::for_community(buzz_core::CommunityId::from_uuid(Uuid::nil()));
+                8
+            ];
+        let result = read_branches_at(queries, 1, |_| async {
+            // The second statement is the one that fails.
+            if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                Err(buzz_db::DbError::MediaAuthorizationCapacity)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(started.load(Ordering::SeqCst), 2);
     }
 }

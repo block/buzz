@@ -679,10 +679,14 @@ pub async fn handle_admitted_req(
             ),
         ));
     }
+    // The topics this subscription retains, which are the ones it confirms: a
+    // forum-only pair read has no `p` side, so it holds the addressed topic
+    // alone and must not wait on one it never retained.
+    let retained = SubscriptionScope::union(live_filters.iter().map(|(_, scope)| scope));
     let Some(owner) = claim_admitted_live(&sub_id, owner, live_filters, &conn, &state).await else {
         return;
     };
-    if addressed && !confirm_addressed_live(link_at_claim, &conn, &state).await {
+    if addressed && !confirm_addressed_live(link_at_claim, &retained, &conn, &state).await {
         // Live delivery cannot be promised, so no history replay: the client
         // would otherwise take a replay that has a gap behind it as complete.
         super::close::close_if_owner(
@@ -1843,17 +1847,28 @@ fn filter_to_query_params(
 ///
 /// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
 /// value in the set), through the same GIN-prefiltered containment as
-/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e`, `#a` and a
-/// single `#p`, which `filter_to_query_params` already matches; a `#d` it
-/// already pushed; and a multi-value `#p`, which the post-filter reads
-/// without a workflow's owner attribution, so a plain tag match would not be
-/// the same predicate.
+/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e` and `#a`,
+/// which `filter_to_query_params` already matches; a `#d` it already pushed;
+/// and a multi-value `#p`, which the post-filter reads without a workflow's
+/// owner attribution, so a plain tag match would not be the same predicate.
+///
+/// A single `#p` joins the mention index, which stores the signed value
+/// lowercased, while the post-filter compares it as signed. So it is also
+/// matched literally, minus a workflow's owner attribution
+/// ([`EventQuery::p_tag_literal`]); otherwise a newer event whose only `p` is
+/// the reader's key in capitals would join, take a page slot, and be dropped
+/// afterwards.
 pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter) {
     for (key, values) in &filter.generic_tags {
         let name = key.to_string();
         let pushed = match key.as_char() {
             'h' | 'e' | 'a' => true,
-            'p' if key.is_lowercase() => true,
+            'p' if key.is_lowercase() => {
+                if values.len() == 1 {
+                    query.p_tag_literal = values.iter().next().map(ToString::to_string);
+                }
+                true
+            }
             'd' if key.is_lowercase() => {
                 query.d_tag.is_some() || query.d_tags.is_some() || query.d_tag_values.is_some()
             }
@@ -2291,26 +2306,38 @@ pub(crate) async fn claim_admitted_live(
     Some(owner)
 }
 
-/// How long Redis may take to confirm the addressed and global topics.
+/// How long Redis may take to confirm the topics a mention subscription holds.
 const ADDRESSED_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Wait until Redis confirms the addressed topic, and the global topic
-/// that channel-less mentions arrive on, for this connection's community, on
-/// the link epoch `at_claim` was read on and never a later one. A later change
-/// of the epoch closes the subscription (see `artifact_sync::watch_link`), so
-/// a subscription that passes here is live on an unbroken link from before its
-/// history is read.
+/// Wait until Redis confirms the topics `retained` names (the addressed topic,
+/// and the global topic that channel-less mentions arrive on, when the
+/// subscription holds them) for this connection's community, on the link epoch
+/// `at_claim` was read on and never a later one. Only retained topics are
+/// confirmed: Redis reports a topic nothing on this pod retains as
+/// unconfirmed, so asking for one the subscription never took would close it
+/// on a healthy relay. A later change of the epoch closes the subscription
+/// (see `artifact_sync::watch_link`), so a subscription that passes here is
+/// live on an unbroken link from before its history is read.
 pub(super) async fn confirm_addressed_live(
     at_claim: buzz_pubsub::LinkState,
+    retained: &SubscriptionScope,
     conn: &ConnectionState,
     state: &AppState,
 ) -> bool {
     if !at_claim.up {
         return false;
     }
-    let topics = [EventTopic::Addressed, EventTopic::Global];
+    let topics: Vec<EventTopic> = [
+        (retained.is_addressed(), EventTopic::Addressed),
+        (retained.is_global(), EventTopic::Global),
+    ]
+    .into_iter()
+    .filter_map(|(held, topic)| held.then_some(topic))
+    .collect();
     let confirm_all = futures_util::future::join_all(
-        topics.map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
+        topics
+            .into_iter()
+            .map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
     );
     let Ok(confirmed) = tokio::time::timeout(ADDRESSED_CONFIRM_TIMEOUT, confirm_all).await else {
         return false;
