@@ -216,7 +216,10 @@ only at the end of the feed.
 
 `totals` is the number of unread rows of each kind over the whole set,
 whatever the filter and page. `totals.mention` is your unread mentions, and
-stops at 99. It comes with a first page of the list (no `before`) and with a
+stops at 99. The totals leave out every row, mention included, in an archived
+channel or in a DM you hid (NIP-DV). Those rows are still listed, with their
+own `unread`, so a view that shows them can still mark them; only the badge
+skips them. A hidden DM that a new message brings back counts again. It comes with a first page of the list (no `before`) and with a
 `since` read that found a change, a newly arrived mention included. It is null otherwise: keep the numbers you have.
 
 ### Staying current
@@ -234,6 +237,10 @@ change (rows changed in the 30 seconds before the marker are sent again).
   position your own post moved;
 - a new preview: a top-level message in a conversation, a reply in a thread,
   or an edit of a conversation's preview;
+- archiving a channel or hiding a DM: it returns the conversation's row and
+  fresh `totals`, whatever `kinds` asks for. Unarchiving, and unhiding a DM
+  without a new message (re-opening it), are not reported: read page one
+  after either if the totals matter.
 - joining or leaving a channel. Joining returns the conversation's row however
   old its last message is, and with it your thread rows in that
   channel. The join itself is not pushed: read `since` after

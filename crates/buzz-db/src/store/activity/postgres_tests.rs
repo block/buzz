@@ -3894,3 +3894,105 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
         ("default", Some("followed"))
     );
 }
+
+/// The totals leave out a DM I hid and an archived channel, while their rows
+/// stay listed and unread. A DM resurfaced by a new message counts again.
+/// Hiding and archiving report their conversation to `since`, which recounts.
+///
+/// Mutations: drop `counted` from the totals → RED (the hidden DM and the
+/// archived channel's channel, thread and mention unread are counted); drop
+/// the hide or archive stamps from `since` → RED (no fresh totals).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let normal = f.channel().await;
+    let archived = f.channel().await;
+    f.list().await;
+
+    async fn say(f: &Fixture, channel: Uuid, offset: u64, tags: Vec<Tag>) {
+        let event = f.event(&f.other, 9, "hello", offset, tags);
+        f.store(&event, channel, None).await;
+    }
+    say(&f, dm, 10, vec![]).await;
+    say(&f, normal, 11, vec![]).await;
+    // A reply that tags me puts its thread on my list, unread.
+    let asked = f.event(&f.other, 9, "a question", 12, vec![]);
+    f.store(&asked, archived, None).await;
+    let answer = f.event(&f.other, 9, "over to you", 13, vec![f.tag_me()]);
+    f.store(&answer, archived, Some((&asked, false))).await;
+
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!(
+        (totals.dm, totals.channel, totals.thread, totals.mention),
+        (1, 2, 1, 1),
+        "everything counts before the hide and the archive"
+    );
+
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    let since = Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    assert!(f.read(&since).await.totals.is_none(), "nothing changed yet");
+
+    f.db.hide_dm(
+        crate::Scope::Channel(f.community, dm),
+        &f.me.public_key().to_bytes(),
+    )
+    .await
+    .expect("hide dm");
+    f.db.archive_channel(crate::Scope::Channel(f.community, archived))
+        .await
+        .expect("archive channel");
+
+    let changed = f.read(&since).await;
+    let mut ids: Vec<String> = changed.rows.iter().map(|row| row.id.clone()).collect();
+    ids.sort();
+    let mut expected = vec![dm.to_string(), archived.to_string()];
+    expected.sort();
+    assert_eq!(ids, expected, "the hide and the archive report their rows");
+    let totals = changed.totals.expect("fresh totals");
+    assert_eq!(
+        (totals.dm, totals.channel, totals.thread, totals.mention),
+        (0, 1, 0, 0)
+    );
+
+    let page = f.list().await;
+    assert_eq!(page.totals.expect("totals"), totals);
+    for id in [dm.to_string(), archived.to_string(), asked.id.to_hex()] {
+        let row = page.rows.iter().find(|row| row.id == id).expect("listed");
+        assert!(row.unread, "{id} stays listed and unread");
+    }
+
+    // A new message resurfaces the DM, as the relay does in the message's
+    // own transaction, and it counts again.
+    let marker = page.marker.expect("marker");
+    say(&f, dm, 20, vec![]).await;
+    let mut tx = crate::begin_community_write_transaction(
+        &f.pool,
+        f.community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .expect("begin");
+    let author = f.other.public_key().to_bytes();
+    assert!(crate::dm::lock_dm_for_unhide(&mut tx, dm, &author)
+        .await
+        .expect("lock dm"));
+    crate::dm::unhide_dm_for_recipients(&mut tx, dm, &author)
+        .await
+        .expect("resurface dm");
+    tx.commit().await.expect("commit");
+    let totals = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await
+        .totals
+        .expect("fresh totals");
+    assert_eq!((totals.dm, totals.channel), (1, 1));
+}
