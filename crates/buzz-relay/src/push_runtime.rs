@@ -420,12 +420,7 @@ fn is_thread_title(kind: u16, tags: &nostr::Tags) -> bool {
         .next()
         .is_some_and(|tag| tag.as_slice() == ["thread-title", "1"])
         && titles.next().is_none();
-    let replies = tags.iter().any(|tag| {
-        let parts = tag.as_slice();
-        parts.first().is_some_and(|name| name == "e")
-            && parts.get(3).is_some_and(|marker| marker == "reply")
-    });
-    kind == 9 && one_claim && !replies
+    kind == 9 && one_claim && buzz_core::nip10::parse_thread_markers(tags).reply.is_none()
 }
 
 /// The pubkeys `event` mentions with a `p` tag. Workflow owner attribution
@@ -1010,7 +1005,15 @@ mod tests {
         assert_eq!(
             wakes(
                 &context,
-                &[agents, mention, title, &["e", "root", "", "reply"]]
+                &[agents, mention, title, &["e", "bad", "", "reply"]]
+            ),
+            ["tablet"]
+        );
+        let root = "ab".repeat(32);
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, mention, title, &["e", &root, "", "reply"]]
             ),
             ["phone", "tablet"]
         );
