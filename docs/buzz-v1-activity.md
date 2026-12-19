@@ -576,8 +576,11 @@ which messages can match. Already queued wakes keep their delivery rules.
 Apply the nullable lease migration before deploying the relay. A renewal
 by an older relay changes the generation, so the previous opt-in no
 longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
-node accepts v2 and serves the signed preview lookup. On rollback stop
-advertising first and serve existing leases until they expire.
+node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
+extension signals lease support alone. Before opting in, clients that
+need signed preview lookups must also check for `buzz-v1-push-eligible`.
+On rollback stop advertising first and serve existing leases until they
+expire.
 
 ## Moving over from NIP-RS
 
