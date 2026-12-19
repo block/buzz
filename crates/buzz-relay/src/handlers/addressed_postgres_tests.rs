@@ -1491,7 +1491,7 @@ async fn mentions_through_my_groups_are_read_and_delivered_for_current_members_o
         .await
         .unwrap();
     assert!(
-        cached.contains(&team),
+        cached.contains_key(&team),
         "carol's groups after invalidation: {cached:?}"
     );
     let welcome = group_mention(&f, &alice, channel, &[team]).await;
@@ -1533,7 +1533,7 @@ async fn mentions_through_my_groups_are_read_and_delivered_for_current_members_o
     );
 
     // Earlier mentions stay when the group stops being mentionable: carol is
-    // still a member and reads every mention of the group.
+    // still a member and reads every mention since she joined.
     publish(
         &f,
         &alice,
@@ -1544,11 +1544,243 @@ async fn mentions_through_my_groups_are_read_and_delivered_for_current_members_o
     .await;
     let mut member = Reader::connect(&f, &carol, None);
     let frames = member.req(&f, "m", vec![groups_mentions(&carol)]).await;
+    // Carol joined after `by_group`, `by_both` and `later`, so those were
+    // never hers: she reads what the relay received once she was in.
     assert_eq!(
         id_set(ids(&frames)),
-        id_set(vec![by_group, by_both, later, missed, welcome, after]),
+        id_set(vec![missed, welcome, after]),
         "{frames:?}"
     );
+    let _ = (by_group, by_both, later);
+}
+
+/// The group mentions a reader's history holds, on the REQ and on
+/// `POST /query`, which must agree.
+async fn group_history(f: &Fixture, reader: &Keys) -> std::collections::BTreeSet<String> {
+    group_history_limited(f, reader, None).await
+}
+
+/// [`group_history`] with a page `limit`.
+async fn group_history_limited(
+    f: &Fixture,
+    reader: &Keys,
+    limit: Option<u64>,
+) -> std::collections::BTreeSet<String> {
+    let mut filter = groups_mentions(reader);
+    if let Some(limit) = limit {
+        filter["limit"] = json!(limit);
+    }
+    let mut conn = Reader::connect(f, reader, None);
+    let req = id_set(ids(&conn
+        .req(
+            f,
+            &Uuid::new_v4().simple().to_string(),
+            vec![filter.clone()],
+        )
+        .await));
+    let body = serde_json::to_vec(&[filter]).expect("body");
+    let Json(page) = crate::api::bridge::query_as_member_for_test(
+        &f.state,
+        &f.tenant,
+        &body,
+        reader.public_key(),
+    )
+    .await
+    .expect("query");
+    let query = id_set(
+        page.as_array()
+            .expect("array")
+            .iter()
+            .map(|e| e["id"].as_str().expect("id").to_owned())
+            .collect(),
+    );
+    assert_eq!(req, query, "REQ and /query read the same group mentions");
+    req
+}
+
+/// Joining a group does not bring in its earlier mentions: a group mention
+/// counts for a reader only if the relay received it while they were a member.
+/// Through the real join, leave and rejoin events: a mention from before the
+/// join is absent from the REQ history and `/query`, one after is present;
+/// leave, a mention while away, rejoin: the away mention (and, with the start
+/// moved to the rejoin, the earlier ones) is absent and one after the rejoin
+/// is present. A member from the group's creation reads all of them.
+/// Mutations: drop the start floor from the group side's SQL (`narrow`), drop
+/// `member_since` from the rejoin writer, or floor on `joined_at` alone → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_group_mention_from_before_the_reader_joined_never_reaches_their_history() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let team_id = team.to_string();
+    let tick = || tokio::time::sleep(Duration::from_millis(50));
+
+    tick().await;
+    let before_join = group_mention(&f, &alice, channel, &[team]).await;
+    tick().await;
+    publish(
+        &f,
+        &alice,
+        9000,
+        "",
+        &[&["h", &team_id], &["p", &carol.public_key().to_hex()]],
+    )
+    .await;
+    tick().await;
+    let after_join = group_mention(&f, &alice, channel, &[team]).await;
+    assert_eq!(
+        group_history(&f, &carol).await,
+        id_set(vec![after_join.clone()]),
+        "joining brings in none of the earlier mentions"
+    );
+
+    tick().await;
+    publish(
+        &f,
+        &alice,
+        9001,
+        "",
+        &[&["h", &team_id], &["p", &carol.public_key().to_hex()]],
+    )
+    .await;
+    tick().await;
+    let while_away = group_mention(&f, &alice, channel, &[team]).await;
+    tick().await;
+    publish(
+        &f,
+        &alice,
+        9000,
+        "",
+        &[&["h", &team_id], &["p", &carol.public_key().to_hex()]],
+    )
+    .await;
+    tick().await;
+    let after_rejoin = group_mention(&f, &alice, channel, &[team]).await;
+    assert_eq!(
+        group_history(&f, &carol).await,
+        id_set(vec![after_rejoin.clone()]),
+        "a rejoin moves the start: nothing received before it counts"
+    );
+
+    // Bob has been a member since the group began.
+    assert_eq!(
+        group_history(&f, &bob).await,
+        id_set(vec![before_join, after_join, while_away, after_rejoin])
+    );
+}
+
+/// The same floor on the stored read and on live delivery, with a reader's
+/// start moved relative to what the relay received. The stored read applies
+/// it before `LIMIT`: three newer mentions that were received before the
+/// reader's start must not crowd the two older ones that count out of a page
+/// of two. Live, a reader whose current membership began after the relay
+/// received a mention is not sent it, as a delayed delivery would see it.
+/// Mutations: drop the start comparison from the SQL (`narrow`) → the page is
+/// empty; from `gate_addressed_recipients` → carol is sent the early mention;
+/// from `GroupSide::matches` → the REQ post-filter keeps what the SQL left
+/// out → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_start_floor_applies_before_limit_and_to_live_delivery() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob, &carol]).await;
+    let community = *f.tenant.community().as_uuid();
+    // Both have been in the group for days, so only carol's moved start
+    // matters below.
+    sqlx::query(
+        "UPDATE channel_members SET joined_at = now() - interval '2 days' \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(community)
+    .bind(team)
+    .execute(f.state.db.pool())
+    .await
+    .expect("backdate the joins");
+    let start = |when: &'static str| {
+        let sql = format!(
+            "UPDATE channel_members SET member_since = {when} \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3"
+        );
+        let (f, carol) = (&f, &carol);
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(community)
+                .bind(team)
+                .bind(carol.public_key().to_bytes().to_vec())
+                .execute(f.state.db.pool())
+                .await
+                .expect("move the start");
+            f.state.invalidate_membership_local(
+                f.tenant.community(),
+                team,
+                &carol.public_key().to_bytes(),
+            );
+        }
+    };
+
+    // Two mentions that count, then (a second later, so they sort newer)
+    // three whose receipt we move to a day ago, before carol's start.
+    let counted = vec![
+        group_mention(&f, &alice, channel, &[team]).await,
+        group_mention(&f, &alice, channel, &[team]).await,
+    ];
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let mut early = Vec::new();
+    for _ in 0..3 {
+        early.push(group_mention(&f, &alice, channel, &[team]).await);
+    }
+    for id in &early {
+        sqlx::query(
+            "UPDATE events SET received_at = now() - interval '1 day' \
+             WHERE community_id = $1 AND id = decode($2, 'hex')",
+        )
+        .bind(community)
+        .bind(id)
+        .execute(f.state.db.pool())
+        .await
+        .expect("received earlier");
+    }
+    start("now() - interval '1 hour'").await;
+    assert_eq!(
+        group_history_limited(&f, &carol, Some(2)).await,
+        id_set(counted.clone()),
+        "the page is full of the mentions that count"
+    );
+    assert_eq!(
+        group_history_limited(&f, &bob, None).await.len(),
+        5,
+        "bob, a member throughout, reads all five"
+    );
+
+    // Live: carol's current membership begins an hour from now.
+    let mut live_bob = Reader::connect(&f, &bob, None);
+    let mut live_carol = Reader::connect(&f, &carol, None);
+    for (reader, who) in [(&mut live_bob, &bob), (&mut live_carol, &carol)] {
+        let frames = reader.req(&f, "live", vec![groups_mentions(who)]).await;
+        assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
+    }
+    start("now() + interval '1 hour'").await;
+    let fresh = group_mention(&f, &alice, channel, &[team]).await;
+    assert_eq!(live_bob.next_event().await, ("live".to_owned(), fresh));
+    assert!(
+        live_carol
+            .events_within(Duration::from_secs(1))
+            .await
+            .is_empty(),
+        "received before her start: not delivered"
+    );
+    assert!(group_history_limited(&f, &carol, None).await.is_empty());
+
+    // Her start moves back before the mention: it is delivered again.
+    start("now() - interval '1 hour'").await;
+    let later = group_mention(&f, &alice, channel, &[team]).await;
+    assert_eq!(live_carol.next_event().await, ("live".to_owned(), later));
 }
 
 /// The group side is always bounded in time: with no `since` it reads the

@@ -2032,6 +2032,7 @@ async fn a_strong_query_drops_a_stale_cached_membership() {
             buzz_db::channel_members::ChannelSet {
                 implicit: Vec::new(),
                 named_only: vec![(channel, "system".to_owned())],
+                ..Default::default()
             },
         );
     };
