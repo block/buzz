@@ -420,6 +420,11 @@ pub struct Config {
     /// so turning this off never unseals a channel.
     pub membership_authority_enabled: bool,
 
+    /// How many requests (kind:9000, 9001, 9021 and 9022) one key may have
+    /// pending in a channel with a membership authority, all four kinds
+    /// counted together (NIP-MA). One more is refused with `rate-limited:`.
+    pub membership_authority_max_pending_per_key: u32,
+
     /// Which workflow runs may direct agents. With `owner` (owner-only agent
     /// mentions), a workflow message carries `buzz:workflow-mention` tags only
     /// if its run was started by the workflow's owner or by a timer and every
@@ -1061,6 +1066,9 @@ impl Config {
         let membership_authority_enabled = env
             .get(&settings::MEMBERSHIP_AUTHORITY_ENABLED)
             .map_err(get)?;
+        let membership_authority_max_pending_per_key = env
+            .get(&settings::MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY)
+            .map_err(get)?;
         let workflow_agent_mentions = env.get(&settings::WORKFLOW_AGENT_MENTIONS).map_err(get)?;
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
@@ -1196,6 +1204,7 @@ impl Config {
             groups_enabled,
             mentionable_groups,
             membership_authority_enabled,
+            membership_authority_max_pending_per_key,
             workflow_agent_mentions,
             workflow_allow_http_webhooks: env
                 .get(&settings::WORKFLOW_ALLOW_HTTP_WEBHOOKS)

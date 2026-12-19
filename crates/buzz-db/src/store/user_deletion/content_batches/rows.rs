@@ -83,6 +83,26 @@ pub(super) async fn event_rows(
         )
         .await?;
     }
+    // A deleted request's row goes with it (NIP-MA): the authority has nothing
+    // left to decide. A decision that settled it stays; it is the authority's
+    // own event and its `p` tags keep saying who was approved or declined.
+    //
+    // This does not call `prune_lists`: the lists a deleted pending request
+    // could still have cited stay until the channel's next list or decision
+    // prunes them. That is harmless: they are a few key sets that nothing
+    // reads but a decision citing one, and no request can cite them now.
+    rows(
+        conn,
+        output,
+        "membership_authority_requests",
+        "SELECT jsonb_build_object('request_id',encode(request_id,'hex')) AS row_key,
+            NULL::text AS warning
+        FROM membership_authority_requests WHERE community_id=$1 AND request_id=ANY($2::bytea[])",
+        &ids,
+        &reason,
+        "would_delete",
+    )
+    .await?;
     Ok(())
 }
 

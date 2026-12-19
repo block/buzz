@@ -701,7 +701,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_FORUM_POST
         | KIND_FORUM_VOTE
         | KIND_FORUM_COMMENT => Ok(Scope::MessagesWrite),
-        KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP
+        KIND_NIP29_PUT_USER
+        | KIND_NIP29_REMOVE_USER
+        | KIND_NIP29_DELETE_GROUP
+        | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
         | KIND_SOLO_MEMBER_ROLE => {
             Ok(Scope::AdminChannels)
         }
@@ -986,6 +989,7 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             | KIND_NIP29_DELETE_EVENT
             | KIND_NIP29_DELETE_GROUP
             | KIND_NIP29_LEAVE_REQUEST
+            | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
             | KIND_SOLO_MEMBER_ROLE
             // Huddle lifecycle events + guidelines
             | KIND_HUDDLE_STARTED
@@ -3153,6 +3157,142 @@ fn ingest_authority_list<'a>(
     })
 }
 
+/// The channel of a kind:5's targets and whether it takes back only its sender's own pending
+/// membership requests (which needs no channel membership).
+struct DeletionTargets {
+    channel_id: Option<Uuid>,
+    withdraws_own_request: bool,
+}
+
+/// Boxed here, not built in `ingest_event_in_mode`: its opt-level-0 frame, nested in a scheduled send.
+fn deletion_targets<'a>(
+    tenant: &'a TenantContext,
+    state: &'a Arc<AppState>,
+    event: &'a Event,
+) -> IngestFuture<'a, DeletionTargets> {
+    Box::pin(async move {
+        let target_ids = crate::handlers::side_effects::extract_target_event_ids(event);
+        if target_ids.is_empty() {
+            return Ok(DeletionTargets {
+                channel_id: None,
+                withdraws_own_request: false,
+            });
+        }
+        let actor = effective_message_author(event, &state.relay_keypair.public_key());
+        let mut targets = Vec::with_capacity(target_ids.len());
+        for target_id in &target_ids {
+            targets.push(
+                crate::handlers::side_effects::authorized_standard_deletion_target(
+                    tenant, state, &actor, target_id,
+                )
+                .await
+                .map_err(|e| {
+                    IngestError::Internal(format!("error: looking up deletion target: {e}"))
+                })?
+                .ok_or_else(|| {
+                    IngestError::Rejected(format!(
+                        "invalid: {}",
+                        crate::handlers::side_effects::DELETION_TARGET_DENIED
+                    ))
+                })?,
+            );
+        }
+        let withdraws_own_request = super::membership_authority::withdraws_only_own_requests(
+            state,
+            tenant.community(),
+            &targets,
+            &actor,
+        )
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: looking up deletion target: {e}")))?;
+        Ok(DeletionTargets {
+            channel_id: targets[0].channel_id,
+            withdraws_own_request,
+        })
+    })
+}
+
+/// Boxed here, not built in `ingest_event_in_mode`: its opt-level-0 frame, nested in a scheduled send.
+fn community_moderator<'a>(
+    tenant: &'a TenantContext,
+    state: &'a Arc<AppState>,
+    actor: &'a [u8],
+) -> IngestFuture<'a, bool> {
+    Box::pin(super::membership_request::is_community_moderator(
+        tenant, state, actor,
+    ))
+}
+
+/// What storing a membership request left to do.
+enum RequestStored {
+    /// The request is stored as pending, or was stored before (`inserted` is false).
+    Pending {
+        stored: Box<buzz_core::StoredEvent>,
+        inserted: bool,
+    },
+    /// Answered with this message instead of being stored.
+    Answered(String),
+}
+
+/// Boxed here, not built in `ingest_event_in_mode`: its opt-level-0 frame, nested in a scheduled send.
+fn store_membership_request<'a>(
+    tenant: &'a TenantContext,
+    state: &'a Arc<AppState>,
+    event: &'a Event,
+    channel_id: Option<Uuid>,
+    channel: Option<&'a buzz_db::channel::ChannelRecord>,
+    moderator: Option<bool>,
+) -> IngestFuture<'a, RequestStored> {
+    Box::pin(async move {
+        let (Some(ch_id), Some(channel)) = (channel_id, channel) else {
+            return Err(IngestError::Rejected("invalid: channel not found".into()));
+        };
+        debug_assert_eq!(channel.id, ch_id);
+        Ok(
+            match super::membership_request::store(tenant, state, event, channel, moderator).await?
+            {
+                super::membership_request::Outcome::Pending { stored, inserted } => {
+                    RequestStored::Pending { stored, inserted }
+                }
+                super::membership_request::Outcome::NoOp => RequestStored::Answered(String::new()),
+                // A retry after a lost receipt is told what the first answer was.
+                super::membership_request::Outcome::AlreadyPending(stored) => {
+                    RequestStored::Answered(super::membership_request::pending_message(&stored))
+                }
+            },
+        )
+    })
+}
+
+/// Boxed here, not built in `ingest_event_in_mode`: its opt-level-0 frame, nested in a scheduled send.
+fn ingest_authority_decision<'a>(
+    tenant: &'a TenantContext,
+    state: &'a Arc<AppState>,
+    tracer: &'a Arc<dyn buzz_conformance::Tracer>,
+    auth: &'a IngestAuth,
+    event: &'a Event,
+) -> IngestFuture<'a, IngestResult> {
+    Box::pin(async move {
+        let decision = super::membership_authority::parse(event)?;
+        let channel = decision.channel;
+        check_token_channel_access(auth, channel).map_err(IngestError::AuthFailed)?;
+        let accepted =
+            super::membership_authority::accept_decision(tenant, state, event, &decision).await?;
+        if accepted.message.is_empty() {
+            emit(
+                tracer,
+                TraceAction::WriteInsert {
+                    msg_id: msg_id_label(event.id.as_bytes()),
+                    channel: channel_label(channel),
+                    claimed_community: claimed_community_from_event(event),
+                },
+                state_for_request(tenant, auth.pubkey()),
+            );
+        }
+        Ok(accepted)
+    })
+}
+
 async fn ingest_event_in_mode(
     state: &Arc<AppState>,
     tracer: &Arc<dyn buzz_conformance::Tracer>,
@@ -3395,6 +3535,19 @@ async fn ingest_event_in_mode(
         return ingest_authority_list(tenant, state, tracer, &auth, &event, channel).await;
     }
 
+    // The authority's decision on a request takes its own route too: the
+    // authority need not be a member, and the decision is stored and settles
+    // its request in one transaction rather than going through the member
+    // gates below.
+    if kind_u32 == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
+        if !matches!(mode, IngestMode::Live) {
+            return Err(IngestError::Rejected(
+                "invalid: a membership decision can't be scheduled".into(),
+            ));
+        }
+        return ingest_authority_decision(tenant, state, tracer, &auth, &event).await;
+    }
+
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
@@ -3526,6 +3679,9 @@ async fn ingest_event_in_mode(
         None
     };
     let target_denied = |reason: &str| IngestError::Rejected(format!("invalid: {reason}"));
+    // Whether this kind:5 takes back only its sender's own pending membership
+    // requests, which needs no channel membership.
+    let mut withdraws_own_request = false;
     let mut channel_id = if kind_u32 == KIND_REACTION {
         let reader = effective_message_author(&event, &state.relay_keypair.public_key());
         match derive_reaction_channel(tenant.community(), &state.db, &event, &reader).await {
@@ -3553,23 +3709,9 @@ async fn ingest_event_in_mode(
         // the target exists and where. The target's channel, soft-deleted or
         // not (kind:5 carries no h-tag), then faces the token-channel,
         // membership, and archived checks.
-        match crate::handlers::side_effects::extract_target_event_ids(&event).first() {
-            Some(target_id) => {
-                let actor = effective_message_author(&event, &state.relay_keypair.public_key());
-                crate::handlers::side_effects::authorized_standard_deletion_target(
-                    tenant, state, &actor, target_id,
-                )
-                .await
-                .map_err(|e| {
-                    IngestError::Internal(format!("error: looking up deletion target: {e}"))
-                })?
-                .ok_or_else(|| {
-                    target_denied(crate::handlers::side_effects::DELETION_TARGET_DENIED)
-                })?
-                .channel_id
-            }
-            None => None,
-        }
+        let targets = deletion_targets(tenant, state, &event).await?;
+        withdraws_own_request = targets.withdraws_own_request;
+        targets.channel_id
     } else {
         extract_channel_id(&event)
     };
@@ -3632,8 +3774,10 @@ async fn ingest_event_in_mode(
             }),
         _ => None,
     };
+    // Whether the sender is a community moderator, once something asked.
+    let mut moderator: Option<bool> = None;
     if let Some(ch_id) = channel_id {
-        if !skips_membership_gate(kind_u32) {
+        if !skips_membership_gate(kind_u32) && !withdraws_own_request {
             // Spec AuthCheck (line 794): emit the verdict at the actual
             // call site. claimed_community comes from the event's h tag
             // (recorded separately to bite M2 / M8 — claim or A-host
@@ -3651,6 +3795,33 @@ async fn ingest_event_in_mode(
                 ChannelWrite::for_kind(kind_u32),
             )
             .await;
+            // A community moderator may ask the authority to remove someone
+            // from a channel it is not a member of (NIP-MA), so a removal
+            // the gate refuses for that reason is let through when its sender
+            // is one. The lookup runs only then.
+            let auth_result = match auth_result {
+                Err(IngestError::Rejected(reason))
+                    if reason == NOT_A_CHANNEL_MEMBER
+                        && kind_u32 == KIND_NIP29_REMOVE_USER
+                        && channel_row
+                            .as_ref()
+                            .is_some_and(|channel| channel.membership_authority.is_some()) =>
+                {
+                    let is_moderator = community_moderator(tenant, state, &pubkey_bytes).await;
+                    match is_moderator {
+                        Ok(is_moderator) => {
+                            moderator = Some(is_moderator);
+                            if is_moderator {
+                                Ok(())
+                            } else {
+                                Err(IngestError::Rejected(reason))
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                other => other,
+            };
             let claimed = claimed_community_from_event(&event);
             let verdict = if auth_result.is_ok() {
                 Verdict::Allow
@@ -3674,24 +3845,19 @@ async fn ingest_event_in_mode(
         }
     }
 
-    // A channel with a membership authority (NIP-MA) changes membership only
-    // by its authority's own list. Put user, remove user, join and leave are
-    // refused for anyone who got past the gate above. A private channel still
-    // takes no kind:9021, which keeps its own refusal below.
-    if matches!(
+    // In a channel with a membership authority (NIP-MA), put user, remove
+    // user, join and leave are requests: they run every gate the same event
+    // runs in any channel, then are stored for the authority to decide and
+    // never applied (see `membership_request`).
+    let authority_request = matches!(
         kind_u32,
         KIND_NIP29_PUT_USER
             | KIND_NIP29_REMOVE_USER
             | KIND_NIP29_JOIN_REQUEST
             | KIND_NIP29_LEAVE_REQUEST
-    ) && channel_row.as_ref().is_some_and(|channel| {
-        channel.membership_authority.is_some()
-            && !(kind_u32 == KIND_NIP29_JOIN_REQUEST && channel.visibility == "private")
-    }) {
-        return Err(IngestError::Rejected(
-            super::membership_authority::membership_set_by_authority(),
-        ));
-    }
+    ) && channel_row
+        .as_ref()
+        .is_some_and(|channel| channel.membership_authority.is_some());
 
     // Handled directly — these mutate relay_members and do NOT get stored.
     // The handler enforces the durable community ban itself: the write-path
@@ -3817,7 +3983,10 @@ async fn ingest_event_in_mode(
 
     // kind:9000 is checked person by person; the plan carries each result
     // to `persist_put_user`, which stores the event and applies it.
-    let put_user = if kind_u32 == KIND_NIP29_PUT_USER {
+    let put_user = if authority_request {
+        // Checked once, under the channel's locks, when it is stored.
+        None
+    } else if kind_u32 == KIND_NIP29_PUT_USER {
         Some(
             crate::handlers::side_effects::validate_put_user(tenant, &event, state)
                 .await
@@ -3886,7 +4055,9 @@ async fn ingest_event_in_mode(
         // A member may still leave an archived channel by themselves.
         let is_self_departure = crate::handlers::side_effects::is_self_departure(&event);
 
-        if !checks_archive_in_write && !is_self_departure {
+        // A request is stored, not applied, so a leave is no exception: no
+        // request is stored while the channel is archived.
+        if !checks_archive_in_write && !(is_self_departure && !authority_request) {
             if let Some(channel) = &channel_row {
                 if channel.archived_at.is_some() {
                     return Err(match target_denial {
@@ -4646,6 +4817,33 @@ async fn ingest_event_in_mode(
         )
         .await
         .map_err(|e| IngestError::Internal(format!("error: deletion failed: {e}")))?
+    } else if authority_request {
+        // Stored for the authority to decide; nothing is applied and nobody is
+        // told. A request that would change nothing is answered and dropped.
+        match store_membership_request(
+            tenant,
+            state,
+            &event,
+            channel_id,
+            channel_row.as_ref(),
+            moderator,
+        )
+        .await?
+        {
+            RequestStored::Pending { stored, inserted } => {
+                if inserted {
+                    message = super::membership_request::pending_message(&stored.event.id);
+                }
+                (*stored, inserted)
+            }
+            RequestStored::Answered(message) => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: true,
+                    message,
+                });
+            }
+        }
     } else if let Some(plan) = put_user {
         // One commit stores the event and applies its membership changes. A
         // failure stores nothing, so the client is told and can resend it.
@@ -4915,6 +5113,7 @@ async fn ingest_event_in_mode(
     // These commands applied their changes in the insert's own transaction.
     let persisted_atomically = workflow_deletion
         || atomic_deletion
+        || authority_request
         || kind_u32 == KIND_NIP29_PUT_USER
         || kind_u32 == KIND_NIP29_REMOVE_USER
         || kind_u32 == KIND_NIP29_EDIT_METADATA

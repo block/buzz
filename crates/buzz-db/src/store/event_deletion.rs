@@ -432,6 +432,7 @@ pub async fn soft_delete_event_and_update_thread(
         None,
         parent_event_id,
         root_event_id,
+        crate::store::membership_authority_requests::Removal::Member,
     )
     .await?;
     tx.commit().await?;
@@ -444,6 +445,9 @@ pub async fn soft_delete_event_and_update_thread(
 /// action lease/marker) run this inside their transaction; the caller commits.
 /// `None` discovers the target timestamp once; `Some` never falls back to ID-only.
 ///
+/// `removal` is who deletes it, which only matters for a membership request
+/// (NIP-MA): see [`Removal`].
+///
 /// Returns whether this call deleted the event, and the channel of a target
 /// that is a message. That channel's NIP-PM pin list may hold the message: the
 /// caller passes it to [`crate::pins::unpin_deleted_messages`] once it has
@@ -454,6 +458,7 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
     created_at: Option<DateTime<Utc>>,
     parent_event_id: Option<&[u8]>,
     root_event_id: Option<&[u8]>,
+    removal: crate::store::membership_authority_requests::Removal,
 ) -> Result<(bool, Option<Uuid>)> {
     let community_id = tx.community();
     use crate::store::replaceable::event_replacement_lock_key;
@@ -514,6 +519,17 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
                 .execute(tx.conn())
                 .await?;
         }
+    }
+
+    // A removed request loses its row, with the channel's locks, before the
+    // event goes.
+    if let Some(channel_id) = channel_id.filter(|_| {
+        u32::try_from(kind).is_ok_and(buzz_core::membership_authority::decision::is_request_kind)
+    }) {
+        crate::store::membership_authority_requests::remove_request(
+            tx, channel_id, event_id, removal,
+        )
+        .await?;
     }
 
     let purged = if may_be_retention_free(kind) {

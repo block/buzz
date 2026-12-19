@@ -148,14 +148,15 @@ pub(super) async fn live_reader_scoped(
     let filter: nostr::Filter = serde_json::from_value(filter).expect("filter");
     crate::handlers::req::handle_req("live".into(), vec![filter], vec![None], conn, state.clone())
         .await;
-    // Drain the history: everything up to and including EOSE.
+    // Drain the history: everything up to and including EOSE, or the relay's
+    // refusal of the REQ (a token's scope may not allow what it names).
     loop {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(10), frames.recv())
             .await
             .expect("history in time")
             .expect("open connection");
         if let axum::extract::ws::Message::Text(text) = frame {
-            if text.contains("\"EOSE\"") {
+            if text.contains("\"EOSE\"") || text.contains("\"CLOSED\"") {
                 return frames;
             }
         }

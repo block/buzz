@@ -918,6 +918,9 @@ pub async fn execute_delete_with_marker(
             Some(created_at),
             parent_event_id,
             root_event_id,
+            // Content moderation happens outside the protocol: a request goes,
+            // pending or decided (NIP-MA).
+            crate::store::membership_authority_requests::Removal::Operator,
         )
         .await?;
         message = channel_id.map(|channel_id| (channel_id, target_event_id));
@@ -3589,6 +3592,236 @@ mod postgres_tests {
         assert!(!deleted, "delete must roll back with the fence");
         assert_eq!(counts(&pool, cid, &reply).await, (1, 0));
         assert_eq!(counts(&pool, cid, &root).await, (1, 2));
+    }
+
+    // ── operator takedown of a membership request (NIP-MA) ──────────────────
+
+    /// A channel with an authority, a request of `kind` by a fresh key stored
+    /// in it as the relay would store one (the event and its pending row), and
+    /// a kind:9023 event for it, stored but not yet linked.
+    /// Returns (channel, request id, decision id).
+    async fn stored_request(pool: &PgPool, community: CommunityId) -> (Uuid, Vec<u8>, Vec<u8>) {
+        use crate::channel::{ChannelType, ChannelVisibility};
+        use nostr::{EventBuilder, Keys, Kind, Tag};
+
+        let (requester, authority) = (Keys::generate(), Keys::generate());
+        let channel = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            pool,
+            community,
+            channel,
+            &format!("takedown-{channel}"),
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            authority.public_key().to_bytes().as_slice(),
+            None,
+            &[],
+        )
+        .await
+        .expect("channel");
+        let db = crate::Db::from_pool(pool.clone());
+        let h = Tag::parse(["h", &channel.to_string()]).expect("h tag");
+        let request = EventBuilder::new(Kind::Custom(9021), "")
+            .tags([h.clone()])
+            .sign_with_keys(&requester)
+            .expect("sign request");
+        let decision = EventBuilder::new(Kind::Custom(9023), "")
+            .tags([
+                h,
+                Tag::parse(["e", &request.id.to_hex(), "", "request"]).expect("e tag"),
+            ])
+            .sign_with_keys(&authority)
+            .expect("sign decision");
+        for event in [&request, &decision] {
+            db.insert_event(Scope::Channel(community, channel), event)
+                .await
+                .expect("store event");
+        }
+        sqlx::query(
+            "INSERT INTO membership_authority_requests \
+             (community_id, channel_id, request_id, pubkey, after_seq) VALUES ($1, $2, $3, $4, 0)",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(request.id.as_bytes().as_slice())
+        .bind(requester.public_key().to_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("request row");
+        (
+            channel,
+            request.id.as_bytes().to_vec(),
+            decision.id.as_bytes().to_vec(),
+        )
+    }
+
+    /// The authority decides the request: its row names the decision.
+    async fn decide(pool: &PgPool, community: CommunityId, request: &[u8], decision: &[u8]) {
+        sqlx::query(
+            "UPDATE membership_authority_requests SET decision_id = $3 \
+             WHERE community_id = $1 AND request_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(request)
+        .bind(decision)
+        .execute(pool)
+        .await
+        .expect("decide");
+    }
+
+    /// The operator takes `target` down through a moderation delete action.
+    async fn take_down(pool: &PgPool, community: CommunityId, target: &[u8]) {
+        let lease_until = Utc::now() + chrono::Duration::seconds(60);
+        let (action_id, token) = enforcing_action(pool, *community.as_uuid(), lease_until).await;
+        let committed = execute_delete_with_marker(
+            pool,
+            action_id,
+            token,
+            community,
+            target,
+            None,
+            None,
+            &nostr::Keys::generate(),
+        )
+        .await
+        .expect("operator takedown")
+        .0;
+        assert!(committed);
+    }
+
+    /// (event is deleted, the request row's decision) for a request.
+    async fn state_of(
+        pool: &PgPool,
+        community: CommunityId,
+        event: &[u8],
+        request: &[u8],
+    ) -> (bool, Option<Option<Vec<u8>>>) {
+        let deleted: bool = sqlx::query_scalar(
+            "SELECT deleted_at IS NOT NULL FROM events WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(event)
+        .fetch_one(pool)
+        .await
+        .expect("event row");
+        let row: Option<(Option<Vec<u8>>,)> = sqlx::query_as(
+            "SELECT decision_id FROM membership_authority_requests \
+             WHERE community_id = $1 AND request_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(request)
+        .fetch_optional(pool)
+        .await
+        .expect("request row");
+        (deleted, row.map(|(decision,)| decision))
+    }
+
+    /// The operator's moderation removes a pending request like any stored
+    /// event: it is gone with no decision, and its row goes.
+    /// Mutation: skip the row delete in `remove_request` for a pending request
+    /// → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_operator_takes_down_a_pending_request() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_community(&pool).await);
+        let (_, request, decision) = stored_request(&pool, community).await;
+        take_down(&pool, community, &request).await;
+        assert_eq!(
+            state_of(&pool, community, &request, &request).await,
+            (true, None)
+        );
+        // The decision event that was never linked is untouched.
+        assert!(!state_of(&pool, community, &decision, &request).await.0);
+    }
+
+    /// A decided request goes too, with its row. Its decision is kept.
+    /// Mutation: pass `Removal::Member` from `execute_delete_with_marker` (or
+    /// refuse a decided request for the operator) → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_operator_takes_down_a_decided_request_and_the_decision_stays() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_community(&pool).await);
+        let (_, request, decision) = stored_request(&pool, community).await;
+        decide(&pool, community, &request, &decision).await;
+        take_down(&pool, community, &request).await;
+        assert_eq!(
+            state_of(&pool, community, &request, &request).await,
+            (true, None)
+        );
+        assert!(
+            !state_of(&pool, community, &decision, &request).await.0,
+            "the decision is kept"
+        );
+    }
+
+    /// Taking a decision down leaves its request decided: the request and its
+    /// row are untouched.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_operator_takes_down_a_decision_and_the_request_stays_decided() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_community(&pool).await);
+        let (_, request, decision) = stored_request(&pool, community).await;
+        decide(&pool, community, &request, &decision).await;
+        take_down(&pool, community, &decision).await;
+        assert_eq!(
+            state_of(&pool, community, &decision, &request).await,
+            (true, Some(Some(decision.clone())))
+        );
+        assert!(!state_of(&pool, community, &request, &request).await.0);
+    }
+
+    /// Anyone else's delete (a member's kind:5, an admin's kind:9005) still
+    /// can't remove a decided request, and a pending request is removed only
+    /// as a withdrawal: the database refuses a decided one under the lock.
+    /// Mutation: let `Removal::Member` delete a decided request → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_members_delete_still_refuses_a_decided_request() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_community(&pool).await);
+        let (_, request, decision) = stored_request(&pool, community).await;
+        decide(&pool, community, &request, &decision).await;
+        crate::Db::from_pool(pool.clone())
+            .soft_delete_event_and_update_thread(Scope::Community(community), &request, None, None)
+            .await
+            .expect_err("a decided request is not removed by a member's delete");
+        assert_eq!(
+            state_of(&pool, community, &request, &request).await,
+            (false, Some(Some(decision)))
+        );
+    }
+
+    /// A pending request can't be withdrawn once the channel is archived: the
+    /// archive state is read under the channel's locks, after the relay's own
+    /// check, so an archive that lands in between is not missed. The
+    /// operator's moderation is not a withdrawal and still works.
+    /// Mutation: drop the `archived_at` check in `remove_request` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_withdrawal_is_refused_in_an_archived_channel() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_community(&pool).await);
+        let (channel, request, _) = stored_request(&pool, community).await;
+        crate::channel::archive_channel(&pool, community, channel)
+            .await
+            .expect("archive");
+        crate::Db::from_pool(pool.clone())
+            .soft_delete_event_and_update_thread(Scope::Community(community), &request, None, None)
+            .await
+            .expect_err("an archived channel keeps its pending requests");
+        assert_eq!(
+            state_of(&pool, community, &request, &request).await,
+            (false, Some(None))
+        );
+        take_down(&pool, community, &request).await;
+        assert_eq!(
+            state_of(&pool, community, &request, &request).await,
+            (true, None)
+        );
     }
 
     /// Regression: lease live at transaction entry, expires while the event write blocks.

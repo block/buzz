@@ -155,6 +155,15 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Marks a file hash as published in a community; it has no user column."),
     t("media_uploaders", Handled, &[PurgeMedia],
         "Delete the user's uploader rows once shared or stored files are handled."),
+    t("membership_authority_lists", Keep, &[],
+        "A membership authority's accepted member lists (NIP-MA), kept for decision checks. \
+         Their members arrays hold users' keys and are kept on purpose: the lists are \
+         authority-signed, like its kind:39002, so a deleted key stays on them until the \
+         authority republishes. Pruned as requests settle."),
+    t("membership_authority_request_events", Handled, &[PurgeContent],
+        "Removed with the request's event (a request's id only, kept until it is erased)."),
+    t("membership_authority_requests", Handled, &[PurgeContent],
+        "Delete the user's pending and decided membership requests with their events."),
     t("moderation_actions", Keep, &[],
         "Moderation and enforcement history."),
     t("moderation_reports", Keep, &[],

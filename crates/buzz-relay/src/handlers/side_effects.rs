@@ -15,9 +15,9 @@ use buzz_core::kind::{
     KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY, KIND_VERIFIED_PROFILE,
 };
 use buzz_core::StoredEvent;
-use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
+use buzz_db::channel::{group_members_tags, MemberRecord};
 
-use super::channel_authz::{self, ChannelAuthzError, RemoveOtherDecision};
+use super::channel_authz::{self, ChannelAuthzError, RemoveTarget};
 use super::event::dispatch_persistent_event;
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
@@ -612,8 +612,17 @@ pub async fn validate_standard_deletion_event(
         // it wrote as a member.
         let write =
             super::ingest::ChannelWrite::for_own_target_kind(event_kind_u32(&target_event.event));
-        if let (super::ingest::ChannelWrite::Post, Some(channel_id)) =
-            (write, target_event.channel_id)
+        // A request that waits for its authority is the requester's to take
+        // back, member or not.
+        let own_pending_request = super::membership_authority::is_own_pending_request(
+            state,
+            tenant.community(),
+            &target_event,
+            &actor_bytes,
+        )
+        .await?;
+        if let (super::ingest::ChannelWrite::Post, Some(channel_id), false) =
+            (write, target_event.channel_id, own_pending_request)
         {
             match super::ingest::check_channel_membership(
                 tenant.community(),
@@ -643,6 +652,14 @@ pub async fn validate_standard_deletion_event(
             tenant.community(),
             event_kind_u32(&target_event.event),
             target_event.channel_id,
+        )
+        .await?;
+        super::membership_authority::refuse_request_record_deletion(
+            state,
+            tenant.community(),
+            &target_event,
+            super::membership_authority::RequestRecordDeleter::Author,
+            &actor_bytes,
         )
         .await?;
     }
@@ -822,32 +839,23 @@ pub async fn validate_admin_event(
                 .db
                 .get_members(Scope::Channel(tenant.community(), channel_id))
                 .await?;
-            if target_pubkey == actor_bytes {
-                // Self-removal: must be an active member, and cannot be the last owner.
-                channel_authz::decide_self_departure(&members, &actor_bytes)?;
-                Ok(())
-            } else {
-                match channel_authz::classify_remove_other(&members, &actor_bytes, &target_pubkey) {
-                    RemoveOtherDecision::Allow => Ok(()),
-                    RemoveOtherDecision::CheckAgentOwner => {
-                        // A DM removal was authorized above.
-                        if channel.channel_type == "dm"
-                            || has_agent_removal_authority(
-                                state,
-                                tenant.community(),
-                                &target_pubkey,
-                                &actor_bytes,
-                            )
-                            .await?
-                        {
-                            Ok(())
-                        } else {
-                            Err(ChannelAuthzError::ActorNotAuthorized.into())
-                        }
+            match channel_authz::decide_remove_target(&members, &actor_bytes, &target_pubkey)? {
+                RemoveTarget::Allow => Ok(()),
+                RemoveTarget::CheckAgentOwner => {
+                    // A DM removal was authorized above.
+                    if channel.channel_type == "dm"
+                        || has_agent_removal_authority(
+                            state,
+                            tenant.community(),
+                            &target_pubkey,
+                            &actor_bytes,
+                        )
+                        .await?
+                    {
+                        Ok(())
+                    } else {
+                        Err(ChannelAuthzError::ActorNotAuthorized.into())
                     }
-                    // Agent ownership and delegation both require active
-                    // membership in the destination.
-                    RemoveOtherDecision::Deny => Err(ChannelAuthzError::ActorNotAuthorized.into()),
                 }
             }
         }
@@ -1174,6 +1182,14 @@ pub async fn validate_admin_event(
                 tenant.community(),
                 event_kind_u32(&target_event.event),
                 Some(channel_id),
+            )
+            .await?;
+            super::membership_authority::refuse_request_record_deletion(
+                state,
+                tenant.community(),
+                &target_event,
+                super::membership_authority::RequestRecordDeleter::Admin,
+                &[],
             )
             .await?;
             Ok(())
@@ -2169,58 +2185,7 @@ async fn handle_kind0_profile(
     Ok(())
 }
 
-/// Most people one kind:9000 may name.
-pub(crate) const MAX_PUT_USER_TARGETS: usize = 100;
-
-/// One person a kind:9000 names.
-struct PutUserTarget {
-    pubkey: Vec<u8>,
-    /// `None` asks for no role change: an active member keeps their role, and
-    /// a new member gets the channel's `join_role`. Defaulting to Member made a
-    /// bare self-targeted PUT_USER silently demote an owner.
-    role: Option<MemberRole>,
-}
-
-/// The people a kind:9000 names, in tag order without repeats. As in NIP-29,
-/// each `["p", pubkey, role]` may carry its own role; the event's `role` tag
-/// is the fallback.
-fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
-    let parse_role = |value: &str| {
-        value
-            .parse::<MemberRole>()
-            .map_err(|_| anyhow::anyhow!("invalid role: {value}"))
-    };
-    let event_role = extract_tag_value(event, "role")
-        .map(|value| parse_role(&value))
-        .transpose()?;
-    let mut targets: Vec<PutUserTarget> = Vec::new();
-    for tag in event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "p")
-    {
-        let values = tag.as_slice();
-        let pubkey = values
-            .get(1)
-            .and_then(|value| hex::decode(value).ok())
-            .filter(|bytes| bytes.len() == 32)
-            .ok_or_else(|| anyhow::anyhow!("p tag must be a 32-byte hex pubkey"))?;
-        let role = match values.get(2).filter(|value| !value.is_empty()) {
-            Some(value) => Some(parse_role(value)?),
-            None => event_role,
-        };
-        if !targets.iter().any(|target| target.pubkey == pubkey) {
-            targets.push(PutUserTarget { pubkey, role });
-        }
-    }
-    if targets.is_empty() {
-        anyhow::bail!("missing p tag");
-    }
-    if targets.len() > MAX_PUT_USER_TARGETS {
-        anyhow::bail!("a put-user may name at most {MAX_PUT_USER_TARGETS} people");
-    }
-    Ok(targets)
-}
+pub(crate) use buzz_core::membership_authority::decision::{put_user_targets, PutUserTarget};
 
 /// A validated kind:9000: each person it names, with the reason they were
 /// refused, if they were. At least one was not.
@@ -2282,35 +2247,27 @@ pub(crate) async fn validate_put_user(
     // order `put_members` writes them in: an heir named first lets the sole
     // owner step down after, and an owner who steps down can't then grant an
     // elevated role.
+    let put_channel = channel_authz::PutChannel {
+        visibility: &channel.visibility,
+        join_role,
+        admin_adds,
+        group,
+    };
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
-        if group {
-            let owner = policies
-                .get(&target.pubkey)
-                .and_then(|(_, owner)| owner.as_deref());
-            if let Some(error) = super::groups::put_error(target.role, owner) {
-                checked.push((target, Some(error.to_owned())));
-                continue;
-            }
-        }
-        let actor_role: Option<MemberRole> = members
-            .iter()
-            .find(|m| m.pubkey == actor_bytes)
-            .and_then(|m| m.role.parse().ok());
-        let decision = channel_authz::decide_put_user(
-            &channel.visibility,
-            join_role,
-            admin_adds,
-            actor_role,
-            target.role,
+        let group_owner = policies
+            .get(&target.pubkey)
+            .and_then(|(_, owner)| owner.as_deref());
+        let refusal = match channel_authz::decide_put_target(
+            &put_channel,
             &members,
-            &target.pubkey,
             &actor_bytes,
-        );
-        let refusal = match (decision, invite_refusals.get(&target.pubkey)) {
-            (Err(denied), _) => Some(denied.to_string()),
-            (Ok(_), Some(reason)) => Some((*reason).to_owned()),
-            (Ok((_, role)), None) => {
+            &target.pubkey,
+            target.role,
+            group_owner,
+            invite_refusals.get(&target.pubkey).copied(),
+        ) {
+            Ok(role) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
                     Some(member) => member.role = role.as_str().to_owned(),
                     None => members.push(MemberRecord {
@@ -2324,6 +2281,7 @@ pub(crate) async fn validate_put_user(
                 }
                 None
             }
+            Err(reason) => Some(reason),
         };
         checked.push((target, refusal));
     }
@@ -2347,7 +2305,7 @@ pub(crate) async fn validate_put_user(
 
 /// What a kind:9000 did for each person it named, as hex pubkeys.
 #[derive(Default)]
-struct PutUserReport {
+pub(crate) struct PutUserReport {
     added: Vec<String>,
     /// Already active members whose role changed.
     updated: Vec<String>,
@@ -2358,7 +2316,7 @@ struct PutUserReport {
 }
 
 impl PutUserReport {
-    fn reject(&mut self, pubkey: &[u8], reason: String) {
+    pub(crate) fn reject(&mut self, pubkey: &[u8], reason: String) {
         let pubkey = hex::encode(pubkey);
         match self.rejected.iter_mut().find(|(seen, _)| *seen == reason) {
             Some((_, pubkeys)) => pubkeys.push(pubkey),
@@ -2369,7 +2327,7 @@ impl PutUserReport {
     /// The OK message: `members: ` and a JSON object of the non-empty lists.
     /// Grouping refusals by reason keeps 100 people well under a client's
     /// receipt size limit.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         let mut report = serde_json::Map::new();
         for (key, pubkeys) in [
             ("added", &self.added),
@@ -2604,7 +2562,9 @@ fn put_refusal_reason(error: buzz_db::DbError) -> String {
     }
 }
 
-async fn has_agent_removal_authority(
+/// Whether `actor` owns the agent `agent` or is its active admin delegate: the
+/// authority a member without a role needs to remove it.
+pub(crate) async fn has_agent_removal_authority(
     state: &AppState,
     community: buzz_core::CommunityId,
     agent: &[u8],
@@ -3662,14 +3622,7 @@ pub(crate) async fn join_channel_as_self(
         .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
-    if channel.visibility != "open" {
-        return Err(anyhow::anyhow!(
-            "channel is private — request an invitation"
-        ));
-    }
-    if channel.archived_at.is_some() {
-        return Err(anyhow::anyhow!("channel is archived"));
-    }
+    channel_authz::self_join_open(&channel.visibility, channel.archived_at.is_some())?;
 
     // Skip if already an active member — prevents duplicate join notifications.
     // Fail closed on DB errors rather than falling through to add_member.
@@ -3693,11 +3646,7 @@ pub(crate) async fn join_channel_as_self(
     {
         return Ok(SelfJoinOutcome::AlreadyMember);
     }
-    if channel.admin_adds {
-        return Err(anyhow::anyhow!(
-            "only owners and admins can add people to this channel"
-        ));
-    }
+    channel_authz::self_join_admission(channel.admin_adds)?;
 
     // A self-join gets the channel's `join_role`, read by `put_member` under
     // the membership lock: member in a normal channel, guest in an announce

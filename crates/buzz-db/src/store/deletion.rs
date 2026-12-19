@@ -127,6 +127,9 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "join_policy_acceptances",
     "media_uploaders",
     "media_publications",
+    "membership_authority_lists",
+    "membership_authority_request_events",
+    "membership_authority_requests",
     "moderation_actions",
     "moderation_reports",
     "outbox",
@@ -241,6 +244,9 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "thread_heads",
     "moderation_reports",
     "api_tokens",
+    "membership_authority_request_events",
+    "membership_authority_requests",
+    "membership_authority_lists",
     "channel_members",
     "thread_metadata",
     "moderation_actions",
@@ -11151,6 +11157,186 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .await
         .expect("create group");
         (owner, agent, group)
+    }
+
+    /// A membership authority's list cannot be accepted once its community is
+    /// fenced for deletion, and the purge removes the lists and requests
+    /// of that community and no others.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn membership_authority_tables_refuse_writes_after_the_fence_and_are_purged() {
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        /// A channel naming a fresh authority, one accepted list and one
+        /// pending request. Returns what a later list needs.
+        async fn seed(db: &Db, community: CommunityId) -> (nostr::Keys, Uuid, String) {
+            let (authority, creator) = (nostr::Keys::generate(), nostr::Keys::generate());
+            let channel = Uuid::new_v4();
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(9007), "")
+                .tags([
+                    nostr::Tag::parse(["h", &channel.to_string()]).expect("h tag"),
+                    nostr::Tag::parse(["name", "sealed"]).expect("name tag"),
+                ])
+                .sign_with_keys(&creator)
+                .expect("sign create");
+            db.create_channel_with_event(
+                Scope::Channel(community, channel),
+                crate::channel::NewChannel {
+                    name: &format!("sealed-{}", channel.simple()),
+                    channel_type: ChannelType::Stream,
+                    visibility: ChannelVisibility::Private,
+                    description: None,
+                    created_by: &creator.public_key().to_bytes(),
+                    ttl_seconds: None,
+                    labels: &[],
+                    unlisted: false,
+                    admin_adds: false,
+                    handle: None,
+                    mentionable: false,
+                    membership_authority: Some(&authority.public_key().to_bytes()),
+                    members: &[],
+                },
+                &event,
+            )
+            .await
+            .expect("create sealed channel");
+            let creator_hex = creator.public_key().to_hex();
+            let write = list(db, community, &authority, channel, &creator_hex, 0)
+                .await
+                .expect("apply first list");
+            assert!(
+                matches!(
+                    write,
+                    crate::membership_authority::AuthorityListWrite::Applied(_)
+                ),
+                "{write:?}"
+            );
+            let mut writer = db
+                .begin_event_write_transaction(crate::WriteScope::Community(community))
+                .await
+                .expect("admit request seed");
+            sqlx::query(
+                "INSERT INTO membership_authority_requests \
+                 (community_id, channel_id, request_id, pubkey, after_seq) \
+                 VALUES ($1, $2, $3, $3, 1)",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(vec![7_u8; 32])
+            .execute(writer.conn())
+            .await
+            .expect("seed request");
+            writer.commit().await.expect("commit request");
+            (authority, channel, creator_hex)
+        }
+        /// The authority's list `step` seconds after the first.
+        async fn list(
+            db: &Db,
+            community: CommunityId,
+            authority: &nostr::Keys,
+            channel: Uuid,
+            creator: &str,
+            step: u64,
+        ) -> Result<crate::membership_authority::AuthorityListWrite> {
+            // Not the authority's own key: a builder drops a self-mention.
+            let owner = nostr::Keys::generate().public_key().to_hex();
+            let tags = [
+                vec!["d".to_owned(), channel.to_string()],
+                vec!["t".to_owned(), "stream".to_owned()],
+                vec!["P".to_owned(), creator.to_owned()],
+                vec!["community".to_owned(), community.as_uuid().to_string()],
+                vec!["p".to_owned(), owner, String::new(), "owner".to_owned()],
+            ];
+            let at = nostr::Timestamp::now().as_secs() - 100 + step;
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(39002), "")
+                .tags(
+                    tags.into_iter()
+                        .map(|tag| nostr::Tag::parse(tag).expect("tag")),
+                )
+                .custom_created_at(nostr::Timestamp::from(at))
+                .sign_with_keys(authority)
+                .expect("sign list");
+            db.apply_authority_list(
+                Scope::Channel(community, channel),
+                &event,
+                nostr::Timestamp::now().as_secs(),
+            )
+            .await
+        }
+        async fn kept(db: &Db, community: CommunityId) -> (i64, i64) {
+            let count = |table: &'static str| {
+                let sql = if table == "lists" {
+                    "SELECT count(*) FROM membership_authority_lists WHERE community_id = $1"
+                } else {
+                    "SELECT count(*) FROM membership_authority_requests WHERE community_id = $1"
+                };
+                sqlx::query_scalar::<_, i64>(sql)
+                    .bind(community.as_uuid())
+                    .fetch_one(&db.pool)
+            };
+            (
+                count("lists").await.expect("count lists"),
+                count("requests").await.expect("count requests"),
+            )
+        }
+
+        let (_, scratch) = scratch_desired_state_database("deletion_authority").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            max_connections: 5,
+            min_connections: 0,
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                crate::Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let (authority, channel, creator) = seed(&db, community).await;
+        seed(&db, bystander).await;
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        list(&db, community, &authority, channel, &creator, 1)
+            .await
+            .expect_err("a fenced community accepts no list");
+        assert_eq!(kept(&db, community).await, (1, 1));
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("membership_authority_lists"), Some(&1));
+        assert_eq!(deleted.get("membership_authority_requests"), Some(&1));
+        assert_eq!(kept(&db, community).await, (0, 0));
+        assert_eq!(kept(&db, bystander).await, (1, 1));
     }
 
     /// Once a community is fenced for deletion, admission refuses its writes
