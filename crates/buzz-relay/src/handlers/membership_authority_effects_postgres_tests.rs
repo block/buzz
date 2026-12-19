@@ -616,62 +616,11 @@ async fn a_membership_notification_follows_the_re_signed_roster_and_admins() {
     assert!(admins <= notice, "admins {admins} after the 44100 {notice}");
 }
 
-/// A failed post-commit re-sign of a channel's roster (kind:39002) leaves it
-/// stale until something re-signs it, and the next membership change does: it
-/// builds the roster from the `channel_members` table under the channel's
-/// lock, not from the live event, whether or not the table changed since the
-/// failure, so the roster then matches the table. (A pure resend of the
-/// request that failed is answered as a duplicate and re-signs nothing: that gap
-/// is silent until the next change.) No new transaction wraps the re-sign.
-/// Mutation: build the roster from the live event's tags instead of the table
-/// in `store_group_members_event`, or skip the roster when the table is
-/// unchanged → the second assertion is RED.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_roster_left_stale_by_a_failed_re_sign_is_re_signed_by_the_next_change() {
-    let state = with_flag(&state().await, true);
-    let tenant = community(&state, "roster-heals-on-next-change").await;
-    let (creator, first, second) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
-    let add = |who: &Keys| {
-        EventBuilder::new(Kind::Custom(9000), "")
-            .tags([
-                Tag::parse(["h", &channel.to_string()]).expect("h tag"),
-                Tag::parse(["p", &who.public_key().to_hex()]).expect("p tag"),
-            ])
-            .sign_with_keys(&creator)
-            .expect("sign")
-    };
-    let table = || async {
-        let mut keys: Vec<String> = sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT pubkey FROM channel_members WHERE community_id = $1 AND channel_id = $2 \
-             AND removed_at IS NULL",
-        )
-        .bind(tenant.community().as_uuid())
-        .bind(channel)
-        .fetch_all(state.db.pool())
-        .await
-        .expect("members")
-        .into_iter()
-        .map(hex::encode)
-        .collect();
-        keys.sort();
-        keys
-    };
-    let roster = || async {
-        let mut keys: Vec<String> = group_state_tags(&state, &tenant, channel, 39002)
-            .await
-            .into_iter()
-            .filter(|tag| tag[0] == "p")
-            .map(|tag| tag[1].clone())
-            .collect();
-        keys.sort();
-        keys
-    };
-
-    // One failed re-sign: any write of a roster raises, as a database failure would.
+/// Any write of a roster raises, as a database failure would, until
+/// [`lift_roster_fault`].
+pub(super) async fn inject_roster_fault(state: &Arc<AppState>) {
     sqlx::query(
-        "CREATE FUNCTION fail_roster_write() RETURNS trigger LANGUAGE plpgsql AS \
+        "CREATE OR REPLACE FUNCTION fail_roster_write() RETURNS trigger LANGUAGE plpgsql AS \
          $$ BEGIN RAISE EXCEPTION 'injected fault: roster re-sign'; END $$",
     )
     .execute(state.db.pool())
@@ -684,27 +633,978 @@ async fn a_roster_left_stale_by_a_failed_re_sign_is_re_signed_by_the_next_change
     .execute(state.db.pool())
     .await
     .expect("fault trigger");
-    publish(&state, &tenant, &creator, add(&first))
-        .await
-        .expect("the add commits though its roster could not be signed");
-    assert!(table().await.contains(&first.public_key().to_hex()));
-    assert!(
-        !roster().await.contains(&first.public_key().to_hex()),
-        "the roster is stale after the failed re-sign"
-    );
+}
 
-    // The fault passes; the next change, of someone else, re-signs from the table.
+pub(super) async fn lift_roster_fault(state: &Arc<AppState>) {
     sqlx::query("DROP TRIGGER fail_roster_write ON events")
         .execute(state.db.pool())
         .await
         .expect("lift the fault");
-    publish(&state, &tenant, &creator, add(&second))
+}
+
+/// The channel's active members in the table, as sorted hex keys.
+pub(super) async fn members_table(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channel: uuid::Uuid,
+) -> Vec<String> {
+    let mut keys: Vec<String> = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT pubkey FROM channel_members WHERE community_id = $1 AND channel_id = $2 \
+         AND removed_at IS NULL",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_all(state.db.pool())
+    .await
+    .expect("members")
+    .into_iter()
+    .map(hex::encode)
+    .collect();
+    keys.sort();
+    keys
+}
+
+/// The keys the live roster (kind:39002) names, sorted.
+pub(super) async fn roster_keys(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channel: uuid::Uuid,
+) -> Vec<String> {
+    let mut keys: Vec<String> = group_state_tags(state, tenant, channel, 39002)
         .await
-        .expect("the next change");
+        .into_iter()
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| tag[1].clone())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// A kind:9000 or kind:9001 by `creator` for `who` in `channel`.
+pub(super) fn command(kind: u16, channel: uuid::Uuid, creator: &Keys, who: &Keys) -> nostr::Event {
+    EventBuilder::new(Kind::Custom(kind), "")
+        .tags([
+            Tag::parse(["h", &channel.to_string()]).expect("h tag"),
+            Tag::parse(["p", &who.public_key().to_hex()]).expect("p tag"),
+        ])
+        .sign_with_keys(creator)
+        .expect("sign")
+}
+
+/// A channel with `first` removed after a failed roster re-sign: the table
+/// has no `first`, the live roster still names it, and the removal's refresh
+/// is queued. The fault is still in place.
+async fn channel_with_a_stale_roster(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    first: &Keys,
+) -> uuid::Uuid {
+    let channel = create_channel(state, tenant, creator, &[&["visibility", "private"]]).await;
+    publish(
+        state,
+        tenant,
+        creator,
+        command(9000, channel, creator, first),
+    )
+    .await
+    .expect("the add");
+    assert!(roster_keys(state, tenant, channel)
+        .await
+        .contains(&first.public_key().to_hex()));
+    // The add's own follow-up is done (the worker ran it), so the only item
+    // left is the one the removal queues.
+    sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("the add's item is done");
+    inject_roster_fault(state).await;
+    publish(
+        state,
+        tenant,
+        creator,
+        command(9001, channel, creator, first),
+    )
+    .await
+    .expect("the removal commits though its roster could not be signed");
+    let first_hex = first.public_key().to_hex();
+    assert!(!members_table(state, tenant, channel)
+        .await
+        .contains(&first_hex));
+    assert!(
+        roster_keys(state, tenant, channel)
+            .await
+            .contains(&first_hex),
+        "the roster is stale after the failed re-sign"
+    );
+    channel
+}
+
+/// A membership change that a roster re-sign failed after leaves the
+/// durable follow-up it queued with the change: the outbox worker alone
+/// re-signs the roster from `channel_members`, with no further membership
+/// change, and signs nothing when the roster is already in step.
+/// Mutation: drop `queue_discovery_refresh` from `remove_member_with_event` or
+/// from `put_members_with_event` → no item, the roster stays stale (RED); make the worker skip the roster
+/// (`skip_unchanged` with no roster read) → the roster stays stale (RED); sign
+/// the roster even when fresh → the second half goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_outbox_retry_alone_re_signs_a_roster_a_failed_re_sign_left_stale() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-heals-by-outbox").await;
+    let (creator, first) = (Keys::generate(), Keys::generate());
+    let channel = channel_with_a_stale_roster(&state, &tenant, &creator, &first).await;
+    lift_roster_fault(&state).await;
+
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("due");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let mut worker = super::authority_discovery_worker::worker(&state);
+    worker.tick(&shutdown).await.expect("tick");
     assert_eq!(
-        roster().await,
-        table().await,
+        roster_keys(&state, &tenant, channel).await,
+        members_table(&state, &tenant, channel).await,
+        "the worker re-signed the roster from the table"
+    );
+    assert!(!roster_keys(&state, &tenant, channel)
+        .await
+        .contains(&first.public_key().to_hex()));
+
+    // The roster is in step: a refresh signs nothing again.
+    let id_before = roster_event_id(&state, &tenant, channel).await;
+    super::side_effects::refresh_group_discovery_events(&tenant, &state, channel)
+        .await
+        .expect("refresh");
+    assert_eq!(
+        roster_event_id(&state, &tenant, channel).await,
+        id_before,
+        "a roster already in step is not signed again"
+    );
+
+    // An add whose roster failed to be signed is retried the same way.
+    let second = Keys::generate();
+    sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("done");
+    inject_roster_fault(&state).await;
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        command(9000, channel, &creator, &second),
+    )
+    .await
+    .expect("the add commits");
+    lift_roster_fault(&state).await;
+    assert!(!roster_keys(&state, &tenant, channel)
+        .await
+        .contains(&second.public_key().to_hex()));
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("due");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    worker.tick(&shutdown).await.expect("tick");
+    assert_eq!(
+        roster_keys(&state, &tenant, channel).await,
+        members_table(&state, &tenant, channel).await
+    );
+    assert!(roster_keys(&state, &tenant, channel)
+        .await
+        .contains(&second.public_key().to_hex()));
+}
+
+async fn roster_event_id(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channel: uuid::Uuid,
+) -> String {
+    sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT id FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 39002 \
+         AND deleted_at IS NULL",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_one(state.db.pool())
+    .await
+    .map(hex::encode)
+    .expect("the live roster")
+}
+
+/// The channel's active members and roles in the table, sorted.
+pub(super) async fn members_with_roles(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channel: uuid::Uuid,
+) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = sqlx::query_as::<_, (Vec<u8>, String)>(
+        "SELECT pubkey, role::text FROM channel_members WHERE community_id = $1 \
+         AND channel_id = $2 AND removed_at IS NULL",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_all(state.db.pool())
+    .await
+    .expect("members")
+    .into_iter()
+    .map(|(key, role)| (hex::encode(key), role))
+    .collect();
+    rows.sort();
+    rows
+}
+
+/// The strong read of a channel's current list that the CLI builds an
+/// upgrade from: the members and roles it names, sorted, or the refusal.
+pub(super) async fn strong_roster(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    reader: &Keys,
+    channel: uuid::Uuid,
+) -> Result<Vec<(String, String)>, String> {
+    let filters = serde_json::json!([{
+        "kinds": [39002],
+        "#d": [channel.to_string()],
+        "consistency": "strong",
+    }]);
+    let rows =
+        crate::api::bridge::query_member_events_as(state, tenant, reader.public_key(), &filters)
+            .await
+            .map_err(|status| status.to_string())?;
+    let mut members: Vec<(String, String)> = rows
+        .iter()
+        .flat_map(|row| row["tags"].as_array().cloned().unwrap_or_default())
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| {
+            (
+                tag[1].as_str().expect("key").to_owned(),
+                tag[3].as_str().expect("role").to_owned(),
+            )
+        })
+        .collect();
+    members.sort();
+    Ok(members)
+}
+
+/// A strong read of the channel's current list (`consistency: "strong"`, as the
+/// CLI reads the base of an upgrade) compares the relay's roster with
+/// `channel_members` and re-signs it first when they differ: after a removal
+/// whose re-sign failed it fails (503) while the refresh cannot be done and
+/// never answers the stale list; once it can, it answers the roster re-signed
+/// from the table, with the removed key out. Nothing about a queued item is
+/// consulted.
+/// Mutation: skip the refresh in `refresh_stale_member_lists` → the strong
+/// read returns the removed key (RED); swallow its failure → the first read
+/// returns the stale list instead of failing (RED). (A roster wrongly judged
+/// stale costs only a refresh, which signs nothing when the roster is in step:
+/// the last assertion holds either way.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_read_of_the_roster_never_serves_a_list_that_a_removal_left_stale() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read").await;
+    let (creator, first) = (Keys::generate(), Keys::generate());
+    let first_hex = first.public_key().to_hex();
+    let channel = channel_with_a_stale_roster(&state, &tenant, &creator, &first).await;
+
+    let failed = strong_roster(&state, &tenant, &creator, channel).await;
+    assert!(failed.is_err(), "a stale list was served: {failed:?}");
+
+    lift_roster_fault(&state).await;
+    let members = strong_roster(&state, &tenant, &creator, channel)
+        .await
+        .expect("the strong read");
+    assert!(!members.iter().any(|(key, _)| *key == first_hex));
+    assert_eq!(members, members_with_roles(&state, &tenant, channel).await);
+
+    // The roster is in step: a strong read signs nothing.
+    let id_before = roster_event_id(&state, &tenant, channel).await;
+    strong_roster(&state, &tenant, &creator, channel)
+        .await
+        .expect("the strong read");
+    assert_eq!(roster_event_id(&state, &tenant, channel).await, id_before);
+}
+
+/// The same when the retries are used up: the removal's follow-up is gone (the
+/// worker gave up, or the item was lost), so nothing queued says the roster
+/// is behind, and the strong read still finds it from the table.
+/// Mutation: ask whether an outbox item is pending instead of comparing → the
+/// stale roster is served (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_read_finds_a_stale_roster_with_no_follow_up_left() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read-exhausted").await;
+    let (creator, first) = (Keys::generate(), Keys::generate());
+    let channel = channel_with_a_stale_roster(&state, &tenant, &creator, &first).await;
+    sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("no follow-up");
+    lift_roster_fault(&state).await;
+    let members = strong_roster(&state, &tenant, &creator, channel)
+        .await
+        .expect("the strong read");
+    assert_eq!(members, members_with_roles(&state, &tenant, channel).await);
+    assert!(!members
+        .iter()
+        .any(|(key, _)| *key == first.public_key().to_hex()));
+}
+
+/// The same through a leave (kind:9022, `handle_leave_request` to
+/// `Db::remove_member`), which queues no retry: the member's own departure whose
+/// roster re-sign failed is not served as a roster that still names them.
+/// Mutation: as above → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_read_never_serves_a_roster_that_still_names_someone_who_left() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read-leave").await;
+    let (creator, leaver) = (Keys::generate(), Keys::generate());
+    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        command(9000, channel, &creator, &leaver),
+    )
+    .await
+    .expect("the add");
+    // A leave queues no follow-up (it removes through `Db::remove_member`), so
+    // nothing but the table says the roster is behind.
+    sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+        .bind(channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("the add's item is done");
+    inject_roster_fault(&state).await;
+    let leave = EventBuilder::new(Kind::Custom(9022), "")
+        .tags([Tag::parse(["h", &channel.to_string()]).expect("h tag")])
+        .sign_with_keys(&leaver)
+        .expect("sign");
+    publish(&state, &tenant, &leaver, leave)
+        .await
+        .expect("the leave commits though its roster could not be signed");
+    let leaver_hex = leaver.public_key().to_hex();
+    let queued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE channel_id = $1 AND kind = $2")
+            .bind(channel)
+            .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("count");
+    assert_eq!(queued, 0, "a leave queues no retry");
+    assert!(!members_table(&state, &tenant, channel)
+        .await
+        .contains(&leaver_hex));
+    assert!(roster_keys(&state, &tenant, channel)
+        .await
+        .contains(&leaver_hex));
+
+    assert!(strong_roster(&state, &tenant, &creator, channel)
+        .await
+        .is_err());
+    lift_roster_fault(&state).await;
+    let members = strong_roster(&state, &tenant, &creator, channel)
+        .await
+        .expect("the strong read");
+    assert!(!members.iter().any(|(key, _)| *key == leaver_hex));
+    assert_eq!(members, members_with_roles(&state, &tenant, channel).await);
+}
+
+/// A role change on someone who stays a member (member to admin, then back
+/// down) changes no timestamp of the table, only the role in the roster, and is
+/// caught by comparing content: each stale roster is refused while its
+/// re-sign fails, and the read after the fault answers the table's role.
+/// Mutation: compare only the keys → the stale role is served (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_read_catches_a_role_change_on_an_active_member() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read-role").await;
+    let (creator, member) = (Keys::generate(), Keys::generate());
+    let member_hex = member.public_key().to_hex();
+    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        command(9000, channel, &creator, &member),
+    )
+    .await
+    .expect("the add");
+    let with_role = |role: &str| {
+        EventBuilder::new(Kind::Custom(9000), "")
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).expect("h tag"),
+                Tag::parse(["p", &member_hex]).expect("p tag"),
+                Tag::parse(["role", role]).expect("role tag"),
+            ])
+            .sign_with_keys(&creator)
+            .expect("sign")
+    };
+    for role in ["admin", "member"] {
+        inject_roster_fault(&state).await;
+        publish(&state, &tenant, &creator, with_role(role))
+            .await
+            .unwrap_or_else(|e| panic!("the change to {role}: {e}"));
+        assert!(
+            members_with_roles(&state, &tenant, channel)
+                .await
+                .contains(&(member_hex.clone(), role.to_owned())),
+            "the table has the {role} role"
+        );
+        assert!(
+            strong_roster(&state, &tenant, &creator, channel)
+                .await
+                .is_err(),
+            "the stale role is not served"
+        );
+        lift_roster_fault(&state).await;
+        let members = strong_roster(&state, &tenant, &creator, channel)
+            .await
+            .expect("the strong read");
+        assert!(members.contains(&(member_hex.clone(), role.to_owned())));
+        assert_eq!(members, members_with_roles(&state, &tenant, channel).await);
+        sqlx::query("DROP FUNCTION fail_roster_write()")
+            .execute(state.db.pool())
+            .await
+            .expect("drop the fault function");
+    }
+}
+
+/// A channel whose current list is its authority's is read as published: the
+/// table follows the list, so a table that differs (here a member removed
+/// behind it) is not the list's staleness. The strong read returns the
+/// authority's list, signs nothing and does not fail, even where a roster
+/// write would.
+/// The relay never signs a list for such a channel, so this is a guard on the
+/// rule rather than on one line.
+/// Mutation: let the comparison run for a channel with an authority and let the
+/// relay sign its list (drop the `membership_authority` early return of
+/// `store_group_members_event` and the authority skip of `relay_roster_checks`,
+/// and its `pubkey` filter) → the refresh is refused and the read fails (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_read_serves_an_authoritys_list_as_published() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read-authority").await;
+    let channel = sealed(&state, &tenant).await;
+    let (owner, member) = (key(), key());
+    let published = list(
+        &tenant,
+        &channel,
+        now() - 50,
+        &[(&owner, "owner"), (&member, "member")],
+    );
+    publish(&state, &tenant, &channel.authority, published.clone())
+        .await
+        .expect("the list");
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = now() WHERE community_id = $1 \
+         AND channel_id = $2 AND pubkey = decode($3, 'hex')",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel.channel)
+    .bind(&member)
+    .execute(state.db.pool())
+    .await
+    .expect("the table moves ahead of the list");
+    inject_roster_fault(&state).await;
+
+    let filters = serde_json::json!([{
+        "kinds": [39002],
+        "#d": [channel.channel.to_string()],
+        "consistency": "strong",
+    }]);
+    let rows = crate::api::bridge::query_member_events_as(
+        &state,
+        &tenant,
+        channel.authority.public_key(),
+        &filters,
+    )
+    .await
+    .expect("the authority's list is served");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], published.id.to_hex());
+}
+
+/// A failed post-commit re-sign of a channel's roster (kind:39002) leaves it
+/// stale until something re-signs it. The change's queued follow-up does (see
+/// `the_outbox_retry_alone_re_signs_a_roster_a_failed_re_sign_left_stale`),
+/// and so does the next membership change, which builds the roster from the
+/// `channel_members` table under the channel's lock, not from the live event,
+/// whether or not the table changed since the failure. No new transaction wraps
+/// the re-sign.
+/// Mutation: build the roster from the live event's tags instead of the table
+/// in `store_group_members_event`, or skip the roster when the table is
+/// unchanged → the second assertion is RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_roster_left_stale_by_a_failed_re_sign_is_re_signed_by_the_next_change() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-heals-on-next-change").await;
+    let (creator, first, second) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    inject_roster_fault(&state).await;
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        command(9000, channel, &creator, &first),
+    )
+    .await
+    .expect("the add commits though its roster could not be signed");
+    assert!(members_table(&state, &tenant, channel)
+        .await
+        .contains(&first.public_key().to_hex()));
+    assert!(
+        !roster_keys(&state, &tenant, channel)
+            .await
+            .contains(&first.public_key().to_hex()),
+        "the roster is stale after the failed re-sign"
+    );
+
+    // The fault passes; the next change, of someone else, re-signs from the table.
+    lift_roster_fault(&state).await;
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        command(9000, channel, &creator, &second),
+    )
+    .await
+    .expect("the next change");
+    assert_eq!(
+        roster_keys(&state, &tenant, channel).await,
+        members_table(&state, &tenant, channel).await,
         "the roster matches the table"
     );
-    assert!(roster().await.contains(&first.public_key().to_hex()));
+    assert!(roster_keys(&state, &tenant, channel)
+        .await
+        .contains(&first.public_key().to_hex()));
+}
+
+/// Members added together (here one kind:9000 naming four) share a
+/// `joined_at`, so the table does not fix the order it lists them in. A roster
+/// that names the same members in another order is the same roster: a strong
+/// read serves it as it is, signs nothing and does not fail, even where a
+/// roster write would.
+/// Mutation: compare the members in order (digest the live list's `p` tags
+/// unsorted, or the identity tags in order, in `stale_member_lists`) → the
+/// roster is read as stale (RED). (A refresh of a roster that is only
+/// reordered signs nothing, so the read still succeeds; the comparison is what
+/// is asserted.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_read_does_not_re_sign_a_roster_that_lists_the_same_members_in_another_order() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read-order").await;
+    let creator = Keys::generate();
+    let added: Vec<Keys> = (0..4).map(|_| Keys::generate()).collect();
+    let channel = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    let mut tags = vec![Tag::parse(["h", &channel.to_string()]).expect("h tag")];
+    tags.extend(
+        added
+            .iter()
+            .map(|who| Tag::parse(["p", &who.public_key().to_hex()]).expect("p tag")),
+    );
+    let bulk = EventBuilder::new(Kind::Custom(9000), "")
+        .tags(tags)
+        .sign_with_keys(&creator)
+        .expect("sign");
+    publish(&state, &tenant, &creator, bulk)
+        .await
+        .expect("the bulk add");
+
+    // The relay signs the roster again with its members in the reverse order.
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let mut snapshot = state
+        .db
+        .lock_member_snapshot(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            &relay_pubkey,
+        )
+        .await
+        .expect("lock");
+    let table_order: Vec<String> = snapshot
+        .members
+        .iter()
+        .map(|member| hex::encode(&member.pubkey))
+        .collect();
+    assert_eq!(table_order.len(), 5, "the creator and the four");
+    let mut reversed = snapshot.members.clone();
+    reversed.reverse();
+    let tags = buzz_db::channel::group_members_tags(
+        &channel.to_string(),
+        snapshot.identity.as_ref(),
+        &reversed,
+    )
+    .expect("tags");
+    let at = snapshot
+        .latest_member_event_timestamp()
+        .await
+        .expect("the live roster's time")
+        .map(|time| time + 1)
+        .expect("a live roster");
+    let permuted = EventBuilder::new(Kind::Custom(39002), "")
+        .tags(tags)
+        .allow_self_tagging()
+        .custom_created_at(nostr::Timestamp::from(at))
+        .sign_with_keys(&state.relay_keypair)
+        .expect("sign");
+    let (_, inserted) = snapshot
+        .replace_member_event(&permuted)
+        .await
+        .expect("replace");
+    assert!(inserted);
+    snapshot.release().await.expect("release");
+    let before = roster_event_id(&state, &tenant, channel).await;
+    assert_eq!(before, permuted.id.to_hex());
+    assert_ne!(
+        group_state_tags(&state, &tenant, channel, 39002)
+            .await
+            .into_iter()
+            .filter(|tag| tag[0] == "p")
+            .map(|tag| tag[1].clone())
+            .collect::<Vec<_>>(),
+        table_order,
+        "the live roster lists the members in another order than the table"
+    );
+
+    assert!(
+        stale_member_lists(&state, &tenant, &[channel])
+            .await
+            .is_empty(),
+        "the same members in another order are not stale"
+    );
+    inject_roster_fault(&state).await;
+    let members = strong_roster(&state, &tenant, &creator, channel)
+        .await
+        .expect("the strong read serves the roster as it is");
+    assert_eq!(members, members_with_roles(&state, &tenant, channel).await);
+    assert_eq!(
+        roster_event_id(&state, &tenant, channel).await,
+        before,
+        "nothing was signed"
+    );
+    lift_roster_fault(&state).await;
+}
+
+/// The sqlx statements run while `work` is polled on this thread.
+async fn statements_run<T>(work: impl std::future::Future<Output = T>) -> (T, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct Counter(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Counter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "sqlx::query" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(Counter(count.clone())),
+    );
+    let out = work.await;
+    drop(guard);
+    (out, count.load(Ordering::SeqCst))
+}
+
+/// A strong member list read checks every relay-signed list it names, however
+/// many: 250 channels (as shipped clients read them) where one roster is stale
+/// answers with that one re-signed and every list fresh, and one whose re-sign
+/// fails fails the whole read (503). The check is batched: the statements it
+/// runs do not grow with the channels named, and it re-signs nothing that is in
+/// step.
+/// Mutation: look at only the first N channels or none (skip the comparison) →
+/// the stale list is served stale (RED); compare one channel per statement →
+/// the statement counts differ (RED). (Refreshing a channel that is not stale
+/// is harmless by design: the refresh signs nothing for a roster in step, so
+/// the last assertions hold either way.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_strong_roster_read_of_many_channels_checks_them_all_in_a_few_statements() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-strong-read-many").await;
+    let creator = Keys::generate();
+    let victim = Keys::generate();
+    let mut channels = Vec::new();
+    for _ in 0..250 {
+        channels
+            .push(create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await);
+    }
+    // The last channel, the furthest a first-N check would miss, goes stale: a
+    // member added while the roster write fails.
+    let stale = *channels.last().expect("channels");
+    inject_roster_fault(&state).await;
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        command(9000, stale, &creator, &victim),
+    )
+    .await
+    .expect("the add commits though its roster could not be signed");
+    let victim_hex = victim.public_key().to_hex();
+    assert!(!roster_keys(&state, &tenant, stale)
+        .await
+        .contains(&victim_hex));
+    let before = roster_event_id(&state, &tenant, channels[0]).await;
+
+    let read = |names: &[uuid::Uuid], tag: &str| {
+        let filter = serde_json::json!({
+            "kinds": [39002],
+            tag: names.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "consistency": "strong",
+        });
+        let (state, tenant, creator) = (state.clone(), tenant.clone(), creator.clone());
+        async move {
+            crate::api::bridge::query_member_events_as(
+                &state,
+                &tenant,
+                creator.public_key(),
+                &serde_json::json!([filter]),
+            )
+            .await
+        }
+    };
+    // The refresh cannot be done: the whole read fails, whichever tag names the
+    // channels.
+    for tag in ["#d", "#h"] {
+        assert_eq!(
+            read(&channels, tag).await.expect_err("fails"),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{tag}"
+        );
+    }
+    lift_roster_fault(&state).await;
+    let rows = read(&channels, "#d").await.expect("the 250 channels");
+    assert_eq!(rows.len(), 250);
+    let served: Vec<String> = rows
+        .iter()
+        .filter(|row| row["tags"][0][1] == stale.to_string())
+        .flat_map(|row| row["tags"].as_array().cloned().unwrap_or_default())
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| tag[1].as_str().expect("key").to_owned())
+        .collect();
+    assert!(
+        served.contains(&victim_hex),
+        "the stale list is served fresh"
+    );
+    assert_eq!(
+        roster_keys(&state, &tenant, stale).await,
+        members_table(&state, &tenant, stale).await
+    );
+    assert_eq!(
+        roster_event_id(&state, &tenant, channels[0]).await,
+        before,
+        "a list that was in step is not signed again"
+    );
+
+    // What the check costs does not grow with the channels it names.
+    let (few, many) = {
+        let (_, few) = statements_run(stale_member_lists(&state, &tenant, &channels[..2])).await;
+        let (_, many) = statements_run(stale_member_lists(&state, &tenant, &channels)).await;
+        (few, many)
+    };
+    assert!(few >= 1, "the statements are counted");
+    assert_eq!(
+        few.max(3),
+        many.max(3),
+        "{few} statements for 2, {many} for 250"
+    );
+    assert!(many <= 3, "{many} statements for 250 channels");
+}
+
+async fn stale_member_lists(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channels: &[uuid::Uuid],
+) -> Vec<uuid::Uuid> {
+    crate::handlers::side_effects::stale_member_lists(tenant, state, channels)
+        .await
+        .expect("the comparison")
+}
+
+/// A channel with one member of every role, a created-and-added mix, signed by
+/// the builder (the real refresh) and then checked.
+async fn channel_with_every_role(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+) -> uuid::Uuid {
+    let channel = create_channel(state, tenant, creator, &[&["visibility", "private"]]).await;
+    for role in ["owner", "admin", "member", "guest", "bot", "writer"] {
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                 VALUES ($1, $2, $3, $4::member_role)",
+            )
+            .bind(tenant.community().as_uuid())
+            .bind(channel)
+            .bind(Keys::generate().public_key().to_bytes().as_slice())
+            .bind(role)
+            .execute(state.db.pool())
+            .await
+            .expect("a member");
+        }
+    }
+    crate::handlers::side_effects::refresh_group_discovery_events(tenant, state, channel)
+        .await
+        .expect("the builder signs the roster");
+    channel
+}
+
+/// The roster check compares a digest of `channel_members` (SQL) with a digest
+/// of the `p` tags the builder (`group_members_tags`) wrote, so the two
+/// renderings have to agree for every role the table can hold, or a roster in
+/// step reads as stale (every read re-signs) or one out of step reads as fresh
+/// (a stale list is served). With a member of every role and the roster signed
+/// by the builder, the two digests are equal and the channel is fresh; a role
+/// change in the table is stale though no key moved; and the check is of the
+/// identity too.
+/// Mutation: render the role differently on one side (`upper(cm.role::text)` in
+/// the table's digest, or the tag's third element instead of its fourth in the
+/// list's) → the digests differ (RED); drop the identity comparison → the
+/// relabelled channel is fresh (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_members_digest_in_sql_is_the_digest_of_the_roster_the_builder_signs() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-digest-roles").await;
+    let creator = Keys::generate();
+    let channel = channel_with_every_role(&state, &tenant, &creator).await;
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let check = |state: Arc<AppState>| {
+        let (tenant, relay_pubkey) = (tenant.clone(), relay_pubkey);
+        async move {
+            state
+                .db
+                .relay_roster_checks(
+                    buzz_db::Scope::Channels(tenant.community(), vec![channel]),
+                    &relay_pubkey,
+                )
+                .await
+                .expect("the check")
+                .remove(&channel)
+                .expect("a relay-signed roster")
+        }
+    };
+    let found = check(state.clone()).await;
+    assert_eq!(found.table_members.count, 13, "the creator and twelve");
+    assert_eq!(
+        found.live_members, found.table_members,
+        "same members and roles"
+    );
+    assert!(stale_member_lists(&state, &tenant, &[channel])
+        .await
+        .is_empty());
+
+    // The same member, another role: no key moved, and the roster is stale.
+    sqlx::query(
+        "UPDATE channel_members SET role = 'admin' WHERE community_id = $1 AND channel_id = $2 \
+         AND role = 'writer'",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .execute(state.db.pool())
+    .await
+    .expect("change roles");
+    assert_eq!(
+        stale_member_lists(&state, &tenant, &[channel]).await,
+        vec![channel]
+    );
+    crate::handlers::side_effects::refresh_group_discovery_events(&tenant, &state, channel)
+        .await
+        .expect("refresh");
+    assert!(stale_member_lists(&state, &tenant, &[channel])
+        .await
+        .is_empty());
+
+    // The identity is part of the roster: a relabelled channel is stale.
+    sqlx::query(
+        "UPDATE channels SET labels = ARRAY['renamed'] WHERE community_id = $1 AND id = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .execute(state.db.pool())
+    .await
+    .expect("relabel");
+    assert_eq!(
+        stale_member_lists(&state, &tenant, &[channel]).await,
+        vec![channel]
+    );
+}
+
+/// What the check reads does not grow with the members: a channel with 5,000
+/// of them costs the same statements as one with two, and its members cross
+/// from the database as a count and a digest, not as rows.
+/// Mutation: read the members as rows (`get_members`-style) → the statement
+/// count is unchanged, but the answer carries rows: this asserts the digest's
+/// shape instead — a roster with 5,001 members is one fresh digest.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_channel_with_thousands_of_members_is_checked_as_one_digest() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "roster-digest-big").await;
+    let creator = Keys::generate();
+    let big = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    let small = create_channel(&state, &tenant, &creator, &[&["visibility", "private"]]).await;
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         SELECT $1, $2, decode(md5(g::text) || md5((g + 1)::text), 'hex'), 'member' \
+         FROM generate_series(1, 5000) g",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(big)
+    .execute(state.db.pool())
+    .await
+    .expect("5,000 members");
+    crate::handlers::side_effects::refresh_group_discovery_events(&tenant, &state, big)
+        .await
+        .expect("the builder signs it");
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    // One call first, so a connection's own setup is not counted.
+    stale_member_lists(&state, &tenant, &[small]).await;
+    let (checks, many) = statements_run(async {
+        state
+            .db
+            .relay_roster_checks(
+                buzz_db::Scope::Channels(tenant.community(), vec![big, small]),
+                &relay_pubkey,
+            )
+            .await
+            .expect("the check")
+    })
+    .await;
+    let big_check = checks.get(&big).expect("the big channel");
+    assert_eq!(big_check.table_members.count, 5001);
+    assert_eq!(big_check.live_members, big_check.table_members);
+    assert_eq!(big_check.table_members.digest.len(), 32, "an md5, not rows");
+    assert!(many <= 3, "{many} statements");
+    assert!(stale_member_lists(&state, &tenant, &[big, small])
+        .await
+        .is_empty());
 }

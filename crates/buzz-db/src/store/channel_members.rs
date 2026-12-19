@@ -501,6 +501,38 @@ pub struct ChannelIdentity {
     pub created_by: Vec<u8>,
 }
 
+/// A count and a digest of a roster's members: `p` tags or `channel_members`
+/// rows, each as `<pubkey hex>:<role>` in pubkey order. Both sides are
+/// computed by the same SQL shape, so equal digests mean the same members with
+/// the same roles, and only the digests travel, never the rows.
+/// See [`Db::relay_roster_checks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDigest {
+    /// How many members.
+    pub count: i64,
+    /// `md5` of the members in pubkey order.
+    pub digest: String,
+}
+
+/// What a roster check compares for one channel: the identity tags the relay's
+/// live kind:39002 carries and the digest of its `p` tags, against the
+/// identity the channel has now and the digest of its active members.
+/// See [`Db::relay_roster_checks`].
+#[derive(Debug, Clone)]
+pub struct RosterCheck {
+    /// The channel's identity tags, as the roster publishes them.
+    pub identity: ChannelIdentity,
+    /// The relay's live list's tags other than its `p` tags.
+    pub live_other_tags: Vec<Vec<String>>,
+    /// The members the live list names.
+    pub live_members: MemberDigest,
+    /// The active members `channel_members` has.
+    pub table_members: MemberDigest,
+}
+
+/// `md5('')`: the digest of a roster with no members.
+pub const EMPTY_MEMBERS_DIGEST: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
 /// Why the relay may not sign the member list of a channel with a membership
 /// authority: only the authority's own list is the roster (NIP-MA).
 const RELAY_SIGNED_LIST_REFUSAL: &str =
@@ -542,6 +574,28 @@ impl LockedMemberSnapshot {
         .fetch_optional(self.tx.conn())
         .await?;
         Ok(value.map(|timestamp| timestamp.timestamp() as u64))
+    }
+
+    /// The tags of the relay's live kind:39002 of this channel, read behind the
+    /// lock, or `None` when it has none. A refresh compares them with the
+    /// roster it would sign and leaves a list that already says so alone.
+    pub async fn live_member_event_tags(&mut self) -> Result<Option<Vec<Vec<String>>>> {
+        let community_id = self.tx.community();
+        let tags: Option<String> = sqlx::query_scalar(
+            "SELECT tags::text FROM events WHERE community_id = $1 AND kind = 39002 \
+             AND pubkey = $2 AND channel_id = $3 AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(self.relay_pubkey.as_slice())
+        .bind(self.channel_id)
+        .fetch_optional(self.tx.conn())
+        .await?;
+        tags.map(|tags| {
+            serde_json::from_str::<Vec<Vec<String>>>(&tags)
+                .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))
+        })
+        .transpose()
     }
 
     /// Replace the relay-authored member snapshot on this guard's existing
@@ -1032,6 +1086,9 @@ pub(crate) async fn put_members_with_event(
             results.into_iter().filter_map(Result::err).collect(),
         ));
     }
+    // The relay re-signs the channel's roster after the commit, best effort; a
+    // failure is retried from this item, which commits with the membership.
+    crate::membership_authority::queue_discovery_refresh(&mut tx, channel_id).await?;
     tx.commit().await?;
     Ok(MemberPutEventWrite::Applied { stored, results })
 }
@@ -3487,6 +3544,10 @@ impl Db {
                 )
                 .await?);
         remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
+        // The relay re-signs the channel's roster after the commit, best
+        // effort; a failure is retried from this item, which commits with the
+        // removal.
+        crate::membership_authority::queue_discovery_refresh(&mut tx, channel_id).await?;
         tx.commit().await?;
         Ok((stored, true))
     }
@@ -3575,6 +3636,136 @@ impl Db {
     pub async fn get_members(&self, scope: Scope) -> Result<Vec<MemberRecord>> {
         let (community_id, channel_id) = scope.channel_key()?;
         get_members(&self.pool, community_id, channel_id).await
+    }
+
+    /// The facts a roster check needs for each of `scope`'s channels: the
+    /// identity and the digest of the active members in `channel_members`
+    /// against the tags and the digest of the `p` tags of the relay's live
+    /// kind:39002. Three statements on one writer connection, however many
+    /// channels are named and however many members they have: one row per
+    /// channel each time, the members only as a count and a digest, so a
+    /// channel with thousands of members costs what one with two does. A
+    /// channel is left out of the answer when the relay's list is not its
+    /// roster (it names a membership authority, whose lists are the roster and
+    /// which the table follows), when the relay has no live list for it
+    /// (nothing is served, which a taken-down list also is), or when it is
+    /// gone.
+    ///
+    /// The members are filtered as [`select_active_members`] filters them, and
+    /// each is `<pubkey hex>:<role text>`, which is what
+    /// [`group_members_tags`](crate::channel::group_members_tags) writes in a
+    /// `p` tag's first and fourth places; the digests are over that, in
+    /// pubkey order. A test holds the two renderings together.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "relay_roster_checks", system = "postgresql")]
+    pub async fn relay_roster_checks(
+        &self,
+        scope: Scope,
+        relay_pubkey: &[u8],
+    ) -> Result<HashMap<Uuid, RosterCheck>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        if channel_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let channels = sqlx::query_as::<_, (Uuid, String, Vec<String>, Vec<u8>)>(
+            "SELECT id, channel_type::text, labels, created_by \
+             FROM channels WHERE community_id = $1 AND id = ANY($2) AND deleted_at IS NULL \
+             AND membership_authority IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        if channels.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let eligible: Vec<Uuid> = channels.iter().map(|(id, ..)| *id).collect();
+        // The live list of each (the newest, the lowest id among ties, as one
+        // channel's read picks it): its other tags, and its `p` tags as a
+        // count and a digest.
+        let lists = sqlx::query_as::<_, (Uuid, String, i64, String)>(
+            "SELECT l.channel_id, \
+                    (SELECT coalesce(jsonb_agg(t), '[]'::jsonb) \
+                       FROM jsonb_array_elements(l.tags) t WHERE t->>0 <> 'p')::text, \
+                    (SELECT count(*) FROM jsonb_array_elements(l.tags) t WHERE t->>0 = 'p'), \
+                    (SELECT md5(coalesce(string_agg((t->>1) || ':' || coalesce(t->>3, ''), ',' \
+                                ORDER BY (t->>1) COLLATE \"C\"), '')) \
+                       FROM jsonb_array_elements(l.tags) t WHERE t->>0 = 'p') \
+             FROM (SELECT DISTINCT ON (channel_id) channel_id, tags FROM events \
+                   WHERE community_id = $1 AND kind = 39002 AND pubkey = $2 \
+                   AND channel_id = ANY($3) AND deleted_at IS NULL \
+                   ORDER BY channel_id, created_at DESC, id ASC) l",
+        )
+        .bind(community_id.as_uuid())
+        .bind(relay_pubkey)
+        .bind(&eligible)
+        .fetch_all(&mut *conn)
+        .await?;
+        if lists.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let with_list: Vec<Uuid> = lists.iter().map(|(id, ..)| *id).collect();
+        // scope-lint: roster: the roster check compares the member list, writers included
+        let members = sqlx::query_as::<_, (Uuid, i64, String)>(
+            "SELECT cm.channel_id, count(*), \
+                    md5(string_agg(encode(cm.pubkey, 'hex') || ':' || cm.role::text, ',' \
+                        ORDER BY encode(cm.pubkey, 'hex') COLLATE \"C\")) \
+             FROM channel_members cm \
+             JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id \
+                  AND c.deleted_at IS NULL \
+             WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.removed_at IS NULL \
+             GROUP BY cm.channel_id",
+        )
+        .bind(community_id.as_uuid())
+        .bind(&with_list)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut table: HashMap<Uuid, MemberDigest> = members
+            .into_iter()
+            .map(|(id, count, digest)| (id, MemberDigest { count, digest }))
+            .collect();
+        let mut identities: HashMap<Uuid, ChannelIdentity> = channels
+            .into_iter()
+            .map(|(id, channel_type, labels, created_by)| {
+                (
+                    id,
+                    ChannelIdentity {
+                        channel_type,
+                        labels,
+                        created_by,
+                    },
+                )
+            })
+            .collect();
+        let mut checks = HashMap::with_capacity(lists.len());
+        for (id, other, count, digest) in lists {
+            let Some(identity) = identities.remove(&id) else {
+                continue;
+            };
+            let live_other_tags = serde_json::from_str::<Vec<Vec<String>>>(&other)
+                .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))?;
+            checks.insert(
+                id,
+                RosterCheck {
+                    identity,
+                    live_other_tags,
+                    live_members: MemberDigest { count, digest },
+                    // A channel with no active member has no row: the digest
+                    // of nothing, as the list side computes it.
+                    table_members: table.remove(&id).unwrap_or_else(|| MemberDigest {
+                        count: 0,
+                        digest: EMPTY_MEMBERS_DIGEST.to_owned(),
+                    }),
+                },
+            );
+        }
+        Ok(checks)
     }
 
     /// Return a channel roster used to build or validate an event mutation.

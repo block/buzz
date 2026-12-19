@@ -1828,9 +1828,14 @@ async fn emit_addressable_discovery_event(
     Ok(())
 }
 
+/// Sign and store the relay's roster (kind:39002) of the channel `member_snapshot`
+/// holds, from its `channel_members` rows. With `skip_unchanged`, a live roster
+/// that already carries the tags is left as it is, so a refresh that was
+/// already done signs nothing again.
 async fn store_group_members_event(
     state: &Arc<AppState>,
     member_snapshot: &mut buzz_db::channel::LockedMemberSnapshot,
+    skip_unchanged: bool,
 ) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
     // The relay never publishes the member list of a channel with a
     // membership authority: only the authority's own list is the roster.
@@ -1843,6 +1848,16 @@ async fn store_group_members_event(
         member_snapshot.identity.as_ref(),
         &member_snapshot.members,
     )?;
+    if skip_unchanged {
+        let fresh: Vec<Vec<String>> = tags.iter().map(|tag| tag.as_slice().to_vec()).collect();
+        if member_snapshot
+            .live_member_event_tags()
+            .await?
+            .is_some_and(|live| same_roster_tags(&fresh, &live))
+        {
+            return Ok(None);
+        }
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1868,6 +1883,66 @@ async fn store_group_members_event(
         .map_err(|error| anyhow::anyhow!("failed to sign member snapshot: {error}"))?;
     let (stored, inserted) = member_snapshot.replace_member_event(&event).await?;
     Ok(inserted.then_some(stored))
+}
+
+/// The channels among `channel_ids` whose relay-signed live kind:39002, the
+/// channel's roster, no longer says what `channel_members` does: the members
+/// and roles the table has differ from the live list's `p` tags, or the
+/// identity tags the list carries differ from the channel's now (the
+/// `group_members_tags` builder's, in whatever order). A channel whose relay
+/// list is not the roster is not among them: one with a membership authority is
+/// the authority's lists, which the table follows, and one with no live list
+/// serves nothing.
+///
+/// The comparison is of digests, not rows
+/// ([`buzz_db::Db::relay_roster_checks`]): three statements and a row a channel
+/// however many channels and members, and it signs nothing. The members are
+/// loaded in full only by the refresh of a channel that differs.
+pub(crate) async fn stale_member_lists(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_ids: &[Uuid],
+) -> anyhow::Result<Vec<Uuid>> {
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let found = state
+        .db
+        .relay_roster_checks(
+            Scope::Channels(tenant.community(), channel_ids.to_vec()),
+            &relay_pubkey,
+        )
+        .await?;
+    let mut stale = Vec::new();
+    for channel_id in channel_ids {
+        let Some(check) = found.get(channel_id) else {
+            continue;
+        };
+        // The tags that are not members', as the builder writes them.
+        let identity: Vec<Vec<String>> =
+            group_members_tags(&channel_id.to_string(), Some(&check.identity), &[])?
+                .iter()
+                .map(|tag| tag.as_slice().to_vec())
+                .collect();
+        if check.live_members != check.table_members
+            || !same_roster_tags(&identity, &check.live_other_tags)
+        {
+            stale.push(*channel_id);
+        }
+    }
+    Ok(stale)
+}
+
+/// Whether two rosters carry the same tags, whatever their order. Members
+/// added together (a create's first members, one bulk kind:9000) share a
+/// `joined_at`, so the order the table lists them in is not a fact about the
+/// roster, and a roster signed in another order is the same roster. The
+/// signer keeps the table's order; only the comparison ignores it.
+fn same_roster_tags(fresh: &[Vec<String>], live: &[Vec<String>]) -> bool {
+    let sorted = |tags: &[Vec<String>]| {
+        let mut tags = tags.to_vec();
+        tags.sort();
+        tags
+    };
+    sorted(fresh) == sorted(live)
 }
 
 async fn dispatch_group_members_event(
@@ -1974,7 +2049,8 @@ async fn emit_group_discovery_events_inner(
             &relay_pubkey,
         )
         .await?;
-    let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+    let stored_members =
+        store_group_members_event(state, &mut member_snapshot, skip_unchanged).await?;
     member_snapshot.release().await?;
     dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
 
@@ -2712,7 +2788,8 @@ async fn fenced_standing_eviction(
 /// list's own transaction. A renewal changes nothing and announces nothing.
 /// Failures are logged: the list is committed and a client re-reads on the
 /// kind:39001. The kind:39000 and kind:39001 refresh is retried by the outbox
-/// worker; the notices and subscription closes are best effort.
+/// worker, as is the relay's kind:39002 roster after an ordinary kind:9000 or
+/// kind:9001; the notices and subscription closes are best effort.
 pub(crate) async fn announce_authority_list(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -5056,7 +5133,8 @@ pub async fn reconcile_large_channel_member_snapshots(
                 )
                 .await?;
             let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
-            let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+            let stored_members =
+                store_group_members_event(state, &mut member_snapshot, false).await?;
             member_snapshot.release().await?;
             dispatch_group_members_event(&tenant, state, stored_members, &relay_pubkey_hex).await;
             Ok::<bool, anyhow::Error>(true)

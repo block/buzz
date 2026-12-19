@@ -915,6 +915,62 @@ fn extract_consistency(raw: &Value) -> Consistency {
     }
 }
 
+/// Before a strong read of a channel's member list (kind:39002) is answered,
+/// compare the relay's own list with `channel_members` for every channel the
+/// filter names
+/// ([`crate::handlers::side_effects::stale_member_lists`], one batched read for
+/// all of them) and re-sign, with the refresh the outbox worker retries, each
+/// list that no longer says what the table does. The fact itself is the signal,
+/// not any queued item: a membership write of any kind leaves the table ahead
+/// of the list, whether or not it queued a retry, or its retries ran out. A
+/// failed comparison or refresh fails the whole read: it never serves a roster
+/// that is out of step, a base a client would build its next list from. A
+/// channel whose roster is an authority's own lists (an authority, handoff or
+/// upgrade list) is left alone, and other reads are unchanged.
+///
+/// There is no cap on the channels a filter names: the comparison is batched,
+/// and what bounds it is the relay's own request limits, the aggregate
+/// `#h` budget (`MAX_EXPLICIT_CHANNEL_VALUES`, 2048, checked before this is
+/// reached) and, for the `#d` values of a group-state filter, the request body
+/// bound (1 MiB) and the ten filters of a request. Only the lists that differ
+/// are re-signed.
+async fn refresh_stale_member_lists(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    filter: &nostr::Filter,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !filter
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.contains(&nostr::Kind::Custom(39002)))
+    {
+        return Ok(());
+    }
+    let unavailable = |error: &dyn std::fmt::Display| {
+        tracing::warn!(%error, "strong member list read: roster check or refresh failed");
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the channel's member list could not be refreshed; retry",
+        )
+    };
+    let channels: Vec<uuid::Uuid> = crate::handlers::system_channels::named_channels(filter)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if channels.is_empty() {
+        return Ok(());
+    }
+    let stale = crate::handlers::side_effects::stale_member_lists(tenant, state, &channels)
+        .await
+        .map_err(|e| unavailable(&e))?;
+    for channel in stale {
+        crate::handlers::side_effects::refresh_group_discovery_events(tenant, state, channel)
+            .await
+            .map_err(|e| unavailable(&e))?;
+    }
+    Ok(())
+}
+
 /// Which pool a catchall filter's read is dispatched to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadRoute {
@@ -2664,6 +2720,10 @@ async fn query_member_events(
                 "consistency must be \"strong\" when present",
             )
         })?;
+
+        if read_route == ReadRoute::Writer {
+            refresh_stale_member_lists(state, tenant, filter).await?;
+        }
 
         let mut query = crate::handlers::req::build_event_query_from_filter(
             filter,

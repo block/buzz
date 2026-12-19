@@ -280,24 +280,10 @@ async fn apply_authority_list(
     .execute(tx.conn())
     .await?;
     // The relay re-signs the channel's discovery events after the commit, best
-    // effort. A change queues the durable follow-up in this transaction, so a
-    // refresh that fails (or a relay that stops) is still done, by the worker
-    // of [`AUTHORITY_DISCOVERY_KIND`]; the worker skips one the inline refresh
-    // already did.
+    // effort. A change queues the durable follow-up in this transaction (see
+    // [`queue_discovery_refresh`]).
     if !changes.is_empty() {
-        crate::outbox::enqueue_in_transaction(
-            &mut tx,
-            &crate::outbox::NewOutboxItem {
-                channel_id: Some(channel_id),
-                kind: AUTHORITY_DISCOVERY_KIND,
-                dedup_key: None,
-                payload: &serde_json::json!({}),
-                max_attempts: AUTHORITY_DISCOVERY_ATTEMPTS,
-                run_after: AUTHORITY_DISCOVERY_GRACE,
-                expires_after: None,
-            },
-        )
-        .await?;
+        queue_discovery_refresh(&mut tx, channel_id).await?;
     }
     tx.commit().await?;
 
@@ -313,7 +299,8 @@ async fn apply_authority_list(
 }
 
 /// The generic outbox kind of the follow-up that re-signs a channel's
-/// discovery events after an authority list changed its membership.
+/// discovery events (kinds 39000 to 39002) after a committed membership change:
+/// an authority list's, or an ordinary kind:9000 or kind:9001.
 pub const AUTHORITY_DISCOVERY_KIND: &str = "authority_discovery";
 
 /// Claims allowed before the follow-up fails as exhausted: with the worker's
@@ -323,6 +310,32 @@ pub const AUTHORITY_DISCOVERY_ATTEMPTS: i32 = 16;
 /// How long the follow-up waits before its first claim, so the inline refresh
 /// that follows the commit normally runs first and the worker finds it done.
 pub const AUTHORITY_DISCOVERY_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Queue, in `tx` (the membership change's own transaction), the durable
+/// follow-up that re-signs `channel_id`'s discovery events from its roster.
+/// The relay re-signs them after the commit, best effort; a refresh that fails
+/// (or a relay that stops) is still done by the worker of
+/// [`AUTHORITY_DISCOVERY_KIND`], which skips what the inline refresh already
+/// did.
+pub(crate) async fn queue_discovery_refresh(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+) -> Result<()> {
+    crate::outbox::enqueue_in_transaction(
+        tx,
+        &crate::outbox::NewOutboxItem {
+            channel_id: Some(channel_id),
+            kind: AUTHORITY_DISCOVERY_KIND,
+            dedup_key: None,
+            payload: &serde_json::json!({}),
+            max_attempts: AUTHORITY_DISCOVERY_ATTEMPTS,
+            run_after: AUTHORITY_DISCOVERY_GRACE,
+            expires_after: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
 
 /// The position of the newest list the authority has for the channel, which
 /// the next list must beat. It counts a soft-deleted list too: an operator can
