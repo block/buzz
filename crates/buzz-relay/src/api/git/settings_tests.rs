@@ -4047,9 +4047,10 @@ mod external_infra {
             .git_repo_manifest(f.tenant.community(), &repo)
             .await
             .unwrap();
-        // Manage until soon, push until later: a change that needs only push
-        // is credited to the push grant, and outlives the manage grant; one
-        // that needs admin lapses with the manage grant.
+        // Manage and push grants that outlive the run: each route's deadline
+        // is its grant's stored expiry. A change that needs admin has its
+        // deadline lapsed at the swap by the test hook, so it is superseded;
+        // one that needs only push is credited to the push grant and lands.
         sqlx::query("DELETE FROM git_grants WHERE community_id = $1")
             .bind(f.tenant.community().as_uuid())
             .execute(&f.pool)
@@ -4067,7 +4068,24 @@ mod external_infra {
                 Some(expires_in),
             )
         };
-        give("push", 500).await;
+        // Neither can lapse during the run: the swap hook lapses the manage
+        // grant after the decision instead.
+        let until = |id: String| {
+            let (pool, community) = (f.pool.clone(), f.tenant.community());
+            async move {
+                sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                    "SELECT expires_at FROM git_grants \
+                     WHERE community_id = $1 AND grant_event_id = $2",
+                )
+                .bind(community.as_uuid())
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let manage_until = until(give("manage", 400).await).await;
+        let push_until = until(give("push", 500).await).await;
         for (needs, verdict, credited) in [
             (MemberRole::Admin, Verdict::Superseded, None),
             (MemberRole::Member, Verdict::Landed, Some("member")),
@@ -4079,11 +4097,10 @@ mod external_infra {
             )
             .await
             .unwrap();
-            // Recorded just before the land judges it, so it is live then
-            // however long the steps before took.
-            if needs == MemberRole::Admin {
-                give("manage", 2).await;
-            }
+            super::super::super::land::swap_hooks::lapse(
+                f.tenant.community(),
+                needs == MemberRole::Admin,
+            );
             let landed = super::super::super::land::land(
                 &f.state,
                 serving.lease(),
@@ -4105,30 +4122,15 @@ mod external_infra {
                     // that reach it: the manage grant's for admin, the push
                     // grant's for member and guest, and none for the agent's
                     // own (absent) role.
-                    let left = authority
-                        .valid_until
-                        .map(|at| (at - chrono::Utc::now()).num_seconds());
+                    let until = authority.valid_until;
                     match authority.role {
                         Some(MemberRole::Admin) => {
-                            assert!(matches!(left, Some(0..=2)), "admin: {left:?}")
+                            assert_eq!(until, Some(manage_until), "admin")
                         }
                         Some(MemberRole::Member | MemberRole::Guest) => {
-                            assert!(matches!(left, Some(400..=500)), "member: {left:?}")
+                            assert_eq!(until, Some(push_until), "member")
                         }
-                        role => assert_eq!(left, None, "{role:?}"),
-                    }
-                    // Hold the admin land until the database's clock passes
-                    // the manage grant's deadline, which the swap checks.
-                    if permitted && authority.role == Some(MemberRole::Admin) {
-                        let until = authority.valid_until.expect("the manage grant's deadline");
-                        while !sqlx::query_scalar::<_, bool>("SELECT clock_timestamp() >= $1")
-                            .bind(until)
-                            .fetch_one(&f.pool)
-                            .await
-                            .unwrap()
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
+                        role => assert_eq!(until, None, "{role:?}"),
                     }
                     Ok(super::super::super::gate::Decision {
                         verdict: if permitted {
@@ -4161,6 +4163,7 @@ mod external_infra {
             }
             serving.finish().await.unwrap();
         }
+        super::super::super::land::swap_hooks::lapse(f.tenant.community(), false);
         assert_eq!(
             f.state
                 .db

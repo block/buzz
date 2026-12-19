@@ -208,12 +208,15 @@ pub(super) async fn land(
             } else {
                 #[cfg(test)]
                 crate::nip_fi_test_hooks::before_git_swap(tx.community()).await;
+                let grant_until = authority.valid_until;
+                #[cfg(test)]
+                let grant_until = swap_hooks::grant_until(tx.community(), grant_until);
                 let swapped = git_land::swap(
                     &mut tx,
                     change.repo,
                     change.seen,
                     change.new,
-                    authority.valid_until,
+                    grant_until,
                     change.issuer_until,
                     change.virtual_grant,
                 )
@@ -350,6 +353,39 @@ async fn commit_notice(
         )));
     }
     Ok(stored)
+}
+
+#[cfg(test)]
+pub(crate) mod swap_hooks {
+    use buzz_core::CommunityId;
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+
+    static LAPSED: LazyLock<Mutex<HashSet<CommunityId>>> = LazyLock::new(Default::default);
+
+    /// While `on`, every grant deadline `community`'s swap checks has
+    /// already passed, as if the grant lapsed after the decision.
+    pub(crate) fn lapse(community: CommunityId, on: bool) {
+        let mut lapsed = LAPSED.lock().unwrap();
+        if on {
+            lapsed.insert(community);
+        } else {
+            lapsed.remove(&community);
+        }
+    }
+
+    pub(crate) fn grant_until(
+        community: CommunityId,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        until.map(|until| {
+            if LAPSED.lock().unwrap().contains(&community) {
+                chrono::DateTime::UNIX_EPOCH
+            } else {
+                until
+            }
+        })
+    }
 }
 
 enum Judged {
