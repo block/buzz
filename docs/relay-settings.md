@@ -179,7 +179,7 @@ Read once at startup.
 | --- | --- | --- |
 | `BUZZ_PUSH_ENABLED` | `false` | Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL. |
 | `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` | `false` | Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Applies only to NIP-PL v2 leases that set skip_aware. |
-| `BUZZ_PUSH_LEASE_V2_ADVERTISED` | `false` | List buzz-push-lease-v2 in NIP-11, so phones send NIP-PL lease v2 with skip_aware (exactly true). Keep off until every node behind the origin accepts v2 and serves the signed preview eligibility lookup. Disable advertisement before rolling back and keep serving lookups for existing v2 leases. |
+| `BUZZ_PUSH_LEASE_V2_ADVERTISED` | `false` | Set to exactly true to list buzz-push-lease-v2 in NIP-11. Keep off until every node behind the origin accepts NIP-PL lease v2. This token only signals lease support. Clients must check buzz-v1-push-eligible separately for signed preview lookups. Disable advertisement before rollback. |
 | `BUZZ_PUSH_EXECUTOR_KEY_ID` | `relay-v1` | Key id the relay signs push deliveries with (1..=64 bytes). |
 | `BUZZ_PUSH_GATEWAY_DELIVERY_URL` | `not set` | Push gateway /v1/deliveries URL; validated against BUZZ_PUSH_ENABLED. |
 | `BUZZ_PUSH_GATEWAY_TIMEOUT_MS` | `2000` | Push gateway timeout in ms. |

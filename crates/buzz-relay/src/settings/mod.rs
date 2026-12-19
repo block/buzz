@@ -1024,7 +1024,7 @@ pub static PUSH_LEASE_V2_ADVERTISED: Startup<bool> = startup(
     "BUZZ_PUSH_LEASE_V2_ADVERTISED",
     PUSH,
     Parse::Lenient(false, exactly_true),
-    "List buzz-push-lease-v2 in NIP-11, so phones send NIP-PL lease v2 with skip_aware (exactly true). Keep off until every node behind the origin accepts v2 and serves the signed preview eligibility lookup. Disable advertisement before rolling back and keep serving lookups for existing v2 leases.",
+    "Set to exactly true to list buzz-push-lease-v2 in NIP-11. Keep off until every node behind the origin accepts NIP-PL lease v2. This token only signals lease support. Clients must check buzz-v1-push-eligible separately for signed preview lookups. Disable advertisement before rollback.",
 );
 pub static PUSH_EXECUTOR_KEY_ID: Startup<Text> = startup(
     "BUZZ_PUSH_EXECUTOR_KEY_ID",

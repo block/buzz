@@ -604,9 +604,12 @@ permission to preview a message. Keep excluded candidates unmarked.
 Apply the nullable lease migration before deploying the relay. A renewal
 by an older relay changes the generation, so the previous opt-in no
 longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
-node accepts v2 and serves signed `POST /buzz/v1/push/eligible` requests.
-On rollback stop advertising first and serve existing leases until they
-expire.
+node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
+extension signals lease support alone. Before opting in, clients that
+need signed preview lookups must also check for `buzz-v1-push-eligible`.
+When deploying the preview API, keep advertisement off until every node
+can also serve signed `POST /buzz/v1/push/eligible` requests. On rollback,
+stop advertising first and keep serving lookups until existing leases expire.
 
 ## Moving over from NIP-RS
 
