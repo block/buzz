@@ -86,6 +86,13 @@ pub struct EventQuery {
     /// reader's own rows cannot take page slots. Used by the group side of a
     /// mentions read: a message does not mention its own author.
     pub exclude_author: Option<Vec<u8>>,
+    /// Restrict results to events that name, in a `g` tag, a group whose start
+    /// here is at or before the event's `received_at`, before SQL `LIMIT`: the
+    /// group side of a mentions read, where a reader's group mention counts
+    /// only if the relay received it while they were a member. Each entry is a
+    /// group id (canonical lowercase hyphenated text) with when the reader's
+    /// current membership in it began. `Some` of nothing matches no event.
+    pub group_starts: Option<Vec<(String, chrono::DateTime<chrono::Utc>)>>,
     /// Restrict results to events with any of these IDs (multi-id `IN` pushdown).
     pub ids: Option<Vec<Vec<u8>>>,
     /// Restrict results to events with an `e` tag referencing any of these event IDs (hex).
@@ -182,6 +189,7 @@ impl EventQuery {
             global_only: false,
             authors: None,
             exclude_author: None,
+            group_starts: None,
             ids: None,
             e_tags: None,
             a_tags: None,
@@ -905,6 +913,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(format!(" AND {col_prefix}pubkey <> "))
             .push_bind(excluded.clone());
     }
+    push_group_starts(qb, col_prefix, q);
 
     // Multi-id IN pushdown.
     if let Some(ref ids) = q.ids {
@@ -983,6 +992,29 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     push_author_only_visibility(qb, col_prefix, q);
 }
 
+// scope-lint: manual: pushes a test on the caller's events row; its only source is an unnest of bound arrays
+/// The [`EventQuery::group_starts`] test: some `g` tag of the row names a group
+/// whose start is at or before the row's `received_at`. The tag match is
+/// positional, like the other tag pushdowns; the `#g` value filter beside it
+/// is what the `tags` index serves.
+fn push_group_starts(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    let Some(starts) = &q.group_starts else {
+        return;
+    };
+    let (groups, since): (Vec<String>, Vec<chrono::DateTime<chrono::Utc>>) =
+        starts.iter().cloned().unzip();
+    qb.push(" AND EXISTS (SELECT 1 FROM UNNEST(")
+        .push_bind(groups)
+        .push("::text[], ")
+        .push_bind(since)
+        .push(format!(
+            "::timestamptz[]) AS started(group_id, since), \
+         jsonb_array_elements({col_prefix}tags) AS tag \
+         WHERE tag->>0 = 'g' AND tag->>1 = started.group_id \
+           AND started.since <= {col_prefix}received_at)"
+        ));
+}
+
 /// Kinds whose single-root `#e` history read is answered from
 /// `thread_metadata`: channel messages, whose clients always mark the root
 /// with NIP-10 `root`/`reply` tags.
@@ -1021,6 +1053,7 @@ fn thread_reply_root(q: &EventQuery) -> Option<Vec<u8>> {
         && q.pubkey.is_none()
         && q.authors.is_none()
         && q.exclude_author.is_none()
+        && q.group_starts.is_none()
         && q.ids.is_none()
         && !kinds.is_empty()
         && kinds.iter().all(|k| THREAD_REPLY_KINDS.contains(k))
@@ -1825,6 +1858,7 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
         qb.push(format!(" AND {col_prefix}pubkey <> "))
             .push_bind(excluded.clone());
     }
+    push_group_starts(&mut qb, col_prefix, q);
 
     if let Some(ref ids) = q.ids {
         if !ids.is_empty() {

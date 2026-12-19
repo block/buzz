@@ -543,11 +543,14 @@ A reader does not need to know its groups to read the mentions that reach it
 through them. The live mentions filter (NIP-LM) takes a second `#t` value,
 `buzz:mentions-groups`, beside `buzz:mentions`, with `#p` set to the
 reader's own pubkey: the relay then also returns, stored and live, the
-events that tag a group the reader is a member of now, from channels the
-reader can read, including channels the reader is not in. A group counts
-while the reader is a member, whether or not it is mentionable now, so
-mentions already received stay when `mentionable` is turned off. A member who
-leaves stops receiving the group's events, though delivery may continue
+events that tag a group the reader is a member of, from channels the
+reader can read, including channels the reader is not in. A group mention
+counts for a reader only if the relay received it during their current
+membership of the group, which begins at their most recent join: joining
+never brings in a group's earlier mentions, and leaving and rejoining moves
+the start to the rejoin. A group counts whether or not it is mentionable now,
+so mentions already received stay when `mentionable` is turned off. A member
+who leaves stops receiving the group's events, though delivery may continue
 briefly after leaving, and their earlier group mentions leave history too
 (after the same short delay), while the mentions that `p`-tag them stay. A
 message does not mention its own author through a group. `POST /query` reads

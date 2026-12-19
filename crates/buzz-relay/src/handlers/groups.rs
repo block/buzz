@@ -362,10 +362,12 @@ pub(crate) async fn require_person_joining(
     Ok(put_error(None, owner))
 }
 
-/// Which of `groups` `pubkey` is a member of now, from the reader's cached
-/// member set (any role but `writer`, which a group never gives; see
-/// `AppState::member_groups_cached`): the one group-membership check behind a
-/// live mention delivery through the reader's groups.
+/// Which of `groups` `pubkey` is a member of now, each with when the reader's
+/// current membership began, from the reader's cached member set (any role but
+/// `writer`, which a group never gives; see `AppState::member_groups_cached`):
+/// the one group-membership check behind a live mention delivery through the
+/// reader's groups. A caller delivers a group mention only if the start is at
+/// or before the event's `received_at`.
 ///
 /// It never confirms a miss against the database. A reader is checked for
 /// every event that names a group, so a confirm for each reader who is not in
@@ -378,12 +380,12 @@ pub(crate) async fn reader_groups_cached(
     community: CommunityId,
     pubkey: &[u8],
     groups: &[uuid::Uuid],
-) -> Result<std::collections::HashSet<uuid::Uuid>, buzz_db::DbError> {
+) -> Result<std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>>, buzz_db::DbError>
+{
     let cached = state.member_groups_cached(community, pubkey).await?;
     Ok(groups
         .iter()
-        .filter(|group| cached.contains(group))
-        .copied()
+        .filter_map(|group| Some((*group, *cached.get(group)?)))
         .collect())
 }
 

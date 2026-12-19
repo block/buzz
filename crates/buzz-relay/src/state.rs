@@ -3346,7 +3346,7 @@ impl AppState {
         let (member, member_read) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(user),
+                self.read_member_channels_db(user),
             )
             .await?;
         let open = self
@@ -3382,7 +3382,7 @@ impl AppState {
         let (member, _) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(user),
+                self.read_member_channels_db(user),
             )
             .await?;
         if member.implicit.contains(&channel_id) {
@@ -3398,30 +3398,50 @@ impl AppState {
         Ok(open.ids.contains(&channel_id))
     }
 
+    /// The database read behind the member half of a reader's channel access.
+    /// While group mentions are on it also reads when the reader's membership
+    /// in each of their groups began (`ChannelSet::group_starts`), which only
+    /// the group-mention paths use; with the switch off it is exactly the read
+    /// that predates them.
+    fn read_member_channels_db(
+        &self,
+        user: buzz_db::Scope,
+    ) -> impl std::future::Future<
+        Output = Result<buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>, buzz_db::DbError>,
+    > + '_ {
+        let with_starts = self.config.mentionable_groups;
+        async move {
+            if with_starts {
+                self.db
+                    .get_member_channels_with_group_starts_read_at(user)
+                    .await
+            } else {
+                self.db.get_member_channels_read_at(user).await
+            }
+        }
+    }
+
     /// The groups the reader is a member of (any role but `writer`, which a
-    /// group never gives), from the cached member half that every REQ's
-    /// channel access already reads: a reconnecting reader's live `#g`
-    /// subscription adds no read of its own, however many groups it names.
+    /// group never gives), each with when the reader's current membership
+    /// began, from the cached member half that every REQ's channel access
+    /// already reads: a reconnecting reader's live `#g` subscription adds no
+    /// read of its own, however many groups it names. A group mention counts
+    /// for the reader only if the relay received it at or after that start.
     pub async fn member_groups_cached(
         &self,
         community_id: CommunityId,
         pubkey: &[u8],
-    ) -> Result<HashSet<Uuid>, buzz_db::DbError> {
+    ) -> Result<HashMap<Uuid, DateTime<Utc>>, buzz_db::DbError> {
         let user = user_scope(community_id, pubkey)?;
         let (member, _) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(user),
+                self.read_member_channels_db(user),
             )
             .await?;
-        Ok(member
-            .named_only
-            .iter()
-            .filter(|(_, channel_type)| {
-                buzz_core::channel::ChannelType::Group.as_str() == channel_type
-            })
-            .map(|(id, _)| *id)
-            .collect())
+        // A group in `named_only` with no start is one the reader left while
+        // the member half was read: not a member.
+        Ok(member.group_starts.iter().copied().collect())
     }
 
     /// Re-reads `access`'s member half from the database, skipping the cached
@@ -3447,7 +3467,7 @@ impl AppState {
         let user = user_scope(community_id, pubkey)?;
         self.refresh_member_channels_from(
             (community_id, pubkey.to_vec()),
-            self.db.get_member_channels_read_at(user),
+            self.read_member_channels_db(user),
             access,
         )
         .await
@@ -3642,6 +3662,7 @@ impl AppState {
             buzz_db::channel_members::ChannelSet {
                 implicit: channels,
                 named_only: Vec::new(),
+                ..Default::default()
             },
         );
         self.open_channels_cache.insert(
@@ -5660,6 +5681,7 @@ pub(crate) mod tests {
         let stale = ChannelSet {
             implicit: Vec::new(),
             named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+            ..Default::default()
         };
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let refresh = {
@@ -5709,6 +5731,7 @@ pub(crate) mod tests {
         let first = ChannelSet {
             implicit: Vec::new(),
             named_only: vec![(Uuid::from_u128(1), "system".to_owned())],
+            ..Default::default()
         };
         let (release_a, held_a) = tokio::sync::oneshot::channel::<()>();
         let a = {
@@ -5775,6 +5798,7 @@ pub(crate) mod tests {
         let old = ChannelSet {
             implicit: vec![Uuid::from_u128(1)],
             named_only: Vec::new(),
+            ..Default::default()
         };
         let aged = buzz_db::ReadAt {
             value: old.clone(),
@@ -5821,6 +5845,7 @@ pub(crate) mod tests {
         let stale = ChannelSet {
             implicit: vec![revoked],
             named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+            ..Default::default()
         };
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let task = {
@@ -5853,6 +5878,7 @@ pub(crate) mod tests {
                 Ok(read_now(ChannelSet {
                     implicit: vec![revoked],
                     named_only: Vec::new(),
+                    ..Default::default()
                 }))
             })
             .await
@@ -5915,6 +5941,7 @@ pub(crate) mod tests {
             buzz_db::channel_members::ChannelSet {
                 implicit: vec![member],
                 named_only: Vec::new(),
+                ..Default::default()
             },
         );
         assert!(state

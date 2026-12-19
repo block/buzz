@@ -4,9 +4,12 @@
 //! (see [`crate::addressed`]) reads two sources at once:
 //!
 //! - the events that `p`-tag the reader, as the plain mentions filter does;
-//! - the events that `g`-tag a group the reader is a member of now, from the
-//!   channels the reader can read, whether or not the group is mentionable
-//!   today, so mentions already received stay when mentionable is turned off.
+//! - the events that `g`-tag a group the reader is a member of now and was a
+//!   member of when the relay received the event, from the channels the reader
+//!   can read, whether or not the group is mentionable today, so mentions
+//!   already received stay when mentionable is turned off. A reader's start in
+//!   a group is when their current membership began: joining never brings in
+//!   the group's earlier mentions, and leaving and rejoining moves the start.
 //!
 //! Nothing is written per member when a message is sent: the relay resolves
 //! `g` when somebody reads.
@@ -15,20 +18,24 @@
 //! side reads the `tags` GIN index with `tags @> ANY(...)` over the reader's
 //! cached groups, always inside a time window ([`DEFAULT_WINDOW`] when the
 //! client sends no `since`), at most [`MAX_GROUPS_PER_STATEMENT`] groups per
-//! statement. The branches are merged into one page ordered
+//! statement. Each statement also carries the reader's start in each of its
+//! groups, so a row counts only if some group it names has a start at or before
+//! the row's `received_at`; that test is in the statement's `WHERE`, before the
+//! `LIMIT`, so a page is never short of rows it could have held. The branches are merged into one page ordered
 //! `created_at DESC, id ASC` and cut at the limit ([`merge`]), so `until` plus
 //! `before_id` paging works on the union as on a single read.
 //!
 //! **Live.** The group side registers one community-wide key per kind (see
 //! `subscription::AddressedSelector::AnyGroup`). Every `g`-tagged event
 //! reaches the community's mention subscriptions, and each delivery is gated
-//! on the reader being in one of the event's groups, from the same cached
-//! membership.
+//! on the reader's start in one of the event's groups being at or before the
+//! event's `received_at`, from the same cached membership.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use buzz_core::StoredEvent;
+use chrono::{DateTime, Utc};
 use nostr::{Alphabet, Filter, Kind, SingleLetterTag, Timestamp};
 use uuid::Uuid;
 
@@ -88,7 +95,9 @@ pub struct GroupSide {
     base: Filter,
     /// The reader's groups when the read began, sorted.
     groups: Vec<Uuid>,
-    member_of: HashSet<Uuid>,
+    /// When the reader's current membership in each began: an event counts
+    /// for the group only if the relay received it at or after this.
+    member_of: HashMap<Uuid, DateTime<Utc>>,
     /// The reader's pubkey: a message does not mention its own author, so the
     /// reader's own events are never part of the group side.
     reader: Vec<u8>,
@@ -96,14 +105,15 @@ pub struct GroupSide {
 
 impl GroupSide {
     /// The group side of `filter` (markers already removed) for a reader in
-    /// `groups`, read at `now`. `None` when the filter names no kind that
+    /// `groups` (each with when their current membership began), read at
+    /// `now`. `None` when the filter names no kind that
     /// mentions groups. A reader in no group still has a group side: it reads
     /// nothing now ([`Self::read_filters`] is empty) but is registered for
     /// live delivery, so a group joined while subscribed delivers from the
     /// next membership refresh.
     pub fn new(
         filter: &Filter,
-        groups: &HashSet<Uuid>,
+        groups: &HashMap<Uuid, DateTime<Utc>>,
         reader: &[u8],
         now: Timestamp,
     ) -> Option<Self> {
@@ -130,7 +140,7 @@ impl GroupSide {
                 .since
                 .unwrap_or_else(|| now - DEFAULT_WINDOW.as_secs()),
         );
-        let mut sorted: Vec<Uuid> = groups.iter().copied().collect();
+        let mut sorted: Vec<Uuid> = groups.keys().copied().collect();
         sorted.sort_unstable();
         Some(Self {
             base,
@@ -158,13 +168,31 @@ impl GroupSide {
     }
 
     /// Narrow one of [`Self::read_filters`]' stored queries to the group side:
-    /// never a channel-less event (those do not count as group mentions), and
-    /// never the reader's own events. Both apply in SQL, before `LIMIT`, so
-    /// neither can take a page slot (a busy author's own posts would
-    /// otherwise empty their own page).
+    /// never a channel-less event (those do not count as group mentions),
+    /// never the reader's own events, and never an event the relay received
+    /// before the reader's membership in every group it names began. All
+    /// apply in SQL, before `LIMIT`, so none can take a page slot (a busy
+    /// author's own posts would otherwise empty their own page, and a group's
+    /// earlier mentions would crowd out the ones that count).
+    ///
+    /// The start of each group the query names is sent with it: `query` must
+    /// be one of this side's [`Self::read_filters`].
     pub fn narrow(&self, query: &mut buzz_db::EventQuery) {
         query.channel_ids_include_global = false;
         query.exclude_author = Some(self.reader.clone());
+        let named: std::collections::HashSet<String> = query
+            .tag_values
+            .iter()
+            .filter(|(name, _)| name == "g")
+            .flat_map(|(_, values)| values.iter().cloned())
+            .collect();
+        query.group_starts = Some(
+            self.member_of
+                .iter()
+                .map(|(group, start)| (group.to_string(), *start))
+                .filter(|(group, _)| named.contains(group))
+                .collect(),
+        );
     }
 
     /// The filter the live subscription registers for this side: the base
@@ -177,13 +205,18 @@ impl GroupSide {
 
     /// Whether `event` belongs to the group side: a channel event that the
     /// base filter matches (kinds, window, authors, tags), written by someone
-    /// else, that names a group the reader was in when the read began.
+    /// else, that names a group the reader was in when the read began and
+    /// when the relay received the event.
     pub fn matches(&self, event: &StoredEvent) -> bool {
         self.reader.as_slice() != event.event.pubkey.to_bytes().as_slice()
             && buzz_core::filter::filters_match(std::slice::from_ref(&self.base), event)
             && crate::handlers::groups::mentioned_groups_uncapped(event)
                 .iter()
-                .any(|group| self.member_of.contains(group))
+                .any(|group| {
+                    self.member_of
+                        .get(group)
+                        .is_some_and(|start| *start <= event.received_at)
+                })
     }
 }
 
@@ -279,8 +312,16 @@ mod tests {
         serde_json::from_value(json).expect("filter")
     }
 
-    fn groups(n: usize) -> HashSet<Uuid> {
-        (0..n).map(|_| Uuid::new_v4()).collect()
+    /// Memberships that began long before any test event.
+    fn since_forever(groups: impl IntoIterator<Item = Uuid>) -> HashMap<Uuid, DateTime<Utc>> {
+        groups
+            .into_iter()
+            .map(|group| (group, DateTime::<Utc>::UNIX_EPOCH))
+            .collect()
+    }
+
+    fn groups(n: usize) -> HashMap<Uuid, DateTime<Utc>> {
+        since_forever((0..n).map(|_| Uuid::new_v4()))
     }
 
     /// The `p` side keeps the kinds the plain mentions filter takes, and the
@@ -308,7 +349,7 @@ mod tests {
         let only_p = filter(serde_json::json!({"kinds": [40007, 46010], "#p": ["a"]}));
         assert!(GroupSide::new(&only_p, &groups(1), READER, Timestamp::from(1)).is_none());
         // A reader in no group has the side (live delivery) but reads nothing.
-        let none = GroupSide::new(&f, &HashSet::new(), READER, Timestamp::from(1)).unwrap();
+        let none = GroupSide::new(&f, &HashMap::new(), READER, Timestamp::from(1)).unwrap();
         assert!(none.read_filters().is_empty());
     }
 
@@ -347,12 +388,12 @@ mod tests {
             reads.iter().map(|r| g_values(r).len()).collect::<Vec<_>>(),
             [32, 32, 6]
         );
-        let all: HashSet<Uuid> = reads
+        let all: std::collections::HashSet<Uuid> = reads
             .iter()
             .flat_map(g_values)
             .map(|v| Uuid::parse_str(&v).unwrap())
             .collect();
-        assert_eq!(all, mine);
+        assert_eq!(all, mine.keys().copied().collect());
     }
 
     fn g_values(filter: &Filter) -> Vec<String> {
@@ -406,7 +447,7 @@ mod tests {
         let mine = Uuid::new_v4();
         let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"], "since": 100, "until": 200}));
         let side =
-            GroupSide::new(&f, &HashSet::from([mine]), READER, Timestamp::from(1_000)).unwrap();
+            GroupSide::new(&f, &since_forever([mine]), READER, Timestamp::from(1_000)).unwrap();
         assert!(side.matches(&group_event(mine, 150)));
         assert!(
             !side.matches(&group_event(Uuid::new_v4(), 150)),
@@ -431,7 +472,7 @@ mod tests {
         let me = nostr::Keys::generate();
         let own_side = GroupSide::new(
             &f,
-            &HashSet::from([mine]),
+            &since_forever([mine]),
             &me.public_key().to_bytes(),
             Timestamp::from(1_000),
         )
@@ -463,6 +504,79 @@ mod tests {
         assert_eq!(query.exclude_author.as_deref(), Some(READER));
     }
 
+    /// The group side's stored queries carry the reader's start in each group
+    /// they name, and only those, so a statement's floor is the one for its
+    /// own chunk.
+    /// Mutation: send every group's start, none, or the wrong group's → RED.
+    #[test]
+    fn narrow_sends_the_starts_of_the_groups_the_statement_names() {
+        let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"]}));
+        let mine = groups(40);
+        let side = GroupSide::new(&f, &mine, READER, Timestamp::from(1_000_000)).unwrap();
+        let reads = side.read_filters();
+        assert_eq!(reads.len(), 2);
+        for read in &reads {
+            let mut query =
+                buzz_db::EventQuery::for_community(buzz_core::CommunityId::from_uuid(Uuid::nil()));
+            query.tag_values = vec![("g".to_owned(), g_values(read))];
+            side.narrow(&mut query);
+            let mut sent: Vec<String> = query
+                .group_starts
+                .expect("the starts are sent")
+                .into_iter()
+                .map(|(group, start)| {
+                    assert_eq!(start, mine[&Uuid::parse_str(&group).unwrap()]);
+                    group
+                })
+                .collect();
+            let mut named = g_values(read);
+            sent.sort();
+            named.sort();
+            assert_eq!(sent, named);
+        }
+    }
+
+    /// An event counts for a group only if the relay received it at or after
+    /// the start of the reader's current membership in that group, however
+    /// recent the event's own `created_at`.
+    /// Mutations: drop the comparison, compare `created_at` instead of
+    /// `received_at`, or reverse it → RED.
+    #[test]
+    fn matches_only_events_received_since_the_readers_start() {
+        let (mine, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let start = DateTime::<Utc>::from_timestamp(2_000, 0).unwrap();
+        let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"], "since": 100}));
+        let side = GroupSide::new(
+            &f,
+            &HashMap::from([(mine, start), (other, DateTime::<Utc>::UNIX_EPOCH)]),
+            READER,
+            Timestamp::from(1_000),
+        )
+        .unwrap();
+        let received = |event: StoredEvent, secs: i64| {
+            let mut event = event;
+            event.received_at = DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+            event
+        };
+        // `created_at` is far later than the start in every case below.
+        assert!(!side.matches(&received(group_event(mine, 9_000), 1_999)));
+        assert!(side.matches(&received(group_event(mine, 9_000), 2_000)));
+        assert!(side.matches(&received(group_event(mine, 9_000), 2_001)));
+        // A group the reader has been in all along does not rescue it.
+        assert!(side.matches(&received(group_event(other, 9_000), 1_999)));
+        let both = {
+            let keys = nostr::Keys::generate();
+            let built = nostr::EventBuilder::new(Kind::Custom(9), "both")
+                .tag(nostr::Tag::parse(["g", &mine.to_string()]).unwrap())
+                .tag(nostr::Tag::parse(["g", &other.to_string()]).unwrap())
+                .custom_created_at(Timestamp::from(150))
+                .sign_with_keys(&keys)
+                .unwrap();
+            received(StoredEvent::new(built, Some(Uuid::new_v4())), 1_999)
+        };
+        assert!(side.matches(&both), "one counting group is enough");
+    }
+
     /// The group side keeps every predicate of the client's filter except
     /// `#p` and the markers: `authors`, `#e` and any other tag, including a
     /// `#t` beside the markers, and `until`. The stored reads, the final
@@ -480,7 +594,7 @@ mod tests {
         let mine = Uuid::new_v4();
         let side = GroupSide::new(
             &f,
-            &HashSet::from([mine]),
+            &since_forever([mine]),
             READER,
             Timestamp::from(1_000_000),
         )
@@ -545,7 +659,7 @@ mod tests {
         let mine = Uuid::new_v4();
         let f = filter(serde_json::json!({"kinds": [9], "#p": ["a"], "since": 100}));
         let side =
-            GroupSide::new(&f, &HashSet::from([mine]), READER, Timestamp::from(1_000)).unwrap();
+            GroupSide::new(&f, &since_forever([mine]), READER, Timestamp::from(1_000)).unwrap();
         let mut tags: Vec<nostr::Tag> = (0..40)
             .map(|_| nostr::Tag::parse(["g", &Uuid::new_v4().to_string()]).unwrap())
             .collect();
