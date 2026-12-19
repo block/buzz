@@ -573,9 +573,15 @@ which messages can match. Already queued wakes keep their delivery rules.
 
 #### Older phones and deploy order
 
-Apply the nullable lease migration before deploying the relay. A renewal
-by an older relay changes the generation, so the previous opt-in no
-longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
+Before deploying the relay, apply the nullable lease migration. Leave
+`push_leases.skip_aware_generation` in place on rollback. Once SQLx records
+the migration, disable startup migrations on any older binary **before**
+restarting it. Set `BUZZ_AUTO_MIGRATE=false` or set `migrate.autoMigrate=false` in Helm.
+Otherwise the [older migrator](database.md#5-every-schema-change-is-backward-compatible-with-the-running-app)
+fails at startup with `VersionMissing`, even after all v2 leases expire.
+
+A renewal by an older relay changes the generation, so the previous
+opt-in no longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
 node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
 extension signals lease support alone. Before opting in, clients that
 need signed preview lookups must also check for `buzz-v1-push-eligible`.
