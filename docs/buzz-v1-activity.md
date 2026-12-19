@@ -158,9 +158,10 @@ The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
 the conversation preview, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
-events to its rows uses the same rule (below). A thread's unread and push do
-not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+events to its rows uses the same rule (below). A thread you are part of
+still goes unread on an agents-only reply. Such a reply can also wake a
+phone unless [agents-only filtering](#push) is enabled and the lease opts
+in. A direct mention in a reply still qualifies.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
