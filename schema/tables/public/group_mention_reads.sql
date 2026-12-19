@@ -18,3 +18,6 @@ CREATE TABLE group_mention_reads (
     read_at          TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (community_id, actor, event_id)
 );
+
+CREATE INDEX idx_group_mention_reads_community_event
+    ON group_mention_reads (community_id, event_id);
