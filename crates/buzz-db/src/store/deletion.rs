@@ -3480,97 +3480,45 @@ impl DeletionStore {
         lease_duration: Duration,
         actor: Option<&[u8]>,
     ) -> Result<ServingWriteLease> {
+        let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
             let mut tx = serving_lease_transaction(connection).await?;
             // Admit under the same shared lock as ordinary serving writes.
             // The lease INSERT remains in this transaction and rechecks active
             // state after admission, so a fence cannot interleave.
             guard_community_write(&mut tx, community).await?;
-            let lease = Self::insert_serving_lease(
-                &mut tx,
-                community,
-                operation,
-                owner,
-                lease_duration,
-                actor,
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(lease)
-        })
-        .await
-    }
-
-    /// Admit dispatch and mark its claim atomically. None means the wake
-    /// no longer passes its delivery fences. Never hold the transaction over I/O.
-    pub async fn acquire_push_delivery_lease(
-        &self,
-        wake: &crate::push::ClaimedWake,
-        admission: crate::operator_listener::DeliveryAdmission,
-        owner: &str,
-        lease_duration: Duration,
-    ) -> Result<Option<(ServingWriteLease, bool)>> {
-        self.bounded_serving_lease_sql(SERVING_WRITE_LEASE_SQL_TIMEOUT, async |connection| {
-            let mut tx = serving_lease_transaction(connection).await?;
-            guard_community_write(&mut tx, wake.community).await?;
-            let Some(replay) = crate::push::begin_push_dispatch(&mut tx, wake, admission).await?
-            else {
-                tx.rollback().await?;
-                return Ok(None);
-            };
-            let lease = Self::insert_serving_lease(
-                &mut tx,
-                wake.community,
-                "push_delivery",
-                owner,
-                lease_duration,
-                None,
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(Some((lease, replay)))
-        })
-        .await
-    }
-
-    async fn insert_serving_lease(
-        connection: &mut PgConnection,
-        community: CommunityId,
-        operation: &str,
-        owner: &str,
-        lease_duration: Duration,
-        actor: Option<&[u8]>,
-    ) -> Result<ServingWriteLease> {
-        let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
-        let row = sqlx::query(
-            "INSERT INTO community_serving_write_leases \
+            let row = sqlx::query(
+                "INSERT INTO community_serving_write_leases \
              (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
              SELECT id, $2, $3, deletion_fence_generation, \
                     now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
              RETURNING id, generation, fence_generation, lease_until",
-        )
-        .bind(community.as_uuid())
-        .bind(operation)
-        .bind(owner)
-        .bind(lease_seconds)
-        .bind(actor)
-        .fetch_optional(connection)
-        .await?
-        .ok_or_else(|| {
-            DbError::AccessDenied(format!("community {community} is write-fenced or missing"))
-        })?;
-        let lease = ServingWriteLease {
-            id: row.try_get("id")?,
-            community_id: community,
-            operation: operation.to_owned(),
-            owner: owner.to_owned(),
-            generation: row.try_get("generation")?,
-            fence_generation: row.try_get("fence_generation")?,
-            lease_until: row.try_get("lease_until")?,
-        };
-        Ok(lease)
+            )
+            .bind(community.as_uuid())
+            .bind(operation)
+            .bind(owner)
+            .bind(lease_seconds)
+            .bind(actor)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                DbError::AccessDenied(format!("community {community} is write-fenced or missing"))
+            })?;
+            let lease = ServingWriteLease {
+                id: row.try_get("id")?,
+                community_id: community,
+                operation: operation.to_owned(),
+                owner: owner.to_owned(),
+                generation: row.try_get("generation")?,
+                fence_generation: row.try_get("fence_generation")?,
+                lease_until: row.try_get("lease_until")?,
+            };
+            tx.commit().await?;
+            Ok(lease)
+        })
+        .await
     }
 
     /// Renew an already-admitted external side-effect lease while the community

@@ -55,7 +55,7 @@ pub(super) async fn event_rows(
         (
             "push_match_queue",
             "jsonb_build_object('event_id',encode(event_id,'hex'))",
-            "CASE WHEN COALESCE(content_hold_until,lease_until)>transaction_timestamp() THEN 'delivery worker is active' END",
+            "CASE WHEN lease_until>transaction_timestamp() THEN 'delivery worker is active' END",
         ),
         (
             "push_wake_outbox",

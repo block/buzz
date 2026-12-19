@@ -60,18 +60,6 @@ Content cleanup also removes signed file-metadata publications (kind 1063),
 without deleting referenced blobs. Mentions and pending delivery rows are
 removed before their source events.
 
-Content cleanup can reject a plan or roll back a batch while a selected push
-match is active. Retry the same request after the ordinary 30-second claim
-and any scheduled retry delay expire. The longer protection against background
-sweeps on the final attempt does not extend this deadline.
-
-Apply the schema first, then upgrade deletion executors and operator CLIs
-before deploying the new matchers. Older deletion tools read only the sweep
-lease and can require a retry up to 75 minutes after a final claim. On rollback,
-roll back matchers first and keep the upgraded tools and schema until all
-extended claims drain. Older matchers use the ordinary lease. A blocked
-`purge_content` stage also delays `purge_account` for that participant.
-
 Workflow cleanup deletes owned definitions with no runs, approvals or linked
 schedule history, removing each definition and its unused schedule claims in the same transaction.
 The complete group must fit `--batch-size` (maximum 100 rows); otherwise planning

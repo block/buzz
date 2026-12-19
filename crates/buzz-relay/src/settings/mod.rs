@@ -1014,12 +1014,6 @@ pub static PUSH_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_PUSH_ENABLED", false),
     "Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL.",
 );
-pub static PUSH_V1_MUTES_ENABLED: Startup<bool> = startup(
-    "BUZZ_PUSH_V1_MUTES_ENABLED",
-    PUSH,
-    Parse::Lenient(false, exactly_true),
-    "Skip pushes in Buzz v1 muted or unfollowed scopes, mentions excepted (exactly true; needs BUZZ_V1_ENABLED). Applies only to NIP-PL v2 leases that set skip_aware.",
-);
 pub static PUSH_SKIP_AGENTS_ONLY_ENABLED: Startup<bool> = startup(
     "BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED",
     PUSH,
@@ -1891,7 +1885,6 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GIT_HOOK_HMAC_SECRET,
     &SERVE_GIT_WEB_GUI,
     &PUSH_ENABLED,
-    &PUSH_V1_MUTES_ENABLED,
     &PUSH_SKIP_AGENTS_ONLY_ENABLED,
     &PUSH_LEASE_V2_ADVERTISED,
     &PUSH_EXECUTOR_KEY_ID,

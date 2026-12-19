@@ -180,7 +180,7 @@ async fn delivery_worker_reaches_later_pages_before_revisiting_busy_communities(
 
 /// A mention wake for someone outside a listed channel reaches the gateway
 /// only while they pass the connection gate and the channel stays listed.
-/// Mutations: drop `channel_wake_authorized` from `deliver_one`, swap it for
+/// Mutations: drop `channel_authorizes_wake` from `deliver_one`, swap it for
 /// `is_member`, drop its admission check, or ignore any admission setting → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
@@ -388,7 +388,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
             assert_eq!(claimed.len(), queued.len(), "every queued wake is claimed");
             let http = reqwest::Client::new();
             for wake in claimed {
-                deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
+                deliver_one(&state, &http, wake).await;
             }
             queued
         }
@@ -581,7 +581,7 @@ async fn channel_member_wakes_follow_the_connection_gate() {
             .expect("claim wakes");
         assert_eq!(claimed.len(), 3);
         for wake in claimed {
-            deliver_one(&state, &http, wake, &mut Duration::from_millis(250)).await;
+            deliver_one(&state, &http, wake).await;
         }
         let mut sent = Vec::new();
         while let Ok(id) = received.try_recv() {

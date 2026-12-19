@@ -217,30 +217,6 @@ async fn acquire_serving_write_with_heartbeat(
     Ok(start_serving_write_guard(store, lease, heartbeat_period))
 }
 
-/// Protect a push whose dispatch marker commits with its serving lease.
-/// The second value indicates a possible replay of an earlier dispatch.
-pub async fn acquire_push_delivery(
-    db: &Db,
-    wake: &buzz_db::push::ClaimedWake,
-    admission: buzz_db::operator_listener::DeliveryAdmission,
-) -> Result<Option<(ServingWriteGuard, bool)>> {
-    let store = store(db);
-    let lease = store
-        .acquire_push_delivery_lease(
-            wake,
-            admission,
-            &default_executor_id(),
-            DEFAULT_LEASE_DURATION,
-        )
-        .await?;
-    Ok(lease.map(|(lease, replay)| {
-        (
-            start_serving_write_guard(store, lease, heartbeat_interval()),
-            replay,
-        )
-    }))
-}
-
 /// Register a media upload with its verified signer on the existing serving lease.
 /// The guard follows the ordinary serving lease lifetime.
 pub async fn acquire_media_upload(
