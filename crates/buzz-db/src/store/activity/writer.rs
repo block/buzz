@@ -235,12 +235,15 @@ pub(crate) fn stage(
     let top_level =
         thread.is_none_or(|meta| meta.depth == 0 || (meta.depth == 1 && meta.broadcast));
     let earns = buzz_core::attention::earns_attention(event);
+    let imported = buzz_core::attention::is_imported(event);
     // A message that earns no attention is never a conversation's preview.
     if top_level && earns {
         keep_newer(&mut staged.head, message.clone());
     }
-    if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
-        keep_newer(&mut thread.newest, message);
+    if !imported {
+        if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
+            keep_newer(&mut thread.newest, message);
+        }
     }
 
     // The author has read their own message. A broadcast reply sits in both

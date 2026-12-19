@@ -38,6 +38,8 @@ pub mod api;
 pub mod audio;
 /// Data backfill registration, automatic start, execution, and readiness.
 pub mod backfill;
+/// Relay-side signing and canonical-message materialization for `/buzz/v1/imports`.
+pub mod channel_import;
 /// Operator-tunable concurrency caps, re-read from feature flags at runtime.
 pub mod concurrency_limits;
 /// Relay configuration from environment variables.

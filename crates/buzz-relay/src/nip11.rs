@@ -107,6 +107,11 @@ pub struct RelayInfo {
     /// Absent when the relay is in `Off` mode. [FI-TRACE-DISCOVERY-PRIVATE]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub federated_identity: Option<serde_json::Value>,
+    /// Opt-in historical channel import capability descriptor
+    /// (`docs/channel-import.md`). Absent unless both `BUZZ_V1_ENABLED` and
+    /// `BUZZ_CHANNEL_IMPORT_ENABLED` are true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_import: Option<serde_json::Value>,
     /// Which workflow runs may direct agents (`any` or `owner`). Relay-wide,
     /// and always sent, so a missing field means an older relay.
     pub workflow_agent_mentions: buzz_workflow::AgentMentions,
@@ -384,6 +389,7 @@ impl RelayInfo {
             gif,
             relay_self: relay_self.map(|s| s.to_string()),
             federated_identity,
+            channel_import: None,
             requires_nip_fi: false,
             workflow_agent_mentions: buzz_workflow::AgentMentions::Any,
         }
@@ -587,6 +593,17 @@ pub(crate) async fn nip11_document(
                 info.supported_extensions
                     .get_or_insert_default()
                     .push(crate::api::buzz_v1::READ_STATE_SIGNAL_EXTENSION.to_string());
+            }
+            if state.config.channel_import.enabled {
+                info.supported_extensions
+                    .get_or_insert_default()
+                    .push(crate::api::buzz_v1::CHANNEL_IMPORT_EXTENSION.to_string());
+                info.channel_import = Some(serde_json::json!({
+                    "version": buzz_import::PROTOCOL_VERSION,
+                    "max_batch_messages": buzz_import::MAX_BATCH_MESSAGES,
+                    "max_batch_bytes": buzz_import::MAX_BATCH_BYTES,
+                    "warmup_seconds": buzz_db::channel_import::IMPORT_WARMUP_SECS,
+                }));
             }
         }
         if state.config.membership_snapshot_enabled {
