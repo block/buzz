@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use buzz_import::slack::{convert_slack_messages, MissingMediaPolicy, SlackConvertOptions};
 use buzz_import::slack_zip::SlackExportZip;
@@ -33,6 +33,11 @@ const MAX_SLEEP_SECS: u64 = 120;
 /// NIP-11 `supported_extensions` token required before creating a channel or
 /// starting an import session.
 const REQUIRED_IMPORT_EXTENSION: &str = "buzz-v1-channel-import";
+/// Minimum historical message age enforced by the relay (`IMPORT_MIN_AGE_SECS`:
+/// 30-day unread retention horizon plus 15-minute clock-skew margin). Checked
+/// locally before creating any channel or remote import session so exports with
+/// recent messages fail fast with the exact `--cutoff-before` value to pass.
+const RELAY_IMPORT_MIN_AGE_SECS: i64 = 30 * 24 * 60 * 60 + 900;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum MissingMediaArg {
@@ -348,6 +353,15 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
                 return Ok(());
             }
 
+            // Refuse locally before creating any channel or remote import job if
+            // the export contains messages newer than the relay's 30-day
+            // historical age gate, printing the exact `--cutoff-before` value.
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            verify_historical_age_gate(&converted, now_secs)?;
+
             let batches = chunk_messages(&converted, MAX_BATCH_MESSAGES, CLIENT_BATCH_BYTE_BUDGET)?;
             // Validate every canonical batch and the session-start request locally
             // BEFORE creating any channel or starting a remote session.
@@ -546,6 +560,27 @@ pub async fn dispatch(cmd: ImportCmd, client: &BuzzClient) -> Result<(), CliErro
             Ok(())
         }
     }
+}
+
+fn verify_historical_age_gate(messages: &[ImportMessage], now_secs: i64) -> Result<(), CliError> {
+    let cutoff_ts = now_secs.saturating_sub(RELAY_IMPORT_MIN_AGE_SECS);
+    let too_recent = messages
+        .iter()
+        .filter(|m| m.created_at >= cutoff_ts)
+        .count();
+    if too_recent == 0 {
+        return Ok(());
+    }
+    let newest_ts = messages
+        .iter()
+        .map(|m| m.created_at)
+        .max()
+        .unwrap_or(cutoff_ts);
+    Err(CliError::Usage(format!(
+        "{too_recent} message(s) (newest Unix timestamp {newest_ts}) are newer than the relay's \
+         30-day historical import cutoff; refusing locally before creating any channel or import \
+         session. Re-run with `--cutoff-before {cutoff_ts}` to import only older history."
+    )))
 }
 
 /// Validate that a decoded NIP-11 document advertises the bulk channel-import
@@ -1130,5 +1165,36 @@ mod tests {
         let summary = format_open_sessions_summary(&[done, open]).expect("lists open session");
         assert!(summary.contains(&open_id.to_string()));
         assert!(format_open_sessions_summary(&[]).is_none());
+    }
+
+    #[test]
+    fn historical_age_gate_refuses_recent_exports_with_exact_cutoff_hint() {
+        let now_secs = 1_750_000_000i64;
+        let expected_cutoff = now_secs - RELAY_IMPORT_MIN_AGE_SECS;
+
+        let mut old = mk_msg("m-old", 10);
+        old.created_at = expected_cutoff - 1;
+        assert!(verify_historical_age_gate(&[old.clone()], now_secs).is_ok());
+
+        let mut recent = mk_msg("m-recent", 10);
+        recent.created_at = now_secs - 86_400;
+        let err = verify_historical_age_gate(&[old.clone(), recent], now_secs)
+            .expect_err("recent message must fail locally before channel/session creation");
+        match err {
+            CliError::Usage(msg) => {
+                assert!(
+                    msg.contains(&format!("--cutoff-before {expected_cutoff}")),
+                    "expected exact cutoff flag in error: {msg}"
+                );
+                assert!(msg.contains("1 message(s)"), "unexpected count in: {msg}");
+            }
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+
+        // Exact boundary (`created_at == expected_cutoff`) is also refused so
+        // passing `--cutoff-before <expected_cutoff>` (exclusive) cleanly excludes it.
+        let mut boundary = mk_msg("m-boundary", 10);
+        boundary.created_at = expected_cutoff;
+        assert!(verify_historical_age_gate(&[old, boundary], now_secs).is_err());
     }
 }
