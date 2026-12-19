@@ -120,9 +120,10 @@ The filter is the one above, with these differences:
   value is valid only beside the first.
 - `#p` is exactly one value, the authenticated pubkey, and there is no `#g`.
 - Every other constraint of the filter (`authors`, `#e` or any other tag, an
-  extra `#t` value beside the markers, `since`, `until`, `limit`) applies to
-  both sides, in history and live. Only `#p`, which names the reader, and the
-  markers are not a constraint on the events.
+  extra `#t` value beside the markers, `since`, `until`) applies to both sides,
+  in history and live. Only `#p`, which names the reader, and the markers are
+  not a constraint on the events. `limit` caps the history page only; live
+  delivery has no limit.
 - `kinds` may be the union of the descriptor's `kinds` and
   `reader_groups.kinds`. Each side reads only its own kinds: the `#p` side the
   descriptor's `kinds`, the group side `reader_groups.kinds`.
@@ -163,16 +164,16 @@ mentions sends its own `since`; the `#p` side has no such bound. A reader in
 more than 1024 groups is refused with `"restricted: ..."` rather than read in
 part.
 
-Live delivery checks, for each event of the group side that names a group,
-that the reader is in one of the event's groups, from the relay's cached
-membership of the reader (at most 10 seconds old on a node that missed an
-invalidation). So a leave stops delivery at the next event, and the
-subscription stays open: nothing is closed when a group is left. A group
-joined while subscribed delivers from the next cache refresh, which a client's
-periodic read of history (below) also covers.
+Live delivery gives an event of the group side that names a group to the
+reader only while the reader is a member of one of the event's groups. The
+relay may read membership with a short delay, so delivery may continue briefly
+after the reader leaves a group, and a group joined while subscribed may take
+a moment to start delivering, which a client's periodic read of history
+(below) also covers. The subscription stays open either way: nothing is closed
+when a group is left.
 
-Membership is read the same way for history, so leaving a group takes its
-earlier group mentions out of history too (after that cache delay), while the
+History reads membership the same way, so leaving a group takes its earlier
+group mentions out of history too (after the same short delay), while the
 mentions that `p`-tag the reader stay. A client that keeps what it has already
 received, and reads history only to catch up, does not lose them.
 
@@ -249,9 +250,11 @@ subscription.
   well inside the send buffer that the connection's other backfills share, and
   a replay frame that still finds the buffer full waits for room (see above)
   before the connection ends. A client that gets a full page keeps the live
-  REQ open and reads the history separately, with `POST /query` requests that
-  leave out the `buzz:mentions` marker. A REQ would not do: with no `#h` it
-  also delivers live events, which can arrive among its page before EOSE. The
+  REQ open and reads the history separately, with `POST /query` requests. For
+  the plain filter they leave out the `buzz:mentions` marker; to read group
+  mentions they keep both markers, `buzz:mentions` and
+  `buzz:mentions-groups`. A REQ would not do: with no `#h` it also delivers
+  live events, which can arrive among its page before EOSE. The
   first query uses the same `since` as the marked REQ. Each later one adds
   `until` set to the `created_at` of the previous history-only page's last row
   and `before_id` set to its `id`. A cursor never comes from a REQ's frames: a

@@ -547,10 +547,11 @@ events that tag a group the reader is a member of now, from channels the
 reader can read, including channels the reader is not in. A group counts
 while the reader is a member, whether or not it is mentionable now, so
 mentions already received stay when `mentionable` is turned off. A member who
-leaves stops receiving the group's events at the next event, and their earlier
-group mentions leave history too (after the membership cache's 10 seconds at
-most), while the mentions that `p`-tag them stay. A message does not mention
-its own author through a group. `POST /query` reads the same pair as history.
+leaves stops receiving the group's events, though delivery may continue
+briefly after leaving, and their earlier group mentions leave history too
+(after the same short delay), while the mentions that `p`-tag them stay. A
+message does not mention its own author through a group. `POST /query` reads
+the same pair as history.
 With group mentions off, `buzz:mentions-groups` is an ordinary `#t` value. A relay advertises it as
 `live_mentions.reader_groups` in NIP-11, only while group mentions are on.
 
