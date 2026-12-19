@@ -62,6 +62,13 @@ macro_rules! superseded_with_mentions_sql {
 /// rejoined, or rejoined before `member_since` existed. A group mention
 /// counts for a reader only if the relay received it at or after this. Every
 /// read of that rule goes through here, so the start is defined once.
+///
+/// The writing side is the `member_since = CASE WHEN channel_members.removed_at
+/// IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END`
+/// assignment in the `DO UPDATE SET` of every `channel_members` upsert that
+/// clears `removed_at`. It is spelled out in each, not built by a macro: the
+/// event-floor source scanner (`tests/observability_source.rs`) reads an
+/// opaque `concat!` argument in a `SET` list as a possible floor column.
 macro_rules! member_start_sql {
     ($alias:literal) => {
         concat!(
@@ -71,18 +78,6 @@ macro_rules! member_start_sql {
             $alias,
             ".joined_at)"
         )
-    };
-}
-
-/// The `member_since` assignment of an `INSERT INTO channel_members ... ON
-/// CONFLICT ... DO UPDATE SET` upsert: a row that was removed starts a new
-/// membership now, and any other row keeps its start. Every writer that
-/// clears `removed_at` carries it, so a rejoin is never left on its first
-/// join. See [`member_start_sql`].
-macro_rules! member_since_on_rejoin_sql {
-    () => {
-        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL \
-         THEN clock_timestamp() ELSE channel_members.member_since END"
     };
 }
 

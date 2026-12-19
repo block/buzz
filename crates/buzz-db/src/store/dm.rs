@@ -414,7 +414,6 @@ async fn find_or_create_dm(
 
     // Add all participants as members with role='member'.
     for pk in participants {
-        // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
         sqlx::query(concat!(
         r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -422,7 +421,7 @@ async fn find_or_create_dm(
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 "#,
-        member_since_on_rejoin_sql!(),
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
         r#",
                 removed_at = NULL,
                 removed_by = NULL,
@@ -833,7 +832,6 @@ pub async fn grow_dm(
     // have elsewhere.
     check_joining_agents(tx.conn(), community_id, actor, &added, policy).await?;
     for pk in &added {
-        // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
         sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -841,7 +839,7 @@ pub async fn grow_dm(
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = clock_timestamp(),
                 "#,
-            member_since_on_rejoin_sql!(),
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
             r#",
                 removed_at = NULL,
                 removed_by = NULL,
