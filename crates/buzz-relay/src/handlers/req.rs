@@ -657,6 +657,11 @@ pub async fn handle_admitted_req(
                     conn.tenant.community(),
                     &state.relay_keypair.public_key(),
                 );
+                // A mentions read cuts its page at the limit in SQL, so every
+                // tag constraint must apply before it (see the helper).
+                if addressed {
+                    push_remaining_tag_values(&mut params, filter);
+                }
                 params.git_reader = git_metadata_reader(
                     params.kinds.as_deref(),
                     &pubkey,
@@ -1679,6 +1684,46 @@ fn filter_to_query_params(
         d_tag_values,
         tag_values,
         ..EventQuery::for_community(community)
+    }
+}
+
+/// Push every tag constraint of `filter` that `filter_to_query_params` leaves
+/// to the NIP-01 post-filter into `query`'s SQL, so it applies before `LIMIT`.
+/// A mentions read (the `buzz:mentions` filter) cuts its page at the limit
+/// in SQL, so a constraint evaluated only afterwards, such as an extra `#t`
+/// value, would leave a page short while older matches exist, and a client
+/// would stop paging.
+///
+/// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
+/// value in the set), through the same GIN-prefiltered containment as
+/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e`, `#a` and a
+/// single `#p`, which `filter_to_query_params` already matches; a `#d` it
+/// already pushed; and a multi-value `#p`, which the post-filter reads
+/// without a workflow's owner attribution, so a plain tag match would not be
+/// the same predicate.
+pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter) {
+    for (key, values) in &filter.generic_tags {
+        let name = key.to_string();
+        let pushed = match key.as_char() {
+            'h' | 'e' | 'a' => true,
+            'p' if key.is_lowercase() => true,
+            'd' if key.is_lowercase() => {
+                query.d_tag.is_some() || query.d_tags.is_some() || query.d_tag_values.is_some()
+            }
+            _ => false,
+        };
+        if pushed
+            || values.is_empty()
+            || query
+                .tag_values
+                .iter()
+                .any(|(existing, _)| *existing == name)
+        {
+            continue;
+        }
+        query
+            .tag_values
+            .push((name, values.iter().map(|value| value.to_string()).collect()));
     }
 }
 
@@ -5954,5 +5999,39 @@ mod tests {
                 assert!(rx.try_recv().is_err(), "the late frame was not queued");
             }
         }
+    }
+
+    /// The tags a mentions read pushes into SQL are the ones the post-filter
+    /// would otherwise run after `LIMIT`: an extra `#t` or any other letter,
+    /// not the channel scope, `#e`, `#a`, a `#p` (single or multi-value,
+    /// which keeps the owner-attribution rule) or an already pushed `#d`.
+    /// Mutation: push `#p`, `#e` or `#h`, or drop the existing-key check → RED.
+    #[test]
+    fn remaining_tag_values_are_the_ones_left_to_the_post_filter() {
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::nil());
+        let relay = nostr::Keys::generate().public_key();
+        let filter: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9],
+            "#p": ["a", "b"], "#h": [uuid::Uuid::nil().to_string()],
+            "#e": ["e"], "#a": ["a"], "#t": ["topic", "other"], "#x": ["y"], "#T": ["Z"],
+        }))
+        .unwrap();
+        let mut query = filter_to_query_params(&filter, None, community, &relay);
+        let before = query.tag_values.clone();
+        push_remaining_tag_values(&mut query, &filter);
+        let mut pushed: Vec<_> = query.tag_values[before.len()..].to_vec();
+        pushed.sort();
+        assert_eq!(
+            pushed,
+            vec![
+                ("T".to_owned(), vec!["Z".to_owned()]),
+                ("t".to_owned(), vec!["other".to_owned(), "topic".to_owned()]),
+                ("x".to_owned(), vec!["y".to_owned()]),
+            ]
+        );
+        // Pushing twice adds nothing.
+        let count = query.tag_values.len();
+        push_remaining_tag_values(&mut query, &filter);
+        assert_eq!(query.tag_values.len(), count);
     }
 }
