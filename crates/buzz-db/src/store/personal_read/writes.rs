@@ -613,7 +613,45 @@ async fn at_message(
         AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
         AtMessage::Read => return mark_read(tx, account, context, &msg).await,
     };
-    Ok(IntentResult::applied(changed))
+    let conversation = changed && head_in_thread(tx, account, context).await?;
+    if conversation {
+        let channel = Context {
+            channel: context.channel,
+            root: &[],
+        };
+        write(tx, account, channel, Change::Touch).await?;
+    }
+    Ok(IntentResult {
+        conversation,
+        ..IntentResult::applied(changed)
+    })
+}
+
+/// Whether the context is a thread whose reply broadcast to the channel is
+/// the conversation's head. The conversation's unread follows the thread's
+/// read position for that reply, so a move of that position stamps the
+/// conversation too, and `since` reports it.
+async fn head_in_thread(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+) -> Result<bool> {
+    if context.root.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channel_heads h
+            JOIN thread_metadata tm ON tm.community_id = h.community_id
+                AND tm.event_created_at = h.head_created_at AND tm.event_id = h.head_id
+            WHERE h.community_id = $1 AND h.channel_id = $2
+                AND tm.channel_id = $2 AND tm.root_event_id = $3
+                AND tm.depth = 1 AND tm.broadcast)",
+    )
+    .bind(account.community.as_uuid())
+    .bind(context.channel)
+    .bind(context.root)
+    .fetch_one(tx.conn())
+    .await?)
 }
 
 impl Db {

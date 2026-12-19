@@ -112,7 +112,10 @@ not this API.
 - **`unread`**
   - conversation: its preview is someone else's and arrived after your read
     position, or you flagged it unread. A reply that is not broadcast never
-    makes a conversation unread.
+    makes a conversation unread. A broadcast reply that is the preview does
+    not either once its thread's read position has reached it: reading it in
+    its thread reads the conversation, without moving the conversation's
+    position, until a newer message becomes the preview.
   - thread: its newest reply is someone else's and arrived after your read
     position, and you were last part of it (posted, were replied to, were
     tagged, by a reply that [earns attention](#what-earns-attention)) within
@@ -459,7 +462,8 @@ The two keep independent read positions.
   before the current position changes only the flag. A channel anchor is a
   message of the channel's timeline (top-level, or a broadcast reply); a thread
   anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`.
+  its `preview.id`. A thread mark that reaches the broadcast reply its
+  conversation shows as preview also reads the conversation (see `unread`).
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -481,7 +485,8 @@ The two keep independent read positions.
   that moves a position backward. Messages from before the account started
   stay read (the floor below); only the flag shows. A position it moves back
   records the message, which rows return as `unread_from` until the position
-  moves again.
+  moves again. On a thread, moving back before the broadcast reply its
+  conversation shows as preview makes the conversation unread again.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
@@ -546,8 +551,10 @@ position back, a retried `mark_through` that lands after it
 reads that message again: retry before sending later intents for the scope,
 not after. Earlier committed outcomes survive later failures.
 `rows` holds the updated conversation and thread rows of the applied targets,
-in the list's row shape; a target in a channel you have not joined, or a thread
-the list would not show, has no row.
+in the list's row shape, and the conversation row of a thread target whose
+move read or unread the broadcast reply the conversation previews; a target
+in a channel you have not joined, or a thread the list would not show, has no
+row.
 Mention rows in a marked scope are not returned: flip them locally or reload
 `GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
 updated `totals`. `rows` is omitted when the rows could not be read after the

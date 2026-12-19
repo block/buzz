@@ -184,6 +184,10 @@ pub struct IntentResult {
     /// state or unread flag, or a mention's read state. Always false unless
     /// `outcome` is `Applied`.
     pub changed: bool,
+    /// Whether a thread intent also changed its conversation's row: it moved
+    /// the thread past or before the reply broadcast to the channel that the
+    /// conversation shows as its preview.
+    pub conversation: bool,
 }
 
 impl IntentResult {
@@ -191,11 +195,13 @@ impl IntentResult {
     pub const BLOCKED: Self = Self {
         outcome: IntentOutcome::Blocked,
         changed: false,
+        conversation: false,
     };
     /// An invalid intent, which changed nothing.
     pub const INVALID: Self = Self {
         outcome: IntentOutcome::Invalid,
         changed: false,
+        conversation: false,
     };
 
     /// A committed intent.
@@ -203,6 +209,7 @@ impl IntentResult {
         Self {
             outcome: IntentOutcome::Applied,
             changed,
+            conversation: false,
         }
     }
 }

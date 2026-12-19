@@ -88,7 +88,8 @@ fn conversations_sql() -> String {
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                            COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                            COALESCE($4::timestamptz, 'infinity'))
+                        AND NOT {read_in_thread})) AS unread,
                 COALESCE(f.state, 'default') AS state, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -106,8 +107,22 @@ fn conversations_sql() -> String {
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
+        read_in_thread = HEAD_READ_IN_THREAD,
     )
 }
+
+// scope-lint: manual: tm and t bind community_id = $1
+/// Whether the conversation's head `h` in channel `c` is a reply broadcast to
+/// the channel that the person read in its thread: the thread's read position
+/// has reached it. The channel's own position does not move, so the next
+/// message the channel shows is unread as usual.
+const HEAD_READ_IN_THREAD: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
+        JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
+            AND t.channel_id = c.id AND t.root_id = tm.root_event_id
+        WHERE tm.community_id = $1 AND tm.event_created_at = h.head_created_at
+            AND tm.event_id = h.head_id AND tm.channel_id = c.id
+            AND tm.depth = 1 AND tm.broadcast
+            AND t.through_timestamp >= h.head_received_at)";
 
 // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
 /// Threads the person followed, muted, flagged, or was part of within the
