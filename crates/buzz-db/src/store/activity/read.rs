@@ -1248,16 +1248,16 @@ impl Db {
 }
 
 /// Whether the person's membership of a group changed since `at`: they
-/// joined, left, were removed, or moved to or from `writer`, or a group they
-/// are in was deleted. The groups whose mentions count for them changed, so
-/// their unread mention total may have, though no row of the list did.
+/// joined, left or were removed, or a group they are in was deleted. The
+/// groups whose mentions count for them changed, so their unread mention
+/// total may have, though no row of the list did.
 ///
 /// This is what [`changed_sql`] and [`removed`] do for a channel of the list:
-/// a membership row moved (`sync_modified_at`, which a join, a removal and a
-/// change to or from `writer` all set) or the channel was deleted under a
-/// current member. Those two leave the group channel type out, because the
-/// list does not show it, so a join or leave of a group never made a `since`
-/// read recount. Only while the relay counts group mentions.
+/// a membership row moved (`sync_modified_at`, which a join and a removal
+/// set) or the channel was deleted under a current member. Those two leave
+/// the group channel type out, because the list does not show it, so a join
+/// or leave of a group never made a `since` read recount. Only while the
+/// relay counts group mentions.
 async fn group_membership_changed(
     conn: &mut PgConnection,
     community: CommunityId,
