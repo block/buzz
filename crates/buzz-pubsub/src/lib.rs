@@ -84,6 +84,11 @@ pub struct ChannelEvent {
     pub channel_id: Option<uuid::Uuid>,
     /// The Nostr event payload.
     pub event: nostr::Event,
+    /// When the publishing relay stored the event, when its message says: an
+    /// addressed envelope carries it, a channel or global topic's bare event
+    /// cannot, and an envelope from a relay that predates the field has none.
+    /// A receiver that needs the time falls back to its own clock.
+    pub received_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Health of this node's Redis event subscription link.
@@ -494,13 +499,16 @@ impl PubSubManager {
     /// Publish a channel event to the community's addressed topic.
     /// `channel_id` is the channel the relay stored the event under;
     /// receivers route by it and never read it from the event's tags.
+    /// `received_at` is when the relay stored it, which receivers keep
+    /// instead of dating the event from their own read.
     pub async fn publish_addressed_event(
         &self,
         ctx: &TenantContext,
         channel_id: uuid::Uuid,
         event: &nostr::Event,
+        received_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<i64, PubSubError> {
-        publisher::publish_addressed_event(&self.pool, ctx, channel_id, event).await
+        publisher::publish_addressed_event(&self.pool, ctx, channel_id, event, received_at).await
     }
 
     /// Set presence with 180s TTL. Call on connect and every 60s heartbeat.

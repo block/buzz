@@ -19,19 +19,21 @@ pub fn global_key(ctx: &TenantContext) -> String {
 }
 
 /// Publish `event`, stored under `channel_id`, to the community's addressed
-/// topic.
+/// topic, with the time the relay stored it.
 /// Returns the number of subscribers that received the message.
 pub async fn publish_addressed_event(
     pool: &RedisConnection,
     ctx: &TenantContext,
     channel_id: Uuid,
     event: &nostr::Event,
+    received_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<i64, PubSubError> {
     let mut conn = pool.clone();
     let key = topic::addressed_key(ctx);
     let payload = crate::addressed::AddressedEnvelope {
         channel_id,
         event: event.clone(),
+        received_at: Some(received_at),
     }
     .encode()?;
     let subscriber_count: i64 = redis::cmd("PUBLISH")

@@ -250,6 +250,7 @@ mod tests {
             event: EventBuilder::new(Kind::Custom(kind), n.to_string())
                 .sign_with_keys(&Keys::generate())
                 .expect("sign event"),
+            received_at: None,
         }
     }
 
@@ -497,6 +498,7 @@ mod tests {
                 .tags([nostr::Tag::parse(["p", recipient]).expect("p tag")])
                 .sign_with_keys(&Keys::generate())
                 .expect("sign event"),
+            received_at: None,
         }
     }
 
