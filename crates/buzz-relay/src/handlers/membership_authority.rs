@@ -1,12 +1,15 @@
 //! Membership authority rules (NIP-MA, `docs/nips/NIP-MA.md`).
 //!
-//! A channel can name one key, its membership authority, when it is created.
-//! Only that key's member list (kind:39002) sets the channel's membership, so
-//! every other path that would add or remove someone is refused here or in
-//! `buzz-db`. Every rule keys on the stored `channels.membership_authority`
-//! column, never on the `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` flag: the flag
-//! gates only whether a new create may name an authority, and turning it off
-//! never unseals an existing channel.
+//! A channel can name one key, its membership authority, when it is created,
+//! or be given one later by an owner's upgrade list. Only that key's member
+//! list (kind:39002) sets the channel's membership, so every other path that
+//! would add or remove someone is refused here or in `buzz-db`. The authority
+//! can hand the channel to another key or back to the relay with a list that
+//! names the next one. Every rule keys on the stored
+//! `channels.membership_authority` column, never on the
+//! `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` flag: the flag gates only whether a
+//! channel may be given an authority (a create that names one, an upgrade),
+//! and turning it off never unseals an existing channel or blocks a handoff.
 
 use std::sync::Arc;
 
@@ -14,7 +17,7 @@ use buzz_core::channel::ChannelType;
 use buzz_core::membership_authority::decision::{parse_decision, Decision};
 use buzz_core::membership_authority::{is_lower_hex_key, MEMBERSHIP_AUTHORITY_TAG};
 use buzz_core::TenantContext;
-use buzz_db::membership_authority::AuthorityListWrite;
+use buzz_db::membership_authority::{AuthorityListWrite, ChangeRefusal};
 use buzz_db::membership_authority_requests::DecisionWrite;
 use nostr::{Event, PublicKey};
 use uuid::Uuid;
@@ -85,46 +88,73 @@ pub(crate) fn authority_only_may_read_raw(raw: &serde_json::Value) -> bool {
 pub(crate) const CREATE_WITH_MEMBERS: &str = "a channel with a membership authority starts with \
      no members; its authority publishes the member list";
 
-/// Refusal for a kind:9002 that carries `membership_authority`.
-pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority can't be changed";
+/// Refusal for a kind:9002 that carries `membership_authority`. A channel's
+/// authority changes only by a list (an upgrade, a handoff), never by a
+/// settings event.
+pub(crate) const AUTHORITY_IMMUTABLE: &str =
+    "a channel's membership authority can't be changed by a settings event";
 
-/// Refusal for an authority's list whose `membership_authority` tag names
-/// another key or `none`: a handoff, which a later change implements.
-const HANDOFF_NOT_SUPPORTED: &str =
-    "restricted: changing a membership authority is not supported yet";
+/// Refusal for a kind:5 or kind:9005 that targets a member list a membership
+/// authority signed: a channel's current list, or a handoff list the relay
+/// still serves. Such a list is replaced by a newer one from its signer, never
+/// removed: deleting it would leave the channel with no list for clients to
+/// follow, or a reader that missed a handoff with no way to find it.
+pub(crate) const MEMBER_LIST_UNDELETABLE: &str =
+    "a membership authority's member list can't be deleted";
 
-/// Refusal for a kind:5 or kind:9005 that targets the current member list
-/// (kind:39002) of a channel with a membership authority. Such a list is
-/// replaced by a newer one from its authority, never removed: deleting it
-/// would leave the channel with no list for clients to follow.
-pub(crate) const MEMBER_LIST_UNDELETABLE: &str = "a channel's current member list can't be deleted";
-
-/// Refuses a deletion aimed at kind:39002 `kind` in `channel` when that
-/// channel names a membership authority. Any other kind, a missing channel
-/// and an ordinary channel pass. Callers run it after they have decided the
-/// sender may delete the target, so the refusal reveals nothing a sender
-/// without authority could not already see.
+/// Refuses a deletion aimed at `target` when it is a member list that
+/// `channel` keeps for a key besides the relay, whichever key is the
+/// channel's authority now and whether or not it has one. Any other event
+/// passes. Callers run it after they have decided the sender may delete the
+/// target, so the refusal reveals nothing a sender without authority could not
+/// already see.
 pub(crate) async fn refuse_member_list_deletion(
     state: &crate::state::AppState,
     community: buzz_core::CommunityId,
-    kind: u32,
-    channel: Option<uuid::Uuid>,
+    target: &buzz_core::StoredEvent,
 ) -> anyhow::Result<()> {
-    let Some(channel) = channel.filter(|_| kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    let Some(channel) = target
+        .channel_id
+        .filter(|_| event_kind(&target.event) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
     else {
         return Ok(());
     };
-    match state
+    if state
         .db
-        .get_channel(buzz_db::Scope::Channel(community, channel))
-        .await
+        .is_authority_list(
+            buzz_db::Scope::Channel(community, channel),
+            target.event.id.as_bytes(),
+        )
+        .await?
     {
-        Ok(record) if record.membership_authority.is_some() => {
-            anyhow::bail!(MEMBER_LIST_UNDELETABLE)
-        }
-        Ok(_) | Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(()),
-        Err(error) => Err(error.into()),
+        anyhow::bail!(MEMBER_LIST_UNDELETABLE);
     }
+    Ok(())
+}
+
+/// [`refuse_member_list_deletion`] for a deletion by coordinate: a kind:5 whose
+/// `a` tag names `signer`'s kind:39002 for `channel`.
+pub(crate) async fn refuse_member_list_coordinate_deletion(
+    state: &crate::state::AppState,
+    community: buzz_core::CommunityId,
+    channel: Option<uuid::Uuid>,
+    signer: &[u8],
+) -> anyhow::Result<()> {
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    if state
+        .db
+        .has_authority_list(buzz_db::Scope::Channel(community, channel), signer)
+        .await?
+    {
+        anyhow::bail!(MEMBER_LIST_UNDELETABLE);
+    }
+    Ok(())
+}
+
+fn event_kind(event: &Event) -> u32 {
+    u32::from(event.kind.as_u16())
 }
 
 /// Refusal for a kind:9005 that targets a request the authority has not yet
@@ -265,15 +295,20 @@ pub(crate) async fn withdraws_only_own_requests(
 /// It is the answer a client has always got for the relay's own kind.
 const RELAY_ONLY: &str = "restricted: relay-only kind";
 
-/// The channel a client-submitted kind:39002 is the member list of, when the
-/// channel is a live one in this community whose membership authority signed
-/// the event. Any other kind:39002 (an ordinary channel's, another signer's,
-/// a missing or deleted channel's, one without exactly one `d` tag) is refused
-/// with `restricted: relay-only kind`, as before.
+/// The channel a client-submitted kind:39002 is the member list of, when it is
+/// a list this relay may take for a live channel of this community: one its
+/// membership authority signed (an ordinary list, or a handoff), or one that
+/// names an authority for a channel that has none, which an owner signs to
+/// give the channel one (an upgrade) and which only a relay with
+/// `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED` takes. Any other kind:39002 (an ordinary
+/// channel's without that tag, another signer's, a missing or deleted channel's,
+/// one without exactly one `d` tag) is refused with `restricted: relay-only
+/// kind`, as before.
 ///
 /// This only routes the event. The list itself is judged by
-/// [`buzz_core::membership_authority::accept`] against the stored list,
-/// under the channel's locks, in [`accept_list`].
+/// [`buzz_core::membership_authority::accept`] against the stored lists, and
+/// the upgrade's signer against the channel's roster, under the channel's
+/// locks, in [`accept_list`].
 pub(crate) async fn list_channel(
     tenant: &TenantContext,
     state: &AppState,
@@ -291,10 +326,47 @@ pub(crate) async fn list_channel(
         .content()
         .and_then(|value| value.parse::<Uuid>().ok())
         .ok_or_else(refuse)?;
-    match super::ingest::load_channel_for_write(tenant, state, channel_id).await? {
-        Some(channel) if channel.membership_authority_key() == Some(event.pubkey) => Ok(channel_id),
-        _ => Err(refuse()),
+    let names_an_authority = || {
+        event
+            .tags
+            .iter()
+            .any(|tag| tag.kind().to_string() == MEMBERSHIP_AUTHORITY_TAG)
+    };
+    let Some(channel) = super::ingest::load_channel_for_write(tenant, state, channel_id).await?
+    else {
+        return Err(refuse());
+    };
+    if channel.membership_authority_key() == Some(event.pubkey) {
+        return Ok(channel_id);
     }
+    // A channel with none: only an upgrade is a list it takes, and an
+    // ordinary channel's list is cheap to turn away without a read of its
+    // roster.
+    if channel.membership_authority.is_none()
+        && state.config.membership_authority_enabled
+        && names_an_authority()
+    {
+        return Ok(channel_id);
+    }
+    // A list the channel already accepted and keeps (a handoff, or an upgrade
+    // naming another key) was signed by a key that is no longer the channel's
+    // authority, so its resend, after an `OK` that was lost, would be turned
+    // away here. The same event id is the same list: route it, and
+    // [`accept_list`] answers it as the duplicate it is, changing nothing.
+    let kept = state
+        .db
+        .is_authority_list(
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
+            event.id.as_bytes(),
+        )
+        .await
+        .map_err(|error| {
+            IngestError::Internal(format!("error: member list read failed: {}", error.kind()))
+        })?;
+    if kept {
+        return Ok(channel_id);
+    }
+    Err(refuse())
 }
 
 /// Accept the authority's list `event` for `channel_id`: apply it to the
@@ -314,6 +386,11 @@ pub(crate) async fn accept_list(
             buzz_db::Scope::Channel(tenant.community(), channel_id),
             event,
             now,
+            buzz_db::membership_authority::AuthorityListPolicy {
+                relay_keys: &state.relay_keypair,
+                allow_upgrade: state.config.membership_authority_enabled,
+                mentionable_groups: state.config.mentionable_groups,
+            },
         )
         .await
         .map_err(|error| match error {
@@ -343,8 +420,14 @@ pub(crate) async fn accept_list(
         AuthorityListWrite::NotAuthorityChannel => {
             return Err(IngestError::Rejected(RELAY_ONLY.into()));
         }
-        AuthorityListWrite::Handoff => {
-            return Err(IngestError::Rejected(HANDOFF_NOT_SUPPORTED.into()));
+        AuthorityListWrite::Declined(refusal) => {
+            // Malformed input is `invalid:`; a list the channel's state or
+            // the signer's standing forbids is `restricted:`.
+            let prefix = match refusal {
+                ChangeRefusal::UpgradeToNone | ChangeRefusal::InvalidKey => "invalid",
+                _ => "restricted",
+            };
+            return Err(IngestError::Rejected(format!("{prefix}: {refusal}")));
         }
     };
 
@@ -368,6 +451,14 @@ pub(crate) async fn accept_list(
     // list grant away; a renewal gives it back), and the grants ride its
     // cached access: drop it with each accepted list.
     state.invalidate_metadata_grants(tenant, channel_id, &event.pubkey.to_bytes());
+    // A handoff or an upgrade moves the channel's grants to a new authority:
+    // drop its cached access too, so it does not wait for the entry to age out
+    // (the signer's, which loses them, is dropped above).
+    if applied.change != buzz_db::membership_authority::AuthorityChange::None {
+        if let Some(authority) = applied.authority.as_deref() {
+            state.invalidate_metadata_grants(tenant, channel_id, authority);
+        }
+    }
     // Awaited, so the list reaches the subscribers it removed before they are
     // closed below, and each of them reads the list that removed it.
     deliver_persistent_event(
@@ -385,6 +476,7 @@ pub(crate) async fn accept_list(
         &event.pubkey.to_bytes(),
         &applied.channel_type,
         &applied.changes,
+        &applied.resigned,
     )
     .await;
 

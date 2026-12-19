@@ -806,7 +806,12 @@ mod authority_list {
 
         async fn apply(&self, channel: Uuid, event: &Event) -> AuthorityListWrite {
             self.db
-                .apply_authority_list(Scope::Channel(self.community, channel), event, now())
+                .apply_authority_list(
+                    Scope::Channel(self.community, channel),
+                    event,
+                    now(),
+                    crate::membership_authority::test_policy(),
+                )
                 .await
                 .expect("apply list")
         }
@@ -859,7 +864,7 @@ mod authority_list {
     /// is not among them, a writer is never among them, and a key the list
     /// names again has no removal left.
     /// Mutation: stop recording the list in `write_membership`, or match any
-    /// recorded list in `keys_removed_by_member_list`, or let a writer through
+    /// recorded list in `member_list_readers`, or let a writer through
     /// → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
@@ -903,17 +908,23 @@ mod authority_list {
                 .map(|k| hex::decode(k).expect("hex key"))
                 .collect();
             let (f, id, channel) = (&f, list.id, sealed.channel);
+            let tags = list.tags.clone();
             async move {
-                let mut found: Vec<String> =
-                    f.db.keys_removed_by_member_list(
-                        Scope::Channel(f.community, channel),
-                        id.as_bytes(),
-                        &keys,
-                    )
+                // The readers that are not named by the list are the keys it
+                // removed.
+                let named: Vec<String> = tags
+                    .iter()
+                    .filter(|tag| tag.kind().to_string() == "p")
+                    .filter_map(|tag| tag.content().map(str::to_owned))
+                    .collect();
+                let mut found: Vec<String> = f
+                    .db
+                    .member_list_readers(Scope::Channel(f.community, channel), id.as_bytes(), &keys)
                     .await
                     .expect("lookup")
                     .into_iter()
                     .map(hex::encode)
+                    .filter(|key| !named.contains(key))
                     .collect();
                 found.sort();
                 found
@@ -947,8 +958,8 @@ mod authority_list {
         );
         assert_eq!(
             removed_by(&second, &all).await,
-            sorted(&[&early]),
-            "the record stays with its list; readers ask only about the current one"
+            Vec::<String>::new(),
+            "a replaced list is no longer kept, and has no readers"
         );
 
         // Named again, a key is a member and nobody's removal.
@@ -1000,6 +1011,7 @@ mod authority_list {
                         .map(|grant| grant.channel)
                         .collect();
                 channels.sort();
+                channels.dedup();
                 channels
             }
         };
@@ -1108,7 +1120,8 @@ mod authority_list {
             grants(&member).await,
             vec![ListGrant {
                 channel: plain.channel,
-                list_id: Some(removing),
+                list_id: removing.clone(),
+                as_authority: false,
             }],
             "a removed reader's grant is bound to the list that removed it"
         );
@@ -1130,13 +1143,19 @@ mod authority_list {
             lookup.channels.iter().all(|c| c.id != plain.channel),
             "a grant is no readable channel"
         );
-        assert_eq!(
-            grants(&plain.authority).await,
-            vec![ListGrant {
-                channel: plain.channel,
-                list_id: None,
-            }],
-            "the authority's grant is the current list"
+        // The authority's grants are each of the channel's kept lists, by id,
+        // held as its authority; the list that removed the member is one.
+        let authority_grants = grants(&plain.authority).await;
+        assert!(
+            !authority_grants.is_empty()
+                && authority_grants
+                    .iter()
+                    .all(|g| g.channel == plain.channel && g.as_authority),
+            "{authority_grants:?}"
+        );
+        assert!(
+            authority_grants.iter().any(|g| g.list_id == removing),
+            "the authority reads the list that removed the member"
         );
         assert!(set(&writer).await.is_empty(), "a writer");
         assert!(set(&early).await.is_empty(), "removed by an earlier list");
@@ -1310,7 +1329,7 @@ mod authority_list {
     /// membership, and the next list must still be newer than the one taken
     /// down: an older list is refused as not newer, a resend is a duplicate, and
     /// a newer list applies.
-    /// Mutation: read the head from live rows only in `held_head` (add
+    /// Mutation: read the head from live rows only in `newest_member_list` (add
     /// `deleted_at IS NULL`) → the older list is applied and the resend is
     /// refused as not newer, RED.
     #[tokio::test]
@@ -1672,8 +1691,13 @@ mod authority_list {
             let channel = sealed.channel;
             let waiting = event.clone();
             let mut task = tokio::spawn(async move {
-                db.apply_authority_list(Scope::Channel(community, channel), &waiting, now())
-                    .await
+                db.apply_authority_list(
+                    Scope::Channel(community, channel),
+                    &waiting,
+                    now(),
+                    crate::membership_authority::test_policy(),
+                )
+                .await
             });
             assert!(
                 tokio::time::timeout(Duration::from_millis(400), &mut task)
@@ -1704,12 +1728,14 @@ mod authority_list {
                 f.db.apply_authority_list(
                     Scope::Channel(f.community, racing.channel),
                     &older,
-                    now()
+                    now(),
+                    crate::membership_authority::test_policy()
                 ),
                 f.db.apply_authority_list(
                     Scope::Channel(f.community, racing.channel),
                     &newer,
-                    now()
+                    now(),
+                    crate::membership_authority::test_policy()
                 ),
             );
             let (first, second) = (first.expect("older"), second.expect("newer"));
@@ -1866,8 +1892,13 @@ mod authority_list {
 
         let next = f.list(&sealed, t + 10, &[(&owner, "owner")]);
         let failed =
-            f.db.apply_authority_list(Scope::Channel(f.community, sealed.channel), &next, now())
-                .await;
+            f.db.apply_authority_list(
+                Scope::Channel(f.community, sealed.channel),
+                &next,
+                now(),
+                crate::membership_authority::test_policy(),
+            )
+            .await;
         assert!(failed.is_err(), "{failed:?}");
         assert_eq!(
             f.roster(sealed.channel).await,

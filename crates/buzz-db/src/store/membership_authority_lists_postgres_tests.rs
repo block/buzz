@@ -25,6 +25,8 @@ pub(super) struct Sealed {
     pub(super) authority: Keys,
     pub(super) channel: Uuid,
     pub(super) creator: String,
+    /// The creator's keys: the channel's first owner.
+    pub(super) creator_keys: Keys,
 }
 
 pub(super) fn now() -> u64 {
@@ -76,12 +78,29 @@ impl Fixture {
     }
 
     pub(super) async fn sealed(&self) -> Sealed {
-        self.sealed_as(Uuid::new_v4(), Keys::generate()).await
+        let authority = Keys::generate();
+        self.channel_of(Some(authority.clone()), authority).await
     }
 
     /// A channel with the given id that names `authority`: the same id and
     /// authority can exist in two communities.
     pub(super) async fn sealed_as(&self, channel: Uuid, authority: Keys) -> Sealed {
+        self.channel_in(channel, Some(authority.clone()), authority)
+            .await
+    }
+
+    /// A channel with no membership authority, as one the relay decides
+    /// membership of. Its `authority` is a key that has no part in it.
+    pub(super) async fn ordinary(&self) -> Sealed {
+        self.channel_of(None, Keys::generate()).await
+    }
+
+    async fn channel_of(&self, named: Option<Keys>, authority: Keys) -> Sealed {
+        self.channel_in(Uuid::new_v4(), named, authority).await
+    }
+
+    async fn channel_in(&self, channel: Uuid, named: Option<Keys>, authority: Keys) -> Sealed {
+        let named_key = named.map(|keys| keys.public_key().to_bytes());
         let creator = Keys::generate();
         let creator_bytes = creator.public_key().to_bytes().to_vec();
         let event = EventBuilder::new(Kind::Custom(9007), "")
@@ -107,7 +126,7 @@ impl Fixture {
                     admin_adds: false,
                     handle: None,
                     mentionable: false,
-                    membership_authority: Some(&authority.public_key().to_bytes()),
+                    membership_authority: named_key.as_ref().map(<[u8; 32]>::as_slice),
                     members: &[],
                 },
                 &event,
@@ -119,6 +138,7 @@ impl Fixture {
             authority,
             channel,
             creator: creator.public_key().to_hex(),
+            creator_keys: creator,
         }
     }
 
@@ -132,6 +152,18 @@ impl Fixture {
     pub(super) fn list_naming(
         &self,
         sealed: &Sealed,
+        at: u64,
+        members: &[(&str, &str)],
+        next_authority: Option<&str>,
+    ) -> Event {
+        self.list_as(sealed, &sealed.authority, at, members, next_authority)
+    }
+
+    /// [`Self::list_naming`], signed by `signer`.
+    pub(super) fn list_as(
+        &self,
+        sealed: &Sealed,
+        signer: &Keys,
         at: u64,
         members: &[(&str, &str)],
         next_authority: Option<&str>,
@@ -153,11 +185,17 @@ impl Fixture {
         if let Some(next) = next_authority {
             tags.push(vec!["membership_authority".into(), next.into()]);
         }
-        EventBuilder::new(Kind::Custom(39002), "")
-            .tags(tags.into_iter().map(|tag| Tag::parse(tag).expect("tag")))
-            .custom_created_at(Timestamp::from(at))
-            .sign_with_keys(&sealed.authority)
-            .expect("sign list")
+        // Not `EventBuilder`, which drops a `p` tag naming the signer: a list
+        // may name its own signer.
+        nostr::UnsignedEvent::new(
+            signer.public_key(),
+            Timestamp::from(at),
+            Kind::Custom(39002),
+            tags.into_iter().map(|tag| Tag::parse(tag).expect("tag")),
+            "",
+        )
+        .sign_with_keys(signer)
+        .expect("sign list")
     }
 
     pub(super) async fn apply(
@@ -165,8 +203,24 @@ impl Fixture {
         sealed: &Sealed,
         event: &Event,
     ) -> crate::Result<AuthorityListWrite> {
+        self.apply_with(sealed, event, crate::membership_authority::test_policy())
+            .await
+    }
+
+    /// [`Self::apply`] under `policy`.
+    pub(super) async fn apply_with(
+        &self,
+        sealed: &Sealed,
+        event: &Event,
+        policy: crate::membership_authority::AuthorityListPolicy<'_>,
+    ) -> crate::Result<AuthorityListWrite> {
         self.db
-            .apply_authority_list(Scope::Channel(self.community, sealed.channel), event, now())
+            .apply_authority_list(
+                Scope::Channel(self.community, sealed.channel),
+                event,
+                now(),
+                policy,
+            )
             .await
     }
 
@@ -267,13 +321,14 @@ async fn a_refused_list_is_not_recorded() {
     assert_eq!(f.kept(sealed.channel).await.len(), 1);
 }
 
-/// A handoff list is refused whole: it is not recorded, and the requests
-/// waiting on the authority stay pending.
-/// Mutation: record the list before the `Handoff` refusal in
+/// A handoff list the channel declines (its next key is no point on the curve)
+/// is refused whole: it is not recorded, and the requests waiting on the
+/// authority stay pending.
+/// Mutation: record the list before the `InvalidKey` refusal in
 /// `apply_authority_list` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
+async fn a_declined_handoff_is_not_recorded_and_leaves_requests_pending() {
     let f = Fixture::new().await;
     let sealed = f.sealed().await;
     let (a, b) = (key(), key());
@@ -282,8 +337,8 @@ async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
     let request = f.plant_request(sealed.channel, 1).await;
     let before = f.kept(sealed.channel).await;
 
-    let next = key();
-    for value in [next.as_str(), "none"] {
+    let off_curve = "0".repeat(64);
+    for value in [off_curve.as_str()] {
         let handoff = f.list_naming(
             &sealed,
             t + 10,
@@ -291,7 +346,10 @@ async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
             Some(value),
         );
         let write = f.apply(&sealed, &handoff).await.expect("apply");
-        assert!(matches!(write, AuthorityListWrite::Handoff), "{write:?}");
+        assert!(
+            matches!(write, AuthorityListWrite::Declined(_)),
+            "{write:?}"
+        );
         assert_eq!(f.kept(sealed.channel).await, before, "{value}");
         let decided: (Option<Vec<u8>>,) = sqlx::query_as(
             "SELECT decision_id FROM membership_authority_requests \
@@ -318,8 +376,8 @@ async fn a_refused_handoff_is_not_recorded_and_leaves_requests_pending() {
 /// taken down: an older one is refused, a resend is a duplicate, a newer one
 /// applies. The kept lists hold that position, so it survives even if the
 /// taken-down event's row is later purged outright.
-/// Mutation: read the head from the kind:39002 events alone in `held_head`
-/// (skip `newest_list`) → RED once the row is purged.
+/// Mutation: read the head from the kind:39002 events alone in `newest_member_list`
+/// (skip the kept-lists arm) → RED once the row is purged.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn taking_the_current_list_down_keeps_membership_and_ordering() {

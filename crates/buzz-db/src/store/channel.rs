@@ -106,8 +106,9 @@ pub struct ChannelRecord {
     pub handle: Option<String>,
     /// The 32-byte x-only key that signs this channel's member list
     /// (NIP-MA), or `None` for a channel whose membership the relay decides.
-    /// Set when the channel is created and never changed. Every membership
-    /// rule keys on this column, never on a config flag.
+    /// Set when the channel is created, or later by an upgrade list; a handoff
+    /// list changes or clears it. Never changed by a settings event. Every
+    /// membership rule keys on this column, never on a config flag.
     pub membership_authority: Option<Vec<u8>>,
     /// The community the channel belongs to: the `community` tag on its
     /// kind:39000 when it has a membership authority.
@@ -115,16 +116,6 @@ pub struct ChannelRecord {
 }
 
 impl ChannelRecord {
-    /// This record as kind:39000 should publish it when the writer may (or may
-    /// not) advertise the group as mentionable: `mentionable` stays only where
-    /// `allowed`. The relay passes its `mentionable_groups` switch; a writer
-    /// that cannot read the switch passes whether the group's live kind:39000
-    /// already advertises it, so it never turns the flag on.
-    pub fn publishing_mentionable(mut self, allowed: bool) -> Self {
-        self.mentionable &= allowed;
-        self
-    }
-
     /// The key that signs this channel's member list (NIP-MA), or `None` for
     /// a channel whose membership the relay decides. Use this wherever the
     /// key itself is needed; a channel is sealed when `membership_authority`
@@ -1179,19 +1170,35 @@ pub(crate) async fn replace_signed_group_state_under_lock(
     signer: &nostr::Keys,
 ) -> Result<(StoredEvent, bool)> {
     let relay_pubkey = signer.public_key().to_bytes();
-    let latest: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(kind)
-    .bind(relay_pubkey.as_slice())
-    .bind(channel_id)
-    .fetch_optional(tx.conn())
-    .await?;
+    let community_id = tx.community();
+    // The relay's member list is dated past every live list of the channel,
+    // the handoff lists of earlier authorities included (NIP-MA). Its other
+    // state events order only against its own.
+    let latest: Option<u64> = if kind == 39002 {
+        crate::membership_authority::newest_member_list(
+            tx.conn(),
+            community_id,
+            channel_id,
+            relay_pubkey.as_slice(),
+        )
+        .await?
+        .map(|head| head.created_at)
+    } else {
+        let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+             AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(kind)
+        .bind(relay_pubkey.as_slice())
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        created_at.map(|timestamp| timestamp.timestamp() as u64)
+    };
     let now = nostr::Timestamp::now().as_secs();
     let timestamp = latest
-        .map(|timestamp| (timestamp.timestamp() as u64).saturating_add(1))
+        .map(|timestamp| timestamp.saturating_add(1))
         .unwrap_or(now)
         .max(now);
     let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind as u16), "")
@@ -1218,12 +1225,34 @@ fn group_list_identity_tags(
     Ok(tags)
 }
 
+/// The tag a group's kind:39000 carries while the group may be mentioned.
+const MENTIONABLE_TAG: &str = "mentionable";
+
+/// Drop the `mentionable` flag from `tags`, the tags of a kind:39000 already
+/// built or published, unless `mentionable_allowed`: the publication policy of
+/// [`group_metadata_tags`] for a writer that re-signs a live event's tags
+/// instead of building them from the row. It only removes: a writer never
+/// turns the flag on this way.
+pub fn withhold_unpublished_mentionable(tags: &mut Vec<Vec<String>>, mentionable_allowed: bool) {
+    if !mentionable_allowed {
+        tags.retain(|tag| tag.as_slice() != [MENTIONABLE_TAG]);
+    }
+}
+
 /// The tags of a channel's relay-signed NIP-29 kind:39000 metadata event.
 ///
-/// This is the single builder for kind:39000: the relay's discovery emitter
-/// and the `buzz-admin` backfill both call it, so the published flags cannot
-/// drift apart. `members` is read only when [`group_metadata_uses_members`]
-/// holds, for DM participant `p` tags.
+/// This is the single builder for kind:39000: the relay's discovery emitter,
+/// an authority change's re-sign, the account-deletion re-sign and the
+/// `buzz-admin` backfill all call it, so the published flags cannot drift
+/// apart. `members` is read only when [`group_metadata_uses_members`] holds,
+/// for DM participant `p` tags.
+///
+/// `mentionable_allowed` is the publication policy for a group's `mentionable`
+/// flag: it is published only where the stored flag is set and the writer may
+/// advertise it. The relay passes its `mentionable_groups` switch; a writer
+/// that cannot read the switch passes whether the group's live kind:39000
+/// already advertises the flag, or `false`, so it never turns the flag on.
+/// Every caller states it, so none can re-advertise a leftover `true`.
 ///
 /// The NIP-29 access flags follow the channel's settings:
 /// - `private` (members-only read), or Buzz's explicit `public`;
@@ -1245,7 +1274,11 @@ fn group_list_identity_tags(
 /// while the column is set and the channel is open, unarchived and without
 /// `admin_adds`: a stale `true` on any other channel is not published, so
 /// what kind:39000 says is what the relay does.
-pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) -> Vec<Vec<String>> {
+pub fn group_metadata_tags(
+    channel: &ChannelRecord,
+    members: &[MemberRecord],
+    mentionable_allowed: bool,
+) -> Vec<Vec<String>> {
     let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
     let mut tags = vec![
         tag(&["d", &channel.id.to_string()]),
@@ -1271,12 +1304,12 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     // A group's mention settings. Only a group created before handles existed
     // and not edited since has no handle; it cannot be mentionable, since
     // turning that on stores one. An archived group cannot be mentioned, so it
-    // is never published as mentionable; a writer that also knows the relay's
-    // switch masks the record first ([`ChannelRecord::publishing_mentionable`]).
-    let mentionable = channel.mentionable && channel.archived_at.is_none();
+    // is never published as mentionable, and neither is one the writer may not
+    // advertise (`mentionable_allowed`).
+    let mentionable = channel.mentionable && channel.archived_at.is_none() && mentionable_allowed;
     if channel.channel_type == ChannelType::Group.as_str() {
         if mentionable {
-            tags.push(tag(&["mentionable"]));
+            tags.push(tag(&[MENTIONABLE_TAG]));
         }
         if let Some(handle) = channel.handle.as_deref() {
             tags.push(tag(&["handle", handle]));
@@ -1447,6 +1480,82 @@ impl LockedGroupStateSnapshot {
     }
 }
 
+/// What [`lock_group_state`] read behind the replacement lock.
+pub(crate) struct GroupStateRead {
+    /// The channel.
+    pub(crate) channel: ChannelRecord,
+    /// The members the kind's tags use (see [`LockedGroupStateSnapshot`]).
+    pub(crate) members: Vec<MemberRecord>,
+    /// The coordinate's live event, if it has one.
+    pub(crate) latest: Option<LiveGroupEvent>,
+}
+
+/// The live relay-signed event of a group-state coordinate.
+pub(crate) struct LiveGroupEvent {
+    pub(crate) created_at: u64,
+    pub(crate) tags: Vec<Vec<String>>,
+    pub(crate) content: String,
+}
+
+/// Take the replacement lock of `channel_id`'s relay-signed `kind` event on
+/// `tx`, then read the live channel, the members that kind's tags use and the
+/// live event behind it. The body of [`lock_group_state_snapshot`], shared
+/// with writers that bring their own admitted transaction. A deleted or
+/// unknown channel is [`DbError::ChannelNotFound`].
+pub(crate) async fn lock_group_state(
+    tx: &mut crate::CommunityTx,
+    kind: i32,
+    relay_pubkey: &[u8],
+    channel_id: Uuid,
+) -> Result<GroupStateRead> {
+    if kind != 39000 && kind != 39001 {
+        return Err(DbError::InvalidData(format!(
+            "group-state snapshots cover kind:39000 and kind:39001, not kind:{kind}"
+        )));
+    }
+    let community_id = tx.community();
+    crate::replaceable::take_replacement_lock(tx, kind, relay_pubkey, Some(channel_id)).await?;
+    let channel = select_channel(tx.conn(), community_id, channel_id).await?;
+    let members = if kind == 39001 {
+        crate::channel_members::select_active_members_in_roles(
+            tx.conn(),
+            community_id,
+            channel_id,
+            &GROUP_ADMIN_ROLES,
+        )
+        .await?
+    } else if group_metadata_uses_members(&channel) {
+        crate::channel_members::select_active_members(tx.conn(), community_id, channel_id).await?
+    } else {
+        Vec::new()
+    };
+    let latest: Option<(DateTime<Utc>, String, String)> = sqlx::query_as(
+        "SELECT created_at, tags::text, content FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
+         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(community_id.as_uuid())
+    .bind(kind)
+    .bind(relay_pubkey)
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let latest = latest
+        .map(|(created_at, tags, content)| {
+            Ok::<_, DbError>(LiveGroupEvent {
+                created_at: created_at.timestamp() as u64,
+                tags: serde_json::from_str::<Vec<Vec<String>>>(&tags)
+                    .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))?,
+                content,
+            })
+        })
+        .transpose()?;
+    Ok(GroupStateRead {
+        channel,
+        members,
+        latest,
+    })
+}
+
 /// Take the replacement lock of `channel_id`'s relay-signed `kind` event
 /// (39000 or 39001), then read the channel, the members that kind's tags
 /// use and the live event's `created_at` behind it. See
@@ -1474,44 +1583,16 @@ pub async fn lock_group_state_snapshot(
     let timer = crate::observability::TransactionTimer::start(
         crate::observability::TransactionOperation::ReplaceAddressableEvent,
     );
-    crate::replaceable::take_replacement_lock(&mut tx, kind, relay_pubkey, Some(channel_id))
-        .await?;
-    let channel = select_channel(tx.conn(), community_id, channel_id).await?;
-    let members = if kind == 39001 {
-        crate::channel_members::select_active_members_in_roles(
-            tx.conn(),
-            community_id,
-            channel_id,
-            &GROUP_ADMIN_ROLES,
-        )
-        .await?
-    } else if group_metadata_uses_members(&channel) {
-        crate::channel_members::select_active_members(tx.conn(), community_id, channel_id).await?
-    } else {
-        Vec::new()
-    };
-    let latest: Option<(DateTime<Utc>, String)> = sqlx::query_as(
-        "SELECT created_at, tags::text FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(community_id.as_uuid())
-    .bind(kind)
-    .bind(relay_pubkey)
-    .bind(channel_id)
-    .fetch_optional(tx.conn())
-    .await?;
+    let GroupStateRead {
+        channel,
+        members,
+        latest,
+    } = lock_group_state(&mut tx, kind, relay_pubkey, channel_id).await?;
     Ok(LockedGroupStateSnapshot {
         channel,
         members,
-        latest_created_at: latest
-            .as_ref()
-            .map(|(created_at, _)| created_at.timestamp() as u64),
-        latest_tags: latest
-            .map(|(_, tags)| {
-                serde_json::from_str::<Vec<Vec<String>>>(&tags)
-                    .map_err(|e| DbError::InvalidData(format!("stored tags are not tags: {e}")))
-            })
-            .transpose()?,
+        latest_created_at: latest.as_ref().map(|event| event.created_at),
+        latest_tags: latest.map(|event| event.tags),
         kind,
         relay_pubkey: relay_pubkey.to_vec(),
         tx,
@@ -1688,8 +1769,10 @@ impl ChannelSettingsWriter<'_> {
         self.admin_adds
     }
 
-    /// Whether the channel names a membership authority (NIP-MA). The column
-    /// never changes, so this holds for the channel's life.
+    /// Whether the channel names a membership authority (NIP-MA) as of the
+    /// lock. A list can change the column (an upgrade, a handoff), but only in
+    /// a transaction that holds this lock, so the answer holds until the lock
+    /// is released.
     pub(crate) fn has_membership_authority(&self) -> bool {
         self.sealed
     }
@@ -3105,7 +3188,7 @@ mod group_metadata_tag_tests {
             "community".to_string(),
             Uuid::from_u128(7).to_string(),
         ]];
-        let tags = group_metadata_tags(&sealed, &[]);
+        let tags = group_metadata_tags(&sealed, &[], true);
         assert_eq!(
             named(&tags, "membership_authority"),
             vec![vec!["membership_authority".to_string(), "ab".repeat(32)]]
@@ -3114,13 +3197,13 @@ mod group_metadata_tag_tests {
 
         let mut ordinary = channel("private", "member");
         ordinary.community_id = Uuid::from_u128(7);
-        let tags = group_metadata_tags(&ordinary, &[]);
+        let tags = group_metadata_tags(&ordinary, &[], true);
         assert!(named(&tags, "membership_authority").is_empty());
         assert_eq!(named(&tags, "community"), community);
     }
 
     fn flags(channel: &ChannelRecord) -> Vec<&'static str> {
-        let tags = group_metadata_tags(channel, &[]);
+        let tags = group_metadata_tags(channel, &[], true);
         ["private", "public", "restricted", "closed"]
             .into_iter()
             .filter(|flag| tags.iter().any(|t| t == &vec![flag.to_string()]))
@@ -3150,12 +3233,12 @@ mod group_metadata_tag_tests {
 
     #[test]
     fn publishes_the_explicit_join_role_value() {
-        let tags = group_metadata_tags(&channel("open", "guest"), &[]);
+        let tags = group_metadata_tags(&channel("open", "guest"), &[], true);
         assert!(tags.contains(&vec!["join_role".to_string(), "guest".to_string()]));
-        let tags = group_metadata_tags(&channel("open", "member"), &[]);
+        let tags = group_metadata_tags(&channel("open", "member"), &[], true);
         assert!(tags.contains(&vec!["join_role".to_string(), "member".to_string()]));
         // An unknown stored value is published as the value the relay enforces.
-        let tags = group_metadata_tags(&channel("open", "bogus"), &[]);
+        let tags = group_metadata_tags(&channel("open", "bogus"), &[], true);
         assert!(tags.contains(&vec!["join_role".to_string(), "guest".to_string()]));
     }
 
@@ -3164,7 +3247,7 @@ mod group_metadata_tag_tests {
     #[test]
     fn publishes_auto_join_only_while_effective() {
         let has_tag = |channel: &ChannelRecord| {
-            group_metadata_tags(channel, &[]).contains(&vec!["auto_join".to_string()])
+            group_metadata_tags(channel, &[], true).contains(&vec!["auto_join".to_string()])
         };
         let mut flagged = channel("open", "member");
         assert!(!has_tag(&flagged), "unset");
@@ -3184,7 +3267,7 @@ mod group_metadata_tag_tests {
     #[test]
     fn publishes_the_type_creator_and_creation_time() {
         let channel = channel("open", "member");
-        let tags = group_metadata_tags(&channel, &[]);
+        let tags = group_metadata_tags(&channel, &[], true);
         let at = |name: &str| tags.iter().position(|t| t[0] == name).expect(name);
         assert_eq!(tags[at("t")], vec!["t", "stream"]);
         assert_eq!(at("P"), at("t") + 1);
@@ -3204,7 +3287,7 @@ mod group_metadata_tag_tests {
     fn publishes_labels_between_the_type_and_the_creator() {
         let mut channel = channel("open", "member");
         channel.labels = vec!["workspace".into(), "agent-attention".into()];
-        let tags = group_metadata_tags(&channel, &[]);
+        let tags = group_metadata_tags(&channel, &[], true);
         let identity: Vec<&Vec<String>> =
             tags.iter().filter(|t| t[0] == "t" || t[0] == "P").collect();
         let expected = buzz_core::channel::group_state_identity_tags(
@@ -3228,9 +3311,9 @@ mod group_metadata_tag_tests {
         let hidden = vec!["hidden".to_string()];
         for visibility in ["open", "private"] {
             let mut channel = channel(visibility, "member");
-            assert!(!group_metadata_tags(&channel, &[]).contains(&unlisted));
+            assert!(!group_metadata_tags(&channel, &[], true).contains(&unlisted));
             channel.unlisted = true;
-            let tags = group_metadata_tags(&channel, &[]);
+            let tags = group_metadata_tags(&channel, &[], true);
             assert!(tags.contains(&unlisted), "{visibility}");
             assert!(!tags.contains(&hidden), "{visibility}");
         }
@@ -3244,19 +3327,19 @@ mod group_metadata_tag_tests {
         let flag = |name: &str| vec![name.to_string()];
         let mut open = channel("open", "member");
         open.auto_join = true;
-        let tags = group_metadata_tags(&open, &[]);
+        let tags = group_metadata_tags(&open, &[], true);
         assert!(!tags.contains(&flag("admin_adds")));
         assert!(!tags.contains(&flag("closed")));
         assert!(!tags.contains(&flag("restricted")));
         open.admin_adds = true;
-        let tags = group_metadata_tags(&open, &[]);
+        let tags = group_metadata_tags(&open, &[], true);
         assert!(tags.contains(&flag("admin_adds")));
         assert!(tags.contains(&flag("closed")));
         assert!(tags.contains(&flag("restricted")));
         assert!(!tags.contains(&flag("auto_join")));
         let mut private = channel("private", "member");
         private.admin_adds = true;
-        let tags = group_metadata_tags(&private, &[]);
+        let tags = group_metadata_tags(&private, &[], true);
         assert!(tags.contains(&flag("admin_adds")));
         assert_eq!(tags.iter().filter(|t| t[0] == "closed").count(), 1);
         assert_eq!(tags.iter().filter(|t| t[0] == "restricted").count(), 1);
@@ -3270,15 +3353,15 @@ mod group_metadata_tag_tests {
         let mentionable = vec!["mentionable".to_string()];
         let mut group = channel("open", "member");
         group.channel_type = ChannelType::Group.as_str().to_owned();
-        let tags = group_metadata_tags(&group, &[]);
+        let tags = group_metadata_tags(&group, &[], true);
         assert!(!tags.iter().any(|t| t[0] == "handle"));
         assert!(!tags.contains(&mentionable));
         group.handle = Some("design".into());
-        let tags = group_metadata_tags(&group, &[]);
+        let tags = group_metadata_tags(&group, &[], true);
         assert!(tags.contains(&handle));
         assert!(!tags.contains(&mentionable));
         group.mentionable = true;
-        let tags = group_metadata_tags(&group, &[]);
+        let tags = group_metadata_tags(&group, &[], true);
         assert!(tags.contains(&handle));
         assert!(tags.contains(&mentionable));
         // NIP-CL identity order: type, labels, `P`, and only then the
@@ -3286,7 +3369,7 @@ mod group_metadata_tag_tests {
         let mut labelled = group.clone();
         labelled.labels = vec!["design".into()];
         let creator = "01".repeat(32);
-        let labelled_tags = group_metadata_tags(&labelled, &[]);
+        let labelled_tags = group_metadata_tags(&labelled, &[], true);
         let order: Vec<Vec<&str>> = labelled_tags
             .iter()
             .filter(|t| t[0] == "t" || t[0] == "P")
@@ -3304,7 +3387,7 @@ mod group_metadata_tag_tests {
         // An archived group is not published as mentionable.
         let mut archived = group.clone();
         archived.archived_at = Some(chrono::Utc::now());
-        let tags = group_metadata_tags(&archived, &[]);
+        let tags = group_metadata_tags(&archived, &[], true);
         assert!(!tags.contains(&mentionable));
         assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
         // A legacy `mentionable` label is not published, so the discovery
@@ -3312,11 +3395,11 @@ mod group_metadata_tag_tests {
         let mut legacy = group.clone();
         legacy.labels = vec!["mentionable".into(), "design".into()];
         legacy.mentionable = false;
-        let tags = group_metadata_tags(&legacy, &[]);
+        let tags = group_metadata_tags(&legacy, &[], true);
         assert!(!tags.contains(&vec!["t".to_string(), "mentionable".to_string()]));
         assert!(tags.contains(&vec!["t".to_string(), "design".to_string()]));
         legacy.mentionable = true;
-        let count = group_metadata_tags(&legacy, &[])
+        let count = group_metadata_tags(&legacy, &[], true)
             .iter()
             .filter(|t| t[..] == ["t", "mentionable"])
             .count();
@@ -3325,15 +3408,15 @@ mod group_metadata_tag_tests {
         let mut legacy_stream = legacy.clone();
         legacy_stream.channel_type = ChannelType::Stream.as_str().to_owned();
         legacy_stream.mentionable = false;
-        assert!(group_metadata_tags(&legacy_stream, &[])
+        assert!(group_metadata_tags(&legacy_stream, &[], true)
             .contains(&vec!["t".to_string(), "mentionable".to_string()]));
         assert!(tags.contains(&handle));
         // A writer that may not advertise it masks the record.
-        let tags = group_metadata_tags(&group.clone().publishing_mentionable(false), &[]);
+        let tags = group_metadata_tags(&group, &[], false);
         assert!(!tags.contains(&mentionable));
         let mut stream = group.clone();
         stream.channel_type = ChannelType::Stream.as_str().to_owned();
-        let tags = group_metadata_tags(&stream, &[]);
+        let tags = group_metadata_tags(&stream, &[], true);
         assert!(!tags
             .iter()
             .any(|t| t[0] == "handle" || t[0] == "mentionable" || t[1..] == ["mentionable"]));
@@ -3345,7 +3428,7 @@ mod group_metadata_tag_tests {
         let hidden = |visibility: &str| {
             let mut channel = channel(visibility, "member");
             channel.channel_type = "system".into();
-            group_metadata_tags(&channel, &[]).contains(&vec!["hidden".to_string()])
+            group_metadata_tags(&channel, &[], true).contains(&vec!["hidden".to_string()])
         };
         assert!(hidden("private"));
         assert!(!hidden("open"));
@@ -4548,7 +4631,7 @@ mod postgres_tests {
         let held_at = 1_800_000_000;
         let event = nostr::EventBuilder::new(nostr::Kind::Custom(39000), "")
             .tags(
-                group_metadata_tags(&held.channel, &held.members)
+                group_metadata_tags(&held.channel, &held.members, true)
                     .into_iter()
                     .map(|tag| nostr::Tag::parse(tag).expect("tag")),
             )
@@ -4627,8 +4710,8 @@ mod postgres_tests {
             .expect("stream 39000 snapshot");
         assert!(metadata.members.is_empty(), "{:?}", who(&metadata.members));
         assert_eq!(
-            group_metadata_tags(&metadata.channel, &metadata.members),
-            group_metadata_tags(&metadata.channel, &all)
+            group_metadata_tags(&metadata.channel, &metadata.members, true),
+            group_metadata_tags(&metadata.channel, &all, true)
         );
         drop(metadata);
 
@@ -4663,8 +4746,11 @@ mod postgres_tests {
             .await
             .expect("dm 39000 snapshot");
         assert_eq!(who(&dm_metadata.members), who(&dm_all));
-        let tags = group_metadata_tags(&dm_metadata.channel, &dm_metadata.members);
-        assert_eq!(tags, group_metadata_tags(&dm_metadata.channel, &dm_all));
+        let tags = group_metadata_tags(&dm_metadata.channel, &dm_metadata.members, true);
+        assert_eq!(
+            tags,
+            group_metadata_tags(&dm_metadata.channel, &dm_all, true)
+        );
         assert_eq!(tags.iter().filter(|t| t[0] == "p").count(), 2);
         drop(dm_metadata);
 
@@ -4738,7 +4824,7 @@ mod postgres_tests {
                 .expect("snapshot");
         let event = nostr::EventBuilder::new(nostr::Kind::Custom(39000), "")
             .tags(
-                group_metadata_tags(&snapshot.channel, &snapshot.members)
+                group_metadata_tags(&snapshot.channel, &snapshot.members, true)
                     .into_iter()
                     .map(|tag| nostr::Tag::parse(tag).expect("tag")),
             )
