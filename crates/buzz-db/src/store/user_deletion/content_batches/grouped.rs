@@ -303,6 +303,17 @@ async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
     .bind(number)
     .execute(tx.conn())
     .await?;
+    // Other readers' group-mention read markers name the event the way their
+    // mention rows do; they go with it.
+    sqlx::query(
+        "DELETE FROM group_mention_reads r USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND r.community_id=$1 AND r.event_id=decode(w.row_key->>'id','hex')",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
     Ok(())
 }
 

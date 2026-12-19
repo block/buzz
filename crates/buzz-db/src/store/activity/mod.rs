@@ -31,12 +31,12 @@
 
 mod attention;
 mod fill;
-mod groups;
+pub(crate) mod groups;
 mod model;
 mod read;
 mod writer;
 
-pub use fill::Warmed;
+pub use fill::{Warmed, LATE_ARRIVAL_SECS};
 pub use model::*;
 #[cfg(test)]
 pub(crate) use writer::flush;

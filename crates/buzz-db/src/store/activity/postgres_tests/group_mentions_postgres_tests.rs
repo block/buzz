@@ -605,3 +605,137 @@ async fn the_group_branch_uses_the_tags_index() {
         "the group branch must use the tags index:\n{plan}"
     );
 }
+
+impl Fixture {
+    /// The ids of my mentions feed (`feed_types: ["mentions"]`), newest first.
+    /// `groups` is the relay's switch: `true` reads the group source back to
+    /// a month ago.
+    async fn mentions_feed(&self, groups: bool, accessible: &[Uuid], limit: i64) -> Vec<String> {
+        crate::feed::query_mentions_with_groups(
+            &self.pool,
+            self.community,
+            &self.me.public_key().to_bytes(),
+            accessible,
+            None,
+            limit,
+            groups.then(|| chrono::Utc::now() - chrono::Duration::days(30)),
+        )
+        .await
+        .expect("feed mentions")
+        .into_iter()
+        .map(|stored| stored.event.id.to_hex())
+        .collect()
+    }
+}
+
+/// The mentions feed lists a message that tags a group I am in, newest first
+/// beside the `p` mentions, once when it tags me too; with the switch off it
+/// is the `p` feed it was.
+/// Mutation: drop the group branches from `build_mentions_query` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_mentions_feed_lists_group_mentions_when_the_switch_is_on() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.me, &f.other]).await;
+    let by_p = f.event(&f.other, 9, "for me", 20, vec![f.tag_me()]);
+    f.store(&by_p, f.channel, None).await;
+    let by_g = f.post_g("for the group", 30, &[group]).await;
+    let both = f.event(
+        &f.other,
+        9,
+        "both",
+        40,
+        vec![
+            f.tag_me(),
+            Tag::parse(["g", &group.to_string()]).expect("tag"),
+        ],
+    );
+    f.store(&both, f.channel, None).await;
+    assert_eq!(
+        f.mentions_feed(true, &[f.channel], 10).await,
+        [both.id.to_hex(), by_g.id.to_hex(), by_p.id.to_hex()]
+    );
+    assert_eq!(
+        f.mentions_feed(false, &[f.channel], 10).await,
+        [both.id.to_hex(), by_p.id.to_hex()],
+        "the switch off lists only the p mentions"
+    );
+    // The limit cuts the merged list, not each source.
+    assert_eq!(
+        f.mentions_feed(true, &[f.channel], 2).await,
+        [both.id.to_hex(), by_g.id.to_hex()]
+    );
+}
+
+/// The feed's group source has the Activity source's rules: not a group I am
+/// not in, not one I left, not my own message, not a deleted one, not a
+/// channel I cannot access, and not past the floor.
+/// Mutation: drop `e.pubkey <> actor`, the `deleted_at` test, the visible
+/// channel filter, or the floor from the branch → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_feed_group_source_keeps_the_activity_rules() {
+    let f = fixture().await;
+    f.list().await;
+    let mine = f.group(&[&f.me, &f.other]).await;
+    let theirs = f.group(&[&f.other]).await;
+    let left = f.group(&[&f.me, &f.other]).await;
+    f.leave(left, &f.me).await;
+    f.post_g("not my group", 20, &[theirs]).await;
+    f.post_g("a group I left", 21, &[left]).await;
+    let own = f.g_event(&f.me, "my own", 22, &[mine]);
+    f.store(&own, f.channel, None).await;
+    let gone = f.post_g("deleted", 23, &[mine]).await;
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(gone.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("delete");
+    assert!(f.mentions_feed(true, &[f.channel], 10).await.is_empty());
+    let counted = f.post_g("counted", 24, &[mine]).await;
+    assert_eq!(
+        f.mentions_feed(true, &[f.channel], 10).await,
+        [counted.id.to_hex()]
+    );
+    assert!(
+        f.mentions_feed(true, &[Uuid::new_v4()], 10)
+            .await
+            .is_empty(),
+        "a channel the reader cannot access is not listed"
+    );
+    // The floor bounds the read.
+    let later = crate::feed::query_mentions_with_groups(
+        &f.pool,
+        f.community,
+        &f.me.public_key().to_bytes(),
+        &[f.channel],
+        None,
+        10,
+        Some(chrono::Utc::now() + chrono::Duration::days(1)),
+    )
+    .await
+    .expect("feed");
+    assert!(later.is_empty());
+}
+
+/// A reader in more groups than one branch holds still has the mention of a
+/// group in the later branch, once.
+/// Mutation: read only the first branch → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_feed_reads_every_group_branch() {
+    let f = fixture().await;
+    f.list().await;
+    let mut groups = Vec::new();
+    for _ in 0..40 {
+        groups.push(f.group(&[&f.me, &f.other]).await);
+    }
+    let both = f.post_g("two branches", 20, &[groups[0], groups[39]]).await;
+    let one = f.post_g("the oldest", 30, &[groups[0]]).await;
+    assert_eq!(
+        f.mentions_feed(true, &[f.channel], 10).await,
+        [one.id.to_hex(), both.id.to_hex()]
+    );
+}

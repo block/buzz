@@ -44,6 +44,7 @@ use buzz_core::kind::{
 };
 use buzz_core::{CommunityId, StoredEvent};
 
+use crate::activity::groups::{self, Groups};
 use crate::event::row_to_stored_event;
 use crate::{error::Result, Db, RouteDecision, RoutePredicate, Scope};
 
@@ -88,19 +89,30 @@ fn collect_stored_events(rows: Vec<PgRow>) -> Result<Vec<StoredEvent>> {
     Ok(out)
 }
 
-fn build_mentions_query(
+/// The kinds the mentions feed lists.
+fn mention_kinds() -> String {
+    format!(
+        " AND e.kind IN ({KIND_STREAM_MESSAGE}, {KIND_STREAM_MESSAGE_V2}, \
+         {KIND_TEXT_NOTE}, {KIND_FORUM_POST}, {KIND_FORUM_COMMENT}, {KIND_GIT_PULL_REQUEST}, \
+         {KIND_GIT_PR_UPDATE}, {KIND_GIT_ISSUE}, {KIND_GIT_STATUS_OPEN}, \
+         {KIND_GIT_STATUS_MERGED}, {KIND_GIT_STATUS_CLOSED}, {KIND_GIT_STATUS_DRAFT})"
+    )
+}
+
+// scope-lint: manual: the select and both tables bind community_id = the community parameter
+/// The `p` source of the mentions feed: the person's `event_mentions` rows,
+/// newest first, as `select` names its columns. `ORDER BY ... LIMIT` included.
+fn push_people_mentions(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    select: &str,
     community: CommunityId,
-    pubkey_bytes: &[u8],
+    pubkey_hex: String,
     accessible_channel_ids: &[Uuid],
     since: Option<DateTime<Utc>>,
     limit: i64,
-) -> QueryBuilder<sqlx::Postgres> {
-    let limit = limit.min(FEED_MAX_LIMIT);
-    let pubkey_hex = hex::encode(pubkey_bytes);
-
-    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
-        "SELECT {EVENT_COLS} FROM events e \
+) {
+    qb.push(format!(
+        "{select} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
          AND e.created_at = m.event_created_at \
          WHERE e.community_id = "
@@ -110,18 +122,95 @@ fn build_mentions_query(
         .push_bind(*community.as_uuid());
     qb.push(" AND m.pubkey_hex = ").push_bind(pubkey_hex);
     qb.push(" AND e.deleted_at IS NULL");
-    qb.push(format!(
-        " AND e.kind IN ({KIND_STREAM_MESSAGE}, {KIND_STREAM_MESSAGE_V2}, \
-         {KIND_TEXT_NOTE}, {KIND_FORUM_POST}, {KIND_FORUM_COMMENT}, {KIND_GIT_PULL_REQUEST}, \
-         {KIND_GIT_PR_UPDATE}, {KIND_GIT_ISSUE}, {KIND_GIT_STATUS_OPEN}, \
-         {KIND_GIT_STATUS_MERGED}, {KIND_GIT_STATUS_CLOSED}, {KIND_GIT_STATUS_DRAFT})"
-    ));
-    push_visible_channel_filter(&mut qb, "e.channel_id", accessible_channel_ids);
+    qb.push(mention_kinds());
+    push_visible_channel_filter(qb, "e.channel_id", accessible_channel_ids);
     if let Some(s) = since {
         qb.push(" AND m.event_created_at >= ").push_bind(s);
     }
     qb.push(" ORDER BY m.event_created_at DESC LIMIT ")
         .push_bind(limit);
+}
+
+/// The groups of the reader and the oldest `created_at` the group source
+/// reads, when the relay has the group source on.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupSource<'a> {
+    pub groups: &'a Groups,
+    pub floor: DateTime<Utc>,
+}
+
+fn build_mentions_query(
+    community: CommunityId,
+    pubkey_bytes: &[u8],
+    accessible_channel_ids: &[Uuid],
+    since: Option<DateTime<Utc>>,
+    limit: i64,
+    group_source: Option<GroupSource<'_>>,
+) -> QueryBuilder<sqlx::Postgres> {
+    let limit = limit.min(FEED_MAX_LIMIT);
+    let pubkey_hex = hex::encode(pubkey_bytes);
+
+    let Some(GroupSource { groups, floor }) = group_source.filter(|g| g.groups.branches() > 0)
+    else {
+        // The group source is off, or the reader is in no group: the `p` query.
+        // scope-lint: manual: the helper filters events and event_mentions by community_id
+        let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("");
+        // scope-lint: manual: the helper filters events and event_mentions by community_id
+        push_people_mentions(
+            &mut qb,
+            &format!("SELECT {EVENT_COLS}"),
+            community,
+            pubkey_hex,
+            accessible_channel_ids,
+            since,
+            limit,
+        );
+        return qb;
+    };
+
+    // The union picks the newest `limit` `(id, created_at)` of the `p` source
+    // and of each group branch, keeps the newest `limit` of those (a message
+    // that matches twice is one row), and only then reads the events.
+    // scope-lint: manual: the p branch and every group branch filter events by community_id; the outer join binds it too
+    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
+        "SELECT {EVENT_COLS} FROM (SELECT id, created_at FROM (("
+    ));
+    push_people_mentions(
+        &mut qb,
+        "SELECT m.event_id AS id, m.event_created_at AS created_at",
+        community,
+        pubkey_hex,
+        accessible_channel_ids,
+        since,
+        limit,
+    );
+    qb.push(")");
+    for (containments, ids) in groups.parts() {
+        qb.push(" UNION (SELECT e.id, e.created_at FROM events e WHERE e.community_id = ");
+        qb.push_bind(*community.as_uuid());
+        qb.push(" AND e.created_at >= ").push_bind(floor);
+        qb.push(" AND e.deleted_at IS NULL AND e.pubkey <> ")
+            .push_bind(pubkey_bytes.to_vec());
+        qb.push(mention_kinds());
+        push_visible_channel_filter(&mut qb, "e.channel_id", accessible_channel_ids);
+        qb.push(" AND e.tags @> ANY(")
+            .push_bind(containments.to_vec());
+        qb.push(
+            "::jsonb[]) AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) AS tag \
+             WHERE tag->>0 = 'g' AND tag->>1 = ANY(",
+        )
+        .push_bind(ids.to_vec());
+        qb.push("::text[])) ORDER BY e.created_at DESC, e.id LIMIT ")
+            .push_bind(limit);
+        qb.push(")");
+    }
+    qb.push(") u ORDER BY created_at DESC, id LIMIT ")
+        .push_bind(limit);
+    qb.push(") pick INNER JOIN events e ON e.community_id = ")
+        .push_bind(*community.as_uuid());
+    qb.push(
+        " AND e.id = pick.id AND e.created_at = pick.created_at ORDER BY e.created_at DESC, e.id",
+    );
     qb
 }
 
@@ -141,6 +230,31 @@ pub async fn query_mentions(
     since: Option<DateTime<Utc>>,
     limit: i64,
 ) -> Result<Vec<StoredEvent>> {
+    query_mentions_with_groups(
+        pool,
+        community,
+        pubkey_bytes,
+        accessible_channel_ids,
+        since,
+        limit,
+        None,
+    )
+    .await
+}
+
+/// [`query_mentions`] that also lists the events that tag (`g`) a group the
+/// person is in now, when `group_floor` is set: those no older than it. The
+/// group source is the one the Activity mention reads have, with the same
+/// switch; a message that tags the person and their group is listed once.
+pub(crate) async fn query_mentions_with_groups(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey_bytes: &[u8],
+    accessible_channel_ids: &[Uuid],
+    since: Option<DateTime<Utc>>,
+    limit: i64,
+    group_floor: Option<DateTime<Utc>>,
+) -> Result<Vec<StoredEvent>> {
     let mut conn = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::SubscriptionHistory,
@@ -153,6 +267,7 @@ pub async fn query_mentions(
         accessible_channel_ids,
         since,
         limit,
+        group_floor,
     )
     .await
 }
@@ -167,15 +282,31 @@ pub(crate) async fn query_mentions_on(
     accessible_channel_ids: &[Uuid],
     since: Option<DateTime<Utc>>,
     limit: i64,
+    group_floor: Option<DateTime<Utc>>,
 ) -> Result<Vec<StoredEvent>> {
+    let reader_groups = match group_floor {
+        Some(_) => groups::of_reader(&mut *conn, community, pubkey_bytes).await?,
+        None => Groups::default(),
+    };
+    let source = group_floor.map(|floor| GroupSource {
+        groups: &reader_groups,
+        floor,
+    });
     let mut qb = build_mentions_query(
         community,
         pubkey_bytes,
         accessible_channel_ids,
         since,
         limit,
+        source,
     );
-    let rows = qb.build().fetch_all(&mut *conn).await?;
+    // A statement that names groups is planned with them, never from a cached
+    // generic plan: the plan depends on how many there are.
+    let rows = qb
+        .build()
+        .persistent(reader_groups.branches() == 0)
+        .fetch_all(&mut *conn)
+        .await?;
     collect_stored_events(rows)
 }
 
@@ -365,7 +496,6 @@ impl Db {
     /// parameter admits community-global rows alongside channel rows, so no
     /// single channel's fence floor can prove completeness — the covered arm
     /// is structurally unavailable, not merely unchosen.
-    #[datastore_span(name = "query_feed_mentions_routed", system = "postgresql")]
     pub async fn query_feed_mentions_routed(
         &self,
         scope: Scope,
@@ -373,6 +503,33 @@ impl Db {
         accessible_channel_ids: &[Uuid],
         since: Option<DateTime<Utc>>,
         limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        self.query_feed_mentions_routed_with_groups(
+            scope,
+            path,
+            accessible_channel_ids,
+            since,
+            limit,
+            None,
+        )
+        .await
+    }
+
+    /// [`Db::query_feed_mentions_routed`] that also lists the events that tag
+    /// a group the person is a member of now, no older than `group_floor`.
+    /// `None` is the relay with the mentionable-groups switch off: the `p`
+    /// source only.
+    ///
+    /// Scope: as [`Db::query_feed_mentions`].
+    #[datastore_span(name = "query_feed_mentions_routed", system = "postgresql")]
+    pub async fn query_feed_mentions_routed_with_groups(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        accessible_channel_ids: &[Uuid],
+        since: Option<DateTime<Utc>>,
+        limit: i64,
+        group_floor: Option<DateTime<Utc>>,
     ) -> Result<Vec<StoredEvent>> {
         let (community, pubkey) = scope.user_key()?;
         let pubkey_bytes = pubkey.to_bytes();
@@ -392,6 +549,7 @@ impl Db {
                 accessible_channel_ids,
                 since,
                 limit,
+                group_floor,
             )
             .await
             {
@@ -411,25 +569,27 @@ impl Db {
                     // Release the reader and its history permit before the
                     // writer re-run, so a replica-error burst can't fill the cap.
                     drop(tx);
-                    crate::feed::query_mentions(
+                    crate::feed::query_mentions_with_groups(
                         &self.pool,
                         community,
                         pubkey_bytes,
                         accessible_channel_ids,
                         since,
                         limit,
+                        group_floor,
                     )
                     .await
                 }
             },
             RouteDecision::Writer => {
-                crate::feed::query_mentions(
+                crate::feed::query_mentions_with_groups(
                     &self.pool,
                     community,
                     pubkey_bytes,
                     accessible_channel_ids,
                     since,
                     limit,
+                    group_floor,
                 )
                 .await
             }
@@ -1150,7 +1310,7 @@ mod postgres_tests {
         let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
         let pubkey = vec![0x42; 32];
         let channel_id = Uuid::new_v4();
-        let mut qb = build_mentions_query(community, &pubkey, &[channel_id], None, 10);
+        let mut qb = build_mentions_query(community, &pubkey, &[channel_id], None, 10, None);
         let query = qb.build();
         let sql_str = sqlx::Execute::sql(query);
         let sql = sql_str.as_str();
