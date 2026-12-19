@@ -15,6 +15,8 @@ mod hmac_signature;
 pub mod internal;
 /// PagerDuty v3 webhook verification.
 pub mod pagerduty;
+/// Timestamped HMAC verification for signed senders.
+pub mod signed;
 
 /// Upper bound on a provider delivery id; longer values are malformed.
 pub const MAX_DELIVERY_ID_BYTES: usize = 256;
@@ -81,6 +83,7 @@ pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
         Provider::Github => &github::GitHub,
         Provider::Internal => &internal::InternalProvider,
         Provider::Pagerduty => &pagerduty::PagerDuty,
+        Provider::Signed => &signed::SignedSender,
     }
 }
 
