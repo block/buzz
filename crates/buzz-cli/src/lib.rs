@@ -668,6 +668,11 @@ pub enum MessagesCmd {
         /// Pubkey to mention (hex or npub; repeatable). Write each recipient's tag in the text as `@username` (or the name `users get` shows): send refuses an @name that wouldn't show as their tag, and an untagged recipient beside an @name that matches no one or several members.
         #[arg(long = "mention")]
         mentions: Vec<String>,
+        /// Handle of a mentionable group to mention, notifying its members
+        /// (repeatable). The text gets `@handle` if it lacks it. Refused if
+        /// the relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long = "mention-group", value_name = "HANDLE")]
+        mention_groups: Vec<String>,
     },
     /// Send a code diff / patch to a channel
     SendDiff {
@@ -862,6 +867,15 @@ pub enum GroupsCmd {
         /// join and add others under the channel rules (`join_role`).
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         admin_adds: bool,
+        /// What people write after `@` to mention the group: lowercase
+        /// letters, digits and `-`, at most 64. Defaults to the group's name.
+        /// Refused if the relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long)]
+        handle: Option<String>,
+        /// Let anyone mention the group, notifying its members. Refused if
+        /// the relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long)]
+        mentionable: bool,
     },
     /// List groups in the community
     List {
@@ -881,7 +895,8 @@ pub enum GroupsCmd {
         #[arg(long)]
         group: String,
     },
-    /// Rename a group or change its description (owners and admins)
+    /// Change a group's name, description, handle or whether people can
+    /// mention it (owners and admins)
     Update {
         /// Group UUID
         #[arg(long)]
@@ -892,6 +907,16 @@ pub enum GroupsCmd {
         /// New description
         #[arg(long)]
         description: Option<String>,
+        /// New handle, what people write after `@` to mention the group:
+        /// lowercase letters, digits and `-`, at most 64. Refused if the
+        /// relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long)]
+        handle: Option<String>,
+        /// `true` lets anyone mention the group, notifying its members;
+        /// `false` stops it. Refused if the relay does not advertise
+        /// `buzz-mentionable-groups`.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        mentionable: Option<bool>,
     },
     /// Add people to a group (owners and admins by default)
     Add {

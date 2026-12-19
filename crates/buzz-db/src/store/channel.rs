@@ -1730,9 +1730,31 @@ async fn update_channel_on(
     w.check_covers(&updates)?;
     if updates.visibility.as_deref() == Some(ChannelVisibility::Open.as_str())
         && w.previous_visibility() == ChannelVisibility::Private.as_str()
-        && has_member_besides_sender_and_agents(w, sender).await?
     {
-        return Err(DbError::AccessDenied(PRIVATE_TO_OPEN_REFUSAL.to_string()));
+        if has_member_besides_sender_and_agents(w, sender).await? {
+            return Err(DbError::AccessDenied(PRIVATE_TO_OPEN_REFUSAL.to_string()));
+        }
+        // Private imported history never turns source authors into Buzz
+        // channel members, so refuse private-to-open whenever this channel has
+        // any `require_private_target` import session (even completed or
+        // aborted, since abort does not undo committed batches).
+        let has_private_import: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM channel_import_jobs \
+                 WHERE community_id = $1 \
+                   AND channel_id = $2 \
+                   AND require_private_target \
+             )",
+        )
+        .bind(w.tx.community().as_uuid())
+        .bind(w.channel_id)
+        .fetch_one(w.tx.conn())
+        .await?;
+        if has_private_import {
+            return Err(DbError::AccessDenied(
+                "a private channel with private imported history cannot be made open; create a new open channel instead".to_string(),
+            ));
+        }
     }
     let channel_id = w.channel_id;
     let tx = &mut *w.tx;
