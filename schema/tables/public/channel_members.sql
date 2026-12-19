@@ -15,6 +15,7 @@ CREATE TABLE channel_members (
     -- `since` reads. NULL when never cleared.
     unhidden_at TIMESTAMPTZ,
     sync_modified_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    member_since TIMESTAMPTZ,
     PRIMARY KEY (community_id, channel_id, pubkey)
 );
 

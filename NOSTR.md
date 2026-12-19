@@ -559,15 +559,15 @@ alone: they mention nobody. Global kinds keep `g` for other uses, such as
 a NIP-52 geohash.
 
 For opted-in leases (`groups: true`, advertised as `buzz-push-groups`; see
-docs/buzz-push.md, Group mentions), push (NIP-PL) treats each current
-member of a mentionable group that an event tags with `g`, except the
-event's author, as `p`-tagged: `#p` lease filters match them, a group
+docs/buzz-push.md, Group mentions), push (NIP-PL) treats each member
+of a mentionable group that an event tags with `g`, except the event's
+author, as `p`-tagged: `#p` lease filters match them, a group
 member who is not in a listed channel is woken there as a mentioned
 non-member is, and each member the group adds counts once toward
-`p_tags_max`, beside the event's own `p` tags. Members are read when the
-event is matched, usually within seconds of it being stored, so someone
-who joins the group later is not woken for earlier messages unless they
-join in that gap. As for `p`, a mentioned non-member's wake is delivered
+`p_tags_max`, beside the event's own `p` tags. Only members who were in the
+group when the relay received the event count: someone who joins the group
+later is never woken for earlier messages, and leaving and rejoining moves
+the start to the rejoin. As for `p`, a mentioned non-member's wake is delivered
 while the channel is still listed.
 
 ### Community maintainers

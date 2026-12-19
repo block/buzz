@@ -56,6 +56,36 @@ macro_rules! superseded_with_mentions_sql {
     };
 }
 
+/// When the current membership of the `channel_members` row aliased `$alias`
+/// began, as a SQL expression: the moment of its latest rejoin
+/// (`member_since`), or its first join (`joined_at`) for a row that never
+/// rejoined, or rejoined before `member_since` existed. A group mention
+/// counts for a reader only if the relay received it at or after this. Every
+/// read of that rule goes through here, so the start is defined once.
+macro_rules! member_start_sql {
+    ($alias:literal) => {
+        concat!(
+            "COALESCE(",
+            $alias,
+            ".member_since, ",
+            $alias,
+            ".joined_at)"
+        )
+    };
+}
+
+/// The `member_since` assignment of an `INSERT INTO channel_members ... ON
+/// CONFLICT ... DO UPDATE SET` upsert: a row that was removed starts a new
+/// membership now, and any other row keeps its start. Every writer that
+/// clears `removed_at` carries it, so a rejoin is never left on its first
+/// join. See [`member_start_sql`].
+macro_rules! member_since_on_rejoin_sql {
+    () => {
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL \
+         THEN clock_timestamp() ELSE channel_members.member_since END"
+    };
+}
+
 extern crate self as buzz_db;
 
 mod runtime;

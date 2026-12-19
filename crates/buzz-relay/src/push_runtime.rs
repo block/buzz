@@ -132,21 +132,27 @@ async fn matcher_loop(state: &AppState) {
 /// batch's named-only channels (system channels and any type added later), and
 /// its listed channels, where a mention reaches a non-member, and the members
 /// (hex) of the mentionable groups the batch's events tag with `g`, at most
-/// [`MENTIONABLE_GROUP_READ_CAP`] per group, read only when some lease opted
-/// into groups. `None` when that read failed: only jobs that tag a group
+/// [`MENTIONABLE_GROUP_READ_CAP`] per group and message, read only when some
+/// lease opted into groups. A message's group recipients are the members
+/// whose current membership began no later than the relay received it, so a
+/// match that runs late never wakes someone who joined in the meantime. `None` when that read failed: only jobs that tag a group
 /// wait for a retry.
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
-    group_members: Option<HashMap<uuid::Uuid, Vec<String>>>,
+    group_members: Option<GroupMembers>,
     /// The group read found the relay's group capacity full rather than
     /// failing: deferred group work is requeued without spending an attempt.
     group_saturated: bool,
 }
 
 use buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP;
+
+/// The members (hex) of a group at the moment the relay received a message,
+/// keyed by the group and that moment in microseconds.
+type GroupMembers = HashMap<(uuid::Uuid, i64), Vec<String>>;
 
 /// How long a batch's group member read may take: waiting for a turn,
 /// connection checkout and the statement, which the database also stops.
@@ -170,32 +176,42 @@ async fn group_members_for_batch(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
     leases: &[buzz_db::push::MatchLease],
-) -> anyhow::Result<HashMap<uuid::Uuid, Vec<String>>> {
-    let mut groups: Vec<uuid::Uuid> = batch
+) -> anyhow::Result<GroupMembers> {
+    let mut received: Vec<(uuid::Uuid, chrono::DateTime<chrono::Utc>)> = batch
         .jobs
         .iter()
-        .flat_map(|job| crate::handlers::groups::mentioned_groups_lenient(&job.event))
+        .flat_map(|job| {
+            crate::handlers::groups::mentioned_groups_lenient(&job.event)
+                .into_iter()
+                .map(|group| (group, job.event.received_at))
+        })
         .collect();
-    if !state.config.mentionable_groups || groups.is_empty() || !any_group_lease(leases) {
+    if !state.config.mentionable_groups || received.is_empty() || !any_group_lease(leases) {
         return Ok(HashMap::new());
     }
-    groups.sort_unstable();
+    received.sort_unstable();
+    received.dedup();
+    let mut groups: Vec<uuid::Uuid> = received.iter().map(|(group, _)| *group).collect();
     groups.dedup();
     let deadline = tokio::time::Instant::now() + GROUP_READ_DEADLINE;
     let _turn = tokio::time::timeout_at(deadline, GROUP_READS.acquire())
         .await
         .map_err(|_| GroupReadSaturated)??;
-    let mut members: HashMap<uuid::Uuid, Vec<String>> = HashMap::new();
-    for (group, pubkey) in state
+    let mut members = GroupMembers::new();
+    for (group, at, pubkey) in state
         .db
         .mentionable_group_members_capped(
             Scope::Channels(batch.community, groups),
+            &received,
             MENTIONABLE_GROUP_READ_CAP,
             deadline.saturating_duration_since(tokio::time::Instant::now()),
         )
         .await?
     {
-        members.entry(group).or_default().push(hex::encode(pubkey));
+        members
+            .entry((group, at.timestamp_micros()))
+            .or_default()
+            .push(hex::encode(pubkey));
     }
     Ok(members)
 }
@@ -274,12 +290,13 @@ impl<'a> Recipients<'a> {
     /// `group_members` the event tags.
     fn with_groups(
         stored: &'a buzz_core::StoredEvent,
-        group_members: &'a HashMap<uuid::Uuid, Vec<String>>,
+        group_members: &'a GroupMembers,
         author: &'a str,
     ) -> Self {
         let mut recipients = Self::literal(stored);
         for group in crate::handlers::groups::mentioned_groups_lenient(stored) {
-            let Some(members) = group_members.get(&group) else {
+            let Some(members) = group_members.get(&(group, stored.received_at.timestamp_micros()))
+            else {
                 continue;
             };
             if members.len() as i64 >= MENTIONABLE_GROUP_READ_CAP {
@@ -1602,8 +1619,8 @@ mod tests {
             .sign_with_keys(&sender)
             .unwrap();
         let stored = buzz_core::StoredEvent::new(event, Some(uuid::Uuid::new_v4()));
-        let group_members: HashMap<uuid::Uuid, Vec<String>> =
-            [(group, members.clone())].into_iter().collect();
+        let at = stored.received_at.timestamp_micros();
+        let group_members: GroupMembers = [((group, at), members.clone())].into_iter().collect();
         let recipients = Recipients::with_groups(&stored, &group_members, &author);
         // Two `p` tags as sent, plus 10 members; not the author, and not
         // `named` a second time.
@@ -1634,7 +1651,7 @@ mod tests {
         while (full.len() as i64) < MENTIONABLE_GROUP_READ_CAP {
             full.push(nostr::Keys::generate().public_key().to_hex());
         }
-        let group_members: HashMap<uuid::Uuid, Vec<String>> = [(group, full)].into_iter().collect();
+        let group_members: GroupMembers = [((group, at), full)].into_iter().collect();
         assert_eq!(
             Recipients::with_groups(&stored, &group_members, &author).count,
             u64::MAX
@@ -1859,6 +1876,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
         );
+        let received = Utc::now();
         let context = |sub: Value, member_of: Option<uuid::Uuid>| MatchContext {
             leases: vec![buzz_db::push::MatchLease {
                 author: reader.public_key().to_bytes().to_vec(),
@@ -1876,8 +1894,14 @@ mod tests {
             listed: [open].into_iter().collect(),
             group_members: Some(
                 [
-                    (team, vec![me.clone(), other_hex.clone()]),
-                    (crew, vec![me.clone(), other_hex.clone()]),
+                    (
+                        (team, received.timestamp_micros()),
+                        vec![me.clone(), other_hex.clone()],
+                    ),
+                    (
+                        (crew, received.timestamp_micros()),
+                        vec![me.clone(), other_hex.clone()],
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -1893,8 +1917,10 @@ mod tests {
                 )
                 .sign_with_keys(&sender)
                 .unwrap();
+            let mut stored = buzz_core::StoredEvent::new(event, Some(channel));
+            stored.received_at = received;
             let job = buzz_db::push::BatchedMatch {
-                event: buzz_core::StoredEvent::new(event, Some(channel)),
+                event: stored,
                 attempt: 1,
             };
             match_job(&job, &context(sub, member.then_some(channel)))
@@ -1957,7 +1983,11 @@ mod tests {
                 .sign_with_keys(&sender)
                 .unwrap();
             buzz_db::push::BatchedMatch {
-                event: buzz_core::StoredEvent::new(event, Some(private)),
+                event: {
+                    let mut stored = buzz_core::StoredEvent::new(event, Some(private));
+                    stored.received_at = received;
+                    stored
+                },
                 attempt: 1,
             }
         };
@@ -2040,7 +2070,11 @@ mod tests {
             .sign_with_keys(&reader)
             .unwrap();
         let own = buzz_db::push::BatchedMatch {
-            event: buzz_core::StoredEvent::new(own, Some(private)),
+            event: {
+                let mut stored = buzz_core::StoredEvent::new(own, Some(private));
+                stored.received_at = received;
+                stored
+            },
             attempt: 1,
         };
         assert_eq!(
@@ -2764,12 +2798,15 @@ mod postgres_tests {
             .expect("analyze");
 
         // The read: capped per group, with eligibility in the statement.
+        let read_at = chrono::Utc::now();
         let read = |groups: Vec<uuid::Uuid>| {
             let on = on.clone();
             async move {
+                let received: Vec<_> = groups.iter().map(|group| (*group, read_at)).collect();
                 on.db
                     .mentionable_group_members_capped(
                         Scope::Channels(community, groups),
+                        &received,
                         MENTIONABLE_GROUP_READ_CAP,
                         super::GROUP_READ_DEADLINE,
                     )
@@ -2779,11 +2816,11 @@ mod postgres_tests {
         };
         let rows = read(vec![team, crew]).await;
         assert_eq!(
-            rows.iter().filter(|(g, _)| *g == team).count() as i64,
+            rows.iter().filter(|(g, ..)| *g == team).count() as i64,
             MENTIONABLE_GROUP_READ_CAP
         );
         assert_eq!(
-            rows.iter().filter(|(g, _)| *g == crew).count(),
+            rows.iter().filter(|(g, ..)| *g == crew).count(),
             1,
             "its owner"
         );
@@ -2794,6 +2831,8 @@ mod postgres_tests {
         .bind(community.as_uuid())
         .bind(vec![team, crew])
         .bind(MENTIONABLE_GROUP_READ_CAP)
+        .bind(vec![team, crew])
+        .bind(vec![read_at, read_at])
         .fetch_all(on.db.pool())
         .await
         .expect("explain");
@@ -2852,6 +2891,7 @@ mod postgres_tests {
             .db
             .mentionable_group_members_capped(
                 Scope::Channels(community, vec![team]),
+                &[(team, read_at)],
                 MENTIONABLE_GROUP_READ_CAP,
                 std::time::Duration::from_millis(300),
             )
@@ -2964,6 +3004,169 @@ mod postgres_tests {
             .await
             .expect("not mentionable");
         assert!(read(vec![team]).await.is_empty());
+    }
+
+    /// Real rows, through the real join, leave and rejoin events: a group
+    /// mention wakes only members whose current membership began before the
+    /// relay received the message, however late the match runs. A member
+    /// from before the message is woken; one who joined after it is not; one
+    /// who left and rejoined after it is not (their first join predates the
+    /// message, their current membership does not). A later message in the
+    /// same batch wakes all three.
+    /// Mutations: drop the start filter from `MENTIONABLE_GROUP_MEMBERS_SQL`,
+    /// or drop `member_since` from the membership writer a rejoin goes
+    /// through (`put_members_on`) → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_delayed_match_does_not_wake_someone_who_joined_the_group_after_the_message() {
+        use crate::handlers::group_state_postgres_tests::{
+            create_channel, edit_channel, http_auth, make_group,
+        };
+
+        let base = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let mut state = (*base).clone();
+        let mut config = (*state.config).clone();
+        config.mentionable_groups = true;
+        state.config = std::sync::Arc::new(config);
+        let on = std::sync::Arc::new(state);
+        let host = format!("push-late-join-{}.local", uuid::Uuid::new_v4().simple());
+        let community = on
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let owner = nostr::Keys::generate();
+        let (before, after, rejoiner) = (
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+        );
+        let open = create_channel(&on, &tenant, &owner, &[]).await;
+        for keys in [&before, &after, &rejoiner] {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                 VALUES ($1, $2, $3, 'member')",
+            )
+            .bind(community.as_uuid())
+            .bind(open)
+            .bind(keys.public_key().to_bytes().to_vec())
+            .execute(on.db.pool())
+            .await
+            .expect("join channel");
+            let sub = serde_json::json!({
+                "filter": {"kinds": [9], "#p": [keys.public_key().to_hex()]},
+                "class": "default", "groups": true, "suppress": {"p_tags_max": 20},
+            });
+            assert_eq!(
+                buzz_db::push::replace_active_lease(
+                    on.db.pool(),
+                    community,
+                    &keys.public_key().to_bytes(),
+                    "phone",
+                    buzz_db::push::LeaseVersion {
+                        source_event_id: keys.public_key().as_bytes(),
+                        source_created_at: 10,
+                        generation: 1,
+                        expires_at: i64::MAX / 2,
+                    },
+                    buzz_db::push::ActiveLease {
+                        endpoint_hash: keys.public_key().as_bytes(),
+                        endpoint_grant: "opaque-grant",
+                        max_class: "default",
+                        subscriptions: &serde_json::json!([sub]),
+                        groups: true,
+                    },
+                )
+                .await
+                .expect("activate lease"),
+                buzz_db::push::ReplaceLeaseOutcome::Accepted
+            );
+        }
+        let team = make_group(&on, &tenant, &owner, &[&before, &rejoiner]).await;
+        edit_channel(&on, &tenant, &owner, team, &[&["mentionable", "true"]])
+            .await
+            .expect("mentionable");
+        let change = |kind: u16, keys: &nostr::Keys| {
+            let on = on.clone();
+            let tenant = tenant.clone();
+            let owner = owner.clone();
+            let tags = [
+                Tag::parse(["h", &team.to_string()]).unwrap(),
+                Tag::parse(["p", &keys.public_key().to_hex()]).unwrap(),
+            ];
+            async move {
+                let event = EventBuilder::new(Kind::Custom(kind), "")
+                    .tags(tags)
+                    .sign_with_keys(&owner)
+                    .unwrap();
+                let result =
+                    crate::handlers::ingest::ingest_event(&on, &tenant, event, http_auth(&owner))
+                        .await
+                        .expect("membership change");
+                assert!(result.accepted, "{}", result.message);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let tick = || tokio::time::sleep(std::time::Duration::from_millis(20));
+        let mention = || {
+            let event = EventBuilder::new(Kind::Custom(9), "hi @team")
+                .tag(Tag::parse(["h", &open.to_string()]).unwrap())
+                .tag(Tag::parse(["g", &team.to_string()]).unwrap())
+                .sign_with_keys(&owner)
+                .unwrap();
+            buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(event, Some(open)),
+                attempt: 1,
+            }
+        };
+
+        // The rejoiner is a member from the start, leaves, and the message
+        // arrives while they are away; the late joiner is not yet a member.
+        change(9001, &rejoiner).await;
+        let early = mention();
+        tick().await;
+        change(9000, &after).await;
+        change(9000, &rejoiner).await;
+        let late = mention();
+
+        // The match runs now, after both joins, for both messages at once.
+        let batch = buzz_db::push::ClaimedMatchBatch {
+            community,
+            claim_id: uuid::Uuid::new_v4(),
+            jobs: vec![early, late],
+        };
+        let context = load_match_context(&on, &batch).await.expect("context");
+        let woken = |job: &buzz_db::push::BatchedMatch| -> Vec<Vec<u8>> {
+            let mut authors: Vec<Vec<u8>> = match_job(job, &context)
+                .expect("match")
+                .into_iter()
+                .map(|wake| wake.author)
+                .collect();
+            authors.sort();
+            authors
+        };
+        let keys = |members: &[&nostr::Keys]| -> Vec<Vec<u8>> {
+            let mut keys: Vec<Vec<u8>> = members
+                .iter()
+                .map(|member| member.public_key().to_bytes().to_vec())
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            woken(&batch.jobs[0]),
+            keys(&[&before]),
+            "a message from before the join or rejoin wakes only the member who was there"
+        );
+        assert_eq!(
+            woken(&batch.jobs[1]),
+            keys(&[&before, &after, &rejoiner]),
+            "a message after every join wakes them all"
+        );
     }
 
     /// Real rows: a lease that did not opt into groups is matched as a

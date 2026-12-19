@@ -257,7 +257,8 @@ impl ChannelMembershipLocks<'_> {
         let community_id = self.tx.community();
         crate::store::reference_check::require_channel(self.tx.conn(), community_id, channel_id)
             .await?;
-        sqlx::query(
+        // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
+        sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member'::member_role, $4)
@@ -266,11 +267,14 @@ impl ChannelMembershipLocks<'_> {
                     OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
                         AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
                     THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                "#,
+            member_since_on_rejoin_sql!(),
+            r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
             "#,
-        )
+        ))
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(pubkey)
@@ -1180,7 +1184,8 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        let rows = sqlx::query(
+        // scope-lint: manual: an INSERT with community_id bound as $1; member_since_on_rejoin_sql!() adds one assignment on the conflicting row
+        let rows = sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             SELECT $1, $2, t.pubkey, t.role::member_role, $5
@@ -1190,12 +1195,15 @@ async fn put_members_on(
                     OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
                         AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
                     THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                "#,
+            member_since_on_rejoin_sql!(),
+            r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
             RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
             "#,
-        )
+        ))
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(&write_keys)
@@ -2239,13 +2247,23 @@ const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
 pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
 
 /// [`mentionable_group_members_capped`]'s statement: `$1` community, `$2`
-/// groups, `$3` per-group cap. Public so a test can pin its plan.
+/// groups, `$3` per-group cap, `$4`/`$5` the parallel (group, received-at)
+/// pairs to read the members for. Public so a test can pin its plan.
+///
+/// A member counts for a pair only if their current membership began at or
+/// before its received-at, and that applies before the cap: members who
+/// joined after the message never take one of the cap's slots.
 // scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
 pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
-    "SELECT c.id AS channel_id, m.pubkey FROM channels c \
+    "SELECT c.id AS channel_id, p.received_at, m.pubkey FROM channels c \
+     JOIN UNNEST($4::uuid[], $5::timestamptz[]) AS p(channel_id, received_at) \
+       ON p.channel_id = c.id \
      CROSS JOIN LATERAL (SELECT cm.pubkey FROM channel_members cm \
        WHERE cm.community_id = c.community_id AND cm.channel_id = c.id \
          AND cm.removed_at IS NULL AND cm.role <> 'writer' \
+         AND ",
+    member_start_sql!("cm"),
+    " <= p.received_at \
        ORDER BY cm.pubkey LIMIT $3) m \
      WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
     mentionable_group!()
@@ -2253,12 +2271,15 @@ pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
 
 /// Up to `per_group` active members (writers excluded) of each group in
 /// `channel_ids` that may be mentioned now, read with that eligibility in
-/// one statement. Each group is read from `idx_channel_members_active`, which
-/// holds only active non-writers, in key order and stops at the cap, so a
-/// group of any size or history costs at most `per_group` index rows; a
-/// group that returns `per_group` members may have more. A group that may
-/// not be mentioned returns none. It does not read the relay's switch; the
-/// caller does.
+/// one statement, once for each (group, received-at) pair in `received`: the
+/// members whose current membership began at or before that instant, the
+/// moment the relay received a message that mentions the group. Each group
+/// is read from `idx_channel_members_active`, which holds only active
+/// non-writers, in key order and stops at the cap, so a group of any size or
+/// history costs at most `per_group` index rows per pair, plus any member
+/// who joined after the instant; a group that returns `per_group` members
+/// may have more. A group that may not be mentioned returns none. It does
+/// not read the relay's switch; the caller does.
 ///
 /// The whole read, connection checkout included, fits in `budget`: the
 /// statement runs under a transaction-local `statement_timeout` of what is
@@ -2268,10 +2289,11 @@ pub async fn mentionable_group_members_capped(
     pool: &PgPool,
     community_id: CommunityId,
     channel_ids: &[Uuid],
+    received: &[(Uuid, DateTime<Utc>)],
     per_group: i64,
     budget: std::time::Duration,
-) -> Result<Vec<(Uuid, Vec<u8>)>> {
-    if channel_ids.is_empty() || per_group <= 0 {
+) -> Result<Vec<(Uuid, DateTime<Utc>, Vec<u8>)>> {
+    if channel_ids.is_empty() || received.is_empty() || per_group <= 0 {
         return Ok(Vec::new());
     }
     let deadline = tokio::time::Instant::now() + budget;
@@ -2296,11 +2318,19 @@ pub async fn mentionable_group_members_capped(
             .bind(community_id.as_uuid())
             .bind(channel_ids)
             .bind(per_group)
+            .bind(received.iter().map(|(group, _)| *group).collect::<Vec<_>>())
+            .bind(received.iter().map(|(_, at)| *at).collect::<Vec<_>>())
             .fetch_all(&mut *tx)
             .await?;
         tx.commit().await?;
         rows.into_iter()
-            .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
+            .map(|row| {
+                Ok((
+                    row.try_get("channel_id")?,
+                    row.try_get("received_at")?,
+                    row.try_get("pubkey")?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()
     };
     match tokio::time::timeout_at(deadline, read).await {
@@ -3396,20 +3426,29 @@ impl Db {
         mentionable_groups_among(&self.pool, community_id, channel_ids).await
     }
 
-    /// Up to `per_group` members of each mentionable group, read with its
-    /// eligibility. See [`mentionable_group_members_capped`].
+    /// Up to `per_group` members of each mentionable group for each
+    /// (group, received-at) pair, read with its eligibility. See
+    /// [`mentionable_group_members_capped`].
     ///
     /// Scope: [`Scope::Channels`].
     #[datastore_span(name = "mentionable_group_members_capped", system = "postgresql")]
     pub async fn mentionable_group_members_capped(
         &self,
         scope: Scope,
+        received: &[(Uuid, DateTime<Utc>)],
         per_group: i64,
         budget: std::time::Duration,
-    ) -> Result<Vec<(Uuid, Vec<u8>)>> {
+    ) -> Result<Vec<(Uuid, DateTime<Utc>, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
-        mentionable_group_members_capped(&self.pool, community_id, channel_ids, per_group, budget)
-            .await
+        mentionable_group_members_capped(
+            &self.pool,
+            community_id,
+            channel_ids,
+            received,
+            per_group,
+            budget,
+        )
+        .await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.
@@ -6818,6 +6857,125 @@ mod postgres_tests {
             rejoined.as_deref(),
             Some("member"),
             "a kicked owner must rejoin at baseline privilege, not regain ownership"
+        );
+    }
+
+    /// A rejoin starts a new membership: `member_since` is stamped when a
+    /// removed member is added again, and only then. A first join leaves it
+    /// unset (the start is the join), and re-adding an active member, as a
+    /// role change does, keeps it. `joined_at` keeps the first join, so
+    /// `COALESCE(member_since, joined_at)` is the current start.
+    /// Mutation: drop the `member_since` assignment from the writer, or
+    /// stamp it on a row that was not removed → RED.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_rejoin_starts_a_new_membership_for_every_writer() {
+        let pool = setup_pool().await;
+        let (community, channel_id, owner_a, _owner_b) =
+            channel_with_two_owners(&pool, "member-since-rejoin").await;
+        let db = Db::from_pool(pool.clone());
+        let member = random_pubkey();
+        let state = |pubkey: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+                    "SELECT joined_at, member_since FROM channel_members \
+                     WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+                )
+                .bind(community.as_uuid())
+                .bind(channel_id)
+                .bind(pubkey)
+                .fetch_one(&pool)
+                .await
+                .expect("member row")
+            }
+        };
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Member,
+            Some(&owner_a),
+        )
+        .await
+        .expect("join");
+        let (joined, since) = state(member.clone()).await;
+        assert_eq!(since, None, "a first join leaves member_since unset");
+
+        // Re-adding an active member (a role change) is not a rejoin.
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Admin,
+            Some(&owner_a),
+        )
+        .await
+        .expect("role change");
+        assert_eq!(state(member.clone()).await, (joined, None));
+
+        // The put writer: remove, then add again.
+        pause().await;
+        remove_member(&pool, community, channel_id, &member, &owner_a)
+            .await
+            .expect("remove");
+        pause().await;
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Member,
+            Some(&owner_a),
+        )
+        .await
+        .expect("rejoin");
+        let (kept, since) = state(member.clone()).await;
+        assert_eq!(kept, joined, "joined_at keeps the first join");
+        let first_rejoin = since.expect("a rejoin stamps member_since");
+        assert!(first_rejoin > joined);
+
+        // The same member, active again: another role change keeps it.
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Admin,
+            Some(&owner_a),
+        )
+        .await
+        .expect("role change after rejoin");
+        assert_eq!(state(member.clone()).await.1, Some(first_rejoin));
+
+        // The auto-membership writer (huddle join): remove, then join again.
+        pause().await;
+        remove_member(&pool, community, channel_id, &member, &owner_a)
+            .await
+            .expect("remove again");
+        pause().await;
+        let mut tx = db
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await
+            .expect("begin join");
+        let mut locks = lock_channel_memberships_in_transaction(&mut tx, &[channel_id])
+            .await
+            .expect("membership lock");
+        locks
+            .insert_auto_membership(channel_id, &member, &owner_a)
+            .await
+            .expect("auto join");
+        drop(locks);
+        tx.commit().await.expect("commit join");
+        let (kept, since) = state(member.clone()).await;
+        assert_eq!(kept, joined);
+        assert!(
+            since.expect("the second rejoin stamps it") > first_rejoin,
+            "each rejoin moves the start"
         );
     }
 
