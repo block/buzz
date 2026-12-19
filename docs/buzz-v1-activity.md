@@ -241,7 +241,8 @@ mentions too, with the same switch: the events that tag a group you are a
 member of now, in a channel you can access, in the same kinds as its `p`
 mentions, not your own and not deleted. It reads them back no further than
 `since` or the retention window, whichever is later, and lists a message that
-tags you and your group once.
+tags you and your group once. With no `since`, the group branches are floored
+at the retention window and the `p` source is not.
 
 The group source is bounded as the `p` one is: it shares the 2,000-mention
 scan bound, always reads a time window (the retention window, or the account's
@@ -296,7 +297,11 @@ change (rows changed in the 30 seconds before the marker are sent again).
 
 It returns no mention rows. A mention that arrived since the marker brings
 fresh `totals` and `unread_mentions`, and nothing else: the feed is read on its
-own.
+own. With `BUZZ_MENTIONABLE_GROUPS` on, so does a change to the groups you are
+in that count for you: joining or leaving a group, being removed from one, a
+move to or from `writer`, or the deletion of a group you are in. No row or
+`removed` entry names the group, since the list does not show groups; only
+`totals` and `unread_mentions` change.
 
 <a id="unread-mentions"></a>
 `unread_mentions` names your mentions that are unread now, so an open

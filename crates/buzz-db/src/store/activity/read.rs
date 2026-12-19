@@ -999,6 +999,8 @@ impl Db {
                 !page.rows.is_empty()
                     || !page.removed.is_empty()
                     || changed.as_ref().is_some_and(|changed| !changed.is_empty())
+                    || (group_mentions
+                        && group_membership_changed(&mut tx, community, &actor_bytes, at).await?)
                     || mentioned_since(
                         &mut tx,
                         community,
@@ -1243,6 +1245,41 @@ impl Db {
         .await?;
         tx.commit().await
     }
+}
+
+/// Whether the person's membership of a group changed since `at`: they
+/// joined, left, were removed, or moved to or from `writer`, or a group they
+/// are in was deleted. The groups whose mentions count for them changed, so
+/// their unread mention total may have, though no row of the list did.
+///
+/// This is what [`changed_sql`] and [`removed`] do for a channel of the list:
+/// a membership row moved (`sync_modified_at`, which a join, a removal and a
+/// change to or from `writer` all set) or the channel was deleted under a
+/// current member. Those two leave the group channel type out, because the
+/// list does not show it, so a join or leave of a group never made a `since`
+/// read recount. Only while the relay counts group mentions.
+async fn group_membership_changed(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "SELECT EXISTS (
+            SELECT 1 FROM channel_members cm
+            JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id
+                AND c.channel_type = 'group'
+            WHERE cm.community_id = $1 AND cm.pubkey = $2
+                AND ((cm.sync_modified_at >= $3 AND c.deleted_at IS NULL)
+                    OR (c.deleted_at >= $3 AND cm.removed_at IS NULL
+                        AND cm.role::text <> 'writer')))",
+    )
+    .bind(community.as_uuid())
+    .bind(actor.as_slice())
+    .bind(at)
+    .fetch_one(&mut *conn)
+    .await?
+    .try_get(0)?)
 }
 
 /// Whether a message tagged the person, or one of their groups, since `at`:

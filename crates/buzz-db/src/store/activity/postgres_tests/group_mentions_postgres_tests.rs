@@ -739,3 +739,160 @@ async fn the_feed_reads_every_group_branch() {
         [one.id.to_hex(), both.id.to_hex()]
     );
 }
+
+impl Fixture {
+    /// A marker, taken with nothing recent in the shared rows or memberships.
+    async fn calm_marker(&self) -> Marker {
+        self.quiet().await;
+        let marker = self.read_g(&all()).await.marker.expect("marker");
+        self.age().await;
+        marker
+    }
+
+    /// Everything stored so far arrived long ago, and the account is older
+    /// still, so no `since` read finds a recent arrival: only a change to
+    /// what counts can bring totals.
+    async fn make_old(&self) {
+        sqlx::query(
+            "UPDATE events SET received_at = received_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age events");
+        sqlx::query(
+            "UPDATE personal_read_accounts SET started_at = started_at - interval '3 hours' \
+             WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("age account");
+    }
+
+    fn since(marker: Marker) -> Query {
+        Query {
+            select: Select::Since(marker),
+            ..all()
+        }
+    }
+}
+
+/// Joining or leaving a group, a move to or from `writer`, and a group's
+/// deletion change which group mentions count for the reader, so a `since`
+/// read brings fresh totals though no mention arrived and no row of the list
+/// changed: the groups here have only old mentions.
+/// Mutation: drop `group_membership_changed` from the `counted` test → RED;
+/// drop either of its two clauses → the matching steps RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_membership_change_brings_fresh_totals() {
+    let f = fixture().await;
+    f.list().await;
+    let me = f.me.public_key().to_bytes();
+    let group = f.group(&[&f.other]).await;
+    // A mention from before anyone could notice a change.
+    f.post_g("old news", 20, &[group]).await;
+    f.make_old().await;
+
+    // Joining: the count goes from 0 to 1 with nothing else happening.
+    let marker = f.calm_marker().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+    f.join(group, &f.me).await;
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a join brings totals");
+    assert_eq!(totals.mention, 1);
+
+    // Moving to `writer` drops the group's mentions from the count.
+    let marker = f.calm_marker().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+    crate::channel_members::add_member(
+        &f.pool,
+        f.community,
+        group,
+        &me,
+        MemberRole::Writer,
+        Some(&f.other.public_key().to_bytes()),
+    )
+    .await
+    .expect("demote");
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a move to writer brings totals");
+    assert_eq!(totals.mention, 0);
+
+    // And back to member brings them back.
+    let marker = f.calm_marker().await;
+    crate::channel_members::add_member(
+        &f.pool,
+        f.community,
+        group,
+        &me,
+        MemberRole::Member,
+        Some(&f.other.public_key().to_bytes()),
+    )
+    .await
+    .expect("promote");
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a move from writer brings totals");
+    assert_eq!(totals.mention, 1);
+
+    // Leaving.
+    let marker = f.calm_marker().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+    crate::channel_members::remove_member(&f.pool, f.community, group, &me, &me)
+        .await
+        .expect("leave");
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a leave brings totals");
+    assert_eq!(totals.mention, 0);
+
+    // Deleting a group the reader is in.
+    f.join(group, &f.me).await;
+    let marker = f.calm_marker().await;
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
+    sqlx::query(
+        "UPDATE channels SET deleted_at = clock_timestamp() WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(group)
+    .execute(&f.pool)
+    .await
+    .expect("delete group");
+    let totals = f
+        .read_g(&Fixture::since(marker))
+        .await
+        .totals
+        .expect("a deletion brings totals");
+    assert_eq!(totals.mention, 0);
+}
+
+/// With the switch off a membership change of a group is nothing to a `since`
+/// read, as it was.
+/// Mutation: drop `group_mentions &&` from the `counted` test → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn with_the_switch_off_a_group_membership_change_is_nothing_to_since() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.other]).await;
+    f.post_g("old news", 20, &[group]).await;
+    f.make_old().await;
+    let marker = f.calm_marker().await;
+    f.join(group, &f.me).await;
+    assert!(f.read(&Fixture::since(marker)).await.totals.is_none());
+    // The same change is seen with the switch on.
+    assert!(f.read_g(&Fixture::since(marker)).await.totals.is_some());
+}
