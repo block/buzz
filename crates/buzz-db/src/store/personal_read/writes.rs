@@ -613,14 +613,9 @@ async fn at_message(
         AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
         AtMessage::Read => return mark_read(tx, account, context, &msg).await,
     };
+    // `since` reports the conversation from the thread's row, which this
+    // write stamped.
     let conversation = changed && head_in_thread(tx, account, context).await?;
-    if conversation {
-        let channel = Context {
-            channel: context.channel,
-            root: &[],
-        };
-        write(tx, account, channel, Change::Touch).await?;
-    }
     Ok(IntentResult {
         conversation,
         ..IntentResult::applied(changed)
@@ -629,8 +624,8 @@ async fn at_message(
 
 /// Whether the context is a thread whose reply broadcast to the channel is
 /// the conversation's head. The conversation's unread follows the thread's
-/// read position for that reply, so a move of that position stamps the
-/// conversation too, and `since` reports it.
+/// read position for that reply, so a move of that position changes the
+/// conversation's row too.
 async fn head_in_thread(
     tx: &mut CommunityTx,
     account: Account<'_>,

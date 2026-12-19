@@ -1367,6 +1367,35 @@ async fn activity_a_broadcast_reply_read_in_its_thread_reads_the_conversation() 
     assert!(f.conversation().await.unread);
 }
 
+/// My own reply in a thread moves my position there without my counter, so
+/// it can read the broadcast reply its conversation shows: `since` reports
+/// the conversation, as the totals count it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_my_reply_reads_a_broadcast_head_for_since() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    f.reply(&f.me, &root, "mine", 35).await;
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("conversation reported");
+    assert!(!conversation.unread);
+    assert_eq!(page.totals.expect("totals").channel, 0);
+}
+
 /// Pages walk the whole list once, in order, across kinds.
 #[tokio::test]
 #[ignore = "requires Postgres"]
