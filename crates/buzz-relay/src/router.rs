@@ -685,10 +685,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             crate::single_community::admit_request,
         ))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
-            api::buzz_v1::metrics::track_requests,
+            state.config.buzz_v1_enabled,
+            track_metrics,
         ))
-        .layer(middleware::from_fn(track_metrics))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::access::http_access_log,

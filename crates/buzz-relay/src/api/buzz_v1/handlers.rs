@@ -1,9 +1,6 @@
 use super::{
     auth::{self, Error},
-    metrics::{
-        self as v1_metrics, ActivityReadMode, MarkIntent, MarkOutcome, SinceResetReason,
-        UnavailableReason,
-    },
+    metrics::{self as v1_metrics, UnavailableReason},
 };
 use crate::state::AppState;
 use axum::{
@@ -261,12 +258,10 @@ pub(super) async fn activity(
         let serialized = body(page, &filter, shape, shape.limit())?;
         let response = auth::json_response(serialized.bytes, shape.limit())?;
         let (mode, reset_reason) = match shape {
-            Shape::Since if serialized.since_oversize_reset => {
-                (ActivityReadMode::Reset, Some(SinceResetReason::Oversize))
-            }
-            Shape::Since if db_reset => (ActivityReadMode::Reset, Some(SinceResetReason::Query)),
-            Shape::Since => (ActivityReadMode::Since, None),
-            Shape::Page | Shape::Mentions => (ActivityReadMode::Fill, None),
+            Shape::Since if serialized.since_oversize_reset => ("reset", Some("oversize")),
+            Shape::Since if db_reset => ("reset", Some("query")),
+            Shape::Since => ("since", None),
+            Shape::Page | Shape::Mentions => ("fill", None),
         };
         v1_metrics::record_activity_read(mode, reset_reason);
         Ok(response)
@@ -400,9 +395,9 @@ pub(super) async fn write(
     let mut applied = Vec::new();
     let mut changed = false;
     for item in batch.intents {
-        let intent_label = MarkIntent::from_wire_type(item.get("type").and_then(Value::as_str));
+        let intent_label = v1_metrics::mark_intent_label(item.get("type").and_then(Value::as_str));
         let Ok(intent) = serde_json::from_value::<ReadIntent>(item) else {
-            v1_metrics::record_mark(intent_label, MarkOutcome::Invalid);
+            v1_metrics::record_mark(intent_label, "invalid");
             outcomes.push(json!({"status":"invalid"}));
             continue;
         };
@@ -415,9 +410,9 @@ pub(super) async fn write(
         .await
         .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false));
         let outcome_label =
-            MarkOutcome::from_wire_status(outcome.get("status").and_then(Value::as_str));
+            v1_metrics::mark_outcome_label(outcome.get("status").and_then(Value::as_str));
         v1_metrics::record_mark(intent_label, outcome_label);
-        if outcome_label == MarkOutcome::Applied && !applied.contains(intent.target()) {
+        if outcome_label == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
         }
         changed |= intent_changed;

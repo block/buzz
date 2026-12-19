@@ -1795,8 +1795,8 @@ async fn accessory_legacy_mention_read_and_retry() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres"]
 async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability() {
-    use super::metrics as v1_metrics;
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use super::metrics::{self as v1_metrics, test_support};
+    use metrics_util::debugging::DebuggingRecorder;
 
     let f = Accessory::new().await;
     let message_id = f.post("hello metrics", 1, true).await;
@@ -1804,6 +1804,29 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
+
+    // 0. Non-/buzz/v1 routes must emit zero `buzz_v1_*` metrics through `build_router`.
+    for non_v1 in ["/health", "/buzz/v1/me/unknown"] {
+        let resp = crate::router::build_router(f.state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(non_v1)
+                    .header("host", f.host.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.status() == StatusCode::OK || resp.status() == StatusCode::NOT_FOUND,
+            "{non_v1}: {}",
+            resp.status()
+        );
+    }
+    assert!(
+        test_support::buzz_v1_keys(&snapshotter.snapshot().into_vec()).is_empty(),
+        "non-/buzz/v1 routes must not record buzz_v1_* series"
+    );
 
     // 1. Fill read on /buzz/v1/me/activity
     let path = "/buzz/v1/me/activity";
@@ -1856,8 +1879,9 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
     .await;
     assert_eq!(status, StatusCode::OK, "{mentions_body}");
 
-    // 5. Marks batch covering applied, blocked, invalid, future carry_state, and unknown intent
+    // 5. Marks batch covering applied (including set_follow), blocked, invalid, carry_state, and unknown intent
     let target = json!({"channel_id": f.channel});
+    let thread_target = json!({"channel_id": f.channel, "root_id": message_id});
     let unjoined_target = json!({"channel_id": uuid::Uuid::new_v4()});
     let intents = json!([
         {"type": "carry_unread", "target": target},
@@ -1865,6 +1889,7 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
         {"type": "mark_through", "target": target, "message_id": message_id},
         {"type": "mark_unread", "target": target},
         {"type": "set_state", "target": target, "state": "muted"},
+        {"type": "set_follow", "target": thread_target, "follow": "followed"},
         {"type": "mark_through", "target": unjoined_target, "message_id": message_id},
         {"type": "carry_state", "target": target},
         {"type": "not_a_real_intent", "target": target}
@@ -1873,6 +1898,7 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
     assert_eq!(
         write_body["outcomes"],
         json!([
+            {"status": "applied"},
             {"status": "applied"},
             {"status": "applied"},
             {"status": "applied"},
@@ -1889,7 +1915,7 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
     let (status, _) = request(f.state.clone(), &f.host, path, "GET", None, b"").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 7. Disabled flag (`BUZZ_V1_ENABLED=false`): wire stays 404, disabled counter increments
+    // 7. Disabled flag (`BUZZ_V1_ENABLED=false`): wire stays empty 404 (matching main), disabled counter increments
     let mut disabled = (*f.state).clone();
     Arc::make_mut(&mut disabled.config).buzz_v1_enabled = false;
     let disabled_resp = crate::router::build_router(Arc::new(disabled))
@@ -1903,8 +1929,13 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
         .await
         .unwrap();
     assert_eq!(disabled_resp.status(), StatusCode::NOT_FOUND);
+    assert!(disabled_resp.headers().get("content-type").is_none());
+    assert!(to_bytes(disabled_resp.into_body(), 1024)
+        .await
+        .unwrap()
+        .is_empty());
 
-    // 8. NIP-FI DenyProtected 503 on /buzz/v1/me/activity
+    // 8. NIP-FI DenyProtected 503 with flag enabled -> auth_unavailable
     let mut deny_protected = (*f.state).clone();
     Arc::make_mut(&mut deny_protected.config).nip_fi.mode = buzz_auth::NipFiMode::DenyProtected;
     let deny_resp = crate::router::build_router(Arc::new(deny_protected))
@@ -1919,62 +1950,75 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
         .unwrap();
     assert_eq!(deny_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
+    // 9. Combined `BUZZ_V1_ENABLED=false` + `DenyProtected` -> 503 takes precedence over `disabled`
+    let mut disabled_deny = (*f.state).clone();
+    {
+        let cfg = Arc::make_mut(&mut disabled_deny.config);
+        cfg.buzz_v1_enabled = false;
+        cfg.nip_fi.mode = buzz_auth::NipFiMode::DenyProtected;
+    }
+    let disabled_deny_resp = crate::router::build_router(Arc::new(disabled_deny))
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("host", f.host.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_deny_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
     let entries = snapshotter.snapshot().into_vec();
-    let counter = |name: &str, expected: &[(&str, &str)]| -> u64 {
-        entries
-            .iter()
-            .find_map(|(key, _, _, value)| {
-                if key.key().name() != name {
-                    return None;
-                }
-                let labels: Vec<(&str, &str)> =
-                    key.key().labels().map(|l| (l.key(), l.value())).collect();
-                let matches = expected.len() == labels.len()
-                    && expected.iter().all(|pair| labels.contains(pair));
-                matches.then_some(match value {
-                    DebugValue::Counter(v) => *v,
-                    _ => 0,
-                })
-            })
-            .unwrap_or(0)
+    let counter =
+        |name: &str, labels: &[(&str, &str)]| test_support::counter_value(&entries, name, labels);
+    let hist = |endpoint: &str| {
+        test_support::histogram_count(
+            &entries,
+            v1_metrics::REQUEST_DURATION_SECONDS,
+            &[("endpoint", endpoint)],
+        )
     };
 
-    // Assertions: requests
+    // Assertions: requests + duration histograms
     assert_eq!(
         counter(
             v1_metrics::REQUESTS_TOTAL,
-            &[("endpoint", "activity"), ("status_class", "2xx")],
+            &[("endpoint", "activity"), ("status_class", "2xx")]
         ),
         3
     );
     assert_eq!(
         counter(
             v1_metrics::REQUESTS_TOTAL,
-            &[("endpoint", "activity"), ("status_class", "4xx")],
+            &[("endpoint", "activity"), ("status_class", "4xx")]
         ),
         2
     );
     assert_eq!(
         counter(
             v1_metrics::REQUESTS_TOTAL,
-            &[("endpoint", "activity"), ("status_class", "5xx")],
+            &[("endpoint", "activity"), ("status_class", "5xx")]
+        ),
+        2
+    );
+    assert_eq!(
+        counter(
+            v1_metrics::REQUESTS_TOTAL,
+            &[("endpoint", "mentions"), ("status_class", "2xx")]
         ),
         1
     );
     assert_eq!(
         counter(
             v1_metrics::REQUESTS_TOTAL,
-            &[("endpoint", "mentions"), ("status_class", "2xx")],
+            &[("endpoint", "read_state"), ("status_class", "2xx")]
         ),
         1
     );
-    assert_eq!(
-        counter(
-            v1_metrics::REQUESTS_TOTAL,
-            &[("endpoint", "read_state"), ("status_class", "2xx")],
-        ),
-        1
-    );
+    assert_eq!(hist("activity"), 7);
+    assert_eq!(hist("mentions"), 1);
+    assert_eq!(hist("read_state"), 1);
 
     // Assertions: activity reads + since resets
     assert_eq!(
@@ -1992,7 +2036,7 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
     assert_eq!(
         counter(
             v1_metrics::ACTIVITY_SINCE_RESETS_TOTAL,
-            &[("reason", "query")],
+            &[("reason", "query")]
         ),
         1
     );
@@ -2004,6 +2048,7 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
         ("mark_through", "applied"),
         ("mark_unread", "applied"),
         ("set_state", "applied"),
+        ("set_follow", "applied"),
         ("mark_through", "blocked"),
         ("carry_state", "invalid"),
         ("unknown", "invalid"),
@@ -2011,26 +2056,26 @@ async fn accessory_metrics_cover_requests_marks_reads_resets_and_unavailability(
         assert_eq!(
             counter(
                 v1_metrics::MARKS_TOTAL,
-                &[("intent", intent), ("outcome", outcome)],
+                &[("intent", intent), ("outcome", outcome)]
             ),
             1,
             "intent={intent} outcome={outcome}"
         );
     }
 
-    // Assertions: unavailability reasons
+    // Assertions: unavailability reasons (disabled stayed at 1; both 503s recorded auth_unavailable)
     assert_eq!(
         counter(
             v1_metrics::UNAVAILABLE_TOTAL,
-            &[("endpoint", "activity"), ("reason", "disabled")],
+            &[("endpoint", "activity"), ("reason", "disabled")]
         ),
         1
     );
     assert_eq!(
         counter(
             v1_metrics::UNAVAILABLE_TOTAL,
-            &[("endpoint", "activity"), ("reason", "auth_unavailable")],
+            &[("endpoint", "activity"), ("reason", "auth_unavailable")]
         ),
-        1
+        2
     );
 }

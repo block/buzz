@@ -17,7 +17,7 @@
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{MatchedPath, Request},
+    extract::{MatchedPath, Request, State},
     middleware::Next,
     response::Response,
 };
@@ -174,14 +174,9 @@ const GIT_BYTES_BUCKETS: [f64; 9] = [
 /// Pack-count buckets bounded by the manifest's maximum pack count.
 const GIT_PACK_BUCKETS: [f64; 9] = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
 
-/// Seconds buckets for search latency, per backend.
+/// Seconds buckets for search latency and `/buzz/v1` accessory requests;
+/// spans sub-10ms fast paths past the 8-second handler deadline.
 const SEARCH_DURATION_BUCKETS_S: [f64; 12] = [
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0,
-];
-
-/// Seconds buckets for `/buzz/v1` accessory requests; spans sub-10ms fast paths
-/// past the 8-second handler deadline.
-const BUZZ_V1_DURATION_BUCKETS_S: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0,
 ];
 
@@ -236,7 +231,7 @@ fn configured_prometheus_builder(
         )?
         .set_buckets_for_metric(
             Matcher::Full(crate::api::buzz_v1::metrics::REQUEST_DURATION_SECONDS.to_owned()),
-            &BUZZ_V1_DURATION_BUCKETS_S,
+            &SEARCH_DURATION_BUCKETS_S,
         )?
         .set_buckets_for_metric(
             Matcher::Full(buzz_search::indexer::VISIBILITY_HISTOGRAM.to_owned()),
@@ -1003,7 +998,12 @@ impl EventMetricType {
 /// - `caller`: upstream service from Istio `x-envoy-downstream-service-cluster` header
 /// - `action`: matched route pattern (e.g. `/api/channels/{channel_id}`)
 /// - `event_type`: bounded event class on `/events` only; `unknown` before parsing
-pub async fn track_metrics(mut req: Request, next: Next) -> Response {
+pub async fn track_metrics(
+    State(buzz_v1_enabled): State<bool>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let buzz_v1_endpoint = crate::api::buzz_v1::metrics::endpoint_from_path(req.uri().path());
     // Use the route pattern (e.g. "/api/channels/{channel_id}"), NOT the raw URI.
     // Falling back to raw URI on 404s would create unbounded cardinality from scanners.
     let path = req
@@ -1011,51 +1011,63 @@ pub async fn track_metrics(mut req: Request, next: Next) -> Response {
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_owned());
 
-    // Skip health probes, metrics endpoint, and unmatched paths (404 scanners).
-    match path.as_deref() {
-        Some(p) if p.starts_with("/_") || p == "/health" || p == "/metrics" => {
+    // Skip health probes, metrics endpoint, and unmatched non-/buzz/v1 paths (404 scanners).
+    let action = match path {
+        Some(ref p) if p.starts_with("/_") || p == "/health" || p == "/metrics" => {
             return next.run(req).await;
         }
-        None => {
+        None if buzz_v1_endpoint.is_none() => {
             // No matched route — 404/scanner traffic. Skip to avoid cardinality bomb.
             return next.run(req).await;
         }
-        _ => {}
-    }
-    let action = path.unwrap(); // safe: None case returned above
+        other => other,
+    };
 
     // Caller from Istio header. In CAKE, this is set by the mesh (trusted).
     // On the public TCP listener it's client-controlled, so validate format:
     // only accept short alphanumeric-with-hyphens service names.
-    let caller = req
-        .headers()
-        .get("x-envoy-downstream-service-cluster")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| {
-            s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-        .unwrap_or("unknown")
-        .to_owned();
+    let caller = action.as_ref().map(|_| {
+        req.headers()
+            .get("x-envoy-downstream-service-cluster")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| {
+                s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .unwrap_or("unknown")
+            .to_owned()
+    });
 
     // Share classification without reading, buffering or re-parsing the body.
     // The bridge sets it only when its normal admission/parse path reaches it.
-    let event_type = (action == "/events").then(EventMetricType::default);
+    let event_type = (action.as_deref() == Some("/events")).then(EventMetricType::default);
     if let Some(event_type) = &event_type {
         req.extensions_mut().insert(event_type.clone());
     }
     let start = Instant::now();
     let response = next.run(req).await;
-    let status = response.status().as_u16().to_string();
-    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_secs = start.elapsed().as_secs_f64();
 
-    let mut labels = vec![("code", status), ("caller", caller), ("action", action)];
-    if let Some(event_type) = event_type {
-        labels.push(("event_type", event_type.label()));
+    if let (Some(action), Some(caller)) = (action, caller) {
+        let status = response.status().as_u16().to_string();
+        let latency_ms = elapsed_secs * 1000.0;
+
+        let mut labels = vec![("code", status), ("caller", caller), ("action", action)];
+        if let Some(event_type) = event_type {
+            labels.push(("event_type", event_type.label()));
+        }
+        metrics::counter!("http_requests_total", &labels).increment(1);
+        metrics::histogram!("http_request_latency_ms", &labels).record(latency_ms);
     }
-    metrics::counter!("http_requests_total", &labels).increment(1);
-    metrics::histogram!("http_request_latency_ms", &labels).record(latency_ms);
+    if let Some(endpoint) = buzz_v1_endpoint {
+        crate::api::buzz_v1::metrics::record_response(
+            endpoint,
+            &response,
+            elapsed_secs,
+            buzz_v1_enabled,
+        );
+    }
 
     response
 }
@@ -1134,7 +1146,7 @@ mod contract_tests {
                         next.run(req).await
                     },
                 ))
-                .layer(middleware::from_fn(super::track_metrics));
+                .layer(middleware::from_fn_with_state(false, super::track_metrics));
         use axum::response::IntoResponse;
         let (recorder, handle) = super::readiness_test_recorder();
         for body in [
