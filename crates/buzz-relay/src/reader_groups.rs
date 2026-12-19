@@ -197,9 +197,22 @@ where
     F: Fn(buzz_db::EventQuery) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<StoredEvent>, buzz_db::DbError>>,
 {
+    read_branches_at(queries, STATEMENT_CONCURRENCY, read).await
+}
+
+/// [`read_branches`] with `concurrency` statements at a time.
+pub async fn read_branches_at<F, Fut>(
+    queries: Vec<buzz_db::EventQuery>,
+    concurrency: usize,
+    read: F,
+) -> Result<Vec<Vec<StoredEvent>>, buzz_db::DbError>
+where
+    F: Fn(buzz_db::EventQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<StoredEvent>, buzz_db::DbError>>,
+{
     use futures_util::StreamExt as _;
     futures_util::stream::iter(queries.into_iter().map(read))
-        .buffer_unordered(STATEMENT_CONCURRENCY)
+        .buffer_unordered(concurrency.max(1))
         .collect::<Vec<_>>()
         .await
         .into_iter()
@@ -540,5 +553,35 @@ mod tests {
             .sign_with_keys(&nostr::Keys::generate())
             .unwrap();
         assert!(side.matches(&StoredEvent::new(built, Some(Uuid::new_v4()))));
+    }
+
+    /// A strong pair read runs its group statements at concurrency 1, so it
+    /// holds at most one strong-read permit at a time; a routed read keeps
+    /// [`STATEMENT_CONCURRENCY`]. Every statement's rows still come back.
+    /// Mutation: ignore `concurrency` (always 4) → the peak at 1 is 4 → RED.
+    #[tokio::test]
+    async fn read_branches_at_runs_no_more_statements_at_once_than_asked() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (concurrency, peak_expected) in [(1, 1), (STATEMENT_CONCURRENCY, STATEMENT_CONCURRENCY)]
+        {
+            let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let queries = vec![
+                buzz_db::EventQuery::for_community(
+                    buzz_core::CommunityId::from_uuid(Uuid::nil())
+                );
+                8
+            ];
+            let rows = read_branches_at(queries, concurrency, |_| async {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                live.fetch_sub(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            })
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 8);
+            assert_eq!(peak.load(Ordering::SeqCst), peak_expected, "{concurrency}");
+        }
     }
 }
