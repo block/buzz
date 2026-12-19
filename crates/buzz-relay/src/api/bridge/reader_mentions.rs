@@ -159,12 +159,27 @@ pub(crate) async fn query(
     }
 
     let db = state.db.clone();
-    let own_read = read(&db, route, &own);
-    let group_read = crate::reader_groups::read_branches(group_queries, |query| {
-        let db = db.clone();
-        async move { read(&db, route, &query).await }
-    });
-    let (own, groups) = tokio::join!(own_read, group_read);
+    let read_groups = |concurrency| {
+        crate::reader_groups::read_branches_at(group_queries, concurrency, |query| {
+            let db = db.clone();
+            async move { read(&db, route, &query).await }
+        })
+    };
+    // A strong read takes one strong-read permit per statement, so its
+    // statements run one at a time: one request holds at most one permit, as
+    // a general strong read does per filter. A routed read takes no permit
+    // and keeps the group side's concurrency beside the `p` side.
+    let (own, groups) = match route {
+        ReadRoute::Writer => match read(&db, route, &own).await {
+            Ok(own) => (Ok(own), read_groups(1).await),
+            // No group statement after the `p` side failed.
+            Err(e) => return Err(read_failed(&e, route, &filter, caller)),
+        },
+        ReadRoute::Routed => tokio::join!(
+            read(&db, route, &own),
+            read_groups(crate::reader_groups::STATEMENT_CONCURRENCY)
+        ),
+    };
     let fail = |e: &buzz_db::DbError| read_failed(e, route, &filter, caller);
     let mut branches = groups.map_err(|e| fail(&e))?;
     branches.push(own.map_err(|e| fail(&e))?);
