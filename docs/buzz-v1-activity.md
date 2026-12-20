@@ -368,12 +368,12 @@ again.
   without waiting for focus. If the mention feed is open, read its first page
   again in the same coalesced read.
 - **While connected, apply new messages to the rows yourself**, from the
-  events you already receive. A message becomes its conversation's preview and
-  makes the row unread when it is top-level or a reply broadcast to the
-  channel, is not yours, is not tagged `["audience","agents"]`, and the
-  conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience. A message that tags you is a mention
-  only when it earns attention.
+  events you already receive. A message becomes its conversation's preview when
+  it is top-level or a depth-1 reply broadcast to the channel, and is not
+  tagged `["audience","agents"]`. A reply becomes its thread's preview,
+  whatever its audience. Either also makes that row unread, unless it is yours
+  or the row is muted; the preview changes regardless. A message that tags you
+  is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -434,10 +434,17 @@ again.
   always the newest to arrive: an author's clock can be wrong, a message can be
   sent late, and two can share a second. A row is read once its `preview`, the
   newest to arrive, is. When the person reaches the bottom, send `mark_through`
-  for the bottom message and, if the person was shown it, for `preview.id` too,
-  in either order: the position keeps the later arrival. If they were not shown
-  the preview, do not send it: the row then stays unread, however old the
-  preview's `created_at`.
+  for the last message there that is an anchor of that channel or thread
+  ([Writes](#writes)); any other is `blocked` and reads nothing. Send it for
+  `preview.id` too if the person was shown that message, in either order: the
+  position keeps the later arrival. If they were not, do not: the row then
+  stays unread, however old the message's `created_at`.
+
+  The `preview.id` you hold can be missing or out of date: before the first
+  read, after a reconnect, or once its message is deleted. So check the row that
+  the `POST` or the next `since` read returns. If its preview is a message you
+  have not marked and the person was shown it, mark through that one too. Do not
+  go by `unread` here: a muted row is never unread, but a mention in it can be.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -466,9 +473,9 @@ The two keep independent read positions.
 - **`mark_through`** moves the read position forward to that message's arrival
   and clears a manual unread. It never moves back: an anchor that arrived at or
   before the current position changes only the flag. A channel anchor is a
-  message of the channel's timeline (top-level, or a broadcast reply); a thread
-  anchor is the thread's root or one of its replies. A "Mark as read" command,
-  which reads a row without showing it, sends its `preview.id`.
+  message of the channel's timeline (top-level, or a depth-1 broadcast reply); a
+  thread anchor is the thread's root or one of its replies. A "Mark as read"
+  command, which reads a row without showing it, sends its `preview.id`.
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
