@@ -63,9 +63,9 @@ const LATE_ARRIVAL: &str = "interval '900 seconds'";
 /// finds a message signed at or before `seen_at` whose hand-off was lost. It
 /// looks only at the newest [`FILL_SCAN`] events, the ones a rebuild reads, so
 /// it costs at most that many rows and a rebuild always clears it. The same
-/// probe finds one that belongs in `other` and is not there, as when a relay
-/// from before the column replaced the head. A row that has no `other` yet is
-/// left to its next message, so a release that adds it rebuilds nothing.
+/// probe finds a message missing from `other`, for example after a relay from
+/// before that column replaced the head. It skips a row with no `other` yet, so
+/// the release that adds the column does not rebuild every row at once.
 fn channel_wanting() -> String {
     format!(
         "(h.channel_id IS NULL
@@ -304,13 +304,11 @@ impl Db {
             // message stored since then, or another reader, already replaced
             // it. An edit can only be newer, so a deleted one clears the head
             // and the fill installs it again with its latest live edit, or
-            // with none. `other` depends on the head, so it goes too.
+            // with none.
             sqlx::query(
                 "UPDATE channel_heads h SET head_id = NULL, head_created_at = NULL, \
                     head_received_at = NULL, head_pubkey = NULL, head_text = NULL, \
-                    head_edit_at = NULL, head_edit_id = NULL, other_id = NULL, \
-                    other_created_at = NULL, other_received_at = NULL, \
-                    updated_at = clock_timestamp() \
+                    head_edit_at = NULL, head_edit_id = NULL, updated_at = clock_timestamp() \
                  WHERE h.community_id = $1 AND h.channel_id = ANY($2) AND h.head_id IS NOT NULL \
                     AND (NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.head_created_at \
@@ -323,9 +321,9 @@ impl Db {
             .bind(batch)
             .execute(tx.conn())
             .await?;
-            // A deleted `other` leaves the head, which can be older than the
-            // fill reads. One without a head means nothing: a relay from
-            // before the column cleared the head alone.
+            // `other` is only defined next to a head, so it goes with a cleared
+            // one. When only `other` was deleted the head stays: the fill may
+            // not reach back far enough to find it again.
             sqlx::query(
                 "UPDATE channel_heads h SET other_id = NULL, other_created_at = NULL, \
                     other_received_at = NULL, updated_at = clock_timestamp() \
@@ -364,7 +362,6 @@ impl Db {
             sqlx::query(
                 "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL, \
                     activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
-                    other_id = NULL, other_created_at = NULL, other_received_at = NULL, \
                     updated_at = clock_timestamp() \
                  WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.activity_id IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM events e \
@@ -556,8 +553,8 @@ fn eligible() -> Vec<i32> {
 /// Merge each channel's stored history into its row and record how far the
 /// log was read. The caller holds the rows, and this is its own statement, so
 /// its snapshot sees every edit and deletion committed before they were taken.
-/// The newest message of each author, newest first, gives the head and, next to
-/// it, the newest by anyone else.
+/// With only the newest message of each author, newest first, the head is the
+/// first and `other` is the second.
 async fn fill_channels(
     conn: &mut PgConnection,
     community: CommunityId,

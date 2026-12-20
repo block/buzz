@@ -363,10 +363,9 @@ async fn a_due_schedule_is_sent_once_at_its_time() {
     live.assert_quiet("author").await;
 }
 
-/// The author is away when a scheduled message goes out, so it does not read
-/// what came before it: the channel and the thread stay unread for them on
-/// `/buzz/v1`, from the position they had. The same message sent live reads
-/// them.
+/// Releasing a scheduled message does not read its channel or thread for its
+/// author on `/buzz/v1`: both stay unread from the position they had. A live
+/// post by the author reads them.
 /// Mutation: end the schedule without `activity::released` → RED (the release
 /// moves both positions).
 #[tokio::test]

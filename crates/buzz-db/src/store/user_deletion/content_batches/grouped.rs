@@ -307,8 +307,8 @@ async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
 
 /// Clear the activity list's cached previews of the batch's erased and
 /// scrubbed messages: a channel row whose head or head edit is one, and a
-/// thread row whose newest reply is one. A row whose `other` is one forgets
-/// only that, and keeps its preview. Runs while the events and their
+/// thread row whose newest reply is one. When only a row's `other` is one, the
+/// row loses that and keeps its preview. Runs while the events and their
 /// thread metadata still exist, and finds each row by its primary key. The
 /// rows are left unverified, so the next read rebuilds them from what is
 /// left.

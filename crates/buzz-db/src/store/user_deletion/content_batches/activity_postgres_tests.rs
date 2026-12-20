@@ -92,8 +92,8 @@ async fn account_deletion_forgets_cached_previews() {
     assert!(cached(&db, community).await.is_empty());
 }
 
-/// Her messages behind someone else's newest one are forgotten too: a row names
-/// the newest by anyone other than its head's author. His stay as they were.
+/// A row whose newest message is his forgets that hers was the newest by
+/// anyone else. His preview stays as it was.
 ///
 /// Mutations: drop either `other_id` UPDATE from `forget_activity_previews` →
 /// RED; have one clear the whole row → RED.
