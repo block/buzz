@@ -89,6 +89,10 @@ fn saved_stage(
         stage: step.name.to_owned(),
         community: step.community,
         inputs: inventory.inputs(&request.target, step.community)?,
+        // Saved when account deletion becomes current, so stepwise runs show it
+        // before the operator verifies cleanup, and it outlives the stage.
+        warning: (step.name == "delete_account")
+            .then(buzz_db::user_deletion::table_registry::coverage_gaps),
     })
 }
 

@@ -22,7 +22,9 @@ use buzz_search::SearchService;
 use buzz_relay::config::{Config, MAX_DRAIN_JITTER_MS};
 use buzz_relay::lifecycle::{BootTracker, LifecycleReason, StartupPhase};
 use buzz_relay::metrics as relay_metrics;
+use buzz_relay::process_env;
 use buzz_relay::router::{build_health_router, build_router};
+use buzz_relay::settings;
 use buzz_relay::startup_steps::{StartupStep, StepTimer};
 use buzz_relay::state::AppState;
 use buzz_relay::storage_sweep;
@@ -30,21 +32,15 @@ use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
 
-fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
-}
-
 /// Publish the search outbox's depth and index lag every
 /// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
 /// point in the first interval so a fleet restart does not sample in step.
 /// Only while `leading`: the relay holding the indexer lease samples for
-/// the fleet.
-async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+/// the fleet, over the indexer's pool, so other relays never connect to it.
+async fn sample_search_outbox(
+    outbox: buzz_db::search_outbox::SearchOutboxStore,
+    leading: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
     tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
     let mut ticks = tokio::time::interval(interval);
@@ -54,7 +50,7 @@ async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic:
         if !leading.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        if let Err(error) = buzz_search::outbox_metrics::record(&db).await {
+        if let Err(error) = buzz_search::outbox_metrics::record(&outbox).await {
             warn!(error_kind = %error.kind(), "search outbox sample failed");
         }
     }
@@ -244,18 +240,27 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .with_filter(tracing_subscriber::filter::LevelFilter::OFF)
     });
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read before logging starts, so before the settings snapshot"
+    )]
+    let rust_log = std::env::var("RUST_LOG").ok();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read before logging starts, so before the settings snapshot"
+    )]
+    let otel_filter = std::env::var("BUZZ_OTEL_FILTER").ok();
     tracing_subscriber::registry()
         .with(
             fmt::layer()
                 .json()
                 .event_format(trace_context_lookup.json_formatter(otel_enabled))
-                .with_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())),
+                .with_filter(log_filter(rust_log.as_deref())),
         )
-        .with(otel_layer.map(|layer| {
-            layer.with_filter(telemetry::otel_filter(
-                std::env::var("BUZZ_OTEL_FILTER").ok().as_deref(),
-            ))
-        }))
+        .with(
+            otel_layer
+                .map(|layer| layer.with_filter(telemetry::otel_filter(otel_filter.as_deref()))),
+        )
         .with(trace_context_lookup_layer)
         .init();
 
@@ -276,8 +281,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     info!("Starting buzz-relay");
 
-    let (next_boot, config) = boot
-        .run_required(StartupPhase::ConfigLoad, Config::from_env, |_error| {
+    let (next_boot, (env, config)) = boot
+        .run_required(StartupPhase::ConfigLoad, load_config, |_error| {
             LifecycleReason::ConfigInvalid
         })
         .map_err(|error| {
@@ -313,10 +318,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         "NIP-FI config loaded"
     );
 
-    let usage_interval_secs = usage_metrics_interval_secs();
+    let usage_interval_secs = process_setting(&env, &settings::USAGE_METRICS_INTERVAL_SECS);
     let metrics_refresh_interval_secs =
         usage_interval_secs.max(config.partition_audit_interval.as_secs());
-    let usage_idle_timeout_secs = usage_metrics_idle_timeout_secs(metrics_refresh_interval_secs);
+    let usage_idle_timeout_secs = process_env::usage_metrics_idle_timeout_secs(
+        env.var(settings::USAGE_METRICS_IDLE_TIMEOUT_SECS.name)
+            .ok()
+            .as_deref(),
+        metrics_refresh_interval_secs,
+    );
     let dependency_sample_completion_republish_interval =
         buzz_relay::readiness::dependency_sample_completion_republish_interval(
             usage_idle_timeout_secs,
@@ -343,11 +353,19 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     );
 
     // Before the database: a provider misconfiguration fails startup at once.
-    let feature_flags = Arc::new(buzz_relay::feature_flags::FeatureFlags::from_env().await?);
+    let feature_flags = Arc::new(
+        buzz_relay::settings::provider::FeatureFlags::from_snapshot(Arc::clone(&env)).await?,
+    );
 
     let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
+        require_relay_membership: config.require_relay_membership,
+        pubkey_allowlist_enabled: config.pubkey_allowlist_enabled,
+        nip_fi_accept_shadow_disconnects: config.nip_fi.mode.enforces()
+            && config.nip_fi.accept_shadow_disconnects,
+        nip_fi_community_policy: config.nip_fi.community_policy(),
+        max_communities_per_owner: process_setting(&env, &settings::MAX_COMMUNITIES_PER_OWNER),
         database_url: config.database_url.clone(),
         read_database_url: config.read_database_url.clone(),
         replica_read_max_age_ms: config.replica_read_max_age_ms,
@@ -366,7 +384,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .unwrap_or(db_defaults.max_lifetime_jitter_secs),
         ..db_defaults
     }
-    .with_session_timeouts_from_env();
+    .with_session_timeouts(|name| env.var(name).ok());
     let step = StepTimer::start(StartupStep::DbConnect);
     let db = Db::new(&db_config).await.map_err(|e| {
         error!("Failed to connect to Postgres: {e}");
@@ -387,8 +405,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate =
-        buzz_auto_migrate_enabled(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = process_setting(&env, &settings::AUTO_MIGRATE);
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -659,7 +676,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .await
     });
 
-    let auth = AuthService::new(config.auth.clone());
+    let auth = AuthService::new();
 
     // Postgres FTS: the searchable row IS the persisted event row (its
     // `tsvector` column is populated by the `insert_event` write), so there is
@@ -682,6 +699,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!("search outbox: {e}"))?;
             info!(url = %opensearch.url, "search outbox enabled");
+            // Exiting here halts a rolling update on its first new pod while
+            // the old pods keep serving the active index.
+            buzz_search::target::check_active_mapping_at_startup(&db.search_index_store())
+                .await
+                .map_err(|e| {
+                    error!("Search index startup check failed: {e}");
+                    anyhow::anyhow!("search index startup check: {e}")
+                })?;
             Some(index)
         }
         None => None,
@@ -690,7 +715,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Some(index) => SearchService::with_opensearch_switch(
             search_store,
             index.clone(),
-            feature_flags.shared_evaluator(),
+            search_backend_getter(&feature_flags),
         )
         // The registry is read from the primary: deleting a replaced index
         // waits out the search cache, not a replica's lag.
@@ -702,10 +727,24 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         opensearch = search_index.is_some(),
         "Search service ready"
     );
-    let search_indexer = search_index.map(|index| {
-        buzz_search::indexer::Indexer::new(db.clone(), index)
-            .with_workers(config.search_indexer_workers)
-    });
+    // The indexer's claim transactions stay open across each bulk request,
+    // so they get a writer pool of their own; it connects only on the relay
+    // that holds the indexer lease. It is sized from the startup worker
+    // count, which the indexer's flags can lower but never raise.
+    let search_indexer = match search_index {
+        Some(index) => {
+            let pool =
+                buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
+                    .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
+                .with_pool(&pool)
+                .with_batch_size(config.search_indexer_batch_size)
+                .with_flags(search_indexer_flags_getter(&feature_flags));
+            Some((indexer, pool))
+        }
+        None => None,
+    };
+    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool)| pool.clone());
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
@@ -735,6 +774,36 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
+        let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                buzz_relay::conformance::SyntheticFault::parse(&raw)
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            ),
+            _ => None,
+        };
+        let (enabled_communities, grant_rows) = app_state
+            .db
+            .nip_fi_virtual_state_counts()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("NIP-FI conformance breakpoint startup check failed: {e}")
+            })?;
+        if enabled_communities > 0 || grant_rows > 0 {
+            return Err(anyhow::anyhow!(
+                "NIP-FI conformance breakpoint requires a closed empty-allowlist start: found {enabled_communities} enabled community(ies) and {grant_rows} virtual grant row(s); missing prior history would misreport legitimate grants as model violations"
+            ));
+        }
+        app_state.fi_tracer = Arc::new(buzz_relay::conformance::BreakpointFiTracer::halting(
+            synthetic_fault,
+        ));
+        tracing::warn!(
+            exit_code = buzz_relay::conformance::NIP_FI_BREAKPOINT_EXIT_CODE,
+            synthetic_fault = ?synthetic_fault,
+            "NIP-FI conformance breakpoint armed: model invariant violations will halt the relay"
+        );
+    }
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -755,7 +824,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             if let Some(deny_map) = app_state.nip_fi_deny_map.as_deref() {
                 deny_map.begin_restore();
             }
-        } else if nip_fi.mode.evaluates() {
+        } else if nip_fi.mode.evaluates() && !nip_fi.is_virtual_only() {
             return Err(anyhow::anyhow!(
                 "NIP-FI: failed to construct JWKS key source \
                  (empty or duplicate issuer config)"
@@ -798,6 +867,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         } else {
             0.0
         },
+    );
+    // Data backfill definitions (docs/data-backfills.md), shared by the
+    // worker and the operator API. A duplicate stable ID fails startup.
+    app_state.backfills = Arc::new(
+        buzz_relay::backfill::registrations(process_setting(&env, &settings::EXAMPLE_BACKFILL))
+            .and_then(|registrations| {
+                buzz_relay::backfill::Catalog::new(
+                    registrations,
+                    process_setting(&env, &settings::AUTOMATIC_BACKFILLS),
+                )
+            })
+            .map_err(|e| {
+                error!("Backfill startup failed: {e:#}");
+                anyhow::anyhow!("Backfill startup failed: {e:#}")
+            })?,
     );
     let state = Arc::new(app_state);
     // Concurrency caps follow their flags from the first request: apply them
@@ -928,18 +1012,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // the manifest-pointer protocol. This is a deployment gate, not a proof.
     // It runs before the mesh boots so a pod that fails it never publishes a
     // mesh ready record for peers to dial.
-    if std::env::var("BUZZ_GIT_CONFORMANCE_PROBE")
-        .map(|v| v != "false")
-        .unwrap_or(true)
-    {
-        let race_width = std::env::var("BUZZ_GIT_PROBE_WRITERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32);
-        let race_rounds = std::env::var("BUZZ_GIT_PROBE_ROUNDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+    if process_setting(&env, &settings::GIT_CONFORMANCE_PROBE) {
+        let race_width = process_setting(&env, &settings::GIT_PROBE_WRITERS);
+        let race_rounds = process_setting(&env, &settings::GIT_PROBE_ROUNDS);
         let cfg = buzz_relay::api::git::store::ProbeConfig {
             race_width,
             race_rounds,
@@ -972,6 +1047,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let step = StepTimer::start(StartupStep::MeshBoot);
     if let Some(handle) = buzz_relay::mesh_boot::boot_mesh(
         &state.config,
+        &env,
         state.redis_pool.clone(),
         state.db.clone(),
         &state.relay_keypair,
@@ -1024,9 +1100,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
     // race on one channel are fenced by its replacement locks.
-    let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
-        std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
-    );
+    let discovery_lookback_hours =
+        process_setting(&env, &settings::DISCOVERY_REPAIR_LOOKBACK_HOURS);
     info!(
         lookback_hours = discovery_lookback_hours,
         enabled = discovery_lookback_hours > 0,
@@ -1051,7 +1126,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // deployment's community that lacks any of them (e.g. seeded via direct
     // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
     // production relays use the lookback sweep above.
-    if std::env::var("BUZZ_RECONCILE_CHANNELS").is_ok() {
+    if process_setting(&env, &settings::RECONCILE_CHANNELS) {
         let reconcile_state = Arc::clone(&state);
         tokio::spawn(async move {
             // Resolve the deployment's community from the configured relay URL
@@ -1111,10 +1186,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // together with the workflow engine in a future multi-pod coordination pass.
     {
         let reaper_state = Arc::clone(&state);
-        let reaper_interval_secs: u64 = std::env::var("BUZZ_REAPER_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60);
+        let reaper_interval_secs = process_setting(&env, &settings::REAPER_INTERVAL_SECS);
         tokio::spawn(async move {
             info!(
                 interval_secs = reaper_interval_secs,
@@ -1230,23 +1302,47 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("storage-usage delivery worker started");
     }
 
-    if let Some(indexer) = search_indexer {
+    if let Some((indexer, pool)) = search_indexer {
         let leading = indexer.leading();
         tokio::spawn(indexer.run());
         info!("search indexer started");
-        tokio::spawn(sample_search_outbox(state.db.clone(), leading));
+        tokio::spawn(sample_search_outbox(pool.search_outbox_store(), leading));
     }
 
-    // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
-    // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
-    // run the worker concurrently without double-delivery.
-    {
-        let outbox_state = Arc::clone(&state);
+    // Outbox workers share one stop signal and one drain deadline: shutdown
+    // cancels `outbox_shutdown` however `serve` ends, then joins every handle
+    // in `outbox_workers` by one deadline. A worker added later pushes its
+    // handle here and is stopped and joined with the rest.
+    let outbox_shutdown = CancellationToken::new();
+    let mut outbox_workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+
+    // Admin delivery worker: drives the generic outbox items that finalizing an
+    // enforcement queues (tombstones and notices). Items are leased in the
+    // database, so any number of pods may run it. Delivery is at least once:
+    // a delivery stores each event once (the same id on every retry), but a
+    // worker that stores and publishes and then loses its finish write is
+    // retried, and the retry publishes again, so live fan-out and DM dispatch
+    // are retryable and clients dedupe by event id. On shutdown the items it
+    // has not started are released without spending an attempt.
+    outbox_workers.push((
+        "admin outbox worker",
         tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
-        info!("Admin outbox delivery worker started");
-    }
+            buzz_relay::handlers::admin_outbox_worker::worker(&state).run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Admin outbox delivery worker started");
+
+    // Relays that predate the generic outbox queued deliveries in
+    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
+    // what is left there until a later release drops the table.
+    outbox_workers.push((
+        "legacy admin outbox drain",
+        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
@@ -1261,128 +1357,56 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Admin action recovery worker started");
     }
 
-    // NIP-ER reminder scheduler — polls for due reminders and publishes them
-    // to Redis pub/sub for cross-pod fan-out. Each pod's existing
-    // subscribe_local consumer picks them up and applies the author-only gate.
-    // Mirrors the channel reaper pattern. Cross-pod dedup via `delivered_at`
-    // column: only the pod that wins the atomic claim publishes.
+    // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
+    // and the worker is the only code that claims and publishes a reminder. The
+    // scan below queues an item for the pending reminders stored before relays
+    // queued them, which it finds with a cursor so rows that stay undelivered
+    // cannot fill every batch. It stays until those are backfilled.
+    let scheduler_interval_secs =
+        process_setting(&env, &settings::REMINDER_SCHEDULER_INTERVAL_SECS);
+    let scheduler_batch_limit = process_setting(&env, &settings::REMINDER_SCHEDULER_BATCH_LIMIT);
+    outbox_workers.push((
+        "reminder worker",
+        tokio::spawn(buzz_relay::handlers::reminder_delivery::run_worker(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+            scheduler_batch_limit,
+            scheduler_interval_secs,
+        )),
+    ));
     {
         let scheduler_state = Arc::clone(&state);
-        let scheduler_interval_secs: u64 = std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
-        let scheduler_batch_limit: i64 = std::env::var("SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
-        tokio::spawn(async move {
-            info!(
-                interval_secs = scheduler_interval_secs,
-                batch_limit = scheduler_batch_limit,
-                "NIP-ER reminder scheduler started"
-            );
-            // The scheduler is a background sweep with no inbound connection,
-            // so it cannot use a request Host header as tenant provenance. Each
-            // DueReminder row carries `(community_id, host)` from the DB row's
-            // community join (mirroring the ephemeral-channel reaper); publish
-            // each reminder to that row's community-global topic.
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(scheduler_interval_secs)).await;
-
-                let now_secs = chrono::Utc::now().timestamp();
-                let due = match scheduler_state
-                    .db
-                    .query_due_reminders(Scope::Fleet, now_secs, scheduler_batch_limit)
+        let scheduler_shutdown = outbox_shutdown.clone();
+        outbox_workers.push((
+            "reminder scan",
+            tokio::spawn(async move {
+                info!(
+                    interval_secs = scheduler_interval_secs,
+                    batch_limit = scheduler_batch_limit,
+                    "NIP-ER reminder scan started"
+                );
+                let mut cursor = None;
+                loop {
+                    tokio::select! {
+                        () = scheduler_shutdown.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(
+                            scheduler_interval_secs,
+                        )) => {}
+                    }
+                    match buzz_relay::handlers::reminder_delivery::scan_pass(
+                        &scheduler_state,
+                        chrono::Utc::now().timestamp(),
+                        scheduler_batch_limit,
+                        cursor.as_ref(),
+                    )
                     .await
-                {
-                    Ok(reminders) => reminders,
-                    Err(e) => {
-                        error!("Reminder scheduler tick failed: {e}");
-                        continue;
-                    }
-                };
-
-                if due.is_empty() {
-                    continue;
-                }
-
-                info!(count = due.len(), "Reminder scheduler: due reminders found");
-
-                for reminder in due {
-                    // Claim before side effect (§5c: claim-before-publish). A
-                    // unique per-attempt stamp lets a failed publish roll back
-                    // exactly this pod's claim via compare-and-clear, without a
-                    // racing pod's later claim being clobbered. `delivered_at`
-                    // is only ever read as a NULL/non-NULL sentinel (the
-                    // due-reminder query guard and the partial index), never as
-                    // a wall-clock value, so an opaque stamp is safe to store.
-                    let reminder_tenant = buzz_core::tenant::TenantContext::resolved(
-                        reminder.community_id,
-                        reminder.host.clone(),
-                    );
-                    let delivery_stamp = chrono::Utc::now()
-                        .timestamp_nanos_opt()
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
-                        ^ rand::random::<i64>();
-
-                    match scheduler_state
-                        .db
-                        .claim_due_reminder_with_stamp(
-                            Scope::channel_or_home(reminder.community_id, reminder.channel_id),
-                            &reminder.id,
-                            reminder.created_at,
-                            delivery_stamp,
-                        )
-                        .await
                     {
-                        Ok(true) => {}         // We won the claim — proceed to publish.
-                        Ok(false) => continue, // Another pod claimed it; no side effect here.
-                        Err(e) => {
-                            warn!(
-                                event_id = hex::encode(&reminder.id),
-                                "Reminder scheduler: claim failed, skipping publish: {e}"
-                            );
-                            continue;
-                        }
-                    }
-
-                    // Publish the single side effect. On failure, release our
-                    // claim so the next tick (this pod or another) can retry —
-                    // the stamp guard ensures we only clear our own claim.
-                    if let Err(e) = scheduler_state
-                        .pubsub
-                        .publish_event(
-                            &reminder_tenant,
-                            buzz_pubsub::EventTopic::Global,
-                            &reminder_to_event(&reminder),
-                        )
-                        .await
-                    {
-                        error!(
-                            event_id = hex::encode(&reminder.id),
-                            "Reminder scheduler: Redis publish failed after claim, releasing: {e}"
-                        );
-                        if let Err(release_err) = scheduler_state
-                            .db
-                            .release_due_reminder(
-                                Scope::channel_or_home(reminder.community_id, reminder.channel_id),
-                                &reminder.id,
-                                reminder.created_at,
-                                delivery_stamp,
-                            )
-                            .await
-                        {
-                            warn!(
-                                event_id = hex::encode(&reminder.id),
-                                "Reminder scheduler: release after failed publish errored \
-                                 (reminder stays claimed, will not retry): {release_err}"
-                            );
-                        }
+                        Ok(next) => cursor = next,
+                        Err(e) => error!("Reminder scan pass failed: {e}"),
                     }
                 }
-            }
-        });
+            }),
+        ));
     }
 
     // NIP-SL: release due schedules and publish cancellation statuses only when
@@ -1414,6 +1438,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
             None
         };
+
+    // The per-user mentions index: applies the outbox items event writers
+    // queue. Off until `BUZZ_USER_MENTIONS_INDEX` is set, because this worker
+    // is the only writer of the table. When on, every pod runs it; a claim
+    // leases an item to one worker. The worker task activates the index first
+    // (a durable marker that makes every process queue items) and stays idle
+    // until that commits; serving never waits for it.
+    if state.config.user_mentions_index {
+        outbox_workers.push((
+            "user mentions worker",
+            buzz_relay::user_mentions_index::spawn(&state.db, outbox_shutdown.clone()).await,
+        ));
+    } else {
+        info!("User mentions index worker not started (BUZZ_USER_MENTIONS_INDEX is off)");
+    }
 
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
@@ -1463,11 +1502,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // so missed archive commands still converge without a global DB scan.
     {
         let lifecycle_state = Arc::clone(&state);
-        let interval_secs = std::env::var("BUZZ_COMMUNITY_REVALIDATE_INTERVAL_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(30)
-            .clamp(1, 300);
+        let interval_secs = process_setting(&env, &settings::COMMUNITY_REVALIDATE_INTERVAL_SECS);
         let cancel = lifecycle_state.community_revalidator_cancel.clone();
         tokio::spawn(run_community_revalidator(
             lifecycle_state,
@@ -1516,12 +1551,41 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         ));
     }
 
+    // Backstop for a missed virtual revocation: rescan sockets against the
+    // shared grant table. Trust itself is read per request, never from here.
+    tokio::spawn(buzz_relay::nip_fi_virtual_trust::run_virtual_trust_poller(
+        Arc::clone(&state),
+        jwks_refresh_cancel.child_token(),
+    ));
+
     if state.config.nip_fi.mode.evaluates() {
         tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
             state.db.clone(),
+            buzz_db::scheduled_send::deferred_disconnect_modes(
+                state.config.nip_fi.mode.enforces()
+                    && state.config.nip_fi.accept_shadow_disconnects,
+            ),
             jwks_refresh_cancel.child_token(),
         ));
     }
+
+    // Data backfills (docs/data-backfills.md). Registration and, in automatic
+    // mode, the readiness gate are settled before the health listener binds,
+    // so a required backfill never has a ready interval.
+    let backfill_cancel = CancellationToken::new();
+    let backfill_worker = {
+        let backfills = buzz_relay::backfill::Backfills::prepare(
+            &state.db,
+            Arc::clone(&state.backfills),
+            Arc::clone(&state.backfills_incomplete),
+        )
+        .await
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?;
+        tokio::spawn(backfills.run(backfill_cancel.child_token()))
+    };
 
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));
@@ -1530,11 +1594,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // the shared Redis command connection.
     {
         let pool_state = Arc::clone(&state);
-        let interval_secs = std::env::var("BUZZ_POOL_METRICS_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .max(1); // tokio::time::interval panics on Duration::ZERO
+        let interval_secs = process_setting(&env, &settings::POOL_METRICS_INTERVAL_SECS);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             loop {
@@ -1549,6 +1609,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
                     search_primary: search_metrics_store.primary_pool_stats(),
+                    search_indexer: search_indexer_metrics_pool
+                        .as_ref()
+                        .map(buzz_db::SearchIndexerPool::pool_stats),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -1611,6 +1674,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         let usage_state = Arc::clone(&state);
         let interval_secs = usage_interval_secs;
         let mut leader = None;
+        // Resolved once, so a bad value warns once rather than every tick.
+        let storage_metrics = process_setting(&env, &settings::STORAGE_METRICS);
         tokio::spawn(async move {
             // Jitter the first tick by a random fraction of the interval so
             // that a rolling deploy with N pods doesn't hammer the DB
@@ -1627,7 +1692,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if let Err(e) = run_usage_metrics_tick(&usage_state, &mut leader).await {
+                if let Err(e) =
+                    run_usage_metrics_tick(&usage_state, &mut leader, storage_metrics).await
+                {
                     error!(error = %e, "Usage metrics tick failed — skipping");
                 }
                 metrics::gauge!("buzz_usage_poller_is_leader").set(if leader.is_some() {
@@ -1639,14 +1706,19 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    // Whatever ends `serve`, an error included, the workers stop and drain
+    // below; its result is returned last.
+    let served = serve(
         router,
         health_router,
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
+        backfill_cancel.clone(),
     )
-    .await?;
+    .await;
+    outbox_shutdown.cancel();
+    let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
     state.push_cancel.cancel();
     state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
@@ -1658,6 +1730,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         }
     }
+    // Each worker releases the items it has not started and finishes the rest
+    // before their leases end. Join them all by the one deadline; a worker
+    // still running at it is aborted, and its leases expire on their own.
+    join_workers(outbox_workers, outbox_drain_deadline).await;
     if let Some(handle) = scheduled_release_worker {
         match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
             Ok(Ok(())) => {}
@@ -1676,6 +1752,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
+    // The shutdown handler cancelled the backfill worker when draining
+    // began (this covers any other exit path); wait for it to give its
+    // claim back so another relay takes over at once.
+    backfill_cancel.cancel();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "backfill worker ended abnormally"),
+        Err(_) => tracing::warn!("backfill worker did not stop within 5s"),
+    }
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
 
@@ -1696,7 +1781,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    served
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).
@@ -2300,6 +2385,7 @@ async fn serve(
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    shutdown_backfills: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2348,6 +2434,9 @@ async fn serve(
     let shutdown_handle = tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
+        // Stop claiming and running backfill batches while the pod drains.
+        // An in-flight batch rolls back.
+        shutdown_backfills.cancel();
         info!("Shutdown signal received — readiness now returns 503");
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -2491,42 +2580,40 @@ async fn shutdown_signal() {
         tokio::signal::ctrl_c().await.ok();
     }
 }
-/// Reconstruct a `nostr::Event` from a [`DueReminder`] row for Redis pub/sub.
-fn reminder_to_event(reminder: &buzz_db::event::DueReminder) -> nostr::Event {
-    let event_json = serde_json::json!({
-        "id": hex::encode(&reminder.id),
-        "pubkey": hex::encode(&reminder.pubkey),
-        "created_at": reminder.created_at.timestamp(),
-        "kind": reminder.kind as u16,
-        "tags": reminder.tags,
-        "content": reminder.content,
-        "sig": hex::encode(&reminder.sig),
-    });
 
-    serde_json::from_value(event_json).expect("valid event JSON from DB row")
+/// How long shutdown waits for the outbox workers to stop.
+const OUTBOX_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Join `workers` by `deadline`. A worker that has not stopped by then is
+/// aborted rather than detached, so it cannot keep claiming work.
+async fn join_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    deadline: tokio::time::Instant,
+) {
+    for (name, mut handle) in workers {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, worker = name, "worker failed during shutdown")
+            }
+            Err(_) => {
+                handle.abort();
+                tracing::warn!(
+                    worker = name,
+                    "worker still running at the shutdown deadline, aborted"
+                );
+            }
+        }
+    }
 }
 
-/// Return the usage poll interval, with a floor that prevents a busy loop.
-fn usage_metrics_interval_secs() -> u64 {
-    std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(300)
-        .max(5)
-}
-
-/// Return a gauge lifetime that always outlives several usage-poller ticks.
-fn usage_metrics_idle_timeout_secs(interval_secs: u64) -> u64 {
-    let configured = std::env::var("BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok());
-    idle_timeout_secs(configured, interval_secs)
-}
-
-fn idle_timeout_secs(configured: Option<u64>, interval_secs: u64) -> u64 {
-    configured
-        .unwrap_or(900)
-        .max(interval_secs.saturating_mul(3))
+/// A process setting's value: its `process_env` parser never fails.
+fn process_setting<T: Clone>(
+    env: &buzz_relay::settings::registry::EnvSnapshot,
+    setting: &buzz_relay::settings::registry::Startup<T>,
+) -> T {
+    env.get(setting)
+        .unwrap_or_else(|error| unreachable!("process settings always parse: {error}"))
 }
 
 /// Refresh the exporter recency for legacy event-driven gauges without changing
@@ -2572,6 +2659,7 @@ fn emit_in_memory_usage_metrics(state: &AppState) {
 async fn run_usage_metrics_tick(
     state: &AppState,
     leader: &mut Option<buzz_db::SessionLeader>,
+    storage_metrics: storage_sweep::StorageMetricsMode,
 ) -> anyhow::Result<()> {
     emit_in_memory_usage_metrics(state);
 
@@ -2620,17 +2708,14 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired pin command records");
             }
         }
-        run_storage_sweep_tick(state).await;
+        run_storage_sweep_tick(state, storage_metrics).await;
     }
 
     Ok(())
 }
 
 /// Read worker storage snapshots only on the existing leader metrics tick.
-async fn run_storage_sweep_tick(state: &AppState) {
-    static MODE: std::sync::OnceLock<storage_sweep::StorageMetricsMode> =
-        std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(storage_sweep::StorageMetricsMode::from_env);
+async fn run_storage_sweep_tick(state: &AppState, mode: storage_sweep::StorageMetricsMode) {
     if let Err(error) =
         storage_sweep::run_storage_metrics_tick(&state.db, &state.storage_sweep, mode).await
     {
@@ -2646,17 +2731,102 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
-        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
-        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        counted_partition_audit, join_workers, jwks_next_retry_after_failed_refresh,
+        nip_fi_jwks_refresh_loop, refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
     };
+
+    struct Uninitialized;
+
+    impl buzz_relay::settings::flags::FlagEvaluator for Uninitialized {
+        fn bool_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: bool,
+        ) -> Option<bool> {
+            None
+        }
+        fn int_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: i64,
+        ) -> Option<i64> {
+            None
+        }
+        fn str_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: &str,
+        ) -> Option<String> {
+            None
+        }
+        fn initialized(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn indexer_flags_getter_waits_for_the_provider() {
+        let flags = |evaluator: Arc<dyn buzz_relay::settings::flags::FlagEvaluator>| {
+            Arc::new(
+                buzz_relay::settings::provider::FeatureFlags::from_evaluator("test", evaluator),
+            )
+        };
+        assert!(super::search_indexer_flags_getter(&flags(Arc::new(Uninitialized)))().is_none());
+        let served = super::search_indexer_flags_getter(&flags(Arc::new(
+            buzz_relay::settings::flags::StaticEvaluator,
+        )))()
+        .expect("the static provider is always initialized");
+        assert!(served.indexing);
+        assert!(served.backfill);
+        assert_eq!(served.workers, 0);
+    }
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
+
+    /// Workers that watch one shared token stop when it is cancelled and are
+    /// joined within the deadline. A worker that ignores it is aborted at the
+    /// deadline rather than detached, and joining the others is not held up
+    /// past that one deadline.
+    #[tokio::test(start_paused = true)]
+    async fn join_workers_stops_the_stragglers_at_one_shared_deadline() {
+        let shutdown = CancellationToken::new();
+        let mut workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+        for name in ["first", "second"] {
+            let stop = shutdown.clone();
+            workers.push((name, tokio::spawn(async move { stop.cancelled().await })));
+        }
+        // Holds a sender that is dropped only when the task is dropped.
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        workers.push((
+            "stuck",
+            tokio::spawn(async move {
+                let _alive = alive;
+                std::future::pending::<()>().await;
+            }),
+        ));
+
+        shutdown.cancel();
+        let start = tokio::time::Instant::now();
+        join_workers(workers, start + Duration::from_secs(10)).await;
+
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the stuck worker is waited for until the deadline, once"
+        );
+        assert!(
+            gone.await.is_err(),
+            "a worker still running at the deadline is aborted, not detached"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {
@@ -2935,18 +3105,19 @@ mod tests {
     }
 
     #[test]
-    fn buzz_auto_migrate_is_opt_in() {
-        assert!(!buzz_auto_migrate_enabled(None));
-        assert!(!buzz_auto_migrate_enabled(Some("")));
-        assert!(!buzz_auto_migrate_enabled(Some("false")));
-        assert!(!buzz_auto_migrate_enabled(Some("0")));
-        assert!(!buzz_auto_migrate_enabled(Some("no")));
+    fn opt_in_flags_default_off() {
+        use buzz_relay::process_env::opt_in as opt_in_flag;
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("")));
+        assert!(!opt_in_flag(Some("false")));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(!opt_in_flag(Some("no")));
 
-        assert!(buzz_auto_migrate_enabled(Some("true")));
-        assert!(buzz_auto_migrate_enabled(Some("TRUE")));
-        assert!(buzz_auto_migrate_enabled(Some(" 1 ")));
-        assert!(buzz_auto_migrate_enabled(Some("yes")));
-        assert!(buzz_auto_migrate_enabled(Some("on")));
+        assert!(opt_in_flag(Some("true")));
+        assert!(opt_in_flag(Some("TRUE")));
+        assert!(opt_in_flag(Some(" 1 ")));
+        assert!(opt_in_flag(Some("yes")));
+        assert!(opt_in_flag(Some("on")));
     }
 
     #[test]
@@ -3020,9 +3191,10 @@ mod tests {
 
     #[test]
     fn test_idle_timeout_is_at_least_three_metric_refresh_intervals() {
-        assert_eq!(idle_timeout_secs(None, 300), 900);
-        assert_eq!(idle_timeout_secs(Some(10), 1_000), 3_000);
-        assert_eq!(idle_timeout_secs(None, 86_400), 259_200);
+        use buzz_relay::process_env::usage_metrics_idle_timeout_secs as idle;
+        assert_eq!(idle(None, 300), 900);
+        assert_eq!(idle(Some("10"), 1_000), 3_000);
+        assert_eq!(idle(None, 86_400), 259_200);
     }
 
     // ── F1: JWKS hard-dead recovery cadence ──────────────────────────────────
@@ -4303,4 +4475,53 @@ mod composition_tests {
             &captured[..captured.len().min(500)]
         );
     }
+}
+
+/// Load the environment once; config and settings both read this snapshot.
+fn load_config() -> Result<
+    (Arc<buzz_relay::settings::registry::EnvSnapshot>, Config),
+    buzz_relay::config::ConfigError,
+> {
+    let env = buzz_relay::config::load_env()?;
+    let config = Config::from_snapshot(&env)?;
+    Ok((env, config))
+}
+
+/// Read the live indexer settings at the start of each indexer pass, or
+/// nothing while the flag provider has not initialized.
+fn search_indexer_flags_getter(
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
+) -> buzz_search::indexer::IndexerFlagsGetter {
+    use settings::{SEARCH_BACKFILL_ENABLED, SEARCH_INDEXER_ENABLED, SEARCH_INDEXER_WORKER_LIMIT};
+    let flags = Arc::clone(feature_flags);
+    Arc::new(move || {
+        let settings = flags.settings();
+        if !settings.provider_initialized() {
+            return None;
+        }
+        let context = buzz_relay::settings::flags::EvaluationContext::for_process();
+        Some(buzz_search::indexer::IndexerFlags {
+            indexing: settings.get(&SEARCH_INDEXER_ENABLED, &context),
+            backfill: settings.get(&SEARCH_BACKFILL_ENABLED, &context),
+            workers: settings.get(&SEARCH_INDEXER_WORKER_LIMIT, &context),
+        })
+    })
+}
+
+/// Read the live search backend mode and shadow sample percent on each query.
+fn search_backend_getter(
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
+) -> buzz_search::BackendGetter {
+    use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
+    let flags = Arc::clone(feature_flags);
+    Arc::new(move || {
+        let context = buzz_relay::settings::flags::EvaluationContext::for_process();
+        let settings = flags.settings();
+        let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
+            BackendMode::Postgres => buzz_search::BackendSetting::Postgres,
+            BackendMode::Shadow => buzz_search::BackendSetting::Shadow,
+            BackendMode::OpenSearch => buzz_search::BackendSetting::OpenSearch,
+        };
+        (mode, settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context))
+    })
 }

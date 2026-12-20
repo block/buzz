@@ -56,7 +56,7 @@ One layer sits above the community: the **hosting operator**. "Repos here can ne
 
 ## The Repo: Building Up
 
-A repo is bound to a channel, and the channel's roles are the repo's permissions. Guests read. Members write. Admins manage: default branch, protections, and which rules the repo adds. A private channel makes a private repo, and everything about it follows: issues, status events, and labels are visible only to the channel's members.
+A repo is bound to a channel, and the channel's roles are the repo's permissions. Guests read. Writers post chat and cannot read or push. Members write. Admins manage: default branch, protections, and which rules the repo adds. A private channel makes a private repo, and everything about it follows: issues, status events, and labels are visible only to the channel's members.
 
 Repo admins add rules on top of the floor. They can require a second reviewer, protect a release branch, or name code owners for a directory. They can't remove the community's review, turn off secret scanning, or loosen the agent cap. Code owners add required review without granting repo access, and a change can't redefine its own required reviewers. When rules overlap, every applicable rule must pass. Nothing gets "overridden by the stricter one"; they all just apply.
 

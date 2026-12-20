@@ -684,7 +684,7 @@ async fn personal_read_writer_requires_application_admission() {
         db.apply_personal_read_intent(Scope::User(communities[0], actor.public_key()), &intent)
             .await
             .expect("active personal read succeeds"),
-        super::personal_read::IntentOutcome::Applied
+        super::personal_read::IntentResult::applied(true)
     );
 }
 
@@ -800,7 +800,8 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
             quiescing,
             &next_owner,
             &owner,
-            &nostr::Keys::generate()
+            &nostr::Keys::generate(),
+            super::relay_members::MAX_COMMUNITIES_PER_OWNER
         )
         .await
         .map(|write| write.outcome)
@@ -823,7 +824,8 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
             fenced,
             &next_owner,
             &owner,
-            &nostr::Keys::generate()
+            &nostr::Keys::generate(),
+            super::relay_members::MAX_COMMUNITIES_PER_OWNER
         )
         .await
         .map(|write| write.outcome)

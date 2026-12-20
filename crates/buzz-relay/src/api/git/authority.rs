@@ -102,12 +102,16 @@ pub(crate) fn grant_role(level: GrantAction) -> MemberRole {
 }
 
 /// Combine direct membership with a grant capped by the recorded owner's role.
-/// Admission (including owner bans) is checked by the caller.
+/// Admission (including owner bans) is checked by the caller. A key the
+/// channel made a writer earns nothing: no grant lifts that restriction.
 pub(crate) fn credit(
     own: Option<&str>,
     owner: Option<Option<&str>>,
     grant: Option<MemberRole>,
 ) -> Option<MemberRole> {
+    if own.is_some_and(|r| r.parse::<MemberRole>() == Ok(MemberRole::Writer)) {
+        return None;
+    }
     let own = own.and_then(git_role);
     let delegated = owner
         .flatten()
@@ -120,10 +124,12 @@ pub(crate) fn credit(
 }
 
 /// The Git role a stored channel role carries. A bot is credited as a member;
-/// an unrecognized role carries nothing.
+/// a writer, which may not read the channel, and an unrecognized role carry
+/// nothing. A writer owner therefore caps its agent's grant to nothing too.
 fn git_role(stored: &str) -> Option<MemberRole> {
     match stored.parse::<MemberRole>() {
         Ok(MemberRole::Bot) => Some(MemberRole::Member),
+        Ok(MemberRole::Writer) => None,
         Ok(role) => Some(role),
         Err(_) => {
             warn!(role = %stored, "git authority: unrecognized channel role (deny)");
@@ -145,7 +151,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_role_credits_bots_as_members_and_denies_unknown_roles() {
+    fn git_role_credits_bots_as_members_and_denies_writers_and_unknown_roles() {
         use MemberRole::*;
         for (stored, want) in [
             ("owner", Some(Owner)),
@@ -153,11 +159,25 @@ mod tests {
             ("member", Some(Member)),
             ("guest", Some(Guest)),
             ("bot", Some(Member)),
+            ("writer", None),
             ("superuser", None),
             ("", None),
         ] {
             assert_eq!(git_role(stored), want, "{stored:?}");
         }
+    }
+
+    #[test]
+    fn a_writer_earns_no_git_role_directly_or_as_an_owner() {
+        use MemberRole::*;
+        assert_eq!(credit(Some("writer"), None, None), None);
+        // A writer owner caps even a manage grant to nothing.
+        assert_eq!(credit(None, Some(Some("writer")), Some(Admin)), None);
+        // A writer earns nothing even with a grant from a reading owner.
+        assert_eq!(
+            credit(Some("writer"), Some(Some("owner")), Some(Admin)),
+            None
+        );
     }
 
     #[test]
@@ -170,6 +190,7 @@ mod tests {
             Some("admin"),
             Some("owner"),
             Some("bot"),
+            Some("writer"),
             Some("unknown"),
         ];
         for own in roles {
@@ -182,11 +203,13 @@ mod tests {
                         .zip(grant)
                         .map(|(r, g)| lesser(r, g));
                     let got = credit(own, owner, grant);
+                    let writer = own == Some("writer");
                     for need in [Guest, Member, Admin, Owner] {
                         assert_eq!(
                             got.is_some_and(|r| r.has_at_least(need)),
-                            direct.is_some_and(|r| r.has_at_least(need))
-                                || delegated.is_some_and(|r| r.has_at_least(need)),
+                            !writer
+                                && (direct.is_some_and(|r| r.has_at_least(need))
+                                    || delegated.is_some_and(|r| r.has_at_least(need))),
                             "own={own:?} owner={owner:?} grant={grant:?} need={need:?}"
                         );
                     }

@@ -84,6 +84,8 @@ pub const KIND_NOSTR_IDENTITY_BINDING: u32 = 24243;
 pub const KIND_OPERATOR_LISTENER_REGISTRATION: u32 = 24245;
 /// NIP-98: HTTP auth event (used in nip98.rs, not stored).
 pub const KIND_HTTP_AUTH: u32 = 27235;
+/// Ephemeral NIP-FI virtual issuer evidence.
+pub const KIND_NIP_FI_ASSERTION: u32 = 27236;
 
 // NEW: Buzz command kinds (Pure Nostr plan)
 /// Agent metadata + owner reference (replaceable, agent-authored).
@@ -141,6 +143,11 @@ pub const KIND_PRIVATE_MANAGED_AGENT: u32 = 30179;
 /// clients resolve names with `#d` filters and search with NIP-50 prefix mode.
 /// See `docs/nips/NIP-CE.md`.
 pub const KIND_EMOJI_ENTRY: u32 = 30180;
+
+/// NIP-OA delegation: an agent's recorded owner grants one of the agent's roles
+/// to a group (parameterized replaceable, owner-signed,
+/// d=`<agent pubkey>:<role>:<group id>`). See `docs/nips/NIP-OA.md`.
+pub const KIND_AGENT_ROLE_GRANT: u32 = 30181;
 
 /// Kinds whose stored events are readable only by their author.
 ///
@@ -206,6 +213,9 @@ pub const RESULT_GATED_KINDS: &[u32] = &[
     KIND_MEMBER_ADDED_NOTIFICATION,
     KIND_MEMBER_REMOVED_NOTIFICATION,
     KIND_SCHEDULE_STATUS,
+    // Relay-signed, so its id is not author-bound, and its `p` tag names the
+    // person whose read state changed.
+    KIND_READ_STATE_CHANGED,
 ];
 
 /// Kinds whose stored events have `#p`-bound read access — readable only by
@@ -245,6 +255,8 @@ pub const P_GATED_KINDS: &[u32] = &[
     // NIP-SL: a schedule status reveals that its author scheduled a message
     // and how it ended. The relay signs it, so it is result-gated as well.
     KIND_SCHEDULE_STATUS,
+    // A read-state signal says when its person reads, so it reaches only them.
+    KIND_READ_STATE_CHANGED,
 ];
 
 /// NIP-AP: Agent Persona (parameterized replaceable, owner-authored).
@@ -484,6 +496,9 @@ pub const RELAY_ADMIN_REMOVE_MEMBER: u32 = 9031;
 pub const RELAY_ADMIN_CHANGE_ROLE: u32 = 9032;
 /// Buzz: Set the workspace profile (icon). Admin/owner-signed command.
 pub const RELAY_ADMIN_SET_WORKSPACE_PROFILE: u32 = 9033;
+/// Buzz: Grant or revoke a community grant (such as maintainer) on an
+/// existing member. Admin/owner-signed command.
+pub const RELAY_ADMIN_SET_GRANT: u32 = 9034;
 // NIP-43 relay membership announcement events (relay-signed)
 /// NIP-43: Relay membership list snapshot (relay-signed, replaceable by convention).
 pub const KIND_NIP43_MEMBERSHIP_LIST: u32 = 13534;
@@ -499,6 +514,10 @@ pub const KIND_NIP43_LEAVE_REQUEST: u32 = 28936;
 pub const KIND_IA_ARCHIVE_REQUEST: u32 = 9035;
 /// NIP-IA: Request that the relay unarchive a target identity.
 pub const KIND_IA_UNARCHIVE_REQUEST: u32 = 9036;
+/// Add a key to the host-bound NIP-FI Nostr allowlist.
+pub const KIND_NIP_FI_ALLOWLIST_ADD: u32 = 9037;
+/// Remove a key from the host-bound NIP-FI Nostr allowlist.
+pub const KIND_NIP_FI_ALLOWLIST_REMOVE: u32 = 9038;
 
 // NIP-IA identity archival announcement events (relay-signed)
 /// NIP-IA: Archived-identity delta (relay-signed).
@@ -574,6 +593,12 @@ pub const KIND_TYPING_INDICATOR: u32 = 20002;
 pub const KIND_AGENT_PRESENCE: u32 = 20003;
 /// Ephemeral: owner-scoped encrypted agent observer telemetry and control frame.
 pub const KIND_AGENT_OBSERVER_FRAME: u32 = 24200;
+/// Ephemeral, relay-signed: a person's read state changed. One `p` tag names
+/// the person; the content is an opaque nonce. Only that person's own
+/// connections receive it (see [`P_GATED_KINDS`]), and clients cannot publish
+/// it (see [`is_relay_only_kind`]). It is result-gated too (see
+/// [`RESULT_GATED_KINDS`]). See `docs/buzz-v1-activity.md`.
+pub const KIND_READ_STATE_CHANGED: u32 = 24260;
 /// Ephemeral: huddle emoji reaction burst. Channel-scoped to the ephemeral
 /// huddle channel with an `h` tag; never stored in the timeline.
 pub const KIND_HUDDLE_REACTION: u32 = 24810;
@@ -790,6 +815,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_MANAGED_AGENT,
     KIND_TEAM_CATALOG,
     KIND_PRIVATE_MANAGED_AGENT,
+    KIND_AGENT_ROLE_GRANT,
     KIND_REPORT,
     KIND_PRODUCT_FEEDBACK,
     KIND_NIP29_PUT_USER,
@@ -811,12 +837,15 @@ pub const ALL_KINDS: &[u32] = &[
     RELAY_ADMIN_REMOVE_MEMBER,
     RELAY_ADMIN_CHANGE_ROLE,
     RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT,
     KIND_NIP43_MEMBERSHIP_LIST,
     KIND_NIP43_MEMBER_ADDED,
     KIND_NIP43_MEMBER_REMOVED,
     KIND_NIP43_LEAVE_REQUEST,
     KIND_IA_ARCHIVE_REQUEST,
     KIND_IA_UNARCHIVE_REQUEST,
+    KIND_NIP_FI_ALLOWLIST_ADD,
+    KIND_NIP_FI_ALLOWLIST_REMOVE,
     KIND_IA_ARCHIVED,
     KIND_IA_UNARCHIVED,
     KIND_IA_ARCHIVED_LIST,
@@ -837,7 +866,9 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_OPERATOR_LISTENER_REGISTRATION,
     KIND_PAIRING,
     KIND_AGENT_OBSERVER_FRAME,
+    KIND_READ_STATE_CHANGED,
     KIND_HTTP_AUTH,
+    KIND_NIP_FI_ASSERTION,
     KIND_STREAM_MESSAGE,
     KIND_STREAM_MESSAGE_V2,
     KIND_STREAM_MESSAGE_EDIT,
@@ -908,6 +939,12 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_GIT_STATUS_CLOSED,
     KIND_GIT_STATUS_DRAFT,
     KIND_PROJECT,
+    // Auth and ephemeral identity binding, push leases and relay-signed
+    // verified profiles: defined above and handled by the relay.
+    KIND_AUTH,
+    KIND_NOSTR_IDENTITY_BINDING,
+    KIND_PUSH_LEASE,
+    KIND_VERIFIED_PROFILE,
 ];
 
 /// Metric label for an event kind: the decimal kind when it is registered in
@@ -948,7 +985,7 @@ pub const fn is_workflow_execution_kind(kind: u32) -> bool {
 }
 
 /// Returns `true` if `kind` is a NIP-43 relay membership admin command (9030–9032)
-/// or the Buzz workspace-profile admin command (9033).
+/// or a Buzz community admin command (9033 workspace profile, 9034 grant).
 pub const fn is_relay_admin_kind(kind: u32) -> bool {
     matches!(
         kind,
@@ -956,6 +993,7 @@ pub const fn is_relay_admin_kind(kind: u32) -> bool {
             | RELAY_ADMIN_REMOVE_MEMBER
             | RELAY_ADMIN_CHANGE_ROLE
             | RELAY_ADMIN_SET_WORKSPACE_PROFILE
+            | RELAY_ADMIN_SET_GRANT
     )
 }
 
@@ -1013,6 +1051,7 @@ pub const fn is_relay_only_kind(kind: u32) -> bool {
             | KIND_MEMBERSHIP_SNAPSHOT
             | KIND_MEMBERSHIP_PUBLIC
             | KIND_SCHEDULE_STATUS
+            | KIND_READ_STATE_CHANGED
     )
 }
 
@@ -1036,6 +1075,7 @@ const _: () = assert!(is_parameterized_replaceable(KIND_MANAGED_AGENT)); // 3017
 const _: () = assert!(is_parameterized_replaceable(KIND_TEAM_CATALOG)); // 30178 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_PRIVATE_MANAGED_AGENT)); // 30179 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_EMOJI_ENTRY)); // 30180 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_AGENT_ROLE_GRANT)); // 30181 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WORKFLOW_DEF)); // 30620 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_EVENT_REMINDER)); // 30300 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_SCHEDULE_INSTRUCTION)); // 30360 ∈ 30000–39999
@@ -1080,6 +1120,33 @@ const _: () = assert!(!is_moderation_command_kind(KIND_REPORT));
 mod tests {
     use super::*;
 
+    /// A kind declared here but left out of `ALL_KINDS` would escape every
+    /// registry check, including user deletion's classification. Read the
+    /// declarations from source so a new constant cannot be missed.
+    #[test]
+    fn every_declared_kind_is_registered() {
+        let source = include_str!("kind.rs");
+        let registry = source
+            .split_once("pub const ALL_KINDS: &[u32] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("ALL_KINDS declaration");
+        let registered: std::collections::HashSet<&str> = registry
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let missing: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const KIND_"))
+            .filter_map(|rest| rest.split_once(": u32 ="))
+            .map(|(name, _)| name)
+            .filter(|name| !registered.contains(format!("KIND_{name}").as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "KIND_ constants {missing:?} are missing from ALL_KINDS"
+        );
+    }
+
     #[test]
     fn no_duplicate_kind_values() {
         let mut seen = std::collections::HashSet::new();
@@ -1098,6 +1165,21 @@ mod tests {
         assert!(!ALL_KINDS.contains(&30999));
         assert_eq!(registered_kind_label(30999), "other");
         assert_eq!(registered_kind_label(-1), "other");
+    }
+
+    #[test]
+    fn read_state_signal_is_ephemeral_relay_only_and_reader_gated() {
+        let kind = KIND_READ_STATE_CHANGED;
+        let gates = [
+            is_ephemeral(kind),
+            is_relay_only_kind(kind),
+            P_GATED_KINDS.contains(&kind),
+            RESULT_GATED_KINDS.contains(&kind),
+        ];
+        assert_eq!(
+            gates, [true; 4],
+            "ephemeral, relay-only, P- and result-gated"
+        );
     }
 
     #[test]

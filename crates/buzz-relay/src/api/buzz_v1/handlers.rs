@@ -168,6 +168,22 @@ enum Shape {
     Mentions,
 }
 
+/// The most a row's read anchor adds to its serialized row: both ids and the
+/// longest `at`.
+const ANCHOR_BYTES: usize = 196;
+
+impl Shape {
+    /// The response limit. A `since` read has room for every changed row's
+    /// read anchor on top of the usual limit, so a delta does not start over
+    /// only because its rows carry anchors.
+    fn limit(self) -> usize {
+        match self {
+            Shape::Since => auth::MAX_RESPONSE_BYTES + activity::MAX_SINCE_ROWS * ANCHOR_BYTES,
+            Shape::Page | Shape::Mentions => auth::MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
 /// The serialized response body, at most `limit` bytes unless a single row
 /// is larger. A page too large is cut and continues from `next`; a `since`
 /// read too large asks the caller to start over.
@@ -223,7 +239,7 @@ pub(super) async fn activity(
             Select::Since(_) => Shape::Since,
             _ => Shape::Page,
         };
-        auth::json_response(body(page, &filter, shape, auth::MAX_RESPONSE_BYTES)?)
+        auth::json_response(body(page, &filter, shape, shape.limit())?, shape.limit())
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -242,12 +258,8 @@ pub(super) async fn mentions(
         let Query(query) = query.map_err(|_| Error::invalid())?;
         let (query, filter) = parse_mentions(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
-        auth::json_response(body(
-            page,
-            filter,
-            Shape::Mentions,
-            auth::MAX_RESPONSE_BYTES,
-        )?)
+        let shape = Shape::Mentions;
+        auth::json_response(body(page, filter, shape, shape.limit())?, shape.limit())
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -355,6 +367,7 @@ pub(super) async fn write(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut outcomes = Vec::with_capacity(batch.intents.len());
     let mut applied = Vec::new();
+    let mut changed = false;
     for item in batch.intents {
         let Ok(intent) = serde_json::from_value::<ReadIntent>(item) else {
             outcomes.push(json!({"status":"invalid"}));
@@ -362,16 +375,23 @@ pub(super) async fn write(
         };
         // A deadline/DB failure after commit is ambiguous, not a false failure.
         // Earlier acknowledged commits survive all later projection/item failures.
-        let outcome = tokio::time::timeout_at(
+        let (outcome, intent_changed) = tokio::time::timeout_at(
             deadline,
             write_intent(&state, &headers, &principal, &intent),
         )
         .await
-        .unwrap_or_else(|_| json!({"status":"unknown","retryable":true}));
+        .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false));
         if outcome["status"] == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
         }
+        changed |= intent_changed;
         outcomes.push(outcome);
+    }
+    // One signal per request that changed read state, to every connection
+    // of this person that asked for it, the writing device's included. An
+    // `applied` intent that changed nothing tells no other device anything.
+    if changed {
+        super::signal::spawn(&state, &principal.tenant, principal.actor);
     }
     let mut body = json!({ "outcomes": outcomes });
     // Committed outcomes stand even when their rows cannot be read in the
@@ -386,19 +406,24 @@ pub(super) async fn write(
 }
 
 // Preserve earlier committed outcomes while distinguishing a definite denial
-// before the transaction from an ambiguous storage/timeout failure.
+// before the transaction from an ambiguous storage/timeout failure. The
+// outcome is the wire value; the flag is whether the intent changed read
+// state, which the wire does not say.
 pub(super) async fn write_intent(
     state: &AppState,
     headers: &HeaderMap,
     principal: &auth::Principal,
     intent: &ReadIntent,
-) -> Value {
+) -> (Value, bool) {
     if let Err(error) = auth::recheck(state, headers, principal).await {
-        return if error.terminal_denial() {
-            json!({"status":"blocked"})
-        } else {
-            json!({"status":"unknown","retryable":true})
-        };
+        return (
+            if error.terminal_denial() {
+                json!({"status":"blocked"})
+            } else {
+                json!({"status":"unknown","retryable":true})
+            },
+            false,
+        );
     }
     match state
         .db
@@ -408,8 +433,8 @@ pub(super) async fn write_intent(
         )
         .await
     {
-        Ok(outcome) => json!(outcome),
-        Err(_) => json!({"status":"unknown","retryable":true}),
+        Ok(result) => (json!(result.outcome), result.changed),
+        Err(_) => (json!({"status":"unknown","retryable":true}), false),
     }
 }
 
@@ -451,6 +476,8 @@ mod tests {
             }),
             unread: true,
             state: "default",
+            follow: None,
+            anchor: None,
             sort_at: 1_700_000_000_000_000 - i as i64,
         }
     }
@@ -511,10 +538,93 @@ mod tests {
     }
 
     #[test]
+    fn a_since_read_that_fit_before_anchors_still_fits_with_them() {
+        let page = |text: &str, anchor: Option<&activity::Anchor>| Page {
+            rows: (0..activity::MAX_SINCE_ROWS)
+                .map(|i| Row {
+                    anchor: anchor.cloned(),
+                    ..row(i, text)
+                })
+                .collect(),
+            totals: Some(Totals::default()),
+            marker: Some(Marker {
+                seq: i64::MAX,
+                micros: i64::MAX,
+            }),
+            ..Page::default()
+        };
+        let filter = filter_tag(&RowKind::LIST);
+        let size = |page: Page| {
+            body(page, &filter, Shape::Since, usize::MAX)
+                .unwrap_or_else(|_| panic!("body"))
+                .len()
+        };
+
+        // Previews as long as fit the response limit without anchors.
+        let slack = auth::MAX_RESPONSE_BYTES - size(page("", None));
+        let preview_bytes = slack / activity::MAX_SINCE_ROWS;
+        let wide = "\u{4e2d}".repeat(preview_bytes / 3);
+        let text = wide + &"x".repeat(preview_bytes % 3);
+        assert!(text.chars().count() <= activity::PREVIEW_CHARS);
+
+        // The anchor a read row carries pushes them over it.
+        let read = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: 1_700_000_000,
+            }),
+            unread_from: None,
+        };
+        assert!(size(page(&text, None)) <= auth::MAX_RESPONSE_BYTES);
+        assert!(size(page(&text, Some(&read))) > auth::MAX_RESPONSE_BYTES);
+
+        // No anchor adds more than `ANCHOR_BYTES` to its row.
+        let largest = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: i64::MIN,
+            }),
+            unread_from: Some("ab".repeat(32)),
+        };
+        let row_bytes = |row: &Row| serde_json::to_vec(row).unwrap().len();
+        let plain = row(0, &text);
+        let anchored = Row {
+            anchor: Some(largest.clone()),
+            ..plain.clone()
+        };
+        assert!(row_bytes(&anchored) <= row_bytes(&plain) + ANCHOR_BYTES);
+
+        // A `since` read returns every row, each with the largest anchor.
+        let since = Shape::Since.limit();
+        let bytes = body(page(&text, Some(&largest)), &filter, Shape::Since, since)
+            .unwrap_or_else(|_| panic!("body"));
+        let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(parsed["reset"], json!(false));
+        assert_eq!(
+            parsed["rows"].as_array().unwrap().len(),
+            activity::MAX_SINCE_ROWS
+        );
+        assert!(auth::json_response(bytes, since).is_ok());
+    }
+
+    #[test]
     fn largest_write_response_fits_the_response_limit() {
         // A control character is the longest a preview character serializes.
         let text = "\u{1}".repeat(activity::PREVIEW_CHARS);
-        let rows: Vec<Row> = (0..MAX_INTENTS).map(|i| row(i, &text)).collect();
+        // Every conversation row can carry both ids of its read anchor.
+        let anchor = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: i64::MIN,
+            }),
+            unread_from: Some("ab".repeat(32)),
+        };
+        let rows: Vec<Row> = (0..MAX_INTENTS)
+            .map(|i| Row {
+                anchor: Some(anchor.clone()),
+                ..row(i, &text)
+            })
+            .collect();
         let outcomes = vec![json!({"status":"unknown","retryable":true}); MAX_INTENTS];
         let body = json!({ "outcomes": outcomes, "rows": rows });
         let bytes = serde_json::to_vec(&body).unwrap().len();

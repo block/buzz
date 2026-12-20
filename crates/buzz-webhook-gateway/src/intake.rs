@@ -4,7 +4,7 @@
 //! provider ──POST──▶ host == delivery host? ──▶ enabled? ──▶ adapter.verify
 //!                                                                        (opened secrets)
 //!                                                                              │
-//!                     202 queued / 200 duplicate ◀── insert_delivery ◀── rate limit
+//!                     202 queued / 200 duplicate ◀── admit_delivery (quota + insert)
 //! ```
 //!
 //! The intake path never calls the relay. A delivery is acknowledged once its
@@ -21,58 +21,16 @@ use axum::{
     http::{header::HOST, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::post,
-    Router,
+    Extension, Router,
 };
-use chrono::{DateTime, Duration, SubsecRound, Utc};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use chrono::{Duration, SubsecRound};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Intake routes, mounted on the public router only.
 pub fn routes() -> Router<AppState> {
     Router::new().route("/v1/webhooks/{integration_id}", post(receive))
-}
-
-/// Fixed one-minute window per integration. Keys are ids of integrations
-/// that passed verification, so the map is bounded by the integration count;
-/// stale windows are pruned once it grows large.
-pub struct RateLimiter {
-    per_minute: u32,
-    windows: Mutex<HashMap<Uuid, (i64, u32)>>,
-}
-
-const RATE_LIMITER_PRUNE_AT: usize = 10_000;
-
-impl RateLimiter {
-    /// Limiter admitting `per_minute` verified deliveries per integration.
-    pub fn new(per_minute: u32) -> Self {
-        Self {
-            per_minute,
-            windows: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Whether one more verified delivery for `integration_id` fits in the
-    /// current minute. Lock poisoning fails open: the limiter protects the
-    /// queue from floods, it is not a security boundary.
-    pub fn admit(&self, integration_id: Uuid, now: DateTime<Utc>) -> bool {
-        let minute = now.timestamp().div_euclid(60);
-        let Ok(mut windows) = self.windows.lock() else {
-            return true;
-        };
-        if windows.len() >= RATE_LIMITER_PRUNE_AT {
-            windows.retain(|_, (window, _)| *window == minute);
-        }
-        let entry = windows.entry(integration_id).or_insert((minute, 0));
-        if entry.0 != minute {
-            *entry = (minute, 0);
-        }
-        if entry.1 >= self.per_minute {
-            return false;
-        }
-        entry.1 += 1;
-        true
-    }
 }
 
 fn request_host(headers: &HeaderMap) -> Option<String> {
@@ -93,8 +51,17 @@ async fn receive(
     State(state): State<AppState>,
     Path(integration_id): Path<Uuid>,
     headers: HeaderMap,
+    Extension(permits): Extension<Arc<Semaphore>>,
     body: Bytes,
 ) -> Response {
+    // Held for the store work below, not the body read that preceded it.
+    let Ok(_permit) = permits.try_acquire() else {
+        return reply(
+            IntakeOutcome::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+        );
+    };
     let now = (state.now)().trunc_subsecs(6);
     let integration = match state.store.integration(integration_id).await {
         Ok(Some(integration)) => integration,
@@ -107,7 +74,9 @@ async fn receive(
             )
         }
     };
-    if request_host(&headers).as_deref() != Some(state.delivery_host(&integration.community_host)) {
+    if request_host(&headers).as_deref()
+        != Some(state.delivery_host(integration.provider, &integration.community_host))
+    {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
     if integration.disabled_at.is_some() {
@@ -178,24 +147,20 @@ async fn receive(
             )
         }
     };
-    if !state.rate_limiter.admit(integration_id, now) {
-        return reply(
-            IntakeOutcome::RateLimited,
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-        );
-    }
     let delivery_id = verified.delivery_id.clone();
     let outcome = state
         .store
-        .insert_delivery(NewDelivery {
-            integration_id,
-            secret_id: verified.secret_id,
-            delivery_id: delivery_id.clone(),
-            event_type: verified.event_type,
-            body: body.to_vec(),
-            received_at: now,
-        })
+        .admit_delivery(
+            NewDelivery {
+                integration_id,
+                secret_id: verified.secret_id,
+                delivery_id: delivery_id.clone(),
+                event_type: verified.event_type,
+                body: body.to_vec(),
+                received_at: now,
+            },
+            state.rate_limit_per_minute,
+        )
         .await;
     match outcome {
         Ok(InsertOutcome::Inserted) => {
@@ -214,6 +179,11 @@ async fn receive(
             )
                 .into_response()
         }
+        Ok(InsertOutcome::RateLimited) => reply(
+            IntakeOutcome::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
         Ok(InsertOutcome::MissingIntegration) => {
             reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found")
         }
@@ -240,6 +210,7 @@ mod tests {
     };
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
+    use chrono::Utc;
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     use std::sync::Arc;
@@ -254,6 +225,15 @@ mod tests {
     }
 
     async fn fixture(provider: Provider, per_minute: u32) -> Fixture {
+        fixture_with_hosts(provider, per_minute, None, Default::default()).await
+    }
+
+    async fn fixture_with_hosts(
+        provider: Provider,
+        per_minute: u32,
+        public_host: Option<Arc<str>>,
+        provider_hosts: std::collections::HashMap<String, String>,
+    ) -> Fixture {
         let store = Arc::new(MemoryStore::default());
         let secrets =
             Arc::new(SecretKeyring::new(vec![SecretKey::new("test", &[9; 32]).unwrap()]).unwrap());
@@ -282,13 +262,16 @@ mod tests {
             user_management: None,
             intake: IntakeLimits {
                 max_body_bytes: 1024,
+                concurrency: 32,
+                timeout: std::time::Duration::from_secs(10),
                 timestamp_tolerance_seconds: 300,
             },
-            rate_limiter: Arc::new(RateLimiter::new(per_minute)),
+            rate_limit_per_minute: per_minute,
             now: Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: crate::config::RelayScheme::Https,
-            public_host: None,
+            public_host,
+            provider_hosts: Arc::new(provider_hosts),
         };
         let public = crate::http::router(state);
         Fixture { public, store, id }
@@ -343,6 +326,39 @@ mod tests {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn provider_host_is_required_only_for_its_provider() {
+        for (provider, accepted, rejected) in [
+            (
+                Provider::Internal,
+                "internal-hooks.example.org",
+                "hooks.example.org",
+            ),
+            (
+                Provider::Github,
+                "hooks.example.org",
+                "internal-hooks.example.org",
+            ),
+        ] {
+            let fx = fixture_with_hosts(
+                provider,
+                100,
+                Some(Arc::from("hooks.example.org")),
+                [("internal".into(), "internal-hooks.example.org".into())].into(),
+            )
+            .await;
+            // No secret is installed: CONFLICT proves the request passed the host check.
+            assert_eq!(
+                deliver(&fx, accepted, b"secret", "d1", b"{}").await.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                deliver(&fx, rejected, b"secret", "d1", b"{}").await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
     }
 
     #[tokio::test]
@@ -429,6 +445,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buildkite_signature_freshness_and_replay_are_enforced_by_router() {
+        let fx = fixture(Provider::Buildkite, 100).await;
+        set_secret(&fx, 2, b"secret", 0).await;
+        let body = br#"{"event":"build.finished","build":{"id":"build-42","state":"failed"},"pipeline":{"id":"pipeline-1","slug":"example"}}"#;
+        let post = |body: &[u8], timestamp: i64, signing_timestamp: i64, secret: &[u8]| {
+            let signed = [signing_timestamp.to_string().as_bytes(), b".", body].concat();
+            let signature = hmac_hex(secret, &signed);
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header(
+                    "x-buildkite-signature",
+                    format!("timestamp={timestamp},signature={signature}"),
+                )
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        let now = Utc::now().timestamp();
+        assert_eq!(
+            post(body, now, now, b"wrong").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(body, now, now - 1, b"secret").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(body, now - 600, now - 600, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(body, now + 600, now + 600, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let other_event = br#"{"event":"build.running","build":{"id":"build-42"},"pipeline":{"id":"pipeline-1"}}"#;
+        assert_eq!(
+            post(other_event, now, now, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(body, now, now, b"secret").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(body, now + 1, now + 1, b"secret")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let delivery_id = {
+            use sha2::Digest;
+            hex::encode(Sha256::digest(body))
+        };
+        let stored = fx.store.delivery(fx.id, &delivery_id).unwrap();
+        assert_eq!(stored.delivery.event_type, "build.finished");
+        assert_eq!(stored.delivery.body, body);
+    }
+
+    #[tokio::test]
     async fn host_binding_disablement_and_signatures_gate_intake() {
         let fx = fixture(Provider::Github, 100).await;
         set_secret(&fx, 2, b"whsec", 0).await;
@@ -499,8 +584,8 @@ mod tests {
         }
         let (status, _) = deliver(&fx, HOST_NAME, b"whsec", "d1", body).await;
         assert_eq!(status, StatusCode::ACCEPTED);
-        let (status, _) = deliver(&fx, HOST_NAME, b"whsec", "d2", body).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, _) = deliver(&fx, HOST_NAME, b"whsec", "d1", body).await;
+        assert_eq!(status, StatusCode::OK);
         let (status, json) = deliver(&fx, HOST_NAME, b"whsec", "d3", body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(json["error"], "rate_limited");
@@ -538,21 +623,6 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json["error"], "temporarily_unavailable");
         assert!(fx.store.delivery(fx.id, "d1").is_none());
-    }
-
-    #[test]
-    fn rate_limiter_windows_roll_over_and_prune() {
-        let limiter = RateLimiter::new(1);
-        let id = Uuid::new_v4();
-        let t0 = DateTime::from_timestamp(1_700_000_040, 0).unwrap();
-        assert!(limiter.admit(id, t0));
-        assert!(!limiter.admit(id, t0 + Duration::seconds(59)));
-        assert!(limiter.admit(id, t0 + Duration::seconds(60)));
-        for _ in 0..RATE_LIMITER_PRUNE_AT {
-            limiter.admit(Uuid::new_v4(), t0);
-        }
-        assert!(limiter.admit(Uuid::new_v4(), t0 + Duration::seconds(120)));
-        assert!(limiter.windows.lock().unwrap().len() < RATE_LIMITER_PRUNE_AT);
     }
 
     #[test]

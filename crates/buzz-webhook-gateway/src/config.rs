@@ -1,8 +1,14 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
+use crate::store::Provider;
 use axum::http::uri::Authority;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nostr::Keys;
-use std::{collections::HashMap, net::SocketAddr, num::NonZeroU16};
+use nostr::{Keys, PublicKey};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    num::NonZeroU16,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -18,6 +24,14 @@ pub enum ConfigError {
 pub struct KeyConfig {
     pub id: String,
     pub key: Vec<u8>,
+}
+
+/// Agents no individual owns that listed admins may register as integration sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedSources {
+    pub agents: HashSet<PublicKey>,
+    pub admins: HashSet<PublicKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,11 +57,19 @@ pub struct Config {
     pub relay_auth_scheme: Option<RelayScheme>,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
+    /// Shared source agents and their admins, keyed by community relay host.
+    pub shared_sources: HashMap<String, SharedSources>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
     pub public_scheme: RelayScheme,
     /// Optional hostname for every integration's public delivery URL.
     pub public_host: Option<String>,
+    /// Provider-specific intake hostnames, keyed by provider wire name.
+    pub provider_hosts: HashMap<String, String>,
     pub max_body_bytes: usize,
+    /// Maximum concurrent public intake requests per process.
+    pub intake_concurrency: usize,
+    /// Whole-request intake deadline in milliseconds.
+    pub intake_timeout_ms: u64,
     /// Accepted skew between a provider's signed timestamp and gateway time.
     pub timestamp_tolerance_seconds: i64,
     pub forward_concurrency: usize,
@@ -189,6 +211,17 @@ impl Config {
             Some(_) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PUBLIC_HOST")),
             None => None,
         };
+        let provider_hosts: HashMap<String, String> = env
+            .get("BUZZ_WEBHOOK_PROVIDER_HOSTS")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS"))?
+            .unwrap_or_default();
+        for (provider, host) in &provider_hosts {
+            if Provider::parse(provider).is_none() || !valid_community_host(host) {
+                return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS"));
+            }
+        }
         let management_origins: HashMap<String, String> = env
             .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
             .map(|value| serde_json::from_str(value))
@@ -205,8 +238,30 @@ impl Config {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
             }
         }
+        let intake_timeout_ms =
+            bounded_positive(env, "BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS", 10_000, 120_000)? as u64;
+        if intake_timeout_ms < 1_000 {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS"));
+        }
+        let shared_sources: HashMap<String, SharedSources> = env
+            .get("BUZZ_WEBHOOK_SHARED_SOURCES")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"))?
+            .unwrap_or_default();
+        // An agent binds to one registration, so it can be shared in only one community.
+        let mut agents = HashSet::new();
+        if shared_sources.iter().any(|(host, shared)| {
+            !management_origins.values().any(|managed| managed == host)
+                || shared.agents.is_empty()
+                || shared.admins.is_empty()
+                || !shared.agents.iter().all(|agent| agents.insert(*agent))
+        }) {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"));
+        }
         Ok(Self {
             management_origins,
+            shared_sources,
             listen_addr,
             private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
@@ -219,8 +274,12 @@ impl Config {
             relay_auth_scheme,
             public_scheme,
             public_host,
+            provider_hosts,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
+            intake_concurrency: bounded_positive(env, "BUZZ_WEBHOOK_INTAKE_CONCURRENCY", 32, 1024)?
+                as usize,
+            intake_timeout_ms,
             timestamp_tolerance_seconds: bounded_positive(
                 env,
                 "BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS",
@@ -329,6 +388,7 @@ fn scheme(env: &HashMap<String, String>, name: &'static str) -> Result<RelaySche
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::ToBech32;
 
     const SIGNING_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
@@ -359,13 +419,68 @@ mod tests {
         assert!(c.relay_ws_connect_addr.is_none());
         assert_eq!(c.public_scheme, RelayScheme::Https);
         assert_eq!(c.public_host, None);
+        assert!(c.provider_hosts.is_empty());
         assert_eq!(c.max_body_bytes, 1 << 20);
+        assert_eq!(c.intake_concurrency, 32);
+        assert_eq!(c.intake_timeout_ms, 10_000);
         assert_eq!(c.timestamp_tolerance_seconds, 300);
         assert_eq!(c.forward_concurrency, 16);
         assert_eq!(c.retry_max_age_seconds, 86_400);
         assert_eq!(c.retention_days, 14);
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
+        assert!(c.shared_sources.is_empty());
+    }
+
+    #[test]
+    fn shared_sources_name_managed_communities_with_agents_and_admins() {
+        let key = "BUZZ_WEBHOOK_SHARED_SOURCES";
+        let agent = Keys::generate().public_key();
+        let admin = Keys::generate().public_key();
+        let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_MANAGEMENT_ORIGINS".into(),
+            serde_json::json!({"https://gateway.example.org": "acme.example.org"}).to_string(),
+        );
+        env.insert(
+            key.into(),
+            serde_json::json!({"acme.example.org": {"agents": [agent], "admins": [admin.to_bech32().unwrap()]}})
+                .to_string(),
+        );
+        let shared = Config::from_map(&env).unwrap().shared_sources;
+        assert_eq!(
+            shared["acme.example.org"],
+            SharedSources {
+                agents: HashSet::from([agent]),
+                admins: HashSet::from([admin]),
+            }
+        );
+        env.insert(
+            "BUZZ_WEBHOOK_MANAGEMENT_ORIGINS".into(),
+            serde_json::json!({
+                "https://gateway.example.org": "acme.example.org",
+                "https://beta.example.org": "beta.example.org",
+            })
+            .to_string(),
+        );
+        for bad in [
+            serde_json::json!({"other.example.org": {"agents": [agent], "admins": [admin]}}),
+            serde_json::json!({
+                "acme.example.org": {"agents": [agent], "admins": [admin]},
+                "beta.example.org": {"agents": [agent], "admins": [admin]},
+            }),
+            serde_json::json!({"acme.example.org": {"agents": [], "admins": [admin]}}),
+            serde_json::json!({"acme.example.org": {"agents": [agent]}}),
+            serde_json::json!({"acme.example.org": {"agents": ["not-a-key"], "admins": [admin]}}),
+            serde_json::json!({"acme.example.org": {"agents": [agent], "admins": [admin], "owners": []}}),
+        ] {
+            env.insert(key.into(), bad.to_string());
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid(key),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -418,6 +533,30 @@ mod tests {
             Config::from_map(&env).unwrap().public_host.as_deref(),
             Some("hooks.example.org")
         );
+    }
+
+    #[test]
+    fn provider_hosts_are_validated() {
+        let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_PROVIDER_HOSTS".into(),
+            r#"{"internal":"internal-hooks.example.org"}"#.into(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap().provider_hosts["internal"],
+            "internal-hooks.example.org"
+        );
+        for value in [
+            r#"{"unknown":"hooks.example.org"}"#,
+            r#"{"github":"https://hooks.example.org"}"#,
+            "not-json",
+        ] {
+            env.insert("BUZZ_WEBHOOK_PROVIDER_HOSTS".into(), value.into());
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid("BUZZ_WEBHOOK_PROVIDER_HOSTS")
+            );
+        }
     }
 
     #[test]
@@ -481,6 +620,8 @@ mod tests {
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
             ("BUZZ_WEBHOOK_PUBLIC_HOST", "https://hooks.example.org"),
             ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
+            ("BUZZ_WEBHOOK_INTAKE_CONCURRENCY", "0"),
+            ("BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS", "999"),
             ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
             ("BUZZ_WEBHOOK_FORWARD_CONCURRENCY", "-1"),
         ];

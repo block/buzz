@@ -75,7 +75,7 @@ mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -245,7 +245,7 @@ mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -344,7 +344,7 @@ mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -1434,6 +1434,7 @@ mod postgres_tests {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                virtual_grant: None,
                 notice: None,
             },
             async |_tx, authority| {
@@ -1498,6 +1499,7 @@ mod postgres_tests {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                virtual_grant: None,
                 notice: None,
             },
             async |_tx, authority| {
@@ -1582,7 +1584,7 @@ mod external_infra {
                     .unwrap(),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -1724,6 +1726,7 @@ mod external_infra {
                     &self.state,
                     &serving_write,
                     &self.owner.public_key().to_bytes(),
+                    None,
                     None,
                     request,
                 )
@@ -1906,6 +1909,7 @@ mod external_infra {
                     updates: &updates,
                     brought: brought.brought.as_deref(),
                     issuer_until,
+                    virtual_grant: None,
                     notice: Some(super::super::super::land::Notice {
                         tenant: &self.tenant,
                         manifest: prepared.manifest(),
@@ -4086,6 +4090,7 @@ mod external_infra {
                     updates: &[],
                     brought: Some(&[]),
                     issuer_until: None,
+                    virtual_grant: None,
                     notice: None,
                 },
                 async |_tx, authority| {
@@ -4181,6 +4186,7 @@ mod external_infra {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until: None,
+                virtual_grant: None,
                 notice: None,
             },
             async |_tx, authority| {
@@ -4459,6 +4465,7 @@ mod external_infra {
                     updates: &[],
                     brought: Some(&[]),
                     issuer_until: None,
+                    virtual_grant: None,
                     notice: None,
                 },
                 async |_tx, authority| {

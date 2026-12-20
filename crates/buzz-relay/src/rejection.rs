@@ -9,6 +9,7 @@
 use crate::admission::AdmissionError;
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::{ClientMessage, RelayMessage};
+use crate::settings;
 use crate::state::AppState;
 use buzz_auth::LimitType;
 
@@ -73,9 +74,13 @@ pub(crate) async fn enforce_ws_admission(
         }
     };
 
-    let limits = &state.auth.config().rate_limits;
-    let (ws_window_secs, ws_limit) =
-        crate::admission::ws_admission_budget(limits.human_ws_events_per_sec);
+    enforce_live_grant(msg, conn, state).await?;
+
+    let flags = &state.feature_flags;
+    let community = conn.tenant.community();
+    let (ws_window_secs, ws_limit) = crate::admission::ws_admission_budget(
+        flags.for_community(&settings::HUMAN_WS_EVENTS_PER_SEC, community),
+    );
     let ws_result = crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         &conn.tenant,
@@ -90,25 +95,61 @@ pub(crate) async fn enforce_ws_admission(
     if matches!(msg, ClientMessage::Event(event) if !buzz_core::kind::is_ephemeral(event.kind.as_u16() as u32))
     {
         let message_limit = if is_agent {
-            limits.agent_standard_messages_per_min
+            crate::admission::agent_tier::agent_messages_per_min(state, community, &pubkey).await
         } else {
-            limits.human_messages_per_min
+            Ok(flags.for_community(&settings::HUMAN_MESSAGES_PER_MIN, community))
         };
-        let message_result = crate::admission::check_principal(
-            state.admission_rate_limiter.as_ref(),
-            &conn.tenant,
-            &pubkey,
-            LimitType::Messages,
-            60,
-            message_limit,
-        )
-        .await;
+        let message_result = match message_limit {
+            Ok(limit) => {
+                crate::admission::check_principal(
+                    state.admission_rate_limiter.as_ref(),
+                    &conn.tenant,
+                    &pubkey,
+                    LimitType::Messages,
+                    60,
+                    limit,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         // Only persistable EVENT attempts consume the minute quota. Ephemeral activity
         // still passes the shared WS flood limit above and normal event auth.
         send_admission_result(conn, state, message_result, msg, "messages").await?;
     }
 
     Ok(())
+}
+
+/// Refuses `msg` unless the virtual grant this socket was admitted under is
+/// still current in shared storage, so a revocation committed on any pod
+/// stops the next REQ/EVENT without waiting for its notification. A revoked
+/// socket then closes through the NIP-FI denial transition; a failed read
+/// refuses the frame and keeps the socket. JWT sessions are not read.
+async fn enforce_live_grant(
+    msg: &ClientMessage,
+    conn: &ConnectionState,
+    state: &AppState,
+) -> Result<(), &'static str> {
+    let (reason, revoked) =
+        match crate::nip_fi_virtual_trust::live_grant_current(state, conn.conn_id).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => ("restricted: authorization denied", true),
+            Err(()) => ("restricted: authorization unavailable", false),
+        };
+    match msg {
+        ClientMessage::Req { sub_id, .. } | ClientMessage::ArtifactSync { sub_id, .. } => {
+            crate::handlers::close::refuse(sub_id, reason, conn, state).await;
+        }
+        _ => {
+            conn.send(request_rejection_message(rejection_target_for(msg), reason));
+        }
+    }
+    if revoked {
+        conn.community_control
+            .manager_disconnect_nip_fi(&conn.terminal_ctrl_tx);
+    }
+    Err("nip_fi_grant")
 }
 
 /// Forwards an admission verdict to the client, returning the access-log
@@ -316,6 +357,48 @@ mod tests {
                 r#"closed:"rejected"/false"#
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_virtual_grant_retires_the_replaced_request() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let (conn, mut rx) = test_conn();
+        state.conn_manager.register(
+            conn.conn_id,
+            conn.send_tx.clone(),
+            conn.ctrl_tx.clone(),
+            conn.terminal_ctrl_tx.clone(),
+            None,
+            conn.cancel.clone(),
+            conn.tenant.community(),
+            conn.backpressure_count.clone(),
+            conn.subscriptions.clone(),
+            3,
+            conn.community_control.clone(),
+        );
+        let session = crate::nip_fi_core::NipFiSession::virtual_for_test(
+            "urn:buzz:nip-fi:allowlist:https://a.example.org",
+            None,
+            7,
+        );
+        state
+            .conn_manager
+            .set_authenticated_identity(conn.conn_id, vec![2; 32], Some(session));
+        crate::handlers::close::admit("old", &conn).await.unwrap();
+        let msg = ClientMessage::parse(r#"["REQ","old",{"kinds":[1]}]"#).unwrap();
+        assert_eq!(
+            enforce_live_grant(&msg, &conn, &state).await,
+            Err("nip_fi_grant")
+        );
+        assert_eq!(
+            sent_frame(&mut rx),
+            serde_json::json!(["CLOSED", "old", "restricted: authorization unavailable"])
+        );
+        assert!(!conn.subscriptions.lock().await.contains_key("old"));
+        assert!(!conn.cancel.is_cancelled());
     }
 
     /// A REQ still settles on CLOSED, which carries the subscription id. This

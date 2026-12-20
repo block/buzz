@@ -294,10 +294,10 @@ Team membership is channel membership, so it is also access: every member can re
 
 Changing who is on a team is a change to the channel's membership, under the channel's role rules:
 
-- a member of the channel, other than a guest, can add someone who is not yet in the channel as a member, bot or guest, and can make a guest a member or bot. Both are subject to that person's add policy: a policy of only their owner admits these changes by their owner alone, and a policy of nobody rejects every one by someone else, including their owner;
+- a member of the channel, other than a guest or a `writer`, can add someone who is not yet in the channel as a member, bot or guest, and can make a guest a member or bot. Both are subject to that person's add policy: a policy of only their owner admits these changes by their owner alone, and a policy of nobody rejects every one by someone else, including their owner;
 - only an owner or admin can add someone as an admin or make any other role change, up or down, and only an owner can add someone as an owner or change an owner's role;
 - only an owner or admin can remove someone else, except that a member can remove an agent they own;
-- a guest can add and remove no one;
+- a guest or a `writer` (the write-only role, granted only by an owner or admin) can add and remove no one;
 - anyone can leave;
 - the channel's last owner cannot leave, be removed, or be demoted.
 
@@ -470,7 +470,7 @@ The attention channel is the agent attention channel of "Config channels", which
 - An agent with no recorded agent owner has no attention channel. Its Attention stays local.
 - The agent MUST NOT create, delete or archive an attention channel, or change its roster. The relay enforces only part of this (see "Roster and trust").
 
-A private channel lets only its members read its artifacts, and NIP-AR lets only members with a writing role (`owner`, `admin`, `member` or `bot`) write them. A member with the `guest` role can read but not write.
+A private channel lets only its members read its artifacts, and NIP-AR lets only members with a writing role (`owner`, `admin`, `member` or `bot`) write them. A member with the `guest` role can read but not write. A member with the write-only `writer` role (a chat poster that cannot read) can do neither: it cannot read the channel's artifacts and cannot write them.
 
 #### Roster and trust
 
@@ -515,7 +515,7 @@ Each object is one artifact of type `buzz.agent-attention` in the attention chan
 - **Slug.** `interest/<id>` for an Interest, `watch/<id>` for an event watch, timer or source watch. `<id>` matches `^[!-~]{1,64}$`. All watches share the `watch/` space. A later object family uses a new prefix and a new `schema`.
 - **`d`.** NIP-AR's standard derivation (NIP-AR, "Deterministic identity and the ensure flow") with `h` = the attention channel, `type` = `buzz.agent-attention` and `key` = the slug. Two writers that add the same slug use the same `d`.
 - **Title.** The slug. Only channel members can read it.
-- **Content.** A UTF-8 JSON object with exactly the fields `schema`, `slug` and `value`, at most 65,535 bytes. `schema` is `agent-attention/v1`. Config artifacts carry an integer `version`; attention carries a `schema` string instead, because one artifact type holds several object families and each family can change its format on its own.
+- **Content.** A UTF-8 JSON object with exactly the fields `schema`, `slug` and `value`, at most 65,535 bytes. `schema` is `agent-attention/v1` or `agent-attention/v2` (see "Schemas" for which one a writer uses). Config artifacts carry an integer `version`; attention carries a `schema` string instead, because one artifact type holds several object families and each family can change its format on its own.
 - **Deletion.** A `delete` revision has empty content and no `title`, and keeps the head's `root`, as NIP-AR defines.
 - **Other tags.** This section defines none. Readers ignore tags they do not know, and editors keep them, as NIP-AR requires. Tags that a signer sets for itself, such as NIP-OA `auth`, are not among them: they belong to the revision's signer, and the relay checks `auth` against that signer. An editor never copies them from another revision.
 - **Modified time.** The revision's `created_at`, for display only.
@@ -532,6 +532,15 @@ Common types:
 - **integer:** a JSON number with an integer value from 0 to 2^53 − 1. Writers SHOULD send it with no fraction or exponent; readers accept `1.0` and `1e3`. **time:** an integer of Unix seconds.
 - **hex key** and **event ID:** 64 lowercase hex characters.
 - **channel:** a lowercase UUID in the 8-4-4-4-12 form.
+
+#### Schemas
+
+- **`agent-attention/v1`**: the values in this section, except a timer's `schedule`.
+- **`agent-attention/v2`**: v1, plus a timer's optional `schedule`. Nothing else differs.
+
+A reader that knows v2 accepts both. A writer MUST write v2 only for a timer with `schedule`, and v1 for every other value. A reader that knows only v1 then still reads and runs every other object; an Interest written as v2 would be skipped there, and every watch that names it with it. A v1 record with `schedule` is invalid. A reader that knows only v1 skips a v2 record and reports it, as for any unknown `schema` ("Reading attention"). For a runtime, reading v2 means it can run `schedule`. A runtime that cannot run calendar timers reads only v1, so it skips and reports v2 records in the same way.
+
+A runtime that cannot run a `schedule` refuses, in its own Attention tools, to add a timer with `schedule` or to add `schedule` to a timer, with an error that says calendar timers are not available on this host. So the agent cannot write a timer that its own runtime would skip.
 
 #### Interest
 
@@ -571,11 +580,20 @@ An event watch selects relay events. Each matching event starts one agent task.
 | `interest_id` | Interest `<id>` | The Interest to use. |
 | `prompt` | text, not only whitespace, ≤ 16,384 bytes | The timer's own instructions. |
 | `enabled` | boolean | `false` stops the timer. |
-| `interval_secs` | integer, 1–31,536,000 | Time between occurrences. |
-| `armed_at` | time | The schedule start. The first occurrence is due at `armed_at + interval_secs`; later ones follow "Timer schedule". |
-| `max_occurrences` | integer ≥ 1, or `null` | Occurrences allowed in one schedule. `1` is a one-shot; `null` is no limit. |
+| `interval_secs` | integer, 1–31,536,000, optional | Time between occurrences. |
+| `schedule` | object, optional, `agent-attention/v2` only | Local times of day instead of an interval (see below). A timer has exactly one of `interval_secs` and `schedule`. |
+| `armed_at` | time; with `schedule`, at most 8,640,000,000,000 | When the timer was armed. Its occurrences follow "Timer schedule". |
+| `max_occurrences` | integer ≥ 1, or `null` | Occurrences the timer may run; a rearm keeps the count (see "Timer schedule"). `1` is a one-shot; `null` is no limit. |
 | `expires_at` | time, or `null` | No occurrence runs at or after this time. `null` is no deadline. |
 | `channel`, `root` | optional | Destination. |
+
+A `schedule` is an object with these fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `time` | `"HH:MM"`, 24-hour, `00:00`–`23:59` | The local time of day. |
+| `days` | array of 1–7 unique values from `"sun"`, `"mon"`, `"tue"`, `"wed"`, `"thu"`, `"fri"`, `"sat"`, optional | The weekdays it runs on, as dates in `time_zone`. Absent: every day. |
+| `time_zone` | text | An IANA time zone name or link, spelled exactly as in the IANA database, such as `Australia/Hobart`, `Asia/Calcutta` or `Etc/GMT+8`. Any other value, including a UTC offset such as `+05:30`, is invalid, as is a name that the reader's time zone data does not know. Writers SHOULD store a canonical name rather than a link. |
 
 #### Source watch
 
@@ -737,14 +755,18 @@ A watch that appears or changes while the runtime runs catches up from `since`. 
 
 The runtime keeps each timer's state on its host: occurrences used and the next due time. This state is never written to the channel.
 
-- When the next due time comes, the timer is enabled, its Interest is not paused, `expires_at` has not passed and occurrences used < `max_occurrences`, the runtime starts one task with the Interest's instructions and the timer's `prompt`. It adds 1 to occurrences used and sets the next due time to now + `interval_secs`. It never runs a timer before its due time.
+The **next time after** a time t is t + `interval_secs`, or for a `schedule` the first `time` strictly after t on a date in `time_zone` that `days` allows. The first occurrence is the next time after `armed_at`, and each later one is the next time after the one before.
+
+- When the next due time comes, the timer is enabled, its Interest is not paused, `expires_at` has not passed and occurrences used < `max_occurrences`, the runtime starts one task with the Interest's instructions and the timer's `prompt`. It adds 1 to occurrences used and sets the next due time to the next time after now. It never runs a timer before its due time.
 - A runtime that was stopped past one or more due times runs at most one occurrence, then continues from now.
-- A new `armed_at` (a rearm) sets the next due time to `armed_at` + `interval_secs` and keeps occurrences used. Other edits keep the state: a new `interval_secs` applies after the next run, and a raised limit lets a spent timer run again at its next due time.
+- A new `armed_at` (a rearm) sets the next due time to the next time after `armed_at` and keeps occurrences used. If `armed_at` is unchanged, a changed `schedule`, or a change from `interval_secs` to `schedule` or back, sets it to the next time after now, or after `armed_at` when that is later, and keeps occurrences used. Other edits keep the state: a new `interval_secs` applies after the next run, and a raised limit lets a spent timer run again at its next due time.
 - **No state** (first seen, a host move, or lost state): the runtime counts every occurrence due at or before now as used and does not run it. The next due time is the first occurrence after now. So a timer never runs more often than its limits allow.
+
+A `schedule` follows the wall clock in `time_zone`. A local time that a clock change skips moves forward by the length of the gap: `02:30` in a one-hour gap is due at `03:30`. It still counts as its own date for `days`, even when the gap moves it past midnight. A local time that occurs twice is due at its first instant only.
 
 A timer is **spent** when occurrences used reach `max_occurrences` or `expires_at` has passed. The task for its last occurrence tells the agent that it is the last.
 
-This version defines interval timers only. Cron schedules can come later as a new `schema`, with an explicit timezone.
+A `schedule` (`agent-attention/v2`) names a time of day, every day or on some weekdays. Other calendar rules, such as cron expressions or days of the month, can come later as a new `schema`.
 
 #### Runtime writes
 
@@ -790,6 +812,23 @@ An Interest and an event watch that uses it. Content is shown as JSON for readin
 
 The writer publishes `interest/reviews` first, then `watch/review-requests`. To remove both, it deletes the watch first.
 
+### Portable attention
+
+A client that exports an agent, so that another client can import it as a new agent, carries its Attention as one JSON object:
+
+```jsonc
+{"interests": {"<id>": <value>, ...}, "watches": {"<id>": <value>, ...}}
+```
+
+Each key is the `<id>` of an object's slug, and each value is its `value` ("Values") without a timer's `armed_at` or an event watch's `since`. Both are times from where the agent ran, not part of what it does. The exporter writes only valid objects, never skipped records, and leaves out a watch whose Interest it does not export, so that the importer's checks below pass. A missing map is empty. The `buzz-agent-snapshot` v1 agent file (defined by block/buzz-app) carries this object in an optional `attention` field, which readers that predate it ignore. Values follow `agent-attention/v2` and carry no `schema`, so a later field needs a new snapshot version. An importer that does not know `schedule`, or whose runtime cannot run calendar timers, finds a calendar timer invalid and refuses the import, rather than dropping that timer. A client that predates the `attention` field imports the agent with no Attention.
+
+An importer:
+
+1. Sets each timer's `armed_at` and each event watch's `since` to the time of import, in place of any value in the file. So a timer starts over, with no occurrences used, and a watch matches only new events.
+2. Checks every value ("Values") and the limits: at most 250 Interests and 250 watches.
+3. Checks that each watch's `interest_id` names an Interest in the same object.
+4. Refuses the whole import when any check fails, and names the object, so that no part of an agent's Attention arrives without the rest.
+
 ### Attention security
 
 - **Readers trust the roster, not signers.** Any member with a writing role can add a watch that wakes the agent, or change its instructions. Keep the roster to the agent, its agent owner and the people who manage the agent. The agent can add a key as a member; the agent owner sees it in the roster and can remove it, and then checks the records that key wrote, because they stay.
@@ -800,6 +839,7 @@ The writer publishes `interest/reviews` first, then `watch/review-requests`. To 
 - **Instructions are untrusted input** to the agent, like any message. Writing a record grants no permission that the agent's runtime does not already give.
 - **Titles and content are not encrypted.** The channel is private, so only members and the relay can read them. Put no secrets in Attention; a source's `config` names commands and paths, not credentials.
 - **A destination grants nothing.** The runtime still checks the agent's membership in the destination channel.
+- **An import is the owner's own edit.** An imported file's Interests, watches, timers and source-watch `config` arrive with the same trust as changes the agent owner makes. Import only files you trust.
 - **Removals are history.** Every revision stays under the community's retention policy, so a removed instruction can still be read by members and the relay. A writer can redact its own events (kind:9005), including the roster changes it made and its revisions, so history is not a complete record. Redacting a current head retires its slug.
 
 ## Relay behavior

@@ -12,7 +12,7 @@ use nostr::{Event, Keys};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::group_state_postgres_tests::{create_channel, http_auth};
+use super::group_state_postgres_tests::{create_channel, edit_channel, http_auth, make_group};
 use super::scheduled_release::{release, run_pass};
 use super::scheduled_send::{ACCEPTING_FLAG, RELEASE_WINDOW};
 use super::scheduled_send_postgres_tests::{bench, bench_with, new_address, signed, switch, Bench};
@@ -156,6 +156,103 @@ fn sent(message: &Event) -> Option<String> {
 async fn stored(b: &Bench, messages: &[&Event]) -> Vec<String> {
     let ids: Vec<String> = messages.iter().map(|m| m.id.to_hex()).collect();
     sorted(req(&b.f, &b.author, json!({"kinds": [9], "ids": ids})).await)
+}
+
+/// A message is never reported as failed once it was delivered, even when
+/// a group it mentions stops taking mentions after it committed: a live
+/// retry of the stored message answers as a duplicate, and its schedule's
+/// release ends as sent without storing or delivering it again. A message
+/// that was never stored is still refused at release.
+/// A soft-deleted message counts as stored (its row still conflicts on
+/// insert); one erased before its release has no row, so the release
+/// transaction keeps the refusal rather than posting it again.
+/// Mutation: drop the stored-message check after a group refusal, skip
+/// soft-deleted rows, or let a release insert after a refusal → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_stored_group_mention_is_not_refused_after_the_group_stops_taking_mentions() {
+    let b = bench_with(|state, _| {
+        let mut config = (*state.config).clone();
+        config.mentionable_groups = true;
+        state.config = Arc::new(config);
+    })
+    .await;
+    let state = &b.f.state;
+    let team = make_group(state, &b.f.tenant, &b.author, &[]).await;
+    edit_channel(
+        state,
+        &b.f.tenant,
+        &b.author,
+        team,
+        &[&["mentionable", "true"]],
+    )
+    .await
+    .expect("mentionable");
+    let g = team.to_string();
+    let by_hand = note(&b, b.channel, b.now - 30, "sent by hand", &[&["g", &g]]);
+    let by_hand_address = schedule(&b, &by_hand).await;
+    let never = note(&b, b.channel, b.now - 30, "never stored", &[&["g", &g]]);
+    let never_address = schedule(&b, &never).await;
+    let deleted = note(
+        &b,
+        b.channel,
+        b.now - 30,
+        "sent then deleted",
+        &[&["g", &g]],
+    );
+    let deleted_address = schedule(&b, &deleted).await;
+    let erased = note(&b, b.channel, b.now - 30, "sent then erased", &[&["g", &g]]);
+    let erased_address = schedule(&b, &erased).await;
+    assert_eq!(b.submit(&by_hand).await, Ok(String::new()));
+    assert_eq!(b.submit(&deleted).await, Ok(String::new()));
+    assert_eq!(b.submit(&erased).await, Ok(String::new()));
+    // Soft-deleted: the row stays and still conflicts on insert.
+    let removal = signed(
+        &b.author,
+        5,
+        b.now,
+        &[&["e", &deleted.id.to_hex()], &["h", &b.channel.to_string()]],
+        "",
+    );
+    assert_eq!(b.submit(&removal).await, Ok(String::new()));
+    // Erased by cleanup after it was sent: no row is left at release.
+    sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = $2")
+        .bind(b.f.tenant.community().as_uuid())
+        .bind(erased.id.as_bytes().as_slice())
+        .execute(state.db.pool())
+        .await
+        .expect("erase");
+    edit_channel(
+        state,
+        &b.f.tenant,
+        &b.author,
+        team,
+        &[&["mentionable", "false"]],
+    )
+    .await
+    .expect("no longer mentionable");
+
+    // The client lost the OK and sends the same message again, deleted or not.
+    assert_eq!(b.submit(&by_hand).await, Ok("duplicate:".to_string()));
+    assert_eq!(b.submit(&deleted).await, Ok("duplicate:".to_string()));
+    // A message that was never stored is refused.
+    assert!(b.submit(&never).await.is_err(), "an unstored message");
+
+    pass(state, b.now).await;
+    assert_eq!(outcome(&b, &by_hand_address).await, sent(&by_hand));
+    assert_eq!(outcome(&b, &deleted_address).await, sent(&deleted));
+    for (message, address) in [(&never, &never_address), (&erased, &erased_address)] {
+        let ended = outcome(&b, address).await;
+        assert!(
+            ended.is_some() && ended != sent(message),
+            "a message with no stored row is not sent at release: {ended:?}"
+        );
+    }
+    // Nothing was stored again: not the deleted one, not the erased one.
+    assert_eq!(
+        stored(&b, &[&by_hand, &never, &deleted, &erased]).await,
+        vec![by_hand.id.to_hex()]
+    );
 }
 
 /// Sending at the release time: a channel message, a thread reply and a DM
@@ -602,7 +699,7 @@ async fn a_release_waits_for_its_turn_and_not_past_its_window() {
 
     let waiting = note(&b, b.channel, due, "over the limit", &[]);
     let address = schedule(&b, &waiting).await;
-    let per_minute = state.auth.config().rate_limits.human_messages_per_min;
+    let per_minute = crate::settings::HUMAN_MESSAGES_PER_MIN.default;
     for now in [due + 31, due + window] {
         while crate::admission::check_principal(
             state.admission_rate_limiter.as_ref(),
@@ -687,6 +784,102 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
         stored(&b, &[&first, &second, &later]).await,
         [first.id.to_hex()]
     );
+}
+
+/// An agent's release meets the message limit of its rate tier.
+/// Mutation: release agents at the standard limit regardless of tier → RED
+/// (the elevated agent's schedule is never sent).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_agents_release_uses_its_rate_tier() {
+    use crate::admission::agent_tier::{self, AgentTier};
+
+    let mut b = bench().await;
+    let owner = std::mem::replace(&mut b.author, Keys::generate());
+    let (state, community) = (&b.f.state, b.f.tenant.community());
+    let (agent, owner) = (
+        b.author.public_key().to_bytes(),
+        owner.public_key().to_bytes(),
+    );
+    for user in [&agent, &owner] {
+        state
+            .db
+            .ensure_user(buzz_db::Scope::Home(community), user)
+            .await
+            .expect("user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(buzz_db::Scope::Home(community), &agent, &owner)
+        .await
+        .expect("set the owner"));
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, b.channel),
+            &agent,
+            MemberRole::Member,
+            None,
+        )
+        .await
+        .expect("join");
+    state.invalidate_membership(&b.f.tenant, b.channel, &agent);
+
+    // Spend the standard allowance with a bounded fixture: the exact quota
+    // counter at the standard limit, with a TTL that outlives both passes.
+    let limit = |setting: &_| state.feature_flags.for_community(setting, community);
+    let standard = AgentTier::Standard.messages_per_min(limit);
+    assert!(standard + 2 <= AgentTier::Elevated.messages_per_min(limit));
+    let key = buzz_auth::rate_limit::rate_limit_key(
+        &b.f.tenant,
+        &b.author.public_key(),
+        &LimitType::Messages,
+    );
+    let mut redis = state.redis_pool.clone();
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(standard)
+        .arg("EX")
+        .arg(120)
+        .query_async(&mut redis)
+        .await
+        .expect("seed the quota counter");
+
+    let due = b.now + 3600;
+    let message = note(&b, b.channel, due, "from an elevated agent", &[]);
+    let address = schedule(&b, &message).await;
+    pass(state, due).await;
+    assert_eq!(outcome(&b, &address).await, None);
+
+    agent_tier::set(
+        &state.redis_pool,
+        &b.author.public_key(),
+        AgentTier::Elevated,
+    )
+    .await
+    .expect("raise the tier");
+    // The standard release spent one more attempt, and the window is still
+    // open, so only the elevated limit lets the second attempt through.
+    let (count, ttl_ms): (u64, i64) = redis::pipe()
+        .cmd("GET")
+        .arg(&key)
+        .cmd("PTTL")
+        .arg(&key)
+        .query_async(&mut redis)
+        .await
+        .expect("read the quota counter");
+    assert_eq!(count, standard + 1);
+    assert!(ttl_ms > 0, "the quota window expired between passes");
+    // The deferral holds the schedule until the counter's TTL (at most 120 s).
+    pass(state, due + 121).await;
+    assert_eq!(outcome(&b, &address).await, sent(&message));
+    agent_tier::set(
+        &state.redis_pool,
+        &b.author.public_key(),
+        AgentTier::Standard,
+    )
+    .await
+    .expect("reset the tier");
 }
 
 /// NIP-SL §Release: removing a direct member or an agent's stored owner from
@@ -1371,9 +1564,9 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use crate::settings::{flags::EvaluationContext, flags::FlagEvaluator};
     use buzz_auth::NipFiMode;
     use buzz_core::CommunityId;
-    use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
     use buzz_pubsub::rate_limiter::RedisRateLimiter;
 
     use super::scheduled_release::{
@@ -1405,17 +1598,22 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
 
     struct OnlyCommunityEnabled(CommunityId);
     impl FlagEvaluator for OnlyCommunityEnabled {
-        fn evaluate_bool(&self, flag: BooleanFlag, ctx: &EvaluationContext) -> bool {
-            (flag.key() == ENABLED_FLAG.key() || flag.key() == ACCEPTING_FLAG.key())
-                && ctx.community() == Some(self.0)
+        fn bool_value(&self, key: &str, ctx: &EvaluationContext, _: bool) -> Option<bool> {
+            Some(
+                (key == ENABLED_FLAG.key || key == ACCEPTING_FLAG.key)
+                    && ctx.community() == Some(self.0),
+            )
         }
-        fn evaluate_int(&self, flag: IntegerFlag, _: &EvaluationContext) -> i64 {
-            flag.default()
+        fn int_value(&self, _: &str, _: &EvaluationContext, _: i64) -> Option<i64> {
+            None
+        }
+        fn str_value(&self, _: &str, _: &EvaluationContext, _: &str) -> Option<String> {
+            None
         }
     }
 
     let mut runner_state = (*enabled.f.state).clone();
-    runner_state.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+    runner_state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
         "test-cursor",
         Arc::new(OnlyCommunityEnabled(enabled_community)),
     ));

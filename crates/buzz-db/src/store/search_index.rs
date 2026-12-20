@@ -555,6 +555,15 @@ impl crate::Db {
     }
 }
 
+impl crate::SearchIndexerPool {
+    /// The search index generations over the indexer's own pool.
+    pub fn search_index_store(&self) -> SearchIndexStore {
+        SearchIndexStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
 impl SearchIndexStore {
     /// Create a handle over an existing pool. For tests.
     #[cfg(any(test, feature = "test-support"))]

@@ -4,7 +4,7 @@ use super::{
     ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
     FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
     MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, OwnedIntegration,
-    Store, StoreError,
+    Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -57,6 +57,7 @@ pub struct StoredMessage {
     pub received_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub signed_at: Option<DateTime<Utc>>,
+    join_signed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -76,6 +77,7 @@ struct MemoryState {
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
     operations: HashMap<Uuid, AppliedOperation>,
     deliveries: HashMap<(Uuid, String), StoredDelivery>,
+    quotas: HashMap<Uuid, (i64, u32)>,
     messages: HashMap<MessageKey, StoredMessage>,
 }
 
@@ -149,23 +151,25 @@ impl Store for MemoryStore {
         Ok(s.integrations.get(&id).cloned())
     }
 
-    async fn individual_source_agent(
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+    ) -> Result<Option<VerifiedOwner>, StoreError> {
         let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if s.integrations
-            .get(&id)
-            .is_some_and(|i| i.community_host == community)
-            && s.owners.contains_key(&id)
-        {
-            return Ok(s
-                .bindings
-                .iter()
-                .find_map(|(agent, bound)| (*bound == id).then_some(*agent)));
-        }
-        Ok(None)
+        let Some(&owner) = s.owners.get(&id).filter(|_| {
+            s.integrations
+                .get(&id)
+                .is_some_and(|i| i.community_host == community)
+        }) else {
+            return Ok(None);
+        };
+        Ok(s.bindings.iter().find_map(|(agent, bound)| {
+            (*bound == id).then_some(VerifiedOwner {
+                agent: *agent,
+                owner,
+            })
+        }))
     }
 
     async fn owned_integrations(
@@ -215,6 +219,7 @@ impl Store for MemoryStore {
             return Ok(false);
         }
         s.integrations.remove(&id);
+        s.quotas.remove(&id);
         s.secrets.remove(&id);
         s.owners.remove(&id);
         s.bindings.retain(|_, bound| *bound != id);
@@ -298,6 +303,9 @@ impl Store for MemoryStore {
             if s.bindings
                 .get(&r.agent)
                 .map_or(integration.is_some(), |id| *id != operation.integration_id)
+                || operation.recorded_owner().is_some_and(|recorded| {
+                    s.owners.get(&operation.integration_id) != Some(&recorded)
+                })
             {
                 return Ok(ApplyOutcome::BindingConflict);
             }
@@ -330,7 +338,11 @@ impl Store for MemoryStore {
         Ok(ApplyOutcome::Applied(applied))
     }
 
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         if !s.integrations.contains_key(&delivery.integration_id) {
             return Ok(InsertOutcome::MissingIntegration);
@@ -347,6 +359,18 @@ impl Store for MemoryStore {
         if !valid_secret {
             return Ok(InsertOutcome::InvalidSecret);
         }
+        let minute = now.timestamp().div_euclid(60);
+        let quota = s
+            .quotas
+            .entry(delivery.integration_id)
+            .or_insert((minute, 0));
+        if quota.0 != minute {
+            *quota = (minute, 0);
+        }
+        if quota.1 >= per_minute {
+            return Ok(InsertOutcome::RateLimited);
+        }
+        quota.1 += 1;
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {
             return Ok(InsertOutcome::Duplicate);
@@ -527,6 +551,7 @@ impl OutboxStore for MemoryStore {
                 received_at,
                 completed_at: (state != DeliveryState::Queued).then_some(now),
                 signed_at: None,
+                join_signed_at: None,
             };
             s.messages.entry(key).or_insert(stored);
         }
@@ -587,6 +612,7 @@ impl OutboxStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
+                caller_selected: row.required_author.is_some(),
                 signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
                 follow_up,
@@ -597,6 +623,7 @@ impl OutboxStore for MemoryStore {
                 received_at: row.received_at,
                 attempts: row.attempts,
                 signed_at,
+                join_signed_at: row.join_signed_at,
                 event_id: row.event_id.clone(),
                 key,
             });
@@ -627,14 +654,14 @@ impl OutboxStore for MemoryStore {
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         let Some(row) = s.messages.get_mut(&message.key).filter(|row| {
             row.state == DeliveryState::Queued
                 && row.attempts == message.attempts
                 && row.signed_at.is_some()
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         match outcome {
             ForwardOutcome::Accepted { event_id } => {
@@ -663,7 +690,11 @@ impl OutboxStore for MemoryStore {
                 event_id,
                 error,
                 next_attempt_at,
+                renew_join,
             } => {
+                if renew_join {
+                    row.join_signed_at = Some(next_attempt_at);
+                }
                 row.event_id = event_id.or(row.event_id.take());
                 row.next_attempt_at = Some(next_attempt_at);
                 row.last_error = Some(storable(&error));
@@ -671,12 +702,13 @@ impl OutboxStore for MemoryStore {
             ForwardOutcome::Restamp { error } => {
                 row.event_id = None;
                 row.signed_at = None;
+                row.join_signed_at = None;
                 row.signed_event = None;
                 row.next_attempt_at = Some(now);
                 row.last_error = Some(storable(&error));
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

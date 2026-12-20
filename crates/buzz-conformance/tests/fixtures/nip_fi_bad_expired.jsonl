@@ -1,0 +1,4 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s1","transport":"ws","community":"community-a","aud":"community-a","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"use","session":"s1","kind":"live","work":null,"at":10000,"access":"allowed","verdict":"allow"}}

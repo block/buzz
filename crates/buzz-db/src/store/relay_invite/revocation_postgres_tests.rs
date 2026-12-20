@@ -349,8 +349,8 @@ async fn stalled_production_mint_ignores_lifted_history_and_later_audit_touches(
     for action in ["ban", "resolve:ban"] {
         sqlx::query(
             "INSERT INTO moderation_actions \
-             (community_id, actor_pubkey, action, target_pubkey, created_at) \
-             VALUES ($1, $2, $3, $4, clock_timestamp()+interval '1 minute')",
+             (community_id, actor_pubkey, action, target_pubkey, created_at, channel_id) \
+             VALUES ($1, $2, $3, $4, clock_timestamp()+interval '1 minute', '00000000-0000-0000-0000-000000000000'::uuid)",
         )
         .bind(community.as_uuid())
         .bind([2u8; 32].as_slice())
@@ -361,6 +361,7 @@ async fn stalled_production_mint_ignores_lifted_history_and_later_audit_touches(
         .unwrap();
     }
 
+    super::upgrade_postgres_tests::run_invite_repair_script().await;
     let revoked: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT revoked_at FROM relay_invites WHERE community_id=$1 AND id=$2")
             .bind(community.as_uuid())

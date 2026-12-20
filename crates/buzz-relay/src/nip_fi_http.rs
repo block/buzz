@@ -62,11 +62,11 @@ use nostr::PublicKey;
 use std::fmt;
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
+use crate::conformance::nip_fi::AdmitTrace;
 use crate::nip_fi_core::ResolvedCommunity;
 use crate::nip_fi_core::{
     asserted_key_matches, assertion_denied, evaluate_attached_assertion, http_denial, Communities,
 };
-use buzz_auth::CommunityBinding;
 
 /// One resolution of the request `Host`, shared by every step of a request.
 pub(crate) type Resolution = Result<ResolvedCommunity, DenialClass>;
@@ -99,6 +99,7 @@ tokio::task_local! {
 struct RequestVerdict(std::sync::Mutex<Option<AgentVerdict>>);
 
 struct AgentVerdict {
+    trace: Option<AdmitTrace>,
     community: metrics::SharedString,
     pubkey: PublicKey,
     refusal: Option<(DenialClass, &'static str)>,
@@ -111,10 +112,15 @@ pub(crate) async fn with_enforce_verdict<F: std::future::Future>(next: F) -> F::
 
 /// Defer an admitted agent token's verdict to the end of its request.
 /// `false` outside a guarded request: the caller records the admit now.
-fn defer_agent_verdict(community: &metrics::SharedString, pubkey: PublicKey) -> bool {
+fn defer_agent_verdict(
+    community: &metrics::SharedString,
+    pubkey: PublicKey,
+    trace: &mut Option<AdmitTrace>,
+) -> bool {
     ENFORCE_VERDICT
         .try_with(|verdict| {
             *verdict.lock() = Some(AgentVerdict {
+                trace: trace.take(),
                 community: community.clone(),
                 pubkey,
                 refusal: None,
@@ -153,7 +159,12 @@ impl Drop for RequestVerdict {
                 agent.community,
                 WouldDeny::new(Stage::Owner, class, reason).by(Some(agent.pubkey)),
             ),
-            None => crate::nip_fi_shadow::record_admit("http", &agent.community),
+            None => {
+                if let Some(trace) = agent.trace {
+                    trace.admit();
+                }
+                crate::nip_fi_shadow::record_admit("http", &agent.community);
+            }
         }
     }
 }
@@ -283,6 +294,8 @@ pub(crate) struct Nip98Proof<X = ()> {
     pubkey: PublicKey,
     /// Side-data threaded through from the extraction closure.
     pub(crate) extra: X,
+    /// Git also accepts delegation on the signed NIP-98 event.
+    pub(crate) event_has_auth_tag: bool,
     /// False for a dev-mode `X-Pubkey` identity, which is never an enforce proof.
     signed: bool,
 }
@@ -296,6 +309,7 @@ impl<X> Nip98Proof<X> {
             pubkey,
             extra,
             signed: true,
+            event_has_auth_tag: false,
         }
     }
 
@@ -346,6 +360,14 @@ pub(crate) struct NipFiAdmission<X = ()> {
     signed: bool,
 }
 
+/// Membership must retain the grant through the first durable owner link.
+/// Only an admitted request can supply this proof in production.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TokenOwner {
+    pub(crate) key: PublicKey,
+    pub(crate) grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
+}
+
 impl<X> fmt::Debug for NipFiAdmission<X> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NipFiAdmission")
@@ -391,8 +413,13 @@ impl<X> NipFiAdmission<X> {
 
     /// The owner named by a verified agent assertion (Enforce only). It
     /// takes the place of a NIP-OA owner in the relay-membership step.
-    pub(crate) fn token_owner(&self) -> Option<PublicKey> {
-        self.assertion.as_ref().and_then(VerifiedAssertion::owner)
+    pub(crate) fn token_owner(&self) -> Option<TokenOwner> {
+        let assertion = self.assertion()?;
+        // virtual_http_denial already refused virtual assertions without a grant.
+        Some(TokenOwner {
+            key: assertion.owner()?,
+            grant: crate::nip_fi_core::captured_grant(assertion),
+        })
     }
 
     /// Caller-supplied side-data from the NIP-98 extraction closure.
@@ -420,7 +447,7 @@ impl<X> NipFiAdmission<X> {
 
     /// Consume the admission, returning the side-data plus the verified
     /// assertion and admission timestamps (moved without cloning) so callers
-    /// can build `DeferredNipFi` lazily only for `kind:30360`.
+    /// can build `DeferredNipFi` lazily for deferred-action acceptance.
     pub(crate) fn into_deferred_parts(self) -> (X, Option<DeferredNipFiInputs>) {
         let inputs = self.assertion.map(|assertion| DeferredNipFiInputs {
             assertion,
@@ -542,73 +569,113 @@ where
     }
 
     let community = resolve_for_admission(communities, headers).await;
-    // Every denial names the verified NIP-98 key, as shadow's does.
-    let signed = std::cell::Cell::new(None);
-    let extract_nip98 = || {
-        let proof = extract_nip98();
-        signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
-        proof
-    };
-    let record = |deny: WouldDeny| {
-        let label = crate::nip_fi_shadow::label(&community);
-        crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
-    };
-    let (proof, assertion, now_mono) = evaluate_enforce_steps(
-        headers,
-        community.as_deref(),
-        verifier,
-        deny_map,
-        extract_nip98,
-    )
-    .map_err(
-        |EnforceDenial {
-             deny,
-             pubkey,
-             result,
-         }| {
-            record(deny);
-            if let Some(result) = result {
-                slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
-                slot.finish(result);
-            }
-            let reason = match deny.stage {
-                Stage::Pairing => Some("nip_fi_http_key_mismatch"),
-                Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
-                    Some("nip_fi_http_denied_pubkey")
+    // Every denial names the verified NIP-98 key, as shadow's does. The
+    // block ends the `Cell` borrow before the virtual issuer's awaits.
+    let (proof, assertion, now_mono, mut trace) = {
+        let signed = std::cell::Cell::new(None);
+        let extract_nip98 = || {
+            let proof = extract_nip98();
+            signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
+            proof
+        };
+        let record = |deny: WouldDeny| {
+            let label = crate::nip_fi_shadow::label(&community);
+            crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
+        };
+        // Verifier success owes one terminal admission: the trace records
+        // the allow below, or the denial when dropped on any other exit.
+        evaluate_enforce_steps(
+            headers,
+            community.as_ref(),
+            verifier,
+            deny_map,
+            extract_nip98,
+            |assertion| virtual_trace(owner_state, &community, assertion),
+        )
+        .map_err(
+            |EnforceDenial {
+                 deny,
+                 pubkey,
+                 result,
+             }| {
+                record(deny);
+                if let Some(result) = result {
+                    slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
+                    slot.finish(result);
                 }
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
-            }
-            if deny.stage == Stage::Community {
-                crate::nip_fi_core::community_denial(communities, headers, deny.class)
-            } else {
-                http_denial(deny.class)
-            }
-        },
-    )?;
-    // The handler may have awaited (tenant lookup) since the guard resolved
-    // the community; a snapshot that went stale meanwhile admits nothing.
-    if let Ok(community) = &community {
-        community.deadline().check().map_err(|class| {
-            record(WouldDeny::new(
-                Stage::Deadline,
-                class,
-                crate::nip_fi_shadow::STALE,
-            ));
-            slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
-            slot.finish(AuthResult::Denied(
-                crate::access::AuthReason::AuthorizationUnavailable,
-            ));
-            http_denial(class)
-        })?;
+                let reason = match deny.stage {
+                    Stage::Pairing => Some("nip_fi_http_key_mismatch"),
+                    Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
+                        Some("nip_fi_http_denied_pubkey")
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
+                }
+                if deny.stage == Stage::Community {
+                    crate::nip_fi_core::community_denial(communities, headers, deny.class)
+                } else {
+                    http_denial(deny.class)
+                }
+            },
+        )?
+    };
+
+    // The virtual issuer's last checks: agent-key exclusivity and a grant
+    // still current in shared storage. A denial is terminal, like any above.
+    let label = crate::nip_fi_shadow::label(&community);
+    #[cfg(test)]
+    if let Ok(Ok(Some(virtual_community))) =
+        community.as_ref().map(ResolvedCommunity::virtual_issuer)
+    {
+        crate::nip_fi_test_hooks::after_virtual_verify(virtual_community.community).await;
+    }
+    let owner_denial =
+        virtual_http_denial(owner_state, &community, &assertion, &proof, headers).await;
+    // The last storage read can outlive either the resolver snapshot or
+    // the delegation. No awaits between these checks and admission.
+    let now = Utc::now();
+    #[cfg(test)]
+    let now = FINAL_HTTP_TIME.try_with(|at| *at).unwrap_or(now);
+    let refusal = if let Some(class) = owner_denial {
+        let reason = match class {
+            DenialClass::AuthorizationDenied => crate::access::AuthReason::Restricted,
+            _ => crate::access::AuthReason::AuthorizationUnavailable,
+        };
+        Some((
+            WouldDeny::new(Stage::Owner, class, "virtual_grant"),
+            AuthResult::Denied(reason),
+        ))
+    } else if let Some(class) = community
+        .as_ref()
+        .ok()
+        .and_then(|c| c.deadline().check().err())
+    {
+        Some((
+            WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE),
+            AuthResult::Denied(crate::access::AuthReason::AuthorizationUnavailable),
+        ))
+    } else if now >= assertion.upstream_authority_deadline() {
+        let expired =
+            crate::nip_fi_core::AssertionRejection::Verifier(buzz_auth::VerifierError::Expired);
+        Some((WouldDeny::assertion(expired), expired.auth_result()))
+    } else {
+        None
+    };
+    if let Some((deny, result)) = refusal {
+        crate::nip_fi_shadow::record_denial("http", label, deny.by(Some(proof.pubkey)));
+        slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
+        slot.finish(result);
+        return Err(http_denial(deny.class));
     }
 
     // Step 8: admit. An agent token's admission ends at its owner step, so
     // its verdict is recorded when the request ends.
-    let label = crate::nip_fi_shadow::label(&community);
-    if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey) {
+    if assertion.owner().is_none() || !defer_agent_verdict(&label, proof.pubkey, &mut trace) {
+        if let Some(trace) = trace {
+            trace.admit();
+        }
         crate::nip_fi_shadow::record_admit("http", &label);
     }
     let admitted_at_storage = owner_state.and_then(|s| s.project_storage_admission_time(now_mono));
@@ -620,6 +687,72 @@ where
         extra: proof.extra,
         signed: proof.signed,
     })
+}
+
+/// The replay trace of a verified virtual-issuer request, in the community
+/// its Host bound to.
+fn virtual_trace(
+    state: Option<&crate::state::AppState>,
+    community: &Resolution,
+    assertion: &VerifiedAssertion,
+) -> Option<AdmitTrace> {
+    let Ok(Ok(Some(virtual_community))) = community.as_ref().map(ResolvedCommunity::virtual_issuer)
+    else {
+        return None;
+    };
+    AdmitTrace::verified(
+        &state?.fi_tracer,
+        buzz_conformance::nip_fi::FiTransport::Http,
+        &virtual_community.audience,
+        assertion,
+    )
+}
+
+/// [`crate::nip_fi_core::virtual_admission_denial`] for an HTTP request: the
+/// stored owner of the proven key decides self-evidence exclusivity. Without
+/// relay state a virtual assertion cannot be checked, so it is unavailable.
+async fn virtual_http_denial<X>(
+    state: Option<&crate::state::AppState>,
+    community: &Result<ResolvedCommunity, DenialClass>,
+    assertion: &VerifiedAssertion,
+    proof: &Nip98Proof<X>,
+    headers: &HeaderMap,
+) -> Option<DenialClass> {
+    if !assertion.is_virtual_issuer() {
+        return None;
+    }
+    let (Some(state), Ok(Ok(Some(virtual_community)))) = (
+        state,
+        community.as_ref().map(ResolvedCommunity::virtual_issuer),
+    ) else {
+        return Some(DenialClass::AuthorizationUnavailable);
+    };
+    // An independent owner credential cannot convert Client evidence into
+    // Agent evidence, even before the first durable link.
+    let owner = match assertion.owner() {
+        Some(_) => None,
+        None if proof.event_has_auth_tag || headers.contains_key("x-auth-tag") => {
+            return Some(DenialClass::AuthorizationDenied);
+        }
+        None => match crate::handlers::auth::admitted_owner(
+            state,
+            virtual_community.community,
+            proof.pubkey,
+            None,
+        )
+        .await
+        {
+            Ok(owner) => owner,
+            Err(denial) => return Some(denial.class),
+        },
+    };
+    crate::nip_fi_core::virtual_admission_denial(
+        state,
+        virtual_community.community,
+        assertion,
+        owner,
+    )
+    .await
 }
 
 /// Record the verdict enforce would reach for a request whose NIP-98 step
@@ -635,22 +768,24 @@ async fn observe_shadow_verdict<D: HttpDenyMap>(
     owner_state: Option<&crate::state::AppState>,
 ) {
     let community = resolve_for_admission(communities, headers).await;
-    let mut verdict =
-        evaluate_enforce_steps(headers, community.as_deref(), verifier, deny_map, || {
-            signed.map(|key| Nip98Proof::new(key, ())).ok_or(())
-        })
-        .map_err(|d| d.deny)
-        .and_then(|(proof, assertion, _)| match &community {
-            // Enforce's final re-check, after the handler's awaits.
-            Ok(community) => community
-                .deadline()
-                .check()
-                .map(|()| (proof.pubkey, assertion.owner()))
-                .map_err(|class| {
-                    WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE)
-                }),
-            Err(_) => Ok((proof.pubkey, assertion.owner())),
-        });
+    let mut verdict = evaluate_enforce_steps(
+        headers,
+        community.as_ref(),
+        verifier,
+        deny_map,
+        || signed.map(|key| Nip98Proof::new(key, ())).ok_or(()),
+        |_| None,
+    )
+    .map_err(|d| d.deny)
+    .and_then(|(proof, assertion, ..)| match &community {
+        // Enforce's final re-check, after the handler's awaits.
+        Ok(community) => community
+            .deadline()
+            .check()
+            .map(|()| (proof.pubkey, assertion.owner()))
+            .map_err(|class| WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE)),
+        Err(_) => Ok((proof.pubkey, assertion.owner())),
+    });
     // Every step names the verified proof key, if any, including community
     // and cardinality, which enforce decides before reaching it.
     verdict = verdict.map_err(|deny| deny.by(signed));
@@ -724,13 +859,24 @@ impl EnforceDenial {
 
 /// Enforce admission steps 1–7 in normative order. Pure: no access-log side
 /// effects, so shadow observation can share it. Only the enforcing caller logs.
+/// `verified` starts the replay trace the moment the verifier accepts the
+/// assertion; it is returned on success and records any later refusal.
 fn evaluate_enforce_steps<D, X, E, F>(
     headers: &HeaderMap,
-    community: Result<&CommunityBinding, &DenialClass>,
+    community: Result<&ResolvedCommunity, &DenialClass>,
     verifier: Option<&dyn VerifyAssertion>,
     deny_map: &D,
     extract_nip98: F,
-) -> Result<(Nip98Proof<X>, VerifiedAssertion, std::time::Instant), EnforceDenial>
+    verified: impl FnOnce(&VerifiedAssertion) -> Option<AdmitTrace>,
+) -> Result<
+    (
+        Nip98Proof<X>,
+        VerifiedAssertion,
+        std::time::Instant,
+        Option<AdmitTrace>,
+    ),
+    EnforceDenial,
+>
 where
     D: HttpDenyMap,
     F: FnOnce() -> Result<Nip98Proof<X>, E>,
@@ -807,12 +953,16 @@ where
                 Some(rejection.auth_result()),
             )
         })?;
+    let mut trace = verified(&assertion);
 
     // Step 6: key pairing — assertion.asserted_key MUST equal proven NIP-98 key.
     // A claimless assertion (no nostr_pubkey) is also a denial; key mismatch
     // is a private-state denial (403).  [FI-INV-05] [FI-TRACE-DENIAL-ORACLE]
     let denied = |deny, reason| EnforceDenial::new(deny, key, Some(AuthResult::Denied(reason)));
     if !asserted_key_matches(&assertion, proof.pubkey) {
+        if let Some(trace) = &mut trace {
+            trace.mispaired();
+        }
         let reason = if assertion.asserted_key().is_some() {
             "key_mismatch"
         } else {
@@ -839,7 +989,7 @@ where
         return Err(denied(refusal, reason));
     }
 
-    Ok((proof, assertion, admitted_at_mono))
+    Ok((proof, assertion, admitted_at_mono, trace))
 }
 
 // ── State-convenience wrapper ─────────────────────────────────────────────────
@@ -907,6 +1057,11 @@ where
     }?;
     admission.record(slot, AuthMethod::Nip98);
     Ok(admission)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static FINAL_HTTP_TIME: DateTime<Utc>;
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -2154,6 +2309,472 @@ mod tests {
                 assert_eq!(records, [expected], "{case:?}");
             }
         }
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_final_check_expires_at_delegation_equality_with_live_grant() {
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            let f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let agent = nostr::Keys::generate();
+            let owner = nostr::Keys::generate();
+            f.edit(&owner, true).await;
+            let now = Utc::now().timestamp() as u64;
+            let end = now + 30;
+            let event = buzz_auth::build_delegated_virtual_assertion_event(
+                &agent,
+                &owner,
+                &format!("https://{}", f.host()),
+                now,
+                now + 60,
+                &buzz_auth::default_delegation_conditions(end),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                buzz_auth::CLIENT_ATTACHED_HEADER,
+                buzz_auth::encode_virtual_assertion_header(&event)
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            );
+            let deadline = DateTime::from_timestamp(end as i64, 0).unwrap();
+            for (at, expected) in [
+                (deadline - chrono::Duration::milliseconds(1), Ok(())),
+                (deadline, Err(StatusCode::FORBIDDEN)),
+            ] {
+                let slot = AccessSlot::default();
+                let admission = admit_nip_fi_http(
+                    &slot,
+                    &headers,
+                    || Ok(Nip98Proof::new(agent.public_key(), ())),
+                    Communities::Relay(&f.state),
+                    None,
+                    NipFiMode::Enforce,
+                    &NoDenyMapConfigured,
+                    Some(&f.state),
+                );
+                let result = FINAL_HTTP_TIME
+                    .scope(
+                        at,
+                        with_resolved_community(Ok(f.resolved(&headers).await), admission),
+                    )
+                    .await;
+                assert_eq!(result.map(drop).map_err(|r| r.status()), expected);
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_first_owner_link_requires_the_admitted_generation() {
+            use crate::api::relay_members::{
+                enforce_relay_membership, stored_owner_link, OwnerLink,
+            };
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            let f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            let agent = nostr::Keys::generate();
+            let key = agent.public_key();
+            let owner = f.owner.public_key();
+            f.edit(&f.owner, true).await;
+            for stale in [true, false] {
+                let headers = f.carrier(&agent, Some(&f.owner));
+                let slot = AccessSlot::default();
+                let admission = with_resolved_community(
+                    Ok(f.resolved(&headers).await),
+                    admit_nip_fi_http(
+                        &slot,
+                        &headers,
+                        || Ok(Nip98Proof::new(key, ())),
+                        Communities::Relay(&f.state),
+                        None,
+                        NipFiMode::Enforce,
+                        &NoDenyMapConfigured,
+                        Some(&f.state),
+                    ),
+                )
+                .await
+                .map_err(|r| r.status())
+                .unwrap();
+                if stale {
+                    f.edit(&f.owner, false).await;
+                    f.edit(&f.owner, true).await;
+                }
+                let result = enforce_relay_membership(
+                    &f.state,
+                    &tenant,
+                    key.as_bytes(),
+                    None,
+                    None,
+                    admission.token_owner(),
+                )
+                .await;
+                let stored = stored_owner_link(&f.state, f.community, &key, &owner).await;
+                if stale {
+                    assert_eq!(stored, None);
+                    let refusal = result.unwrap_err();
+                    assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+                    assert_eq!(
+                        refusal.auth_result(),
+                        AuthResult::Denied(crate::access::AuthReason::Restricted)
+                    );
+                } else {
+                    assert_eq!(result.ok(), Some(Some(owner)));
+                    assert_eq!(stored, Some(OwnerLink::Linked));
+                }
+            }
+        }
+
+        /// HTTP admission replays: verifier success opens a session that ends
+        /// in exactly one admission, and a grant removed after verification
+        /// but before the shared-storage recheck ends it in a denial.
+        /// Mutations: a recheck that ignores storage (`virtual_http_denial`
+        /// returning `None`) admits the removed key, which replay rejects;
+        /// dropping the allow's record or the drop guard leaves a session
+        /// pending; recording no verification loses the session.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_admission_replays_and_rechecks_the_grant_after_verification() {
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            use buzz_conformance::nip_fi::{
+                check_fi_trace, Expect, FiAction, FiEvidence, FiStep,
+                FiTransport::Http,
+                FiVerdict::{Allow, Deny},
+            };
+            let mut f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .expect("connect test database"),
+            )
+            .await;
+            let tracer = f.trace();
+            let (client, agent, owner, other) = (
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+            );
+            for key in [&client, &owner] {
+                f.edit(key, true).await;
+            }
+            async fn admit(
+                f: &Fixture,
+                signer: &nostr::Keys,
+                owner: Option<&nostr::Keys>,
+                proven: &nostr::Keys,
+            ) -> Result<(), StatusCode> {
+                let (headers, proven) = (f.carrier(signer, owner), proven.public_key());
+                let slot = AccessSlot::default();
+                let admission = admit_nip_fi_http(
+                    &slot,
+                    &headers,
+                    || Ok(Nip98Proof::new(proven, ())),
+                    Communities::Relay(&f.state),
+                    None,
+                    NipFiMode::Enforce,
+                    &NoDenyMapConfigured,
+                    Some(&f.state),
+                );
+                with_resolved_community(Ok(f.resolved(&headers).await), admission)
+                    .await
+                    .map(drop)
+                    .map_err(|response| response.status())
+            }
+            assert_eq!(
+                admit(&f, &client, None, &client).await,
+                Ok(()),
+                "listed self"
+            );
+            assert_eq!(
+                admit(&f, &agent, Some(&owner), &agent).await,
+                Ok(()),
+                "listed owner"
+            );
+            assert_eq!(
+                admit(&f, &client, None, &other).await,
+                Err(StatusCode::FORBIDDEN),
+                "another key's proof"
+            );
+
+            // The grant goes between verification and the recheck.
+            let (arrived, release) =
+                crate::nip_fi_test_hooks::virtual_verify_hook::arm(f.community);
+            let (refused, ()) = tokio::join!(admit(&f, &client, None, &client), async {
+                arrived.await.expect("verified before the recheck");
+                f.edit(&client, false).await;
+                release.notify_one();
+            });
+            assert_eq!(refused, Err(StatusCode::FORBIDDEN), "removed after verify");
+
+            let jsonl: String = tracer
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|step| serde_json::to_string(step).expect("serialize FI step") + "\n")
+                .collect();
+            println!("\n{jsonl}");
+            let trace: Vec<FiStep> = jsonl
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("decode FI step"))
+                .collect();
+            let community = format!("https://{}", f.host());
+            let verified = Expect {
+                kind: "verified",
+                verdict: None,
+                community: Some(buzz_conformance::OpaqueId(community.clone())),
+                transport: Some(Http),
+            };
+            let admits = |verdict| Expect::at("admit", verdict, &community).on(Http);
+            let mut required = vec![verified; 4];
+            required.extend([admits(Allow), admits(Allow), admits(Deny), admits(Deny)]);
+            check_fi_trace(&trace, &required).expect("HTTP admission trace replays");
+
+            // Each verification is answered once, in order; the mismatched
+            // proof is invalid evidence; the removal lands inside the last
+            // session.
+            let shape: Vec<_> = trace
+                .iter()
+                .map(|step| match &step.action {
+                    FiAction::Admit {
+                        verdict, evidence, ..
+                    } => format!("admit/{verdict:?}/{evidence:?}"),
+                    action => action.kind().to_owned(),
+                })
+                .collect();
+            let valid = |v: &str| format!("admit/{v}/{:?}", FiEvidence::Valid);
+            assert_eq!(
+                shape,
+                [
+                    "enable".to_owned(),
+                    "grant".into(),
+                    "grant".into(),
+                    "verified".into(),
+                    valid("Allow"),
+                    "verified".into(),
+                    valid("Allow"),
+                    "verified".into(),
+                    format!("admit/Deny/{:?}", FiEvidence::Invalid),
+                    "verified".into(),
+                    "remove".into(),
+                    valid("Deny"),
+                ]
+            );
+
+            // Verifier success alone is not an admission.
+            let err = check_fi_trace(&trace[..trace.len() - 1], &[])
+                .expect_err("a verified session without an admission");
+            assert!(
+                format!("{err:?}").contains("never reached a terminal admission"),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_client_http_refuses_separate_owner() {
+            let f = crate::nip_fi_core::tests::postgres_tests::Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let client = nostr::Keys::generate();
+            f.edit(&client, true).await;
+            let key = client.public_key();
+            let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &key, "").unwrap();
+            let mut headers = f.carrier(&client, None);
+            headers.insert("x-auth-tag", tag.parse().unwrap());
+            let slot = AccessSlot::default();
+            let result = with_resolved_community(
+                Ok(f.resolved(&headers).await),
+                admit_nip_fi_http(
+                    &slot,
+                    &headers,
+                    || Ok(Nip98Proof::new(key, ())),
+                    Communities::Relay(&f.state),
+                    None,
+                    NipFiMode::Enforce,
+                    &NoDenyMapConfigured,
+                    Some(&f.state),
+                ),
+            )
+            .await;
+            assert_eq!(
+                result.err().map(|r| r.status()),
+                Some(StatusCode::FORBIDDEN)
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_client_trace_waits_for_agent_owner_verdict() {
+            let mut f = crate::nip_fi_core::tests::postgres_tests::Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let tracer = f.trace();
+            let agent = nostr::Keys::generate();
+            f.edit(&f.owner, true).await;
+            let headers = f.carrier(&agent, Some(&f.owner));
+            with_enforce_verdict(async {
+                let slot = AccessSlot::default();
+                let _ = with_resolved_community(
+                    Ok(f.resolved(&headers).await),
+                    admit_nip_fi_http(
+                        &slot,
+                        &headers,
+                        || Ok(Nip98Proof::new(agent.public_key(), ())),
+                        Communities::Relay(&f.state),
+                        None,
+                        NipFiMode::Enforce,
+                        &NoDenyMapConfigured,
+                        Some(&f.state),
+                    ),
+                )
+                .await
+                .map_err(|r| r.status())
+                .unwrap();
+                owner_refused(DenialClass::AuthorizationDenied, "owner");
+            })
+            .await;
+            use buzz_conformance::nip_fi::{FiAction, FiVerdict};
+            assert!(matches!(
+                tracer.0.lock().unwrap().last().unwrap().action,
+                FiAction::Admit {
+                    verdict: FiVerdict::Deny,
+                    ..
+                }
+            ));
+        }
+
+        /// A database handle on which only `users` reads fail: its
+        /// `search_path` puts a schema first whose `users` is a view that
+        /// errors when read, so grant and community reads resolve to
+        /// `public`. Returns the pool, an admin pool and the schema.
+        async fn owner_read_failing_pool() -> (sqlx::PgPool, sqlx::PgPool, String) {
+            let url = crate::test_support::database_url();
+            let admin = sqlx::PgPool::connect(&url).await.expect("admin pool");
+            let schema = format!("owner_read_fails_{}", uuid::Uuid::new_v4().simple());
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE VIEW {schema}.users AS \
+                 SELECT * FROM public.users WHERE 1 / (SELECT count(*) * 0 FROM public.communities) = 1;"
+            )))
+            .execute(&admin)
+            .await
+            .expect("create failing users schema");
+            let options = url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("database url")
+                .options([("search_path", format!("{schema}, public"))]);
+            let pool = sqlx::PgPool::connect_with(options)
+                .await
+                .expect("failing users pool");
+            (pool, admin, schema)
+        }
+
+        // HTTP admission reads the proven key's stored owner only for self
+        // evidence: a stored owner refuses it, and a failed owner read is
+        // `authorization unavailable` while grant reads still succeed. A
+        // delegated assertion carries its owner and skips the read.
+        // Mutations: passing `None` instead of the stored owner admits the
+        // owned self signer; mapping the owner read's `Err` to `Ok(None)`
+        // admits on the failing database; reading the owner for delegated
+        // assertions too makes the delegated agent unavailable.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn http_virtual_admission_reads_the_stored_owner_for_self_evidence() {
+            use crate::nip_fi_core::tests::postgres_tests::Fixture;
+            use DenialClass::{AuthorizationDenied, AuthorizationUnavailable};
+            let f = Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .expect("connect test database"),
+            )
+            .await;
+            let (client, owned, agent, owner) = (
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+                nostr::Keys::generate(),
+            );
+            for key in [&client, &owned, &owner] {
+                f.edit(key, true).await;
+            }
+            let scope = || Scope::Home(f.community);
+            for key in [&owned, &owner] {
+                f.state
+                    .db
+                    .ensure_user(scope(), key.public_key().as_bytes())
+                    .await
+                    .expect("ensure user");
+            }
+            assert!(f
+                .state
+                .db
+                .set_agent_owner(
+                    scope(),
+                    owned.public_key().as_bytes(),
+                    owner.public_key().as_bytes()
+                )
+                .await
+                .expect("seed stored owner"));
+            let community = Ok(f.resolved(&f.carrier(&client, None)).await);
+            let (self_signed, owned_self, delegated) = (
+                f.assertion(&client, None).await,
+                f.assertion(&owned, None).await,
+                f.assertion(&agent, Some(&owner)).await,
+            );
+            async fn deny(
+                state: &crate::state::AppState,
+                community: &Result<ResolvedCommunity, DenialClass>,
+                assertion: &VerifiedAssertion,
+                key: &nostr::Keys,
+            ) -> Option<DenialClass> {
+                let proof = Nip98Proof::new(key.public_key(), ());
+                virtual_http_denial(Some(state), community, assertion, &proof, &HeaderMap::new())
+                    .await
+            }
+
+            assert_eq!(
+                deny(&f.state, &community, &self_signed, &client).await,
+                None,
+                "unowned self admits"
+            );
+            assert_eq!(
+                deny(&f.state, &community, &owned_self, &owned).await,
+                Some(AuthorizationDenied),
+                "self evidence from a key with a stored owner is refused"
+            );
+
+            let (pool, admin, schema) = owner_read_failing_pool().await;
+            let failing = crate::state::tests::test_state_with_database_pool(pool).await;
+            assert_eq!(
+                deny(&failing, &community, &self_signed, &client).await,
+                Some(AuthorizationUnavailable),
+                "a failed owner read is unavailable"
+            );
+            assert_eq!(
+                deny(&failing, &community, &delegated, &agent).await,
+                None,
+                "a delegated assertion skips the owner read"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(&admin)
+                .await
+                .expect("drop failing users schema");
+        }
     }
 
     /// A restoring deny map refuses protected HTTP 503
@@ -2572,7 +3193,7 @@ mod tests {
         let mut state = (*crate::state::tests::test_state().await).clone();
         let closed_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
-            .connect_lazy("postgres://buzz:buzz@127.0.0.1:1/unused")
+            .connect_lazy("postgres://buzz:buzz@127.0.0.1:1/unused") // sadscan:disable np.postgres.1 -- closed-port test pool
             .expect("lazy pool");
         closed_pool.close().await;
         state.db = buzz_db::Db::from_pool(closed_pool);

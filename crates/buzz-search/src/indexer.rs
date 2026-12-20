@@ -25,6 +25,30 @@
 //! operator replaces it. An unready or broken `building` generation is logged
 //! and skipped for that pass so live indexing into `active` is never paused
 //! or stopped.
+//!
+//! With [`Indexer::with_flags`], the lease holder reads three process-wide
+//! flags at the start of every pass, so a change applies at the next pass
+//! with no restart, and never to a pass already running. That is usually
+//! within about 15 seconds (`PASS_DRAIN_BUDGET` plus `POLL_INTERVAL`), but
+//! up to about 2 minutes when bulk requests in flight run to their write
+//! budget (`BULK_TIMEOUT`) and the indexer then backs off from failures or
+//! throttling (up to `MAX_BACKOFF`):
+//!
+//! | Flag | Default | Effect |
+//! |------|---------|--------|
+//! | `buzz.relay.search.indexer-workers` | `0` | A positive value lowers the drain workers, clamped to `1..=` the startup count; `0`, a negative value or no value means the startup count. |
+//! | `buzz.relay.search.backfill-enabled` | `true` | `false` queues no backfill (into `active` or a `building` generation); queued rows, live changes and parked retries still drain. |
+//! | `buzz.relay.search.indexer-enabled` | `true` | `false` sends nothing to the cluster: no index checks or creation, backfill, drain or parked retries. The lease is kept and the queue gauges keep reporting. |
+//!
+//! Until the flag provider has initialized (LaunchDarkly before its first
+//! data arrives), the lease holder treats indexing as paused, since the
+//! provider would answer with the defaults rather than the operator's
+//! values; it starts on the first read that allows indexing. A provider that
+//! panics leaves the settings last read in force for that pass, and a
+//! panic before any read leaves indexing paused.
+//!
+//! The lease holder also measures how long a sample of new messages takes to
+//! become searchable, refresh included (see the `visibility` module).
 
 mod prepare;
 
@@ -33,20 +57,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use buzz_db::search_index::{IndexGeneration, IndexState};
-use buzz_db::search_outbox::{self, GenerationOutcome};
-use buzz_db::{Db, DbError};
+use buzz_db::search_index::{IndexGeneration, IndexState, SearchIndexStore};
+use buzz_db::search_outbox::{self, GenerationOutcome, SearchOutboxStore};
+use buzz_db::{Db, DbError, SearchIndexerPool};
 use tracing::{debug, error, info, warn};
 
 use crate::opensearch::{SearchIndex, BULK_TIMEOUT};
 use crate::SearchError;
 use buzz_core::CommunityId;
 
+mod visibility;
+
+pub use visibility::{
+    PROBE_DEADLINE, PROBE_SPACING, VISIBILITY_HISTOGRAM, VISIBILITY_PROBES_COUNTER,
+};
+
 /// Deployment-global advisory lock electing the indexing instance.
 const INDEXER_LOCK_KEY: i64 = 0x4255_5A5A_5345_4152;
 
-/// Outbox rows per batch, and so documents per bulk request.
-const BATCH_SIZE: i64 = 500;
+/// Default outbox rows per batch, and so documents per bulk request.
+pub const DEFAULT_BATCH_SIZE: i64 = 2_000;
+
+/// Maximum outbox rows per batch accepted from configuration.
+pub const MAX_BATCH_SIZE: i64 = 10_000;
 
 /// Parked rows retried per rate-limited retry pass, smaller than a normal
 /// batch so parked retries never starve live writes.
@@ -54,9 +87,6 @@ const PARKED_BATCH_SIZE: i64 = 50;
 
 /// Minimum wait before retrying parked rows, and between parked retry passes.
 const PARKED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Backfill queues keys only while the outbox holds fewer rows than this.
-const BACKFILL_OUTBOX_BOUND: i64 = 4 * BATCH_SIZE;
 
 /// How often an idle leader checks the queue, and a follower the lease.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -86,6 +116,44 @@ pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 /// build is running). Surfaces backlog accumulating while a `building`
 /// generation is skipped (settling, backing off, or broken).
 pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
+
+/// Counter of documents the indexer wrote (`op="write"`) to or removed
+/// (`op="remove"`) from the `building` generation's index. It is apart from
+/// `buzz_search_indexed_documents_total`, which counts the `active` generation
+/// only, so summing that counter by `op` does not count a dual-written
+/// document twice. It shows a blue/green build's write throughput.
+pub const BUILDING_INDEXED_DOCUMENTS_COUNTER: &str = "buzz_search_building_indexed_documents_total";
+
+/// The indexer flags' values for one pass, as the relay reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexerFlags {
+    /// `buzz.relay.search.indexer-enabled`: `false` pauses all indexing.
+    pub indexing: bool,
+    /// `buzz.relay.search.backfill-enabled`: `false` pauses backfill.
+    pub backfill: bool,
+    /// `buzz.relay.search.indexer-workers`: a positive value lowers the
+    /// drain workers below the startup count.
+    pub workers: i64,
+}
+
+/// Reads [`IndexerFlags`] for the next pass, or `None` while the flag
+/// provider has not initialized.
+pub type IndexerFlagsGetter = Arc<dyn Fn() -> Option<IndexerFlags> + Send + Sync>;
+
+/// Gauge the indexer lease holder sets every pass to the drain workers in
+/// effect, after `buzz.relay.search.indexer-workers`. A relay that loses the lease sets
+/// it to 0.
+pub const WORKERS_GAUGE: &str = "buzz_search_indexer_workers";
+
+/// Gauge the indexer lease holder sets every pass to 1 while
+/// `buzz.relay.search.indexer-enabled` allows indexing and 0 while it pauses it. A
+/// relay that loses the lease sets it to 0.
+pub const INDEXER_ENABLED_GAUGE: &str = "buzz_search_indexer_enabled";
+
+/// Gauge the indexer lease holder sets every pass to 1 while
+/// `buzz.relay.search.backfill-enabled` allows backfill and 0 while it pauses it. A
+/// relay that loses the lease sets it to 0.
+pub const BACKFILL_ENABLED_GAUGE: &str = "buzz_search_backfill_enabled";
 
 /// Longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -230,18 +298,22 @@ enum PassOutcome {
 }
 
 /// Shared handle to the leader's session advisory lock so `pass()` and
-/// concurrent `drain_worker()` tasks can re-check liveness mid-pass.
+/// concurrent `drain_worker()` tasks can re-check liveness mid-pass. It also
+/// owns the lease holder's visibility probe, which stops with the lease.
 #[derive(Clone)]
 struct LeaseGuard {
     leader: Arc<tokio::sync::Mutex<buzz_db::SessionLeader>>,
     lost: Arc<AtomicBool>,
+    probe: Arc<visibility::ProbeSlot>,
 }
 
 impl LeaseGuard {
-    fn new(leader: buzz_db::SessionLeader) -> Self {
+    /// The lease `leader` holds, which owns `probe`.
+    fn new(leader: buzz_db::SessionLeader, probe: visibility::ProbeSlot) -> Self {
         Self {
             leader: Arc::new(tokio::sync::Mutex::new(leader)),
             lost: Arc::new(AtomicBool::new(false)),
+            probe: Arc::new(probe),
         }
     }
 
@@ -252,6 +324,9 @@ impl LeaseGuard {
         let live = self.leader.lock().await.is_live().await;
         if !live {
             self.lost.store(true, Ordering::Relaxed);
+            // The probe stops now, not when the pass ends, and no worker
+            // still running offers it another.
+            self.probe.close();
         }
         live
     }
@@ -261,37 +336,93 @@ impl LeaseGuard {
     }
 }
 
+/// The flags one leader pass runs under, read once at its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PassSettings {
+    indexing: bool,
+    backfill: bool,
+    workers: usize,
+}
+
+impl PassSettings {
+    /// Every flag at its default: indexing and backfill on, `workers` workers.
+    fn defaults(workers: usize) -> Self {
+        Self {
+            indexing: true,
+            backfill: true,
+            workers,
+        }
+    }
+
+    fn publish(self) {
+        metrics::gauge!(WORKERS_GAUGE).set(self.workers as f64);
+        metrics::gauge!(INDEXER_ENABLED_GAUGE).set(f64::from(u8::from(self.indexing)));
+        metrics::gauge!(BACKFILL_ENABLED_GAUGE).set(f64::from(u8::from(self.backfill)));
+    }
+}
+
+/// The drain workers a `buzz.relay.search.indexer-workers` value asks for under
+/// `ceiling`: a positive value clamped to `1..=ceiling`, otherwise `ceiling`.
+fn flag_workers(value: i64, ceiling: usize) -> usize {
+    if value <= 0 {
+        return ceiling;
+    }
+    usize::try_from(value).map_or(ceiling, |value| value.min(ceiling))
+}
+
+/// The relay's flag reader, for [`Indexer::with_flags`].
+#[derive(Clone)]
+struct FlagsReader(IndexerFlagsGetter);
+
+impl std::fmt::Debug for FlagsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexerFlags")
+    }
+}
+
 /// Moves queued events from `search_outbox` into a [`SearchIndex`].
 #[derive(Debug, Clone)]
 pub struct Indexer {
     db: Db,
+    outbox: SearchOutboxStore,
+    generations: SearchIndexStore,
     index: SearchIndex,
     batch_size: i64,
     parked_batch_size: i64,
     parked_retry_interval: Duration,
-    backfill_bound: i64,
+    backfill_bound: Option<i64>,
     workers: usize,
     new_index_settle: Duration,
     pass_drain_budget: Duration,
+    probe_deadline: Duration,
+    probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
+    flags: Option<FlagsReader>,
 }
 
 impl Indexer {
-    /// An indexer reading the outbox from `db` and writing `index`.
+    /// An indexer reading the outbox from `db` and writing `index`. It takes
+    /// the indexer lease on `db`'s writer pool, and runs every other query
+    /// there too unless [`Indexer::with_pool`] gives it a pool of its own.
     pub fn new(db: Db, index: SearchIndex) -> Self {
         Self {
+            outbox: db.search_outbox_store(),
+            generations: db.search_index_store(),
             db,
             index,
-            batch_size: BATCH_SIZE,
+            batch_size: DEFAULT_BATCH_SIZE,
             parked_batch_size: PARKED_BATCH_SIZE,
             parked_retry_interval: PARKED_RETRY_INTERVAL,
-            backfill_bound: BACKFILL_OUTBOX_BOUND,
+            backfill_bound: None,
             workers: 1,
             new_index_settle: NEW_INDEX_SETTLE,
             pass_drain_budget: PASS_DRAIN_BUDGET,
+            probe_deadline: PROBE_DEADLINE,
+            probe_spacing: PROBE_SPACING,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
+            flags: None,
         }
     }
 
@@ -309,11 +440,96 @@ impl Indexer {
         self
     }
 
+    /// Run every query but the lease attempt on `pool`: claims, backfill,
+    /// parked retries, generation reads and gauges. The lease attempt stays
+    /// on the serving pool, since every relay retries it, and the connection
+    /// that wins it leaves its pool, so only the lease holder connects here.
+    /// Also runs the [`SearchIndexerPool::workers`] the pool was sized for,
+    /// replacing any earlier [`Indexer::with_workers`].
+    pub fn with_pool(mut self, pool: &SearchIndexerPool) -> Self {
+        self.outbox = pool.search_outbox_store();
+        self.generations = pool.search_index_store();
+        self.workers = pool.workers();
+        self
+    }
+
     /// Run `workers` (at least one) batches at once when draining, of one
     /// community or several. This also bounds the bulk requests in flight.
+    /// For an indexer without its own pool; [`Indexer::with_pool`] sets the
+    /// workers from the pool. Under [`Indexer::with_flags`] it is the ceiling
+    /// `buzz.relay.search.indexer-workers` can lower.
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
         self
+    }
+
+    /// Read the [`IndexerFlags`] from `flags` at the start of every pass of [`Indexer::run`]. Without it every flag keeps
+    /// its default. The tool entry points ([`Indexer::backfill`],
+    /// [`Indexer::drain`] and [`Indexer::retry_parked`]) never read them.
+    pub fn with_flags(mut self, flags: IndexerFlagsGetter) -> Self {
+        self.flags = Some(FlagsReader(flags));
+        self
+    }
+
+    /// The settings in force before any flag read: the defaults, but with
+    /// [`Indexer::with_flags`] paused, so a provider that has never answered
+    /// starts nothing.
+    fn unread_settings(&self) -> PassSettings {
+        PassSettings {
+            indexing: self.flags.is_none(),
+            ..PassSettings::defaults(self.workers)
+        }
+    }
+
+    /// Read the flags for the next pass, log a change from `applied` and
+    /// record it there, and publish the result's gauges.
+    fn apply_settings(&self, applied: &mut PassSettings) -> PassSettings {
+        let settings = self.pass_settings(*applied);
+        if settings != *applied {
+            info!(
+                indexing = settings.indexing,
+                backfill = settings.backfill,
+                workers = settings.workers,
+                previous_workers = applied.workers,
+                ceiling = self.workers,
+                "search indexer settings changed"
+            );
+            *applied = settings;
+        }
+        settings.publish();
+        settings
+    }
+
+    /// The flags for the next pass. Indexing is paused while the provider
+    /// has not initialized, because until then it answers with the declared
+    /// defaults, not the operator's values. A panicking evaluator leaves
+    /// `last`, the settings in force, unchanged.
+    fn pass_settings(&self, last: PassSettings) -> PassSettings {
+        let defaults = PassSettings::defaults(self.workers);
+        let Some(FlagsReader(flags)) = &self.flags else {
+            return defaults;
+        };
+        let read = std::panic::AssertUnwindSafe(|| {
+            let Some(read) = flags() else {
+                debug!("flag provider not initialized; search indexing stays paused");
+                return PassSettings {
+                    indexing: false,
+                    ..defaults
+                };
+            };
+            PassSettings {
+                indexing: read.indexing,
+                backfill: read.backfill,
+                workers: flag_workers(read.workers, self.workers),
+            }
+        });
+        std::panic::catch_unwind(read).unwrap_or_else(|_| {
+            error!(
+                indexing = last.indexing,
+                "search indexer flag evaluation panicked; this pass keeps the settings in force"
+            );
+            last
+        })
     }
 
     /// Claim at most `rows` outbox rows per bulk request, and backfill as
@@ -332,7 +548,7 @@ impl Indexer {
 
     /// Backfill only while the outbox holds fewer than `rows` rows.
     pub fn with_backfill_bound(mut self, rows: i64) -> Self {
-        self.backfill_bound = rows;
+        self.backfill_bound = Some(rows);
         self
     }
 
@@ -340,6 +556,21 @@ impl Indexer {
     /// after [`PASS_DRAIN_BUDGET`], and start the next pass.
     pub fn with_pass_drain_budget(mut self, budget: Duration) -> Self {
         self.pass_drain_budget = budget;
+        self
+    }
+
+    /// Give up a visibility probe after `deadline`, instead of after
+    /// [`PROBE_DEADLINE`]. For tests.
+    pub fn with_visibility_probe_deadline(mut self, deadline: Duration) -> Self {
+        self.probe_deadline = deadline;
+        self
+    }
+
+    /// Start visibility probes at least `spacing`, plus jitter, apart,
+    /// instead of [`PROBE_SPACING`]; zero lets a probe start as soon as the
+    /// last one ends. For tests.
+    pub fn with_visibility_probe_spacing(mut self, spacing: Duration) -> Self {
+        self.probe_spacing = spacing;
         self
     }
 
@@ -366,20 +597,28 @@ impl Indexer {
             .ok_or_else(|| {
                 SearchError::Engine("no writable search index generation is recorded".into())
             })?;
-        self.backfill_into(generation).await
+        self.backfill_into(generation, self.workers).await
     }
 
-    async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
-        let outbox = self.db.search_outbox_store();
+    /// Queue ceiling below which backfill adds more rows for `workers`.
+    /// Defaults to four batches for one worker, or two batches per worker
+    /// (whichever is larger) when multiple workers drain concurrently.
+    fn effective_backfill_bound(&self, workers: usize) -> i64 {
+        let base = self.backfill_bound.unwrap_or(4 * self.batch_size);
+        if workers > 1 {
+            base.max(2 * workers as i64 * self.batch_size)
+        } else {
+            base
+        }
+    }
+
+    /// Backfill for a drain of `workers` workers.
+    async fn backfill_into(&self, generation: i64, workers: usize) -> Result<u64, IndexerError> {
+        let outbox = &self.outbox;
         let mut queued = 0u64;
         // With several workers, queue two batches per worker, so each has
         // full batches and the serial backfill runs less often.
-        let bound = if self.workers > 1 {
-            self.backfill_bound
-                .max(2 * self.workers as i64 * self.batch_size)
-        } else {
-            self.backfill_bound
-        };
+        let bound = self.effective_backfill_bound(workers);
         while outbox.backfill_outbox_below(bound).await? {
             let Some(step) = outbox
                 .backfill_step(self.batch_size, &[], generation)
@@ -419,18 +658,20 @@ impl Indexer {
         let targets = self.tool_targets().await?;
         let building_backoff = BuildingBackoff::default();
         let (report, _) = self
-            .drain_with_lease(None, &targets, &building_backoff)
+            .drain_with_lease(None, &targets, &building_backoff, self.workers)
             .await?;
         Ok(report)
     }
 
-    /// Drain the outbox into `targets`. Under a lease, stop claiming once the
-    /// pass drain budget is spent; the flag returned says so.
+    /// Drain the outbox into `targets` with `workers` workers. Under a lease,
+    /// stop claiming once the pass drain budget is spent; the flag returned
+    /// says so.
     async fn drain_with_lease(
         &self,
         lease: Option<&LeaseGuard>,
         targets: &[Target],
         building_backoff: &BuildingBackoff,
+        workers: usize,
     ) -> Result<(DrainReport, bool), IndexerError> {
         let started = Instant::now();
         let deadline = lease.map(|_| started + self.pass_drain_budget);
@@ -450,7 +691,7 @@ impl Indexer {
                 }
             }
         };
-        if self.workers == 1 {
+        if workers == 1 {
             let mut worker_report = DrainReport::default();
             let outcome = self
                 .drain_worker(
@@ -461,12 +702,13 @@ impl Indexer {
                     building_backoff,
                     deadline,
                     &cut_short,
+                    workers,
                 )
                 .await;
             keep(worker_report, outcome);
         } else {
-            let mut workers = tokio::task::JoinSet::new();
-            for _ in 0..self.workers {
+            let mut running = tokio::task::JoinSet::new();
+            for _ in 0..workers {
                 let (indexer, stop, lease, targets, building_backoff, cut_short) = (
                     self.clone(),
                     Arc::clone(&stop),
@@ -475,7 +717,7 @@ impl Indexer {
                     building_backoff.clone(),
                     Arc::clone(&cut_short),
                 );
-                workers.spawn(async move {
+                running.spawn(async move {
                     let mut worker_report = DrainReport::default();
                     let outcome = indexer
                         .drain_worker(
@@ -486,12 +728,13 @@ impl Indexer {
                             &building_backoff,
                             deadline,
                             &cut_short,
+                            workers,
                         )
                         .await;
                     (worker_report, outcome)
                 });
             }
-            while let Some(joined) = workers.join_next().await {
+            while let Some(joined) = running.join_next().await {
                 match joined {
                     Ok((worker_report, outcome)) => keep(worker_report, outcome),
                     Err(error) => keep(
@@ -510,7 +753,7 @@ impl Indexer {
             // backfills and failures are worth an info line.
             if report.batches > 1 || report.failed > 0 || report.parked > 0 {
                 info!(
-                    workers = self.workers,
+                    workers,
                     batches = report.batches,
                     written = report.written,
                     removed = report.removed,
@@ -522,7 +765,7 @@ impl Indexer {
                 );
             } else {
                 debug!(
-                    workers = self.workers,
+                    workers,
                     batches = report.batches,
                     written = report.written,
                     removed = report.removed,
@@ -559,8 +802,7 @@ impl Indexer {
             .map(|t| t.generation.generation)
             .collect();
         let Some(batch) = self
-            .db
-            .search_outbox_store()
+            .outbox
             .claim_parked_batch_for(limit, self.parked_retry_interval, &[], &writable_gens)
             .await?
         else {
@@ -568,7 +810,14 @@ impl Indexer {
         };
         let mut report = DrainReport::default();
         let outcome = self
-            .apply_batch(batch, &mut report, None, &active_targets, building_backoff)
+            .apply_batch(
+                batch,
+                &mut report,
+                None,
+                &active_targets,
+                building_backoff,
+                None,
+            )
             .await;
         self.publish_parked_counts().await;
         match outcome? {
@@ -577,8 +826,8 @@ impl Indexer {
         }
     }
 
-    /// One worker's share of a drain. It claims no batch after `deadline`,
-    /// setting `cut_short` instead.
+    /// One of `workers` workers' share of a drain. It claims no batch after
+    /// `deadline`, setting `cut_short` instead.
     #[allow(clippy::too_many_arguments)]
     async fn drain_worker(
         &self,
@@ -589,6 +838,7 @@ impl Indexer {
         building_backoff: &BuildingBackoff,
         deadline: Option<Instant>,
         cut_short: &AtomicBool,
+        workers: usize,
     ) -> Result<(), IndexerError> {
         let mut skipped: Vec<CommunityId> = Vec::new();
         let mut failure = None;
@@ -609,16 +859,22 @@ impl Indexer {
                 .map(|t| t.generation.generation)
                 .collect();
             let Some(batch) = self
-                .db
-                .search_outbox_store()
-                .claim_batch_share_for(self.batch_size, &skipped, self.workers, &writable_gens)
+                .outbox
+                .claim_batch_share_for(self.batch_size, &skipped, workers, &writable_gens)
                 .await?
             else {
                 break;
             };
             let community = batch.community();
             match self
-                .apply_batch(batch, report, Some(stop), &active_targets, building_backoff)
+                .apply_batch(
+                    batch,
+                    report,
+                    Some(stop),
+                    &active_targets,
+                    building_backoff,
+                    lease,
+                )
                 .await?
             {
                 BatchOutcome::Continue => {}
@@ -636,7 +892,9 @@ impl Indexer {
     /// within the batch's write budget), settle its outbox rows per
     /// generation (splitting on divergence, narrowing to newly writable
     /// generations, and clearing parked rows per generation), and update
-    /// metrics.
+    /// metrics. Under a `lease`, once the batch has committed, offer its
+    /// visibility probe the batch's first new message if the active
+    /// generation took it.
     async fn apply_batch(
         &self,
         batch: search_outbox::SearchOutboxBatch,
@@ -644,6 +902,7 @@ impl Indexer {
         stop: Option<&AtomicBool>,
         targets: &[Target],
         building_backoff: &BuildingBackoff,
+        lease: Option<&LeaseGuard>,
     ) -> Result<BatchOutcome, IndexerError> {
         let community = batch.community();
         if batch.is_empty() {
@@ -651,6 +910,9 @@ impl Indexer {
             return Ok(BatchOutcome::Continue);
         }
         let budget = write_budget(batch.idle_limit);
+        let probe = lease.map(|lease| &lease.probe);
+        let candidate = probe.and_then(|_| batch.new_messages().first().copied());
+        let mut sample = None;
 
         // One target's planned write and its result.
         struct TargetWriteResult {
@@ -883,6 +1145,8 @@ impl Indexer {
         let mut total_removed = 0u64;
         let mut active_written = 0u64;
         let mut active_removed = 0u64;
+        let mut building_written = 0u64;
+        let mut building_removed = 0u64;
         let mut total_failed = 0u64;
         let mut total_parked = 0u64;
         let mut any_throttled = false;
@@ -909,6 +1173,9 @@ impl Indexer {
                     if item.is_active {
                         active_written += written;
                         active_removed += removed;
+                    } else {
+                        building_written += written;
+                        building_removed += removed;
                     }
                     total_failed += outcome.failed.len() as u64;
                     total_parked += outcome.rejected.len() as u64;
@@ -950,6 +1217,17 @@ impl Indexer {
                         );
                         metrics::counter!("buzz_search_index_version_conflicts_total")
                             .increment(outcome.conflicts as u64);
+                    }
+                    if let Some(message) = candidate.filter(|message| {
+                        item.is_active
+                            && item.doc_ids.contains(&message.event_id)
+                            && !outcome.failed.contains(&message.event_id)
+                            && !outcome.rejected.contains(&message.event_id)
+                    }) {
+                        sample = targets
+                            .iter()
+                            .find(|t| t.generation.generation == item.generation)
+                            .map(|t| (t.index.clone(), item.generation, message));
                     }
                     if outcome.throttled {
                         any_throttled = true;
@@ -1023,12 +1301,19 @@ impl Indexer {
         }
 
         batch.complete_for_generations(&gen_outcomes).await?;
-        // Count the active generation only so throughput metrics do not double
-        // while a building generation is dual-written.
+        if let (Some(probe), Some((index, generation, message))) = (probe, sample) {
+            probe.offer(index, generation, community, message);
+        }
+        // Count each generation on its own counter so throughput metrics do not
+        // double while a building generation is dual-written.
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "write")
             .increment(active_written);
         metrics::counter!("buzz_search_indexed_documents_total", "op" => "remove")
             .increment(active_removed);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "write")
+            .increment(building_written);
+        metrics::counter!(BUILDING_INDEXED_DOCUMENTS_COUNTER, "op" => "remove")
+            .increment(building_removed);
         report.batches += 1;
         report.written += total_written;
         report.removed += total_removed;
@@ -1074,7 +1359,7 @@ impl Indexer {
     /// reset to 0 any community whose parked rows have cleared (including
     /// deleted communities).
     async fn publish_parked_counts(&self) {
-        match self.db.search_outbox_store().parked_counts().await {
+        match self.outbox.parked_counts().await {
             Ok(counts) => {
                 let mut current = HashSet::with_capacity(counts.len());
                 for (community, count) in counts {
@@ -1102,6 +1387,20 @@ impl Indexer {
         self.clear_published_parked();
         metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
         metrics::gauge!(BUILDING_OUTBOX_DEPTH_GAUGE).set(0.0);
+        metrics::gauge!(WORKERS_GAUGE).set(0.0);
+        metrics::gauge!(INDEXER_ENABLED_GAUGE).set(0.0);
+        metrics::gauge!(BACKFILL_ENABLED_GAUGE).set(0.0);
+    }
+
+    /// Keep the lease holder's gauges over the queue reporting while
+    /// `buzz.relay.search.indexer-enabled` pauses indexing, from Postgres alone. The
+    /// index is not checked, so [`UNAVAILABLE_GAUGE`] reads 0, as on a relay
+    /// without the lease.
+    async fn publish_paused_gauges(&self) {
+        metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
+        self.publish_backfill_progress().await;
+        self.publish_building_outbox_depth().await;
+        self.publish_parked_counts().await;
     }
 
     /// Reset previously published `buzz_search_outbox_parked` gauges to 0 when
@@ -1123,7 +1422,7 @@ impl Indexer {
     /// `active` generation (every community when none is recorded): on taking
     /// the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
-        let remaining = match self.db.search_index_store().writable().await {
+        let remaining = match self.generations.writable().await {
             // Generation numbers start at 1, so no progress counts for 0.
             Ok(writable) => {
                 let target_generation = writable
@@ -1131,10 +1430,7 @@ impl Indexer {
                     .find(|g| g.state == IndexState::Building)
                     .or_else(|| writable.iter().find(|g| g.state == IndexState::Active))
                     .map_or(0, |g| g.generation);
-                self.db
-                    .search_outbox_store()
-                    .backfill_remaining(target_generation)
-                    .await
+                self.outbox.backfill_remaining(target_generation).await
             }
             Err(error) => Err(error),
         };
@@ -1149,11 +1445,10 @@ impl Indexer {
     /// Set [`BUILDING_OUTBOX_DEPTH_GAUGE`] from the count of unparked outbox
     /// rows tagged for the `building` generation, or `0` when no build exists.
     async fn publish_building_outbox_depth(&self) {
-        let depth = match self.db.search_index_store().writable().await {
+        let depth = match self.generations.writable().await {
             Ok(writable) => {
                 if let Some(building) = writable.iter().find(|g| g.state == IndexState::Building) {
-                    self.db
-                        .search_outbox_store()
+                    self.outbox
                         .generation_queued_count(building.generation)
                         .await
                 } else {
@@ -1179,7 +1474,8 @@ impl Indexer {
     /// follow at once.
     ///
     /// `settled` names the generations this lease holder has made sure are at
-    /// least the settle time old.
+    /// least the settle time old. `settings` fixes the workers and whether to
+    /// backfill for the whole pass.
     async fn pass(
         &self,
         lease: &LeaseGuard,
@@ -1187,6 +1483,7 @@ impl Indexer {
         building_backoff: &BuildingBackoff,
         last_parked_retry: &mut Option<Instant>,
         parked_recovering: &mut bool,
+        settings: PassSettings,
     ) -> Result<PassOutcome, IndexerError> {
         let targets = match self.prepare(lease, settled, building_backoff).await? {
             Ok(targets) => targets,
@@ -1199,6 +1496,9 @@ impl Indexer {
             .ok_or_else(|| {
                 SearchError::Engine("no active search index generation prepared".into())
             })?;
+        // After a promote or replace, a probe of the old index measures an
+        // index searches no longer read.
+        lease.probe.keep_generation(active_generation);
         // Backfill the settled `building` generation when present; otherwise
         // `active`. If a `building` generation exists in Postgres but is still
         // settling (omitted from `targets`), `search_backfill::step`'s
@@ -1208,9 +1508,17 @@ impl Indexer {
             .find(|t| t.generation.state == IndexState::Building)
             .map(|t| t.generation.generation)
             .unwrap_or(active_generation);
-        let backfilled = self.backfill_into(backfill_generation).await?;
+        let backfilled = if settings.backfill {
+            self.backfill_into(backfill_generation, settings.workers)
+                .await?
+        } else {
+            // Paused: the stored progress, which no step advances, keeps
+            // reporting what is left.
+            self.publish_backfill_progress().await;
+            0
+        };
         let drained = self
-            .drain_with_lease(Some(lease), &targets, building_backoff)
+            .drain_with_lease(Some(lease), &targets, building_backoff, settings.workers)
             .await;
         if lease.is_lost() {
             return Ok(PassOutcome::LeaseLost);
@@ -1271,8 +1579,13 @@ impl Indexer {
     /// lease attempts instead of polling Postgres in step. Failed lease
     /// attempts and failed passes back off up to [`MAX_BACKOFF`]; so does
     /// throttling, which is counted and logged apart from failures.
+    ///
+    /// While `buzz.relay.search.indexer-enabled` pauses indexing, or the flag provider
+    /// has not initialized, the lease holder keeps the lease, checks it and
+    /// the flags every poll interval, and only publishes its queue gauges.
     pub async fn run(self) {
         tokio::time::sleep(POLL_INTERVAL.mul_f64(rand::random::<f64>())).await;
+        let mut applied = self.unread_settings();
         let mut leader: Option<LeaseGuard> = None;
         let mut settled: HashSet<i64> = HashSet::new();
         let building_backoff = BuildingBackoff::default();
@@ -1293,10 +1606,14 @@ impl Indexer {
                 }
             }
             if leader.is_none() {
+                // On the serving pool, not the indexer's: see `with_pool`.
                 match self.db.try_lock_session_leader(INDEXER_LOCK_KEY).await {
                     Ok(Some(acquired)) => {
                         info!("acquired the search indexer lease");
-                        leader = Some(LeaseGuard::new(acquired));
+                        leader = Some(LeaseGuard::new(
+                            acquired,
+                            visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
+                        ));
                         self.leading.store(true, Ordering::Relaxed);
                         settled.clear();
                         building_backoff.clear();
@@ -1316,16 +1633,24 @@ impl Indexer {
             }
             let mut backfilling = false;
             if let Some(guard) = leader.as_ref() {
-                match self
-                    .pass(
+                let settings = self.apply_settings(&mut applied);
+                let outcome = if settings.indexing {
+                    self.pass(
                         guard,
                         &mut settled,
                         &building_backoff,
                         &mut last_parked_retry,
                         &mut parked_recovering,
+                        settings,
                     )
                     .await
-                {
+                } else {
+                    // A probe would record a sample the pause is not part of.
+                    guard.probe.abort();
+                    self.publish_paused_gauges().await;
+                    Ok(PassOutcome::Idle)
+                };
+                match outcome {
                     Ok(PassOutcome::Idle) => {
                         failures = 0;
                         throttled = 0;
@@ -1401,6 +1726,68 @@ mod tests {
         );
     }
 
+    /// The relay sizes the pool and the workers from one number.
+    /// Mutation: drop the workers line in `with_pool` → RED.
+    #[tokio::test]
+    async fn an_indexer_runs_the_workers_its_pool_was_sized_for() {
+        let url = "postgres://u@127.0.0.1:1/db";
+        let db = Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(url)
+                .expect("lazy pool"),
+        );
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:1".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+        let pool = SearchIndexerPool::connect(
+            &buzz_db::DbConfig {
+                database_url: url.into(),
+                ..buzz_db::DbConfig::default()
+            },
+            5,
+        )
+        .expect("indexer pool");
+        let indexer = Indexer::new(db, index).with_workers(1).with_pool(&pool);
+        assert_eq!((indexer.workers, pool.pool_stats().max), (5, 7));
+    }
+
+    #[tokio::test]
+    async fn backfill_bound_scales_with_batch_size_and_workers() {
+        let url = "postgres://u@127.0.0.1:1/db";
+        let db = Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy(url)
+                .expect("lazy pool"),
+        );
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:1".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+        let default_indexer = Indexer::new(db.clone(), index.clone());
+        assert_eq!(default_indexer.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(default_indexer.effective_backfill_bound(1), 8_000);
+        assert_eq!(default_indexer.effective_backfill_bound(4), 16_000);
+
+        let smaller_batch = Indexer::new(db.clone(), index.clone()).with_batch_size(500);
+        assert_eq!(smaller_batch.effective_backfill_bound(1), 2_000);
+        assert_eq!(smaller_batch.effective_backfill_bound(4), 4_000);
+
+        let explicit = Indexer::new(db, index)
+            .with_batch_size(2_000)
+            .with_backfill_bound(500);
+        assert_eq!(explicit.effective_backfill_bound(1), 500);
+        assert_eq!(explicit.effective_backfill_bound(4), 16_000);
+    }
+
     #[test]
     fn backoff_grows_to_a_cap_with_jitter() {
         let idle: Vec<Duration> = (0..64).map(|_| backoff(0)).collect();
@@ -1417,5 +1804,73 @@ mod tests {
             assert!(wait >= POLL_INTERVAL, "{failures}: {wait:?}");
         }
         assert!(backoff(8) >= MAX_BACKOFF / 2);
+    }
+
+    #[test]
+    fn the_workers_flag_only_lowers_the_startup_count() {
+        // (flag value, startup count, workers in effect)
+        let rows = [
+            (0, 8, 8),
+            (-3, 8, 8),
+            (1, 8, 1),
+            (3, 8, 3),
+            (8, 8, 8),
+            (500, 8, 8),
+            (i64::MAX, 8, 8),
+            (2, 1, 1),
+        ];
+        for (value, ceiling, workers) in rows {
+            assert_eq!(
+                flag_workers(value, ceiling),
+                workers,
+                "{value} under {ceiling}"
+            );
+        }
+    }
+
+    /// Flags that pause everything and ask for one worker, or panic.
+    fn flags(panics: bool) -> IndexerFlagsGetter {
+        Arc::new(move || {
+            assert!(!panics, "injected evaluation panic");
+            Some(IndexerFlags {
+                indexing: false,
+                backfill: false,
+                workers: 1,
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn pass_settings_follow_the_flags_and_a_panic_keeps_the_last() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://localhost:9200".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "unused-".into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+        let indexer = Indexer::new(Db::from_pool(pool), index).with_workers(4);
+        let defaults = PassSettings::defaults(4);
+        assert_eq!(indexer.pass_settings(defaults), defaults, "no flags");
+        let flagged = indexer.clone().with_flags(flags(false));
+        assert_eq!(
+            flagged.pass_settings(defaults),
+            PassSettings {
+                indexing: false,
+                backfill: false,
+                workers: 1
+            }
+        );
+        let panicking = indexer.with_flags(flags(true));
+        assert_eq!(panicking.pass_settings(defaults), defaults, "a panic");
+        // A panic on the first read, before any value was read, starts
+        // nothing.
+        let unread = panicking.unread_settings();
+        assert!(!unread.indexing);
+        assert_eq!(panicking.pass_settings(unread), unread, "a first panic");
     }
 }

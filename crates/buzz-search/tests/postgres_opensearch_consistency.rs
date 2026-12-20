@@ -149,6 +149,7 @@ impl Proxy {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix.into(),
+            index_settings: Default::default(),
         })
         .expect("proxied client")
     }
@@ -1412,6 +1413,7 @@ async fn run(db: &Db, seed: u64, ops: usize) -> Result<RunReport, Vec<String>> {
         basic_auth: None,
         aws_sigv4: None,
         index_prefix: prefix.clone(),
+        index_settings: Default::default(),
     })
     .expect("client");
     direct.ensure().await.expect("create index");

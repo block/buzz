@@ -2,7 +2,6 @@ use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::{
     http::IntakeLimits,
-    intake::RateLimiter,
     postgres::PostgresStore,
     secrets::{SecretKey, SecretKeyring},
     store::{MemoryStore, Store},
@@ -145,13 +144,16 @@ async fn exercise(store: Arc<dyn Store>) {
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
-        rate_limiter: Arc::new(RateLimiter::new(100)),
+        rate_limit_per_minute: 100,
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
         public_host: Some(Arc::from("hooks.example.org")),
+        provider_hosts: Default::default(),
     };
     let first = crate::router(state.clone());
     let second = crate::router(state);
@@ -521,6 +523,27 @@ async fn exercise(store: Arc<dyn Store>) {
         StatusCode::FORBIDDEN
     );
     assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 3);
+    // An edit verified against an owner the record no longer names is refused.
+    let stale = Operation {
+        operation_id: Uuid::new_v4(),
+        integration_id: id,
+        revision: 4,
+        mutation: Mutation::ReplaceExpressions {
+            binding: Some(OwnerEdit {
+                verified: VerifiedOwner {
+                    agent: agent.public_key(),
+                    owner: owner.public_key(),
+                },
+                recorded: stranger.public_key(),
+            }),
+            expressions: Default::default(),
+        },
+    };
+    assert!(matches!(
+        store.apply(stale, chrono::Utc::now()).await.unwrap(),
+        crate::store::ApplyOutcome::BindingConflict
+    ));
+    assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 3);
 
     let management = |app: Router, key: &Keys, host: &str, method: &str, path: &str| {
         let proof = signed_header(key, method, &format!("https://{host}{path}"), Some(b""));
@@ -674,7 +697,7 @@ async fn owner_list_pages_by_encoded_size() {
             ..Default::default()
         },
     };
-    let url = |id| format!("https://example.org/v1/webhooks/{id}");
+    let url = |id, _provider| format!("https://example.org/v1/webhooks/{id}");
     let page = owned_page(stream::iter([Ok(entry(1)), Ok(entry(2))]), false, url)
         .await
         .ok()
@@ -709,9 +732,44 @@ async fn public_management_postgres() {
 
 const ORIGIN: &str = "https://gateway.example.org";
 
+fn app_state(
+    store: Arc<MemoryStore>,
+    address: &str,
+    shared: HashMap<String, SharedSources>,
+) -> AppState {
+    AppState {
+        store,
+        secrets: Arc::new(
+            SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
+        ),
+        user_management: Some(Arc::new(
+            UserManagement::new(
+                HashMap::from([(ORIGIN.into(), address.to_owned())]),
+                RelayScheme::Http,
+                Arc::new(GatewayKeySigner::new(Keys::generate())),
+            )
+            .unwrap()
+            .with_shared_sources(shared),
+        )),
+        intake: IntakeLimits {
+            max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
+            timestamp_tolerance_seconds: 30,
+        },
+        rate_limit_per_minute: 100,
+        now: chrono::Utc::now,
+        draining: tokio_util::sync::CancellationToken::new(),
+        public_scheme: RelayScheme::Https,
+        public_host: None,
+        provider_hosts: Default::default(),
+    }
+}
+
 struct Harness {
     app: Router,
     store: Arc<MemoryStore>,
+    address: String,
     owner: Keys,
     agent: Keys,
     relay: tokio::task::JoinHandle<()>,
@@ -728,8 +786,36 @@ impl Harness {
         let agent = Keys::generate();
         let owner = Keys::generate();
         let profile = profile(&owner, &agent, "");
+        Self::serving(owner, agent, profile, HashMap::new()).await
+    }
+
+    /// `caller` signs requests; the shared agent's profile names no owner.
+    async fn shared(caller: Keys, agent: Keys, shared: SharedSources) -> Self {
+        let profile = EventBuilder::new(Kind::Metadata, "{}")
+            .tag(nostr::Tag::hashtag("buzz:integration-source"))
+            .sign_with_keys(&agent)
+            .unwrap();
+        Self::serving(
+            caller,
+            agent,
+            profile,
+            HashMap::from([(String::new(), shared)]),
+        )
+        .await
+    }
+
+    async fn serving(
+        owner: Keys,
+        agent: Keys,
+        profile: Event,
+        mut shared: HashMap<String, SharedSources>,
+    ) -> Self {
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = relay.local_addr().unwrap().to_string();
+        // Shared sources are keyed by the relay host, which is only known now.
+        if let Some(entry) = shared.remove("") {
+            shared.insert(address.clone(), entry);
+        }
         let relay = tokio::spawn(async move {
             let router = Router::new().route(
                 "/query",
@@ -741,37 +827,20 @@ impl Harness {
             axum::serve(relay, router).await.unwrap();
         });
         let store = Arc::new(MemoryStore::default());
-        let state = AppState {
-            store: store.clone(),
-            secrets: Arc::new(
-                SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
-            ),
-            user_management: Some(Arc::new(
-                UserManagement::new(
-                    HashMap::from([(ORIGIN.into(), address)]),
-                    RelayScheme::Http,
-                    Arc::new(GatewayKeySigner::new(Keys::generate())),
-                )
-                .unwrap(),
-            )),
-            intake: IntakeLimits {
-                max_body_bytes: 1024,
-                timestamp_tolerance_seconds: 30,
-            },
-            rate_limiter: Arc::new(RateLimiter::new(100)),
-            now: chrono::Utc::now,
-            draining: tokio_util::sync::CancellationToken::new(),
-            public_scheme: RelayScheme::Https,
-            public_host: None,
-        };
-        let app = crate::router(state);
         Self {
-            app,
+            app: crate::router(app_state(store.clone(), &address, shared)),
             store,
+            address,
             owner,
             agent,
             relay,
         }
+    }
+
+    /// Restart the gateway on the same store and relay with a different shared-source setting.
+    fn reconfigure(&mut self, shared: SharedSources) {
+        let shared = HashMap::from([(self.address.clone(), shared)]);
+        self.app = crate::router(app_state(self.store.clone(), &self.address, shared));
     }
 
     async fn save(
@@ -780,8 +849,21 @@ impl Harness {
         path: &str,
         body: &serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
-        let body = serde_json::to_vec(body).unwrap();
-        let header = signed_header(&self.owner, method, &format!("{ORIGIN}{path}"), Some(&body));
+        self.save_as(&self.owner, method, path, body).await
+    }
+
+    async fn save_as(
+        &self,
+        caller: &Keys,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = match body {
+            serde_json::Value::Null => Vec::new(),
+            body => serde_json::to_vec(body).unwrap(),
+        };
+        let header = signed_header(caller, method, &format!("{ORIGIN}{path}"), Some(&body));
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -804,6 +886,44 @@ impl Harness {
             "provider": provider,
             "message_expr": "payload.message",
         })
+    }
+}
+
+#[tokio::test]
+async fn delivery_urls_follow_provider_hosts() {
+    for (provider, host) in [
+        ("internal", "internal-hooks.example.org"),
+        ("github", "hooks.example.org"),
+    ] {
+        let mut h = Harness::new().await;
+        let mut state = app_state(h.store.clone(), &h.address, HashMap::new());
+        state.public_host = Some(Arc::from("hooks.example.org"));
+        state.provider_hosts = Arc::new(HashMap::from([(
+            "internal".into(),
+            "internal-hooks.example.org".into(),
+        )]));
+        h.app = crate::router(state);
+        let mut config = h.configure(provider, 1);
+        config["secret"] = "example-test-secret".into();
+        let (status, created) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let expected = format!(
+            "https://{host}/v1/webhooks/{}",
+            created["id"].as_str().unwrap()
+        );
+        assert_eq!(created["delivery_url"], expected);
+        let path = "/v1/integrations";
+        let header = signed_header(&h.owner, "GET", &format!("{ORIGIN}{path}"), Some(b""));
+        let request = Request::get(path)
+            .header("host", "gateway.example.org")
+            .header(AUTHORIZATION, header)
+            .body(Body::empty())
+            .unwrap();
+        let response = h.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["integrations"][0]["delivery_url"], expected);
     }
 }
 
@@ -881,13 +1001,19 @@ async fn registration_rejects_combined_group_action() {
 
 #[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
-    let h = Harness::new().await;
-    let config = h.configure("github", 1);
-    let (status, body) = h.save("POST", "/v1/integrations", &config).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "secret_required");
-    let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
-    assert!(h.store.applied_operation(op).await.unwrap().is_none());
+    for provider in ["github", "buildkite"] {
+        let h = Harness::new().await;
+        let mut config = h.configure(provider, 1);
+        let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "secret_required");
+        let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
+        assert!(h.store.applied_operation(op).await.unwrap().is_none());
+        config["secret"] = "example-token".into();
+        let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["provider"], provider);
+    }
 }
 
 #[tokio::test]
@@ -924,4 +1050,205 @@ async fn owner_edits_validate_expressions_and_keep_the_delivery_mode() {
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["channel_expr"], "payload.destination");
     assert_eq!(updated["delivery_mode"], "caller_selects_channel");
+}
+
+#[tokio::test]
+async fn listed_admin_manages_a_shared_agent_as_its_registered_owner() {
+    let admin = Keys::generate();
+    let other_admin = Keys::generate();
+    let agent = Keys::generate();
+    let shared = SharedSources {
+        agents: [agent.public_key()].into(),
+        admins: [admin.public_key(), other_admin.public_key()].into(),
+    };
+    let h = Harness::shared(admin.clone(), agent.clone(), shared.clone()).await;
+    let (status, created) = h
+        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let community = h
+        .store
+        .integration(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .community_host;
+    let bound = h
+        .store
+        .individual_binding(id, &community)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (bound.agent, bound.owner),
+        (agent.public_key(), admin.public_key())
+    );
+
+    let path = format!("/v1/integrations/{id}");
+    let edit = |revision: i64| {
+        serde_json::json!({
+            "operation_id": Uuid::new_v4(), "revision": revision, "message_expr": "payload.updated",
+        })
+    };
+    let secret = serde_json::json!({
+        "operation_id": Uuid::new_v4(), "revision": 2, "secret": "provider-generated-secret",
+    });
+    let none = serde_json::json!(null);
+    // Another listed admin and an unlisted caller can neither see nor take it over.
+    for caller in [&other_admin, &Keys::generate()] {
+        assert_eq!(
+            h.save_as(caller, "PUT", &path, &edit(2)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            h.save_as(caller, "PUT", &format!("{path}/secret"), &secret)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            h.save_as(caller, "POST", &format!("{path}/delete"), &none)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, page) = h.save_as(caller, "GET", "/v1/integrations", &none).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["integrations"], serde_json::json!([]));
+    }
+    let bound = h
+        .store
+        .individual_binding(id, &community)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.owner, admin.public_key());
+
+    let (status, page) = h.save("GET", "/v1/integrations", &none).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["integrations"][0]["id"], id.to_string());
+    let (status, updated) = h.save("PUT", &path, &edit(2)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, deleted) = h.save("POST", &format!("{path}/delete"), &none).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+
+    // An agent or community the setting doesn't list is refused.
+    let other_agent = SharedSources {
+        agents: [Keys::generate().public_key()].into(),
+        admins: [admin.public_key()].into(),
+    };
+    let unlisted = Harness::shared(admin.clone(), agent.clone(), other_agent).await;
+    let profile = EventBuilder::new(Kind::Metadata, "{}")
+        .tag(nostr::Tag::hashtag("buzz:integration-source"))
+        .sign_with_keys(&agent)
+        .unwrap();
+    let elsewhere = Harness::serving(
+        admin,
+        agent,
+        profile,
+        HashMap::from([("other.example.org".to_owned(), shared)]),
+    )
+    .await;
+    for h in [unlisted, elsewhere] {
+        let (status, refused) = h
+            .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    }
+}
+
+fn edit_body(revision: i64) -> serde_json::Value {
+    serde_json::json!({
+        "operation_id": Uuid::new_v4(), "revision": revision, "message_expr": "payload.updated",
+    })
+}
+
+#[tokio::test]
+async fn listed_admin_takes_over_a_removed_admins_shared_registration() {
+    let removed = Keys::generate();
+    let admin = Keys::generate();
+    let agent = Keys::generate();
+    let listed = |admins: &[&Keys]| SharedSources {
+        agents: [agent.public_key()].into(),
+        admins: admins.iter().map(|keys| keys.public_key()).collect(),
+    };
+    let none = serde_json::json!(null);
+    // The remaining admin can edit and then delete, or delete straight away.
+    for edit_first in [true, false] {
+        let mut h =
+            Harness::shared(removed.clone(), agent.clone(), listed(&[&removed, &admin])).await;
+        let (status, created) = h
+            .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+        let path = format!("/v1/integrations/{id}");
+        h.reconfigure(listed(&[&admin]));
+
+        assert_eq!(
+            h.save("PUT", &path, &edit_body(2)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        if edit_first {
+            let (status, updated) = h.save_as(&admin, "PUT", &path, &edit_body(2)).await;
+            assert_eq!(status, StatusCode::OK, "{updated}");
+            let (status, page) = h.save_as(&admin, "GET", "/v1/integrations", &none).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["integrations"][0]["id"], id.to_string());
+        }
+        let (status, deleted) = h
+            .save_as(&admin, "POST", &format!("{path}/delete"), &none)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        assert!(h.store.integration(id).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn agents_nip_oa_owner_wins_over_a_listed_admin() {
+    let admin = Keys::generate();
+    let person = Keys::generate();
+    let agent = Keys::generate();
+    let shared = SharedSources {
+        agents: [agent.public_key()].into(),
+        admins: [admin.public_key()].into(),
+    };
+    // The profile's auth tag names someone other than the caller, so the shared
+    // branch decides whether the admin may register it.
+    let h = Harness::serving(
+        admin.clone(),
+        agent.clone(),
+        profile(&person, &agent, ""),
+        HashMap::from([(String::new(), shared)]),
+    )
+    .await;
+    let (status, created) = h
+        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let path = format!("/v1/integrations/{id}");
+
+    let (status, updated) = h.save_as(&person, "PUT", &path, &edit_body(2)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let community = h
+        .store
+        .integration(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .community_host;
+    let bound = h.store.individual_binding(id, &community).await.unwrap();
+    assert_eq!(bound.unwrap().owner, person.public_key());
+    // The admin can't take it back while the profile still names that owner.
+    assert_eq!(
+        h.save("PUT", &path, &edit_body(3)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let none = serde_json::json!(null);
+    assert_eq!(
+        h.save("POST", &format!("{path}/delete"), &none).await.0,
+        StatusCode::NOT_FOUND
+    );
 }

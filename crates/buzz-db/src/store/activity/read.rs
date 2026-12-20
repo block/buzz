@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgRow, Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{fill, model::*};
+use super::{attention::earns_attention_sql, fill, model::*};
+use crate::store::personal_read::FOLLOWED;
 use crate::{
     observability,
     store::{channel::legacy_channel_type_sql, personal_read::ELIGIBLE_KINDS},
@@ -27,11 +28,12 @@ fn unread_mentions_sql() -> String {
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3
             AND received_at > GREATEST(COALESCE($4::timestamptz, 'infinity'), $6::timestamptz)
-            AND channel_id IS NOT NULL AND event_kind = ANY($5)
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($5)
         ORDER BY received_at DESC, event_id LIMIT $7
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
@@ -39,12 +41,33 @@ fn unread_mentions_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
-        AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns}
     LIMIT $18
 ) unread"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
+
+/// The read anchor of a conversation or thread row, from its frontier `f`
+/// (absent for a conversation never marked) and the account's start `$4`.
+/// Everything that arrived after the position `read_through_at` (before it is
+/// rounded down to seconds) is unread, as `unread` computes. Below the floor
+/// the stored anchor no longer bounds what is read, so it is left out. "Mark
+/// unread from here" is shown only while the position is still the one it
+/// set, with no anchor: a relay build that does not know the columns moves the
+/// position without touching them, so the position is what proves them
+/// current. One exception is accepted: such a build's rewind to another
+/// message with the same arrival stamp leaves the same position, and the row
+/// names the earlier one. Messages that share a stamp are read and unread
+/// together.
+const ANCHOR_COLUMNS: &str = "true AS anchored, \
+    GREATEST(f.through_timestamp, $4::timestamptz) AS read_through_at, \
+    CASE WHEN f.through_timestamp >= $4::timestamptz THEN f.through_message_id END \
+        AS read_through_id, \
+    CASE WHEN f.through_timestamp >= $4::timestamptz AND f.through_message_id IS NULL \
+        AND f.through_timestamp = f.unread_from_at \
+        THEN f.unread_from_message_id END AS unread_from_id";
 
 // scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f binds community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
@@ -66,7 +89,7 @@ fn conversations_sql() -> String {
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                             COALESCE($4::timestamptz, 'infinity')))) AS unread,
-                COALESCE(f.state, 'default') AS state
+                COALESCE(f.state, 'default') AS state, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
@@ -78,17 +101,19 @@ fn conversations_sql() -> String {
                 AND x.deleted_at IS NULL
             LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
                 AND f.channel_id = c.id AND f.root_id = ''::bytea
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        anchor = ANCHOR_COLUMNS,
     )
 }
 
 // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
-/// Threads the person muted, flagged, or was part of within the
+/// Threads the person followed, muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
-/// recent activity rather than by a person's whole history.
+/// recent activity rather than by a person's whole history; a followed thread
+/// is outside it, listed and unread however long ago the person engaged.
 fn threads_sql() -> String {
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
@@ -97,14 +122,14 @@ fn threads_sql() -> String {
         h.activity_pubkey AS preview_pubkey, h.activity_created_at AS preview_created_at,
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
-            OR (f.engaged_at >= $8::timestamptz - make_interval(secs => $9)
+            OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
                 AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
                     GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                         COALESCE($4::timestamptz, 'infinity')))) AS unread,
-        f.state
+        f.state, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
@@ -116,6 +141,7 @@ fn threads_sql() -> String {
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        anchor = ANCHOR_COLUMNS,
     )
 }
 
@@ -136,22 +162,26 @@ fn mentions_sql() -> String {
         e.created_at AS preview_created_at, left(e.content, $9) AS preview_text,
         m.read_at IS NULL AND m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
             COALESCE($4::timestamptz, 'infinity')) AS unread,
-        COALESCE(f.state, 'default') AS state
+        COALESCE(f.state, 'default') AS state, false AS anchored,
+        NULL::timestamptz AS read_through_at, NULL::bytea AS read_through_id,
+        NULL::bytea AS unread_from_id
     FROM (
         SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
         WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $5::timestamptz
-            AND channel_id IS NOT NULL AND event_kind = ANY($6)
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($6)
             AND received_at <= COALESCE($7::timestamptz, 'infinity')
             AND ($7::timestamptz IS NULL OR received_at < $7 OR event_id > $8)
         ORDER BY received_at DESC, event_id LIMIT $10
     ) m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN events e ON e.community_id = $1 AND e.created_at = m.event_created_at
         AND e.id = m.event_id AND e.deleted_at IS NULL AND e.pubkey <> $2
+        AND {earns}
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE NOT $11 OR (m.read_at IS NULL
@@ -159,6 +189,7 @@ fn mentions_sql() -> String {
             COALESCE($4::timestamptz, 'infinity')))
     ORDER BY m.received_at DESC, m.event_id LIMIT $12"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
@@ -166,7 +197,8 @@ fn mentions_sql() -> String {
 /// bound: where the next page continues, whatever the page returned.
 const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentions
     WHERE community_id = $1 AND pubkey_hex = $2 AND received_at > $3::timestamptz
-        AND channel_id IS NOT NULL AND event_kind = ANY($4)
+        AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+        AND event_kind = ANY($4)
         AND received_at <= COALESCE($5::timestamptz, 'infinity')
         AND ($5::timestamptz IS NULL OR received_at < $5 OR event_id > $6)
     ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"#;
@@ -184,7 +216,7 @@ fn mentioned_since_sql() -> String {
     format!(
         r#"SELECT EXISTS (SELECT 1 FROM event_mentions m
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
-        AND cm.pubkey = $4 AND cm.removed_at IS NULL
+        AND cm.pubkey = $4 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     WHERE m.community_id = $1 AND m.pubkey_hex = $2 AND m.received_at >= $3::timestamptz)"#,
@@ -217,7 +249,7 @@ fn changed_sql() -> String {
     LEFT JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = cm.channel_id
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
-    WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+    WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
         AND (cm.sync_modified_at >= $4 OR ($6 AND (h.updated_at >= $4 OR f.seq > $3
             OR f.through_timestamp >= $4)))
     LIMIT $5)
@@ -225,7 +257,7 @@ fn changed_sql() -> String {
     (SELECT f.channel_id, f.root_id, false AS joined
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-        AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
@@ -387,9 +419,27 @@ fn row(row: &PgRow) -> Result<Row> {
         }),
         None => None,
     };
-    let state = match row.try_get::<&str, _>("state")? {
+    let stored: &str = row.try_get("state")?;
+    let state = match stored {
         "muted" => "muted",
         _ => "default",
+    };
+    let follow = (stored == FOLLOWED).then_some(FOLLOWED);
+    let anchor = if row.try_get("anchored")? {
+        Some(Anchor {
+            read_through: row
+                .try_get::<Option<DateTime<Utc>>, _>("read_through_at")?
+                .map(|at| -> Result<ReadThrough> {
+                    Ok(ReadThrough {
+                        id: hex("read_through_id")?,
+                        at: at.timestamp(),
+                    })
+                })
+                .transpose()?,
+            unread_from: hex("unread_from_id")?,
+        })
+    } else {
+        None
     };
     Ok(Row {
         kind,
@@ -400,6 +450,8 @@ fn row(row: &PgRow) -> Result<Row> {
         preview,
         unread: row.try_get("unread")?,
         state,
+        follow,
+        anchor,
         sort_at: sort_at.timestamp_micros(),
     })
 }
@@ -1016,7 +1068,9 @@ async fn totals(
 }
 
 /// Conversations the person left, or that were deleted, since `since`. Their
-/// thread and mention rows go with them: a client drops rows by channel.
+/// thread and mention rows go with them: a client drops rows by channel. A
+/// member demoted to `writer` can no longer read the conversation, so it is
+/// reported as left; promotion back bumps `sync_modified_at` and lists it again.
 async fn removed(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -1031,8 +1085,10 @@ async fn removed(
          FROM channel_members cm
          JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
          WHERE cm.community_id = $1 AND cm.pubkey = $2 AND {legacy}
-            AND ((cm.removed_at IS NOT NULL AND cm.sync_modified_at >= $3)
-                OR (cm.removed_at IS NULL AND c.deleted_at >= $3))
+            AND (((cm.removed_at IS NOT NULL OR cm.role::text = 'writer')
+                    AND cm.sync_modified_at >= $3)
+                OR (cm.removed_at IS NULL AND cm.role::text <> 'writer'
+                    AND c.deleted_at >= $3))
          ORDER BY c.id LIMIT $4",
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
@@ -1078,7 +1134,7 @@ async fn removed_threads(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
          JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-            AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
          JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
             AND c.deleted_at IS NULL AND {legacy}
          LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id

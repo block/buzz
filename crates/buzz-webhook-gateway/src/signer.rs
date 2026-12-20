@@ -18,6 +18,24 @@ pub enum Identity {
     },
 }
 
+impl Identity {
+    pub(crate) async fn sign_join(
+        &self,
+        channel: uuid::Uuid,
+        at: nostr::Timestamp,
+    ) -> Result<nostr::Event, SignerError> {
+        match self {
+            Self::Remote { custodian, agent } => custodian.sign_join(*agent, channel, at).await,
+            Self::Local(signer) => buzz_sdk::build_join(channel)
+                .map_err(|e| SignerError::Unconfigured(e.to_string()))?
+                .custom_created_at(at)
+                .sign(signer)
+                .await
+                .map_err(|e| SignerError::Unavailable(e.to_string())),
+        }
+    }
+}
+
 /// Why no signer is available for a target.
 #[derive(Debug, Error)]
 pub enum SignerError {

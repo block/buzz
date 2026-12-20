@@ -357,6 +357,8 @@ async fn merge_stored_denies(
                     until_unix: entry.until.timestamp(),
                     until_unix_nanos: entry.until.timestamp_subsec_nanos(),
                     revoke_through: entry.scope.revoke_through(),
+                    virtual_generation: None,
+                    virtual_through: None,
                 };
                 // Judge expiry at the merge, not at the read before it.
                 match merge_nip_fi_disconnect(state, &message, chrono::Utc::now) {
@@ -368,6 +370,8 @@ async fn merge_stored_denies(
                         close_after_merge(state, &message, merge);
                         result = result.and(Err("capacity"));
                     }
+                    // A restored deny record is never a virtual revocation.
+                    NipFiDisconnectApplyResult::VirtualRevoked(_) => {}
                     NipFiDisconnectApplyResult::Disabled | NipFiDisconnectApplyResult::Rejected => {
                         // Unreachable with consistent config; close defensively.
                         close_nip_fi_sessions(state, &message, "rejected");
@@ -398,14 +402,23 @@ pub async fn run_nip_fi_disconnect_consumer(
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     let mode = state.config.nip_fi.mode;
     let Some(deny_map) = state.nip_fi_deny_map.clone() else {
-        return;
+        // No JWT command issuer: virtual revocations still arrive here.
+        return crate::nip_fi_virtual_trust::consume_revocations(&state, rx, subscription).await;
     };
     let retry = std::time::Duration::from_secs(1);
+    // Virtual revocations published while this pod was unsubscribed or
+    // lagging are gone: ask the poller to reread them on every lag and on
+    // every reconnect, before the JWT restore, which may take a while. The
+    // first subscription needs none: the poll covers sockets admitted at boot.
+    let mut seen = 0;
     'generation: loop {
         let generation = deny_map.begin_restore();
         // Wait for a confirmed subscription.
         let epoch = loop {
             let current = *subscription.borrow_and_update();
+            if crate::nip_fi_virtual_trust::missed_revocations(&mut seen, current) {
+                crate::nip_fi_virtual_trust::request_rescan(&state);
+            }
             if current.live {
                 break current.epoch;
             }
@@ -436,6 +449,7 @@ pub async fn run_nip_fi_disconnect_consumer(
                         }
                         Err(RecvError::Lagged(n)) => {
                             count_disconnect_event(mode, "buzz_nip_fi_disconnect_lag_total", "cross_pod", "lag", n);
+                            crate::nip_fi_virtual_trust::request_rescan(&state);
                             continue 'generation;
                         }
                         Err(RecvError::Closed) => return,
@@ -463,6 +477,7 @@ pub async fn run_nip_fi_disconnect_consumer(
                         "lag",
                         n,
                     );
+                    crate::nip_fi_virtual_trust::request_rescan(&state);
                     continue 'generation;
                 }
                 Err(TryRecvError::Closed) => return,
@@ -483,6 +498,7 @@ pub async fn run_nip_fi_disconnect_consumer(
                     Err(RecvError::Lagged(n)) => {
                         count_disconnect_event(mode, "buzz_nip_fi_disconnect_lag_total", "cross_pod", "lag", n);
                         tracing::warn!("NIP-FI disconnect consumer lagged by {n} messages; restoring");
+                        crate::nip_fi_virtual_trust::request_rescan(&state);
                         continue 'generation;
                     }
                     Err(RecvError::Closed) => {
@@ -571,6 +587,9 @@ pub enum NipFiDisconnectApplyResult {
     Rejected,
     /// Message was applied; carries the map's merge result.
     Applied(buzz_auth::CrossPodMergeResult),
+    /// A virtual-issuer revocation closed this many local sessions; the deny
+    /// map is not involved.
+    VirtualRevoked(usize),
 }
 
 /// Build the [`buzz_pubsub::NipFiDisconnect`] bus message from a successfully
@@ -586,6 +605,8 @@ pub fn nip_fi_disconnect_message(cmd: &buzz_auth::CommandResult) -> buzz_pubsub:
         until_unix: cmd.until.timestamp(),
         until_unix_nanos: cmd.until.timestamp_subsec_nanos(),
         revoke_through: cmd.scope.revoke_through(),
+        virtual_generation: None,
+        virtual_through: None,
     }
 }
 
@@ -607,6 +628,9 @@ pub fn apply_nip_fi_disconnect(
     message: &buzz_pubsub::NipFiDisconnect,
     now: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> NipFiDisconnectApplyResult {
+    if let Some(closed) = crate::nip_fi_virtual_trust::apply_virtual_revocation(state, message) {
+        return NipFiDisconnectApplyResult::VirtualRevoked(closed);
+    }
     let result = merge_nip_fi_disconnect(state, message, now);
     if let NipFiDisconnectApplyResult::Applied(merge) = result {
         close_after_merge(state, message, merge);
@@ -1203,7 +1227,7 @@ pub(crate) mod route_integration_tests {
                 .expect("pubsub"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -1303,7 +1327,7 @@ pub(crate) mod route_integration_tests {
                     .unwrap(),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -1563,7 +1587,7 @@ pub(crate) mod route_integration_tests {
                     .unwrap(),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -1609,6 +1633,8 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         };
         let result_a = apply_nip_fi_disconnect(&state, &msg_a, || now);
         assert_eq!(
@@ -1644,6 +1670,8 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         };
         let result_b = apply_nip_fi_disconnect(&state, &msg_b, || now);
         assert_eq!(
@@ -1769,7 +1797,7 @@ pub(crate) mod route_integration_tests {
                     .unwrap(),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -1843,6 +1871,8 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         };
         let result = apply_nip_fi_disconnect(&state, &msg, || now);
         assert_eq!(
@@ -1899,6 +1929,8 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         };
         let fill_result = apply_nip_fi_disconnect(&state, &msg_fill, || now);
         assert_eq!(
@@ -1914,6 +1946,8 @@ pub(crate) mod route_integration_tests {
             until_unix,
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         };
         let result2 = apply_nip_fi_disconnect(&state, &msg2, || now);
         assert_eq!(
@@ -1966,7 +2000,7 @@ pub(crate) mod route_integration_tests {
                     .unwrap(),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -2094,7 +2128,7 @@ pub(crate) mod route_integration_tests {
                 .unwrap(),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -2287,7 +2321,7 @@ pub(crate) mod route_integration_tests {
                 .unwrap(),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -2532,6 +2566,8 @@ pub(crate) mod route_integration_tests {
     fn cutoff_message(key: &nostr::PublicKey, c: i64) -> buzz_pubsub::NipFiDisconnect {
         buzz_pubsub::NipFiDisconnect {
             revoke_through: Some(c),
+            virtual_generation: None,
+            virtual_through: None,
             ..cross_pod_message(key)
         }
     }
@@ -2710,7 +2746,7 @@ pub(crate) mod route_integration_tests {
                 .unwrap(),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -2746,6 +2782,8 @@ pub(crate) mod route_integration_tests {
             until_unix: (chrono::Utc::now() + chrono::Duration::seconds(300)).timestamp(),
             until_unix_nanos: 0,
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         }
     }
 
@@ -2927,6 +2965,8 @@ pub(crate) mod route_integration_tests {
             let key = nostr::Keys::generate().public_key();
             let message = buzz_pubsub::NipFiDisconnect {
                 revoke_through: Some(c),
+                virtual_generation: None,
+                virtual_through: None,
                 ..cross_pod_message(&key)
             };
             assert_cross_pod_rejected(&state, &key, &message);
@@ -4405,6 +4445,8 @@ pub(crate) mod route_integration_tests {
             until_unix: until.timestamp(),
             until_unix_nanos: until.timestamp_subsec_nanos(),
             revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
         }
     }
 
@@ -4598,6 +4640,116 @@ pub(crate) mod route_integration_tests {
         );
         assert!(is_denied(&pod, &other));
         consumer.abort();
+    }
+
+    /// A hybrid pod asks the virtual poller for a rescan on each lag and
+    /// reconnect, so revocations missed meanwhile close promptly. The boot
+    /// restore asks nothing.
+    /// Mutations: dropping the request leaves the wait hanging; requesting
+    /// after the boot restore fails the quiet check.
+    #[tokio::test]
+    async fn hybrid_consumer_requests_a_virtual_rescan_after_each_restore() {
+        let source = StaleFirstLoad::new(
+            Arc::new(buzz_auth::InMemoryCommandReplayGuard::default()),
+            None,
+        );
+        let (pod, tx, sub_tx, consumer) = capacity_one_consumer(source.clone()).await;
+        let requested = || {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pod.nip_fi_virtual_rescan.notified(),
+            )
+        };
+        go_live(&sub_tx);
+        restored(&pod).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                pod.nip_fi_virtual_rescan.notified()
+            )
+            .await
+            .is_err(),
+            "the boot restore requests no rescan"
+        );
+        // Overflow the 16-slot channel before the consumer runs: the lag
+        // forces a fresh restore.
+        for generation in 1..=32 {
+            let mut message = virtual_message();
+            message.virtual_generation = Some(generation);
+            tx.send(message).expect("send");
+        }
+        requested().await.expect("rescan after the lag's restore");
+        // A reconnect forces another.
+        go_live(&sub_tx);
+        requested()
+            .await
+            .expect("rescan after the reconnect's restore");
+        consumer.abort();
+    }
+
+    /// A lag noticed while the first restore is still reading, and a
+    /// reconnect while restores keep failing, each ask for a rescan without
+    /// waiting for a restore to succeed.
+    /// Mutations: requesting only after a successful restore hangs both.
+    #[tokio::test]
+    async fn hybrid_consumer_requests_a_rescan_before_restore_succeeds() {
+        let gated = Arc::new(GatedLoad {
+            inner: buzz_auth::InMemoryCommandReplayGuard::default(),
+            read: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let (pod, tx, sub_tx, consumer) = capacity_one_consumer(gated.clone()).await;
+        let requested = |pod: &Arc<AppState>| {
+            let rescan = Arc::clone(&pod.nip_fi_virtual_rescan);
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), rescan.notified()).await
+            }
+        };
+        go_live(&sub_tx);
+        gated.read.notified().await;
+        for generation in 1..=32 {
+            let mut message = virtual_message();
+            message.virtual_generation = Some(generation);
+            tx.send(message).expect("send");
+        }
+        gated.release.notify_one();
+        requested(&pod)
+            .await
+            .expect("rescan after a lag during the first restore");
+        consumer.abort();
+
+        let failing = Arc::new(FailingReplayGuard {
+            load_fails: true,
+            ..Default::default()
+        });
+        let (pod, _tx, sub_tx, consumer) = capacity_one_consumer(failing).await;
+        go_live(&sub_tx);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                pod.nip_fi_virtual_rescan.notified()
+            )
+            .await
+            .is_err(),
+            "a failing first restore requests no rescan"
+        );
+        go_live(&sub_tx);
+        requested(&pod)
+            .await
+            .expect("rescan after a reconnect while restores fail");
+        consumer.abort();
+    }
+
+    fn virtual_message() -> buzz_pubsub::NipFiDisconnect {
+        buzz_pubsub::NipFiDisconnect {
+            issuer: "urn:buzz:nip-fi:allowlist:https://a.example.org".to_owned(),
+            pubkey_bytes: vec![1; 32],
+            until_unix: 0,
+            until_unix_nanos: 0,
+            revoke_through: None,
+            virtual_generation: Some(1),
+            virtual_through: None,
+        }
     }
 
     /// A live deny that does not fit after a successful restore closes
@@ -4940,8 +5092,8 @@ pub(crate) mod route_integration_tests {
             NIP_FI_DISCONNECT_CHANNEL as E, NIP_FI_SHADOW_DISCONNECT_CHANNEL as S,
         };
         let db = || {
-            let pool = sqlx::PgPool::connect_lazy("postgres://buzz:buzz_dev@127.0.0.1:5432/buzz")
-                .expect("lazy pool");
+            let pool =
+                sqlx::PgPool::connect_lazy("postgres://127.0.0.1:5432/buzz").expect("lazy pool");
             buzz_db::Db::from_pool(pool)
         };
         for (mode, bridge, channels) in [
@@ -5666,7 +5818,7 @@ pub(crate) mod route_integration_tests {
                 redis_pool,
                 buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone())),
                 pubsub,
-                buzz_auth::AuthService::new(config.auth.clone()),
+                buzz_auth::AuthService::new(),
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool)),
                 Arc::new(buzz_workflow::WorkflowEngine::new(
                     db.clone(),
