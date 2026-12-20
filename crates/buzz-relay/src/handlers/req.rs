@@ -1004,13 +1004,12 @@ pub(crate) async fn confirm_requested_channel_access(
         .collect())
 }
 
-/// Map the legacy `(accessible_channels, include_global)` pair onto the
-/// [`buzz_search::ChannelScope`] enum that the Postgres-FTS search layer takes.
+/// Map the `(accessible_channels, include_global)` pair onto the
+/// [`buzz_search::ChannelScope`] enum that the search layer takes.
 ///
 /// `None` means "don't call search at all" — the empty-accessible &&
-/// !include_global case, where the caller short-circuits to EOSE exactly as the
-/// old `build_search_channel_scope_filter` returned `None`. The four cases are
-/// 1-to-1 with the table in [`buzz_search::ChannelScope`]'s docs:
+/// !include_global case, where the caller short-circuits to EOSE. The four
+/// cases are 1-to-1 with the table in [`buzz_search::ChannelScope`]'s docs:
 ///
 /// | accessible | include_global | `ChannelScope` |
 /// |---|---|---|

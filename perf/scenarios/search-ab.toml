@@ -1,10 +1,9 @@
 # Large-scale NIP-50 search A/B scenario (~650k Zipf messages across 1,200
 # private channels, including 500- and 1,000-channel power-user tiers).
 #
-# Intended for a dedicated Linux load-test host comparing (with
-# BUZZ_FEATURE_FLAGS_PROVIDER=environment):
-#   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0  (Postgres FTS)
-#   BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2  (OpenSearch 3.7.0)
+# Intended for a dedicated Linux load-test host comparing:
+#   BUZZ_SEARCH_BACKEND=0  (Postgres FTS)
+#   BUZZ_SEARCH_BACKEND=2  (OpenSearch, the version docker-compose.yml pins)
 #
 # Seed once, then run each backend against the same seeded database (after
 # backfilling OpenSearch when testing backend=2). The ramp stops automatically

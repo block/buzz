@@ -4,7 +4,7 @@ With `BUZZ_OPENSEARCH_URL` set, the relay keeps an OpenSearch index of
 messages up to date through the `search_outbox` table, and backfills the
 messages stored before it was set. Searches run on Postgres unless the
 `buzz.relay.search.backend` flag says otherwise. Local development and CI are
-tested against OpenSearch 3.7.
+tested against the OpenSearch image pinned in `docker-compose.yml`.
 
 A new deployment's index stores the text of every message, direct messages
 included. Read
@@ -903,7 +903,12 @@ just test-search              # runs Postgres FTS + OpenSearch tests
 just test-search -E 'binary(/^postgres_opensearch_/)'
 ```
 
-The `opensearch-data` volume upgrades in-place from OpenSearch 2.x to 3.7,
-but the upgrade is one-way: if you switch back to an older branch pinned to
-2.x, OpenSearch will refuse to downgrade node metadata until you reset the
-volume with `docker compose --profile search down -v`.
+OpenSearch upgrades the `buzz-opensearch-data` volume in place, but not back:
+after switching to a branch that pins an older OpenSearch image, it refuses to
+start until you reset that volume. Remove only the OpenSearch container and its
+data, leaving Postgres and the other services alone:
+
+```sh
+docker compose --profile search rm -sf opensearch
+docker volume rm buzz-opensearch-data
+```

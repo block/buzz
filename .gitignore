@@ -53,7 +53,6 @@ buzz.db-shm
 
 # Docker volumes (if mounted locally)
 mysql-data/
-typesense-data/
 
 # Hermit (toolchain manager cache)
 .hermit/
