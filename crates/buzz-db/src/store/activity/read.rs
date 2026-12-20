@@ -19,9 +19,9 @@ const MAX_NAMED: usize = 200;
 const _: () = assert!(2 * crate::store::personal_read::MAX_INTENTS <= MAX_NAMED);
 
 /// Whether a row's unread counts toward the totals: not in an archived
-/// channel, nor in a DM the person hid. The rows are still listed, as their
-/// sidebars may still show them; only the badge leaves them out. Reads the
-/// `c` and `cm` rows every query below already joins, so it costs nothing.
+/// channel, nor in a DM the person hid. The rows stay listed; only the badge
+/// leaves them out. It reads the `c` and `cm` rows every query below already
+/// joins.
 const COUNTED: &str = "(c.archived_at IS NULL \
     AND (c.channel_type::text <> 'dm' OR cm.hidden_at IS NULL))";
 
@@ -262,9 +262,9 @@ fn mentioned_since_sql() -> String {
 /// does not move the shared row, so a read position moved to a message that
 /// arrived since the marker reports it too. Archiving a channel, or hiding a
 /// DM or bringing it back, changes what the totals count, so each reports its
-/// conversation and the read recounts. A read of threads alone does not look for it. Only
-/// channels of the types the
-/// list shows, so a busy system channel doesn't make every member recount,
+/// conversation and the read recounts; a read of threads alone does not look
+/// for it. Only channels of the types the list shows, so a busy system
+/// channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
 /// shows it. A conversation also changed when the person's position in its
 /// broadcast head's thread moved ([`HEAD_READ_IN_THREAD`]). The third branch

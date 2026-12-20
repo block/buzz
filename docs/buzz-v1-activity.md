@@ -219,7 +219,8 @@ whatever the filter and page. `totals.mention` is your unread mentions, and
 stops at 99. The totals leave out every row, mention included, in an archived
 channel or in a DM you hid (NIP-DV). Those rows are still listed, with their
 own `unread`, so a view that shows them can still mark them; only the badge
-skips them. A hidden DM that a new message brings back counts again. It comes with a first page of the list (no `before`) and with a
+skips them. A hidden DM that a new message brings back counts again. It
+comes with a first page of the list (no `before`) and with a
 `since` read that found a change, a newly arrived mention included. It is null otherwise: keep the numbers you have.
 
 ### Staying current

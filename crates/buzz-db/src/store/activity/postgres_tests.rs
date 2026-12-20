@@ -3897,16 +3897,9 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
 
 /// The totals leave out a DM I hid and an archived channel, while their rows
 /// stay listed and unread. Hiding and archiving report their conversation to
-/// `since`, which recounts. A reply that brings the DM back reports it too,
-/// and it counts again.
-///
-/// Mutations: drop `counted` from the totals → RED (the hidden DM and the
-/// archived channel's channel, thread and mention unread are counted); drop
-/// the hide or archive stamps from `since` → RED (their row is missing); drop
-/// the `unhidden_at` stamp in `unhide_dm_for_recipients`, `unhide_dm` or
-/// `fork_dm`, or its check in `since` → RED (the DM coming back is not
-/// reported); stamp `unhide_dm` unconditionally → RED (re-opening a shown DM
-/// is reported).
+/// `since`, which recounts. A reply, a re-open or `fork_dm` that brings the DM
+/// back reports it too, and it counts again; re-opening a shown DM reports
+/// nothing.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
