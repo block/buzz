@@ -19,10 +19,10 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
-NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
-[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served, and
-[`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
-it on ([Rollout](#read-state-signal-rollout)). Version 1
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). It lists
+[`buzz-v1-thread-follow`](#thread-follows) and [`buzz-v1-carry-state`](#writes)
+wherever it serves `/buzz/v1`, and [`buzz-v1-read-state-signal`](#read-state-signal)
+once the operator enables it ([Rollout](#read-state-signal-rollout)). Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
 finds a version other than 2 shows no read state. Use the requesting origin
 plus this relative prefix. Discovery is a configured
@@ -393,12 +393,14 @@ again.
   is not unread has no line, and neither has a row flagged unread with no
   message after its anchor. Load history around the anchor to open there; the
   line does not need the whole history loaded.
-- **Mute through this API.** `state` is where a mute is read and `set_state`
-  where it is written, on every device. A client that still keeps mutes in its
-  own synced preferences moves them here once: one `carry_state` per muted
-  conversation (100 per request; fall back to `set_state` if an older relay
-  answers `invalid`), then stops writing them there. Live mute and unmute
-  changes always use `set_state`.
+- **Mute through this API.** Read `state` and always use `set_state` for
+  live mutes and unmutes. Move mutes from synced preferences once, then
+  stop writing them there. Send one intent per muted conversation, up to
+  100 per request. Use the existing NIP-11 `supported_extensions` list.
+  If it includes `buzz-v1-carry-state`, use `carry_state` for the import
+  and [all its retries](#compatibility). Otherwise use the legacy
+  `set_state` import. That path can overwrite a newer choice, including
+  when an old replica answers discovery during a rolling upgrade.
 - **Leave follows on NIP-RS for now.** A client keeps reading and writing a
   person's follows in its own synced follows, as before, and sends no
   `set_follow` yet, not even for a follow or unfollow the person makes now.
@@ -491,15 +493,12 @@ The two keep independent read positions.
   changes nothing. A `carry_state`, `set_state` or `set_follow` does not end it.
 - **`carry_state`** (extension `buzz-v1-carry-state`) is the one-time
   carryover of mute state from an older client. It sets `default` or `muted`
-  only if that scope has never had an explicit `set_state` (or `set_follow`)
-  recorded (`state_set_at IS NULL`). After any `set_state` or `set_follow` it
-  is `applied` and changes nothing, so a device upgrading late with a stale
-  mute list cannot re-mute a conversation already unmuted elsewhere. It leaves
-  `state_set_at` unset and leaves the NIP-RS unread carryover open. Clients
-  that run against older relays fall back to `set_state` when the relay
-  answers `invalid`. Mutes and unmutes written before migration
-  `20261219191535` have `state_set_at` unset and stay unprotected against a
-  late `carry_state`.
+  while `state_set_at IS NULL`. An upgraded relay stamps the scope on every
+  explicit `set_state` or `set_follow`, even if the value stays the same.
+  A later `carry_state` returns `applied` and changes nothing, preserving
+  a recorded unmute. Older writers leave unstamped choices unprotected
+  even after migration `20261219191535`. A `carry_state` never sets
+  `state_set_at` or closes the NIP-RS unread carryover.
 - **`set_state`** sets `default` or `muted` and records `state_set_at`. On a
   followed thread either one ends the follow.
 - **`set_follow`** (extension `buzz-v1-thread-follow`) sets a thread to `followed`,
@@ -817,9 +816,9 @@ that one, so a value left behind once a relay of either build moves the
 position is never returned. 20261219191535 adds one nullable column,
 `personal_read_frontiers.state_set_at`, with no default, no CHECK and no index;
 only `set_state` and `set_follow` write it, and `carry_state` skips any row
-where it is set. A relay built before 20261219191535 never reads or writes it,
-so mutes and unmutes made before the migration stay unprotected against a late
-`carry_state`.
+where it is set. A relay built before 20261219191535 leaves the column
+untouched, even during a rolling upgrade or after a rollback. If the column
+is null, a choice written by that relay remains open to a late `carry_state`.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -884,10 +883,13 @@ Phone builds stay installed for weeks, so a relay that blanked them for a new
 version would break read state for everyone who has not updated.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
-`message_id`, and `carry_unread`. `carry_state` is advertised as
-`buzz-v1-carry-state` in `supported_extensions`; a client that sends
-`carry_state` without checking discovery falls back to `set_state` on
-`invalid`. Rows carry `read_through` and `unread_from`
+`message_id`, and `carry_unread`. For a [mute import](#what-a-client-does),
+choose the intent before the first write. During a rolling upgrade, one
+replica can advertise `buzz-v1-carry-state` and another can reject
+`carry_state` as `invalid`. Keep that import pending. If later discovery omits
+the extension, wait until it returns. Retry only as `carry_state`. Retrying as
+`set_state` could undo an unmute made between the two requests.
+Rows carry `read_through` and `unread_from`
 from relays with migration 20261209170110; the version is unchanged, so a client looks
 for the keys, and a row without them leaves the line to the client.
 
