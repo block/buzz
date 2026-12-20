@@ -236,6 +236,7 @@ Read once at startup.
 | `BUZZ_NIP_FI_SNAPSHOT_MAX_ROWS` | `not set` | Community-issuer pairs in the resolver snapshot, at most 10,000,000. |
 | `BUZZ_NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS` | `not set` | Resolver snapshot refresh timeout, shorter than the refresh interval. |
 | `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` | `false` | Accept issuer disconnects in shadow; needs BUZZ_NIP_FI_MODE=enforce. |
+| `BUZZ_NIP_FI_VIRTUAL_ISSUER` | `false` | Permit community opt-in to the NIP-FI virtual issuer. |
 | `BUZZ_NIP_FI_CHANGES` | `false` | Serve the NIP-FI change feed. |
 
 ### Process

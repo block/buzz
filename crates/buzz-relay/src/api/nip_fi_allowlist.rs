@@ -257,6 +257,9 @@ pub(crate) async fn write(
         .ok_or_else(|| bad_request(&slot, "invalid_community_audience"))?;
     let command = parse_command(&event, &audience, Timestamp::now().as_secs())
         .ok_or_else(|| bad_request(&slot, "invalid_event"))?;
+    if command.add && !state.config.nip_fi_virtual_issuer {
+        return Err(denied(&slot).into());
+    }
     let (role, outcome) = state
         .db
         .mutate_nip_fi_allowlist(

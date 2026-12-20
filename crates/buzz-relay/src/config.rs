@@ -512,6 +512,8 @@ pub struct Config {
     /// Permit new community FI policy enables and disables. Default off; receipt
     /// recovery/status remain available (`BUZZ_NIP_FI_CHANGES`).
     pub nip_fi_changes: bool,
+    /// Allow community virtual issuers on this relay.
+    pub nip_fi_virtual_issuer: bool,
 
     /// Accept new (active) NIP-OA kind:30181 agent role grants; retirements are always accepted (`BUZZ_AGENT_BINDINGS`).
     /// Default off (see `docs/agent-role-grant-deployment.md`).
@@ -1211,6 +1213,7 @@ impl Config {
             web_dir,
             serve_git_web_gui,
             nip_fi_provision_binding,
+            nip_fi_virtual_issuer: env.get(&settings::NIP_FI_VIRTUAL_ISSUER).map_err(get)?,
             nip_fi_changes: env.get(&settings::NIP_FI_CHANGES).map_err(get)?,
             agent_bindings: env.get(&settings::AGENT_BINDINGS).map_err(get)?,
             nip_fi_resolver_bounds,
@@ -1580,6 +1583,23 @@ mod tests {
         let (_fi, _cfg) = env_guards();
         std::env::remove_var("BUZZ_AGENT_BINDINGS");
         assert!(!Config::from_env().unwrap().agent_bindings);
+    }
+
+    #[test]
+    fn virtual_issuer_requires_explicit_opt_in() {
+        let (_fi, _cfg) = env_guards();
+        let key = "BUZZ_NIP_FI_VIRTUAL_ISSUER";
+        let before = std::env::var_os(key);
+        std::env::remove_var(key);
+        assert!(!Config::from_env().unwrap().nip_fi_virtual_issuer);
+        std::env::set_var(key, "true");
+        assert!(Config::from_env().unwrap().nip_fi_virtual_issuer);
+        std::env::set_var(key, "treu");
+        assert!(Config::from_env().is_err());
+        match before {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
     }
 
     #[test]

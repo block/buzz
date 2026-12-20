@@ -1526,6 +1526,12 @@ pub static NIP_FI_ACCEPT_SHADOW_DISCONNECTS: Startup<bool> = startup(
     strict_bool!("BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS", false),
     "Accept issuer disconnects in shadow; needs BUZZ_NIP_FI_MODE=enforce.",
 );
+pub static NIP_FI_VIRTUAL_ISSUER: Startup<bool> = startup(
+    "BUZZ_NIP_FI_VIRTUAL_ISSUER",
+    NIP_FI,
+    strict_bool!("BUZZ_NIP_FI_VIRTUAL_ISSUER", false),
+    "Permit community opt-in to the NIP-FI virtual issuer.",
+);
 pub static NIP_FI_CHANGES: Startup<bool> = startup(
     "BUZZ_NIP_FI_CHANGES",
     NIP_FI,
@@ -1911,6 +1917,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &NIP_FI_SNAPSHOT_MAX_ROWS,
     &NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS,
     &NIP_FI_ACCEPT_SHADOW_DISCONNECTS,
+    &NIP_FI_VIRTUAL_ISSUER,
     &NIP_FI_CHANGES,
     &DB_LOCK_TIMEOUT_MS,
     &DB_IDLE_TXN_TIMEOUT_MS,
