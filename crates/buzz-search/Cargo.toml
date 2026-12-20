@@ -17,6 +17,7 @@ test-support = []
 [dependencies]
 buzz-core   = { workspace = true }
 buzz-db     = { workspace = true }
+buzz-outbox = { workspace = true }
 uuid        = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }
@@ -38,6 +39,7 @@ buzz-db = { workspace = true, features = ["test-support"] }
 sqlx = { workspace = true }
 tokio       = { workspace = true, features = ["test-util"] }
 nostr       = { workspace = true }
+tokio-util  = { workspace = true }
 axum        = { workspace = true }
 reqwest     = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }

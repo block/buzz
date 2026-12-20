@@ -736,15 +736,31 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let pool =
                 buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            // Every relay with an index address handles `search.index` outbox
+            // items; the lease holder alone runs the legacy indexer. The handler
+            // writes through a pool of its own, so it never waits for the
+            // legacy workers' connections, and it obeys the same flags: paused
+            // indexing and an uninitialized provider stop it, and
+            // `buzz.relay.search.indexer-workers` lowers its concurrency.
+            let item_pool =
+                buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
+                    .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            let item_handler = buzz_search::index_items::SearchItemHandler::spawn(
+                index.clone(),
+                item_pool.search_outbox_store(),
+                item_pool.search_index_store(),
+                buzz_search::index_items::Config::new(item_pool.workers())
+                    .with_flags(search_indexer_flags_getter(&feature_flags)),
+            );
             let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
                 .with_pool(&pool)
                 .with_batch_size(config.search_indexer_batch_size)
                 .with_flags(search_indexer_flags_getter(&feature_flags));
-            Some((indexer, pool))
+            Some((indexer, pool, item_handler))
         }
         None => None,
     };
-    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool)| pool.clone());
+    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool, _)| pool.clone());
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
@@ -1302,11 +1318,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("storage-usage delivery worker started");
     }
 
-    if let Some((indexer, pool)) = search_indexer {
+    let mut search_item_handler = None;
+    if let Some((indexer, pool, item_handler)) = search_indexer {
         let leading = indexer.leading();
         tokio::spawn(indexer.run());
         info!("search indexer started");
         tokio::spawn(sample_search_outbox(pool.search_outbox_store(), leading));
+        search_item_handler = Some(item_handler);
     }
 
     // Outbox workers share one stop signal and one drain deadline: shutdown
@@ -1331,6 +1349,27 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         ),
     ));
     info!("Admin outbox delivery worker started");
+
+    // Search index worker: writes the events of `search.index` items to the
+    // search index. Items are leased in the database, so any number of pods
+    // may run it, and it shares the indexer's partition locks and version
+    // sequence with the legacy indexer, so the two never overlap on an event.
+    // Nothing queues these items yet; the legacy `search_outbox` is still
+    // drained by the indexer.
+    if let Some(handler) = search_item_handler {
+        outbox_workers.push((
+            "search index worker",
+            tokio::spawn(
+                buzz_outbox::Worker::new(
+                    state.db.outbox_store(),
+                    handler,
+                    buzz_search::index_items::policy(),
+                )
+                .run(outbox_shutdown.clone()),
+            ),
+        ));
+        info!("Search index outbox worker started");
+    }
 
     // Relays that predate the generic outbox queued deliveries in
     // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain

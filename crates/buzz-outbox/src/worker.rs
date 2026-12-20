@@ -385,9 +385,12 @@ async fn run_item<Q: Queue, H: Handler>(
     } else {
         let outcome = tokio::time::timeout_at(deadline, handler.handle(&item))
             .await
-            .unwrap_or_else(|_| Outcome::Retry {
-                error: "handler ran past its lease".to_owned(),
-                after: None,
+            .unwrap_or_else(|_| match policy.timeout_defer {
+                Some(after) => Outcome::Defer { after },
+                None => Outcome::Retry {
+                    error: "handler ran past its lease".to_owned(),
+                    after: None,
+                },
             });
         let deferred = matches!(outcome, Outcome::Defer { .. });
         (policy.finish_for(&item, outcome), deferred)
