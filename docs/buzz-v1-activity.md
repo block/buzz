@@ -485,12 +485,10 @@ The two keep independent read positions.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It stamps
   `carried_unread_at` (distinct from manual `marked_unread`) until the person's
   first mark or unread is applied. After that it is applied and changes
-  nothing. A `set_state` or `set_follow` does not end it. For a thread target,
-  the relay accepts `carry_unread` only when the thread has a reply within the
-  30-day activity window and the person was part of the thread within that
-  window (or follows it); otherwise the intent is `applied` and changes
-  nothing. Carried thread marks expire with the 30-day window instead of
-  pinning threads past it.
+  nothing. A `set_state` or `set_follow` does not end it. On a thread, a
+  carried mark lists the thread and shows it unread for 30 days from
+  `carried_unread_at` (unless muted or read with `mark_through`), instead of
+  pinning it indefinitely.
 - **`set_state`** sets `default` or `muted`. On a followed thread either one
   ends the follow.
 - **`set_follow`** (extension `buzz-v1-thread-follow`) sets a thread to `followed`,
@@ -575,23 +573,23 @@ switch would make everything that was unread under NIP-RS read.
 The client carries that unread state over once, with `carry_unread`:
 
 1. When a client first uses v1 for an account, it takes every channel and
-   thread it shows as unread under NIP-RS, manual unread overrides included,
-   and sends one `carry_unread` for each, 100 to a request. That is only what
-   the person sees as unread: the channels, and the threads the client lists.
-   NIP-RS counts a context with no stored state as unread; never carry one
-   that is unread only for that reason. It retries a request until every
-   outcome is known.
+   thread it shows as unread under NIP-RS and sends one `carry_unread` for
+   each, 100 to a request. That is only what the person sees as unread: the
+   channels, and the threads the client lists. NIP-RS counts a context with no
+   stored state as unread; never carry one that is unread only for that reason.
+   Manual unread overrides can be carried the same way (expiring after 30 days
+   on threads) or sent as `mark_unread` after all `carry_unread` intents so
+   they pin permanently. It retries a request until every outcome is known.
 2. Each stamps `carried_unread_at` on its scope's row (distinct from manual
    `marked_unread`). A carried channel stays unread until the person reads it
-   with `mark_through`, on any device. For a thread, the relay accepts
-   `carry_unread` only when the thread has a reply within the 30-day activity
-   window and the person was part of the thread within that window (or follows
-   it, so follow imports run before `carry_unread`, as mutes do). Any other
-   thread target is `applied` and changes nothing. A carried thread mark does
-   **not** pin the thread past the 30-day window: it expires automatically once
-   either the thread's newest reply or the person's engagement ages past 30
-   days, or when the person reads it with `mark_through`. Manual `mark_unread`
-   supersedes `carried_unread_at` and pins the thread as usual.
+   with `mark_through`, on any device. On a thread, a carried mark lists the
+   thread and shows it unread (unless muted) for 30 days from
+   `carried_unread_at`, even if the person never posted in it. It does **not**
+   pin the thread past 30 days: once `carried_unread_at` ages past 30 days, the
+   carried mark expires automatically and does not revive on later activity (a
+   reader's own reply after expiry advances their read position as normal), or
+   it ends immediately on `mark_through`. Manual `mark_unread` supersedes
+   `carried_unread_at` and pins the thread as usual.
 3. The person's first applied mark or unread (any intent but `carry_unread`,
    `set_state` and `set_follow`) closes the carryover for the account. A
    `set_state` or `set_follow` leaves it open, so moving mutes over first is
@@ -711,10 +709,7 @@ stay at zero in normal running:
 applied after the person's carryover closed, which change nothing (Moving over
 from NIP-RS). During the controlled rollout it shows whether clients let
 other intents ahead of the carryover; a late retry or a second device adds a
-few. `buzz_db_activity_carry_unread_thread_skipped_total` counts thread
-`carry_unread` intents skipped because the thread had no reply inside the
-30-day activity window or the person was neither part of it inside that window
-nor following it.
+few.
 
 `buzz_db_activity_repairs_skipped_total` and
 `buzz_db_activity_repairs_unfinished_total` count reads that could not get a
@@ -819,20 +814,27 @@ position is never returned. 20261219190000 adds one nullable column,
 `personal_read_frontiers.carried_unread_at`, with no default, no CHECK and no
 index; `carry_unread` writes it instead of `marked_unread`, and `mark_through`
 and `mark_unread` clear it. A relay built before 20261219190000 never reads or
-writes it; deploy the new relay before relying on carried-unread separation.
+writes it: a pre-20261219190000 relay shows carried scopes as read, and its
+`mark_through` clears only `marked_unread`, leaving `carried_unread_at` set for
+newer relays. **Upgrade note:** enable client carryover only after all relays
+older than 20261219190000 have drained (and avoid rolling back to an older
+relay once carried marks exist).
 
 To inspect or clear carried thread unread markers without touching manual
 "Mark as unread" flags, operators run `buzz-admin clear-carried-threads`
-(dry-run by default; pass `--apply` to commit bounded per-actor batches under
-community deletion admission). On rows written after 20261219190000 it clears
-only `carried_unread_at`, never `marked_unread`. On legacy rows written before
-20261219190000 (where `carry_unread` and whole-thread `mark_unread` without
-`message_id` both wrote `marked_unread = true`), it always skips rows proven to
-be manual (`unread_from_*` set, or `through_timestamp >= carry_closed_at`),
-allows clearing accounts whose carryover is still open only with an explicit
-post-0123 `--legacy-accounts-started-after` floor, and leaves closed legacy
-accounts untouched unless an operator inspects `--dry-run` and supplies
-`--actor` with a verified `--legacy-max-seq` bound.
+(dry-run by default; pass `--apply` with either `--actor` or `--all-accounts`
+to commit bounded per-actor batches under community deletion admission). On
+rows with `carried_unread_at IS NOT NULL` it clears only `carried_unread_at`,
+never `marked_unread`. On rows where `marked_unread = true` and
+`carried_unread_at IS NULL` (which includes both pre-20261219190000
+`carry_unread` rows and whole-thread manual `mark_unread` rows without
+`message_id`), it always skips rows proven to be manual (`unread_from_*` set,
+or `through_timestamp >= carry_closed_at`), allows clearing accounts whose
+carryover is still open (`carry_closed_at IS NULL`) only when
+`--legacy-accounts-started-after` is set to a timestamp after the last relay
+older than migration 0123 stopped serving, and leaves all closed accounts'
+`marked_unread` rows untouched (reporting their count as ambiguous in dry-run
+inspection).
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.

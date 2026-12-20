@@ -1,27 +1,32 @@
 //! Safe operator inspection and cleanup of carried unread markers on threads.
 //!
-//! Two generations of rows can hold carried thread unread state:
+//! Two shapes of rows can hold carried thread unread state:
 //!
 //! 1. **Separated (`carried_unread_at IS NOT NULL`)**: written by relays with
 //!    migration `20261219190000`. Always distinct from manual `marked_unread`,
 //!    so clearing `carried_unread_at = NULL` can never touch a manual "Mark as
 //!    unread".
-//! 2. **Legacy (`marked_unread = true` with `carried_unread_at IS NULL`)**:
-//!    written before migration `20261219190000`, when `carry_unread` and
-//!    whole-thread `mark_unread` (without `message_id`) wrote the same column.
+//! 2. **Unseparated (`marked_unread = true` with `carried_unread_at IS NULL`)**:
+//!    includes both pre-`20261219190000` `carry_unread` rows and whole-thread
+//!    manual `mark_unread` rows (without `message_id`), which still write
+//!    `marked_unread = true, carried_unread_at = NULL`.
 //!    - Rows with `unread_from_message_id IS NOT NULL`, `unread_from_at IS NOT
 //!      NULL`, or `through_timestamp >= carry_closed_at` are proven manual
 //!      `mark_unread` and are **never** touched in any mode.
-//!    - When `personal_read_accounts.carry_closed_at IS NULL` and the account
-//!      started after migration `0123` (`legacy_accounts_started_after`), no
-//!      post-0123 `mark_unread` has ever applied (every `mark_unread` closes
-//!      carryover atomically), so those legacy thread rows are provably carried.
-//!    - When `carry_closed_at IS NOT NULL`, remaining legacy thread rows are
-//!      ambiguous on the old schema; they are skipped by default and only
-//!      cleared when an operator explicitly targets one `--actor` with a
-//!      verified `--legacy-max-seq` upper bound.
+//!    - When `personal_read_accounts.carry_closed_at IS NULL` and `started_at`
+//!      is at or after `legacy_accounts_started_after` — which MUST be after the
+//!      last relay older than migration `0123` stopped serving, because only
+//!      relays at or after `0123` close carryover atomically on every
+//!      `mark_unread` — no `mark_unread` has ever applied to that account, so
+//!      those thread rows are provably carried.
+//!    - When `carry_closed_at IS NOT NULL`, remaining `marked_unread = true`
+//!      rows without `unread_from_*` or `through_timestamp >= carry_closed_at`
+//!      are ambiguous (no stored fact separates pre-`20261219190000` carried
+//!      marks from whole-thread manual `mark_unread`). They are reported in
+//!      dry-run inspection and are **never** modified.
 //!
-//! Every write commits in bounded per-actor batches under [`CommunityTx`] in
+//! Every write requires an explicit scope (`--actor` or `--all-accounts`) and
+//! commits in bounded per-actor batches under [`crate::CommunityTx`] in
 //! canonical lock order (`personal_read_accounts` before
 //! `personal_read_frontiers` ordered by `(channel_id, root_id)`), bumping
 //! `seq` so connected clients observe cleared flags on their next `since` read.
@@ -44,33 +49,33 @@ pub const MAX_CLEANUP_BATCH_SIZE: usize = 1000;
 /// Options controlling carried-thread inspection and cleanup.
 #[derive(Clone, Debug)]
 pub struct CarriedThreadCleanupOptions {
-    /// Scope to one actor (32-byte pubkey), or `None` for all accounts in the
-    /// community. Required when `legacy_max_seq` is set.
+    /// Scope to one actor (32-byte pubkey). Mutually exclusive with
+    /// `all_accounts`. Required when `apply` is `true` unless `all_accounts`
+    /// is set.
     pub actor: Option<[u8; 32]>,
+    /// Explicitly allow `--apply` to mutate all matching accounts in the
+    /// community instead of a single `actor`. Mutually exclusive with `actor`.
+    pub all_accounts: bool,
     /// When `false`, run read-only inspection and mutate nothing.
     pub apply: bool,
     /// Maximum thread rows updated per committed transaction (`1..=1000`).
     pub batch_size: usize,
-    /// Allow clearing legacy `marked_unread = true` thread rows (where
+    /// Allow clearing `marked_unread = true` thread rows (where
     /// `carried_unread_at IS NULL`) on accounts that still have
-    /// `carry_closed_at IS NULL` and `started_at >= this timestamp` (after
-    /// migration `0123` deployed).
+    /// `carry_closed_at IS NULL` and `started_at >= this timestamp`. The floor
+    /// must be after the last relay older than migration `0123` stopped
+    /// serving.
     pub legacy_accounts_started_after: Option<DateTime<Utc>>,
-    /// For one operator-verified actor whose carryover already closed on the
-    /// legacy schema, clear legacy `marked_unread = true` thread rows with
-    /// `seq <= this bound` while still refusing all proven-manual rows.
-    /// Requires `actor.is_some()`.
-    pub legacy_max_seq: Option<i64>,
 }
 
 impl Default for CarriedThreadCleanupOptions {
     fn default() -> Self {
         Self {
             actor: None,
+            all_accounts: false,
             apply: false,
             batch_size: DEFAULT_CLEANUP_BATCH_SIZE,
             legacy_accounts_started_after: None,
-            legacy_max_seq: None,
         }
     }
 }
@@ -88,24 +93,18 @@ pub struct LegacyAccountInspection {
     pub account_seq: i64,
     /// Thread rows with `carried_unread_at IS NOT NULL` (provably carried).
     pub carried_unread_rows: u64,
-    /// Legacy `marked_unread = true` thread rows on an account with
-    /// `carry_closed_at IS NULL` (excluding proven-manual rows).
+    /// `marked_unread = true` (with `carried_unread_at IS NULL`) thread rows on
+    /// an account with `carry_closed_at IS NULL` (excluding proven-manual rows).
     pub legacy_open_carry_rows: u64,
     /// Thread rows proven to be manual `mark_unread` (`unread_from_*` set, or
     /// `through_timestamp >= carry_closed_at`). Never modified.
     pub legacy_proven_manual_rows: u64,
-    /// Legacy `marked_unread = true` thread rows on an account with
-    /// `carry_closed_at IS NOT NULL` that cannot be distinguished from
-    /// whole-thread `mark_unread` without `message_id` on the old schema.
+    /// `marked_unread = true` (with `carried_unread_at IS NULL`) thread rows on
+    /// an account with `carry_closed_at IS NOT NULL` without `unread_from_*` or
+    /// `through_timestamp >= carry_closed_at`. Includes whole-thread manual
+    /// `mark_unread` marks and any pre-`20261219190000` carried marks; never
+    /// modified.
     pub legacy_ambiguous_rows: u64,
-    /// Minimum `seq` among `legacy_ambiguous_rows`, if any.
-    pub legacy_ambiguous_min_seq: Option<i64>,
-    /// Maximum `seq` among `legacy_ambiguous_rows`, if any.
-    pub legacy_ambiguous_max_seq: Option<i64>,
-    /// Lowest `seq` among the actor's non-unread rows that hold a read anchor
-    /// (`through_timestamp IS NOT NULL AND NOT marked_unread`), to help an
-    /// operator distinguish an initial carryover burst from later marks.
-    pub first_read_through_seq: Option<i64>,
 }
 
 /// Aggregate result of inspecting or clearing carried thread unread flags.
@@ -113,24 +112,20 @@ pub struct LegacyAccountInspection {
 pub struct CarriedThreadCleanupReport {
     /// Whether this run was read-only (`!options.apply`).
     pub dry_run: bool,
-    /// Number of accounts with at least one carried or legacy-marked thread row.
+    /// Number of accounts with at least one carried or `marked_unread` thread row.
     pub accounts_inspected: u64,
     /// Thread rows with `carried_unread_at IS NOT NULL` matched.
     pub carried_unread_rows_matched: u64,
     /// Thread rows whose `carried_unread_at` was cleared.
     pub carried_unread_rows_cleared: u64,
-    /// Legacy open-carry thread rows eligible under
+    /// Open-carry `marked_unread` thread rows eligible under
     /// `legacy_accounts_started_after`.
     pub legacy_open_carry_rows_matched: u64,
-    /// Legacy open-carry thread rows whose `marked_unread` was cleared.
+    /// Open-carry `marked_unread` thread rows cleared.
     pub legacy_open_carry_rows_cleared: u64,
-    /// Legacy ambiguous thread rows eligible under `legacy_max_seq`.
-    pub legacy_bounded_seq_rows_matched: u64,
-    /// Legacy ambiguous thread rows cleared under `legacy_max_seq`.
-    pub legacy_bounded_seq_rows_cleared: u64,
     /// Proven manual `mark_unread` thread rows preserved untouched.
     pub legacy_proven_manual_rows_skipped: u64,
-    /// Ambiguous legacy thread rows left untouched.
+    /// Ambiguous (and ineligible open-carry) thread rows left untouched.
     pub legacy_ambiguous_rows_skipped: u64,
     /// Number of write transactions committed.
     pub batches_committed: u64,
@@ -144,17 +139,15 @@ fn validate_options(options: &CarriedThreadCleanupOptions) -> Result<()> {
             "batch_size must be between 1 and {MAX_CLEANUP_BATCH_SIZE}"
         )));
     }
-    if let Some(max_seq) = options.legacy_max_seq {
-        if options.actor.is_none() {
-            return Err(DbError::InvalidData(
-                "legacy_max_seq requires an explicit --actor".into(),
-            ));
-        }
-        if max_seq <= 0 {
-            return Err(DbError::InvalidData(
-                "legacy_max_seq must be greater than zero".into(),
-            ));
-        }
+    if options.actor.is_some() && options.all_accounts {
+        return Err(DbError::InvalidData(
+            "cannot specify both --actor and --all-accounts".into(),
+        ));
+    }
+    if options.apply && options.actor.is_none() && !options.all_accounts {
+        return Err(DbError::InvalidData(
+            "--apply requires either --actor or --all-accounts".into(),
+        ));
     }
     Ok(())
 }
@@ -164,12 +157,9 @@ fn validate_options(options: &CarriedThreadCleanupOptions) -> Result<()> {
 enum BatchKind {
     /// Post-20261219190000 separated `carried_unread_at IS NOT NULL` rows.
     CarriedColumn,
-    /// Legacy `marked_unread = true` rows while `carry_closed_at IS NULL` and
-    /// `started_at >= threshold`.
+    /// `marked_unread = true` (with `carried_unread_at IS NULL`) rows while
+    /// `carry_closed_at IS NULL` and `started_at >= threshold`.
     LegacyOpenCarry(DateTime<Utc>),
-    /// Legacy `marked_unread = true` rows for one explicit actor with
-    /// `seq <= max_seq`, excluding all proven-manual rows.
-    LegacyBoundedSeq(i64),
 }
 
 impl Db {
@@ -209,22 +199,11 @@ impl Db {
             };
             report.legacy_open_carry_rows_matched += open_eligible;
             if open_eligible == 0 {
-                // Open-carry legacy rows without an explicit post-0123 floor
-                // stay untouched until the operator confirms `started_at`.
+                // Open-carry legacy rows without an explicit floor after the
+                // last pre-0123 relay stopped serving stay untouched.
                 report.legacy_ambiguous_rows_skipped += info.legacy_open_carry_rows;
             }
-
-            if let Some(max_seq) = options.legacy_max_seq {
-                let actor_bytes = parse_actor_hex(&info.actor)?;
-                let bounded = self
-                    .count_legacy_bounded_seq_rows(community, &actor_bytes, max_seq)
-                    .await?;
-                report.legacy_bounded_seq_rows_matched += bounded;
-                report.legacy_ambiguous_rows_skipped +=
-                    info.legacy_ambiguous_rows.saturating_sub(bounded);
-            } else {
-                report.legacy_ambiguous_rows_skipped += info.legacy_ambiguous_rows;
-            }
+            report.legacy_ambiguous_rows_skipped += info.legacy_ambiguous_rows;
         }
 
         if options.apply {
@@ -259,20 +238,6 @@ impl Db {
                         report.batches_committed += batches;
                     }
                 }
-                if let Some(max_seq) = options.legacy_max_seq {
-                    if info.legacy_ambiguous_rows > 0 {
-                        let (cleared, batches) = self
-                            .clear_actor_batches(
-                                community,
-                                &actor_bytes,
-                                BatchKind::LegacyBoundedSeq(max_seq),
-                                options.batch_size,
-                            )
-                            .await?;
-                        report.legacy_bounded_seq_rows_cleared += cleared;
-                        report.batches_committed += batches;
-                    }
-                }
             }
         }
 
@@ -292,9 +257,8 @@ impl Db {
         let rows = sqlx::query(
             "WITH thread_flags AS (
                 SELECT f.actor,
-                       f.seq,
                        f.carried_unread_at IS NOT NULL AS is_carried,
-                       f.marked_unread AND f.carried_unread_at IS NULL AS is_legacy_marked,
+                       f.marked_unread AND f.carried_unread_at IS NULL AS is_unseparated_marked,
                        (f.unread_from_message_id IS NOT NULL
                         OR f.unread_from_at IS NOT NULL
                         OR (a.carry_closed_at IS NOT NULL
@@ -310,45 +274,26 @@ impl Db {
                   AND f.root_id <> ''::bytea
                   AND (f.carried_unread_at IS NOT NULL OR f.marked_unread)
                   AND ($2::bytea IS NULL OR f.actor = $2)
-            ),
-            grouped AS (
-                SELECT actor,
-                       started_at,
-                       carry_closed_at,
-                       account_seq,
-                       count(*) FILTER (WHERE is_carried) AS carried_unread_rows,
-                       count(*) FILTER (
-                           WHERE is_legacy_marked AND carry_closed_at IS NULL
-                             AND NOT is_proven_manual
-                       ) AS legacy_open_carry_rows,
-                       count(*) FILTER (
-                           WHERE is_legacy_marked AND is_proven_manual
-                       ) AS legacy_proven_manual_rows,
-                       count(*) FILTER (
-                           WHERE is_legacy_marked AND carry_closed_at IS NOT NULL
-                             AND NOT is_proven_manual
-                       ) AS legacy_ambiguous_rows,
-                       min(seq) FILTER (
-                           WHERE is_legacy_marked AND carry_closed_at IS NOT NULL
-                             AND NOT is_proven_manual
-                       ) AS legacy_ambiguous_min_seq,
-                       max(seq) FILTER (
-                           WHERE is_legacy_marked AND carry_closed_at IS NOT NULL
-                             AND NOT is_proven_manual
-                       ) AS legacy_ambiguous_max_seq
-                FROM thread_flags
-                GROUP BY actor, started_at, carry_closed_at, account_seq
             )
-            SELECT g.*,
-                   (SELECT min(rf.seq)
-                    FROM personal_read_frontiers rf
-                    WHERE rf.community_id = $1
-                      AND rf.actor = g.actor
-                      AND rf.through_timestamp IS NOT NULL
-                      AND NOT rf.marked_unread
-                      AND rf.seq > 0) AS first_read_through_seq
-            FROM grouped g
-            ORDER BY g.actor",
+            SELECT actor,
+                   started_at,
+                   carry_closed_at,
+                   account_seq,
+                   count(*) FILTER (WHERE is_carried) AS carried_unread_rows,
+                   count(*) FILTER (
+                       WHERE is_unseparated_marked AND carry_closed_at IS NULL
+                         AND NOT is_proven_manual
+                   ) AS legacy_open_carry_rows,
+                   count(*) FILTER (
+                       WHERE is_unseparated_marked AND is_proven_manual
+                   ) AS legacy_proven_manual_rows,
+                   count(*) FILTER (
+                       WHERE is_unseparated_marked AND carry_closed_at IS NOT NULL
+                         AND NOT is_proven_manual
+                   ) AS legacy_ambiguous_rows
+            FROM thread_flags
+            GROUP BY actor, started_at, carry_closed_at, account_seq
+            ORDER BY actor",
         )
         .bind(community.as_uuid())
         .bind(actor_filter)
@@ -372,44 +317,9 @@ impl Db {
                         .max(0) as u64,
                     legacy_ambiguous_rows: row.try_get::<i64, _>("legacy_ambiguous_rows")?.max(0)
                         as u64,
-                    legacy_ambiguous_min_seq: row.try_get("legacy_ambiguous_min_seq")?,
-                    legacy_ambiguous_max_seq: row.try_get("legacy_ambiguous_max_seq")?,
-                    first_read_through_seq: row.try_get("first_read_through_seq")?,
                 })
             })
             .collect()
-    }
-
-    async fn count_legacy_bounded_seq_rows(
-        &self,
-        community: CommunityId,
-        actor: &[u8; 32],
-        max_seq: i64,
-    ) -> Result<u64> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*)
-             FROM personal_read_frontiers f
-             JOIN personal_read_accounts a
-               ON a.community_id = f.community_id AND a.actor = f.actor
-             WHERE f.community_id = $1
-               AND f.actor = $2
-               AND f.root_id <> ''::bytea
-               AND f.marked_unread
-               AND f.carried_unread_at IS NULL
-               AND a.carry_closed_at IS NOT NULL
-               AND f.seq > 0
-               AND f.seq <= $3
-               AND f.unread_from_message_id IS NULL
-               AND f.unread_from_at IS NULL
-               AND (f.through_timestamp IS NULL
-                    OR f.through_timestamp < a.carry_closed_at)",
-        )
-        .bind(community.as_uuid())
-        .bind(actor.as_slice())
-        .bind(max_seq)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(count.max(0) as u64)
     }
 
     async fn clear_actor_batches(
@@ -516,36 +426,6 @@ impl Db {
                 .fetch_all(tx.conn())
                 .await?
             }
-            BatchKind::LegacyBoundedSeq(max_seq) => {
-                let Some(closed_at) = carry_closed_at else {
-                    tx.rollback().await?;
-                    return Ok(0);
-                };
-                sqlx::query(
-                    "SELECT channel_id, root_id
-                     FROM personal_read_frontiers
-                     WHERE community_id = $1
-                       AND actor = $2
-                       AND root_id <> ''::bytea
-                       AND marked_unread
-                       AND carried_unread_at IS NULL
-                       AND seq > 0
-                       AND seq <= $3
-                       AND unread_from_message_id IS NULL
-                       AND unread_from_at IS NULL
-                       AND (through_timestamp IS NULL OR through_timestamp < $4)
-                     ORDER BY channel_id, root_id
-                     LIMIT $5
-                     FOR UPDATE",
-                )
-                .bind(community.as_uuid())
-                .bind(actor.as_slice())
-                .bind(max_seq)
-                .bind(closed_at)
-                .bind(limit)
-                .fetch_all(tx.conn())
-                .await?
-            }
         };
 
         if picked.is_empty() {
@@ -593,7 +473,7 @@ impl Db {
             .execute(tx.conn())
             .await?
             .rows_affected(),
-            BatchKind::LegacyOpenCarry(_) | BatchKind::LegacyBoundedSeq(_) => sqlx::query(
+            BatchKind::LegacyOpenCarry(_) => sqlx::query(
                 "UPDATE personal_read_frontiers AS f
                      SET marked_unread = false, seq = $3
                      FROM unnest($4::uuid[], $5::bytea[]) AS t(channel_id, root_id)
@@ -634,6 +514,7 @@ mod tests {
 
     #[test]
     fn validates_cleanup_options_strictly() {
+        // Dry-run defaults to inspecting all accounts without requiring flags.
         assert!(validate_options(&CarriedThreadCleanupOptions::default()).is_ok());
 
         let zero_batch = CarriedThreadCleanupOptions {
@@ -648,25 +529,34 @@ mod tests {
         };
         assert!(validate_options(&huge_batch).is_err());
 
-        // legacy_max_seq requires an explicit single actor and a positive seq.
-        let unbounded_actor = CarriedThreadCleanupOptions {
-            legacy_max_seq: Some(10),
+        // --apply requires an explicit --actor or --all-accounts.
+        let unscoped_apply = CarriedThreadCleanupOptions {
+            apply: true,
             ..Default::default()
         };
-        assert!(validate_options(&unbounded_actor).is_err());
+        assert!(validate_options(&unscoped_apply).is_err());
 
-        let zero_seq = CarriedThreadCleanupOptions {
+        // --actor and --all-accounts are mutually exclusive.
+        let conflicting = CarriedThreadCleanupOptions {
             actor: Some([1u8; 32]),
-            legacy_max_seq: Some(0),
+            all_accounts: true,
+            apply: true,
             ..Default::default()
         };
-        assert!(validate_options(&zero_seq).is_err());
+        assert!(validate_options(&conflicting).is_err());
 
-        let valid_bounded = CarriedThreadCleanupOptions {
+        let single_actor_apply = CarriedThreadCleanupOptions {
             actor: Some([1u8; 32]),
-            legacy_max_seq: Some(216),
+            apply: true,
             ..Default::default()
         };
-        assert!(validate_options(&valid_bounded).is_ok());
+        assert!(validate_options(&single_actor_apply).is_ok());
+
+        let all_accounts_apply = CarriedThreadCleanupOptions {
+            all_accounts: true,
+            apply: true,
+            ..Default::default()
+        };
+        assert!(validate_options(&all_accounts_apply).is_ok());
     }
 }

@@ -204,6 +204,7 @@ pub(super) async fn wanting_threads(
                     AND c.deleted_at IS NULL AND {legacy}
                 WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
                     AND (f.state <> 'default' OR f.marked_unread
+                        OR f.carried_unread_at >= clock_timestamp() - make_interval(secs => $5)
                         OR f.engaged_at >= clock_timestamp() - make_interval(secs => $5))
                     AND ($3::bytea[] IS NULL OR f.root_id = ANY($3))
             ) f

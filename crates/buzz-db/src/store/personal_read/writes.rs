@@ -12,11 +12,6 @@ use crate::{observability, CommunityTx, Db, Result, Scope};
 /// retry, or a second device upgrading after the first.
 const CARRY_AFTER_CLOSE: &str = "buzz_db_activity_carry_unread_after_close_total";
 
-/// Thread `carry_unread` intents skipped because the thread had no reply
-/// inside the 30-day activity window or the person was neither part of the
-/// thread within that window nor following it.
-const CARRY_THREAD_SKIPPED: &str = "buzz_db_activity_carry_unread_thread_skipped_total";
-
 /// An intent's ids, decoded before any database work: a malformed one is
 /// `invalid`, never `blocked`, and takes no lock.
 struct Operands {
@@ -320,8 +315,8 @@ enum Change<'a> {
     /// carried unread marker so explicit user intent supersedes carryover.
     Unread,
     /// One-time NIP-RS carryover: stamps `carried_unread_at` without setting
-    /// `marked_unread`, so carried thread marks expire with the 30-day window
-    /// and stay distinguishable from manual unread marks.
+    /// `marked_unread`, so carried thread marks expire 30 days after
+    /// `carried_unread_at` and stay distinguishable from manual unread marks.
     Carry,
     State(&'static str),
     /// Stamp the row with the counter only, so `since` reports a change
@@ -491,8 +486,8 @@ async fn read_mention(tx: &mut CommunityTx, account: Account<'_>, msg: &Message)
 }
 
 /// Whether the person's list shows this thread: they muted, flagged or
-/// followed it, or were part of it within the horizon. The same test as the
-/// list's and `since`'s removed threads.
+/// followed it, carried it within the horizon, or were part of it within the
+/// horizon. The same test as the list's and `since`'s removed threads.
 async fn thread_listed(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -502,6 +497,7 @@ async fn thread_listed(
         "SELECT EXISTS (SELECT 1 FROM personal_read_frontiers f
             WHERE f.community_id=$1 AND f.actor=$2 AND f.channel_id=$3 AND f.root_id=$4
                AND (f.state<>'default' OR f.marked_unread
+                    OR COALESCE(f.carried_unread_at >= now() - make_interval(secs => $5), false)
                     OR COALESCE(f.engaged_at >= now() - make_interval(secs => $5), false)))",
     )
     .bind(account.community.as_uuid())
@@ -587,41 +583,6 @@ async fn mark_read(
     Ok(IntentResult::applied(true))
 }
 
-/// Whether a thread `carry_unread` is permitted: the thread has a reply inside
-/// the 30-day activity window and the person was part of it inside that window
-/// (or follows it). Anything outside this set is never listed or unread under
-/// `/buzz/v1`, so refusing to carry it prevents client carryover bugs from
-/// resurrecting stale or unengaged threads.
-async fn thread_carry_eligible(
-    conn: &mut PgConnection,
-    account: Account<'_>,
-    context: Context<'_>,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1
-            FROM personal_read_frontiers f
-            JOIN thread_heads h
-              ON h.community_id = $1 AND h.root_id = f.root_id
-                 AND h.channel_id = f.channel_id
-            WHERE f.community_id = $1
-              AND f.actor = $2
-              AND f.channel_id = $3
-              AND f.root_id = $4
-              AND h.activity_at >= now() - make_interval(secs => $5)
-              AND (f.state = 'followed'
-                   OR f.engaged_at >= now() - make_interval(secs => $5))
-        )",
-    )
-    .bind(account.community.as_uuid())
-    .bind(account.actor)
-    .bind(context.channel)
-    .bind(context.root)
-    .bind(crate::store::activity::HORIZON_SECONDS as f64)
-    .fetch_one(&mut *conn)
-    .await?)
-}
-
 async fn apply_one(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -646,15 +607,7 @@ async fn apply_one(
             metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
             return Ok(IntentResult::applied(false));
         }
-        Op::Carry => {
-            if !context.root.is_empty()
-                && !thread_carry_eligible(tx.conn(), account, context).await?
-            {
-                metrics::counter!(CARRY_THREAD_SKIPPED).increment(1);
-                return Ok(IntentResult::applied(false));
-            }
-            Change::Carry
-        }
+        Op::Carry => Change::Carry,
         Op::State(state) => Change::State(state),
     };
     let changed = write(tx, account, context, change).await?;

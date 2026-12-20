@@ -111,10 +111,11 @@ fn conversations_sql() -> String {
 }
 
 // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
-/// Threads the person followed, muted, flagged, or was part of within the
-/// horizon, in channels they are still in. The horizon bounds the list by
-/// recent activity rather than by a person's whole history; a followed thread
-/// is outside it, listed and unread however long ago the person engaged.
+/// Threads the person followed, muted, flagged, carried within the horizon, or
+/// was part of within the horizon, in channels they are still in. The horizon
+/// bounds the list by recent activity rather than by a person's whole history;
+/// a followed thread is outside it, listed and unread however long ago the
+/// person engaged.
 fn threads_sql() -> String {
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
@@ -123,12 +124,12 @@ fn threads_sql() -> String {
         h.activity_pubkey AS preview_pubkey, h.activity_created_at AS preview_created_at,
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
+            OR (f.carried_unread_at IS NOT NULL
+                AND f.carried_unread_at >= $8::timestamptz - make_interval(secs => $9))
             OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
-                AND ((f.carried_unread_at IS NOT NULL
-                        AND h.activity_at >= $8::timestamptz - make_interval(secs => $9))
-                    OR (e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
-                        GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                            COALESCE($4::timestamptz, 'infinity')))))) AS unread,
+                AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
+                    GREATEST(COALESCE(f.through_timestamp, '-infinity'),
+                        COALESCE($4::timestamptz, 'infinity')))) AS unread,
         f.state, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -141,6 +142,7 @@ fn threads_sql() -> String {
     WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND h.activity_at IS NOT NULL
         AND (f.state <> 'default' OR f.marked_unread
+            OR f.carried_unread_at >= $8::timestamptz - make_interval(secs => $9)
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
@@ -1143,6 +1145,8 @@ async fn removed_threads(
          LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
          WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
             AND ((f.seq > $3 AND NOT (f.state <> 'default' OR f.marked_unread
+                    OR COALESCE(f.carried_unread_at >= $4::timestamptz - make_interval(secs => $5),
+                        false)
                     OR COALESCE(f.engaged_at >= $4::timestamptz - make_interval(secs => $5),
                         false)))
                 OR (h.activity_at IS NULL AND h.updated_at >= $7))

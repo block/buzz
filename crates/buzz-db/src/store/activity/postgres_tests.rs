@@ -1070,12 +1070,11 @@ async fn activity_a_relay_older_than_follows_reads_a_followed_thread() {
     assert_eq!(f.unread_before_follows(&mine).await, Some(true));
 }
 
-/// A follow leaves the NIP-RS carryover open, so a followed thread with a
-/// recent reply can be carried right after its follow import, as long as marks
-/// come after the carries. A mark sent after the carried thread's follow clears
-/// the flag, and the first mark closes the carryover for every thread not yet
-/// carried. A follow import (follow-up 10430-6) sends follows before carries,
-/// just as mute import does.
+/// A follow leaves the NIP-RS carryover open, so a carried thread that is
+/// followed stays unread as long as marks come after the carries. A mark sent
+/// with the carried thread's follow clears the flag, and the first mark closes
+/// the carryover for every thread not yet carried. A follow import
+/// (follow-up 10430-6) has to keep this order.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_follow_keeps_carried_unread() {
@@ -1088,13 +1087,13 @@ async fn activity_a_follow_keeps_carried_unread() {
     let late = f.post(&f.other, "carried by a slower device", 50).await;
     f.reply(&f.other, &late, "unseen too", 60).await;
 
+    assert_eq!(f.carry(&carried).await, IntentOutcome::Applied);
     for root in [&carried, &seen] {
         assert_eq!(
             f.follow(root, Follow::Followed).await,
             IntentOutcome::Applied
         );
     }
-    assert_eq!(f.carry(&carried).await, IntentOutcome::Applied);
     f.mark_through(Some(&seen), &newest).await;
     let unread = (
         f.row(&carried.id.to_hex()).await.unread,
@@ -1114,8 +1113,8 @@ async fn activity_a_follow_keeps_carried_unread() {
     g.list().await;
     let carried = g.post(&g.other, "unread under NIP-RS", 10).await;
     let unseen = g.reply(&g.other, &carried, "unseen", 20).await;
-    g.follow(&carried, Follow::Followed).await;
     g.carry(&carried).await;
+    g.follow(&carried, Follow::Followed).await;
     g.mark_through(Some(&carried), &unseen).await;
     assert!(
         !g.row(&carried.id.to_hex()).await.unread,
@@ -3008,33 +3007,29 @@ async fn activity_writer_retry_keeps_a_rewind_between_attempts() {
     assert!(f.conversation().await.unread);
 }
 
-/// The one-time carryover of NIP-RS unread state: a conversation or engaged
-/// thread the floor made read is stamped carried-unread, an unengaged thread
-/// is skipped, a retry changes nothing more, and once the person makes any
-/// other read-state change a late carryover is ignored.
+/// The one-time carryover of NIP-RS unread state: a conversation or thread
+/// the floor made read is flagged unread, a retry changes nothing more, and
+/// once the person makes any other read-state change a late carryover is
+/// ignored.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
     let f = fixture().await;
-    let root = f.post(&f.me, "my old root", 10).await;
+    let root = f.post(&f.other, "old root", 10).await;
     f.reply(&f.other, &root, "old reply", 20).await;
-    let unengaged = f.post(&f.other, "stranger root", 22).await;
-    f.reply(&f.other, &unengaged, "stranger reply", 24).await;
     let quiet = f.channel().await;
     let quiet_msg = f.event(&f.other, 9, "old elsewhere", 30, vec![]);
     f.store(&quiet_msg, quiet, None).await;
-    // The account starts now: everything above is read by the floor, the
-    // thread I was part of is listed as read, and the thread I was never part
-    // of is not listed.
+    // The account starts now: everything above is read by the floor, and
+    // the thread I was never part of is not listed.
     let marker = f.list().await.marker.expect("marker");
     assert!(!f.conversation().await.unread);
-    assert!(!f.row(&root.id.to_hex()).await.unread);
     assert!(f
         .list()
         .await
         .rows
         .iter()
-        .all(|row| row.id != unengaged.id.to_hex()));
+        .all(|row| row.id != root.id.to_hex()));
 
     let carry = |target: ReadTarget| ReadIntent::CarryUnread { target };
     assert_eq!(
@@ -3045,12 +3040,6 @@ async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
         f.intent(carry(f.target(Some(&root)))).await,
         IntentOutcome::Applied
     );
-    // A thread the person was never part of is applied and ignored.
-    assert_eq!(
-        f.intent(carry(f.target(Some(&unengaged)))).await,
-        IntentOutcome::Applied
-    );
-    assert!(!f.listed(&unengaged).await);
     // A retry is harmless.
     assert_eq!(
         f.intent(carry(f.target(None))).await,
@@ -3114,99 +3103,50 @@ async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
     assert!(f.row(&root.id.to_hex()).await.unread);
 }
 
-/// Thread `carry_unread` guard and 30-day expiry:
-/// - skips threads the reader was never part of, threads whose engagement is
-///   outside the 30-day window, and threads whose newest reply is outside the
-///   30-day window (returning `applied` with `changed = false` and counting
-///   `buzz_db_activity_carry_unread_thread_skipped_total`);
-/// - accepts engaged threads with a recent reply by writing `carried_unread_at`
-///   instead of `marked_unread`;
-/// - expires carried thread marks with the 30-day window rather than pinning
-///   threads indefinitely, while manual `mark_unread` supersedes the carried
-///   mark and continues to pin past 30 days.
+/// Thread `carry_unread` separation and 30-day expiry from `carried_unread_at`:
+/// - accepts thread `carry_unread` even when the reader never posted in or
+///   followed the thread (and even before `thread_heads` is built), writing
+///   `carried_unread_at` instead of `marked_unread`;
+/// - lists the carried thread and shows it unread for 30 days from
+///   `carried_unread_at`, then expires automatically;
+/// - does not revive an expired carried mark on new activity, including the
+///   reader's own reply (whose `apply_people` write advances `through_timestamp`
+///   and `through_message_id` on both engaged and followed threads);
+/// - keeps carried channel marks active past 30 days until `mark_through`;
+/// - clears `carried_unread_at` on `mark_through` and lets manual `mark_unread`
+///   supersede it and pin past 30 days.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn activity_carry_unread_thread_guard_and_window_expiry() {
+async fn activity_carry_unread_thread_window_expiry() {
     let f = fixture().await;
     let stranger = f.post(&f.other, "stranger root", 10).await;
     f.reply(&f.other, &stranger, "stranger reply", 20).await;
 
-    let stale_engaged = f.post(&f.me, "old engagement root", 30).await;
-    f.reply(&f.other, &stale_engaged, "reply", 40).await;
+    let unbuilt = f.post(&f.other, "unbuilt root", 25).await;
+    f.reply(&f.other, &unbuilt, "unbuilt reply", 26).await;
+    sqlx::query("DELETE FROM thread_heads WHERE community_id = $1 AND root_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(unbuilt.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("drop thread_heads for unbuilt");
 
-    let stale_reply = f.post(&f.me, "old reply root", 50).await;
-    let stale_reply_msg = f.reply(&f.other, &stale_reply, "old reply", 60).await;
+    let engaged = f.post(&f.me, "engaged root", 30).await;
+    f.reply(&f.other, &engaged, "engaged reply", 40).await;
 
-    let eligible = f.post(&f.me, "eligible root", 70).await;
-    let eligible_reply = f.reply(&f.other, &eligible, "recent reply", 80).await;
+    let followed = f.post(&f.other, "followed root", 50).await;
+    f.reply(&f.other, &followed, "followed reply", 60).await;
+
+    let read_cleared = f.post(&f.me, "read cleared root", 70).await;
+    let read_cleared_reply = f.reply(&f.other, &read_cleared, "reply", 80).await;
 
     let promoted = f.post(&f.me, "promoted root", 90).await;
-    f.reply(&f.other, &promoted, "recent reply 2", 100).await;
+    f.reply(&f.other, &promoted, "reply 2", 100).await;
 
     f.list().await;
 
-    // Push stale_engaged's engagement past 30 days, and stale_reply's newest
-    // reply past 30 days.
-    let expired_secs = (HORIZON_SECONDS + 3600) as f64;
-    sqlx::query(
-        "UPDATE personal_read_frontiers
-         SET engaged_at = now() - make_interval(secs => $4)
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $5",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(expired_secs)
-    .bind(stale_engaged.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("age engagement");
-
-    sqlx::query(
-        "UPDATE events
-         SET received_at = now() - make_interval(secs => $3)
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(stale_reply_msg.id.as_bytes().as_slice())
-    .bind(expired_secs)
-    .execute(&f.pool)
-    .await
-    .expect("age reply event");
-    sqlx::query(
-        "UPDATE thread_heads
-         SET activity_at = now() - make_interval(secs => $3)
-         WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(stale_reply.id.as_bytes().as_slice())
-    .bind(expired_secs)
-    .execute(&f.pool)
-    .await
-    .expect("age reply");
-
-    let recorder = metrics_util::debugging::DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    let _recorder = metrics::set_default_local_recorder(&recorder);
-    let skipped = || {
-        snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .find(|(key, ..)| {
-                key.key().name() == "buzz_db_activity_carry_unread_thread_skipped_total"
-            })
-            .map(|(.., value)| match value {
-                metrics_util::debugging::DebugValue::Counter(count) => count,
-                other => panic!("not a counter: {other:?}"),
-            })
-            .unwrap_or(0)
-    };
-
-    let apply_carry = |root: &Event| {
-        let intent = ReadIntent::CarryUnread {
-            target: f.target(Some(root)),
-        };
+    let apply_carry = |target: ReadTarget| {
+        let intent = ReadIntent::CarryUnread { target };
         let scope = crate::Scope::User(f.community, f.me.public_key());
         let db = f.db.clone();
         async move {
@@ -3216,22 +3156,11 @@ async fn activity_carry_unread_thread_guard_and_window_expiry() {
         }
     };
 
-    for ineligible in [&stranger, &stale_engaged, &stale_reply] {
-        let res = apply_carry(ineligible).await;
-        assert_eq!(res.outcome, IntentOutcome::Applied);
-        assert!(!res.changed, "ineligible thread must not report changed");
-    }
-    assert_eq!(skipped(), 3);
-    assert!(!f.listed(&stranger).await);
-    assert!(!f.listed(&stale_engaged).await);
-    assert!(!f.row(&stale_reply.id.to_hex()).await.unread);
-
-    // Eligible threads are carried via carried_unread_at, NOT marked_unread.
-    let res = apply_carry(&eligible).await;
+    // Unengaged thread and unbuilt-head thread are both accepted via carried_unread_at.
+    let res = apply_carry(f.target(Some(&stranger))).await;
     assert_eq!(res.outcome, IntentOutcome::Applied);
     assert!(res.changed);
-    // Retry of carry_unread reports changed = false.
-    let retry = apply_carry(&eligible).await;
+    let retry = apply_carry(f.target(Some(&stranger))).await;
     assert_eq!(retry.outcome, IntentOutcome::Applied);
     assert!(!retry.changed);
 
@@ -3243,109 +3172,150 @@ async fn activity_carry_unread_thread_guard_and_window_expiry() {
     .bind(f.community.as_uuid())
     .bind(f.me.public_key().to_bytes().as_slice())
     .bind(f.channel)
-    .bind(eligible.id.as_bytes().as_slice())
+    .bind(stranger.id.as_bytes().as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("frontier flags");
+    .expect("stranger flags");
     assert_eq!((marked, carried), (false, true));
-    assert!(f.row(&eligible.id.to_hex()).await.unread);
+    assert!(f.row(&stranger.id.to_hex()).await.unread);
 
-    // Also carry `promoted` while carryover is still open.
-    assert!(apply_carry(&promoted).await.changed);
+    assert!(apply_carry(f.target(Some(&unbuilt))).await.changed);
+    assert!(
+        f.row(&unbuilt.id.to_hex()).await.unread,
+        "carried thread with missing thread_heads is repaired and listed unread"
+    );
+
+    // Carry channel, engaged, followed, read_cleared, promoted while open.
+    assert!(apply_carry(f.target(None)).await.changed);
+    assert!(apply_carry(f.target(Some(&engaged))).await.changed);
+    assert!(apply_carry(f.target(Some(&followed))).await.changed);
+    assert!(apply_carry(f.target(Some(&read_cleared))).await.changed);
+    assert!(apply_carry(f.target(Some(&promoted))).await.changed);
+    assert_eq!(
+        f.follow(&followed, Follow::Followed).await,
+        IntentOutcome::Applied
+    );
+
+    assert!(f.conversation().await.unread);
+    assert!(f.row(&engaged.id.to_hex()).await.unread);
+    assert!(f.row(&followed.id.to_hex()).await.unread);
+    assert!(f.row(&read_cleared.id.to_hex()).await.unread);
     assert!(f.row(&promoted.id.to_hex()).await.unread);
 
-    // Aging `eligible`'s engagement past 30 days expires the carried mark and
-    // drops the thread from the list (never pinned through marked_unread).
-    sqlx::query(
-        "UPDATE personal_read_frontiers
-         SET engaged_at = now() - make_interval(secs => $4)
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $5",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(expired_secs)
-    .bind(eligible.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("expire eligible engagement");
-    assert!(!f.listed(&eligible).await);
+    // Age carried_unread_at past 30 days on stranger, engaged, followed, AND channel.
+    let expired_secs = (HORIZON_SECONDS + 3600) as f64;
+    for root_bytes in [
+        stranger.id.as_bytes().as_slice(),
+        engaged.id.as_bytes().as_slice(),
+        followed.id.as_bytes().as_slice(),
+        &[] as &[u8],
+    ] {
+        sqlx::query(
+            "UPDATE personal_read_frontiers
+             SET carried_unread_at = now() - make_interval(secs => $4)
+             WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $5",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.me.public_key().to_bytes().as_slice())
+        .bind(f.channel)
+        .bind(expired_secs)
+        .bind(root_bytes)
+        .execute(&f.pool)
+        .await
+        .expect("age carried_unread_at");
+    }
 
-    // Restoring engagement within 30 days while aging the reply's arrival and
-    // thread_heads.activity_at past 30 days leaves the thread listed as read
-    // (carried mark expired).
-    let original_reply_received_at: chrono::DateTime<chrono::Utc> =
-        sqlx::query_scalar("SELECT received_at FROM events WHERE community_id = $1 AND id = $2")
-            .bind(f.community.as_uuid())
-            .bind(eligible_reply.id.as_bytes().as_slice())
-            .fetch_one(&f.pool)
-            .await
-            .expect("original reply received_at");
-    sqlx::query(
-        "UPDATE personal_read_frontiers
-         SET engaged_at = now()
+    // Unengaged thread expires and leaves the list; new reply by other does not re-list it.
+    assert!(!f.listed(&stranger).await);
+    f.reply(&f.other, &stranger, "reply after expiry", 110)
+        .await;
+    assert!(!f.listed(&stranger).await);
+
+    // Engaged and followed threads stay listed, but their carried marks have expired
+    // even though engaged_at and h.activity_at are still within 30 days.
+    assert!(!f.row(&engaged.id.to_hex()).await.unread);
+    assert!(!f.row(&followed.id.to_hex()).await.unread);
+
+    // Reply-after-expiry regression: reader's own reply does NOT revive the expired
+    // carried mark and DOES advance through_timestamp / through_message_id.
+    let my_engaged_reply = f.reply(&f.me, &engaged, "my reply after expiry", 120).await;
+    assert!(
+        !f.row(&engaged.id.to_hex()).await.unread,
+        "own reply after carried expiry must not revive unread on engaged thread"
+    );
+    let engaged_through_id: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT through_message_id FROM personal_read_frontiers
          WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
     )
     .bind(f.community.as_uuid())
     .bind(f.me.public_key().to_bytes().as_slice())
     .bind(f.channel)
-    .bind(eligible.id.as_bytes().as_slice())
-    .execute(&f.pool)
+    .bind(engaged.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
     .await
-    .expect("restore eligible engagement");
-    sqlx::query(
-        "UPDATE events
-         SET received_at = now() - make_interval(secs => $3)
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(eligible_reply.id.as_bytes().as_slice())
-    .bind(expired_secs)
-    .execute(&f.pool)
-    .await
-    .expect("expire eligible reply event");
-    sqlx::query(
-        "UPDATE thread_heads
-         SET activity_at = now() - make_interval(secs => $3)
-         WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(eligible.id.as_bytes().as_slice())
-    .bind(expired_secs)
-    .execute(&f.pool)
-    .await
-    .expect("expire eligible reply");
-    assert!(!f.row(&eligible.id.to_hex()).await.unread);
-
-    // Restore reply arrival and verify mark_through clears carried_unread_at.
-    sqlx::query(
-        "UPDATE events
-         SET received_at = $3
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(eligible_reply.id.as_bytes().as_slice())
-    .bind(original_reply_received_at)
-    .execute(&f.pool)
-    .await
-    .expect("restore eligible reply event");
-    sqlx::query(
-        "UPDATE thread_heads
-         SET activity_at = $3
-         WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(eligible.id.as_bytes().as_slice())
-    .bind(original_reply_received_at)
-    .execute(&f.pool)
-    .await
-    .expect("restore eligible reply");
-    assert!(f.row(&eligible.id.to_hex()).await.unread);
+    .expect("engaged through_message_id");
     assert_eq!(
-        f.mark_through(Some(&eligible), &eligible_reply).await,
+        engaged_through_id.as_deref(),
+        Some(my_engaged_reply.id.as_bytes().as_slice()),
+        "expired carried_unread_at must not freeze read position on engaged thread"
+    );
+
+    let my_followed_reply = f
+        .reply(&f.me, &followed, "my followed reply after expiry", 125)
+        .await;
+    assert!(
+        !f.row(&followed.id.to_hex()).await.unread,
+        "own reply after carried expiry must not revive unread on followed thread"
+    );
+    let followed_through_id: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT through_message_id FROM personal_read_frontiers
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(followed.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("followed through_message_id");
+    assert_eq!(
+        followed_through_id.as_deref(),
+        Some(my_followed_reply.id.as_bytes().as_slice()),
+        "expired carried_unread_at must not freeze read position on followed thread"
+    );
+
+    // Channel carried marks never expire and still freeze position on own post.
+    let chan_before: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT through_message_id FROM personal_read_frontiers
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("channel through before");
+    f.post(&f.me, "my channel post while carried", 130).await;
+    assert!(f.conversation().await.unread);
+    let chan_after: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT through_message_id FROM personal_read_frontiers
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("channel through after");
+    assert_eq!(chan_after, chan_before);
+
+    // mark_through clears carried_unread_at.
+    assert_eq!(
+        f.mark_through(Some(&read_cleared), &read_cleared_reply)
+            .await,
         IntentOutcome::Applied
     );
-    assert!(!f.row(&eligible.id.to_hex()).await.unread);
+    assert!(!f.row(&read_cleared.id.to_hex()).await.unread);
 
     // Manual mark_unread supersedes carried_unread_at and STILL pins past 30 days.
     assert_eq!(
@@ -3387,7 +3357,8 @@ async fn activity_carry_unread_thread_guard_and_window_expiry() {
 
 /// Safe operator cleanup (`clear_carried_thread_unreads`) clears carried thread
 /// flags in bounded batches and never touches channel rows or manual
-/// `mark_unread` flags across separated and legacy accounts.
+/// `mark_unread` flags across separated, open-carry legacy, pre-0123, and
+/// closed accounts — with every row created via real read intents.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
@@ -3395,21 +3366,77 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
     use crate::Scope;
 
     let f = fixture().await;
-    // Actor A (`f.me`): separated carried_unread_at rows + manual marks + carried channel.
-    let mut carried_roots = Vec::new();
-    for i in 0..3u64 {
+
+    let join_and_start = |keys: &Keys| {
+        let pool = f.pool.clone();
+        let db = f.db.clone();
+        let community = f.community;
+        let channel = f.channel;
+        let pk = keys.public_key();
+        async move {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey)
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(pk.to_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .expect("join member");
+            db.activity(community, &pk, DEFAULT_RETENTION_SECONDS, &all())
+                .await
+                .expect("start actor account");
+        }
+    };
+    let apply_for = |keys: &Keys, intent: ReadIntent| {
+        let db = f.db.clone();
+        let scope = Scope::User(f.community, keys.public_key());
+        async move {
+            db.apply_personal_read_intent(scope, &intent)
+                .await
+                .expect("apply intent")
+                .outcome
+        }
+    };
+
+    // Actor A (`f.me`): separated carried_unread_at rows (2 engaged + 1 unengaged)
+    // + carried channel + manual whole-thread and mark-unread-from-here.
+    let mut engaged_carried = Vec::new();
+    for i in 0..2u64 {
         let root = f.post(&f.me, &format!("carried {i}"), 10 + i * 2).await;
         f.reply(&f.other, &root, "reply", 11 + i * 2).await;
-        carried_roots.push(root);
+        engaged_carried.push(root);
     }
+    let unengaged_carried = f.post(&f.other, "unengaged carried", 20).await;
+    f.reply(&f.other, &unengaged_carried, "reply", 21).await;
+
     let manual_whole = f.post(&f.me, "manual whole", 30).await;
     f.reply(&f.other, &manual_whole, "reply", 31).await;
     let manual_from_root = f.post(&f.me, "manual from", 40).await;
     let manual_from_reply = f.reply(&f.other, &manual_from_root, "reply", 41).await;
 
+    // Shared threads for Actors B, C, D.
+    let b_open_1 = f.post(&f.other, "b open 1", 50).await;
+    f.reply(&f.other, &b_open_1, "r", 51).await;
+    let b_open_2 = f.post(&f.other, "b open 2", 52).await;
+    f.reply(&f.other, &b_open_2, "r", 53).await;
+
+    let c_carry = f.post(&f.other, "c carry", 60).await;
+    f.reply(&f.other, &c_carry, "r", 61).await;
+    let c_closing_manual = f.post(&f.other, "c closing manual", 62).await;
+    f.reply(&f.other, &c_closing_manual, "r", 63).await;
+    let c_from_manual = f.post(&f.other, "c from manual", 64).await;
+    let c_from_reply = f.reply(&f.other, &c_from_manual, "r", 65).await;
+    let c_older_manual = f.post(&f.other, "c older manual", 66).await;
+    f.reply(&f.other, &c_older_manual, "r", 67).await;
+
+    let d_pre_0123_manual = f.post(&f.other, "d pre-0123 manual", 68).await;
+    f.reply(&f.other, &d_pre_0123_manual, "r", 69).await;
+
     f.list().await;
 
-    // Carry channel + 3 threads while carryover is open.
+    // Carry channel + 3 threads for Actor A while carryover is open.
     assert_eq!(
         f.intent(ReadIntent::CarryUnread {
             target: f.target(None)
@@ -3417,10 +3444,10 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
         .await,
         IntentOutcome::Applied
     );
-    for root in &carried_roots {
+    for root in engaged_carried.iter().chain([&unengaged_carried]) {
         assert_eq!(f.carry(root).await, IntentOutcome::Applied);
     }
-    // Now set manual whole-thread and mark-unread-from-here (also closes carryover).
+    // Manual marks close Actor A's carryover.
     assert_eq!(
         f.mark_through(Some(&manual_from_root), &manual_from_reply)
             .await,
@@ -3445,146 +3472,201 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
 
     let marker_before_cleanup = f.list().await.marker.expect("marker");
 
-    // Actor B: legacy pre-20261219190000 account with carry_closed_at IS NULL.
+    // Actor B: open-carry legacy account started AFTER the post-0123 floor.
     let actor_b = Keys::generate();
     let actor_b_bytes = actor_b.public_key().to_bytes();
-    let b_open_1 = f.post(&f.other, "b open 1", 50).await;
-    let b_open_2 = f.post(&f.other, "b open 2", 51).await;
-    let b_from = f.post(&f.other, "b from", 52).await;
-    let b_started = chrono::Utc::now();
-    sqlx::query(
-        "INSERT INTO personal_read_accounts (community_id, actor, started_at, seq, carry_closed_at)
-         VALUES ($1, $2, $3, 3, NULL)",
+    join_and_start(&actor_b).await;
+    let b_started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT started_at FROM personal_read_accounts WHERE community_id = $1 AND actor = $2",
     )
     .bind(f.community.as_uuid())
     .bind(actor_b_bytes.as_slice())
-    .bind(b_started)
-    .execute(&f.pool)
+    .fetch_one(&f.pool)
     .await
-    .expect("seed actor B account");
-    for (idx, root) in [&b_open_1, &b_open_2].into_iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO personal_read_frontiers
-             (community_id, actor, channel_id, root_id, marked_unread, seq)
-             VALUES ($1, $2, $3, $4, true, $5)",
-        )
-        .bind(f.community.as_uuid())
-        .bind(actor_b_bytes.as_slice())
-        .bind(f.channel)
-        .bind(root.id.as_bytes().as_slice())
-        .bind((idx + 1) as i64)
-        .execute(&f.pool)
-        .await
-        .expect("seed actor B open legacy row");
+    .expect("actor B started_at");
+    for root in [&b_open_1, &b_open_2] {
+        assert_eq!(
+            apply_for(
+                &actor_b,
+                ReadIntent::CarryUnread {
+                    target: f.target(Some(root))
+                }
+            )
+            .await,
+            IntentOutcome::Applied
+        );
     }
-    // Proven-manual row on Actor B (has unread_from_message_id) must NEVER be cleared.
+    // Simulate pre-20261219190000 flag storage on Actor B's carried rows.
     sqlx::query(
-        "INSERT INTO personal_read_frontiers
-         (community_id, actor, channel_id, root_id, marked_unread, seq,
-          unread_from_message_id, unread_from_at)
-         VALUES ($1, $2, $3, $4, true, 3, $4, now())",
+        "UPDATE personal_read_frontiers
+         SET marked_unread = true, carried_unread_at = NULL
+         WHERE community_id = $1 AND actor = $2 AND carried_unread_at IS NOT NULL",
     )
     .bind(f.community.as_uuid())
     .bind(actor_b_bytes.as_slice())
-    .bind(f.channel)
-    .bind(b_from.id.as_bytes().as_slice())
     .execute(&f.pool)
     .await
-    .expect("seed actor B proven manual row");
+    .expect("convert actor B rows to legacy flag shape");
 
-    // Actor C: legacy pre-20261219190000 account with carry_closed_at IS NOT NULL.
+    // Actor D: account started BEFORE the last pre-0123 relay stopped serving,
+    // with a manual whole-thread mark made through that pre-0123 relay
+    // (carry_closed_at left NULL).
+    let actor_d = Keys::generate();
+    let actor_d_bytes = actor_d.public_key().to_bytes();
+    join_and_start(&actor_d).await;
+    assert_eq!(
+        apply_for(
+            &actor_d,
+            ReadIntent::MarkUnread {
+                target: f.target(Some(&d_pre_0123_manual)),
+                message_id: None,
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
+    sqlx::query(
+        "UPDATE personal_read_accounts
+         SET started_at = $3, carry_closed_at = NULL
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(actor_d_bytes.as_slice())
+    .bind(b_started - chrono::Duration::hours(1))
+    .execute(&f.pool)
+    .await
+    .expect("backdate actor D to pre-0123");
+
+    // Actor C: closed account with a pre-20261219190000 carried mark plus all
+    // manual shapes (closing whole-thread mark, mark-unread-from-here,
+    // post-close through_timestamp >= carry_closed_at, post-close older thread).
     let actor_c = Keys::generate();
     let actor_c_bytes = actor_c.public_key().to_bytes();
-    let c_carry_1 = f.post(&f.other, "c carry 1", 60).await;
-    let c_carry_2 = f.post(&f.other, "c carry 2", 61).await;
-    let c_from_low_seq = f.post(&f.other, "c from low seq", 62).await;
-    let c_after_close_through = f.post(&f.other, "c after close through", 63).await;
-    let c_later_manual = f.post(&f.other, "c later manual", 64).await;
-    let closed_at = chrono::Utc::now() - chrono::Duration::minutes(5);
-    sqlx::query(
-        "INSERT INTO personal_read_accounts (community_id, actor, started_at, seq, carry_closed_at)
-         VALUES ($1, $2, $3, 6, $4)",
-    )
-    .bind(f.community.as_uuid())
-    .bind(actor_c_bytes.as_slice())
-    .bind(closed_at - chrono::Duration::minutes(1))
-    .bind(closed_at)
-    .execute(&f.pool)
-    .await
-    .expect("seed actor C account");
-    // seq 1, 2: carried legacy thread rows (before first mark_through at seq 3).
-    for (seq, root) in [(1i64, &c_carry_1), (2i64, &c_carry_2)] {
-        sqlx::query(
-            "INSERT INTO personal_read_frontiers
-             (community_id, actor, channel_id, root_id, marked_unread, seq)
-             VALUES ($1, $2, $3, $4, true, $5)",
+    join_and_start(&actor_c).await;
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::CarryUnread {
+                target: f.target(Some(&c_carry))
+            }
         )
-        .bind(f.community.as_uuid())
-        .bind(actor_c_bytes.as_slice())
-        .bind(f.channel)
-        .bind(root.id.as_bytes().as_slice())
-        .bind(seq)
-        .execute(&f.pool)
-        .await
-        .expect("seed actor C carried rows");
-    }
-    // seq 2 (even inside legacy_max_seq!): proven-manual via unread_from_message_id.
+        .await,
+        IntentOutcome::Applied
+    );
     sqlx::query(
-        "INSERT INTO personal_read_frontiers
-         (community_id, actor, channel_id, root_id, marked_unread, seq,
-          unread_from_message_id, unread_from_at)
-         VALUES ($1, $2, $3, $4, true, 2, $4, $5)",
+        "UPDATE personal_read_frontiers
+         SET marked_unread = true, carried_unread_at = NULL
+         WHERE community_id = $1 AND actor = $2 AND root_id = $3",
     )
     .bind(f.community.as_uuid())
     .bind(actor_c_bytes.as_slice())
-    .bind(f.channel)
-    .bind(c_from_low_seq.id.as_bytes().as_slice())
-    .bind(closed_at)
+    .bind(c_carry.id.as_bytes().as_slice())
     .execute(&f.pool)
     .await
-    .expect("seed actor C proven-manual unread_from");
-    // seq 3: channel mark_through (gives first_read_through_seq = 3).
-    sqlx::query(
-        "INSERT INTO personal_read_frontiers
-         (community_id, actor, channel_id, root_id, through_timestamp, marked_unread, seq)
-         VALUES ($1, $2, $3, ''::bytea, $4, false, 3)",
-    )
-    .bind(f.community.as_uuid())
-    .bind(actor_c_bytes.as_slice())
-    .bind(f.channel)
-    .bind(closed_at)
-    .execute(&f.pool)
-    .await
-    .expect("seed actor C channel read");
-    // seq 4: proven-manual via through_timestamp >= carry_closed_at.
-    sqlx::query(
-        "INSERT INTO personal_read_frontiers
-         (community_id, actor, channel_id, root_id, through_timestamp, marked_unread, seq)
-         VALUES ($1, $2, $3, $4, $5, true, 4)",
-    )
-    .bind(f.community.as_uuid())
-    .bind(actor_c_bytes.as_slice())
-    .bind(f.channel)
-    .bind(c_after_close_through.id.as_bytes().as_slice())
-    .bind(closed_at + chrono::Duration::seconds(10))
-    .execute(&f.pool)
-    .await
-    .expect("seed actor C proven-manual through");
-    // seq 5: later manual whole-thread mark_unread (above legacy_max_seq = 2).
-    sqlx::query(
-        "INSERT INTO personal_read_frontiers
-         (community_id, actor, channel_id, root_id, marked_unread, seq)
-         VALUES ($1, $2, $3, $4, true, 5)",
-    )
-    .bind(f.community.as_uuid())
-    .bind(actor_c_bytes.as_slice())
-    .bind(f.channel)
-    .bind(c_later_manual.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("seed actor C later manual");
+    .expect("convert actor C carry to legacy flag shape");
+    // Whole-thread MarkUnread is the intent that closes carryover.
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::MarkUnread {
+                target: f.target(Some(&c_closing_manual)),
+                message_id: None,
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
+    // MarkUnread with message_id (proven manual via unread_from_*).
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::MarkThrough {
+                target: f.target(Some(&c_from_manual)),
+                message_id: c_from_reply.id.to_hex(),
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::MarkUnread {
+                target: f.target(Some(&c_from_manual)),
+                message_id: Some(c_from_reply.id.to_hex()),
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
+    // Post-close reply + mark_through + whole-thread MarkUnread (proven manual
+    // via through_timestamp >= carry_closed_at).
+    let c_after_close_through = f.post(&f.other, "c after close", 80).await;
+    let c_after_close_reply = f
+        .reply(&f.other, &c_after_close_through, "after close reply", 81)
+        .await;
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::MarkThrough {
+                target: f.target(Some(&c_after_close_through)),
+                message_id: c_after_close_reply.id.to_hex(),
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::MarkUnread {
+                target: f.target(Some(&c_after_close_through)),
+                message_id: None,
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
+    // Post-close whole-thread MarkUnread on an older thread.
+    assert_eq!(
+        apply_for(
+            &actor_c,
+            ReadIntent::MarkUnread {
+                target: f.target(Some(&c_older_manual)),
+                message_id: None,
+            }
+        )
+        .await,
+        IntentOutcome::Applied
+    );
 
-    // 1. Dry run inspects all 3 accounts and mutates nothing.
+    // 1. --apply refuses to run without --actor or --all-accounts, or with both.
+    assert!(f
+        .db
+        .clear_carried_thread_unreads(
+            Scope::Community(f.community),
+            &CarriedThreadCleanupOptions {
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err());
+    assert!(f
+        .db
+        .clear_carried_thread_unreads(
+            Scope::Community(f.community),
+            &CarriedThreadCleanupOptions {
+                actor: Some(f.me.public_key().to_bytes()),
+                all_accounts: true,
+                apply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err());
+
+    // 2. Dry run inspects all 4 accounts and mutates nothing.
     let dry =
         f.db.clear_carried_thread_unreads(
             Scope::Community(f.community),
@@ -3597,7 +3679,7 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
         .await
         .expect("dry run");
     assert!(dry.dry_run);
-    assert_eq!(dry.accounts_inspected, 3);
+    assert_eq!(dry.accounts_inspected, 4);
     assert_eq!(dry.carried_unread_rows_matched, 3);
     assert_eq!(dry.carried_unread_rows_cleared, 0);
     assert_eq!(dry.batches_committed, 0);
@@ -3608,70 +3690,80 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
         .expect("actor C info");
     assert_eq!(c_info.legacy_proven_manual_rows, 2);
     assert_eq!(c_info.legacy_ambiguous_rows, 3);
-    assert_eq!(c_info.legacy_ambiguous_min_seq, Some(1));
-    assert_eq!(c_info.legacy_ambiguous_max_seq, Some(5));
-    assert_eq!(c_info.first_read_through_seq, Some(3));
 
-    // 2. Default --apply clears ONLY Actor A's 3 carried_unread_at rows in 2
-    //    batches (batch_size = 2); leaves Actor A's channel, Actor A's manual
-    //    marks, and all legacy rows on Actors B & C untouched.
+    // 3. Single-actor --apply clears ONLY Actor A's 3 carried_unread_at rows in
+    //    2 batches (batch_size = 2); leaves Actor A's channel, Actor A's manual
+    //    marks, and all rows on Actors B, C, D untouched.
     let applied =
         f.db.clear_carried_thread_unreads(
             Scope::Community(f.community),
             &CarriedThreadCleanupOptions {
+                actor: Some(f.me.public_key().to_bytes()),
                 apply: true,
                 batch_size: 2,
                 ..Default::default()
             },
         )
         .await
-        .expect("default apply");
+        .expect("single-actor apply");
     assert_eq!(applied.carried_unread_rows_cleared, 3);
     assert_eq!(applied.legacy_open_carry_rows_cleared, 0);
-    assert_eq!(applied.legacy_bounded_seq_rows_cleared, 0);
     assert_eq!(applied.batches_committed, 2);
 
-    // Channel carried unread stays unread; 3 carried threads are read; both
-    // manual thread marks stay unread.
+    // Channel carried unread stays unread; engaged carried threads are read;
+    // unengaged carried thread is unlisted; both manual marks stay unread.
     assert!(f.conversation().await.unread);
-    for root in &carried_roots {
+    for root in &engaged_carried {
         assert!(!f.row(&root.id.to_hex()).await.unread);
     }
+    assert!(!f.listed(&unengaged_carried).await);
     assert!(f.row(&manual_whole.id.to_hex()).await.unread);
     assert!(f.row(&manual_from_root.id.to_hex()).await.unread);
-    // Live clients learn about the cleared threads through `since`.
+
+    // Live clients learn about cleared engaged threads as unread=false and
+    // cleared unengaged threads as removed via `since`.
     let since_page = f
         .read(&Query {
             select: Select::Since(marker_before_cleanup),
             ..all()
         })
         .await;
-    for root in &carried_roots {
+    for root in &engaged_carried {
         let hex_id = root.id.to_hex();
         let row = since_page
             .rows
             .iter()
             .find(|r| r.id == hex_id)
-            .expect("cleared thread in since");
+            .expect("cleared engaged thread in since");
         assert!(!row.unread);
     }
+    assert!(
+        since_page
+            .removed
+            .iter()
+            .any(|r| r.kind == RowKind::Thread && r.id == unengaged_carried.id.to_hex()),
+        "cleared unengaged thread must be reported removed in since"
+    );
 
-    // 3. Open-carry legacy cleanup with explicit post-0123 floor clears Actor B's
-    //    2 open-carry rows while preserving Actor B's proven-manual row.
+    // 4. Open-carry legacy cleanup with --all-accounts and a floor after the
+    //    last pre-0123 relay stopped serving clears ONLY Actor B's 2 open-carry
+    //    rows; preserves Actor D's pre-0123 manual mark and ALL of Actor C's rows.
+    let floor = b_started - chrono::Duration::seconds(5);
     let open_applied =
         f.db.clear_carried_thread_unreads(
             Scope::Community(f.community),
             &CarriedThreadCleanupOptions {
+                all_accounts: true,
                 apply: true,
                 batch_size: 10,
-                legacy_accounts_started_after: Some(b_started - chrono::Duration::seconds(5)),
+                legacy_accounts_started_after: Some(floor),
                 ..Default::default()
             },
         )
         .await
         .expect("legacy open apply");
     assert_eq!(open_applied.legacy_open_carry_rows_cleared, 2);
-    assert_eq!(open_applied.legacy_bounded_seq_rows_cleared, 0);
+    assert_eq!(open_applied.batches_committed, 1);
 
     let b_remaining: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT root_id FROM personal_read_frontiers
@@ -3682,25 +3774,18 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
     .fetch_all(&f.pool)
     .await
     .expect("actor B remaining");
-    assert_eq!(b_remaining, vec![b_from.id.as_bytes().to_vec()]);
+    assert!(b_remaining.is_empty());
 
-    // 4. Operator-bounded legacy cleanup for Actor C with legacy_max_seq = 2
-    //    clears ONLY c_carry_1 and c_carry_2, preserving all 3 manual rows.
-    let c_applied =
-        f.db.clear_carried_thread_unreads(
-            Scope::Community(f.community),
-            &CarriedThreadCleanupOptions {
-                actor: Some(actor_c_bytes),
-                apply: true,
-                batch_size: 10,
-                legacy_max_seq: Some(2),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("actor C bounded apply");
-    assert_eq!(c_applied.legacy_bounded_seq_rows_cleared, 2);
-    assert_eq!(c_applied.batches_committed, 1);
+    let d_remaining: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT root_id FROM personal_read_frontiers
+         WHERE community_id = $1 AND actor = $2 AND root_id <> ''::bytea AND marked_unread",
+    )
+    .bind(f.community.as_uuid())
+    .bind(actor_d_bytes.as_slice())
+    .fetch_all(&f.pool)
+    .await
+    .expect("actor D remaining");
+    assert_eq!(d_remaining, vec![d_pre_0123_manual.id.as_bytes().to_vec()]);
 
     let mut c_remaining: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT root_id FROM personal_read_frontiers
@@ -3713,9 +3798,11 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
     .expect("actor C remaining");
     c_remaining.sort();
     let mut expected_c = vec![
-        c_from_low_seq.id.as_bytes().to_vec(),
+        c_carry.id.as_bytes().to_vec(),
+        c_closing_manual.id.as_bytes().to_vec(),
+        c_from_manual.id.as_bytes().to_vec(),
         c_after_close_through.id.as_bytes().to_vec(),
-        c_later_manual.id.as_bytes().to_vec(),
+        c_older_manual.id.as_bytes().to_vec(),
     ];
     expected_c.sort();
     assert_eq!(c_remaining, expected_c);
@@ -3725,33 +3812,34 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
         "SELECT seq FROM personal_read_accounts WHERE community_id = $1 AND actor = $2",
     )
     .bind(f.community.as_uuid())
-    .bind(actor_c_bytes.as_slice())
+    .bind(actor_b_bytes.as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("actor C seq");
+    .expect("actor B seq");
     let rerun =
         f.db.clear_carried_thread_unreads(
             Scope::Community(f.community),
             &CarriedThreadCleanupOptions {
-                actor: Some(actor_c_bytes),
+                all_accounts: true,
                 apply: true,
                 batch_size: 10,
-                legacy_max_seq: Some(2),
+                legacy_accounts_started_after: Some(floor),
                 ..Default::default()
             },
         )
         .await
         .expect("idempotent rerun");
-    assert_eq!(rerun.legacy_bounded_seq_rows_cleared, 0);
+    assert_eq!(rerun.carried_unread_rows_cleared, 0);
+    assert_eq!(rerun.legacy_open_carry_rows_cleared, 0);
     assert_eq!(rerun.batches_committed, 0);
     let seq_after_rerun: i64 = sqlx::query_scalar(
         "SELECT seq FROM personal_read_accounts WHERE community_id = $1 AND actor = $2",
     )
     .bind(f.community.as_uuid())
-    .bind(actor_c_bytes.as_slice())
+    .bind(actor_b_bytes.as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("actor C seq after");
+    .expect("actor B seq after");
     assert_eq!(seq_after_rerun, seq_before_rerun);
 }
 

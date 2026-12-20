@@ -24,7 +24,7 @@ CREATE TABLE personal_read_frontiers (
     unread_from_message_id BYTEA,
     unread_from_at TIMESTAMPTZ,
     -- When carry_unread flagged this scope unread. Distinct from marked_unread:
-    -- carried thread marks expire with the 30-day activity window and never pin
+    -- carried thread marks expire 30 days after carried_unread_at and never pin
     -- threads past it. 20261219190000.
     carried_unread_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor, channel_id, root_id)

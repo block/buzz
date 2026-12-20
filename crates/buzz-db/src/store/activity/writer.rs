@@ -1312,10 +1312,13 @@ async fn apply_people(
     .execute(&mut *conn)
     .await?;
     // `seq` is left alone: a `since` read finds these rows through the shared
-    // row this same transaction updates. A manual unread is left alone, and so
-    // is the position while it is set: this write runs after its message
-    // committed and cannot tell whether the flag, or a rewind with it, came
-    // before or after it. Only `mark_through` clears the flag and moves on.
+    // row this same transaction updates. A manual unread — or an active carried
+    // unread (channels until `mark_through`, threads within the 30-day window
+    // from `carried_unread_at`) — is left alone, and so is the position while
+    // it is active: this write runs after its message committed and cannot tell
+    // whether the flag, or a rewind with it, came before or after it. Once a
+    // thread's `carried_unread_at` has aged past the horizon it no longer
+    // freezes the position.
     sqlx::query(
         "INSERT INTO personal_read_frontiers AS f (community_id, actor, channel_id, root_id, \
             through_timestamp, through_message_id, engaged_at) \
@@ -1324,10 +1327,16 @@ async fn apply_people(
             AS t(actor, root, read_at, read_id) \
          ORDER BY t.actor, t.root \
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE SET \
-            through_message_id = CASE WHEN NOT f.marked_unread AND f.carried_unread_at IS NULL \
+            through_message_id = CASE WHEN NOT f.marked_unread \
+                    AND NOT (f.carried_unread_at IS NOT NULL \
+                        AND (f.root_id = ''::bytea \
+                            OR f.carried_unread_at >= clock_timestamp() - make_interval(secs => $7))) \
                     AND EXCLUDED.through_timestamp > COALESCE(f.through_timestamp, '-infinity') \
                 THEN EXCLUDED.through_message_id ELSE f.through_message_id END, \
-            through_timestamp = CASE WHEN f.marked_unread OR f.carried_unread_at IS NOT NULL \
+            through_timestamp = CASE WHEN f.marked_unread \
+                    OR (f.carried_unread_at IS NOT NULL \
+                        AND (f.root_id = ''::bytea \
+                            OR f.carried_unread_at >= clock_timestamp() - make_interval(secs => $7))) \
                 THEN f.through_timestamp \
                 ELSE GREATEST(f.through_timestamp, EXCLUDED.through_timestamp) END, \
             engaged_at = EXCLUDED.engaged_at",
@@ -1338,6 +1347,7 @@ async fn apply_people(
     .bind(&roots)
     .bind(&read_ats)
     .bind(&read_ids)
+    .bind(super::HORIZON_SECONDS as f64)
     .execute(&mut *conn)
     .await?;
     Ok(())
