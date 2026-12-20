@@ -15,6 +15,9 @@ use crate::{
 
 /// Most rows one read may name.
 const MAX_NAMED: usize = 200;
+// A write's response names each applied target and, for a thread intent, its
+// conversation too: every one fits a read of named rows.
+const _: () = assert!(2 * crate::store::personal_read::MAX_INTENTS <= MAX_NAMED);
 
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
@@ -238,7 +241,7 @@ fn mentioned_since_sql() -> String {
     )
 }
 
-// scope-lint: manual: both branches: cm/f, c, h, f, and tm and t in head_thread_moved, bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: every branch: cm/f, c, h, f and tm bind community_id = $1; legacy adds a constant type list
 /// The conversations and threads of the person's list that changed since a
 /// marker: `(channel, thread root or '', whether they joined it)`.
 ///
@@ -252,7 +255,10 @@ fn mentioned_since_sql() -> String {
 /// arrived since the marker reports it too. Only channels of the types the
 /// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
-/// shows it.
+/// shows it. A conversation also changed when the person's position in the
+/// thread of its broadcast head moved: its unread follows that position
+/// ([`HEAD_READ_IN_THREAD`]). That is found from the moved thread rows, so an
+/// idle read probes no thread per channel.
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
@@ -265,7 +271,7 @@ fn changed_sql() -> String {
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
         AND (cm.sync_modified_at >= $4 OR ($6 AND (h.updated_at >= $4 OR f.seq > $3
-            OR f.through_timestamp >= $4 OR {head_thread_moved})))
+            OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined
@@ -277,23 +283,24 @@ fn changed_sql() -> String {
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     WHERE $7 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
+    LIMIT $5)
+    UNION ALL
+    (SELECT f.channel_id, ''::bytea AS root_id, false AS joined
+    FROM personal_read_frontiers f
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
+    JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = f.channel_id
+    JOIN thread_metadata tm ON tm.community_id = $1 AND tm.event_created_at = h.head_created_at
+        AND tm.event_id = h.head_id AND tm.channel_id = f.channel_id
+        AND tm.root_event_id = f.root_id AND tm.depth = 1 AND tm.broadcast
+    WHERE $6 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+        AND (f.seq > $3 OR f.through_timestamp >= $4)
     LIMIT $5)"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
-        head_thread_moved = HEAD_THREAD_MOVED,
     )
 }
-
-/// Whether the person's read position in the thread of the conversation's
-/// broadcast head `h` moved since the marker: by a mark, or by their own
-/// post, which moves it without the counter. The conversation's unread
-/// follows that position ([`HEAD_READ_IN_THREAD`]).
-const HEAD_THREAD_MOVED: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
-        JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
-            AND t.channel_id = cm.channel_id AND t.root_id = tm.root_event_id
-        WHERE tm.community_id = $1 AND tm.event_created_at = h.head_created_at
-            AND tm.event_id = h.head_id AND tm.channel_id = cm.channel_id
-            AND tm.depth = 1 AND tm.broadcast
-            AND (t.seq > $3 OR t.through_timestamp >= $4))";
 
 /// The person's thread rows in channels they joined since the marker. A
 /// client dropped them when the person left, and a first join can find
@@ -545,7 +552,9 @@ async fn changed(
         }
         if !root.is_empty() {
             changed.roots.push(root);
-        } else if conversations {
+        } else if conversations && !changed.channels.contains(&channel) {
+            // A conversation can change both itself and by the thread of
+            // its broadcast head.
             changed.channels.push(channel);
         }
     }

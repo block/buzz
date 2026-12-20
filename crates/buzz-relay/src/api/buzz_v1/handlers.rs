@@ -630,7 +630,8 @@ mod tests {
             }),
             unread_from: Some("ab".repeat(32)),
         };
-        let rows: Vec<Row> = (0..MAX_INTENTS)
+        // Each thread intent can also return its conversation's row.
+        let rows: Vec<Row> = (0..2 * MAX_INTENTS)
             .map(|i| Row {
                 anchor: Some(anchor.clone()),
                 ..row(i, &text)
