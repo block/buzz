@@ -526,21 +526,21 @@ again.
   when the person opens or scrolls a conversation or thread, never as a side
   effect of following, unfollowing or moving state over.
 - **Mark through the newest message the person was shown, by arrival.** Apps
-  list messages in the order they were written, so the one at the bottom is not
-  always the newest to arrive: an author's clock can be wrong, a message can be
-  sent late, and two can share a second. A row is read once its `preview`, the
-  newest to arrive, is. When the person reaches the bottom, send `mark_through`
+  list messages in the order they were written, so the last one is not always
+  the newest to arrive: an author's clock can be wrong, a message can be sent
+  late, and two can share a second. A row is read once its `preview`, the newest
+  to arrive, is read. When the person reaches the bottom, send `mark_through`
   for the last message there that is an anchor of that channel or thread
-  ([Writes](#writes)); any other is `blocked` and reads nothing. Send it for
-  `preview.id` too if the person was shown that message, in either order: the
-  position keeps the later arrival. If they were not, do not: the row then
-  stays unread, however old the message's `created_at`.
+  ([Writes](#writes)); any other is `blocked` and reads nothing. If the person
+  was also shown the `preview.id` message, send that one too, in either order:
+  the position keeps the later arrival. If they were not shown it, do not send
+  it. The row then stays unread, however old the message's `created_at`.
 
-  The `preview.id` you hold can be missing or out of date: before the first
-  read, after a reconnect, or once its message is deleted. So check the row that
-  the `POST` or the next `since` read returns. If its preview is a message you
-  have not marked and the person was shown it, mark through that one too. Do not
-  go by `unread` here: a muted row is never unread, but a mention in it can be.
+  The `preview.id` you hold can be missing before the first read, or out of date
+  after a reconnect or once its message is deleted. So check the row that the
+  `POST` or the next `since` read returns. If the person was shown its preview
+  and you have not marked it, mark through that one too, whatever `unread` says:
+  a muted row is never unread, but a mention in it can be.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -762,10 +762,10 @@ relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
 
 The relay never uses author times to guess what else the person saw. A message
-that arrived after the anchor stays unread, even one dated before it, which
-sits above it in the list. But a position is one time, so a mark reads every
-message that arrived up to its anchor, including one dated far back that the
-person was not shown.
+that arrived after the anchor stays unread, even if it is dated earlier and sits
+above the anchor in the list. A position is a single time, so a mark reads every
+message that arrived up to its anchor, including a backdated one the person was
+not shown.
 
 ### Push
 
@@ -876,9 +876,9 @@ upgraded yet, after another device has upgraded, does not carry over once
 the person has marked or flagged unread on the upgraded device: the
 carryover is closed by the time the older device upgrades and sends it.
 
-Posting reads more than it did. When you post, your read position moves to
-your message ([Writes](#writes)), so earlier messages still unread in that
-channel timeline or thread are read. NIP-RS left them unread. A message the relay sends at its
+When you post, your read position now moves to your message
+([Writes](#writes)), so earlier unread messages in that channel timeline or
+thread are read. NIP-RS left them unread. A message the relay sends at its
 [scheduled](#scheduled-messages) time does not move it.
 
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
