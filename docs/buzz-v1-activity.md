@@ -429,6 +429,15 @@ again.
 - **Mark read only when the person reads.** A client sends `mark_through`
   when the person opens or scrolls a conversation or thread, never as a side
   effect of following, unfollowing or moving state over.
+- **Mark through the newest message the person was shown, by arrival.** Apps
+  list messages in the order they were written, so the one at the bottom is not
+  always the newest to arrive: an author's clock can be wrong, a message can be
+  sent late, and two can share a second. A row is read once its `preview`, the
+  newest to arrive, is. When the person reaches the bottom, send `mark_through`
+  for the bottom message and, if the person was shown it, for `preview.id` too,
+  in either order: the position keeps the later arrival. If they were not shown
+  the preview, do not send it: the row then stays unread, however old the
+  preview's `created_at`.
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -458,8 +467,8 @@ The two keep independent read positions.
   and clears a manual unread. It never moves back: an anchor that arrived at or
   before the current position changes only the flag. A channel anchor is a
   message of the channel's timeline (top-level, or a broadcast reply); a thread
-  anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`.
+  anchor is the thread's root or one of its replies. A "Mark as read" command,
+  which reads a row without showing it, sends its `preview.id`.
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -560,6 +569,12 @@ user actually saw. `mark_through` takes the greatest; only
 `mark_unread` with a message moves a position back. Arrival is the accepting
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
+
+The relay never uses author times to guess what else the person saw. A message
+that arrived after the anchor stays unread, even one dated before it, which
+sits above it in the list. But a position is one time, so a mark reads every
+message that arrived up to its anchor, including one dated far back that the
+person was not shown.
 
 ## Moving over from NIP-RS
 
