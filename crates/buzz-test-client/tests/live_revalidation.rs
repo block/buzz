@@ -1,4 +1,4 @@
-//! Local-only reproduction of durable revalidation against a running relay.
+//! Local-only workflow test of durable revalidation against a running relay.
 //! Requires a disposable database, NIP-FI off, relay membership enabled, and
 //! NIP-OA enabled. It writes durable bans directly, without Redis publication.
 //! Run with DATABASE_URL and RELAY_URL pointing to that isolated stack.
@@ -106,12 +106,35 @@ mod external_infra_live {
         panic!("{label}: no policy close");
     }
 
+    async fn assert_responsive(socket: &mut Socket, label: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            socket
+                .send(Message::Ping(vec![1, 2, 3].into()))
+                .await
+                .unwrap();
+            for _ in 0..32 {
+                match frame(socket).await {
+                    Message::Pong(data) if data.as_ref() == [1, 2, 3] => return,
+                    Message::Close(close) => panic!("{label}: unexpected close {close:?}"),
+                    _ => {}
+                }
+            }
+            panic!("{label}: no pong");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: socket did not respond"));
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated relay network and PostgreSQL"]
-    async fn external_infra_durable_ban_and_database_failure_close_real_root_and_audio() {
-        let db = PgPool::connect(&std::env::var("DATABASE_URL").expect("disposable DATABASE_URL"))
-            .await
-            .unwrap();
+    async fn external_infra_durable_bans_close_root_and_audio_but_lookup_failure_does_not() {
+        let database_url = std::env::var("DATABASE_URL").expect("disposable DATABASE_URL");
+        assert_eq!(
+            url::Url::parse(&database_url).unwrap().host_str(),
+            Some("127.0.0.1"),
+            "local database only"
+        );
+        let db = PgPool::connect(&database_url).await.unwrap();
         let base = std::env::var("RELAY_URL").expect("isolated RELAY_URL");
         assert!(base.starts_with("ws://127.0.0.1:"), "local relay only");
         let community = Uuid::new_v4();
@@ -121,12 +144,7 @@ mod external_infra_live {
             url::Url::parse(&base).unwrap().port().unwrap()
         );
         let channel = Uuid::new_v4();
-        let (member, owner, agent, bystander) = (
-            Keys::generate(),
-            Keys::generate(),
-            Keys::generate(),
-            Keys::generate(),
-        );
+        let [member, owner, agent, bystander, pending] = std::array::from_fn(|_| Keys::generate());
         sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
             .bind(community)
             .bind(&host)
@@ -135,7 +153,7 @@ mod external_infra_live {
             .unwrap();
         sqlx::query("INSERT INTO channels(community_id,id,name,channel_type,visibility,created_by) VALUES($1,$2,'local-revalidation','stream','open',$3)")
         .bind(community).bind(channel).bind(bystander.public_key().to_bytes().to_vec()).execute(&db).await.unwrap();
-        for key in [&member, &owner, &agent, &bystander] {
+        for key in [&member, &owner, &agent, &bystander, &pending] {
             sqlx::query("INSERT INTO users(community_id,pubkey) VALUES($1,$2)")
                 .bind(community)
                 .bind(key.public_key().to_bytes().to_vec())
@@ -163,7 +181,9 @@ mod external_infra_live {
         let audio_agent = open(&base, &host, Some(channel), &agent, Some(&owner)).await;
         let mut control = open(&base, &host, None, &bystander, None).await;
         // Keep the huddle active while its restricted participants leave.
-        let audio_control = open(&base, &host, Some(channel), &bystander, None).await;
+        let mut audio_control = open(&base, &host, Some(channel), &bystander, None).await;
+        let mut root_pending = open(&base, &host, None, &pending, None).await;
+        let mut audio_pending = open(&base, &host, Some(channel), &pending, None).await;
         // No moderation event or pub/sub operation: only authoritative DB commits.
         let since = Instant::now();
         for key in [&member, &owner] {
@@ -176,37 +196,72 @@ mod external_infra_live {
             closed(audio_member, since, "audio member"),
             closed(audio_agent, since, "audio owner-linked agent")
         );
-        control
-            .send(Message::Ping(vec![1, 2, 3].into()))
-            .await
-            .unwrap();
-        let mut pong = false;
-        for _ in 0..32 {
-            if let Message::Pong(data) = frame(&mut control).await {
-                assert_eq!(data.as_ref(), [1, 2, 3]);
-                pong = true;
-                break;
-            }
-        }
-        assert!(pong, "clear bystander responds within the frame bound");
-        println!("clear bystander remains responsive after durable bans");
-        // This test owns a disposable database. Restore the schema even on failure.
+        assert_responsive(&mut control, "root bystander after healthy-writer bans").await;
+        assert_responsive(
+            &mut audio_control,
+            "audio bystander after healthy-writer bans",
+        )
+        .await;
+
+        // Make only the authorization lookup unavailable. The writer can
+        // still commit a ban (without Redis delivery) and archive a room.
         sqlx::query("ALTER TABLE community_bans RENAME TO live_unavailable_bans")
             .execute(&db)
             .await
             .unwrap();
-        let since = Instant::now();
-        let closes = tokio::spawn(async move {
-            tokio::join!(
-                closed(control, since, "root database failure"),
-                closed(audio_control, since, "audio database failure")
+        let outage_db = db.clone();
+        let outage = tokio::spawn(async move {
+            sqlx::query("INSERT INTO live_unavailable_bans(community_id,pubkey,banned,actor_pubkey) VALUES($1,$2,true,$3)")
+                .bind(community)
+                .bind(pending.public_key().to_bytes().to_vec())
+                .bind(bystander.public_key().to_bytes().to_vec())
+                .execute(&outage_db)
+                .await
+                .unwrap();
+            // Wait past the old outage-disconnect window, exercising both routes.
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::join!(
+                    assert_responsive(&mut control, "root bystander during lookup failure"),
+                    assert_responsive(&mut audio_control, "audio bystander during lookup failure"),
+                    assert_responsive(
+                        &mut root_pending,
+                        "root pending verdict during lookup failure"
+                    ),
+                    assert_responsive(
+                        &mut audio_pending,
+                        "audio pending verdict during lookup failure"
+                    ),
+                );
+            }
+            let unarchived: bool = sqlx::query_scalar(
+                "SELECT archived_at IS NULL FROM channels WHERE community_id=$1 AND id=$2",
             )
+            .bind(community)
+            .bind(channel)
+            .fetch_one(&outage_db)
+            .await
+            .unwrap();
+            assert!(unarchived, "lookup failure must not end the huddle");
+            (control, audio_control, root_pending, audio_pending)
         });
-        let outcome = closes.await;
+        let outcome = outage.await;
+        // Restore the table even when an outage assertion fails.
         sqlx::query("ALTER TABLE live_unavailable_bans RENAME TO community_bans")
             .execute(&db)
             .await
             .unwrap();
-        outcome.expect("database failures close within the bound");
+        let (mut control, mut audio_control, root_pending, audio_pending) = outcome.unwrap();
+        let recovered = Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                closed(root_pending, recovered, "root ban after writer recovery"),
+                closed(audio_pending, recovered, "audio ban after writer recovery"),
+            );
+        })
+        .await
+        .expect("pending ban applies on the next healthy scan");
+        assert_responsive(&mut control, "root bystander after writer recovery").await;
+        assert_responsive(&mut audio_control, "audio bystander after writer recovery").await;
     }
 }

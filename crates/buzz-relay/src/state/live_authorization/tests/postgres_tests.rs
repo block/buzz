@@ -9,7 +9,8 @@ async fn token_owner_admission_survives_scan_with_nip_oa_disabled_until_owner_re
     let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
         .await
         .expect("connect to isolated database");
-    let mut state = (*crate::state::tests::test_state_with_database_pool(pool).await).clone();
+    let mut state =
+        (*crate::state::tests::test_state_with_database_pool(pool.clone()).await).clone();
     let mut config = (*state.config).clone();
     config.require_relay_membership = true;
     config.allow_nip_oa_auth = false;
@@ -112,6 +113,35 @@ async fn token_owner_admission_survives_scan_with_nip_oa_disabled_until_owner_re
         removed.outcome,
         buzz_db::relay_members::RemoveResult::Removed
     );
+    // Only the scan lookup fails; the committed owner removal remains durable.
+    let before = sessions.each_ref().map(|session| {
+        session
+            .control
+            .live_authorization()
+            .unwrap()
+            .last_checked_at
+    });
+    sqlx::query("ALTER TABLE community_bans RENAME TO unavailable_community_bans")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let closed = state.revalidate_live_authorizations().await;
+    sqlx::query("ALTER TABLE unavailable_community_bans RENAME TO community_bans")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(closed, 0);
+    for (session, checked_at) in sessions.iter().zip(before) {
+        assert!(!session.cancel.is_cancelled());
+        assert_eq!(
+            session
+                .control
+                .live_authorization()
+                .unwrap()
+                .last_checked_at,
+            checked_at
+        );
+    }
     assert_eq!(state.revalidate_live_authorizations().await, 2);
     assert!(sessions.iter().all(|session| session.cancel.is_cancelled()));
 }
@@ -362,6 +392,7 @@ async fn missed_member_owner_ban_and_first_owner_link_revoke_root_audio_sessions
         true,
         true,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         lookup,
     )
     .await;
@@ -383,7 +414,7 @@ async fn missed_member_owner_ban_and_first_owner_link_revoke_root_audio_sessions
         !stable_member_root.cancel.is_cancelled() && !stable_member_audio.cancel.is_cancelled(),
         "a stable direct member with no owner link remains authorized"
     );
-    assert!(elapsed < LIVE_AUTHORIZATION_MAX_STALENESS);
+    assert!(elapsed < LIVE_AUTHORIZATION_SCAN_TIMEOUT);
     eprintln!(
         "observed committed-removal, ban, or owner-link change to root/audio-revocation latency: {} ms",
         elapsed.as_millis(),

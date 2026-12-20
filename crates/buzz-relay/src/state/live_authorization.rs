@@ -11,41 +11,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{AppState, CommunityConnectionControl, CommunityConnectionRegistry, ConnectionManager};
+use crate::settings::{flags::EvaluationContext, LiveAuthorizationMode, LIVE_AUTHORIZATION_MODE};
 
 /// Maximum time between authoritative rechecks for live member authorization.
 pub const LIVE_AUTHORIZATION_REVALIDATION_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5);
-/// A short database outage may preserve the most recent decision for this long.
-pub(crate) const LIVE_AUTHORIZATION_DB_FAILURE_GRACE: std::time::Duration =
-    std::time::Duration::from_secs(5);
-/// Spread outage-driven closes across scans without extending the 30s budget.
-const LIVE_AUTHORIZATION_OUTAGE_JITTER: std::time::Duration = std::time::Duration::from_secs(9);
-/// A live session must not keep a stale authorization decision beyond this budget.
-pub(crate) const LIVE_AUTHORIZATION_MAX_STALENESS: std::time::Duration =
-    std::time::Duration::from_secs(30);
 const LIVE_AUTHORIZATION_BATCH_SIZE: usize = 500;
 const LIVE_AUTHORIZATION_QUERY_CONCURRENCY: usize = 4;
 const LIVE_AUTHORIZATION_QUERY_TIMEOUT: std::time::Duration =
     buzz_db::LIVE_AUTHORIZATION_QUERY_TIMEOUT;
 const LIVE_AUTHORIZATION_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-// Conservative schedule: allow grace and jitter plus a full current/next scan, the
-// cadence, and one query deadline. Keep the documented session budget above it.
-const LIVE_AUTHORIZATION_WORST_CASE_STALENESS_SECS: u64 = LIVE_AUTHORIZATION_DB_FAILURE_GRACE
-    .as_secs()
-    + LIVE_AUTHORIZATION_OUTAGE_JITTER.as_secs()
-    + LIVE_AUTHORIZATION_REVALIDATION_INTERVAL.as_secs()
-    + 2 * LIVE_AUTHORIZATION_SCAN_TIMEOUT.as_secs()
-    + LIVE_AUTHORIZATION_QUERY_TIMEOUT.as_secs();
-const _: () = assert!(
-    LIVE_AUTHORIZATION_WORST_CASE_STALENESS_SECS <= LIVE_AUTHORIZATION_MAX_STALENESS.as_secs()
-);
-fn live_authorization_failure_grace(connection_id: Uuid) -> std::time::Duration {
-    // Connection IDs are server-generated random UUIDs. A stable offset means
-    // repeated failures cannot move a session's cutoff or add timers per socket.
-    let offset_ms = (connection_id.as_u128() % LIVE_AUTHORIZATION_OUTAGE_JITTER.as_millis()) as u64;
-    LIVE_AUTHORIZATION_DB_FAILURE_GRACE + std::time::Duration::from_millis(offset_ms)
-}
-
 /// The only owner credentials that can confer membership; a stored link alone cannot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerGrant {
@@ -207,9 +182,10 @@ impl AppState {
     /// community membership, agent ownership, and ban state.
     ///
     /// The loop bounds a scan to four concurrent writer queries, 500
-    /// authorization targets per query, and five seconds total. It fails closed
-    /// after a socket's bounded grace if no authoritative answer is available.
+    /// authorization targets per query, and five seconds total. A failed
+    /// lookup preserves the session and its last successful check time.
     pub async fn revalidate_live_authorizations(&self) -> usize {
+        let mode = live_authorization_mode(&self.feature_flags);
         let db = self.db.clone();
         let lookup: LiveAuthorizationBatchLookup = Arc::new(move |targets| {
             let db = db.clone();
@@ -221,6 +197,7 @@ impl AppState {
             self.config.require_relay_membership,
             self.config.allow_nip_oa_auth,
             &self.community_revalidator_cancel,
+            mode,
             lookup,
         )
         .await;
@@ -229,11 +206,20 @@ impl AppState {
                 closed = report.closed_sessions,
                 checked_targets = report.checked_targets,
                 failed_targets = report.failed_targets,
-                "closed live sessions whose current authorization could not be retained"
+                "closed live sessions denied by the writer snapshot"
             );
         }
         report.closed_sessions
     }
+}
+
+fn live_authorization_mode(
+    flags: &crate::settings::provider::FeatureFlags,
+) -> LiveAuthorizationMode {
+    flags
+        .settings()
+        .get(&LIVE_AUTHORIZATION_MODE, &EvaluationContext::for_process())
+        .0
 }
 
 type LiveAuthorizationBatchLookup = Arc<
@@ -268,7 +254,7 @@ struct LiveAuthorizationRevalidationReport {
     checked_targets: usize,
     failed_targets: usize,
     closed_sessions: usize,
-    closed_for_db_failure: usize,
+    would_close_sessions: usize,
     scan_timed_out: bool,
 }
 
@@ -304,8 +290,12 @@ async fn revalidate_live_authorization_sessions(
     require_relay_membership: bool,
     allow_nip_oa_auth: bool,
     cancel: &CancellationToken,
+    mode: LiveAuthorizationMode,
     lookup: LiveAuthorizationBatchLookup,
 ) -> LiveAuthorizationRevalidationReport {
+    if mode == LiveAuthorizationMode::Off {
+        return LiveAuthorizationRevalidationReport::default();
+    }
     let started_at = TokioInstant::now();
     let scan_deadline = started_at + LIVE_AUTHORIZATION_SCAN_TIMEOUT;
     let sessions = registry.live_authorization_sessions();
@@ -415,7 +405,7 @@ async fn revalidate_live_authorization_sessions(
         {
             Ok((access, checked_at)) => {
                 report.checked_targets += 1;
-                let mut target_revoked = false;
+                let mut outcome = "allowed";
                 for session in sessions {
                     if live_authorization_allowed(
                         session,
@@ -428,6 +418,15 @@ async fn revalidate_live_authorization_sessions(
                             session.connection_id,
                             checked_at,
                         );
+                    } else if mode == LiveAuthorizationMode::LogOnly {
+                        outcome = "would_revoke";
+                        report.would_close_sessions += 1;
+                        tracing::warn!(
+                            community_id = %session.community_id,
+                            connection_id = %session.connection_id,
+                            route = ?session.admission.route,
+                            "live authorization would close session"
+                        );
                     } else {
                         let closed = disconnect_live_authorization_session(
                             registry,
@@ -436,14 +435,13 @@ async fn revalidate_live_authorization_sessions(
                             buzz_auth::DenialClass::AuthorizationDenied,
                         );
                         report.closed_sessions += usize::from(closed);
-                        target_revoked |= closed;
+                        if closed {
+                            outcome = "revoked";
+                        }
                     }
                 }
-                metrics::counter!(
-                    "buzz_live_authorization_targets_total",
-                    "outcome" => if target_revoked { "revoked" } else { "allowed" },
-                )
-                .increment(1);
+                metrics::counter!("buzz_live_authorization_targets_total", "outcome" => outcome)
+                    .increment(1);
             }
             Err(failure) => {
                 report.failed_targets += 1;
@@ -452,30 +450,16 @@ async fn revalidate_live_authorization_sessions(
                     "outcome" => failure.label(),
                 )
                 .increment(1);
-                let now = TokioInstant::now();
-                for session in sessions {
-                    if now.saturating_duration_since(session.admission.last_checked_at)
-                        < live_authorization_failure_grace(session.connection_id)
-                    {
-                        continue;
-                    }
-                    let closed = disconnect_live_authorization_session(
-                        registry,
-                        conn_manager,
-                        session,
-                        buzz_auth::DenialClass::AuthorizationUnavailable,
-                    );
-                    report.closed_sessions += usize::from(closed);
-                    report.closed_for_db_failure += usize::from(closed);
-                }
+                // No authoritative verdict: keep the previous check time so
+                // this target retains its priority on the next scan.
             }
         }
     }
     metrics::histogram!("buzz_live_authorization_scan_duration_seconds")
         .record(started_at.elapsed().as_secs_f64());
-    if report.closed_for_db_failure > 0 {
-        metrics::counter!("buzz_live_authorization_fail_closed_sessions_total")
-            .increment(report.closed_for_db_failure as u64);
+    if report.would_close_sessions > 0 {
+        metrics::counter!("buzz_live_authorization_would_close_sessions_total")
+            .increment(report.would_close_sessions as u64);
     }
     report
 }

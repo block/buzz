@@ -1278,6 +1278,45 @@ pub static SCHEDULED_SENDS_ACCEPTING: Live<bool> = Live {
     doc: "Accept new scheduled messages.",
 };
 
+/// How the periodic writer-backed session authorization worker runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveAuthorizationMode {
+    /// Skip periodic writer checks.
+    Off,
+    /// Check authorization and report denials without closing sockets.
+    LogOnly,
+    /// Close sockets on an authoritative denial.
+    Enforce,
+}
+
+impl SettingEnum for LiveAuthorizationMode {
+    const VARIANTS: &'static [(&'static str, Self)] = &[
+        ("off", Self::Off),
+        ("log_only", Self::LogOnly),
+        ("enforce", Self::Enforce),
+    ];
+
+    fn parse_number(raw: &str) -> Option<Self> {
+        (raw == "log-only").then_some(Self::LogOnly)
+    }
+
+    fn parse_legacy(_raw: &str) -> Self {
+        Self::Enforce
+    }
+}
+
+/// Live deployment-wide switch for periodic session revalidation only.
+pub static LIVE_AUTHORIZATION_MODE: Live<Choice<LiveAuthorizationMode>> = Live {
+    env: "BUZZ_LIVE_AUTHORIZATION_MODE",
+    alias: None,
+    key: "buzz.relay.live-authorization.mode",
+    default: Choice(LiveAuthorizationMode::Enforce),
+    scope: Scope::Process,
+    check: crate::settings::registry::any,
+    group: ACCESS,
+    doc: "Periodic session revalidation: off (0), log_only (1), enforce (2). The provider serves integer values; the env var accepts the names, including log-only.",
+};
+
 /// Where search reads go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendMode {
@@ -1758,6 +1797,7 @@ pub static RELAY_SETTINGS: Registry = Registry {
         &STRONG_READS_CAP,
         &SCHEDULED_SENDS_ENABLED,
         &SCHEDULED_SENDS_ACCEPTING,
+        &LIVE_AUTHORIZATION_MODE,
         &SEARCH_BACKEND_MODE,
         &SEARCH_SHADOW_SAMPLE_PERCENT,
         &SEARCH_INDEXER_WORKER_LIMIT,

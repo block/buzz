@@ -276,20 +276,27 @@ its captured owner was a member, so later owner removal is distinguishable from
 ordinary open-community nonmembership. Bans apply to the principal, captured
 owner and current owner; a moderation timeout restricts writes, not the socket.
 
-The maximum stale-authorization budget is **30 seconds**. Scans group identical
-`(community, principal, captured owner)` targets oldest-check first; batches of
-500 share four query slots and a 5-second scan deadline. Each query has a 1-second
-deadline and a server-side statement cap of at most 900 ms. An incomplete batch
-or failed read never refreshes a session's lease. A confirmed denial closes the
-socket; an unavailable writer closes it after 5 seconds of grace plus a fixed
-per-socket offset below 9 seconds from its last good check. Including the cadence,
-two scan windows and a query deadline gives the 30-second budget. At the default
-10,000-connection limit that is at most 20 batches, not 10,000 timers.
+With a healthy writer the worker starts a scan on a 5-second cadence. Scans
+process identical `(community, principal, captured owner)` targets oldest-check
+first. Batches of 500 share four query slots and a 5-second scan deadline. Each
+query has a 1-second deadline and a server-side statement cap of at most 900 ms.
+At the default 10,000-connection limit that is at most 20 batches, not 10,000
+timers.
 
-An extended writer outage can disconnect otherwise eligible sessions, including
-huddles. Reconnect uses normal admission. Root and audio keep their established
-NIP-FI denied/unavailable responses. There is no migration or rollout flag; the
-bound only applies fleet-wide once every serving relay runs this code.
+An incomplete batch or failed lookup (including a deadline) leaves existing
+root and huddle sockets connected and preserves their previous successful
+check time for retry priority. The next successful snapshot for that target
+applies the newest verdict. If immediate disconnect delivery also fails, a
+revocation can remain pending for the duration of a writer outage. Initial
+and final admission checks are unchanged.
+
+The process-scoped setting `buzz.relay.live-authorization.mode` is evaluated
+at the start of each scan. `off` skips scans, `log_only` reports would-be
+periodic denials without closing sockets, and `enforce` (default) closes on
+confirmed denial. Set `BUZZ_LIVE_AUTHORIZATION_MODE` for the environment
+fallback; LaunchDarkly serves integer values `0`, `1`, and `2`, respectively.
+The setting does not affect immediate ban/removal disconnects or the separate
+community lifecycle sweep. No database migration is needed.
 
 ### Step 5: Cleanup
 

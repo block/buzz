@@ -1207,6 +1207,7 @@ async fn run_active_audio_connection(
             );
             auth_line.finish(AuthResult::from_outcome(denial.outcome));
             shadow_attempt.refused();
+            warn!(channel_id = %channel_id, pubkey = %pubkey_hex, reason = denial.reason, "audio: denied at final admission check");
             exit_authorization_refusal(
                 &mut ws_send,
                 &control,

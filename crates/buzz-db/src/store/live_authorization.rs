@@ -249,25 +249,29 @@ mod postgres_tests {
         Keys::generate().public_key().to_bytes()
     }
 
-    async fn wait_for_batch_activity(monitor: &PgPool, application: &str, active: bool) {
+    async fn wait_for_batch_activity(
+        monitor: &PgPool,
+        application: &str,
+        active: bool,
+    ) -> Option<i32> {
         tokio::time::timeout(std::time::Duration::from_millis(1500), async {
             loop {
-                let running: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE application_name = $1 AND state = 'active' AND wait_event_type = 'Lock')",
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity \
+                     WHERE application_name = $1 AND state = 'active' AND wait_event_type = 'Lock'",
                 )
                 .bind(application)
-                .fetch_one(monitor)
+                .fetch_optional(monitor)
                 .await
                 .expect("observe batch backend");
-                if running == active {
-                    break;
+                if pid.is_some() == active {
+                    break pid;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("batch backend reaches expected activity within deadline");
+        .expect("batch backend reaches expected activity within deadline")
     }
 
     async fn blocked_batch_fixture() -> (
@@ -406,16 +410,29 @@ mod postgres_tests {
         let task_db = db.clone();
         let task =
             tokio::spawn(async move { task_db.live_authorization_state_batch(&[target]).await });
-        wait_for_batch_activity(&monitor, &application, true).await;
+        let blocked_pid = wait_for_batch_activity(&monitor, &application, true)
+            .await
+            .expect("blocked backend PID");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        let _available =
+        // Unblock the statement before its server deadline. Otherwise SQLx
+        // can discard the backend on a failed pool ping even without the
+        // cancellation guard, making the new PID a false witness.
+        lock.rollback().await.unwrap();
+        let mut available =
             tokio::time::timeout(std::time::Duration::from_millis(1500), db.pool.acquire())
                 .await
                 .expect("cancelled checkout does not strand writer slot")
                 .unwrap();
+        let next_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *available)
+            .await
+            .expect("reacquired writer is healthy");
+        assert_ne!(
+            next_pid, blocked_pid,
+            "cancelled writer must not return to the pool"
+        );
         wait_for_batch_activity(&monitor, &application, false).await;
-        lock.rollback().await.unwrap();
     }
 
     #[tokio::test]

@@ -356,6 +356,7 @@ async fn owner_derived_sessions_revalidate_owner_membership_and_identity() {
         true,
         true,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         lookup,
     )
     .await;
@@ -444,6 +445,7 @@ async fn captured_owner_removal_and_ban_revoke_only_the_owned_sessions() {
         true,
         true,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         lookup,
     )
     .await;
@@ -511,6 +513,7 @@ async fn revalidation_is_tenant_scoped_for_root_and_audio_sessions() {
         true,
         true,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         lookup,
     )
     .await;
@@ -550,6 +553,7 @@ async fn revalidation_is_tenant_scoped_for_root_and_audio_sessions() {
         true,
         true,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         ban_lookup,
     )
     .await;
@@ -557,48 +561,6 @@ async fn revalidation_is_tenant_scoped_for_root_and_audio_sessions() {
     assert!(
         _member_audio.cancel.is_cancelled(),
         "a community ban applies only in community B"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn outage_closes_are_spread_across_scans_within_revocation_budget() {
-    let registry = CommunityConnectionRegistry::new();
-    let manager = ConnectionManager::new();
-    let tenant = community(0x2722);
-    let checked_at = TokioInstant::now();
-    // Same target and successful snapshot, but three different socket cutoffs.
-    let sessions = [0, 5000, 8999].map(|offset| {
-        register_audio_authorization_session_at(
-            &registry,
-            tenant,
-            Uuid::from_u128(9000 + offset),
-            [0x49; 32],
-            checked_at,
-        )
-    });
-    let mut closes = Vec::new();
-    for _ in 0..3 {
-        tokio::time::advance(LIVE_AUTHORIZATION_REVALIDATION_INTERVAL).await;
-        let report = revalidate_live_authorization_sessions(
-            &registry,
-            &manager,
-            true,
-            true,
-            &CancellationToken::new(),
-            database_failure_lookup(),
-        )
-        .await;
-        closes.push(report.closed_for_db_failure);
-    }
-    assert_eq!(
-        closes,
-        [1, 1, 1],
-        "outage does not close all sibling sockets in one sweep"
-    );
-    assert!(sessions.iter().all(|(_, cancel)| cancel.is_cancelled()));
-    assert!(checked_at.elapsed() <= LIVE_AUTHORIZATION_MAX_STALENESS);
-    assert!(
-        LIVE_AUTHORIZATION_WORST_CASE_STALENESS_SECS <= LIVE_AUTHORIZATION_MAX_STALENESS.as_secs()
     );
 }
 
@@ -651,35 +613,32 @@ async fn incomplete_batch_does_not_refresh_any_target_authorization() {
         })
     });
 
-    let grace = revalidate_live_authorization_sessions(
+    let checked_at = TokioInstant::now();
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    let report = revalidate_live_authorization_sessions(
         &registry,
         &manager,
         true,
         true,
         &CancellationToken::new(),
-        Arc::clone(&partial_lookup),
-    )
-    .await;
-    assert_eq!(grace.checked_targets, 0);
-    assert_eq!(grace.failed_targets, 2);
-    assert_eq!(grace.closed_sessions, 0);
-    assert!(!first.cancel.is_cancelled());
-    assert!(!second.cancel.is_cancelled());
-
-    tokio::time::advance(LIVE_AUTHORIZATION_DB_FAILURE_GRACE + LIVE_AUTHORIZATION_OUTAGE_JITTER)
-        .await;
-    let expired = revalidate_live_authorization_sessions(
-        &registry,
-        &manager,
-        true,
-        true,
-        &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         partial_lookup,
     )
     .await;
-    assert_eq!(expired.closed_for_db_failure, 2);
-    assert!(first.cancel.is_cancelled());
-    assert!(second.cancel.is_cancelled());
+    assert_eq!(report.checked_targets, 0);
+    assert_eq!(report.failed_targets, 2);
+    assert_eq!(report.closed_sessions, 0);
+    for session in [first, second] {
+        assert!(!session.cancel.is_cancelled());
+        assert_eq!(
+            session
+                .control
+                .live_authorization()
+                .unwrap()
+                .last_checked_at,
+            checked_at
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -760,6 +719,7 @@ async fn scan_timeout_keeps_stale_sessions_oldest_for_the_next_bounded_scan() {
         false,
         false,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         delayed_success,
     )
     .await;
@@ -812,6 +772,7 @@ async fn scan_timeout_keeps_stale_sessions_oldest_for_the_next_bounded_scan() {
         false,
         false,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         retry_failure,
     )
     .await;
@@ -824,8 +785,9 @@ async fn scan_timeout_keeps_stale_sessions_oldest_for_the_next_bounded_scan() {
         .clone()
         .expect("retry scan should start at least one batch");
     assert_eq!(first_retry_batch[0], tail_target);
-    assert!(tail_old_cancel.is_cancelled());
-    assert!(tail_new_cancel.is_cancelled());
+    assert_eq!(retry_report.closed_sessions, 0);
+    assert!(!tail_old_cancel.is_cancelled());
+    assert!(!tail_new_cancel.is_cancelled());
     drop(guards);
 }
 
@@ -871,6 +833,7 @@ async fn revalidation_preserves_denial_semantics_for_root_audio_and_nip_fi() {
         true,
         false,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         lookup,
     )
     .await;
@@ -906,154 +869,74 @@ async fn revalidation_preserves_denial_semantics_for_root_audio_and_nip_fi() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn database_failure_grace_is_bounded_and_success_resets_it() {
+async fn database_failure_preserves_root_and_audio_until_an_authoritative_denial() {
+    use crate::nip_fi_session::NipFiWsRoute::{Audio, Root};
+
     let registry = CommunityConnectionRegistry::new();
     let manager = ConnectionManager::new();
     let tenant = community(0x2714);
-    let pubkey = [0x55; 32];
-    let mut sessions = [
-        register_live_connection(
+    let checked_at = TokioInstant::now();
+    let sessions =
+        [(Root, false), (Root, true), (Audio, false), (Audio, true)].map(|(route, nip_fi)| {
+            register_live_connection(
+                &registry, &manager, tenant, [0x55; 32], None, false, route, nip_fi,
+            )
+        });
+    let cancel = CancellationToken::new();
+    for _ in 0..2 {
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        let report = revalidate_live_authorization_sessions(
             &registry,
             &manager,
-            tenant,
-            pubkey,
-            None,
-            false,
-            crate::nip_fi_session::NipFiWsRoute::Root,
-            false,
-        ),
-        register_live_connection(
-            &registry,
-            &manager,
-            tenant,
-            pubkey,
-            None,
-            false,
-            crate::nip_fi_session::NipFiWsRoute::Root,
             true,
-        ),
-        register_live_connection(
-            &registry,
-            &manager,
-            tenant,
-            pubkey,
-            None,
-            false,
-            crate::nip_fi_session::NipFiWsRoute::Audio,
-            false,
-        ),
-        register_live_connection(
-            &registry,
-            &manager,
-            tenant,
-            pubkey,
-            None,
-            false,
-            crate::nip_fi_session::NipFiWsRoute::Audio,
             true,
-        ),
-    ];
-    let failure = database_failure_lookup();
-    let first = revalidate_live_authorization_sessions(
-        &registry,
-        &manager,
-        true,
-        true,
-        &CancellationToken::new(),
-        Arc::clone(&failure),
-    )
-    .await;
-    assert_eq!(first.closed_sessions, 0);
-    assert_eq!(first.failed_targets, 1);
-
-    tokio::time::advance(LIVE_AUTHORIZATION_DB_FAILURE_GRACE - std::time::Duration::from_secs(1))
+            &cancel,
+            LiveAuthorizationMode::Enforce,
+            database_failure_lookup(),
+        )
         .await;
+        assert_eq!(report.failed_targets, 1);
+        assert_eq!(report.closed_sessions, 0);
+        for session in &sessions {
+            assert!(!session.cancel.is_cancelled());
+            assert_eq!(
+                session
+                    .control
+                    .live_authorization()
+                    .unwrap()
+                    .last_checked_at,
+                checked_at
+            );
+        }
+    }
+
     let recovered: LiveAuthorizationBatchLookup = Arc::new(|targets| {
         Box::pin(async move {
             Ok(targets
                 .into_iter()
-                .map(|target| access_state(target, None, true, false, false))
+                .map(|target| access_state(target, None, true, false, true))
                 .collect())
         })
     });
-    let success = revalidate_live_authorization_sessions(
+    let report = revalidate_live_authorization_sessions(
         &registry,
         &manager,
         true,
         true,
-        &CancellationToken::new(),
+        &cancel,
+        LiveAuthorizationMode::Enforce,
         recovered,
     )
     .await;
-    assert_eq!(success.checked_targets, 1);
-    assert!(sessions
-        .iter()
-        .all(|session| !session.cancel.is_cancelled()));
-
-    tokio::time::advance(LIVE_AUTHORIZATION_DB_FAILURE_GRACE - std::time::Duration::from_secs(1))
-        .await;
-    let repeated_failure = revalidate_live_authorization_sessions(
-        &registry,
-        &manager,
-        true,
-        true,
-        &CancellationToken::new(),
-        Arc::clone(&failure),
-    )
-    .await;
-    assert_eq!(repeated_failure.closed_sessions, 0);
-    tokio::time::advance(LIVE_AUTHORIZATION_OUTAGE_JITTER + std::time::Duration::from_secs(1))
-        .await;
-    let expired_grace = revalidate_live_authorization_sessions(
-        &registry,
-        &manager,
-        true,
-        true,
-        &CancellationToken::new(),
-        failure,
-    )
-    .await;
-    assert_eq!(expired_grace.closed_for_db_failure, 4);
+    assert_eq!(report.closed_sessions, 4);
     assert!(sessions.iter().all(|session| session.cancel.is_cancelled()));
-
-    // The same terminal chosen by revalidation must reach access logging,
-    // rather than falling back to the generic cancellation reason.
-    let state = crate::state::tests::test_state().await;
-    let (mut conn, _rx) = crate::connection::tests::test_conn_with_auth(
-        crate::connection::tests::authenticated_state(),
-    );
-    Arc::get_mut(&mut conn)
-        .expect("sole fixture owner")
-        .community_control = sessions[0].control.clone();
-    assert_eq!(
-        crate::connection::server_close_reason(&state, &conn),
-        Some("authorization_unavailable")
-    );
-
-    assert_eq!(
-        *sessions[0].reason_rx.borrow(),
-        Some(CommunityDisconnectReason::AuthorizationUnavailable)
-    );
-    for index in [1, 3] {
-        let frame = sessions[index]
-            .terminal_rx
-            .try_recv()
-            .expect("NIP-FI unavailable terminal frame");
-        let WsMessage::Text(frame) = frame else {
-            panic!("expected NIP-FI unavailable frame");
-        };
-        assert!(frame.contains("authorization unavailable"));
-    }
-    assert_eq!(
-        *sessions[2].reason_rx.borrow(),
-        Some(CommunityDisconnectReason::AuthorizationUnavailable)
-    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn query_timeout_does_not_extend_the_authorization_grace() {
+async fn query_timeout_does_not_close_or_refresh_stale_authorization() {
     let registry = CommunityConnectionRegistry::new();
     let manager = ConnectionManager::new();
+    let checked_at = TokioInstant::now();
     let session = register_live_connection(
         &registry,
         &manager,
@@ -1064,44 +947,122 @@ async fn query_timeout_does_not_extend_the_authorization_grace() {
         crate::nip_fi_session::NipFiWsRoute::Audio,
         false,
     );
-    let timeout_lookup: LiveAuthorizationBatchLookup = Arc::new(|_| {
-        Box::pin(async {
-            std::future::pending::<buzz_db::Result<Vec<buzz_db::LiveAuthorizationState>>>().await
-        })
-    });
-
-    let first = revalidate_live_authorization_sessions(
+    let timeout_lookup: LiveAuthorizationBatchLookup =
+        Arc::new(|_| Box::pin(std::future::pending()));
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    let started = TokioInstant::now();
+    let report = revalidate_live_authorization_sessions(
         &registry,
         &manager,
         true,
         true,
         &CancellationToken::new(),
-        Arc::clone(&timeout_lookup),
-    )
-    .await;
-    assert_eq!(first.failed_targets, 1);
-    assert_eq!(first.closed_sessions, 0);
-    tokio::time::advance(
-        LIVE_AUTHORIZATION_DB_FAILURE_GRACE + LIVE_AUTHORIZATION_OUTAGE_JITTER
-            - LIVE_AUTHORIZATION_QUERY_TIMEOUT.saturating_mul(2),
-    )
-    .await;
-    let expired = revalidate_live_authorization_sessions(
-        &registry,
-        &manager,
-        true,
-        true,
-        &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         timeout_lookup,
     )
     .await;
-
-    assert_eq!(expired.closed_for_db_failure, 1);
+    assert_eq!(started.elapsed(), LIVE_AUTHORIZATION_QUERY_TIMEOUT);
+    assert_eq!(report.failed_targets, 1);
+    assert_eq!(report.closed_sessions, 0);
+    assert!(!session.cancel.is_cancelled());
     assert_eq!(
-        *session.reason_rx.borrow(),
-        Some(CommunityDisconnectReason::AuthorizationUnavailable)
+        session
+            .control
+            .live_authorization()
+            .unwrap()
+            .last_checked_at,
+        checked_at
     );
-    assert!(session.cancel.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_provider_switches_between_off_log_only_and_enforce() {
+    use crate::nip_fi_session::NipFiWsRoute::{Audio, Root};
+    use crate::settings::{
+        flags::{FixedValues, Value},
+        provider::FeatureFlags,
+    };
+
+    let provider = Arc::new(FixedValues::default());
+    let flags = FeatureFlags::from_evaluator("test", provider.clone());
+    assert_eq!(
+        live_authorization_mode(&flags),
+        LiveAuthorizationMode::Enforce
+    );
+    let registry = CommunityConnectionRegistry::new();
+    let manager = ConnectionManager::new();
+    let tenant = community(0x2719);
+    let checked_at = TokioInstant::now();
+    let denied = [Root, Audio].map(|route| {
+        register_live_connection(
+            &registry, &manager, tenant, [0x57; 32], None, false, route, false,
+        )
+    });
+    let allowed = register_live_connection(
+        &registry, &manager, tenant, [0x58; 32], None, false, Root, false,
+    );
+    let queries = Arc::new(AtomicUsize::new(0));
+    let lookup: LiveAuthorizationBatchLookup = Arc::new({
+        let queries = queries.clone();
+        move |targets| {
+            queries.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(targets
+                    .into_iter()
+                    .map(|target| {
+                        access_state(target, None, true, false, target.pubkey == [0x57; 32])
+                    })
+                    .collect())
+            })
+        }
+    });
+    let cancel = CancellationToken::new();
+    let scan = || {
+        revalidate_live_authorization_sessions(
+            &registry,
+            &manager,
+            true,
+            true,
+            &cancel,
+            live_authorization_mode(&flags),
+            lookup.clone(),
+        )
+    };
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    provider.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(0)));
+    let report = scan().await;
+    assert_eq!(report.checked_targets, 0);
+    assert_eq!(queries.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        allowed
+            .control
+            .live_authorization()
+            .unwrap()
+            .last_checked_at,
+        checked_at
+    );
+
+    provider.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(1)));
+    let report = scan().await;
+    assert_eq!(report.checked_targets, 2);
+    assert_eq!(report.would_close_sessions, 2);
+    assert_eq!(report.closed_sessions, 0);
+    assert!(denied.iter().all(|session| !session.cancel.is_cancelled()));
+    assert!(
+        allowed
+            .control
+            .live_authorization()
+            .unwrap()
+            .last_checked_at
+            > checked_at
+    );
+
+    provider.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(2)));
+    let report = scan().await;
+    assert_eq!(report.closed_sessions, 2);
+    assert_eq!(report.would_close_sessions, 0);
+    assert!(denied.iter().all(|session| session.cancel.is_cancelled()));
+    assert!(!allowed.cancel.is_cancelled());
 }
 
 #[tokio::test]
@@ -1146,6 +1107,7 @@ async fn admission_added_during_a_scan_is_checked_on_the_next_scan() {
             true,
             true,
             &CancellationToken::new(),
+            LiveAuthorizationMode::Enforce,
             lookup,
         )
         .await
@@ -1181,6 +1143,7 @@ async fn admission_added_during_a_scan_is_checked_on_the_next_scan() {
         true,
         true,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         next_lookup,
     )
     .await;
@@ -1255,6 +1218,7 @@ async fn ten_thousand_sessions_use_bounded_batches_and_query_concurrency() {
         false,
         false,
         &CancellationToken::new(),
+        LiveAuthorizationMode::Enforce,
         lookup,
     )
     .await;
