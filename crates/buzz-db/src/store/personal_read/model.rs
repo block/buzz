@@ -184,8 +184,8 @@ pub struct IntentResult {
     /// state or unread flag, or a mention's read state. Always false unless
     /// `outcome` is `Applied`.
     pub changed: bool,
-    /// Whether a thread intent also changed its conversation's row: it moved
-    /// the thread past or before the reply broadcast to the channel that the
+    /// Whether a thread intent also changed its conversation's unread, by
+    /// moving the thread's position across the broadcast reply the
     /// conversation shows as its preview.
     pub conversation: bool,
 }

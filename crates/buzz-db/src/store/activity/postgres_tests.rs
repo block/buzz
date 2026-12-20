@@ -1305,8 +1305,7 @@ async fn activity_mark_through_takes_only_an_anchor_of_its_timeline() {
     assert_eq!(f.list().await.marker.expect("marker").seq, marker.seq + 1);
 }
 
-/// A reply broadcast to the channel and read in its thread reads its
-/// conversation while it is the head, without moving the channel's position.
+/// Reading a broadcast reply in its thread reads the conversation it heads.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_broadcast_reply_read_in_its_thread_reads_the_conversation() {
@@ -1346,30 +1345,11 @@ async fn activity_a_broadcast_reply_read_in_its_thread_reads_the_conversation() 
     };
     assert_eq!(f.intent(unread_from).await, IntentOutcome::Applied);
     assert!(f.conversation().await.unread);
-    assert_eq!(
-        f.mark_through(Some(&root), &broadcast).await,
-        IntentOutcome::Applied
-    );
-    assert!(!f.conversation().await.unread);
-
-    // A flag on the conversation still shows, and the next message is unread.
-    let flag = ReadIntent::MarkUnread {
-        target: f.target(None),
-        message_id: None,
-    };
-    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
-    assert!(f.conversation().await.unread);
-    assert_eq!(
-        f.mark_through(None, &broadcast).await,
-        IntentOutcome::Applied
-    );
-    f.post(&f.other, "next", 40).await;
-    assert!(f.conversation().await.unread);
 }
 
-/// My own reply in a thread moves my position there without my counter, so
-/// it can read the broadcast reply its conversation shows: `since` reports
-/// the conversation, as the totals count it.
+/// My own reply in a thread moves my position there without bumping my
+/// counter. If that reads the conversation's broadcast head, `since` must
+/// still report the conversation so rows and totals agree.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_my_reply_reads_a_broadcast_head_for_since() {

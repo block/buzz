@@ -112,10 +112,10 @@ not this API.
 - **`unread`**
   - conversation: its preview is someone else's and arrived after your read
     position, or you flagged it unread. A reply that is not broadcast never
-    makes a conversation unread. A broadcast reply that is the preview does
-    not either once its thread's read position has reached it: reading it in
-    its thread reads the conversation, without moving the conversation's
-    position, until a newer message becomes the preview.
+    makes a conversation unread. Neither does a broadcast reply that is the
+    preview once your read position in its thread has reached it: reading it
+    in its thread reads the conversation, without moving the conversation's
+    position. A newer preview is unread as usual.
   - thread: its newest reply is someone else's and arrived after your read
     position, and you were last part of it (posted, were replied to, were
     tagged, by a reply that [earns attention](#what-earns-attention)) within
@@ -551,10 +551,10 @@ position back, a retried `mark_through` that lands after it
 reads that message again: retry before sending later intents for the scope,
 not after. Earlier committed outcomes survive later failures.
 `rows` holds the updated conversation and thread rows of the applied targets,
-in the list's row shape, and the conversation row of a thread target whose
-move read or unread the broadcast reply the conversation previews; a target
-in a channel you have not joined, or a thread the list would not show, has no
-row.
+in the list's row shape. A thread target whose move read or unread its
+conversation's broadcast preview also returns the conversation's row. A
+target in a channel you have not joined, or a thread the list would not
+show, has no row.
 Mention rows in a marked scope are not returned: flip them locally or reload
 `GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
 updated `totals`. `rows` is omitted when the rows could not be read after the

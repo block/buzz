@@ -15,8 +15,7 @@ use crate::{
 
 /// Most rows one read may name.
 const MAX_NAMED: usize = 200;
-// A write's response names each applied target and, for a thread intent, its
-// conversation too: every one fits a read of named rows.
+// A write's response can name each intent's target and its conversation.
 const _: () = assert!(2 * crate::store::personal_read::MAX_INTENTS <= MAX_NAMED);
 
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
@@ -114,10 +113,9 @@ fn conversations_sql() -> String {
     )
 }
 
-/// Whether the conversation's head `h` in channel `c` is a reply broadcast to
-/// the channel that the person read in its thread: the thread's read position
-/// has reached it. The channel's own position does not move, so the next
-/// message the channel shows is unread as usual.
+/// Whether the conversation's head `h` in channel `c` is a broadcast reply
+/// that the person's thread position has reached. The channel's own position
+/// stays put, so the next message is unread as usual.
 const HEAD_READ_IN_THREAD: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
         JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
             AND t.channel_id = c.id AND t.root_id = tm.root_event_id
@@ -255,10 +253,10 @@ fn mentioned_since_sql() -> String {
 /// arrived since the marker reports it too. Only channels of the types the
 /// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
-/// shows it. A conversation also changed when the person's position in the
-/// thread of its broadcast head moved: its unread follows that position
-/// ([`HEAD_READ_IN_THREAD`]). That is found from the moved thread rows, so an
-/// idle read probes no thread per channel.
+/// shows it. A conversation also changed when the person's position in its
+/// broadcast head's thread moved ([`HEAD_READ_IN_THREAD`]). The third branch
+/// finds that from the moved thread rows, so an idle read probes no thread
+/// per channel.
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
@@ -553,8 +551,7 @@ async fn changed(
         if !root.is_empty() {
             changed.roots.push(root);
         } else if conversations && !changed.channels.contains(&channel) {
-            // A conversation can change both itself and by the thread of
-            // its broadcast head.
+            // The first and third branches can both report a conversation.
             changed.channels.push(channel);
         }
     }

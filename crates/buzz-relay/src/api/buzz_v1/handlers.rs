@@ -384,14 +384,14 @@ pub(super) async fn write(
         if outcome["status"] == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
         }
-        // A thread read of the reply its conversation shows also changed the
-        // conversation's row.
-        let channel = ReadTarget {
-            channel_id: intent.target().channel_id,
-            root_id: None,
-        };
-        if conversation && !applied.contains(&channel) {
-            applied.push(channel);
+        if conversation {
+            let channel = ReadTarget {
+                channel_id: intent.target().channel_id,
+                root_id: None,
+            };
+            if !applied.contains(&channel) {
+                applied.push(channel);
+            }
         }
         changed |= intent_changed;
         outcomes.push(outcome);
@@ -416,9 +416,9 @@ pub(super) async fn write(
 
 // Preserve earlier committed outcomes while distinguishing a definite denial
 // before the transaction from an ambiguous storage/timeout failure. The
-// outcome is the wire value; the flags, which the wire does not say, are
-// whether the intent changed read state and whether it changed its
-// conversation's row as well.
+// outcome is the wire value. The two flags, which the wire does not carry,
+// say whether the intent changed read state and whether it also changed its
+// conversation's row.
 pub(super) async fn write_intent(
     state: &AppState,
     headers: &HeaderMap,
