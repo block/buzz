@@ -93,10 +93,10 @@ async fn account_deletion_forgets_cached_previews() {
 }
 
 /// Her messages behind someone else's newest one are forgotten too: a row names
-/// the newest by anyone other than its head's author.
+/// the newest by anyone other than its head's author. His stay as they were.
 ///
-/// Mutation: drop `other_id` from either match of `forget_activity_previews` →
-/// RED.
+/// Mutations: drop either `other_id` UPDATE from `forget_activity_previews` →
+/// RED; have one clear the whole row → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn account_deletion_forgets_messages_behind_the_newest() {
@@ -121,6 +121,8 @@ async fn account_deletion_forgets_messages_behind_the_newest() {
         .expect("count rows that name another message")
     };
     assert_eq!(named().await, 2);
+    let his = cached(&db, community).await;
+    assert_eq!(his.len(), 2);
     db.user_deletion_store()
         .run_message_batches(
             &options(community, &alice),
@@ -131,6 +133,7 @@ async fn account_deletion_forgets_messages_behind_the_newest() {
         .await
         .expect("delete alice's messages");
     assert_eq!(named().await, 0);
+    assert_eq!(cached(&db, community).await, his);
 }
 
 /// A message the trusted relay signed for her keeps the relay's key in its
