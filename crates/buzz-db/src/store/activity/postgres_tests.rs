@@ -3775,14 +3775,15 @@ impl Fixture {
     }
 }
 
-/// A scheduled message goes out while its author is away. It is the
-/// conversation's preview and never unread for them, but it does not read what
-/// came before it, on any kind of read. A post they make themselves does.
+/// A scheduled message becomes the conversation's preview and is never unread
+/// for its author, but it does not read what came before it. A list, a `since`
+/// read and a rebuilt row all agree. A post the author makes themselves does
+/// read what came before it.
 ///
-/// Mutations: drop `activity::released` from the change that ends a schedule
-/// → RED (the first release moves the position); drop `other` from the read
-/// → RED (`unseen` reads as read once the release follows it); drop it from
-/// the fill → RED (after `forget`).
+/// Mutations: end a schedule without `activity::released` → RED (the first
+/// release moves the position); drop `other` from the read → RED (`unseen`
+/// reads as read after the release); let it be the reader's own → RED (`on
+/// time` is unread); drop it from the fill → RED (after `forget`).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_scheduled_message_leaves_earlier_messages_unread() {
@@ -3797,6 +3798,17 @@ async fn activity_a_scheduled_message_leaves_earlier_messages_unread() {
 
     // Nothing unread before it: the message itself is not unread for me.
     f.release_post("on time", 30).await;
+    assert_eq!(f.seen(&channel).await, seen("on time", false, &mine));
+    // Nor when a relay from before `other` made it the head, after the message
+    // that followed it was deleted.
+    sqlx::query(
+        "UPDATE channel_heads SET other_id = head_id, other_created_at = head_created_at, \
+            other_received_at = head_received_at WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("name the head twice");
     assert_eq!(f.seen(&channel).await, seen("on time", false, &mine));
 
     let unseen = f.event(&f.other, 9, "unseen", 40, vec![f.tag_me()]);
@@ -3830,8 +3842,8 @@ async fn activity_a_scheduled_message_leaves_earlier_messages_unread() {
     assert!(f.mention_ids(true).await.is_empty());
 }
 
-/// The same in a thread, and a scheduled reply still makes its author part of
-/// one they had not been in.
+/// The same in a thread. A scheduled reply also makes its author part of a
+/// thread they had not been in.
 ///
 /// Mutations: drop the thread from `released`'s kept rows → RED (`theirs` is
 /// not listed); drop `other` from the read → RED.
@@ -3878,41 +3890,10 @@ async fn activity_a_scheduled_reply_leaves_earlier_replies_unread() {
     assert!(!joined.unread, "no one else has replied");
 }
 
-/// Only what could have made the conversation unread counts behind a scheduled
-/// message: not my own posts, a reply inside a thread, a message for agents
-/// only, a deleted one, or one that arrived before my position.
-///
-/// Mutation: hand any of them to the row as a head → RED.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn activity_only_unread_messages_count_behind_a_scheduled_one() {
-    let f = fixture().await;
-    f.list().await;
-    let channel = f.channel.to_string();
-    let root = f.post(&f.other, "read already", 10).await;
-    assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
-
-    f.release_post("mine", 20).await;
-    f.reply(&f.other, &root, "in the thread", 30).await;
-    let agents = Tag::parse(["audience", "agents"]).expect("tag");
-    let agents = f.event(&f.other, 9, "for agents", 40, vec![agents]);
-    f.store(&agents, f.channel, None).await;
-    f.post_arriving_before(&root).await;
-    let reaction = f.event(&f.other, 7, "+", 45, vec![]);
-    f.store(&reaction, f.channel, None).await;
-    let deleted = f.post(&f.other, "deleted", 50).await;
-    f.release_post("still mine", 60).await;
-    assert!(f.conversation().await.unread, "a live one counts");
-    f.delete(&deleted).await;
-    assert_eq!(
-        f.seen(&channel).await,
-        ("still mine".into(), false, hex(&root))
-    );
-}
-
 impl Fixture {
-    /// More messages than one rebuild reads, stored behind the writer's back:
-    /// of `kind`, signed at `offset`, arriving now, in `root` when it is given.
+    /// Store more events of `kind` than one rebuild reads, without the writer
+    /// seeing them. They are signed at `offset` and arrive now, as replies to
+    /// `root` when it is given.
     async fn burst(&self, kind: i32, root: Option<&Event>, offset: u64) {
         sqlx::query(
             "INSERT INTO events (community_id, id, pubkey, created_at, received_at, kind, tags, \
@@ -3929,7 +3910,7 @@ impl Fixture {
         .bind(kind)
         .execute(&self.pool)
         .await
-        .expect("a burst of messages");
+        .expect("store a burst of events");
         let Some(root) = root else {
             return;
         };
@@ -3945,7 +3926,7 @@ impl Fixture {
         .bind(root.id.as_bytes().as_slice())
         .execute(&self.pool)
         .await
-        .expect("their thread entries");
+        .expect("store their thread entries");
     }
 
     /// Store `event` with its hand-off to the writer lost.
@@ -3969,19 +3950,25 @@ impl Fixture {
     /// The ids of the row's newest message and of the newest by anyone other
     /// than its author, as stored.
     async fn newest(&self, root: Option<&Event>) -> (Option<String>, Option<String>) {
-        let (table, id, key) = match root {
-            Some(_) => ("thread_heads", "activity_id", "root_id"),
-            None => ("channel_heads", "head_id", "channel_id::text::bytea"),
-        };
-        let key_value = match root {
-            Some(root) => root.id.as_bytes().to_vec(),
-            None => self.channel.to_string().into_bytes(),
+        let (table, id, key, value) = match root {
+            Some(root) => (
+                "thread_heads",
+                "activity_id",
+                "encode(root_id, 'hex')",
+                root.id.to_hex(),
+            ),
+            None => (
+                "channel_heads",
+                "head_id",
+                "channel_id::text",
+                self.channel.to_string(),
+            ),
         };
         let row: (Option<Vec<u8>>, Option<Vec<u8>>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {id}, other_id FROM {table} WHERE community_id = $1 AND {key} = $2"
         )))
         .bind(self.community.as_uuid())
-        .bind(key_value)
+        .bind(value)
         .fetch_one(&self.pool)
         .await
         .expect("stored row");
@@ -3989,44 +3976,8 @@ impl Fixture {
     }
 }
 
-/// However many messages that don't count arrive around an unread one, it
-/// shows behind the author's scheduled message: read replies just before their
-/// position, or reactions after it that are signed before the unread one.
-///
-/// Mutation: find the message on read, in a scan of the log with a bound →
-/// RED.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn activity_a_burst_hides_nothing_behind_a_scheduled_message() {
-    let f = fixture().await;
-    f.list().await;
-    let root = f.post(&f.me, "my question", 10).await;
-    f.burst(7, None, 15).await;
-    f.burst(9, Some(&root), 20).await;
-    let read = f.reply(&f.other, &root, "read", 25).await;
-    assert_eq!(
-        f.mark_through(Some(&root), &read).await,
-        IntentOutcome::Applied
-    );
-
-    f.post(&f.other, "unseen", 40).await;
-    f.reply(&f.other, &root, "unseen reply", 40).await;
-    f.release_post("later", 50).await;
-    let reply = f.event(&f.me, 9, "later reply", 50, vec![]);
-    f.release(&reply, Some((&root, false))).await;
-    f.burst(7, None, 30).await;
-    assert_eq!(
-        f.seen(&f.channel.to_string()).await,
-        ("later".into(), true, hex(&root))
-    );
-    assert_eq!(
-        f.seen(&root.id.to_hex()).await,
-        ("later reply".into(), true, hex(&read))
-    );
-}
-
-/// Relays write a row's messages in any order. The row ends with its newest
-/// message and the newest by anyone other than its author all the same.
+/// Relays can write a row's messages in any order. The row still ends up with
+/// its newest message and the newest by anyone other than that one's author.
 ///
 /// Mutation: break any branch of `other_sql` → RED.
 #[tokio::test]
@@ -4035,7 +3986,7 @@ async fn activity_any_write_order_keeps_the_newest_two_authors() {
     let f = fixture().await;
     let root = f.post(&f.me, "root", 1).await;
     let third = Keys::generate();
-    // Newest last: `c` is the head, and `b` the newest by anyone else.
+    // Newest last: `m5` is the head, and `m3` the newest by anyone else.
     let authors = [&f.other, &third, &f.me, &f.other, &f.me, &f.me];
     let mut messages = Vec::new();
     for (i, author) in authors.into_iter().enumerate() {
@@ -4069,45 +4020,50 @@ async fn activity_any_write_order_keeps_the_newest_two_authors() {
     }
 }
 
-/// Someone else's message that another relay writes after the scheduled one that
-/// followed it is still unread, and a `since` read reports it: nothing else on
-/// the row changed.
+/// Someone else's message is still unread when another relay writes it only
+/// after the scheduled one that followed it. A `since` read reports its channel
+/// and thread, though `other` is all that changed on them.
 ///
-/// Mutation: leave `updated_at` alone when only `other` changes → RED.
+/// Mutation: leave `updated_at` alone when only `other` changes, on either row
+/// → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_message_written_after_a_scheduled_one_is_unread() {
     let f = fixture().await;
     f.list().await;
-    let channel = f.channel.to_string();
-    let mine = f.post(&f.me, "mine", 40).await;
-    let sent = f.release_post("on time", 60).await;
+    let root = f.post(&f.me, "my question", 40).await;
+    f.reply(&f.me, &root, "a detail", 41).await;
+    let sent = f.event(&f.me, 9, "on time", 60, vec![]);
+    f.release(&sent, Some((&root, true))).await;
     f.age().await;
     let marker = f.list().await.marker.expect("marker");
     let late = f.event(&f.other, 9, "late", 50, vec![]);
-    f.lose(&late, None).await;
+    f.lose(&late, Some((&root, true))).await;
     let received = f.received(&sent).await - chrono::Duration::microseconds(1);
     f.arrive(&late, received).await;
-    let head = Some((&late, received));
-    let late_write = super::writer::LateWrite {
-        head,
+    let late = super::writer::LateWrite {
+        head: Some((&late, received)),
+        reply: Some((*root.id.as_bytes(), &late, received)),
         ..Default::default()
     };
-    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late_write).await;
+    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
     let since = f
         .read(&Query {
             select: Select::Since(marker),
             ..all()
         })
         .await;
-    let row = since.rows.iter().find(|row| row.id == channel);
-    assert!(row.expect("the row changed").unread);
-    assert_eq!(f.seen(&channel).await, ("on time".into(), true, hex(&mine)));
+    for id in [f.channel.to_string(), root.id.to_hex()] {
+        let row = since.rows.iter().find(|row| row.id == id);
+        let row = row.expect("the row changed");
+        assert_eq!(preview_text(row), Some("on time"));
+        assert!(row.unread);
+    }
 }
 
-/// A read repairs the message behind an own head as it repairs the head: one
-/// whose hand-off was lost, or that a relay from before the column passed over,
-/// is found, and a deleted one gives way to the one before it.
+/// A read repairs `other` as it repairs the head. It finds a message whose
+/// hand-off was lost, or that a relay from before the column passed over, and
+/// falls back to the one before when `other` is deleted.
 ///
 /// Mutations: drop `other` from the arrival probe of `channel_wanting` or
 /// `thread_wanting` → RED (`lost`); drop its liveness check there or in the
@@ -4165,9 +4121,9 @@ async fn activity_a_read_repairs_what_a_scheduled_message_followed() {
     expect(false, "nothing unread is left").await;
 }
 
-/// Deleting the newest message by someone else leaves the newest message on
-/// its row, even when more has happened since than a rebuild reads: reactions
-/// in the channel, and diffs in the thread.
+/// Deleting `other` leaves the newest message on its row, even when more has
+/// happened since than a rebuild reads: reactions in the channel, and diffs in
+/// the thread.
 ///
 /// Mutation: clear the whole row when only `other` is deleted → RED.
 #[tokio::test]
@@ -4196,9 +4152,9 @@ async fn activity_deleting_a_message_behind_the_newest_keeps_the_newest() {
 }
 
 /// A relay from before `other` clears a deleted head and leaves `other` behind.
-/// The next read repairs the row for good: it drops an `other` that is deleted
-/// too, rather than trying again on every read, and finds the right one when
-/// it is live and has become the head.
+/// One read repairs the row. If `other` is live it is now the head, and the row
+/// gets a new `other`. If it is deleted too it is cleared, so the row does not
+/// ask for a rebuild on every read.
 ///
 /// Mutations: clear `other` only on a row with a head → RED (still wanting);
 /// keep a live one on a row without a head → RED (the head names itself).

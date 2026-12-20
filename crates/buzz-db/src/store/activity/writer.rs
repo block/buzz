@@ -84,9 +84,15 @@ impl Message {
     }
 }
 
-/// A row's newest message, and the newest by anyone other than its author.
-/// The first decides unread for everyone but its author, the second for them.
-/// Messages may be added in any order.
+fn keep_newer(slot: &mut Option<Message>, message: Message) {
+    if slot.as_ref().is_none_or(|mine| message.newer_than(mine)) {
+        *slot = Some(message);
+    }
+}
+
+/// A row's newest message, and the newest by anyone other than its author. The
+/// first decides unread for everyone but its author, and the second decides it
+/// for the author. Messages can be added in any order.
 #[derive(Debug, Default)]
 struct Newest {
     head: Option<Message>,
@@ -105,13 +111,8 @@ impl Newest {
             if !same_author {
                 self.other = head;
             }
-        } else if !same_author
-            && self
-                .other
-                .as_ref()
-                .is_none_or(|other| message.newer_than(other))
-        {
-            self.other = Some(message);
+        } else if !same_author {
+            keep_newer(&mut self.other, message);
         }
     }
 
@@ -121,25 +122,16 @@ impl Newest {
         }
     }
 
-    /// What to write, in order: each message on its own, so one deleted
-    /// meanwhile does not take the other with it. `seen` goes with the last,
-    /// and alone when there is no message.
+    /// The upserts that write this, in order. Each message has its own, so if
+    /// one was deleted meanwhile the other still lands. `seen` goes with the
+    /// last, or alone when there is no message.
     fn writes(
         &self,
         seen: Option<DateTime<Utc>>,
     ) -> impl Iterator<Item = (Option<&Message>, Option<DateTime<Utc>>)> {
-        let last = (self.head.is_some() || seen.is_some()).then_some((self.head.as_ref(), seen));
         let other = self.other.as_ref().map(|other| (Some(other), None));
+        let last = (self.head.is_some() || seen.is_some()).then_some((self.head.as_ref(), seen));
         other.into_iter().chain(last)
-    }
-}
-
-impl From<Message> for Newest {
-    fn from(message: Message) -> Self {
-        Self {
-            head: Some(message),
-            other: None,
-        }
     }
 }
 
@@ -322,9 +314,9 @@ pub(crate) fn stage(
 }
 
 /// The message stored on `tx` is one the relay sent for `author` at the time
-/// they had scheduled. They were not there to read what came before it, so
-/// it leaves their read position where it is. It still makes them part of
-/// its thread, as any message of theirs does.
+/// they scheduled. They may be away and not have read what came before it, so
+/// their read position stays where it is. They still become part of its thread,
+/// as with any message of theirs.
 pub(crate) fn released(tx: &mut CommunityTx, author: &[u8]) {
     for staged in tx.staged_activity() {
         staged.people.retain(|(person, root), read| {
@@ -748,10 +740,10 @@ pub(super) async fn write_late_for_test(
         text: preview_text(&event.content),
     };
     let staged = Staged {
-        head: late
-            .head
-            .map(|(event, received)| message(event, received).into())
-            .unwrap_or_default(),
+        head: Newest {
+            head: late.head.map(|(event, received)| message(event, received)),
+            other: None,
+        },
         edits: late
             .edit
             .map(|(edit, target)| StagedEdit {
@@ -765,7 +757,10 @@ pub(super) async fn write_late_for_test(
         threads: late
             .reply
             .map(|(root, reply, received)| {
-                let newest = message(reply, received).into();
+                let newest = Newest {
+                    head: Some(message(reply, received)),
+                    other: None,
+                };
                 (root, StagedThread { seen: None, newest })
             })
             .into_iter()
@@ -839,12 +834,18 @@ pub(super) async fn admitted_writes_for_test(
         text: preview_text(&event.content),
     };
     let staged = Staged {
-        head: message(head).into(),
+        head: Newest {
+            head: Some(message(head)),
+            other: None,
+        },
         threads: BTreeMap::from([(
             root,
             StagedThread {
                 seen: None,
-                newest: message(reply).into(),
+                newest: Newest {
+                    head: Some(message(reply)),
+                    other: None,
+                },
             },
         )]),
         ..Staged::default()
@@ -1106,15 +1107,15 @@ fn seen_sql(seen_new: &str, seen_first: &str) -> (String, String) {
     )
 }
 
-/// Which message becomes a merged row's `other`, the newest by anyone other
-/// than its head's author, as the SQL value `0` for the row's own, `1` for the
-/// row's head, `2` for the merged row's head and `3` for its other. `newer` is
-/// when the merged row's head replaces the row's; `at`, `id` and `pubkey` name
-/// the head's columns. [`Newest`] is the same rule.
+/// [`Newest::add`] in SQL: which message is `other` (the newest by anyone other
+/// than the head's author) once `EXCLUDED` is merged into the row `h`. The value
+/// is `0` for `h.other`, `1` for `h`'s head, `2` for the incoming head and `3`
+/// for the incoming `other`. `newer` is the condition under which the incoming
+/// head replaces `h`'s, and `at`, `id` and `pubkey` name the head's columns.
 ///
-/// A relay from before the columns replaces a head and leaves them alone, so
-/// they can lag, or name a message by the new head's own author. A read
-/// ignores the second, and [`super::fill`] finds one that lags.
+/// A relay from before these columns replaces a head without updating `other`,
+/// which can then be out of date or name a message by the new head's author. A
+/// read ignores the latter, and [`super::fill`] repairs the former.
 fn other_sql(newer: &str, at: &str, id: &str, pubkey: &str) -> String {
     format!(
         "(CASE WHEN {newer} AND h.{pubkey} <> EXCLUDED.{pubkey} \
@@ -1294,23 +1295,23 @@ async fn apply_one(
         .execute(&mut *conn)
         .await?;
     }
-    // The newest reply only while it is still live, as for a head.
-    // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
-    let sql = format!(
-        "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
-            activity_id, activity_created_at, activity_pubkey, activity_text, \
-            seen_at, updated_at) \
-         SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
-            NULL, clock_timestamp() \
-         FROM (SELECT) one \
-         LEFT JOIN LATERAL ( \
-            SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
-                $7::bytea AS pubkey, $8::text AS text \
-            FROM events {REPLY_LIVE} \
-         ) live ON true {merge}",
-        merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
-    );
     for (root, thread) in &staged.threads {
+        // The newest reply only while it is still live, as for a head.
+        // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
+        let sql = format!(
+            "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
+                activity_id, activity_created_at, activity_pubkey, activity_text, \
+                seen_at, updated_at) \
+             SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
+                NULL, clock_timestamp() \
+             FROM (SELECT) one \
+             LEFT JOIN LATERAL ( \
+                SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
+                    $7::bytea AS pubkey, $8::text AS text \
+                FROM events {REPLY_LIVE} \
+             ) live ON true {merge}",
+            merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
+        );
         for (newest, seen) in thread.newest.writes(thread.seen) {
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(community.as_uuid())
@@ -1458,13 +1459,14 @@ async fn apply_people(
 mod tests {
     use super::*;
 
-    /// Batches merge in any order and any split: each keeps the newest message
-    /// and the newest by anyone other than its author.
+    /// Whatever order messages are added in, and however they are split into
+    /// batches, the result is the newest and the newest by anyone other than
+    /// its author.
     #[test]
     fn newest_keeps_two_authors_in_any_order() {
         let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
-        // Newest last. The two of one arrival time order by the lower id.
-        let messages: Vec<Message> = [(1, 1, 0), (3, 2, 1), (1, 9, 2), (2, 5, 2), (1, 7, 3)]
+        // Newest last. Of two that arrived together, the lower id is newer.
+        let messages: Vec<Message> = [(1, 1, 0), (3, 9, 1), (2, 5, 1), (1, 2, 2), (1, 7, 3)]
             .map(|(author, id, seconds)| Message {
                 id: [id; 32],
                 created_at: at,

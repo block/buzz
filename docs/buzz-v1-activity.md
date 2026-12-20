@@ -112,14 +112,13 @@ not this API.
 - **`unread`**
   - conversation: someone else's message arrived after your read position, or
     you flagged it unread. Only a message that could be its preview counts, so
-    a reply that is not broadcast never makes a conversation unread. It is
-    usually the preview; when the preview is a message you had
-    [scheduled](#scheduled-messages), it is one before it.
+    a reply that is not broadcast never makes a conversation unread. The
+    preview itself can be your own, when the relay sent it for you at its
+    [scheduled](#scheduled-messages) time.
   - thread: someone else's reply arrived after your read position, and you
-    were last part of it (posted, were replied to, were tagged, by a reply
-    that [earns attention](#what-earns-attention)) within
-    30 days, or you follow it, however long ago that was. Or you flagged it
-    unread.
+    were last part of it (posted, were replied to, were tagged, by a reply that
+    [earns attention](#what-earns-attention)) within 30 days, or you follow it,
+    however long ago that was. Or you flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
@@ -375,11 +374,11 @@ again.
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
   thread's row, whatever its audience. A message of yours becomes the preview
-  too, and reads the row when this client sent it. One that came from elsewhere
-  may not have: you posted it on another device, or the relay sent it at its
-  [scheduled](#scheduled-messages) time. Leave `unread` as it is, and if it is
-  true, read `since` about a second later: the relay knows. A message that tags
-  you is a mention only when it earns attention.
+  too, and reads the row if this client sent it. If it came from elsewhere,
+  leave `unread` as it is: a post from another device read the row, but one the
+  relay sent at its [scheduled](#scheduled-messages) time did not. Only the
+  relay knows which, so if the row is unread, read `since` about a second later.
+  A message that tags you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -544,13 +543,13 @@ moved it back, it leaves the position alone too; only `mark_through` clears it.
 A retry of only the shared rows does not write it again either.
 
 <a id="scheduled-messages"></a>
-A message the relay sends for you at the time you had scheduled (NIP-SL) does
-not move your read position: you were not there. It is otherwise like any post
-of yours: it becomes the preview, makes you part of its thread and is never
-unread for you. So a row whose preview is your own message can be unread, for
-what others sent after `read_through`, and `mark_through` with its
-`preview.id` reads it as usual. Nothing on the stored event tells it from a
-live post, since it is the author's own signed event, unchanged.
+A message the relay sends for you at the time you scheduled (NIP-SL) does not
+move your read position, because you may be away when it goes out. Otherwise it
+is like any post of yours: it becomes the preview, makes you part of its thread
+and is never unread for you. So a row whose preview is your own message can be
+unread, for what others sent after `read_through`. `mark_through` with its
+`preview.id` reads it as usual. Clients cannot tell it from a live post: it is
+your own signed event, unchanged.
 
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
@@ -660,9 +659,9 @@ first reads do not have to. The 15-minute window bounds that check; it is not
 a proof that every row is fresh, so the shared rows are not guaranteed to be
 rebuildable from the log in every case (Limits).
 
-A row's newest message decides unread for everyone but its author, and the
-newest by anyone else decides it for them. Both are kept as messages are
-written, so no read looks through the log for an unread message.
+A row's newest message decides unread for everyone but its author. For the
+author, the newest by anyone else decides it. Each row keeps both, so a read
+does not search the log for unread messages.
 
 - **On a message.** The storing transaction only records in memory what it
   stored. After it commits, a background writer in the same process coalesces
@@ -737,11 +736,11 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - **A lost write of a person's own row is not repaired.** People's own rows
   are written separately from the shared rows and before them, and nothing
   rebuilds them. If that write is lost (the process was killed before it ran,
-  or eight attempts failed), what came before the author's message may stay
-  unread for them until they read or post again, and a person replied to or
-  tagged in it is not added to its thread: the thread is missing from their
-  list until its next reply. The mention row is unaffected. These writes have
-  no durable record; making them durable, or rebuildable from the log, is follow-up work.
+  or eight attempts failed), the author may see earlier messages as unread,
+  and a person replied to or tagged in it is not added to its thread: the
+  thread is missing from their list until its next reply. The mention row is
+  unaffected. These writes have no durable record; making them durable, or
+  rebuildable from the log, is follow-up work.
 - **A lost write of a shared row is repaired by the next read, with a
   hole.** After eight failed attempts the rows are marked unverified and
   changed, so the next read of any kind rebuilds them. After a killed process
@@ -786,16 +785,16 @@ These are accepted. Each is rare, and the counters above watch the first two.
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
   shows no preview until a new one arrives.
-- **An own post can read as unread for a moment.** A read that rebuilds a row
-  in the instant between a post and the write of its author's read position,
-  about 25 ms and longer while that write is retried, lists what came before
-  the post as unread for its author. The next read is right.
-- A row keeps the newest message by anyone other than its head's author only
-  from migration 20261219233015 on, and a relay from before it does not keep it
-  up to date. Where it is missing, the head's author reads the row as read, as
-  before. The next message from someone else fills it in.
+- A row can be unread for a moment after you post in it. Your read position is
+  written about 25 ms after the post, or later if that write is retried, and a
+  read that rebuilds the row before then still counts the earlier messages. The
+  next read is right.
+- Rows from before migration 20261219233015 do not have the newest message by
+  someone other than the head's author, and a relay from before it does not
+  update it. Where it is missing, the row is read for the head's author, as
+  before, until someone else posts there.
 - The operator backfill (Rollout) cannot tell a scheduled reply from a live
-  one: it counts its thread as read by its author up to it.
+  one, so it moves its author's read position to it.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
@@ -830,10 +829,10 @@ default, no CHECK and no index; only "mark unread from here" writes them, with
 the position it moved back to. A relay built before 20261209170110 never reads
 or writes them. A read returns the message only while the position is still
 that one, so a value left behind once a relay of either build moves the
-position is never returned. 20261219233015 adds three nullable columns to
-`channel_heads` and to `thread_heads`, `other_id`, `other_created_at` and
-`other_received_at`, with no default, no CHECK and no index. A relay from
-before it never reads or writes them, and nothing is rebuilt to fill them.
+position is never returned. 20261219233015 adds the nullable columns
+`other_id`, `other_created_at` and `other_received_at` to `channel_heads` and
+`thread_heads`, with no default, no CHECK and no index. A relay built before it
+never reads or writes them, and no existing row is filled in.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -965,9 +964,9 @@ written. A read repairs a missed message only within the 15-minute window
 above, so before re-enabling after more than 15 minutes run
 `buzz-admin warm-activity` for each community to bring the shared rows up to
 date. Nothing rebuilds people's own rows for messages sent while it was off:
-what came before them may stay unread for their authors, and threads they
-pulled people into are missing from those people's lists until their next
-reply (Limits). v1 clients lose access to read state and keep their unsent intents until it
+authors may see earlier messages as unread, and threads they pulled people into
+are missing from those people's lists until their next reply (Limits). v1
+clients lose access to read state and keep their unsent intents until it
 returns. Neither setting changes NIP-RS state or how NIP-RS requests are
 processed. While enabled, v1 requests count against the signer's existing
 API-call quota and share the existing writer database pool with other relay

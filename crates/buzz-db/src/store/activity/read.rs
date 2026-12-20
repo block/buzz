@@ -69,18 +69,18 @@ const ANCHOR_COLUMNS: &str = "true AS anchored, \
         AND f.through_timestamp = f.unread_from_at \
         THEN f.unread_from_message_id END AS unread_from_id";
 
-/// What arrived after this in a scope is unread: the position of its frontier
-/// `f`, or the account's start `$4` when that is later. Never, before the
-/// account starts.
+/// Messages that arrived after this are unread: the read position in frontier
+/// `f`, or the account's start `$4` if that is later. Until the account starts
+/// it is infinity, so nothing is unread.
 const POSITION: &str = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
     COALESCE($4::timestamptz, 'infinity'))";
 
-/// The arrival of the newest message in row `h` that someone else wrote, `$2`
-/// being the reader: its head, or, when the head is the reader's own, the
-/// newest by anyone else, `o`. A post moves its author's position to it, so
-/// that one is normally read. A message the relay sent for them at a scheduled
-/// time leaves their position alone, and so does a post made while the row was
-/// flagged unread. `at` and `pubkey` name the head's columns.
+/// When the newest message in row `h` by someone other than the reader `$2`
+/// arrived: the head, or `o` ([`OTHER`]) when the head is the reader's own. The
+/// second is usually read, because posting moves the author's position. It is
+/// not after a message the relay sent for them at a scheduled time, or a post
+/// made while the row was flagged unread. `at` and `pubkey` name the head's
+/// columns.
 fn newest_from_others_sql(at: &str, pubkey: &str) -> String {
     format!(
         "CASE WHEN h.{pubkey} <> $2 THEN h.{at} \
@@ -88,8 +88,9 @@ fn newest_from_others_sql(at: &str, pubkey: &str) -> String {
     )
 }
 
-/// The live message a row's `other` names, joined as `o`. Not the reader's
-/// own: a relay from before the column replaces a head and leaves it alone.
+/// The message a row's `other` names, joined as `o` while it is live. It skips
+/// the reader's own: a relay from before that column can rebuild a row's head
+/// as the message its `other` already names.
 const OTHER: &str = "LEFT JOIN events o ON o.community_id = $1
         AND o.created_at = h.other_created_at AND o.id = h.other_id
         AND o.deleted_at IS NULL AND o.pubkey <> $2";
