@@ -1312,13 +1312,13 @@ async fn apply_people(
     .execute(&mut *conn)
     .await?;
     // `seq` is left alone: a `since` read finds these rows through the shared
-    // row this same transaction updates. A manual unread — or an active carried
-    // unread (channels until `mark_through`, threads within the 30-day window
-    // from `carried_unread_at`) — is left alone, and so is the position while
-    // it is active: this write runs after its message committed and cannot tell
+    // row this same transaction updates. A manual unread or an active carried
+    // unread (channels until `mark_through`, threads within 30 days of
+    // `carried_unread_at`) is left alone, and so is the position while it is
+    // active: this write runs after its message committed and cannot tell
     // whether the flag, or a rewind with it, came before or after it. Once a
-    // thread's `carried_unread_at` has aged past the horizon it no longer
-    // freezes the position.
+    // thread's `carried_unread_at` ages past the horizon it no longer freezes
+    // the position.
     sqlx::query(
         "INSERT INTO personal_read_frontiers AS f (community_id, actor, channel_id, root_id, \
             through_timestamp, through_message_id, engaged_at) \

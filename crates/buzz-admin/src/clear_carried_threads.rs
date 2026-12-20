@@ -112,80 +112,63 @@ mod tests {
 
     const ACTOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    #[test]
-    fn rejects_apply_without_actor_or_all_accounts() {
-        let args = ClearCarriedThreadsArgs {
+    fn base_args() -> ClearCarriedThreadsArgs {
+        ClearCarriedThreadsArgs {
             actor: None,
             all_accounts: false,
-            apply: true,
+            apply: false,
             batch_size: DEFAULT_CLEANUP_BATCH_SIZE as u16,
             legacy_accounts_started_after: None,
-        };
-        assert!(build_options(&args).is_err());
+        }
     }
 
     #[test]
-    fn rejects_actor_with_all_accounts() {
-        let args = ClearCarriedThreadsArgs {
+    fn parses_and_validates_cli_options() {
+        // Unscoped dry-run succeeds.
+        assert!(build_options(&base_args()).is_ok());
+
+        // --apply requires --actor or --all-accounts, never both.
+        assert!(build_options(&ClearCarriedThreadsArgs {
+            apply: true,
+            ..base_args()
+        })
+        .is_err());
+        assert!(build_options(&ClearCarriedThreadsArgs {
             actor: Some(ACTOR.to_string()),
             all_accounts: true,
             apply: true,
-            batch_size: DEFAULT_CLEANUP_BATCH_SIZE as u16,
-            legacy_accounts_started_after: None,
-        };
-        assert!(build_options(&args).is_err());
-    }
+            ..base_args()
+        })
+        .is_err());
 
-    #[test]
-    fn accepts_valid_actor_and_rfc3339_floor() {
-        let args = ClearCarriedThreadsArgs {
+        // Valid single-actor --apply with RFC3339 floor.
+        let built = build_options(&ClearCarriedThreadsArgs {
             actor: Some(ACTOR.to_string()),
-            all_accounts: false,
             apply: true,
             batch_size: 100,
             legacy_accounts_started_after: Some("2026-12-10T00:00:00Z".to_string()),
-        };
-        let built = build_options(&args).expect("valid options");
-        assert!(built.apply);
-        assert!(!built.all_accounts);
+            ..base_args()
+        })
+        .expect("valid options");
+        assert!(built.apply && !built.all_accounts);
         assert_eq!(built.batch_size, 100);
         assert_eq!(built.actor, Some([0xaa; 32]));
         assert!(built.legacy_accounts_started_after.is_some());
-    }
 
-    #[test]
-    fn accepts_all_accounts_apply_and_unscoped_dry_run() {
-        let dry = ClearCarriedThreadsArgs {
-            actor: None,
-            all_accounts: false,
-            apply: false,
-            batch_size: DEFAULT_CLEANUP_BATCH_SIZE as u16,
-            legacy_accounts_started_after: None,
-        };
-        assert!(build_options(&dry).is_ok());
-
-        let apply_all = ClearCarriedThreadsArgs {
-            actor: None,
+        // Valid --all-accounts --apply.
+        let all = build_options(&ClearCarriedThreadsArgs {
             all_accounts: true,
             apply: true,
-            batch_size: DEFAULT_CLEANUP_BATCH_SIZE as u16,
-            legacy_accounts_started_after: None,
-        };
-        let built = build_options(&apply_all).expect("valid all-accounts apply");
-        assert!(built.apply);
-        assert!(built.all_accounts);
-        assert_eq!(built.actor, None);
-    }
+            ..base_args()
+        })
+        .expect("valid all-accounts apply");
+        assert!(all.apply && all.all_accounts && all.actor.is_none());
 
-    #[test]
-    fn rejects_malformed_rfc3339() {
-        let args = ClearCarriedThreadsArgs {
-            actor: None,
-            all_accounts: false,
-            apply: false,
-            batch_size: DEFAULT_CLEANUP_BATCH_SIZE as u16,
+        // Malformed RFC3339 is rejected.
+        assert!(build_options(&ClearCarriedThreadsArgs {
             legacy_accounts_started_after: Some("not-a-timestamp".to_string()),
-        };
-        assert!(build_options(&args).is_err());
+            ..base_args()
+        })
+        .is_err());
     }
 }

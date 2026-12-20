@@ -3238,24 +3238,34 @@ async fn activity_carry_unread_thread_window_expiry() {
 
     // Reply-after-expiry regression: reader's own reply does NOT revive the expired
     // carried mark and DOES advance through_timestamp / through_message_id.
+    let through_id = |root: &[u8]| {
+        let pool = f.pool.clone();
+        let community = f.community;
+        let actor = f.me.public_key().to_bytes();
+        let channel = f.channel;
+        let root = root.to_vec();
+        async move {
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT through_message_id FROM personal_read_frontiers
+                 WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+            )
+            .bind(community.as_uuid())
+            .bind(actor.as_slice())
+            .bind(channel)
+            .bind(&root)
+            .fetch_one(&pool)
+            .await
+            .expect("through_message_id")
+        }
+    };
+
     let my_engaged_reply = f.reply(&f.me, &engaged, "my reply after expiry", 120).await;
     assert!(
         !f.row(&engaged.id.to_hex()).await.unread,
         "own reply after carried expiry must not revive unread on engaged thread"
     );
-    let engaged_through_id: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT through_message_id FROM personal_read_frontiers
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(engaged.id.as_bytes().as_slice())
-    .fetch_one(&f.pool)
-    .await
-    .expect("engaged through_message_id");
     assert_eq!(
-        engaged_through_id.as_deref(),
+        through_id(engaged.id.as_bytes()).await.as_deref(),
         Some(my_engaged_reply.id.as_bytes().as_slice()),
         "expired carried_unread_at must not freeze read position on engaged thread"
     );
@@ -3267,47 +3277,17 @@ async fn activity_carry_unread_thread_window_expiry() {
         !f.row(&followed.id.to_hex()).await.unread,
         "own reply after carried expiry must not revive unread on followed thread"
     );
-    let followed_through_id: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT through_message_id FROM personal_read_frontiers
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(followed.id.as_bytes().as_slice())
-    .fetch_one(&f.pool)
-    .await
-    .expect("followed through_message_id");
     assert_eq!(
-        followed_through_id.as_deref(),
+        through_id(followed.id.as_bytes()).await.as_deref(),
         Some(my_followed_reply.id.as_bytes().as_slice()),
         "expired carried_unread_at must not freeze read position on followed thread"
     );
 
     // Channel carried marks never expire and still freeze position on own post.
-    let chan_before: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT through_message_id FROM personal_read_frontiers
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = ''::bytea",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .fetch_one(&f.pool)
-    .await
-    .expect("channel through before");
+    let chan_before = through_id(&[]).await;
     f.post(&f.me, "my channel post while carried", 130).await;
     assert!(f.conversation().await.unread);
-    let chan_after: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT through_message_id FROM personal_read_frontiers
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = ''::bytea",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .fetch_one(&f.pool)
-    .await
-    .expect("channel through after");
-    assert_eq!(chan_after, chan_before);
+    assert_eq!(through_id(&[]).await, chan_before);
 
     // mark_through clears carried_unread_at.
     assert_eq!(
@@ -3358,7 +3338,7 @@ async fn activity_carry_unread_thread_window_expiry() {
 /// Safe operator cleanup (`clear_carried_thread_unreads`) clears carried thread
 /// flags in bounded batches and never touches channel rows or manual
 /// `mark_unread` flags across separated, open-carry legacy, pre-0123, and
-/// closed accounts — with every row created via real read intents.
+/// closed accounts, with every row created through real read intents.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
@@ -3640,33 +3620,7 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
         IntentOutcome::Applied
     );
 
-    // 1. --apply refuses to run without --actor or --all-accounts, or with both.
-    assert!(f
-        .db
-        .clear_carried_thread_unreads(
-            Scope::Community(f.community),
-            &CarriedThreadCleanupOptions {
-                apply: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .is_err());
-    assert!(f
-        .db
-        .clear_carried_thread_unreads(
-            Scope::Community(f.community),
-            &CarriedThreadCleanupOptions {
-                actor: Some(f.me.public_key().to_bytes()),
-                all_accounts: true,
-                apply: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .is_err());
-
-    // 2. Dry run inspects all 4 accounts and mutates nothing.
+    // 1. Dry run inspects all 4 accounts and mutates nothing.
     let dry =
         f.db.clear_carried_thread_unreads(
             Scope::Community(f.community),
@@ -3691,7 +3645,7 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
     assert_eq!(c_info.legacy_proven_manual_rows, 2);
     assert_eq!(c_info.legacy_ambiguous_rows, 3);
 
-    // 3. Single-actor --apply clears ONLY Actor A's 3 carried_unread_at rows in
+    // 2. Single-actor --apply clears ONLY Actor A's 3 carried_unread_at rows in
     //    2 batches (batch_size = 2); leaves Actor A's channel, Actor A's manual
     //    marks, and all rows on Actors B, C, D untouched.
     let applied =
@@ -3745,7 +3699,7 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
         "cleared unengaged thread must be reported removed in since"
     );
 
-    // 4. Open-carry legacy cleanup with --all-accounts and a floor after the
+    // 3. Open-carry legacy cleanup with --all-accounts and a floor after the
     //    last pre-0123 relay stopped serving clears ONLY Actor B's 2 open-carry
     //    rows; preserves Actor D's pre-0123 manual mark and ALL of Actor C's rows.
     let floor = b_started - chrono::Duration::seconds(5);
@@ -3807,7 +3761,7 @@ async fn activity_clear_carried_thread_unreads_preserves_manual_marks() {
     expected_c.sort();
     assert_eq!(c_remaining, expected_c);
 
-    // 5. Idempotent rerun clears 0 rows, commits 0 batches, and does not bump seq.
+    // 4. Idempotent rerun clears 0 rows, commits 0 batches, and does not bump seq.
     let seq_before_rerun: i64 = sqlx::query_scalar(
         "SELECT seq FROM personal_read_accounts WHERE community_id = $1 AND actor = $2",
     )
