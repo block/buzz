@@ -3903,8 +3903,10 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
 /// Mutations: drop `counted` from the totals → RED (the hidden DM and the
 /// archived channel's channel, thread and mention unread are counted); drop
 /// the hide or archive stamps from `since` → RED (their row is missing); drop
-/// the `unhidden_at` stamp in `unhide_dm_for_recipients` or in `unhide_dm`, or
-/// its check in `since` → RED (the DM coming back is not reported).
+/// the `unhidden_at` stamp in `unhide_dm_for_recipients`, `unhide_dm` or
+/// `fork_dm`, or its check in `since` → RED (the DM coming back is not
+/// reported); stamp `unhide_dm` unconditionally → RED (re-opening a shown DM
+/// is reported).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
@@ -4075,4 +4077,68 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
         "the re-opened DM is reported"
     );
     assert_eq!(reopened.totals.expect("fresh totals").dm, 1);
+
+    // Re-opening a DM that is already shown changes nothing to report.
+    let age_visibility = || async {
+        f.age().await;
+        sqlx::query(
+            "UPDATE channel_members SET hidden_at = hidden_at - interval '1 hour', \
+                 unhidden_at = unhidden_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
+        .await
+        .expect("age visibility");
+    };
+    age_visibility().await;
+    let marker = f.list().await.marker.expect("marker");
+    f.db.unhide_dm(crate::Scope::Channel(f.community, dm), &me)
+        .await
+        .expect("re-open a shown dm");
+    let shown = f.read(&since(marker)).await;
+    assert!(
+        shown.rows.is_empty() && shown.totals.is_none(),
+        "re-opening a shown DM reports nothing"
+    );
+
+    // Landing in an existing hidden DM through "add people" brings it back.
+    let other = f.other.public_key().to_bytes();
+    let allow: crate::dm::AgentAddPolicy<'static> = &|_: &str, _: &[u8]| Ok(());
+    let (pair, created) =
+        crate::dm::create_dm(&f.pool, f.community, &[&me, &other], &other, false, allow)
+            .await
+            .expect("create dm");
+    assert!(created);
+    let pair = pair.id;
+    let ping = f.event(&f.other, 9, "ping", 30, vec![]);
+    f.store(&ping, pair, None).await;
+    f.db.hide_dm(crate::Scope::Channel(f.community, pair), &me)
+        .await
+        .expect("hide pair");
+    age_visibility().await;
+    let marker = f.list().await.marker.expect("marker");
+    assert!(
+        f.read(&since(marker)).await.totals.is_none(),
+        "quiet before the fork"
+    );
+    let (landed, created, _) =
+        f.db.fork_dm(
+            crate::Scope::Channel(f.community, pair),
+            &me,
+            &[],
+            false,
+            allow,
+        )
+        .await
+        .expect("fork into the existing dm");
+    assert_eq!((landed.id, created), (pair, false));
+    let forked = f.read(&since(marker)).await;
+    let ids: Vec<&str> = forked.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [pair.to_string().as_str()],
+        "the DM landed in is reported"
+    );
+    assert_eq!(forked.totals.expect("fresh totals").dm, 2);
 }
