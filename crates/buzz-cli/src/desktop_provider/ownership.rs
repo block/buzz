@@ -101,9 +101,16 @@ pub(super) fn proc_net_tcp_uid(table: &str, server: u16, client: u16) -> Option<
     let remote = format!("0100007F:{client:04X}");
     table.lines().skip(1).find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        (cols.get(1) == Some(&local.as_str()) && cols.get(2) == Some(&remote.as_str()))
-            .then(|| cols.get(7)?.parse().ok())
-            .flatten()
+        if cols.get(1) != Some(&local.as_str()) || cols.get(2) != Some(&remote.as_str()) {
+            return None;
+        }
+        // An unaccepted, SYN_RECV, or TIME_WAIT socket is listed with inode 0
+        // and UID 0. That is missing proof, not another user: the caller retries
+        // until the desktop accepts and the real owner appears.
+        if cols.get(9) == Some(&"0") {
+            return None;
+        }
+        cols.get(7)?.parse().ok()
     })
 }
 
