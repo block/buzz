@@ -1345,6 +1345,25 @@ async fn activity_a_broadcast_reply_read_in_its_thread_reads_the_conversation() 
     };
     assert_eq!(f.intent(unread_from).await, IntentOutcome::Applied);
     assert!(f.conversation().await.unread);
+    assert_eq!(
+        f.mark_through(Some(&root), &broadcast).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+
+    // A flag on the conversation still shows, and the next message is unread.
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: None,
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    assert_eq!(
+        f.mark_through(None, &broadcast).await,
+        IntentOutcome::Applied
+    );
+    f.post(&f.other, "next", 40).await;
+    assert!(f.conversation().await.unread);
 }
 
 /// My own reply in a thread moves my position there without bumping my
