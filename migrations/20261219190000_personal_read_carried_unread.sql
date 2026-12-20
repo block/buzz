@@ -7,8 +7,8 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
 -- When carry_unread flagged this scope unread. Distinct from marked_unread
--- (explicit Mark as unread): carried thread marks expire with the 30-day
--- activity window instead of pinning threads indefinitely, and operator
+-- (explicit Mark as unread): carried thread marks expire 30 days after
+-- carried_unread_at instead of pinning threads indefinitely, and operator
 -- cleanup can clear carried_unread_at without ever touching marked_unread.
 -- Cleared by mark_through and superseded by mark_unread.
 ALTER TABLE personal_read_frontiers

@@ -577,9 +577,11 @@ The client carries that unread state over once, with `carry_unread`:
    each, 100 to a request. That is only what the person sees as unread: the
    channels, and the threads the client lists. NIP-RS counts a context with no
    stored state as unread; never carry one that is unread only for that reason.
-   Manual unread overrides can be carried the same way (expiring after 30 days
-   on threads) or sent as `mark_unread` after all `carry_unread` intents so
-   they pin permanently. It retries a request until every outcome is known.
+   For threads marked unread by hand, a client must send `mark_unread` after
+   every `carry_unread` intent has settled (never ahead of or mixed with
+   unsettled `carry_unread` intents, because `mark_unread` closes carryover):
+   carried thread marks expire after 30 days, whereas `mark_unread` persists
+   until the thread is read. It retries a request until every outcome is known.
 2. Each stamps `carried_unread_at` on its scope's row (distinct from manual
    `marked_unread`). A carried channel stays unread until the person reads it
    with `mark_through`, on any device. On a thread, a carried mark lists the
