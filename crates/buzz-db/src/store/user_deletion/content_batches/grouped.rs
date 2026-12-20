@@ -306,8 +306,9 @@ async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
 }
 
 /// Clear the activity list's cached previews of the batch's erased and
-/// scrubbed messages: a channel row whose head, head edit or `other` is one,
-/// and a thread row whose newest reply or `other` is one. Runs while the events and their
+/// scrubbed messages: a channel row whose head or head edit is one, and a
+/// thread row whose newest reply is one. A row whose `other` is one forgets
+/// only that, and keeps its preview. Runs while the events and their
 /// thread metadata still exist, and finds each row by its primary key. The
 /// rows are left unverified, so the next read rebuilds them from what is
 /// left.
@@ -330,7 +331,24 @@ async fn forget_activity_previews(
                 AND e.channel_id IS NOT NULL
                 AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
         WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
-            AND gone.id IN (h.head_id, h.head_edit_id, h.other_id)",
+            AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE channel_heads h SET other_id = NULL, other_created_at = NULL,
+            other_received_at = NULL, seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
+            JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
+                AND e.created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
+        WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
+            AND h.other_id = gone.id",
     )
     .bind(community)
     .bind(number)
@@ -349,7 +367,24 @@ async fn forget_activity_previews(
                 AND w.action IN ('would_delete','would_scrub')
                 AND tm.root_event_id IS NOT NULL) gone
         WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
-            AND gone.event_id IN (h.activity_id, h.other_id)",
+            AND h.activity_id = gone.event_id",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE thread_heads h SET other_id = NULL, other_created_at = NULL,
+            other_received_at = NULL, seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
+            JOIN thread_metadata tm ON tm.community_id = $1
+                AND tm.event_id = decode(w.row_key->>'id','hex')
+                AND tm.event_created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND tm.root_event_id IS NOT NULL) gone
+        WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
+            AND h.other_id = gone.event_id",
     )
     .bind(community)
     .bind(number)

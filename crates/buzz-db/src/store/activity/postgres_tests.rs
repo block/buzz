@@ -3912,8 +3912,8 @@ async fn activity_only_unread_messages_count_behind_a_scheduled_one() {
 
 impl Fixture {
     /// More messages than one rebuild reads, stored behind the writer's back:
-    /// signed at `offset`, arriving now. Replies in `root`, or reactions.
-    async fn burst(&self, root: Option<&Event>, offset: u64) {
+    /// of `kind`, signed at `offset`, arriving now, in `root` when it is given.
+    async fn burst(&self, kind: i32, root: Option<&Event>, offset: u64) {
         sqlx::query(
             "INSERT INTO events (community_id, id, pubkey, created_at, received_at, kind, tags, \
                 content, sig, channel_id) \
@@ -3926,7 +3926,7 @@ impl Fixture {
         .bind(self.channel)
         .bind((self.base + offset) as i64)
         .bind(FILL_SCAN + 1)
-        .bind(if root.is_some() { 9 } else { 7 })
+        .bind(kind)
         .execute(&self.pool)
         .await
         .expect("a burst of messages");
@@ -4001,8 +4001,8 @@ async fn activity_a_burst_hides_nothing_behind_a_scheduled_message() {
     let f = fixture().await;
     f.list().await;
     let root = f.post(&f.me, "my question", 10).await;
-    f.burst(None, 15).await;
-    f.burst(Some(&root), 20).await;
+    f.burst(7, None, 15).await;
+    f.burst(9, Some(&root), 20).await;
     let read = f.reply(&f.other, &root, "read", 25).await;
     assert_eq!(
         f.mark_through(Some(&root), &read).await,
@@ -4014,7 +4014,7 @@ async fn activity_a_burst_hides_nothing_behind_a_scheduled_message() {
     f.release_post("later", 50).await;
     let reply = f.event(&f.me, 9, "later reply", 50, vec![]);
     f.release(&reply, Some((&root, false))).await;
-    f.burst(None, 30).await;
+    f.burst(7, None, 30).await;
     assert_eq!(
         f.seen(&f.channel.to_string()).await,
         ("later".into(), true, hex(&root))
@@ -4163,4 +4163,102 @@ async fn activity_a_read_repairs_what_a_scheduled_message_followed() {
     f.delete(&lost).await;
     f.delete(&lost_reply).await;
     expect(false, "nothing unread is left").await;
+}
+
+/// Deleting the newest message by someone else leaves the newest message on
+/// its row, even when more has happened since than a rebuild reads: reactions
+/// in the channel, and diffs in the thread.
+///
+/// Mutation: clear the whole row when only `other` is deleted → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_deleting_a_message_behind_the_newest_keeps_the_newest() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let aside = f.post(&f.other, "an aside", 20).await;
+    f.reply(&f.me, &root, "thanks", 30).await;
+    let newest = f.post(&f.me, "all done", 30).await;
+    f.burst(7, None, 40).await;
+    f.burst(40008, Some(&root), 50).await;
+    f.list().await;
+    f.delete(&answer).await;
+    f.delete(&aside).await;
+    let (channel, thread) = (f.channel.to_string(), root.id.to_hex());
+    assert_eq!(
+        f.seen(&channel).await,
+        ("all done".into(), false, hex(&newest))
+    );
+    assert_eq!(f.seen(&thread).await.0, "thanks");
+    assert_eq!(f.newest(None).await.1, None);
+    assert_eq!(f.newest(Some(&root)).await.1, None);
+}
+
+/// A relay from before `other` clears a deleted head and leaves `other` behind.
+/// The next read repairs the row for good: it drops an `other` that is deleted
+/// too, rather than trying again on every read, and finds the right one when
+/// it is live and has become the head.
+///
+/// Mutations: clear `other` only on a row with a head → RED (still wanting);
+/// keep a live one on a row without a head → RED (the head names itself).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_row_an_older_relay_cleared_is_repaired_once() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "a question", 10).await;
+    let first = f.reply(&f.other, &root, "first", 20).await;
+    let mine = f.post(&f.me, "mine", 30).await;
+    let my_reply = f.reply(&f.me, &root, "my reply", 30).await;
+    let gone = f.post(&f.other, "gone", 40).await;
+    let gone_reply = f.reply(&f.other, &root, "gone reply", 40).await;
+    let clear_heads = async || {
+        for sql in [
+            "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL, \
+                head_received_at = NULL, head_pubkey = NULL, head_text = NULL, seen_at = NULL \
+             WHERE community_id = $1",
+            "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL, \
+                activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
+                seen_at = NULL \
+             WHERE community_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(f.community.as_uuid())
+                .execute(&f.pool)
+                .await
+                .expect("clear the head as an older relay does");
+        }
+    };
+    let me = f.me.public_key().to_bytes();
+    let wanting = async || {
+        let mut conn = f.pool.acquire().await.expect("connection");
+        let channels = fill::wanting_channels(&mut conn, f.community, &me, None).await;
+        let threads = fill::wanting_threads(&mut conn, f.community, &me, None).await;
+        (
+            channels.expect("channels").len(),
+            threads.expect("threads").len(),
+        )
+    };
+
+    // `other` is live, and is the newest message left.
+    f.delete(&gone).await;
+    f.delete(&gone_reply).await;
+    clear_heads().await;
+    assert_eq!(f.newest(None).await, (None, hex(&mine)));
+    f.list().await;
+    assert_eq!(f.newest(None).await, (hex(&mine), hex(&root)));
+    assert_eq!(f.newest(Some(&root)).await, (hex(&my_reply), hex(&first)));
+
+    // Every message is deleted, `other` included.
+    for event in [&root, &first, &mine, &my_reply] {
+        f.delete(event).await;
+    }
+    clear_heads().await;
+    assert_eq!(f.newest(None).await, (None, hex(&root)));
+    assert_eq!(wanting().await, (1, 1));
+    f.list().await;
+    assert_eq!(f.newest(None).await, (None, None));
+    assert_eq!(f.newest(Some(&root)).await, (None, None));
+    assert_eq!(wanting().await, (0, 0));
 }

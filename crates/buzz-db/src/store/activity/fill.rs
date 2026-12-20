@@ -302,7 +302,7 @@ impl Db {
             // message stored since then, or another reader, already replaced
             // it. An edit can only be newer, so a deleted one clears the head
             // and the fill installs it again with its latest live edit, or
-            // with none. `other` depends on the head, so the two go together.
+            // with none. `other` depends on the head, so it goes too.
             sqlx::query(
                 "UPDATE channel_heads h SET head_id = NULL, head_created_at = NULL, \
                     head_received_at = NULL, head_pubkey = NULL, head_text = NULL, \
@@ -315,10 +315,22 @@ impl Db {
                             AND e.id = h.head_id AND e.deleted_at IS NULL) \
                     OR (h.head_edit_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.head_edit_at \
-                            AND e.id = h.head_edit_id AND e.deleted_at IS NULL)) \
-                    OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e \
+                            AND e.id = h.head_edit_id AND e.deleted_at IS NULL)))",
+            )
+            .bind(community.as_uuid())
+            .bind(batch)
+            .execute(tx.conn())
+            .await?;
+            // A deleted `other` leaves the head, which can be older than the
+            // fill reads. One without a head means nothing: a relay from
+            // before the column cleared the head alone.
+            sqlx::query(
+                "UPDATE channel_heads h SET other_id = NULL, other_created_at = NULL, \
+                    other_received_at = NULL, updated_at = clock_timestamp() \
+                 WHERE h.community_id = $1 AND h.channel_id = ANY($2) AND h.other_id IS NOT NULL \
+                    AND (h.head_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.other_created_at \
-                            AND e.id = h.other_id AND e.deleted_at IS NULL)))",
+                            AND e.id = h.other_id AND e.deleted_at IS NULL))",
             )
             .bind(community.as_uuid())
             .bind(batch)
@@ -353,12 +365,21 @@ impl Db {
                     other_id = NULL, other_created_at = NULL, other_received_at = NULL, \
                     updated_at = clock_timestamp() \
                  WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.activity_id IS NOT NULL \
-                    AND (NOT EXISTS (SELECT 1 FROM events e \
+                    AND NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at \
-                            AND e.id = h.activity_id AND e.deleted_at IS NULL) \
-                    OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e \
+                            AND e.id = h.activity_id AND e.deleted_at IS NULL)",
+            )
+            .bind(community.as_uuid())
+            .bind(&roots)
+            .execute(tx.conn())
+            .await?;
+            sqlx::query(
+                "UPDATE thread_heads h SET other_id = NULL, other_created_at = NULL, \
+                    other_received_at = NULL, updated_at = clock_timestamp() \
+                 WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.other_id IS NOT NULL \
+                    AND (h.activity_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.other_created_at \
-                            AND e.id = h.other_id AND e.deleted_at IS NULL)))",
+                            AND e.id = h.other_id AND e.deleted_at IS NULL))",
             )
             .bind(community.as_uuid())
             .bind(&roots)

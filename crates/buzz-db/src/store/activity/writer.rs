@@ -1113,8 +1113,8 @@ fn seen_sql(seen_new: &str, seen_first: &str) -> (String, String) {
 /// the head's columns. [`Newest`] is the same rule.
 ///
 /// A relay from before the columns replaces a head and leaves them alone, so
-/// they can lag. They never run ahead: a read checks the author of the message
-/// they name, and [`super::fill`] finds one that lags.
+/// they can lag, or name a message by the new head's own author. A read
+/// ignores the second, and [`super::fill`] finds one that lags.
 fn other_sql(newer: &str, at: &str, id: &str, pubkey: &str) -> String {
     format!(
         "(CASE WHEN {newer} AND h.{pubkey} <> EXCLUDED.{pubkey} \
