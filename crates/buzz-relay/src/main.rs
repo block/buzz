@@ -1513,8 +1513,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // Durable member-access backstop: unlike lossy Redis disconnect fan-out,
     // this fixed cadence rechecks only admitted local sockets against the
-    // authoritative writer. Its bounded scan and DB-error grace establish the
-    // live authorization staleness budget independently of archive maintenance.
+    // authoritative writer. A failed lookup keeps the last verdict in force
+    // until the next successful snapshot; archive maintenance runs separately.
     {
         let access_state = Arc::clone(&state);
         let cancel = access_state.community_revalidator_cancel.clone();

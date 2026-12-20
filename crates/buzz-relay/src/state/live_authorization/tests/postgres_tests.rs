@@ -1,9 +1,14 @@
 use super::*;
+use crate::settings::{
+    flags::{FixedValues, Value},
+    provider::FeatureFlags,
+};
 use buzz_db::Db;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 /// A token owner's membership is independent of the NIP-OA feature flag.
-/// Drive the production final admission check and scan with the same facts.
-#[tokio::test]
+/// Drive the production final admission check and live mode switch with the same facts.
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres"]
 async fn token_owner_admission_survives_scan_with_nip_oa_disabled_until_owner_removal() {
     let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
@@ -15,6 +20,8 @@ async fn token_owner_admission_survives_scan_with_nip_oa_disabled_until_owner_re
     config.require_relay_membership = true;
     config.allow_nip_oa_auth = false;
     state.config = Arc::new(config);
+    let flags = Arc::new(FixedValues::default());
+    state.feature_flags = Arc::new(FeatureFlags::from_evaluator("test", flags.clone()));
     let tenant = state
         .db
         .ensure_configured_community(
@@ -142,8 +149,97 @@ async fn token_owner_admission_survives_scan_with_nip_oa_disabled_until_owner_re
             checked_at
         );
     }
+    flags.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(0)));
+    assert_eq!(
+        state.revalidate_live_authorizations().await,
+        0,
+        "off must not enforce a pending revocation"
+    );
+    assert!(sessions
+        .iter()
+        .all(|session| !session.cancel.is_cancelled()));
+
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    flags.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(1)));
+    assert_eq!(state.revalidate_live_authorizations().await, 0);
+    assert!(sessions
+        .iter()
+        .all(|session| !session.cancel.is_cancelled()));
+    assert!(
+        recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .any(|(key, _, _, value)| {
+                key.key().name() == "buzz_live_authorization_would_close_sessions_total"
+                    && matches!(value, DebugValue::Counter(2))
+            }),
+        "log-only reports both pending closes"
+    );
+
+    flags.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(2)));
     assert_eq!(state.revalidate_live_authorizations().await, 2);
     assert!(sessions.iter().all(|session| session.cancel.is_cancelled()));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn lifecycle_retains_the_cross_pod_roster_backstop_when_live_checks_do_not_enforce() {
+    use crate::nip_fi_session::NipFiWsRoute::{Audio, Root};
+
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    let mut state =
+        (*crate::state::tests::test_state_with_database_pool(pool.clone()).await).clone();
+    let flags = Arc::new(FixedValues::default());
+    state.feature_flags = Arc::new(FeatureFlags::from_evaluator("test", flags.clone()));
+    for mode in [2, 0, 1] {
+        flags.set(LIVE_AUTHORIZATION_MODE.key, Some(Value::Int(mode)));
+        let tenant = state
+            .db
+            .ensure_configured_community(
+                buzz_db::Scope::Fleet,
+                &format!("lifecycle-roster-{}.example", Uuid::new_v4()),
+            )
+            .await
+            .unwrap()
+            .id;
+        let sessions = [Root, Audio].map(|route| {
+            register_live_connection(
+                &state.community_connections,
+                &state.conn_manager,
+                tenant,
+                [0x57; 32],
+                None,
+                false,
+                route,
+                false,
+            )
+        });
+        // Emulate a writer commit on another pod: do not run the local
+        // operator disconnect or publish any invalidation to this registry.
+        sqlx::query("UPDATE communities SET require_relay_membership = true WHERE id = $1")
+            .bind(tenant.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let closed = state.revalidate_live_communities().await;
+        assert_eq!(
+            closed > 0,
+            mode != 2,
+            "lifecycle closed requests in mode {mode}"
+        );
+        for session in sessions {
+            assert_eq!(
+                session.cancel.is_cancelled(),
+                mode != 2,
+                "socket in mode {mode}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -213,7 +213,7 @@ impl AppState {
     }
 }
 
-fn live_authorization_mode(
+pub(super) fn live_authorization_mode(
     flags: &crate::settings::provider::FeatureFlags,
 ) -> LiveAuthorizationMode {
     flags

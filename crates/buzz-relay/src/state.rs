@@ -3237,12 +3237,15 @@ impl AppState {
     }
 
     /// Revalidate lifecycle and effective FI policy for every locally bound community.
-    /// Per-socket membership, bans and owner changes share the bounded authorization worker.
+    /// Keep the existing members-only roster sweep unless the bounded authorization
+    /// worker is enforcing it alongside ban and owner checks.
     ///
     /// Reads the writer by immutable ID, independent of host-cache/pubsub delivery.
     /// Failed reads retain sockets until a later sweep; late registrations are
     /// included next time. This closes sockets, not already-running work.
     pub async fn revalidate_live_communities(&self) -> usize {
+        let sweep_member_roster = live_authorization::live_authorization_mode(&self.feature_flags)
+            != crate::settings::LiveAuthorizationMode::Enforce;
         let (closed, failures) = revalidate_registered_communities(
             &self.community_connections,
             |community_id| async move {
@@ -3288,6 +3291,19 @@ impl AppState {
                         }
                         // Counts cancellation requests, not transport retirement or fleet completion.
                         metrics::counter!("buzz_community_auth_policy_disconnects_total").increment(closed as u64);
+                    }
+                    if sweep_member_roster && policy.members_only(self.config.require_relay_membership) {
+                        // Bounded like the policy read, so one slow roster
+                        // read cannot stall the sequential sweep.
+                        match tokio::time::timeout(
+                            crate::nip_fi_policy::POLICY_READ_BUDGET,
+                            self.disconnect_non_members(community_id),
+                        )
+                        .await
+                        {
+                            Ok(dropped) => closed += dropped?,
+                            Err(_) => tracing::warn!(%community_id, "members-only roster read timed out; retaining sockets until next tick"),
+                        }
                     }
                     return Ok(closed);
                 }

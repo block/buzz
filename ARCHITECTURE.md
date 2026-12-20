@@ -295,8 +295,11 @@ at the start of each scan. `off` skips scans, `log_only` reports would-be
 periodic denials without closing sockets, and `enforce` (default) closes on
 confirmed denial. Set `BUZZ_LIVE_AUTHORIZATION_MODE` for the environment
 fallback; LaunchDarkly serves integer values `0`, `1`, and `2`, respectively.
-The setting does not affect immediate ban/removal disconnects or the separate
-community lifecycle sweep. No database migration is needed.
+In `off` and `log_only`, the community lifecycle sweep still enforces the
+existing members-only roster check across pods. In `enforce`, the authorization
+worker performs that check instead, avoiding a duplicate roster read.
+Immediate ban/removal disconnects, archive checks, and NIP-FI lifecycle policy
+checks are unchanged. No database migration is needed.
 
 ### Step 5: Cleanup
 
