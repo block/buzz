@@ -527,11 +527,43 @@ impl GitStore {
                 );
             }
         }
-        let result = self
+        let mut result = self
             .bucket
-            .put_object_with_content_type_and_headers(key, body, "application/json", Some(headers))
+            .put_object_with_content_type_and_headers(
+                key,
+                body,
+                "application/json",
+                Some(headers.clone()),
+            )
             .await;
+        // MinIO closes the TCP connection after a 412 and does not send
+        // Connection: close. The next create-only pointer PUT can then reuse
+        // that dead idle connection and fail before any response. rust-s3 0.38
+        // does not retry writes, so retry this create-only PUT once. If the
+        // first attempt actually landed, If-None-Match: * turns the retry into
+        // a 412, which classify_cas already treats as LostRace.
+        if matches!(precond, Precond::IfNoneMatchStar)
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(Self::is_pre_response_failure)
+        {
+            result = self
+                .bucket
+                .put_object_with_content_type_and_headers(
+                    key,
+                    body,
+                    "application/json",
+                    Some(headers),
+                )
+                .await;
+        }
         Self::classify_cas(result)
+    }
+
+    /// True when the PUT never got a classified S3 response.
+    fn is_pre_response_failure(err: &S3Error) -> bool {
+        matches!(err, S3Error::Reqwest(_) | S3Error::Http(_) | S3Error::Io(_))
     }
 
     /// Whether an S3 HTTP error represents a lost conditional write race.
@@ -1027,6 +1059,21 @@ mod tests {
     fn classify_cas_412_is_lost_race() {
         let r = Err(S3Error::HttpFailWithBody(412, "PreconditionFailed".into()));
         assert_eq!(GitStore::classify_cas(r).unwrap(), CasOutcome::LostRace);
+    }
+
+    #[test]
+    fn pre_response_failures_are_retryable_http_failures_are_not() {
+        assert!(GitStore::is_pre_response_failure(&S3Error::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
+        assert!(!GitStore::is_pre_response_failure(&S3Error::HttpFailWithBody(
+            412,
+            "PreconditionFailed".into()
+        )));
+        assert!(!GitStore::is_pre_response_failure(&S3Error::HttpFailWithBody(
+            500,
+            "internal".into()
+        )));
     }
 
     #[test]
