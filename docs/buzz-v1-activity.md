@@ -636,6 +636,10 @@ upgraded yet, after another device has upgraded, does not carry over once
 the person has marked or flagged unread on the upgraded device: the
 carryover is closed by the time the older device upgrades and sends it.
 
+Posting reads more than it did. When you post, your read position moves to
+your message ([Writes](#writes)), so earlier messages still unread in that
+channel timeline or thread are read. NIP-RS left them unread.
+
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
 sending the `carry_unread` intents is client code: in buzz-app for the desktop
 and web app, and in buzz-mobile for the mobile app. Both hold and decrypt
