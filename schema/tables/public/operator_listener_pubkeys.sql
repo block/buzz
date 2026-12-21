@@ -6,6 +6,7 @@ CREATE TABLE operator_listener_pubkeys (
     listener_pubkey BYTEA NOT NULL CHECK (length(listener_pubkey) = 32),
     target_pubkey   BYTEA NOT NULL CHECK (length(target_pubkey) = 32),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    registration_generation UUID NOT NULL DEFAULT gen_random_uuid(),
     PRIMARY KEY (listener_pubkey, target_pubkey)
 );
 CREATE INDEX operator_listener_pubkeys_target

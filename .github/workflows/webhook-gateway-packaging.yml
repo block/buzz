@@ -1,4 +1,4 @@
-name: Webhook gateway image
+name: Webhook gateway image and chart
 
 on:
   pull_request:
@@ -8,6 +8,10 @@ on:
       - ".github/workflows/webhook-gateway-packaging.yml"
       - "scripts/smoke-webhook-gateway-image.sh"
       - "crates/buzz-webhook-gateway/**"
+      - "crates/buzz-core/**"
+      - "crates/buzz-ws-client/**"
+      - "crates/buzz-sdk/**"
+      - "deploy/charts/buzz-webhook-gateway/**"
       - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -20,6 +24,10 @@ on:
       - ".github/workflows/webhook-gateway-packaging.yml"
       - "scripts/smoke-webhook-gateway-image.sh"
       - "crates/buzz-webhook-gateway/**"
+      - "crates/buzz-core/**"
+      - "crates/buzz-ws-client/**"
+      - "crates/buzz-sdk/**"
+      - "deploy/charts/buzz-webhook-gateway/**"
       - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -33,6 +41,7 @@ permissions:
   contents: read
 
 env:
+  CHART: deploy/charts/buzz-webhook-gateway
   IMAGE: ghcr.io/block/buzz-webhook-gateway
 
 jobs:
@@ -48,6 +57,16 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with: { persist-credentials: false }
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+        with: { version: v3.16.4 }
+      - name: Check the packaged chart selects the tested image
+        run: |
+          helm package "$CHART" --app-version "sha-$GITHUB_SHA" -d "$RUNNER_TEMP"
+          helm template webhook "$RUNNER_TEMP"/buzz-webhook-gateway-*.tgz > "$RUNNER_TEMP/chart.yaml"
+          for kind in Deployment Job; do
+            image=$(KIND="$kind" yq 'select(.kind == strenv(KIND)) | .spec.template.spec.containers[0].image' "$RUNNER_TEMP/chart.yaml")
+            test "$image" = "$IMAGE:sha-$GITHUB_SHA"
+          done
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
       - uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
@@ -113,3 +132,15 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+        with: { version: v3.16.4 }
+      - name: Publish the matching OCI chart
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(helm show chart "$CHART" | awk '$1 == "version:" {print $2}')
+          version="$version-sha.g$GITHUB_SHA"
+          helm package "$CHART" --version "$version" --app-version "sha-$GITHUB_SHA" -d "$RUNNER_TEMP"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push "$RUNNER_TEMP/buzz-webhook-gateway-$version.tgz" oci://ghcr.io/block/buzz/charts
+          echo "Chart: \`oci://ghcr.io/block/buzz/charts/buzz-webhook-gateway\` version \`$version\`" >> "$GITHUB_STEP_SUMMARY"

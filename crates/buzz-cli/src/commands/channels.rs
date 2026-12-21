@@ -22,40 +22,42 @@ use crate::validate::{
 /// Stable, scriptable projection of a kind:39000 channel-metadata event: the
 /// JSON object `channels list`, `get` and `search` print for each channel.
 #[derive(Debug, Default, serde::Serialize)]
-struct ChannelSummary {
-    channel_id: String,
-    name: Option<String>,
-    /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`).
-    channel_type: Option<String>,
+pub(crate) struct ChannelSummary {
+    pub(crate) channel_id: String,
+    pub(crate) name: Option<String>,
+    /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`,
+    /// `group`).
+    pub(crate) channel_type: Option<String>,
     /// `open` or `private`, from the single-element `["public"]` or
     /// `["private"]` tag; the same values `--visibility` takes.
     visibility: Option<String>,
     /// Values of the `t` tags after the first, in event order.
-    labels: Vec<String>,
+    pub(crate) labels: Vec<String>,
     /// Whether the relay marked the channel `["archived", "true"]`.
-    archived: bool,
+    pub(crate) archived: bool,
     /// Whether only owners and admins may add people, from the bare
     /// `["admin_adds"]` flag.
     admin_adds: bool,
     /// The NIP-29 `about` tag.
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     topic: Option<String>,
     purpose: Option<String>,
     /// Seconds without a message before the channel archives, from `["ttl", ...]`.
     ttl_seconds: Option<i64>,
     /// When the channel was created, from the `created_at` tag (NIP-CL).
-    created_at: Option<u64>,
+    pub(crate) created_at: Option<u64>,
     /// When the channel metadata last changed: the event's own `created_at`.
-    updated_at: Option<u64>,
+    pub(crate) updated_at: Option<u64>,
 }
 
 impl ChannelSummary {
-    fn from_event(event: &serde_json::Value) -> Self {
+    pub(crate) fn from_event(event: &serde_json::Value) -> Self {
         let mut summary = Self {
             updated_at: event.get("created_at").and_then(|v| v.as_u64()),
             ..Self::default()
         };
         let mut seen_type = false;
+        let mut seen_creator = false;
         let tags = event.get("tags").and_then(|t| t.as_array());
         for tag in tags.into_iter().flatten().filter_map(|t| t.as_array()) {
             let key = tag.first().and_then(|v| v.as_str()).unwrap_or("");
@@ -64,12 +66,15 @@ impl ChannelSummary {
                 "d" => summary.channel_id = val.unwrap_or_default().to_string(),
                 "name" => summary.name = val.map(str::to_string),
                 // The first `t` is the channel type, as in buzz-core's
-                // `channel_type_from_group_state_tags`; later `t` tags are labels.
+                // `channel_type_from_group_state_tags`; the `t` tags after it
+                // and before `P` are labels (NIP-CL identity tags). A `t` after
+                // `P`, such as a mentionable group's discovery tag, is not.
                 "t" if !seen_type => {
                     seen_type = true;
                     summary.channel_type = val.map(str::to_string);
                 }
-                "t" => summary.labels.extend(val.map(str::to_string)),
+                "t" if !seen_creator => summary.labels.extend(val.map(str::to_string)),
+                "P" => seen_creator = true,
                 // NIP-29 marks private channels; Buzz adds `public` for open ones.
                 // The presence of either tag is the source of truth; tag value is unused.
                 "private" => summary.visibility = Some("private".to_string()),
@@ -706,14 +711,26 @@ const ADMIN_ADDS_EXTENSION: &str = "buzz-admin-adds";
 
 /// Whether the relay's NIP-11 document lists `extension` in
 /// `supported_extensions`.
-async fn relay_supports(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
+pub(crate) async fn relay_supports(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
+    Ok(relay_extensions(client)
+        .await?
+        .iter()
+        .any(|e| e == extension))
+}
+
+/// The relay's NIP-11 `supported_extensions`, read once for callers that
+/// check several.
+pub(crate) async fn relay_extensions(client: &BuzzClient) -> Result<Vec<String>, CliError> {
     let raw = client.get_public("/info").await?;
     let info: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
     Ok(info
         .get("supported_extensions")
         .and_then(|v| v.as_array())
-        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(extension))))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .collect())
 }
 
 /// Refuse to unlist a channel on a relay that does not advertise
@@ -1897,10 +1914,33 @@ pub async fn cmd_add_channel_member(
     pubkeys_file: Option<&str>,
     role: Option<&str>,
 ) -> Result<(), CliError> {
-    // A lone `--pubkey` keeps the single-add output and errors unchanged.
+    let (pubkeys, single_add) = read_member_pubkeys(pubkeys, pubkeys_file)?;
+    add_channel_members(client, channel_id, &pubkeys, single_add, role).await
+}
+
+/// The people a `--pubkey`/`--pubkeys-file` add names, checked and without
+/// repeats, and whether it is a single add: a lone `--pubkey`, which keeps
+/// the single-add output and errors unchanged.
+pub(crate) fn read_member_pubkeys(
+    pubkeys: &[String],
+    pubkeys_file: Option<&str>,
+) -> Result<(Vec<String>, bool), CliError> {
     let single_add = pubkeys.len() == 1 && pubkeys_file.is_none();
     let file_text = pubkeys_file.map(read_file_or_stdin).transpose()?;
-    let pubkeys = collect_member_pubkeys(pubkeys, file_text.as_deref())?;
+    Ok((
+        collect_member_pubkeys(pubkeys, file_text.as_deref())?,
+        single_add,
+    ))
+}
+
+/// Add `pubkeys`, from [`read_member_pubkeys`], to a channel.
+pub(crate) async fn add_channel_members(
+    client: &BuzzClient,
+    channel_id: &str,
+    pubkeys: &[String],
+    single_add: bool,
+    role: Option<&str>,
+) -> Result<(), CliError> {
     let channel_uuid = parse_uuid(channel_id)?;
 
     let typed_role = match role {
@@ -1910,13 +1950,14 @@ pub async fn cmd_add_channel_member(
         Some("member") => Some(buzz_sdk::MemberRole::Member),
         Some("guest") => Some(buzz_sdk::MemberRole::Guest),
         Some("bot") => Some(buzz_sdk::MemberRole::Bot),
+        Some("writer") => Some(buzz_sdk::MemberRole::Writer),
         Some(other) => {
             return Err(CliError::Usage(format!(
-                "--role must be owner/admin/member/guest/bot (got: {other})"
+                "--role must be owner/admin/member/guest/bot/writer (got: {other})"
             )))
         }
     };
-    if let (true, [pubkey]) = (single_add, pubkeys.as_slice()) {
+    if let (true, [pubkey]) = (single_add, pubkeys) {
         let resp = send_add_members(
             client,
             channel_uuid,
@@ -2466,6 +2507,22 @@ mod tests {
         let s = ChannelSummary::from_event(&ev);
         assert_eq!(s.channel_type.as_deref(), Some("forum"));
         assert_eq!(s.labels, vec!["workspace".to_string()]);
+    }
+
+    /// A mentionable group's discovery tag follows `P`, so it is no label.
+    #[test]
+    fn from_event_reads_no_label_after_the_creator() {
+        let ev = event(json!([
+            ["d", "11111111-1111-1111-1111-111111111111"],
+            ["name", "design"],
+            ["t", "group"],
+            ["t", "team"],
+            ["P", "ab".repeat(32)],
+            ["t", "mentionable"],
+        ]));
+        let s = ChannelSummary::from_event(&ev);
+        assert_eq!(s.channel_type.as_deref(), Some("group"));
+        assert_eq!(s.labels, vec!["team".to_string()]);
     }
 
     /// The channel identity tags the relay signs for a real Solo chat.

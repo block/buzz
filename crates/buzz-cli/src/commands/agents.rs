@@ -1,91 +1,28 @@
-use buzz_core::kind::KIND_IA_ARCHIVED_LIST;
+use buzz_core::kind::{KIND_IA_ARCHIVED_LIST, KIND_MANAGED_AGENT};
 use buzz_sdk::builders::{build_archive_identity_request, build_unarchive_identity_request};
-use nostr::PublicKey;
+use nostr::nips::nip01::Coordinate;
+use nostr::{EventBuilder, Kind, PublicKey, Tag, Timestamp};
 use serde_json::json;
 
-use crate::agent_management::{build_create, build_update, CreateAgentDraft, UpdateAgentDraft};
 use crate::client::BuzzClient;
 use crate::error::CliError;
-use crate::validate::{read_or_stdin, validate_hex64};
-use crate::{AgentsCmd, RespondToArg};
+use crate::validate::validate_hex64;
+use crate::AgentsCmd;
+
+/// The error for the retired `draft-create` / `draft-update` commands, which
+/// run before credential resolution so they need no relay or identity.
+pub(crate) fn retired_draft() -> CliError {
+    CliError::Usage(
+        "Buzz Desktop no longer accepts agent drafts from the CLI, so nothing was sent. \
+         Use your agent_create tool to propose a new agent, or agent_update to propose \
+         changes to an existing one; the owner reviews and saves it in Buzz Desktop."
+            .into(),
+    )
+}
 
 pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), CliError> {
     match command {
-        AgentsCmd::DraftCreate {
-            channel,
-            display_name,
-            system_prompt,
-        } => {
-            let owner = require_owner(client)?;
-            let built = build_create(
-                client.credentials(),
-                &owner,
-                CreateAgentDraft {
-                    channel_id: channel,
-                    display_name,
-                    system_prompt: read_or_stdin(&system_prompt)?,
-                },
-            )
-            .await?;
-            let response = client.publish_ephemeral_event(built.event).await?;
-            let mut output: serde_json::Value = serde_json::from_str(&response)
-                .map_err(|e| CliError::Other(format!("invalid relay response: {e}")))?;
-            if let Some(obj) = output.as_object_mut() {
-                obj.insert("request_id".into(), built.request_id.into());
-                obj.insert("action".into(), built.action.into());
-                obj.insert("saved".into(), false.into());
-                obj.insert(
-                    "message".into(),
-                    "Draft sent to Buzz Desktop for owner review. Nothing changes until the owner saves it."
-                        .into(),
-                );
-            }
-            println!("{output}");
-            Ok(())
-        }
-
-        AgentsCmd::DraftUpdate {
-            channel,
-            agent_name,
-            display_name,
-            system_prompt,
-            runtime,
-            provider,
-            model,
-            respond_to,
-        } => {
-            let owner = require_owner(client)?;
-            let built = build_update(
-                client.credentials(),
-                &owner,
-                UpdateAgentDraft {
-                    channel_id: channel,
-                    agent_name,
-                    display_name,
-                    system_prompt: system_prompt.map(|v| read_or_stdin(&v)).transpose()?,
-                    runtime,
-                    provider,
-                    model,
-                    respond_to: respond_to.map(RespondToArg::to_wire),
-                },
-            )
-            .await?;
-            let response = client.publish_ephemeral_event(built.event).await?;
-            let mut output: serde_json::Value = serde_json::from_str(&response)
-                .map_err(|e| CliError::Other(format!("invalid relay response: {e}")))?;
-            if let Some(obj) = output.as_object_mut() {
-                obj.insert("request_id".into(), built.request_id.into());
-                obj.insert("action".into(), built.action.into());
-                obj.insert("saved".into(), false.into());
-                obj.insert(
-                    "message".into(),
-                    "Draft sent to Buzz Desktop for owner review. Nothing changes until the owner saves it."
-                        .into(),
-                );
-            }
-            println!("{output}");
-            Ok(())
-        }
+        AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. } => Err(retired_draft()),
 
         AgentsCmd::Archive {
             target_pubkey,
@@ -166,16 +103,131 @@ pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), Cli
         }
 
         AgentsCmd::Archived => cmd_archived(client).await,
+
+        AgentsCmd::DeleteRecord { agent_pubkey } => {
+            validate_hex64(&agent_pubkey)?;
+            let output = cmd_delete_record(client, &agent_pubkey).await?;
+            println!("{output}");
+            Ok(())
+        }
     }
 }
 
-/// Require `BUZZ_AUTH_TAG` and parse the owner pubkey from it. Used only by
-/// the `draft-create` and `draft-update` paths.
-fn require_owner(client: &BuzzClient) -> Result<PublicKey, CliError> {
-    let hex = client
-        .auth_tag_owner_hex()
-        .ok_or_else(|| CliError::Auth("agent draft requests require BUZZ_AUTH_TAG".into()))?;
-    PublicKey::parse(&hex).map_err(|e| CliError::Auth(format!("invalid owner attestation: {e}")))
+/// The owner's kind:30177 record coordinate for `agent`: `30177:<owner>:<agent>`.
+fn agent_record_coordinate(owner: &PublicKey, agent_hex: &str) -> Coordinate {
+    Coordinate::new(Kind::Custom(KIND_MANAGED_AGENT as u16), *owner).identifier(agent_hex)
+}
+
+/// NIP-09 deletion of one addressable coordinate: kind 5, one `a` tag, empty
+/// content. The relay deletes only versions created at or before the
+/// deletion, so `created_at` must not be earlier than the record's.
+fn build_delete_record_event(
+    coord: &Coordinate,
+    created_at: Timestamp,
+) -> Result<EventBuilder, CliError> {
+    let a_tag = Tag::parse(["a", &coord.to_string()])
+        .map_err(|e| CliError::Other(format!("failed to build tag: {e}")))?;
+    Ok(EventBuilder::new(Kind::EventDeletion, "")
+        .tags(vec![a_tag])
+        .custom_created_at(created_at))
+}
+
+/// The deletion's `created_at`: now, or the record's own `created_at` when that
+/// is later (a record from a fast clock), so the deletion covers it.
+fn deletion_created_at(now: Timestamp, record_created_at: Timestamp) -> Timestamp {
+    now.max(record_created_at)
+}
+
+/// Primary-routed read of the caller's live record for `agent_hex`. Strong
+/// consistency keeps a lagging replica from hiding a just-written record
+/// before the deletion, or a still-live one after it.
+fn agent_record_filter(owner: &PublicKey, agent_hex: &str) -> serde_json::Value {
+    json!({
+        "kinds": [KIND_MANAGED_AGENT],
+        "authors": [owner.to_hex()],
+        "#d": [agent_hex],
+        "limit": 1,
+        "consistency": "strong",
+    })
+}
+
+async fn query_agent_record(
+    client: &BuzzClient,
+    owner: &PublicKey,
+    agent_hex: &str,
+) -> Result<Option<nostr::Event>, CliError> {
+    let raw = client.query(&agent_record_filter(owner, agent_hex)).await?;
+    let events: Vec<nostr::Event> = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("failed to parse relay response: {e}")))?;
+    Ok(events.into_iter().max_by_key(|e| e.created_at))
+}
+
+/// Delete the caller's kind:30177 record for `agent_hex`. Reads first so a
+/// missing record is a clear not-found instead of a kind:5 for nothing, and
+/// reads again afterwards: the relay can accept a deletion that removed
+/// nothing, so success is returned only once the record is gone.
+async fn cmd_delete_record(
+    client: &BuzzClient,
+    agent_hex: &str,
+) -> Result<serde_json::Value, CliError> {
+    // Records are keyed by the lowercase hex pubkey.
+    let agent_hex = &agent_hex.to_ascii_lowercase();
+    let me = client.public_key();
+    let Some(record) = query_agent_record(client, &me, agent_hex).await? else {
+        return Err(CliError::NotFound(format!(
+            "no agent record for {agent_hex} found for you ({}); nothing to delete",
+            me.to_hex()
+        )));
+    };
+
+    let coord = agent_record_coordinate(&me, agent_hex);
+    let created_at = deletion_created_at(Timestamp::now(), record.created_at);
+    let event = client
+        .sign_event(build_delete_record_event(&coord, created_at)?)
+        .await?;
+    let event_id = event.id.to_hex();
+    let response = client.submit_event(event).await?;
+    let parsed: serde_json::Value = serde_json::from_str(&response)
+        .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({response})")))?;
+    let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    if parsed.get("accepted").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(CliError::Other(format!(
+            "relay rejected deletion: {message}"
+        )));
+    }
+    let remaining = query_agent_record(client, &me, agent_hex)
+        .await
+        .map_err(|e| {
+            CliError::Other(format!(
+                "relay accepted deletion {event_id} but it is unverified: \
+                 the read to confirm it failed ({e})"
+            ))
+        })?;
+    if let Some(remaining) = remaining {
+        // Signed timestamps say nothing about arrival order, so tell the two
+        // cases apart by event ID: the same record, or a different one.
+        let why = if remaining.id != record.id {
+            "a different record is live now, which a Buzz Desktop that still runs \
+             this agent may be publishing; delete the agent there instead"
+        } else {
+            "the relay has not applied the deletion; try again once your clock has passed \
+             the deletion's created_at (an earlier rerun resends the same deletion)"
+        };
+        return Err(CliError::Other(format!(
+            "relay accepted deletion {event_id} but the record is still live \
+             (record created_at {}, deletion created_at {}): {why}",
+            remaining.created_at.as_secs(),
+            created_at.as_secs()
+        )));
+    }
+    Ok(json!({
+        "ok": true,
+        "event_id": event_id,
+        "accepted": true,
+        "message": message,
+        "action": "delete-record",
+        "coordinate": coord.to_string(),
+    }))
 }
 
 /// Typed reason why NIP-OA owner-auth could not be extracted.
@@ -1279,5 +1331,361 @@ mod tests {
             .expect("sign");
         let result = verify_archived_event(&event, &self_hex).expect("should pass");
         assert!(result.is_empty());
+    }
+
+    // --- delete-record ---
+
+    #[test]
+    fn delete_record_parses_agent_pubkey() {
+        use crate::Cli;
+        use clap::Parser;
+        let agent = hex64('b');
+        let cli = Cli::try_parse_from(["buzz", "agents", "delete-record", &agent])
+            .expect("agents delete-record must accept a pubkey");
+        match cli.command {
+            crate::Cmd::Agents(crate::AgentsCmd::DeleteRecord { agent_pubkey }) => {
+                assert_eq!(agent_pubkey, agent);
+            }
+            _ => panic!("unexpected command variant"),
+        }
+    }
+
+    #[test]
+    fn delete_record_event_deletes_only_the_owner_record_coordinate() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('c');
+        let coord = agent_record_coordinate(&keys.public_key(), &agent);
+        let event = build_delete_record_event(&coord, Timestamp::from(1_000))
+            .expect("builder")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        assert_eq!(event.kind, Kind::EventDeletion);
+        assert!(event.content.is_empty());
+        let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(
+            tags,
+            vec![vec![
+                "a".to_string(),
+                format!("30177:{}:{agent}", keys.public_key().to_hex()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn deletion_covers_a_record_from_a_fast_clock() {
+        let now = Timestamp::from(1_000);
+        assert_eq!(
+            deletion_created_at(now, Timestamp::from(1_600)),
+            Timestamp::from(1_600)
+        );
+        assert_eq!(deletion_created_at(now, Timestamp::from(400)), now);
+    }
+
+    #[test]
+    fn agent_record_filter_reads_the_owner_coordinate_from_the_primary() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('d');
+        let filter = agent_record_filter(&keys.public_key(), &agent);
+        assert_eq!(filter["kinds"], json!([KIND_MANAGED_AGENT]));
+        assert_eq!(filter["authors"], json!([keys.public_key().to_hex()]));
+        assert_eq!(filter["#d"], json!([agent]));
+        assert_eq!(filter["consistency"], "strong");
+    }
+
+    // --- cmd_delete_record against a local /query + /events server ---
+
+    #[derive(Default)]
+    struct DeleteRecordRelay {
+        queries: std::sync::Mutex<Vec<serde_json::Value>>,
+        events: std::sync::Mutex<Vec<nostr::Event>>,
+        /// Every request in arrival order: "query" or "events".
+        requests: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    /// `query_reply(n)` answers the n-th POST /query (1-based); every POST
+    /// /events is recorded and answered with `events_reply`.
+    async fn delete_record_relay<F>(
+        query_reply: F,
+        events_reply: serde_json::Value,
+    ) -> (String, Arc<DeleteRecordRelay>, AbortOnDrop)
+    where
+        F: Fn(u32) -> String + Send + Sync + 'static,
+    {
+        type S = (
+            Arc<DeleteRecordRelay>,
+            Arc<dyn Fn(u32) -> String + Send + Sync>,
+            serde_json::Value,
+        );
+        let relay = Arc::new(DeleteRecordRelay::default());
+        let state: S = (relay.clone(), Arc::new(query_reply), events_reply);
+        let app = Router::new()
+            .route(
+                "/query",
+                axum::routing::post(
+                    |State((relay, reply, _)): State<S>, body: String| async move {
+                        let filters: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+                        relay.requests.lock().unwrap().push("query");
+                        let n = {
+                            let mut queries = relay.queries.lock().unwrap();
+                            queries.extend(filters);
+                            queries.len() as u32
+                        };
+                        reply(n)
+                    },
+                ),
+            )
+            .route(
+                "/events",
+                axum::routing::post(
+                    |State((relay, _, events_reply)): State<S>, body: String| async move {
+                        relay.requests.lock().unwrap().push("events");
+                        relay
+                            .events
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_str(&body).unwrap());
+                        axum::Json(events_reply)
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), relay, AbortOnDrop(server))
+    }
+
+    /// Stops a test server when the test ends.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    fn record_reply(keys: &nostr::Keys, agent: &str, created_at: u64) -> String {
+        record_reply_with(keys, agent, created_at, "{}")
+    }
+
+    fn record_reply_with(
+        keys: &nostr::Keys,
+        agent: &str,
+        created_at: u64,
+        content: &str,
+    ) -> String {
+        let record = EventBuilder::new(Kind::Custom(KIND_MANAGED_AGENT as u16), content)
+            .tags(vec![Tag::parse(["d", agent]).unwrap()])
+            .custom_created_at(Timestamp::from(created_at))
+            .sign_with_keys(keys)
+            .unwrap();
+        serde_json::to_string(&vec![record]).unwrap()
+    }
+
+    fn accepted() -> serde_json::Value {
+        json!({"event_id": hex64('e'), "accepted": true, "message": ""})
+    }
+
+    fn client_for(url: &str, keys: &nostr::Keys) -> crate::client::BuzzClient {
+        crate::client::BuzzClient::new(
+            url.to_string(),
+            crate::credentials::Credentials::from_keys(keys.clone()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_record_without_a_record_is_not_found_and_publishes_nothing() {
+        let keys = nostr::Keys::generate();
+        let (url, relay, _server) = delete_record_relay(|_| "[]".into(), accepted()).await;
+        let result = cmd_delete_record(&client_for(&url, &keys), &hex64('a')).await;
+        assert!(matches!(result, Err(CliError::NotFound(_))), "{result:?}");
+        assert!(relay.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_record_deletes_then_confirms_the_record_is_gone() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let future = Timestamp::now().as_secs() + 600;
+        let reply = record_reply(&keys, &agent, future);
+        let (url, relay, _server) = delete_record_relay(
+            move |n| if n == 1 { reply.clone() } else { "[]".into() },
+            // A nonempty relay message, so the output must carry it through.
+            json!({"event_id": hex64('e'), "accepted": true, "message": "duplicate:"}),
+        )
+        .await;
+
+        let output = cmd_delete_record(&client_for(&url, &keys), &agent)
+            .await
+            .expect("delete-record succeeds once the record is gone");
+
+        assert_eq!(
+            *relay.requests.lock().unwrap(),
+            vec!["query", "events", "query"],
+            "read, delete, then confirm"
+        );
+        let queries = relay.queries.lock().unwrap();
+        assert_eq!(
+            queries.len(),
+            2,
+            "one read before and one after: {queries:?}"
+        );
+        for filter in queries.iter() {
+            assert_eq!(*filter, agent_record_filter(&keys.public_key(), &agent));
+        }
+        let events = relay.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let deletion = &events[0];
+        assert_eq!(deletion.kind, Kind::EventDeletion);
+        assert_eq!(deletion.pubkey, keys.public_key());
+        assert!(deletion.verify().is_ok());
+        assert_eq!(
+            deletion.created_at.as_secs(),
+            future,
+            "a deletion older than the record would delete nothing"
+        );
+        let tags: Vec<Vec<String>> = deletion
+            .tags
+            .iter()
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        let coordinate = format!("30177:{}:{agent}", keys.public_key().to_hex());
+        assert_eq!(tags, vec![vec!["a".to_string(), coordinate.clone()]]);
+        assert_eq!(
+            output,
+            json!({
+                "ok": true,
+                "event_id": deletion.id.to_hex(),
+                "accepted": true,
+                "message": "duplicate:",
+                "action": "delete-record",
+                "coordinate": coordinate,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_record_fails_when_the_record_survives_an_accepted_deletion() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let reply = record_reply(&keys, &agent, Timestamp::now().as_secs());
+        let (url, relay, _server) = delete_record_relay(move |_| reply.clone(), accepted()).await;
+        let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
+        assert!(
+            matches!(&result, Err(CliError::Other(m)) if m.contains("has not applied")),
+            "{result:?}"
+        );
+        assert_eq!(relay.events.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_record_reports_a_different_record_that_is_live_after_it() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let now = Timestamp::now().as_secs();
+        // A replacement can carry any timestamp, including the deletion's own
+        // second, so only its ID shows it is not the record that was deleted.
+        for replacement_at in [now, now + 300] {
+            let original = record_reply(&keys, &agent, now);
+            let replacement = record_reply_with(&keys, &agent, replacement_at, r#"{"v":2}"#);
+            let (url, _relay, _server) = delete_record_relay(
+                move |n| {
+                    if n == 1 {
+                        original.clone()
+                    } else {
+                        replacement.clone()
+                    }
+                },
+                accepted(),
+            )
+            .await;
+            let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
+            assert!(
+                matches!(&result, Err(CliError::Other(m)) if m.contains("a different record is live")),
+                "replacement at {replacement_at}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_record_checks_the_record_after_a_duplicate_ack() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let reply = record_reply(&keys, &agent, Timestamp::now().as_secs());
+        let duplicate = json!({"event_id": hex64('e'), "accepted": true, "message": "duplicate:"});
+        let (url, relay, _server) = delete_record_relay(move |_| reply.clone(), duplicate).await;
+        let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
+        assert!(
+            matches!(&result, Err(CliError::Other(m)) if m.contains("still live")),
+            "{result:?}"
+        );
+        assert_eq!(relay.queries.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delete_record_reports_unverified_when_the_confirming_read_fails() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let reply = record_reply(&keys, &agent, Timestamp::now().as_secs());
+        let (url, relay, _server) = delete_record_relay(
+            move |n| {
+                if n == 1 {
+                    reply.clone()
+                } else {
+                    "not json".into()
+                }
+            },
+            accepted(),
+        )
+        .await;
+        let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
+        let submitted = relay.events.lock().unwrap()[0].id.to_hex();
+        assert!(
+            matches!(&result, Err(CliError::Other(m))
+                if m.contains("unverified") && m.contains(&submitted)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_record_fails_when_the_relay_rejects_the_deletion() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let reply = record_reply(&keys, &agent, Timestamp::now().as_secs());
+        let rejected =
+            json!({"event_id": hex64('e'), "accepted": false, "message": "blocked: nope"});
+        let (url, relay, _server) = delete_record_relay(move |_| reply.clone(), rejected).await;
+        let result = cmd_delete_record(&client_for(&url, &keys), &agent).await;
+        assert!(
+            matches!(&result, Err(CliError::Other(m)) if m.contains("relay rejected deletion")),
+            "{result:?}"
+        );
+        assert_eq!(
+            relay.queries.lock().unwrap().len(),
+            1,
+            "no post-delete read after a rejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_record_normalizes_an_uppercase_agent_pubkey() {
+        let keys = nostr::Keys::generate();
+        let agent = hex64('a');
+        let reply = record_reply(&keys, &agent, Timestamp::now().as_secs());
+        let (url, relay, _server) = delete_record_relay(
+            move |n| if n == 1 { reply.clone() } else { "[]".into() },
+            accepted(),
+        )
+        .await;
+        cmd_delete_record(&client_for(&url, &keys), &agent.to_ascii_uppercase())
+            .await
+            .expect("uppercase input finds the lowercase record");
+        assert_eq!(relay.queries.lock().unwrap()[0]["#d"], json!([agent]));
+        let events = relay.events.lock().unwrap();
+        assert_eq!(
+            events[0].tags.iter().next().unwrap().as_slice()[1],
+            format!("30177:{}:{agent}", keys.public_key().to_hex())
+        );
     }
 }

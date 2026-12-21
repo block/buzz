@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, TimeDelta, Utc};
 use nostr::Event;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row as _};
+use sqlx::{PgPool, Postgres, Row as _};
 use uuid::Uuid;
 
 use crate::error::Result;
@@ -50,6 +50,8 @@ pub struct ClaimedDelivery {
     pub event_kind: i32,
     /// Present only for a delivery authorized by an explicit thread watch.
     pub thread_root_event_id: Option<Vec<u8>>,
+    /// Target registration generation that authorized a thread delivery.
+    pub registration_generation: Option<Uuid>,
     /// Author-controlled event timestamp.
     pub event_created_at: DateTime<Utc>,
     /// Attempt number, starting at one.
@@ -97,7 +99,6 @@ pub(crate) async fn enqueue_mentions_in_transaction(
     tx: &mut CommunityTx,
     event: &Event,
 ) -> Result<u64> {
-    // scope-lint: manual: operator_listener_* are not tenant tables; outbox row binds community_id
     let community_id = tx.community();
     let kind = u32::from(event.kind.as_u16());
     if !is_listener_mention_kind(kind) {
@@ -111,27 +112,22 @@ pub(crate) async fn enqueue_mentions_in_transaction(
         crate::error::DbError::InvalidTimestamp(event.created_at.as_secs() as i64),
     )?;
 
-    let mut query = QueryBuilder::<Postgres>::new(
+    let target_slices: Vec<&[u8]> = targets.iter().map(Vec::as_slice).collect();
+    Ok(sqlx::query(
         "INSERT INTO operator_listener_outbox \
          (listener_pubkey, target_pubkey, community_id, event_id, event_kind, event_created_at) \
-         SELECT r.listener_pubkey, r.target_pubkey, ",
-    );
-    query
-        .push_bind(community_id.as_uuid())
-        .push(", ")
-        .push_bind(event.id.as_bytes().as_slice())
-        .push(", ")
-        .push_bind(kind as i32)
-        .push(", ")
-        .push_bind(event_created_at)
-        .push(" FROM operator_listener_pubkeys r WHERE r.target_pubkey IN (");
-    let mut separated = query.separated(", ");
-    for target in &targets {
-        separated.push_bind(target.as_slice());
-    }
-    separated.push_unseparated(") ON CONFLICT DO NOTHING");
-
-    Ok(query.build().execute(tx.conn()).await?.rows_affected())
+         SELECT r.listener_pubkey, r.target_pubkey, $1, $2, $3, $4 \
+         FROM operator_listener_pubkeys r WHERE r.target_pubkey = ANY($5) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(community_id.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .bind(kind as i32)
+    .bind(event_created_at)
+    .bind(target_slices)
+    .execute(tx.conn())
+    .await?
+    .rows_affected())
 }
 
 /// Register target pubkeys for one deployment-global listener.
@@ -140,7 +136,6 @@ pub async fn register_pubkeys(
     listener_pubkey: &[u8],
     target_pubkeys: &[Vec<u8>],
 ) -> Result<u64> {
-    // scope-lint: manual: operator_listener_pubkeys is deployment-global, not a tenant table
     if target_pubkeys.is_empty() {
         return Ok(0);
     }
@@ -150,20 +145,19 @@ pub async fn register_pubkeys(
         .filter_map(|target| seen.insert(target.as_slice()).then_some(target.as_slice()))
         .collect();
     let mut connection = acquire_maintenance_writer(pool).await?;
-    let mut query = QueryBuilder::<Postgres>::new(
-        "INSERT INTO operator_listener_pubkeys (listener_pubkey, target_pubkey) ",
-    );
-    query.push_values(unique_target_pubkeys, |mut bind, target| {
-        bind.push_bind(listener_pubkey).push_bind(target);
-    });
-    query.push(
-        " ON CONFLICT (listener_pubkey, target_pubkey) DO UPDATE SET created_at = EXCLUDED.created_at",
-    );
-    Ok(query
-        .build()
-        .execute(&mut *connection)
-        .await?
-        .rows_affected())
+    Ok(sqlx::query(
+        "INSERT INTO operator_listener_pubkeys (listener_pubkey, target_pubkey) \
+         SELECT $1, target FROM unnest($2::bytea[]) AS targets(target) \
+         ON CONFLICT (listener_pubkey, target_pubkey) DO UPDATE SET created_at = EXCLUDED.created_at, \
+         registration_generation = CASE WHEN operator_listener_pubkeys.created_at < $3 \
+             THEN EXCLUDED.registration_generation ELSE operator_listener_pubkeys.registration_generation END",
+    )
+    .bind(listener_pubkey)
+    .bind(unique_target_pubkeys)
+    .bind(Utc::now() - PUBKEY_RETENTION)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected())
 }
 
 /// Remove target pubkeys for one deployment-global listener.
@@ -172,27 +166,19 @@ pub async fn remove_pubkeys(
     listener_pubkey: &[u8],
     target_pubkeys: &[Vec<u8>],
 ) -> Result<u64> {
-    // scope-lint: manual: operator_listener_pubkeys is deployment-global, not a tenant table
     if target_pubkeys.is_empty() {
         return Ok(0);
     }
     let mut connection = acquire_maintenance_writer(pool).await?;
-    let mut query = QueryBuilder::<Postgres>::new(
-        "DELETE FROM operator_listener_pubkeys WHERE listener_pubkey = ",
-    );
-    query
-        .push_bind(listener_pubkey)
-        .push(" AND target_pubkey IN (");
-    let mut separated = query.separated(", ");
-    for target in target_pubkeys {
-        separated.push_bind(target.as_slice());
-    }
-    separated.push_unseparated(")");
-    Ok(query
-        .build()
-        .execute(&mut *connection)
-        .await?
-        .rows_affected())
+    Ok(sqlx::query(
+        "DELETE FROM operator_listener_pubkeys \
+         WHERE listener_pubkey = $1 AND target_pubkey = ANY($2)",
+    )
+    .bind(listener_pubkey)
+    .bind(target_pubkeys)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected())
 }
 
 /// Delete registrations older than the operator-listener retention period.
@@ -235,7 +221,7 @@ pub async fn claim_deliveries(
          JOIN communities community ON community.id = c.community_id \
          WHERE o.id = c.id \
          RETURNING o.id, o.claim_id, o.listener_pubkey, o.target_pubkey, o.community_id, \
-                   community.host, o.event_id, o.event_kind, o.thread_root_event_id, o.event_created_at, o.attempts",
+                   community.host, o.event_id, o.event_kind, o.thread_root_event_id, o.registration_generation, o.event_created_at, o.attempts",
     )
     .bind(claim_id)
     .bind(MAX_DELIVERY_ATTEMPTS)
@@ -257,6 +243,7 @@ pub async fn claim_deliveries(
                 event_id: row.try_get("event_id")?,
                 event_kind: row.try_get("event_kind")?,
                 thread_root_event_id: row.try_get("thread_root_event_id")?,
+                registration_generation: row.try_get("registration_generation")?,
                 event_created_at: row.try_get("event_created_at")?,
                 attempt: row.try_get("attempts")?,
             })
@@ -321,7 +308,8 @@ pub async fn load_deliverable_event(
                    AND root.deleted_at IS NULL \
                WHERE w.community_id = $3 AND w.listener_pubkey = $1 AND w.target_pubkey = $2 \
                    AND w.root_event_id = $9 AND w.channel_id = e.channel_id AND w.expires_at > now() \
-                   AND r.created_at >= $10 \
+                   AND r.created_at >= $10 AND r.registration_generation = $11 \
+                   AND w.registration_generation = r.registration_generation \
                    AND NOT EXISTS (SELECT 1 FROM users wu WHERE wu.community_id = $3 \
                        AND wu.pubkey = w.target_pubkey AND wu.deactivated_at IS NOT NULL))) \
            AND (NOT $8 OR EXISTS ( \
@@ -336,14 +324,15 @@ pub async fn load_deliverable_event(
                WHERE rm.community_id = $3 AND rm.pubkey IN ( \
                    SELECT encode(p.pubkey, 'hex') FROM principals p \
                    WHERE $7 OR p.pubkey = $2))) \
-           AND (e.channel_id IS NULL OR EXISTS ( \
+           AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
                SELECT 1 FROM channels c \
                WHERE c.community_id = e.community_id AND c.id = e.channel_id \
                  AND c.deleted_at IS NULL \
                  AND (c.visibility = 'open' OR EXISTS ( \
                      SELECT 1 FROM channel_members m \
                      WHERE m.community_id = c.community_id AND m.channel_id = c.id \
-                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL))))",
+                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL \
+                       AND m.role::text <> 'writer'))))",
     )
     .bind(&delivery.listener_pubkey)
     .bind(&delivery.target_pubkey)
@@ -355,6 +344,7 @@ pub async fn load_deliverable_event(
     .bind(admission.require_allowlist)
     .bind(&delivery.thread_root_event_id)
     .bind(Utc::now() - PUBKEY_RETENTION)
+    .bind(delivery.registration_generation)
     .fetch_optional(&mut *connection)
     .await?;
     match row {
@@ -948,6 +938,66 @@ mod postgres_tests {
         .expect("delete test registration");
     }
 
+    /// One registration call takes a list with a repeated target; removal
+    /// takes only the named targets of that listener, with an unknown one in
+    /// the list, and leaves another listener's rows alone.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn register_and_remove_take_target_lists() {
+        let pool = setup_pool().await;
+        let listener = Keys::generate().public_key().as_bytes().to_vec();
+        let bystander = Keys::generate().public_key().as_bytes().to_vec();
+        let targets: Vec<Vec<u8>> = (0..3)
+            .map(|_| Keys::generate().public_key().as_bytes().to_vec())
+            .collect();
+        let unknown = Keys::generate().public_key().as_bytes().to_vec();
+        let count = |listener: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM operator_listener_pubkeys WHERE listener_pubkey = $1",
+                )
+                .bind(listener)
+                .fetch_one(&pool)
+                .await
+                .expect("count registrations")
+            }
+        };
+
+        let repeated = vec![targets[0].clone(), targets[1].clone(), targets[0].clone()];
+        assert_eq!(
+            register_pubkeys(&pool, &listener, &repeated)
+                .await
+                .expect("register"),
+            2
+        );
+        register_pubkeys(&pool, &listener, &targets[2..])
+            .await
+            .expect("register the third target");
+        register_pubkeys(&pool, &bystander, &targets[..1])
+            .await
+            .expect("register the bystander");
+        assert_eq!(count(listener.clone()).await, 3);
+
+        let removed = remove_pubkeys(
+            &pool,
+            &listener,
+            &[targets[0].clone(), targets[2].clone(), unknown],
+        )
+        .await
+        .expect("remove");
+        assert_eq!(removed, 2);
+        assert_eq!(count(listener.clone()).await, 1);
+        assert_eq!(count(bystander.clone()).await, 1);
+
+        remove_pubkeys(&pool, &listener, &targets)
+            .await
+            .expect("remove the rest");
+        remove_pubkeys(&pool, &bystander, &targets)
+            .await
+            .expect("remove the bystander");
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn claim_deliveries_skips_rows_past_retention() {
@@ -1308,6 +1358,7 @@ mod postgres_tests {
                     event_id: event.id.as_bytes().to_vec(),
                     event_kind: 9,
                     thread_root_event_id: None,
+                    registration_generation: None,
                     event_created_at: DateTime::from_timestamp(
                         event.created_at.as_secs() as i64,
                         0,

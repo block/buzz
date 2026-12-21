@@ -30,19 +30,18 @@ impl Db {
         .await?;
         // Serialize capacity and renewals for this listener/target pair. No new
         // watch may outlive an expired or explicitly removed target registration.
-        let registered = sqlx::query(
-            "SELECT 1 FROM operator_listener_pubkeys WHERE listener_pubkey = $1 \
+        let generation: Option<Uuid> = sqlx::query_scalar(
+            "SELECT registration_generation FROM operator_listener_pubkeys WHERE listener_pubkey = $1 \
              AND target_pubkey = $2 AND created_at >= $3 FOR UPDATE",
         )
         .bind(listener)
         .bind(target)
         .bind(Utc::now() - super::operator_listener::PUBKEY_RETENTION)
         .fetch_optional(tx.conn())
-        .await?
-        .is_some();
-        if !registered {
+        .await?;
+        let Some(generation) = generation else {
             return Ok(false);
-        }
+        };
         let authorized = sqlx::query(
             "SELECT 1 FROM channels c \
              JOIN channel_members m ON m.community_id = c.community_id AND m.channel_id = c.id \
@@ -63,11 +62,13 @@ impl Db {
         }
         sqlx::query(
             "DELETE FROM operator_listener_threads WHERE community_id = $1 \
-            AND listener_pubkey = $2 AND target_pubkey = $3 AND expires_at <= now()",
+            AND listener_pubkey = $2 AND target_pubkey = $3 \
+            AND (expires_at <= now() OR registration_generation <> $4)",
         )
         .bind(community.as_uuid())
         .bind(listener)
         .bind(target)
+        .bind(generation)
         .execute(tx.conn())
         .await?;
         let count: i64 = sqlx::query_scalar(
@@ -97,10 +98,10 @@ impl Db {
         }
         sqlx::query(
             "INSERT INTO operator_listener_threads \
-            (community_id, listener_pubkey, target_pubkey, channel_id, root_event_id, expires_at) \
-            VALUES ($1, $2, $3, $4, $5, $6) \
+            (community_id, listener_pubkey, target_pubkey, channel_id, root_event_id, expires_at, registration_generation) \
+            VALUES ($1, $2, $3, $4, $5, $6, $7) \
             ON CONFLICT (community_id, listener_pubkey, target_pubkey, channel_id, root_event_id) \
-            DO UPDATE SET expires_at = EXCLUDED.expires_at",
+            DO UPDATE SET expires_at = EXCLUDED.expires_at, registration_generation = EXCLUDED.registration_generation",
         )
         .bind(community.as_uuid())
         .bind(listener)
@@ -108,6 +109,7 @@ impl Db {
         .bind(channel)
         .bind(root)
         .bind(Utc::now() + THREAD_WATCH_RETENTION)
+        .bind(generation)
         .execute(tx.conn())
         .await?;
         tx.commit().await?;
@@ -186,11 +188,11 @@ pub(crate) async fn enqueue_thread_replies(
     )?;
     let rows = sqlx::query(
         "INSERT INTO operator_listener_outbox \
-         (listener_pubkey, target_pubkey, community_id, event_id, event_kind, event_created_at, thread_root_event_id) \
-         SELECT w.listener_pubkey, w.target_pubkey, w.community_id, $2, $3, $4, w.root_event_id \
+         (listener_pubkey, target_pubkey, community_id, event_id, event_kind, event_created_at, thread_root_event_id, registration_generation) \
+         SELECT w.listener_pubkey, w.target_pubkey, w.community_id, $2, $3, $4, w.root_event_id, w.registration_generation \
          FROM operator_listener_threads w \
          JOIN operator_listener_pubkeys r ON r.listener_pubkey = w.listener_pubkey AND r.target_pubkey = w.target_pubkey \
-           AND r.created_at >= $5 \
+           AND r.created_at >= $5 AND r.registration_generation = w.registration_generation \
          JOIN channel_members m ON m.community_id = w.community_id AND m.channel_id = w.channel_id \
            AND m.pubkey = w.target_pubkey AND m.removed_at IS NULL \
          JOIN channels c ON c.community_id = w.community_id AND c.id = w.channel_id AND c.deleted_at IS NULL AND c.archived_at IS NULL \

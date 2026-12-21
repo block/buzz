@@ -5,6 +5,7 @@ CREATE TABLE operator_listener_threads (
     channel_id UUID NOT NULL,
     root_event_id BYTEA NOT NULL CHECK (length(root_event_id) = 32),
     expires_at TIMESTAMPTZ NOT NULL,
+    registration_generation UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
     PRIMARY KEY (community_id, listener_pubkey, target_pubkey, channel_id, root_event_id)
 );
 CREATE INDEX operator_listener_threads_match

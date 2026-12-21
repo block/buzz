@@ -13,7 +13,7 @@ async fn store() -> EntityDeletionStore {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn concurrent_submissions_converge_and_conflicts_preserve_request() {
+async fn concurrent_submissions_have_independent_ids_and_inputs() {
     let store = store().await;
     let submissions = users(&store);
     let (first, second) = tokio::join!(
@@ -22,25 +22,19 @@ async fn concurrent_submissions_converge_and_conflicts_preserve_request() {
     );
     let first = first.expect("first submission");
     let second = second.expect("concurrent submission");
-    assert_eq!(first.id, second.id);
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.target, second.target);
+    assert_eq!(first.inventory_digest, second.inventory_digest);
     assert_eq!(first.status, "inventoried");
-    assert_eq!(first.entity_type, "user");
-    assert_eq!(first.created_at, second.created_at);
-    assert_eq!(first.updated_at, second.updated_at);
-    assert!(users(&store)
-        .submit(ALICE, "operator-b", Some("manual test"))
-        .await
-        .is_err());
-    assert!(users(&store)
-        .submit(ALICE, "operator-a", None)
-        .await
-        .is_err());
+    let third = submissions.submit(ALICE, "operator-b", None).await.unwrap();
+    assert_eq!(third.requested_by, "operator-b");
+    assert_eq!(third.reason, None);
     let saved = store.get(first.id).await.expect("saved request");
     assert_eq!(
         serde_json::to_value(saved).unwrap(),
         serde_json::to_value(first).unwrap()
     );
-    assert_eq!(store.list(100).await.expect("list").len(), 1);
+    assert_eq!(store.list(100).await.expect("list").len(), 3);
     users(&store)
         .submit(BOB, "operator-a", None)
         .await
@@ -52,6 +46,64 @@ async fn concurrent_submissions_converge_and_conflicts_preserve_request() {
         store.get(Uuid::new_v4()).await,
         Err(DbError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn concurrent_claims_allow_one_deletion_per_user_until_completion() {
+    let store = store().await;
+    let users = users(&store);
+    let a = users.submit(ALICE, "submitter", None).await.unwrap();
+    let b = users.submit(ALICE, "submitter", None).await.unwrap();
+    for request in [&a, &b] {
+        users
+            .approve(
+                request.id,
+                "approver",
+                request.inventory_digest.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let ttl = Duration::from_secs(60);
+    let (one, two) = tokio::join!(store.claim(a.id, "one", ttl), store.claim(b.id, "two", ttl));
+    let (winner, other, error) = match (one, two) {
+        (Ok(Some(lease)), Err(err)) => (lease, b.id, err),
+        (Err(err), Ok(Some(lease))) => (lease, a.id, err),
+        pair => panic!("expected exactly one successful claim: {pair:?}"),
+    };
+    assert!(error
+        .to_string()
+        .contains("another deletion is in progress"));
+    let preview = users.create_preview(other).await.unwrap();
+    assert!(store
+        .claim_for_mode(
+            preview.id,
+            "reader",
+            ttl,
+            crate::user_deletion::ExecutionMode::ReadOnly
+        )
+        .await
+        .unwrap()
+        .is_some());
+    for status in ["running", "retry_wait"] {
+        sqlx::query("UPDATE entity_deletion_requests SET status=$2, lease_owner=NULL, lease_expires_at=NULL WHERE id=$1")
+            .bind(winner.request_id).bind(status).execute(&store.pool).await.unwrap();
+        assert!(store
+            .claim(other, "other", ttl)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another deletion is in progress"));
+    }
+    sqlx::query(
+        "UPDATE entity_deletion_requests SET status='completed', completed_at=now() WHERE id=$1",
+    )
+    .bind(winner.request_id)
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    assert!(store.claim(other, "other", ttl).await.unwrap().is_some());
 }
 
 #[tokio::test]

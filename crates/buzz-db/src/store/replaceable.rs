@@ -263,7 +263,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .bind(&event.content)
         .bind(sig_bytes.as_slice())
         .bind(received_at)
-        .bind(channel_id)
+        .bind(crate::channel_to_db(channel_id))
         .bind(d_tag)
         .bind(crate::event::extract_not_before(event))
         .execute(tx.conn())
@@ -358,12 +358,12 @@ async fn replace_parameterized_event_in_transaction_impl(
 /// deleted channel's soft-deleted state, say), the deleted row no longer
 /// makes the replay a duplicate, and kinds without a channel have no
 /// created-at floor. Only the relay can submit these events: ingest requires
-/// the signer to be the authenticated pubkey, kinds 13534, 13535 and 30623
-/// are relay-only, and the relay's writers sign a new event on every attempt.
+/// the signer to be the authenticated pubkey, kinds 13534, 13535, 30623 and
+/// 39000–39003 are relay-only, and the relay's writers sign a new event on
+/// every attempt.
 ///
 /// The check is by kind, not signer, and every supersede is scoped to the
-/// event's own pubkey. A client's kind:39000–39002 goes through the NIP-33
-/// path, which keeps the soft delete. Channel deletion
+/// event's own pubkey. Channel deletion
 /// (`soft_delete_discovery_events`) retires the live head and still
 /// soft-deletes it.
 pub(crate) const fn hard_deletes_superseded(kind: i32) -> bool {
@@ -396,7 +396,7 @@ macro_rules! replacement_scope {
     };
     (global) => {
         "community_id = $1 AND kind = $2 AND pubkey = $3 \
-         AND channel_id IS NULL AND deleted_at IS NULL"
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL"
     };
 }
 
@@ -542,14 +542,16 @@ pub(crate) async fn replace_addressable_event_under_lock(
     // Retire the old event (if any): soft-delete it, or delete a relay-owned
     // list's head (`hard_deletes_superseded`).
     // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
-    let mut supersede = sqlx::query(supersede_sql)
+    let mut supersede = sqlx::query_as(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
         .bind(pubkey_bytes.as_slice());
     if let Some(channel_id) = channel_id {
         supersede = supersede.bind(channel_id);
     }
-    supersede.execute(tx.conn()).await?;
+    let retired = supersede.fetch_all(tx.conn()).await?;
+    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(retired))
+        .await?;
 
     // Insert the new event inside the same transaction.
     let sig_bytes = event.sig.serialize();
@@ -570,7 +572,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
-    .bind(channel_id)
+    .bind(crate::channel_to_db(channel_id))
     .bind(d_tag.as_deref())
     .execute(tx.conn())
     .await?;

@@ -2,7 +2,8 @@
 use super::*;
 use crate::event::{insert_event_with_thread_metadata, ThreadMetadataParams};
 use crate::operator_listener::{
-    claim_deliveries, load_deliverable_event, register_pubkeys, DeliveryAdmission,
+    claim_deliveries, delete_expired_pubkeys, load_deliverable_event, register_pubkeys,
+    remove_pubkeys, DeliveryAdmission,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
@@ -280,14 +281,33 @@ async fn thread_watch_matches_only_registered_root_channel_and_member_and_dedupl
         .reply("wrong channel", &f.root, other_channel, false)
         .await;
     assert_eq!(f.count(&wrong_channel).await, 0);
+    // Hold the listener, target, channel, membership and root ID constant.
+    // Only the first community contains the root.
     let neighbor = Fixture::new().await;
+    sqlx::query(
+        "INSERT INTO channels(community_id,id,name,created_by) VALUES($1,$2,'mirrored',$3)",
+    )
+    .bind(neighbor.community.as_uuid())
+    .bind(f.channel)
+    .bind(f.author.public_key().as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey) VALUES($1,$2,$3)")
+        .bind(neighbor.community.as_uuid())
+        .bind(f.channel)
+        .bind(f.target.public_key().as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(f.register().await);
     assert!(!neighbor
         .db
         .register_operator_listener_thread(
             neighbor.community,
             f.listener.public_key().as_bytes(),
             f.target.public_key().as_bytes(),
-            neighbor.channel,
+            f.channel,
             f.root.id.as_bytes()
         )
         .await
@@ -391,6 +411,80 @@ async fn thread_watch_matches_only_registered_root_channel_and_member_and_dedupl
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn thread_watch_stays_revoked_after_target_reregistration() {
+    for removal in ["explicit", "reaped", "expired"] {
+        let f = Fixture::new().await;
+        let listener = f.listener.public_key();
+        let targets = [f.target.public_key().to_bytes().to_vec()];
+        assert!(f.register().await);
+        register_pubkeys(&f.pool, listener.as_bytes(), &targets)
+            .await
+            .unwrap();
+        let queued = f
+            .reply(
+                "queued while the original registration is valid",
+                &f.root,
+                f.channel,
+                false,
+            )
+            .await;
+        let claims = claim_deliveries(&f.pool, 1000, Utc::now() + TimeDelta::seconds(30))
+            .await
+            .unwrap();
+        let claim = claims
+            .iter()
+            .find(|claim| claim.event_id == queued.id.as_bytes())
+            .unwrap();
+        let admission = DeliveryAdmission {
+            require_membership: false,
+            allow_owner_membership: false,
+            require_allowlist: false,
+        };
+        assert!(load_deliverable_event(&f.pool, claim, admission)
+            .await
+            .unwrap()
+            .is_some());
+
+        if removal == "explicit" {
+            assert_eq!(
+                remove_pubkeys(&f.pool, listener.as_bytes(), &targets)
+                    .await
+                    .unwrap(),
+                1
+            );
+        } else {
+            sqlx::query("UPDATE operator_listener_pubkeys SET created_at=now()-interval '31 days' WHERE listener_pubkey=$1 AND target_pubkey=$2")
+                .bind(listener.as_bytes().as_slice()).bind(&targets[0]).execute(&f.pool).await.unwrap();
+            if removal == "reaped" {
+                assert!(delete_expired_pubkeys(&f.pool).await.unwrap() >= 1);
+            }
+        }
+        register_pubkeys(&f.pool, listener.as_bytes(), &targets)
+            .await
+            .unwrap();
+        let unconsented = f
+            .reply("no fresh thread consent", &f.root, f.channel, false)
+            .await;
+        assert_eq!(f.count(&unconsented).await, 0, "{removal}");
+        assert!(load_deliverable_event(&f.pool, claim, admission)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(f.register().await);
+        assert!(load_deliverable_event(&f.pool, claim, admission)
+            .await
+            .unwrap()
+            .is_none());
+        let fresh = f
+            .reply("fresh thread consent", &f.root, f.channel, false)
+            .await;
+        assert_eq!(f.count(&fresh).await, 1, "{removal}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn thread_watch_expiry_capacity_removal_and_community_fence_fail_closed() {
     let f = Fixture::new().await;
     assert!(f.register().await);
@@ -399,7 +493,7 @@ async fn thread_watch_expiry_capacity_removal_and_community_fence_fail_closed() 
     assert_eq!(f.count(&expired).await, 0);
     assert!(f.register().await);
     for n in 0..127_i32 {
-        sqlx::query("INSERT INTO operator_listener_threads(community_id,listener_pubkey,target_pubkey,channel_id,root_event_id,expires_at) VALUES($1,$2,$3,$4,decode(md5($5::text)||md5($5::text),'hex'),now()+interval '1 hour') ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO operator_listener_threads(community_id,listener_pubkey,target_pubkey,channel_id,root_event_id,expires_at,registration_generation) SELECT $1,$2,$3,$4,decode(md5($5::text)||md5($5::text),'hex'),now()+interval '1 hour',registration_generation FROM operator_listener_pubkeys WHERE listener_pubkey=$2 AND target_pubkey=$3 ON CONFLICT DO NOTHING")
             .bind(f.community.as_uuid()).bind(f.listener.public_key().as_bytes().as_slice()).bind(f.target.public_key().as_bytes().as_slice()).bind(f.channel).bind(n.to_string()).execute(&f.pool).await.unwrap();
     }
     assert!(

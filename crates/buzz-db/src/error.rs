@@ -49,6 +49,14 @@ pub enum DbError {
     #[error("database error: {0}")]
     ReadOnly(#[source] DriverError),
 
+    /// A live subscription's history read could not be served by a replica
+    /// proved to hold everything committed before its live confirm, within
+    /// its deadline. With replica routing configured the read is not sent to
+    /// the writer; the caller should end the subscription retryably. The
+    /// string is the route reason.
+    #[error("live history read unavailable: {0}")]
+    LiveHistoryUnavailable(&'static str),
+
     /// Any other driver failure.
     #[error("database error: {0}")]
     Database(#[source] DriverError),
@@ -73,6 +81,20 @@ pub enum DbError {
     /// (the `idx_channels_listed_name` index, migration 0083).
     #[error("an open channel named \"{0}\" already exists")]
     ChannelNameTaken(String),
+
+    /// A repository announcement conflicts with the name registry or binding.
+    #[error("{0}")]
+    GitAnnouncementRejected(String),
+
+    /// Another group in the community already has this name (the
+    /// `idx_channels_group_name` index, migration 0122).
+    #[error("a group named \"{0}\" already exists")]
+    GroupNameTaken(String),
+
+    /// Another group in the community already has this handle (the
+    /// `idx_channels_group_handle` index, migration 20261215152500).
+    #[error("a group with handle \"{0}\" already exists")]
+    GroupHandleTaken(String),
 
     /// The requested member is not in the channel.
     #[error("member not found in channel {0}")]
@@ -171,12 +193,38 @@ pub enum DbError {
     /// Operator before demoting or deleting the current one.
     #[error("operation would remove the last relay operator")]
     LastOperator,
+
+    /// A channel import request or session is fenced by a durable NIP-FI
+    /// disconnect record or withdrawn virtual grant.
+    #[error("channel import requester disconnected")]
+    ChannelImportDisconnected,
+
+    /// A channel import request was refused by community moderation (ban or active timeout).
+    #[error("channel import requester restricted")]
+    ChannelImportRestricted {
+        /// Whether the refusal is a community ban (`false` indicates a temporary timeout).
+        banned: bool,
+        /// Whether the requester's own key (rather than an agent owner) is banned.
+        own_banned: bool,
+    },
+
+    /// A channel import operation conflicted with existing session state
+    /// (e.g. an open session already exists, community session cap exceeded,
+    /// duplicate source message ID, or invalid terminal transition).
+    #[error("channel import conflict: {0}")]
+    ChannelImportConflict(String),
 }
 
 impl DbError {
     /// Whether the server cancelled the statement. See [`DbError::Cancelled`].
     pub fn is_statement_cancelled(&self) -> bool {
         matches!(self, DbError::Cancelled(_))
+    }
+
+    /// Whether a live history read was refused for want of a proved replica.
+    /// See [`DbError::LiveHistoryUnavailable`].
+    pub fn is_live_history_unavailable(&self) -> bool {
+        matches!(self, DbError::LiveHistoryUnavailable(_))
     }
 
     /// Whether a lock wait hit `lock_timeout`. See [`DbError::LockTimeout`].
@@ -428,10 +476,14 @@ impl DatastoreSpanError for DbError {
             E::EphemeralEventRejected(_) => "ephemeral_event_rejected",
             E::ChannelNotFound(_) => "channel_not_found",
             E::ChannelNameTaken(_) => "channel_name_taken",
+            E::GitAnnouncementRejected(_) => "git_announcement_rejected",
+            E::GroupNameTaken(_) => "group_name_taken",
+            E::GroupHandleTaken(_) => "group_handle_taken",
             E::MemberNotFound(_) => "member_not_found",
             E::NotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
+            E::LiveHistoryUnavailable(_) => "live_history_unavailable",
             E::InviteRestricted => "invite_restricted",
             E::InviteIssuerNotAdmin => "invite_issuer_not_admin",
             E::InviteOwnerMismatch => "invite_owner_mismatch",
@@ -448,6 +500,9 @@ impl DatastoreSpanError for DbError {
             E::InvalidTimestamp(_) => "invalid_timestamp",
             E::CreatedAtFloorRejected => "created_at_floor_rejected",
             E::LastOperator => "last_operator",
+            E::ChannelImportDisconnected => "channel_import_disconnected",
+            E::ChannelImportRestricted { .. } => "channel_import_restricted",
+            E::ChannelImportConflict(_) => "channel_import_conflict",
         }
     }
 
@@ -470,6 +525,9 @@ impl DbError {
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
+            E::ChannelImportDisconnected => "channel_import_disconnected",
+            E::ChannelImportRestricted { .. } => "channel_import_restricted",
+            E::ChannelImportConflict(_) => "channel_import_conflict",
             _ => "other",
         };
         kind.to_owned()

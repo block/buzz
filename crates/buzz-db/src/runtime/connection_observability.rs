@@ -73,17 +73,19 @@ impl DbConnectionOutcome {
 }
 
 /// Valid role/step pairs with an explicit start counter.
-pub const CONNECTION_STARTED_STEPS: [(DbPoolRole, DbConnectionStep); 3] = [
+pub const CONNECTION_STARTED_STEPS: [(DbPoolRole, DbConnectionStep); 5] = [
     (DbPoolRole::Writer, DbConnectionStep::WriterPool),
     (DbPoolRole::Writer, DbConnectionStep::SessionTimeouts),
     (DbPoolRole::Writer, DbConnectionStep::Isolation),
+    (DbPoolRole::SearchIndexer, DbConnectionStep::SessionTimeouts),
+    (DbPoolRole::SearchIndexer, DbConnectionStep::Isolation),
 ];
 
 /// Valid role/step pairs with a duration histogram.
-pub const CONNECTION_DURATION_STEPS: [(DbPoolRole, DbConnectionStep); 3] = CONNECTION_STARTED_STEPS;
+pub const CONNECTION_DURATION_STEPS: [(DbPoolRole, DbConnectionStep); 5] = CONNECTION_STARTED_STEPS;
 
 /// Valid role/step/outcome terminal combinations.
-pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutcome); 12] = [
+pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutcome); 20] = [
     (
         DbPoolRole::Writer,
         DbConnectionStep::WriterPool,
@@ -144,10 +146,61 @@ pub const CONNECTION_TERMINALS: [(DbPoolRole, DbConnectionStep, DbConnectionOutc
         DbConnectionStep::Ready,
         DbConnectionOutcome::Succeeded,
     ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::PhysicalConnect,
+        DbConnectionOutcome::Succeeded,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::SessionTimeouts,
+        DbConnectionOutcome::Succeeded,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::SessionTimeouts,
+        DbConnectionOutcome::Failed,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::SessionTimeouts,
+        DbConnectionOutcome::Cancelled,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Isolation,
+        DbConnectionOutcome::Succeeded,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Isolation,
+        DbConnectionOutcome::Failed,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Isolation,
+        DbConnectionOutcome::Cancelled,
+    ),
+    (
+        DbPoolRole::SearchIndexer,
+        DbConnectionStep::Ready,
+        DbConnectionOutcome::Succeeded,
+    ),
 ];
 
-/// Three start counters + three 13-series histograms + twelve terminal counters.
-pub const CONNECTION_RAW_SERIES_PER_POD: usize = 3 + (3 * 13) + 12;
+/// Five start counters + five 13-series histograms + twenty terminal counters.
+pub const CONNECTION_RAW_SERIES_PER_POD: usize = 5 + (5 * 13) + 20;
+
+/// The `pool_role` a writer-style pool's connection setup is counted under:
+/// the search indexer pool's own, and the serving writer's for every other
+/// (the audit pool's setup is counted with the writer's). The search indexer
+/// pool connects lazily, so it has no aggregate `writer_pool` step.
+pub(crate) const fn setup_role(pool_role: DbPoolRole) -> DbPoolRole {
+    match pool_role {
+        DbPoolRole::SearchIndexer => DbPoolRole::SearchIndexer,
+        _ => DbPoolRole::Writer,
+    }
+}
 
 pub(crate) struct DbConnectionStepAttempt {
     pool_role: DbPoolRole,
@@ -267,7 +320,18 @@ mod tests {
                 "ready",
             ]
         );
-        assert_eq!(CONNECTION_RAW_SERIES_PER_POD, 54);
+        assert_eq!(CONNECTION_RAW_SERIES_PER_POD, 90);
+    }
+
+    #[test]
+    fn only_the_search_indexer_pool_counts_its_own_connection_setup() {
+        assert_eq!(
+            setup_role(DbPoolRole::SearchIndexer),
+            DbPoolRole::SearchIndexer
+        );
+        for role in [DbPoolRole::Writer, DbPoolRole::Audit] {
+            assert_eq!(setup_role(role), DbPoolRole::Writer);
+        }
     }
 
     #[test]

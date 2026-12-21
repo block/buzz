@@ -16,11 +16,6 @@ command = { command-line = "scripts/postgres-test-wrapper.sh", relative-to = "wo
 # Declarative unit-test selection for `just test-unit` (`--workspace`).
 # Every non-ignored `#[test]` across the root workspace runs automatically by
 # default; exclusions must be explicit and justified here.
-#
-# - `package(buzz-feature-flags)`: excluded from the unified `--workspace` run
-#   because workspace feature unification enables both rustls `ring` and
-#   `aws-lc-rs`; `just test-unit` runs it separately with `--features launchdarkly`.
-default-filter = "not package(buzz-feature-flags)"
 
 [profile.postgres-ci]
 # This structural convention keeps new PostgreSQL-backed tests discoverable
@@ -45,6 +40,13 @@ test-group = "postgres-cluster-global"
 # The group only serializes these tests with each other. They read unfiltered,
 # cluster-wide `pg_stat_activity`, so any overlapping test's session can mask
 # activity; claim every worker so they run alone.
+threads-required = "num-test-threads"
+
+[[profile.postgres-ci.overrides]]
+filter = "binary(=boot_lifecycle) & test(/^nip_fi_/)"
+# Each NIP-FI boot test starts two or three relays with full connection pools
+# and shares one Redis and fixture host, so overlapping runs exhaust
+# PostgreSQL's connections and can revoke each other's sockets; run them alone.
 threads-required = "num-test-threads"
 
 [[profile.postgres-ci.scripts]]
@@ -74,3 +76,10 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = "package(buzz-cli) and test(/^desktop_provider::/)"
 test-group = "desktop-same-user-check"
+
+[[profile.default.overrides]]
+# These turn the shared e2e relay's community auto_join on, which adds every
+# user who connects meanwhile to the default channel. Run them alone so other
+# e2e binaries' membership checks see only their own channels.
+filter = "binary(e2e_relay) & (test(=test_invite_claim_auto_joins_default_channel) | test(=test_nip29_announce_channel_wire))"
+threads-required = "num-test-threads"

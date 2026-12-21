@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub(super) const THREAD_WATCH_KEY: &str = "jsonb_build_object(
+        'listener_pubkey',encode(listener_pubkey,'hex'),'target_pubkey',encode(target_pubkey,'hex'),
+        'channel_id',channel_id,'root_event_id',encode(root_event_id,'hex'))";
+
 const REACTION_KEY: &str = "jsonb_build_object('event_created_at',event_created_at,
     'event_id',encode(event_id,'hex'),'pubkey',encode(pubkey,'hex'),'emoji',emoji)";
 
@@ -46,6 +50,18 @@ pub(super) async fn event_rows(
 ) -> Result<()> {
     let ids: Vec<Vec<u8>> = events.iter().map(|e| e.id.clone()).collect();
     let reason = json!({"type": "event_records"});
+    // A watch may belong to two other people and still reference an erased root.
+    rows(
+        conn,
+        output,
+        "operator_listener_threads",
+        &format!("SELECT {THREAD_WATCH_KEY} AS row_key, NULL::text AS warning
+            FROM operator_listener_threads WHERE community_id=$1 AND root_event_id=ANY($2::bytea[])"),
+        &ids,
+        &reason,
+        "would_delete",
+    )
+    .await?;
     for (table, key, warning) in [
         (
             "event_mentions",

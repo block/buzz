@@ -1099,6 +1099,155 @@ pub fn build_create_channel(
     Ok(EventBuilder::new(Kind::Custom(9007), "").tags(tags))
 }
 
+/// Most people a group create may name beside its creator; the relay
+/// refuses more.
+pub const MAX_GROUP_INITIAL_MEMBERS: usize = 32;
+
+/// Build a create event (kind 9007) for a group: a named list of people
+/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open, so
+/// the event says so. `admin_adds` works as for a channel, except that a group
+/// keeps it on unless told otherwise: `true` emits `["admin_adds", "true"]`,
+/// `false` emits `["admin_adds", "false"]`. `creator` is the signer, who
+/// becomes the owner; `members` are people added beside them.
+/// As the relay does, repeats and the creator are dropped from `members`
+/// before the [`MAX_GROUP_INITIAL_MEMBERS`] cap applies. The relay refuses
+/// the create if any of them, or the creator, is an agent. Check the relay's
+/// NIP-11 `buzz-groups` extension first: a relay without it refuses the type.
+pub fn build_create_group(
+    channel_id: Uuid,
+    name: &str,
+    about: Option<&str>,
+    creator: &str,
+    members: &[&str],
+    admin_adds: bool,
+) -> Result<EventBuilder, SdkError> {
+    if let Some(error) = buzz_core::channel::channel_name_error(name) {
+        return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
+    }
+    let creator = check_pubkey_hex(creator, "creator")?;
+    let mut people: Vec<String> = Vec::new();
+    for pubkey in members {
+        let pubkey = check_pubkey_hex(pubkey, "member")?;
+        if pubkey != creator && !people.contains(&pubkey) {
+            people.push(pubkey);
+        }
+    }
+    if people.len() > MAX_GROUP_INITIAL_MEMBERS {
+        return Err(SdkError::InvalidInput(format!(
+            "a group may start with at most {MAX_GROUP_INITIAL_MEMBERS} members besides its creator (got {})",
+            people.len()
+        )));
+    }
+    let mut extra = people
+        .iter()
+        .map(|pubkey| tag(&["p", pubkey]))
+        .collect::<Result<Vec<_>, _>>()?;
+    // A group without the tag keeps `admin_adds` on, so turning it off has to
+    // be said.
+    if !admin_adds {
+        extra.push(tag(&["admin_adds", "false"])?);
+    }
+    Ok(build_create_channel(
+        channel_id,
+        name,
+        Some(Visibility::Open),
+        Some(ChannelKind::Group),
+        about,
+        None,
+        false,
+        admin_adds,
+    )?
+    .tags(extra))
+}
+
+/// Longest group handle, in characters.
+pub const MAX_GROUP_HANDLE_LEN: usize = 64;
+
+/// Why `handle` is not a valid group handle, or `None` when it is: 1 to
+/// [`MAX_GROUP_HANDLE_LEN`] characters, each a lowercase ASCII letter, a
+/// digit or `-`. People mention a group as `@<handle>`.
+pub fn group_handle_error(handle: &str) -> Option<String> {
+    if handle.is_empty() || handle.len() > MAX_GROUP_HANDLE_LEN {
+        return Some(format!(
+            "group handle must be 1 to {MAX_GROUP_HANDLE_LEN} characters"
+        ));
+    }
+    if !handle
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Some(format!(
+            "group handle {handle:?} may use only lowercase letters, digits and -"
+        ));
+    }
+    None
+}
+
+/// The group-settings tags a kind:9007 or kind:9002 carries for a group:
+/// `["handle", <handle>]` and `["mentionable", "true"|"false"]`. `None`
+/// leaves a setting out. Only owners and admins may set them. Check the
+/// relay's NIP-11 `buzz-mentionable-groups` extension first: a relay without
+/// it does not honor them.
+pub fn group_settings_tags(
+    handle: Option<&str>,
+    mentionable: Option<bool>,
+) -> Result<Vec<Tag>, SdkError> {
+    let mut tags = Vec::new();
+    if let Some(handle) = handle {
+        if let Some(error) = group_handle_error(handle) {
+            return Err(SdkError::InvalidTag(error));
+        }
+        tags.push(tag(&["handle", handle])?);
+    }
+    if let Some(mentionable) = mentionable {
+        tags.push(tag(&[
+            "mentionable",
+            if mentionable { "true" } else { "false" },
+        ])?);
+    }
+    Ok(tags)
+}
+
+/// Build an edit event (kind 9002) for a group: its name, description
+/// (`about`), handle and whether it is mentionable. `None` leaves a setting
+/// unchanged; at least one must be given. See [`group_settings_tags`].
+pub fn build_update_group(
+    channel_id: Uuid,
+    name: Option<&str>,
+    about: Option<&str>,
+    handle: Option<&str>,
+    mentionable: Option<bool>,
+) -> Result<EventBuilder, SdkError> {
+    if name.is_none() && about.is_none() && handle.is_none() && mentionable.is_none() {
+        return Err(SdkError::InvalidTag(
+            "at least one of name, about, handle or mentionable must be provided".into(),
+        ));
+    }
+    if let Some(error) = name.and_then(buzz_core::channel::channel_name_error) {
+        return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
+    }
+    let mut tags = vec![tag(&["h", &channel_id.to_string()])?];
+    if let Some(name) = name {
+        tags.push(tag(&[
+            "name",
+            buzz_core::channel::canonical_channel_name(name),
+        ])?);
+    }
+    if let Some(about) = about {
+        tags.push(tag(&["about", about])?);
+    }
+    tags.extend(group_settings_tags(handle, mentionable)?);
+    Ok(EventBuilder::new(Kind::Custom(9002), "").tags(tags))
+}
+
+/// The tag a message carries for each group it mentions: `["g", <group
+/// id>]`. The message text still writes the mention as `@<handle>`; the
+/// relay notifies the group's current members. Check the relay's NIP-11
+/// `buzz-mentionable-groups` extension first.
+pub fn group_mention_tag(group_id: Uuid) -> Result<Tag, SdkError> {
+    tag(&["g", &group_id.to_string()])
+}
+
 /// Build a NIP-29 join-request event (kind 9021).
 pub fn build_join(channel_id: Uuid) -> Result<EventBuilder, SdkError> {
     let tags = vec![tag(&["h", &channel_id.to_string()])?];
@@ -4045,6 +4194,15 @@ mod tests {
     }
 
     #[test]
+    fn add_member_with_writer_role() {
+        let cid = uuid();
+        let pubkey = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";
+        let ev = sign(build_add_member(cid, pubkey, Some(MemberRole::Writer)).unwrap());
+        assert!(has_tag(&ev, "role", "writer"));
+        assert_eq!("writer".parse::<MemberRole>(), Ok(MemberRole::Writer));
+    }
+
+    #[test]
     fn add_member_without_role() {
         let cid = uuid();
         let pubkey = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";
@@ -4420,6 +4578,161 @@ mod tests {
         assert!(has_tag(&ev, "visibility", "open"));
         assert!(has_tag(&ev, "channel_type", "stream"));
         assert!(has_tag(&ev, "about", "General chat"));
+    }
+
+    /// A group create without admin-only adds says so, since a group with no
+    /// tag keeps `admin_adds` on. Mutation: drop the `["admin_adds", "false"]`
+    /// tag, or emit `true` regardless → RED.
+    #[test]
+    fn create_group_can_turn_admin_adds_off() {
+        let creator = "c".repeat(64);
+        let ev = sign(build_create_group(uuid(), "open-door", None, &creator, &[], false).unwrap());
+        let admin_adds: Vec<_> = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "admin_adds")
+            .collect();
+        assert_eq!(admin_adds.len(), 1, "exactly one admin_adds tag");
+        assert!(has_tag(&ev, "admin_adds", "false"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+    }
+
+    #[test]
+    fn group_handles_are_lowercase_letters_digits_and_hyphens() {
+        for ok in ["design", "design-team", "a", "team-2", &"x".repeat(64)] {
+            assert_eq!(group_handle_error(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "Design",
+            "design team",
+            "design_team",
+            "@design",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(group_handle_error(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn group_settings_tags_are_explicit_and_validated() {
+        let tags = group_settings_tags(Some("design"), Some(false)).unwrap();
+        let pairs: Vec<(String, String)> = tags
+            .iter()
+            .map(|t| {
+                (
+                    t.kind().to_string(),
+                    t.content().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("handle".into(), "design".into()),
+                ("mentionable".into(), "false".into())
+            ]
+        );
+        assert!(group_settings_tags(None, None).unwrap().is_empty());
+        assert!(group_settings_tags(Some("Design"), None).is_err());
+    }
+
+    #[test]
+    fn update_group_sends_only_the_settings_given() {
+        let cid = uuid();
+        let ev = sign(build_update_group(cid, None, None, None, Some(true)).unwrap());
+        assert_eq!(ev.kind.as_u16(), 9002);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "mentionable", "true"));
+        assert!(!ev
+            .tags
+            .iter()
+            .any(|t| matches!(t.kind().to_string().as_str(), "name" | "about" | "handle")));
+
+        let ev = sign(
+            build_update_group(cid, Some("# reviewers"), Some("d"), Some("reviewers"), None)
+                .unwrap(),
+        );
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "about", "d"));
+        assert!(has_tag(&ev, "handle", "reviewers"));
+        assert!(!ev
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "mentionable"));
+
+        assert!(build_update_group(cid, None, None, None, None).is_err());
+        assert!(build_update_group(cid, Some("##"), None, None, None).is_err());
+        assert!(build_update_group(cid, None, None, Some("no spaces"), None).is_err());
+    }
+
+    #[test]
+    fn group_mention_tag_names_the_group() {
+        let cid = uuid();
+        let tag = group_mention_tag(cid).unwrap();
+        assert_eq!(tag.kind().to_string(), "g");
+        assert_eq!(tag.content(), Some(cid.to_string().as_str()));
+    }
+
+    #[test]
+    fn create_group_is_open_with_admin_adds_and_its_members() {
+        let cid = uuid();
+        let creator = "c".repeat(64);
+        let member = "a".repeat(64);
+        let ev = sign(
+            build_create_group(
+                cid,
+                "# reviewers",
+                Some("Design reviewers"),
+                &creator,
+                &[&member, &member.to_ascii_uppercase(), &creator],
+                true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(ev.kind.as_u16(), 9007);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+        assert!(has_tag(&ev, "admin_adds", "true"));
+        assert!(has_tag(&ev, "about", "Design reviewers"));
+        let p_tags: Vec<String> = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "p")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect();
+        assert_eq!(
+            p_tags,
+            vec![member],
+            "a repeated member is named once, and the creator not at all"
+        );
+        assert!(build_create_group(cid, "##", None, &creator, &[], true).is_err());
+        assert!(build_create_group(cid, &"g".repeat(256), None, &creator, &[], true).is_err());
+        assert!(build_create_group(cid, "g", None, &creator, &["not-hex"], true).is_err());
+        assert!(build_create_group(cid, "g", None, "not-hex", &[], true).is_err());
+    }
+
+    /// The cap counts people besides the creator, once each, as the relay's
+    /// `initial_members` does. Mutation: check the cap before removing
+    /// repeats and the creator → RED.
+    #[test]
+    fn create_group_caps_members_after_removing_repeats_and_the_creator() {
+        let cid = uuid();
+        let creator = "c".repeat(64);
+        let people: Vec<String> = (0..MAX_GROUP_INITIAL_MEMBERS)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        let mut members: Vec<&str> = people.iter().map(String::as_str).collect();
+        members.push(&people[0]);
+        members.push(&creator);
+        assert!(build_create_group(cid, "g", None, &creator, &members, true).is_ok());
+        let one_more = "f".repeat(64);
+        members.push(&one_more);
+        assert!(build_create_group(cid, "g", None, &creator, &members, true).is_err());
     }
 
     #[test]

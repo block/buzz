@@ -84,16 +84,37 @@ async fn listener_thread_route_requires_both_listener_auth_and_target_scoped_con
         .unwrap()
     };
     let path = "/operator/listener/threads";
-    let body = serde_json::json!({"registration":proof(&format!("http://{INGRESS_HOST}{path}"))})
-        .to_string();
+    let valid = proof(&format!("http://{INGRESS_HOST}{path}"));
+    let body = serde_json::json!({"registrations":[&valid]}).to_string();
     let denied =
         signed_operator_request(state.clone(), &outsider, "POST", path, Some(body.clone())).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let wrong =
-        serde_json::json!({"registration":proof("http://wrong.example/operator/listener/threads")})
+        serde_json::json!({"registrations":[proof("http://wrong.example/operator/listener/threads")]})
             .to_string();
     let denied = signed_operator_request(state.clone(), &listener, "POST", path, Some(wrong)).await;
     assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    for invalid in [
+        serde_json::json!({"registrations":[]}),
+        serde_json::json!({"registrations":[&valid, &valid]}),
+    ] {
+        let response = signed_operator_request(
+            state.clone(),
+            &listener,
+            "POST",
+            path,
+            Some(invalid.to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM operator_listener_threads WHERE community_id=$1")
+            .bind(community)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "invalid registration bodies must have no effect");
     let response =
         signed_operator_request(state.clone(), &listener, "POST", path, Some(body.clone())).await;
     assert_eq!(response.status(), StatusCode::OK);

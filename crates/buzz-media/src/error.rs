@@ -60,6 +60,9 @@ pub enum MediaError {
     TokenExpired,
     #[error("timestamp out of window")]
     TimestampOutOfWindow,
+    /// This one listed object version could not supply stable, bounded receipt data.
+    #[error("{0}")]
+    InvalidObjectVersion(String),
     #[error("storage error: {0}")]
     StorageError(String),
     #[error("internal error")]
@@ -84,6 +87,9 @@ pub enum MediaError {
     CommunityWriteFenced,
     #[error("media service temporarily unavailable")]
     ServiceUnavailable,
+    /// An image variant needs building and every build slot is taken.
+    #[error("image variant is being prepared; retry shortly")]
+    VariantBusy,
     /// An access-policy lookup failed. Legacy responses match
     /// [`MediaError::ServiceUnavailable`]; Strict mode uses the NIP-FI body.
     #[error("media service temporarily unavailable")]
@@ -187,6 +193,15 @@ impl MediaError {
 impl IntoResponse for MediaError {
     fn into_response(self) -> Response {
         let (status, msg) = match &self {
+            Self::VariantBusy => {
+                let body = axum::Json(serde_json::json!({"error": self.to_string()}));
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(axum::http::header::RETRY_AFTER, "1")],
+                    body,
+                )
+                    .into_response();
+            }
             Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
             Self::DisallowedContentType(_) => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, self.to_string())
@@ -244,7 +259,10 @@ impl IntoResponse for MediaError {
             | Self::InvalidVideo
             | Self::InvalidImage
             | Self::MetadataForbidden => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
-            Self::Io(_) | Self::StorageError(_) | Self::Internal => {
+            Self::Io(_)
+            | Self::StorageError(_)
+            | Self::InvalidObjectVersion(_)
+            | Self::Internal => {
                 tracing::error!(error = %self, "media storage error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }

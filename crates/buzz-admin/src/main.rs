@@ -22,12 +22,16 @@
 // Test code may use the production bans in clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+mod backfills;
+mod clean_gin;
 mod communities;
 mod deletions;
+mod media_backfill;
 mod membership_policy;
 mod nip_fi;
 mod nip_fi_policy;
 mod search_index;
+mod tune_gin;
 mod user_deletions;
 
 use std::future::Future;
@@ -98,6 +102,15 @@ enum Command {
     RepublishMembers,
     /// List all relay members.
     ListMembers,
+    /// Build the stored rows `GET /buzz/v1/me/activity` reads, so a person's
+    /// first read does not have to: every conversation's latest message, and
+    /// that of every thread with a reply in the last 30 days.
+    ///
+    /// Run once per community after every relay runs the release that keeps
+    /// these rows, and after `scripts/maintenance/backfill-activity.sql`.
+    /// Safe while the relay serves, and safe to run again: it rebuilds only
+    /// rows that are missing or behind.
+    WarmActivity,
     /// Generate a new Nostr keypair (for bootstrapping).
     GenerateKey,
     /// Run pending database migrations.
@@ -114,6 +127,14 @@ enum Command {
         #[arg(long, default_value_t = buzz_db::partition::PARTITION_MANAGER_MONTHS_AHEAD)]
         months_ahead: u32,
     },
+    /// Flush GIN pending lists on the writer, one bounded transaction per leaf.
+    CleanGinPendingLists(clean_gin::CleanGinArgs),
+    /// Tune GIN storage parameters (`gin_pending_list_limit`, `fastupdate`), one bounded transaction per leaf.
+    TuneGinIndex(tune_gin::TuneGinArgs),
+    /// Verify this relay community's audit hash chain from its first entry
+    /// and print its head. Record the head elsewhere: a later run that
+    /// reports an earlier head means entries were cut from the end.
+    AuditVerify,
     /// Inspect deployment-wide Buzz product feedback.
     ProductFeedback {
         #[command(subcommand)]
@@ -133,6 +154,8 @@ enum Command {
     NipFiPolicy(nip_fi_policy::Args),
     /// Open or close a community to non-members, or inspect it.
     MembershipPolicy(membership_policy::Args),
+    /// Inspect and control operator-managed data backfills.
+    Backfills(backfills::Args),
     /// Durable CLI-only whole-community deletion control plane.
     Deletions {
         #[command(subcommand)]
@@ -142,6 +165,11 @@ enum Command {
     SearchIndex {
         #[command(subcommand)]
         command: search_index::SearchIndexCommand,
+    },
+    /// Import retained S3 upload records for deletion lookups across all communities.
+    MediaBackfill {
+        #[command(subcommand)]
+        command: media_backfill::Command,
     },
     /// Preview real user memberships or manage synthetic user-deletion requests.
     UserDeletions {
@@ -159,9 +187,8 @@ enum Command {
         #[arg(long)]
         channel: Option<String>,
 
-        /// Relay private key (hex) for signing events. Falls back to
-        /// BUZZ_RELAY_PRIVATE_KEY env var. If neither is set, generates
-        /// an ephemeral key (events will be unverifiable after restart).
+        /// Relay private key (hex) for signing events. Falls back to the
+        /// BUZZ_RELAY_PRIVATE_KEY env var; one of them is required.
         #[arg(long)]
         relay_key: Option<String>,
     },
@@ -240,21 +267,31 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::StorageSnapshot { max_objects } => cmd_storage_snapshot(max_objects).await,
         Command::PartitionAudit { months_ahead } => cmd_partition_audit(months_ahead).await,
+        Command::CleanGinPendingLists(args) => clean_gin::run(args).await,
+        Command::TuneGinIndex(args) => tune_gin::run(args).await,
+        Command::AuditVerify => cmd_audit_verify().await,
         Command::AddMember { pubkey, role } => cmd_add_member(pubkey, role).await,
         Command::RemoveMember { pubkey, role } => cmd_remove_member(pubkey, role).await,
         Command::RepublishMembers => cmd_republish_members().await,
         Command::ListMembers => cmd_list_members().await,
+        Command::WarmActivity => cmd_warm_activity().await,
         Command::ProductFeedback {
             command: ProductFeedbackCommand::List { limit },
         } => cmd_list_product_feedback(limit).await,
         Command::Communities { command } => communities::run(command).await,
         Command::Deletions { command } => deletions::run(command).await,
+        Command::MediaBackfill { command } => media_backfill::run(command)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::UserDeletions { command } => user_deletions::run(command).await,
         Command::SearchIndex { command } => search_index::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
         Command::MembershipPolicy(args) => membership_policy::run(args)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
+        Command::Backfills(args) => backfills::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)
@@ -465,6 +502,32 @@ async fn cmd_partition_audit(months_ahead: u32) -> Result<i32> {
     Ok(code)
 }
 
+/// Exit 0 with the head when the chain verifies, 2 when it is broken.
+async fn cmd_audit_verify() -> Result<i32> {
+    let db = connect_db().await?;
+    let tenant = resolve_admin_tenant(&db).await?;
+    let audit =
+        buzz_audit::AuditService::new(buzz_db::AuditLog::connect(&db_config_from_env()).await?);
+    let (code, report) = match audit.verify_from_genesis(tenant.community()).await {
+        Ok(head) => (
+            0,
+            serde_json::json!({"verified": true, "head": head.map(|(seq, hash)| serde_json::json!({
+                "seq": seq, "hash": hex::encode(hash),
+            }))}),
+        ),
+        Err(
+            e @ (buzz_audit::AuditError::ChainViolation { .. }
+            | buzz_audit::AuditError::HashMismatch { .. }),
+        ) => (
+            2,
+            serde_json::json!({"verified": false, "error": e.to_string()}),
+        ),
+        Err(e) => return Err(e.into()),
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(code)
+}
+
 /// Exit nonzero only when the audit is incomplete or a table cannot serve.
 fn partition_audit_exit_code(outcome: PartitionAuditOutcome) -> i32 {
     match outcome {
@@ -656,6 +719,24 @@ async fn cmd_republish_members() -> Result<i32> {
     Ok(0)
 }
 
+async fn cmd_warm_activity() -> Result<i32> {
+    let db = connect_db().await?;
+    let tenant = resolve_admin_tenant(&db).await?;
+    let warmed = db.warm_activity(tenant.community()).await?;
+    println!(
+        "rebuilt {} conversation rows and {} thread rows",
+        warmed.channels, warmed.threads
+    );
+    if warmed.skipped > 0 {
+        eprintln!(
+            "error: {} rows were not rebuilt; run the command again",
+            warmed.skipped
+        );
+        return Ok(4);
+    }
+    Ok(0)
+}
+
 async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
     let db = connect_db().await?;
     let feedback = db
@@ -821,34 +902,17 @@ async fn reconcile_channels(
     use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
     use buzz_db::event::EventQuery;
 
+    // Reads of group state that name no author return only rows the active
+    // relay key signed, so every event this command writes must use it.
+    let key_hex = relay_key_arg
+        .or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("reconcile-channels requires --relay-key or BUZZ_RELAY_PRIVATE_KEY")
+        })?;
+    let relay_keys =
+        Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?;
+
     let db = connect_db().await?;
-
-    // Resolve relay signing key: arg > env > ephemeral. Force-republish must
-    // never use an ephemeral key because it replaces an existing authoritative
-    // snapshot.
-    let configured_relay_key =
-        relay_key_arg.or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok());
-    if channel_arg.is_some() && configured_relay_key.is_none() {
-        return Err(anyhow::anyhow!(
-            "--channel requires --relay-key or BUZZ_RELAY_PRIVATE_KEY"
-        ));
-    }
-    let relay_keys = match configured_relay_key {
-        Some(key_hex) => {
-            Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?
-        }
-        None => {
-            let k = Keys::generate();
-            eprintln!(
-                "Warning: no relay key provided — using ephemeral key {}",
-                k.public_key().to_hex()
-            );
-            eprintln!("Events signed with this key won't be verifiable after this run.");
-            eprintln!("Pass --relay-key or set BUZZ_RELAY_PRIVATE_KEY for production use.");
-            k
-        }
-    };
-
     let tenant = resolve_admin_tenant(&db).await?;
     let target_channel = channel_arg
         .as_deref()
@@ -908,7 +972,12 @@ async fn reconcile_channels(
         if target_channel.is_none() {
             // kind:39000 — channel metadata
             {
-                let tags = buzz_db::channel::group_metadata_tags(channel, &members)
+                // This backfill cannot read the relay's mentionable-groups
+                // switch, so it never advertises a group as mentionable; the
+                // relay adds the flag back on the group's next edit or
+                // re-emission.
+                let channel = channel.clone().publishing_mentionable(false);
+                let tags = buzz_db::channel::group_metadata_tags(&channel, &members)
                     .into_iter()
                     .map(Tag::parse)
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1084,6 +1153,12 @@ mod tests {
     fn unpublished_disconnect_after_removal_asks_for_a_rerun() {
         assert_eq!(removed_exit_code(false), 6);
         assert_eq!(removed_exit_code(true), 0);
+    }
+
+    #[test]
+    fn parses_audit_verify() {
+        let cli = Cli::try_parse_from(["buzz-admin", "audit-verify"]).expect("parse audit-verify");
+        assert!(matches!(cli.command, Command::AuditVerify));
     }
 
     #[test]

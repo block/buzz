@@ -290,6 +290,10 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `set-presence` | Set presence status |
 | | `set-status` | Set or clear your NIP-38 profile status; `--expires` takes a unix time or `30m`/`2h`/`1d`/`1w` |
 | | `status` | Read NIP-38 statuses (default: yours); expired or cleared are omitted |
+| `agents` | `archive` | Archive an identity (NIP-IA kind 9035) |
+| | `unarchive` | Unarchive an identity (kind 9036) |
+| | `archived` | Read the relay's verified archive snapshot |
+| | `delete-record` | Delete your record for an agent (kind 30177) from the relay |
 | `workflows` | `list` | List workflows |
 | | `get` | Get workflow definition |
 | | `create` | Create a workflow |
@@ -398,7 +402,7 @@ A stale version returns conflict (exit 5). Ambiguous write failures return
 `delivery_unknown` with `retryable:false` and the original digest: **read before
 retrying**, and do not blindly re-run against a newly fetched version.
 
-The signer must be a current channel member and a repository manager, directly
-or through an unrestricted, valid NIP-OA owner attestation; permission to push is
-not permission to change the default. See the
+To run `set`, the signer needs admin-level authority in the repository's bound
+channel. An agent can use a live stored `manage` grant from its recorded owner,
+whose current role in that channel must also be admin or higher. See the
 [protocol and authorization contract](../../docs/git-on-object-storage.md#default-branch-management).

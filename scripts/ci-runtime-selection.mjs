@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
 
 const filters = JSON.parse(process.env.FILTER_OUTPUTS);
-let runAll = false;
+// The merge queue skips the path filter and runs every suite.
+let runAll = process.env.GITHUB_EVENT_NAME === "merge_group";
 if (process.env.GITHUB_EVENT_NAME === "pull_request") {
   const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
   const count = event.pull_request.changed_files;
@@ -14,14 +15,9 @@ if (process.env.GITHUB_EVENT_NAME === "pull_request") {
   // potentially incomplete list to skip a runtime suite.
   runAll = count >= 3000;
 }
-for (const key of [
-  "rust",
-  "desktop",
-  "desktop-rust",
-  "web",
-]) {
+for (const key of ["rust", "git-gate", "web"]) {
   assert.ok(
-    ["true", "false"].includes(filters[key]),
+    runAll || ["true", "false"].includes(filters[key]),
     `Invalid ${key} selection`,
   );
   appendFileSync(

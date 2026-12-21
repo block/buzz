@@ -16,8 +16,8 @@ infrastructure: this adds no agent scheduler or publisher.
 Send `POST /operator/listener/threads` with the existing configured listener's
 NIP-98 authentication, signed for the exact
 `RELAY_OPERATOR_API_ORIGIN + /operator/listener/threads`, including the exact
-request-body hash. The existing replay guard applies. The body's `registration`
-field contains one full signed Nostr event object.
+request-body hash. The existing replay guard applies. The body's `registrations`
+array must contain exactly one full signed Nostr event object.
 Use the existing `KIND_OPERATOR_LISTENER_REGISTRATION` kind. The event is signed
 by the target agent and has exactly one `p` tag naming the configured listener
 and one `u` tag naming that same canonical endpoint. Its timestamp must be within
@@ -46,8 +46,9 @@ tuple. One tuple per request makes persistence atomic.
 Renew owned active conversation bindings through the client's existing listener
 registration maintenance; no additional poller is required. Expiry is real:
 a plain reply after both the watch/target lease have lapsed cannot reactivate
-its own delivery. The client must renew before expiry or establish a fresh
-explicitly addressed conversation.
+its own delivery. Removing or letting the target registration expire ends the
+consent for its existing watches. Register the watch again with fresh target
+consent after re-registering a target.
 
 `DELETE /operator/listener/threads` uses the same listener NIP-98 authentication
 and body `{community_id, channel_id, root_event_id, pubkey}`. `pubkey` is the target
@@ -79,14 +80,18 @@ feed the same durable intake path. Do not widen webhook freshness as recovery.
 
 ## Deployment compatibility
 
-Migration 0117 adds one tenant-owned table, its indexes, and a nullable outbox
-metadata column. Apply it before or with the release that lists the table.
-Older community deletion executors skip unknown tables, so use an executor
-release that includes this table before enabling writers and while rows exist.
+Migration `20261221144843_operator_listener_threads.sql` adds the tenant-owned watch
+table and its indexes, a generation on listener registrations, and nullable
+root and generation columns on the delivery outbox. Apply it before or with the release that lists the table.
+Older deletion executors can skip unknown tables. Before allowing writes, upgrade
+every deletion executor, including separately deployed drain jobs, or suspend
+them and wait for in-flight deletions to finish. Resume only upgraded executors.
+Verify that deleting a test community removes its watches and leaves another
+community's watches intact. Keep compatible executors while any watches remain.
 Auto-migration rollback to an older binary
 requires `BUZZ_AUTO_MIGRATE=false`, as for any unknown newer migration.
 
-Deploy support on all delivery workers and the compatible consumer **before**
-registering watches. Old workers omit the new classification and old consumers
+Deploy support on all registration writers, delivery workers and the compatible
+consumer **before** registering watches. Old workers omit the new classification and old consumers
 may reject plain replies; mixed-version delivery is not a supported activation.
 No existing watches or registrations are enrolled by this change.

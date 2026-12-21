@@ -41,6 +41,8 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 pub mod checker;
+pub mod git_land;
+pub mod nip_fi;
 pub mod transitions;
 
 use serde::{Deserialize, Serialize};

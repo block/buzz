@@ -29,7 +29,7 @@ struct ThreadBinding {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
-    registration: nostr::Event,
+    registrations: [nostr::Event; 1],
 }
 
 #[derive(Deserialize)]
@@ -114,8 +114,9 @@ pub async fn register_listener_threads(
         .relay_operator_api_origin
         .as_deref()
         .ok_or_else(|| internal_error("operator API origin is not configured"))?;
+    let [registration] = request.registrations;
     let (binding, target, root) = parse_registration(
-        &request.registration,
+        &registration,
         &listener,
         &format!("{origin}{PATH}"),
         nostr::Timestamp::now().as_secs(),
@@ -132,7 +133,10 @@ pub async fn register_listener_threads(
         .await
         .map_err(database_error)?;
     if !accepted {
-        return Err(api_error(StatusCode::FORBIDDEN, "thread registration unavailable: verify target registration, membership, root and capacity"));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "thread registration unavailable: verify target registration, membership, root and capacity",
+        ));
     }
     Ok(Json(
         serde_json::json!({"expires_after_seconds":buzz_db::operator_listener_threads::THREAD_WATCH_RETENTION.num_seconds()}),

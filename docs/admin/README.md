@@ -157,6 +157,8 @@ can be a break-glass root, silently discarding it would be a lockout.
 | Resolve reports (dismiss, escalate, delete, kick, ban, timeout) | ✓ | ✓ |
 | Update feedback status | ✓ | ✓ |
 | Manage operator roster (`GET/PUT/DELETE /operators`) | ✓ | ✗ |
+| Read or change the deployment migration write limit | ✓ | ✗ |
+| Read or change an agent's message rate tier | ✓ | ✗ |
 
 Capability checks are server-authoritative; the desktop console hides Staffing
 tab controls for Moderators as a UX convenience only.
@@ -200,6 +202,8 @@ Only the exact value `disabled` is accepted.
 | Moderation reads | signed, any staff role | served to anyone who can reach the relay |
 | Writes (resolve, ban, timeout, delete, lift, feedback status) | signed, role-checked | refused (`403`) |
 | Staffing (`/operators`) | signed Operator | refused (`403`) |
+| Migration write limit (`/migration-write-limit`) | signed Operator | refused (`403`) |
+| Agent rate tiers (`/agents/:pubkey/rate-tier`) | signed Operator | refused (`403`) |
 
 **What disabled mode exposes**, in every community the relay hosts, to anyone
 who can send it an HTTP request:
@@ -253,6 +257,119 @@ other variables:
 | `BUZZ_ADMIN_AUTH=nip98` with a malformed `RELAY_OWNER_PUBKEY` | startup error |
 | `BUZZ_ADMIN_AUTH` junk value | startup error |
 | `BUZZ_ADMIN_AUTH` without `BUZZ_ADMIN_HOST` | warn + ignore |
+
+## Pause or throttle migration writes
+
+Use `GET /api/admin/v1/migration-write-limit` on the admin host to read the
+deployment's limit. Set it with `PUT` and a body such as
+`{"eventsPerMinute": 12}`. Both return the same JSON shape. Both require a
+NIP-98 signature from a relay Operator. Sign the exact PUT body with the
+NIP-98 payload tag.
+
+The limit is a whole number from 0 to 60,000 signed events per minute. It
+defaults to 12, which refills one permit every five seconds. Idle time can
+accumulate at most two permits. This lets an importer create a channel and send
+its first membership batch back-to-back. The relay checks the signature and
+write authorization before taking a permit. A channel create or a batch of
+membership changes uses one permit. An authorized attempt can spend a permit
+even if a storage conflict later prevents the write. The relay queues no writes.
+
+Importers label every event they send with a signed tag of the form
+`["migration","example-import"]`. Channel creation (kind 9007) and each
+membership batch (kind 9000) with this exact two-element tag and a nonempty
+source label share the budget. The relay rejects the tag on other event kinds.
+WebSocket `EVENT` and HTTP
+`POST /events` share the budget across communities, channels, senders,
+and relay replicas. The tag classifies workload. Usual signature,
+membership, and scope rules still apply. Unsigned API bodies, relay-generated
+side effects, and legacy clients that send untagged events use their
+existing paths.
+
+Set the limit to zero to block new tagged admissions. Writes that already
+received a permit can finish, including their side effects. An authorized retry
+of the same signed event returns `duplicate:` if the event is still stored.
+Raise the limit to resume admission. The relay calculates refill since the last
+grant using the new rate. The two-permit cap still applies. No restart is needed.
+
+All replicas must use the same Redis database. Redis orders changes and
+admissions atomically and supplies the clock. A successful update applies
+to every later check. The override has no expiry. Preserve the Redis key
+`buzz:ratelimit:migration_writes` across Redis restarts and failovers if the
+limit must survive them. A missing override uses the default. Give each
+independent relay deployment its own Redis database.
+
+The migration limit returns HTTP `429` for throttled or paused writes and `503`
+if it cannot check the budget. Both responses carry `Retry-After`. WebSocket
+sends a negative `OK` with the same message as the HTTP error body. The quota
+message has the form `rate-limited: quota exceeded; retry in 5s`. A pause uses
+a five-second delay. If the migration budget is unavailable, the message is
+`rate-limited: shared admission unavailable`. That `503` includes `"sent": false`
+and a five-second retry delay. When a Redis outage also prevents the earlier
+per-sender admission check on `POST /events`, that check returns `503` with the
+same error message and omits `Retry-After` and `"sent"`.
+Preserve pending work and add jitter before retrying. Sign a fresh NIP-98
+proof for each HTTP attempt.
+
+A Redis error or invalid stored value fails admission closed for tagged
+writes. GET and PUT return `503` for limit storage errors after authentication.
+If the shared Redis outage also prevents NIP-98 replay checking, the admin
+API refuses authentication through its usual path. When a PUT times out, read
+the current limit with a fresh signed GET before retrying because Redis may
+have applied the update.
+
+Roll this relay version out to all replicas before relying on this control.
+Every importer version that should respond to the pause must emit the signed
+tag on each write.
+
+## Raise an agent's message rate limit
+
+Each agent identity has a message rate tier. The relay counts an agent's
+non-ephemeral WebSocket publish attempts and scheduled-send release attempts
+per minute against its tier's limit. An attempt counts even if the relay later
+refuses the event:
+
+| Tier | Limit setting | Default |
+|---|---|---|
+| `standard` | `BUZZ_RATE_LIMIT_AGENT_STANDARD_MESSAGES_PER_MIN` | 120 |
+| `elevated` | `BUZZ_RATE_LIMIT_AGENT_ELEVATED_MESSAGES_PER_MIN` | 300 |
+| `platform` | `BUZZ_RATE_LIMIT_AGENT_PLATFORM_MESSAGES_PER_MIN` | 600 |
+
+A higher tier never gets a lower limit than the tier below it. If a setting is
+lower than the tier below, the relay uses the lower tier's limit instead. For
+example, with standard at 400 and elevated at 300, `elevated` gets 400.
+
+Agents also share the WebSocket frame limit with humans:
+`BUZZ_RATE_LIMIT_HUMAN_WS_EVENTS_PER_SEC` (default 10) times a 5-second window,
+so 50 frames per 5 seconds by default. Every `EVENT` (ephemeral or not), `REQ`,
+`COUNT` and artifact sync frame counts against it, and the relay checks it
+before the message limit. At the defaults, a `platform` agent that sends 600
+events a minute uses its whole frame budget and has none left for
+subscriptions or bursts. A tier limit above 60 times the per-second setting has
+no effect on WebSocket writes unless you raise that setting too.
+
+Every agent starts at `standard`. Use
+`GET /api/admin/v1/agents/:pubkey/rate-tier` on the admin host to read an
+agent's tier. Set it with `PUT` and a body such as `{"tier": "elevated"}`. Both
+return `{"pubkey": "<hex>", "tier": "elevated", "messagesPerMinute": 300}`.
+Both require a NIP-98 signature from a relay Operator. Sign the exact PUT body
+with the NIP-98 payload tag. Setting `standard` removes the stored tier.
+
+A tier belongs to the agent's pubkey and applies in every community the
+deployment hosts. It applies to WebSocket `EVENT` writes and to scheduled
+sends at release. Each community still counts the agent's messages
+separately. The tier has no effect on human users. `POST /events` checks the
+per-pubkey API call limit, not the message limit, so a tier does not change it.
+
+The relay reads the tier on every agent message check, so a change applies at
+the next quota check on every replica without a restart. A scheduled send that
+the relay already deferred for the rate limit keeps its retry time. Tiers are
+stored in the Redis hash `buzz:ratelimit:agent_tiers`, keyed by lowercase
+pubkey hex. All replicas must use the same Redis database. Preserve that key across Redis restarts and
+failovers if tiers must survive them. If the hash is lost or holds an unknown
+tier, agents get the `standard` limit, which is the lowest, and the relay logs a
+warning with the agent's pubkey. If the relay cannot reach Redis, it refuses the
+agent's write, as it does when the quota counters are unavailable. GET and PUT
+return `503` for tier storage errors after authentication.
 
 ## Content Security Policy
 
@@ -358,8 +475,9 @@ the delete preview. It prints the member npubs and message `note`/`nevent` ids
 to paste. Rerunning it restores the seeded state, including deleted messages,
 restrictions, kicked message authors and feedback status. It refuses, writing
 nothing, while a seeded report or admin action is still in progress; finish or
-cancel it first. To use it from the desktop admin console with `just dev`, add
-these to `.env` and restart `just dev`:
+cancel it first. To use it from the desktop admin console (the desktop app
+lives in [block/buzz-app](https://github.com/block/buzz-app)), add these to
+`.env` and restart the relay:
 
 ```bash
 BUZZ_ADMIN_HOST=admin.localhost:3000
@@ -494,6 +612,21 @@ rejection, before authentication).
   Returns `409` if the target is config-backed.
 - `DELETE /api/admin/v1/operators/:pubkey`
   Returns `409` if the target is config-backed.
+- `GET /api/admin/v1/agents/:pubkey/rate-tier`
+- `PUT /api/admin/v1/agents/:pubkey/rate-tier`
+  Body: `{"tier": "standard|elevated|platform"}`
+
+### Backfill routes (Operator only)
+
+Operator-managed data backfills; `docs/data-backfills.md` has the contract.
+Every route requires `nip98` mode and a configured or roster-granted
+Operator. The relay-owner fallback alone is refused: list the owner key in
+`RELAY_OPERATOR_PUBKEYS`, or grant Operator to another key.
+
+- `GET /api/admin/v1/backfills`
+- `GET /api/admin/v1/backfills/:id`
+- `POST /api/admin/v1/backfills/:id/{start|pause|resume|retry|validate}`
+  Body: `{"requestId": "<uuid>"}`. Repeating a request ID replays its outcome.
 
 Report reads accept optional `communityId`, `status`, `reportType`, `targetKind`,
 `after`, `before`, `scope`, and `limit` parameters. Limits are capped at 200. Feedback is

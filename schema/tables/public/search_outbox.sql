@@ -14,6 +14,7 @@ CREATE TABLE search_outbox (
     event_created_at TIMESTAMPTZ NOT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     parked_at        TIMESTAMPTZ,
+    generation       BIGINT,
     PRIMARY KEY (community_id, id)
 );
 CREATE INDEX search_outbox_queue ON search_outbox (created_at);
@@ -21,3 +22,4 @@ CREATE INDEX search_outbox_community_queue ON search_outbox (community_id, creat
 CREATE INDEX search_outbox_active_queue ON search_outbox (created_at) WHERE parked_at IS NULL;
 CREATE INDEX search_outbox_active_community_queue ON search_outbox (community_id, created_at) WHERE parked_at IS NULL;
 CREATE INDEX search_outbox_parked_queue ON search_outbox (parked_at) WHERE parked_at IS NOT NULL;
+CREATE INDEX search_outbox_generation ON search_outbox (generation) WHERE generation IS NOT NULL;

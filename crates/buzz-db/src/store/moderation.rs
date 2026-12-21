@@ -221,15 +221,16 @@ pub async fn insert_report(
     let row = sqlx::query(
         r#"
         INSERT INTO moderation_reports (
-            community_id, report_event_id, reporter_pubkey, target_kind,
+            id, community_id, report_event_id, reporter_pubkey, target_kind,
             target_event_id, target_pubkey, target_blob_sha256, channel_id,
             report_type, note, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (community_id, report_event_id) DO UPDATE SET
             report_event_id = EXCLUDED.report_event_id
         RETURNING id
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(report.report_event_id)
     .bind(report.reporter_pubkey)
@@ -237,7 +238,7 @@ pub async fn insert_report(
     .bind(target_event_id)
     .bind(target_pubkey)
     .bind(target_blob_sha256)
-    .bind(report.channel_id)
+    .bind(crate::channel_to_db(report.channel_id))
     .bind(report.report_type)
     .bind(report.note)
     .bind(initial_status)
@@ -394,6 +395,14 @@ pub async fn ban_member(
     .execute(tx.conn())
     .await?;
     crate::relay_invite::revoke_banned_issuer_invites(tx.conn(), community, pubkey).await?;
+    // The ban ends the pending scheduled sends of this key and of its agents.
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Pubkey(pubkey),
+        "banned",
+        Utc::now().timestamp(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -476,13 +485,15 @@ pub async fn unban_member_with_audit(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, actor_authority
-        ) VALUES ($1, $2, 'unban', $3, $4)
+            id, community_id, actor_pubkey, action, target_pubkey, channel_id, actor_authority
+        ) VALUES ($1, $2, $3, 'unban', $4, $5, $6)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(actor)
     .bind(pubkey)
+    .bind(crate::HOME_CHANNEL_ID)
     .bind(actor_authority)
     .execute(tx.conn())
     .await?;
@@ -531,13 +542,15 @@ pub async fn untimeout_member_with_audit(
     sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, actor_authority
-        ) VALUES ($1, $2, 'untimeout', $3, $4)
+            id, community_id, actor_pubkey, action, target_pubkey, channel_id, actor_authority
+        ) VALUES ($1, $2, $3, 'untimeout', $4, $5, $6)
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(actor)
     .bind(pubkey)
+    .bind(crate::HOME_CHANNEL_ID)
     .bind(actor_authority)
     .execute(tx.conn())
     .await?;
@@ -660,6 +673,15 @@ pub async fn restriction_state_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
+    let value = restriction_state_on(&mut connection, community, pubkey).await?;
+    Ok(ReadAt { value, read_at })
+}
+
+pub(crate) async fn restriction_state_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: &[u8],
+) -> Result<RestrictionState> {
     let row = sqlx::query(
         r#"
         SELECT
@@ -680,16 +702,13 @@ pub async fn restriction_state_read_at(
     )
     .bind(community.as_uuid())
     .bind(pubkey)
-    .fetch_one(&mut *connection)
+    .fetch_one(connection)
     .await?;
 
-    Ok(ReadAt {
-        value: RestrictionState {
-            banned: row.try_get("banned")?,
-            own_banned: row.try_get("own_banned")?,
-            muted_until: row.try_get("muted_until")?,
-        },
-        read_at,
+    Ok(RestrictionState {
+        banned: row.try_get("banned")?,
+        own_banned: row.try_get("own_banned")?,
+        muted_until: row.try_get("muted_until")?,
     })
 }
 
@@ -805,32 +824,33 @@ pub async fn insert_action(
         action.channel_id,
     )
     .await?;
-    let row = sqlx::query(
+    let id = buzz_core::new_row_id();
+    sqlx::query(
         r#"
         INSERT INTO moderation_actions (
-            community_id, actor_pubkey, action, target_pubkey, target_event_id,
+            id, community_id, actor_pubkey, action, target_pubkey, target_event_id,
             channel_id, reason_code, public_reason, private_reason, matched_principal,
             actor_authority
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        RETURNING id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         "#,
     )
+    .bind(id)
     .bind(community.as_uuid())
     .bind(action.actor_pubkey)
     .bind(action.action)
     .bind(action.target_pubkey)
     .bind(action.target_event_id)
-    .bind(action.channel_id)
+    .bind(crate::channel_to_db(action.channel_id))
     .bind(action.reason_code)
     .bind(action.public_reason)
     .bind(action.private_reason)
     .bind(action.matched_principal)
     .bind(action.actor_authority.unwrap_or("community"))
-    .fetch_one(tx.conn())
+    .execute(tx.conn())
     .await?;
     tx.commit().await?;
 
-    Ok(row.try_get("id")?)
+    Ok(id)
 }
 
 /// List audit rows, newest first (`buzz moderation audit`).
@@ -876,7 +896,7 @@ fn row_to_report(row: sqlx::postgres::PgRow) -> Result<ReportRecord> {
         report_event_id: row.try_get("report_event_id")?,
         reporter_pubkey: row.try_get("reporter_pubkey")?,
         target,
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         report_type: row.try_get("report_type")?,
         note: row.try_get("note")?,
         status: row.try_get("status")?,
@@ -907,7 +927,7 @@ fn row_to_action(row: sqlx::postgres::PgRow) -> Result<ActionRecord> {
         action: row.try_get("action")?,
         target_pubkey: row.try_get("target_pubkey")?,
         target_event_id: row.try_get("target_event_id")?,
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         reason_code: row.try_get("reason_code")?,
         public_reason: row.try_get("public_reason")?,
         private_reason: row.try_get("private_reason")?,
@@ -1645,8 +1665,7 @@ mod wrong_scope_tests {
             db.lookup_community_by_host(Scope::Home(community), "example.test")
                 .await,
         );
-        // The operator-table and admin-action calls are fleet scoped.
-        invalid_data(db.list_relay_operators(Scope::Home(community)).await);
+        // The admin-action calls are fleet scoped.
         invalid_data(
             db.get_admin_action(Scope::Home(community), Uuid::new_v4())
                 .await,

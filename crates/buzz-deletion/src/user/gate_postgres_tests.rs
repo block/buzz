@@ -567,12 +567,13 @@ async fn operator_skip_and_missing_account_survive_restart_without_a_delete_call
         let mut options = f.options();
         options.next_step = true;
         let expected = if skip {
-            assert!(f
-                .db
-                .user_deletion_store()
-                .submit(&f.pubkey, "submitter", None)
-                .await
-                .is_err());
+            let separate =
+                f.db.user_deletion_store()
+                    .submit(&f.pubkey, "submitter", None)
+                    .await
+                    .unwrap();
+            assert_ne!(separate.id, f.id);
+            assert_eq!(separate.status, "inventoried");
             assert_eq!(f.run("skip", &options).await.unwrap(), 0);
             super::operator_skip()
         } else {
@@ -604,7 +605,9 @@ async fn operator_skip_and_missing_account_survive_restart_without_a_delete_call
             .unwrap();
         assert_eq!(final_stage.metadata_json["result"], expected);
         assert_eq!(f.run("complete", &options).await.unwrap(), 0);
-        assert_eq!(f.inspect().await.request.status, "completed");
+        let done = f.inspect().await;
+        assert_eq!(done.request.status, "completed");
+        crate::user::delete_account::assert_saved_warning(&done.stage_history);
         f.assert_no_more_http().await;
     }
 }

@@ -21,6 +21,10 @@ pub struct Scenario {
     pub hot_thread: HotThread,
     #[serde(default)]
     pub desktop: DesktopProfile,
+    #[serde(default)]
+    pub corpus: Corpus,
+    #[serde(default)]
+    pub search: SearchProfile,
     pub ramp: Vec<RampStep>,
     #[serde(default)]
     pub abort: Abort,
@@ -158,6 +162,12 @@ pub struct HumanProfile {
     pub typing_per_hour: f64,
     pub messages_per_hour: f64,
     pub reactions_per_hour: f64,
+    /// Optional kind:40003 edits per hour targeting this client's most recent
+    /// published message (`0` disables).
+    pub edits_per_hour: f64,
+    /// Optional kind:5 deletions per hour targeting this client's most recent
+    /// published message (`0` disables).
+    pub deletes_per_hour: f64,
     /// Fraction of messages posted as replies into a seeded deep thread.
     pub thread_reply_fraction: f64,
     /// History events fetched per channel on connect (0 disables).
@@ -173,6 +183,8 @@ impl Default for HumanProfile {
             typing_per_hour: 10.0,
             messages_per_hour: 1.0,
             reactions_per_hour: 0.5,
+            edits_per_hour: 0.0,
+            deletes_per_hour: 0.0,
             thread_reply_fraction: 0.3,
             history_limit: 50,
             mean_session_secs: 0.0,
@@ -188,6 +200,12 @@ pub struct AgentProfile {
     pub query_interval_secs: f64,
     /// Messages posted through HTTP `/events` per hour.
     pub events_per_hour: f64,
+    /// Optional kind:40003 edits posted through HTTP `/events` per hour
+    /// targeting this agent's most recent published message (`0` disables).
+    pub edits_per_hour: f64,
+    /// Optional kind:5 deletions posted through HTTP `/events` per hour
+    /// targeting this agent's most recent published message (`0` disables).
+    pub deletes_per_hour: f64,
     /// Encrypted kind:24200 observer frames sent to the owner per hour,
     /// outside turns.
     pub observer_frames_per_hour: f64,
@@ -204,6 +222,8 @@ impl Default for AgentProfile {
         Self {
             query_interval_secs: 5.0,
             events_per_hour: 60.0,
+            edits_per_hour: 0.0,
+            deletes_per_hour: 0.0,
             observer_frames_per_hour: 60.0,
             presence_interval_secs: 0.0,
             channel_subscriptions: false,
@@ -333,12 +353,178 @@ pub struct RampStep {
     pub hold_secs: u64,
 }
 
+/// Text corpus mode for seeded and live messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CorpusMode {
+    /// Existing synthetic tokens (`lg-history <seq>`, `lg-ts <micros> <pubkey>`).
+    #[default]
+    Legacy,
+    /// Deterministic Zipf-weighted text with human/agent length profiles and
+    /// embedded entities (URLs, filenames, ticket IDs, code identifiers).
+    Zipf,
+}
+
+/// Message corpus configuration (`[corpus]` in TOML).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Corpus {
+    pub mode: CorpusMode,
+    /// Spread seeded `created_at` timestamps across this many seconds back
+    /// from now (`0` keeps all seeded messages at current time; max `840` to
+    /// stay inside the relay's ±900 s live ingest timestamp window).
+    pub seed_span_secs: u32,
+    /// Historical timestamp span (days back from now) used by `bulk-seed`,
+    /// which bypasses live ingest drift checks (`0` falls back to
+    /// `seed_span_secs`).
+    pub bulk_seed_span_days: u32,
+    /// Share of seeded messages authored with the long agent profile (`0..=1`).
+    /// Only used when `mode = "zipf"`.
+    pub agent_share: f64,
+    /// Optional target average message size in bytes for `mode = "zipf"` (`0`
+    /// keeps the default human 8–25 / agent 150–350 word ranges).
+    pub avg_bytes: usize,
+}
+
+impl Default for Corpus {
+    fn default() -> Self {
+        Self {
+            mode: CorpusMode::Legacy,
+            seed_span_secs: 0,
+            bulk_seed_span_days: 0,
+            agent_share: 0.70,
+            avg_bytes: 0,
+        }
+    }
+}
+
+/// NIP-50 message search workload configuration (`[search]` in TOML).
+/// Disabled while `queries_per_hour` is 0.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchProfile {
+    /// Mean search queries issued per connected human per hour (`0` disables).
+    pub queries_per_hour: f64,
+    /// Minimum number of channels a human must belong to before it draws
+    /// `wide_scope` queries (no `#h` filter).
+    pub wide_scope_min_channels: usize,
+    /// Relative weights across the 11 search categories.
+    pub weights: SearchWeights,
+    /// End-to-end publish/edit/delete visibility lag probe configuration.
+    pub visibility: SearchVisibility,
+}
+
+impl Default for SearchProfile {
+    fn default() -> Self {
+        Self {
+            queries_per_hour: 0.0,
+            wide_scope_min_channels: 100,
+            weights: SearchWeights::default(),
+            visibility: SearchVisibility::default(),
+        }
+    }
+}
+
+/// End-to-end search visibility lag probe configuration (`[search.visibility]`).
+/// Disabled while `probes_per_minute` is 0.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchVisibility {
+    /// Mean visibility probe cycles started per minute across the run (`0`
+    /// disables). Runs on shard 0.
+    pub probes_per_minute: f64,
+    /// Seconds between `/query` polls while waiting for a mutation to appear
+    /// or disappear in search results.
+    pub poll_interval_secs: f64,
+    /// Maximum seconds to wait for each phase (publish/edit/delete) before
+    /// recording a visibility timeout error.
+    pub timeout_secs: f64,
+    /// Whether to include the kind:40003 edit visibility phase between publish
+    /// and delete (`true` for OpenSearch; set `false` when probing Postgres FTS
+    /// which does not reindex kind:40003 edits onto kind:9 rows).
+    pub check_edits: bool,
+}
+
+impl Default for SearchVisibility {
+    fn default() -> Self {
+        Self {
+            probes_per_minute: 0.0,
+            poll_interval_secs: 1.0,
+            timeout_secs: 120.0,
+            check_edits: true,
+        }
+    }
+}
+
+/// Relative weights for each search category (`[search.weights]` in TOML).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchWeights {
+    pub single_word: f64,
+    pub multi_word: f64,
+    pub in_channel: f64,
+    pub by_author: f64,
+    pub newest: f64,
+    pub entity: f64,
+    pub zero_hit: f64,
+    pub wide_scope: f64,
+    pub page2: f64,
+    pub ws_req: f64,
+    pub filter_only: f64,
+}
+
+impl Default for SearchWeights {
+    fn default() -> Self {
+        Self {
+            single_word: 0.20,
+            multi_word: 0.20,
+            in_channel: 0.14,
+            by_author: 0.09,
+            newest: 0.09,
+            entity: 0.07,
+            zero_hit: 0.05,
+            wide_scope: 0.05,
+            page2: 0.04,
+            ws_req: 0.04,
+            filter_only: 0.03,
+        }
+    }
+}
+
+impl SearchWeights {
+    fn named(&self) -> [(&'static str, f64); 11] {
+        [
+            ("search.weights.single_word", self.single_word),
+            ("search.weights.multi_word", self.multi_word),
+            ("search.weights.in_channel", self.in_channel),
+            ("search.weights.by_author", self.by_author),
+            ("search.weights.newest", self.newest),
+            ("search.weights.entity", self.entity),
+            ("search.weights.zero_hit", self.zero_hit),
+            ("search.weights.wide_scope", self.wide_scope),
+            ("search.weights.page2", self.page2),
+            ("search.weights.ws_req", self.ws_req),
+            ("search.weights.filter_only", self.filter_only),
+        ]
+    }
+}
+
+/// Maximum `corpus.seed_span_secs` allowed: 840 s (14 min), leaving a 60 s
+/// buffer inside the relay's ±900 s `MAX_TIMESTAMP_DRIFT_SECS` live ingest
+/// check.
+const MAX_SEED_SPAN_SECS: u32 = 840;
+
 /// Stop the ramp at the end of a step that crosses these limits.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Abort {
     pub max_error_rate: f64,
     pub max_p99_ms: f64,
+    /// Optional p95 latency ceiling for request ops (e.g. 800 ms search budget).
+    pub max_p95_ms: Option<f64>,
+    /// Separate p95 ceiling for end-to-end search visibility lag probes
+    /// (default 120,000 ms = 2 minutes).
+    pub max_visibility_p95_ms: f64,
 }
 
 impl Default for Abort {
@@ -346,6 +532,8 @@ impl Default for Abort {
         Self {
             max_error_rate: 0.05,
             max_p99_ms: 5_000.0,
+            max_p95_ms: None,
+            max_visibility_p95_ms: 120_000.0,
         }
     }
 }
@@ -487,11 +675,20 @@ impl Scenario {
             ),
             ("agent.turn.mean_secs", a.turn.mean_secs),
             ("abort.max_p99_ms", self.abort.max_p99_ms),
+            (
+                "abort.max_visibility_p95_ms",
+                self.abort.max_visibility_p95_ms,
+            ),
             ("desktop.backstop_secs", self.desktop.backstop_secs),
         ];
         for (name, value) in positive {
             if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} must be a finite number > 0"));
+            }
+        }
+        if let Some(p95) = self.abort.max_p95_ms {
+            if !p95.is_finite() || p95 <= 0.0 {
+                return Err("abort.max_p95_ms must be a finite number > 0".into());
             }
         }
         // Presence heartbeats are never sent more often than once a second.
@@ -530,8 +727,12 @@ impl Scenario {
             ("human.typing_per_hour", h.typing_per_hour),
             ("human.messages_per_hour", h.messages_per_hour),
             ("human.reactions_per_hour", h.reactions_per_hour),
+            ("human.edits_per_hour", h.edits_per_hour),
+            ("human.deletes_per_hour", h.deletes_per_hour),
             ("human.mean_session_secs", h.mean_session_secs),
             ("agent.events_per_hour", a.events_per_hour),
+            ("agent.edits_per_hour", a.edits_per_hour),
+            ("agent.deletes_per_hour", a.deletes_per_hour),
             ("agent.observer_frames_per_hour", a.observer_frames_per_hour),
             ("agent.query_interval_secs", a.query_interval_secs),
             ("agent.turn.per_hour", a.turn.per_hour),
@@ -561,11 +762,48 @@ impl Scenario {
                 "population.wide_activity_share",
                 self.population.wide_activity_share.unwrap_or(0.0),
             ),
+            ("corpus.agent_share", self.corpus.agent_share),
         ];
         for (name, value) in fractions {
             if !(0.0..=1.0).contains(&value) {
                 return Err(format!("{name} must be between 0 and 1"));
             }
+        }
+        if self.corpus.seed_span_secs > MAX_SEED_SPAN_SECS {
+            return Err(format!(
+                "corpus.seed_span_secs must be at most {MAX_SEED_SPAN_SECS}"
+            ));
+        }
+        if !self.search.queries_per_hour.is_finite() || self.search.queries_per_hour < 0.0 {
+            return Err("search.queries_per_hour must be a finite number >= 0".into());
+        }
+        let mut weight_sum = 0.0;
+        for (name, w) in self.search.weights.named() {
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!("{name} must be a finite number >= 0"));
+            }
+            weight_sum += w;
+        }
+        if self.search.queries_per_hour > 0.0 && weight_sum <= 0.0 {
+            return Err(
+                "search.weights must have at least one positive weight when search.queries_per_hour > 0"
+                    .into(),
+            );
+        }
+        let v = &self.search.visibility;
+        if !v.probes_per_minute.is_finite() || v.probes_per_minute < 0.0 {
+            return Err("search.visibility.probes_per_minute must be a finite number >= 0".into());
+        }
+        if !v.poll_interval_secs.is_finite() || v.poll_interval_secs < 0.1 {
+            return Err(
+                "search.visibility.poll_interval_secs must be a finite number >= 0.1".into(),
+            );
+        }
+        if !v.timeout_secs.is_finite() || v.timeout_secs < v.poll_interval_secs {
+            return Err(
+                "search.visibility.timeout_secs must be a finite number >= poll_interval_secs"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1071,5 +1309,61 @@ hold_secs = 10
         assert!(Scenario::parse(&with_depth(100)).is_ok());
         let err = Scenario::parse(&with_depth(101)).unwrap_err();
         assert!(err.contains("thread_depth"), "{err}");
+    }
+
+    #[test]
+    fn corpus_config_defaults_and_validation() {
+        let default = Scenario::parse(MINIMAL).unwrap();
+        assert_eq!(default.corpus.mode, CorpusMode::Legacy);
+        assert_eq!(default.corpus.seed_span_secs, 0);
+        assert!((default.corpus.agent_share - 0.70).abs() < 1e-9);
+
+        let zipf = Scenario::parse(&format!(
+            "{MINIMAL}\n[corpus]\nmode = \"zipf\"\nseed_span_secs = 600\nagent_share = 0.75\n"
+        ))
+        .unwrap();
+        assert_eq!(zipf.corpus.mode, CorpusMode::Zipf);
+        assert_eq!(zipf.corpus.seed_span_secs, 600);
+        assert!((zipf.corpus.agent_share - 0.75).abs() < 1e-9);
+
+        for bad in [
+            "[corpus]\nmode = \"unknown\"\n",
+            "[corpus]\nagent_share = -0.1\n",
+            "[corpus]\nagent_share = 1.1\n",
+            "[corpus]\nseed_span_secs = 900\n",
+            "[corpus]\nextra_field = 1\n",
+        ] {
+            assert!(
+                Scenario::parse(&format!("{MINIMAL}\n{bad}")).is_err(),
+                "accepted invalid corpus: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_config_defaults_and_validation() {
+        let default = Scenario::parse(MINIMAL).unwrap();
+        assert_eq!(default.search.queries_per_hour, 0.0);
+        assert_eq!(default.search.wide_scope_min_channels, 100);
+
+        let enabled = Scenario::parse(&format!(
+            "{MINIMAL}\n[search]\nqueries_per_hour = 30.0\nwide_scope_min_channels = 200\n[search.weights]\nsingle_word = 0.5\n"
+        ))
+        .unwrap();
+        assert_eq!(enabled.search.queries_per_hour, 30.0);
+        assert_eq!(enabled.search.wide_scope_min_channels, 200);
+        assert!((enabled.search.weights.single_word - 0.5).abs() < 1e-9);
+
+        for bad in [
+            "[search]\nqueries_per_hour = -1.0\n",
+            "[search]\nqueries_per_hour = 10.0\n[search.weights]\nsingle_word = -0.1\n",
+            "[search]\nqueries_per_hour = 10.0\n[search.weights]\nsingle_word = 0.0\nmulti_word = 0.0\nin_channel = 0.0\nby_author = 0.0\nnewest = 0.0\nentity = 0.0\nzero_hit = 0.0\nwide_scope = 0.0\npage2 = 0.0\nws_req = 0.0\nfilter_only = 0.0\n",
+            "[search]\nextra_field = 1\n",
+        ] {
+            assert!(
+                Scenario::parse(&format!("{MINIMAL}\n{bad}")).is_err(),
+                "accepted invalid search config: {bad}"
+            );
+        }
     }
 }

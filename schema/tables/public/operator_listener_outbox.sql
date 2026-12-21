@@ -6,6 +6,7 @@ CREATE TABLE operator_listener_outbox (
     event_id          BYTEA NOT NULL CHECK (length(event_id) = 32),
     event_kind        INTEGER NOT NULL,
     thread_root_event_id BYTEA CHECK (thread_root_event_id IS NULL OR length(thread_root_event_id) = 32),
+    registration_generation UUID,
     event_created_at  TIMESTAMPTZ NOT NULL,
     state             TEXT NOT NULL DEFAULT 'pending'
                       CHECK (state IN ('pending', 'sending')),

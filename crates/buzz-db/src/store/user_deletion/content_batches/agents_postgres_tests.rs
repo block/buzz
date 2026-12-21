@@ -220,12 +220,33 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
                     (key.as_slice(), bob.public_key().as_bytes().as_slice()),
                     (bob.public_key().as_bytes().as_slice(), key.as_slice()),
                 ] {
+                    sqlx::query("INSERT INTO operator_listener_threads
+                        (community_id,listener_pubkey,target_pubkey,channel_id,root_event_id,expires_at)
+                        VALUES ($1,$2,$3,$4,$5,now()+interval '1 day') ON CONFLICT DO NOTHING")
+                        .bind(community.as_uuid()).bind(listener).bind(target).bind(Uuid::nil()).bind(event_id)
+                        .execute(&pool).await.unwrap();
                     sqlx::query("INSERT INTO operator_listener_outbox (community_id,listener_pubkey,target_pubkey,event_id,event_kind,event_created_at) VALUES ($1,$2,$3,$4,9,to_timestamp($5)) ON CONFLICT DO NOTHING")
                         .bind(community.as_uuid()).bind(listener).bind(target).bind(event_id).bind(timestamp.as_secs() as f64)
                         .execute(&pool).await.unwrap();
                 }
             }
         }
+    }
+    // Neither participant is being deleted. Only the root belongs to Alice.
+    for community in [a, b] {
+        sqlx::query(
+            "INSERT INTO operator_listener_threads
+            (community_id,listener_pubkey,target_pubkey,channel_id,root_event_id,expires_at)
+            VALUES ($1,$2,$3,$4,$5,now()+interval '1 day')",
+        )
+        .bind(community.as_uuid())
+        .bind(bob.public_key().as_bytes().as_slice())
+        .bind(remote_agent.public_key().as_bytes().as_slice())
+        .bind(Uuid::new_v4())
+        .bind(&first_ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
     }
     let tables = [
         "events",
@@ -235,6 +256,7 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
         "push_match_queue",
         "push_wake_outbox",
         "operator_listener_outbox",
+        "operator_listener_threads",
         "users",
         "git_repo_names",
     ];
@@ -361,6 +383,11 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
                     }
                     "reactions" => !owned("pubkey"),
                     "push_leases" | "push_wake_outbox" => !owned("author"),
+                    "operator_listener_threads" => {
+                        !owned("target_pubkey")
+                            && !owned("listener_pubkey")
+                            && !selected.contains(&hex_field("root_event_id"))
+                    }
                     "operator_listener_outbox" => {
                         !owned("target_pubkey") && !owned("listener_pubkey")
                     }
