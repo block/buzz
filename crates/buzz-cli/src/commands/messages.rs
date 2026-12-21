@@ -1,5 +1,6 @@
 mod edit;
 mod group_mentions;
+mod link_preview;
 mod mention_render;
 
 use buzz_sdk::{DeleteMessageOptions, DiffMeta, ThreadRef, VoteDirection};
@@ -1279,6 +1280,7 @@ pub struct SendMessageParams {
     /// Handles of mentionable groups to mention with `g` tags.
     pub mention_groups: Vec<String>,
     pub from_thread: Option<String>,
+    pub link_previews: Vec<String>,
 }
 
 /// Verify the thread root exists in `channel` and build the provenance tag
@@ -1344,6 +1346,7 @@ pub async fn cmd_send_message(
             "--kind {k} is not supported (use 9, 45001, or 45003)"
         )));
     }
+    let preview_tags = link_preview::parse(&p.link_previews, client.relay_url(), &p.content)?;
     let explicit_mentions = normalize_explicit_mentions(&p.mentions)?;
     let groups = if p.mention_groups.is_empty() {
         Vec::new()
@@ -1459,7 +1462,7 @@ pub async fn cmd_send_message(
             // kind 9 pays for the palette lookup.
             let emoji_tags =
                 crate::commands::emoji::emoji_tags_for_content(client, &final_content).await;
-            let builder = buzz_sdk::build_message(
+            buzz_sdk::build_message(
                 channel_uuid,
                 &final_content,
                 thread_ref.as_ref(),
@@ -1468,11 +1471,7 @@ pub async fn cmd_send_message(
                 &media_tags,
                 &emoji_tags,
             )
-            .map_err(|e| CliError::Other(format!("build_message failed: {e}")))?;
-            match sent_from_thread_tag {
-                Some(tag) => builder.tag(tag),
-                None => builder,
-            }
+            .map_err(|e| CliError::Other(format!("build_message failed: {e}")))?
         }
         Some(k) => {
             return Err(CliError::Usage(format!(
@@ -1481,7 +1480,11 @@ pub async fn cmd_send_message(
         }
     };
 
-    let event = client.sign_event(builder.tags(group_tags)).await?;
+    let builder = builder
+        .tags(preview_tags)
+        .tags(sent_from_thread_tag)
+        .tags(group_tags);
+    let event = client.sign_event(builder).await?;
     let emitted_mentions = event_mention_pubkeys(&event);
     let resp = client.submit_event(event).await?;
     let mut output: serde_json::Value = serde_json::from_str(&normalize_write_response(&resp))
@@ -1667,6 +1670,7 @@ pub async fn dispatch(
             mentions,
             mention_groups,
             from_thread,
+            link_previews,
         } => {
             cmd_send_message(
                 client,
@@ -1680,6 +1684,7 @@ pub async fn dispatch(
                     mentions,
                     mention_groups,
                     from_thread,
+                    link_previews,
                 },
             )
             .await
@@ -2519,7 +2524,135 @@ mod tests {
             mentions: vec![],
             mention_groups: vec![],
             from_thread: None,
+            link_previews: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn messages_send_preserves_content_and_link_preview_order() {
+        use clap::Parser;
+
+        let (url, _, captured) = fake_send_relay("[]".into()).await;
+        let client = BuzzClient::new(
+            url.clone(),
+            crate::credentials::Credentials::from_keys(Keys::generate()),
+        )
+        .unwrap();
+        let first = "https://github.com/example-org/example";
+        let second = "https://github.com/example-org/example/issues/1";
+        let content = format!("See {first} and {second}");
+        let metadata = json!([
+            "link-preview",
+            "snapshot",
+            "1",
+            first,
+            "Example",
+            "GitHub",
+            "One\nTwo",
+            "",
+            "",
+            "",
+            ""
+        ]);
+        let media = json!([
+            "link-preview",
+            "snapshot",
+            "1",
+            second,
+            "Issue",
+            "",
+            "",
+            format!("{url}/media/{ID_A}.png"),
+            ID_A,
+            format!("{url}/media/{ID_B}.webp"),
+            ID_B
+        ]);
+
+        for previews in [vec![], vec![metadata, media]] {
+            let mut args = vec![
+                "buzz",
+                "messages",
+                "send",
+                "--channel",
+                SEND_TEST_CHANNEL,
+                "--content",
+                &content,
+            ];
+            let values: Vec<_> = previews.iter().map(ToString::to_string).collect();
+            for value in &values {
+                args.extend(["--link-preview", value]);
+            }
+            let cli = crate::Cli::try_parse_from(args).unwrap();
+            let crate::Cmd::Messages(cmd) = cli.command else {
+                panic!("expected messages")
+            };
+            super::dispatch(cmd, &client, &cli.format).await.unwrap();
+            let body = captured.lock().unwrap().take().unwrap().body;
+            let event: nostr::Event = serde_json::from_str(&body).unwrap();
+            event.verify().unwrap();
+            assert_eq!(event.content, content);
+            let tags = json!(event.tags);
+            let emitted: Vec<_> = tags
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t[0] == "link-preview")
+                .cloned()
+                .collect();
+            assert_eq!(emitted, previews);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_link_previews_fail_before_relay_queries_or_submission() {
+        let (url, queries, captured) = fake_send_relay("[]".into()).await;
+        let client = BuzzClient::new(
+            url.clone(),
+            crate::credentials::Credentials::from_keys(Keys::generate()),
+        )
+        .unwrap();
+        let link = "https://example.org/";
+        let snapshot = |version: &str, image: &str, hash: &str| {
+            serde_json::to_string(&[
+                "link-preview",
+                "snapshot",
+                version,
+                link,
+                "",
+                "",
+                "",
+                image,
+                hash,
+                "",
+                "",
+            ])
+            .unwrap()
+        };
+        let valid = snapshot("1", "", "");
+        for previews in [
+            vec!["{".into()],
+            vec![json!(["link-preview", "none"]).to_string()],
+            vec![valid.replace("link-preview", "p")],
+            vec![valid.replace("snapshot", "other")],
+            vec![snapshot("2", "", "")],
+            vec![snapshot(
+                "1",
+                &format!("https://other.example.org/media/{ID_A}.jpg"),
+                ID_A,
+            )],
+            vec![snapshot("1", &format!("{url}/media/{ID_A}.jpg"), ID_B)],
+            vec![valid.replace(link, "https://other.example.org/")],
+            vec![valid.clone(), valid],
+        ] {
+            let mut params = send_params(link);
+            params.link_previews = previews;
+            params.from_thread = Some(ID_A.into());
+            assert!(
+                matches!(cmd_send_message(&client, params).await, Err(CliError::Usage(msg)) if msg.contains("--link-preview"))
+            );
+        }
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        assert!(captured.lock().unwrap().is_none());
     }
 
     #[tokio::test]
