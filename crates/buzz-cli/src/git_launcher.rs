@@ -412,6 +412,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
             let to = proxy.local_url();
             check_routed(&dir, &target, &to)?;
             let mut entries = routing(&target, &to);
+            proxy.protect_git_child(&mut cmd);
             entries.extend(proxy.git_config());
             add_config(&mut cmd, &entries);
             _carrier = Some((Some(proxy), None));

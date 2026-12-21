@@ -52,6 +52,7 @@ pub async fn remote_helper(args: Vec<String>) -> Result<i32, String> {
     child
         .args(["remote-http", remote, &proxy.local_url()])
         .env_remove(HANDLE_ENV);
+    proxy.protect_git_child(child.as_std_mut());
     crate::git_launcher::add_config(child.as_std_mut(), &proxy.git_config());
     let status = child
         .status()

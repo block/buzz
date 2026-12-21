@@ -163,6 +163,26 @@ impl Proxy {
         format!("http://127.0.0.1:{}{}", self.port, self.repo_path)
     }
 
+    /// Keep the secret out of forward proxies and curl traces. Git honors
+    /// `remote.<name>.proxy` over `http.proxy`, but curl checks no_proxy last.
+    /// Only change the Git child, leaving the upstream client alone.
+    pub fn protect_git_child(&self, git: &mut std::process::Command) {
+        let inherited = std::env::var_os("no_proxy")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("NO_PROXY"))
+            .unwrap_or_default();
+        let mut exclusions = std::ffi::OsString::from("127.0.0.1");
+        if inherited == "*" {
+            exclusions = inherited;
+        } else if !inherited.is_empty() {
+            exclusions.push(",");
+            exclusions.push(inherited);
+        }
+        git.env("no_proxy", exclusions)
+            .env_remove("GIT_TRACE_CURL")
+            .env_remove("GIT_CURL_VERBOSE");
+    }
+
     /// Git config entries that make `git remote-http` authenticate to this
     /// proxy and refuse redirects; passed via `GIT_CONFIG_*`, never argv.
     pub fn git_config(&self) -> [(String, String); 2] {
@@ -551,19 +571,35 @@ mod tests {
         let proxy = start(scope, signer.clone()).await.unwrap();
         let dst = tempfile::tempdir().unwrap();
         let config = proxy.git_config();
-        let out = tokio::process::Command::new("git")
+        let (forward, forwarded) = upstream(None, None).await;
+        let mut git = tokio::process::Command::new("git");
+        git.env("http_proxy", &forward)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("GIT_TRACE_CURL", "1")
+            .env("GIT_CURL_VERBOSE", "1")
+            .args(["-c", &format!("remote.origin.proxy={forward}")])
+            .env("GIT_CONFIG_COUNT", config.len().to_string());
+        for (i, (key, value)) in config.into_iter().enumerate() {
+            git.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
+        proxy.protect_git_child(git.as_std_mut());
+        let out = git
             .current_dir(dst.path())
-            .args(["-c", &format!("{}={}", config[0].0, config[0].1)])
             .args([
                 "-c",
-                "http.followRedirects=false",
-                "-c",
                 "protocol.version=2",
+                "clone",
+                "-q",
+                &proxy.local_url(),
+                "out",
             ])
-            .args(["clone", "-q", &proxy.local_url(), "out"])
             .output()
             .await
             .unwrap();
+        assert!(forwarded.lock().unwrap().is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&proxy.secret));
         assert!(
             out.status.success(),
             "{}",
