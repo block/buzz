@@ -261,23 +261,15 @@ impl UserDeletionStore {
             )?;
             if delete {
                 let mut raw = self.pool.begin().await?;
-                let exclusive = !absent_bytes.is_empty();
-                // While an exclusive request waits, later writers queue behind
-                // it, so it keeps the short wait. A shared request blocks no one.
-                let lock_timeout = if exclusive {
-                    "SET LOCAL lock_timeout='3s'"
-                } else {
-                    "SET LOCAL lock_timeout='30s'"
-                };
                 for setting in [
                     "SET LOCAL statement_timeout='30s'",
-                    lock_timeout,
+                    "SET LOCAL lock_timeout='30s'",
                     "SET LOCAL TIME ZONE 'UTC'",
                 ] {
                     // scope-lint: manual: SET LOCAL session settings read no table
                     sqlx::query(setting).execute(&mut *raw).await?;
                 }
-                lock(&mut raw, &plan.scope, exclusive).await?;
+                lock(&mut raw, &plan.scope).await?;
                 if let Some((lease, id)) = stage {
                     super::validate_cleanup_stage(
                         &mut raw,
@@ -347,7 +339,7 @@ impl UserDeletionStore {
             // Original proven keys are inspection-only: removed identities must not shrink
             // final verification or become imported authority for a later invocation.
             let mut tx = conn.begin().await?;
-            lock(&mut tx, &plan.scope, false).await?;
+            lock(&mut tx, &plan.scope).await?;
             ownership::recheck(&mut tx, &plan.scope, &remaining_targets).await?;
             let remaining = plan::inspect(&mut tx, plan.scope.clone(), options.max_items).await?;
             if !remaining.ops.is_empty() || !remaining.blockers.is_empty() {
@@ -501,20 +493,15 @@ fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'
 /// keeps whole-community deletion and content batches out but never waits on
 /// or blocks normal writes; each delete matches its previewed fingerprint, so
 /// a row a writer changes meanwhile rolls the batch back for a rerun.
-/// `exclusive` is for a batch that deletes definitions because their agent
-/// has no user row: a fingerprint cannot see a user row being created, so
-/// such a batch keeps writers out until its absence check commits.
-async fn lock(conn: &mut PgConnection, scope: &Scope, exclusive: bool) -> Result<()> {
+/// An agent whose user row is still being created when a batch checks for it
+/// is not seen, and the account's own definition of it goes. That is the same
+/// result as the agent joining just after the batch.
+async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(crate::deletion::SCHEMA_DESTRUCTION_LOCK_KEY)
         .execute(&mut *conn)
         .await?;
-    let sql = if exclusive {
-        "SELECT pg_advisory_xact_lock(hashtextextended($1,0))"
-    } else {
-        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))"
-    };
-    sqlx::query(sql)
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))")
         .bind(crate::deletion::community_deletion_lock_key(
             buzz_core::CommunityId::from_uuid(scope.community),
         ))

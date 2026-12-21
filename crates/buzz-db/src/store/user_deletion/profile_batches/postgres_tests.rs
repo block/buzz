@@ -888,7 +888,7 @@ async fn changed_source_rolls_back_batch_and_changed_owner_is_refused() {
         .await
         .unwrap();
     let mut raw = f.pool.begin().await.unwrap();
-    lock(&mut raw, &plan.scope, false).await.unwrap();
+    lock(&mut raw, &plan.scope).await.unwrap();
     let mut tx = crate::CommunityTx::admit(
         raw,
         &crate::deletion::DeletionStore::new(f.pool.clone()),
@@ -1993,15 +1993,14 @@ async fn cleanup_finishes_while_a_writer_holds_the_community_lock() {
     assert!(!left, "the human's identity row is removed");
 }
 
-/// A batch that deletes a definition because its agent has no user row keeps
-/// writers out until it commits, so a user row a writer is creating for that
-/// agent is seen and the definition kept. A fingerprint cannot catch this:
-/// creating the row leaves the definition unchanged. RED-on-revert: take the
-/// lock shared for such a batch, and the definition is deleted while the
-/// row's insert is still uncommitted.
+/// Deleting definitions of agents with no user row never waits for the
+/// community's writers, even one that is creating such an agent's row. That
+/// row survives, and the account's own definition goes, as if the agent had
+/// joined just after cleanup. RED-on-revert: take the community lock
+/// exclusively for such a batch, and cleanup waits for the writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Postgres"]
-async fn agent_row_being_created_keeps_the_definition() {
+async fn absent_agent_cleanup_does_not_wait_for_writers() {
     let f = Fixture::new().await;
     f.event(f.community, &f.human, 0, vec![], "human").await;
     let late = Keys::generate();
@@ -2024,26 +2023,28 @@ async fn agent_row_being_created_keeps_the_definition() {
     sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
         .bind(f.community).bind(late.public_key().to_bytes().as_slice())
         .bind(f.other.public_key().to_bytes().as_slice()).execute(writer.conn()).await.unwrap();
-    let options = f.options(1);
+    let options = f.options(100);
     let mut output = Vec::new();
     let run = f
         .store
         .run_profile_batches(&options, true, None, &mut output);
-    let commit = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        writer.commit().await.unwrap();
-    };
-    let (result, ()) = tokio::join!(run, commit);
-    let error = result.unwrap_err();
-    assert!(error.to_string().contains("now has a user row"), "{error}");
-    let kept: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
-            .bind(f.community)
-            .bind(definition.id.to_bytes().as_slice())
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert!(kept);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("cleanup must not wait for the writer")
+        .unwrap();
+    writer.commit().await.unwrap();
+    let (kept, joined): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2),
+                EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$3)",
+    )
+    .bind(f.community)
+    .bind(definition.id.to_bytes().as_slice())
+    .bind(late.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!kept, "the account's own definition is deleted");
+    assert!(joined, "the agent's row is untouched");
 }
 
 /// Profile cleanup keeps a target user while another writer is adding a
@@ -2165,53 +2166,4 @@ async fn reaction_being_added_keeps_its_event() {
             .await
             .unwrap();
     assert!(kept, "the reacted-to event is kept");
-}
-
-/// An exclusive profile batch gives up after 3 seconds, so a writer queued
-/// behind its lock request gets through instead of timing out. RED-on-revert:
-/// give the exclusive batch the 30-second wait, and the queued writer times
-/// out while cleanup is still waiting for the first writer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres"]
-async fn exclusive_batch_lets_a_queued_writer_through() {
-    let f = Fixture::new().await;
-    f.event(f.community, &f.human, 0, vec![], "human").await;
-    let absent = Keys::generate();
-    f.event(
-        f.community,
-        &f.human,
-        30177,
-        vec![vec!["d".into(), absent.public_key().to_hex()]],
-        "absent agent",
-    )
-    .await;
-    let community = buzz_core::CommunityId::from_uuid(f.community);
-    let mut first = f.pool.begin().await.unwrap();
-    crate::deletion::guard_community_write(&mut first, community)
-        .await
-        .unwrap();
-    let options = f.options(100);
-    let mut output = Vec::new();
-    let run = f
-        .store
-        .run_profile_batches(&options, true, None, &mut output);
-    let queued = async {
-        // Let cleanup's exclusive request get in line first.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let mut writer = f.pool.begin().await.unwrap();
-        sqlx::query("SET LOCAL lock_timeout='5s'")
-            .execute(&mut *writer)
-            .await
-            .unwrap();
-        let admitted = crate::deletion::guard_community_write(&mut writer, community).await;
-        writer.rollback().await.unwrap();
-        admitted
-    };
-    let release = async {
-        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
-        first.rollback().await.unwrap();
-    };
-    let (result, admitted, ()) = tokio::join!(run, queued, release);
-    admitted.expect("the queued writer gets through");
-    assert!(result.is_err(), "cleanup gives up on the exclusive lock");
 }
