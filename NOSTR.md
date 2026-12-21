@@ -479,6 +479,83 @@ managing them, only on a relay that advertises `buzz-groups`.
 
 The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
 
+#### Mentionable groups
+
+Every group has a **handle**, the name people type after `@` to mention it:
+1 to 64 characters of lowercase `a-z`, `0-9` and `-`. Handles are unique
+among a community's groups, ignoring case; an archived group keeps its
+handle. A group may also be **mentionable**, off by default. A message
+names a mentionable group with a `["g", "<group id>"]` tag.
+
+- Owners and admins set both with kind:9007 or kind:9002:
+  `["handle", "<handle>"]` and `["mentionable", "true"|"false"]`. A missing
+  tag means "no change" on kind:9002 and off on kind:9007. A handle is
+  stored lowercase, without a leading `@`; anything else that is not a valid
+  handle is refused before the event is stored. Only groups take either tag:
+  `invalid: handle and mentionable are only available on groups`.
+- A group created without a handle gets one from its name: its ASCII letters
+  and digits lowercased, every other run of characters made one `-`, cut to
+  64 characters, or `group` when nothing is left. If another group holds it,
+  the group gets the lowest free suffix: `design-2`, `design-3`, and so on.
+  A handle the event names that another group holds is refused:
+  `invalid: a group with handle "<handle>" already exists`. Renaming a group
+  keeps its handle.
+- kind:39000 publishes `["handle", "<handle>"]`, and while the group is
+  mentionable, not archived, and the relay has group mentions on, a bare
+  `["mentionable"]` and a `["t", "mentionable"]` after `P`, so
+  `{"kinds": [39000], "#t": ["mentionable"]}` finds every mentionable group;
+  that filter opts in to groups like `#t:["group"]` does. Because it follows
+  `P`, it is never read as a label. A stream or forum may still carry a
+  `mentionable` label, so a client lists a channel as a mentionable group
+  only when its first `t` is `group` and it has the bare flag. A read
+  returns at most the relay's NIP-11 `max_limit` events, so a client pages
+  with `until` plus `before_id` (the last event's `created_at` and `id`) to
+  list them all; `until` alone can skip events that share a second. A
+  group's label stored as `mentionable` is not published; a stream or forum
+  keeps publishing it. A kind:9007 or kind:9002 that sends
+  `["t", "mentionable"]` for a group, as a client that reads every `t` after
+  the first as a label does, has it dropped before labels are counted; sent
+  alone, it clears the group's labels, like `["t", ""]`.
+- A connection whose token is limited to some channels may still read the
+  stored kind:39000 of every mentionable group, as it may look up a profile
+  to `p` someone: a filter whose only kind is 39000 and that has
+  `#t:["mentionable"]`, alone or with the group's `#d`, reads them, so only
+  snapshots that still advertise the group are returned. `#t` must hold
+  only that value. It reads nothing else of a group outside its channels:
+  not its members (kind:39002), no group that is not mentionable, and no
+  later kind:39000 of such a group live.
+- A group created before handles existed has no handle until an owner or
+  admin sets one, turns `mentionable` on, or edits its name, about, labels,
+  `join_role` or another column setting; that edit stores its default.
+  Archiving, unarchiving and topic or purpose edits alone do not. So a
+  mentionable group always has a handle, and a published handle never
+  changes unless an owner or admin changes it.
+
+An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
+they are off by default. Turn them on only after a Stable desktop with group
+mentions has shipped: an older Stable desktop's Retry can resend a group
+mention under a stale label. While they are off the relay refuses to turn
+`mentionable` on (`invalid: mentionable groups are turned off on this
+relay`) and publishes no group as mentionable; handles, and turning
+`mentionable` off, still work. The flag is evaluated when kind:39000 is
+written, so a group's snapshot written before the switch changed keeps its
+old flag until the group's next edit.
+
+While group mentions are on, a message (kind:9 and kind:40002), an edit
+(kind:40003), a forum post (kind:45001) or a forum comment (kind:45003) in a
+channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
+a mentionable, unarchived group of the same community by its id in
+canonical lowercase hyphenated form; like a `p` mention, this does not
+depend on a channel-scoped token's channels. Anything else is refused
+before the event is stored with
+`invalid: g tag must name a mentionable group in this community`, the same
+reason whether the group is missing, private, archived, not mentionable
+or in another community; more than 32 groups is refused
+with `invalid: at most 32 groups may be mentioned in one event`. While
+group mentions are off, and on every other kind, the relay leaves `g` tags
+alone: they mention nobody. Global kinds keep `g` for other uses, such as
+a NIP-52 geohash.
+
 ### Community maintainers
 
 A community member has one role (`owner`, `admin` or `member`) and any number

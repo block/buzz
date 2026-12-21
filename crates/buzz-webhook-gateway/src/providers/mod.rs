@@ -6,6 +6,8 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
+/// Buildkite webhook verification.
+pub mod buildkite;
 /// GitHub webhook verification.
 pub mod github;
 mod hmac_signature;
@@ -75,6 +77,7 @@ pub trait ProviderAdapter: Send + Sync {
 /// The adapter for a provider.
 pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
     match provider {
+        Provider::Buildkite => &buildkite::Buildkite,
         Provider::Github => &github::GitHub,
         Provider::Internal => &internal::InternalProvider,
         Provider::Pagerduty => &pagerduty::PagerDuty,

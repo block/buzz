@@ -839,7 +839,7 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, handle, mentionable, auto_join)"
                 ));
             }
 
@@ -983,7 +983,9 @@ pub async fn validate_admin_event(
             }
 
             // Validate label (`t`) values before storage.
-            if let Some(labels) = channel_labels_from_tags(event) {
+            if let Some(labels) =
+                channel_labels_from_tags(event, super::groups::is_group(&channel.channel_type))
+            {
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
@@ -994,9 +996,17 @@ pub async fn validate_admin_event(
                     anyhow::bail!(error);
                 }
             }
+            // Only a group takes `handle` and `mentionable`, and
+            // `mentionable` turns on only where the relay's switch is on.
+            super::groups::mention_settings(
+                &channel.channel_type,
+                event,
+                state.config.mentionable_groups,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted/
-            // admin_adds require owner/admin; topic/purpose allow any member who may
+            // admin_adds/handle/mentionable require owner/admin; topic/purpose allow any member who may
             // post; auto_join was decided above by relay role, so an event
             // carrying only that tag needs neither.
             let has_member_tag = event
@@ -1023,7 +1033,7 @@ pub async fn validate_admin_event(
                     return Ok(());
                 }
                 Err(anyhow::anyhow!(
-                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted/admin_adds changes"
+                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted/admin_adds/handle/mentionable changes"
                 ))
             } else if has_member_tag {
                 // topic/purpose: any member whose role may post (never a
@@ -1639,6 +1649,8 @@ const PRIVILEGED_METADATA_TAGS: &[&str] = &[
     "join_role",
     "unlisted",
     "admin_adds",
+    "handle",
+    "mentionable",
 ];
 
 /// kind:9002 tags that any member who may post may change.
@@ -1835,7 +1847,12 @@ pub async fn emit_group_discovery_events(
         KIND_NIP29_GROUP_METADATA,
         &relay_pubkey_hex,
         |channel, members| {
-            Ok(buzz_db::channel::group_metadata_tags(channel, members)
+            // A group is published as mentionable only while the relay routes
+            // its mentions (the builder also leaves out archived groups).
+            let channel = channel
+                .clone()
+                .publishing_mentionable(state.config.mentionable_groups);
+            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
                 .into_iter()
                 .map(Tag::parse)
                 .collect::<Result<Vec<_>, _>>()?)
@@ -2527,6 +2544,7 @@ pub(crate) async fn persist_edit_metadata(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    group: bool,
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
@@ -2596,11 +2614,27 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid admin_adds value: {val}")),
                 });
             }
+            // `handle` and `mentionable` were checked during authorization
+            // (`groups::mention_settings`); parse again and fail closed.
+            "handle" => {
+                edit.columns.handle = Some(
+                    buzz_core::channel::parse_group_handle(val).map_err(|e| anyhow::anyhow!(e))?,
+                );
+            }
+            "mentionable" => {
+                edit.columns.mentionable = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(anyhow::anyhow!("invalid mentionable value: {val}")),
+                });
+            }
             _ => {}
         }
     }
     // All `t` tags together form the new label set. `["t", ""]` alone clears it.
-    if let Some(labels) = channel_labels_from_tags(event) {
+    // `group` is the channel's type as ingest already read it; a type never
+    // changes, so it decides a group's echoed discovery tag without a read.
+    if let Some(labels) = channel_labels_from_tags(event, group) {
         edit.columns.labels = Some(labels.map_err(|e| anyhow::anyhow!("{e}"))?);
     }
     // A relay operator may rename a listed channel, archived ones included,
@@ -2778,13 +2812,24 @@ async fn resubscribe_members_after_unarchive(
 /// `None` when the event has no `t` tag. kind:9007 uses it for the initial
 /// labels and kind:9002 for a replacement set. A `t` tag without a value is
 /// refused.
+///
+/// For a group (`group`), a `mentionable` value is its discovery tag echoed
+/// back by a client that reads every `t` after the type as a label, not a
+/// label: it is dropped before the labels are counted, so a group at the
+/// label limit can still be edited. A group never publishes such a label
+/// anyway. Echoed alone, it clears the labels, like `["t", ""]`. Other
+/// channel types keep it as a label.
 pub(crate) fn channel_labels_from_tags(
     event: &Event,
+    group: bool,
 ) -> Option<Result<Vec<String>, buzz_core::channel::ChannelLabelError>> {
     let mut values = Vec::new();
+    let mut has_t = false;
     for tag in event.tags.iter() {
         if tag.kind() == nostr::TagKind::t() {
+            has_t = true;
             match tag.content() {
+                Some(buzz_core::channel::MENTIONABLE_GROUP_TAG) if group => {}
                 Some(value) => values.push(value),
                 None => {
                     return Some(Err(buzz_core::channel::ChannelLabelError::Invalid(
@@ -2794,8 +2839,10 @@ pub(crate) fn channel_labels_from_tags(
             }
         }
     }
-    if values.is_empty() {
+    if !has_t {
         None
+    } else if values.is_empty() {
+        Some(Ok(Vec::new()))
     } else {
         Some(buzz_core::channel::parse_channel_labels(values))
     }
@@ -2953,10 +3000,11 @@ async fn handle_create_group(
     let actor_bytes = event.pubkey.to_bytes().to_vec();
     let description = extract_tag_value(event, "about");
     let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
-    let labels = channel_labels_from_tags(event)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .unwrap_or_default();
+    let labels =
+        channel_labels_from_tags(event, channel_type == buzz_db::channel::ChannelType::Group)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .unwrap_or_default();
     let unlisted = create_flag_from_tags(event, "unlisted")?;
     let admin_adds = super::groups::create_admin_adds(
         channel_type,

@@ -124,6 +124,7 @@ fn count(outcome: &'static str) {
 /// transaction. Returns [`StoreOutcome::AlreadyEnded`] or
 /// [`StoreOutcome::Disconnected`] when the transaction rolls back and nothing
 /// is stored.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn store(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -132,6 +133,7 @@ pub(crate) async fn store(
     dm: Option<Uuid>,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
     release: &Release<'_>,
+    group_refusal: Option<IngestError>,
 ) -> Result<StoreOutcome, IngestError> {
     let internal =
         |error: DbError| IngestError::Internal(format!("error: database error: {}", error.kind()));
@@ -148,7 +150,26 @@ pub(crate) async fn store(
     // `channels` row lock) BEFORE locking `scheduled_sends`. That matches
     // `soft_delete_channel_capturing_members`'s lock order (`channels` row
     // before `scheduled_sends`) and prevents deadlocks on TTL channels.
+    // A group the message mentions refused it at release. It is sent only
+    // if it is already stored (its full key, a soft-deleted row included),
+    // decided here, under this transaction: then nothing is inserted or
+    // delivered, and the schedule ends as sent below. Otherwise the refusal
+    // stands and the transaction rolls back.
+    let already_stored = group_refusal.is_some();
+    if let Some(refusal) = group_refusal {
+        if !buzz_db::event::event_key_stored_in_transaction(&mut tx, message)
+            .await
+            .map_err(internal)?
+        {
+            return Err(refusal);
+        }
+    }
     let (stored, inserted, snapshots) = match dm {
+        _ if already_stored => (
+            StoredEvent::new(message.clone(), channel.or(dm)),
+            false,
+            Vec::new(),
+        ),
         Some(dm) => super::side_effects::persist_dm_message_in_transaction(
             &mut tx,
             state,
@@ -785,6 +806,14 @@ pub(crate) async fn run_pass_with_watermark(
             warn!("scheduled send disconnect sweep failed (isolated from release cadence): {e}");
         }
     }
+    if !cancel.is_cancelled() {
+        // Virtual allowlists can be active even when JWT mode is Off; keep the
+        // grant sweep running in every mode (indexed by the partial virtual
+        // grant index) while release still rechecks the grant row itself.
+        if let Err(e) = cancel_ungranted_pass(state, clock(), cancel).await {
+            warn!("scheduled send grant sweep failed (isolated from release cadence): {e}");
+        }
+    }
     // Publish pre-existing cancellation statuses ahead of due releases so
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
@@ -942,6 +971,38 @@ async fn cancel_disconnected_pass(
     }
     if drained {
         watermark.record_drained(observed_max);
+    }
+    Ok(())
+}
+
+/// Bounded sweep cancelling pending sends whose captured virtual grant
+/// generation is no longer current.
+pub(super) async fn cancel_ungranted_pass(
+    state: &Arc<AppState>,
+    now: i64,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    const MAX_GRANT_SWEEP_BATCHES: usize = 20;
+    cancel_ungranted_pass_bounded(state, now, PAGE, MAX_GRANT_SWEEP_BATCHES, cancel).await
+}
+
+/// Parameterized helper for [`cancel_ungranted_pass`] so tests can exercise
+/// multi-page draining, batch-cap stopping, and cancellation with small sets.
+pub(super) async fn cancel_ungranted_pass_bounded(
+    state: &Arc<AppState>,
+    now: i64,
+    page_size: i64,
+    max_batches: usize,
+    cancel: &CancellationToken,
+) -> Result<(), DbError> {
+    for _ in 0..max_batches {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (_, drained) = state.db.cancel_ungranted_schedules(now, page_size).await?;
+        if drained {
+            break;
+        }
     }
     Ok(())
 }
@@ -1514,6 +1575,7 @@ async fn release_with_clock(
             admitted_at_secs,
             admitted_at_nanos,
             owner: due_owner,
+            grant_generation: due.virtual_grant_generation,
         }),
         _ => None,
     };

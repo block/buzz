@@ -110,6 +110,7 @@ pub(super) struct Change<'a> {
     pub brought: Option<&'a [String]>,
     /// When the actor's NIP-FI assertion lapses, in enforce mode only.
     pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub virtual_grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
     /// The kind:30618 to commit with the change. `None` only when the change
     /// leaves the refs and HEAD as they are.
     pub notice: Option<Notice<'a>>,
@@ -214,6 +215,7 @@ pub(super) async fn land(
                     change.new,
                     authority.valid_until,
                     change.issuer_until,
+                    change.virtual_grant,
                 )
                 .await
                 .map_err(unavailable)?;
@@ -225,6 +227,11 @@ pub(super) async fn land(
                         }
                         (Verdict::Landed, authority.role, Some(swapped.version))
                     }
+                    Err(git_land::Miss::GrantRetired) => (
+                        Verdict::Refused(refuse_all(&change, "authorization denied")),
+                        authority.role,
+                        Some(version),
+                    ),
                     Err(git_land::Miss::Superseded) => {
                         (Verdict::Superseded, authority.role, Some(version))
                     }

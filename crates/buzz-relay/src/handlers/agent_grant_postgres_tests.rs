@@ -928,6 +928,8 @@ async fn the_create_write_rechecks_the_grant_after_validation() {
                 labels: &["buzz.solo".into()],
                 unlisted: false,
                 admin_adds: false,
+                handle: Default::default(),
+                mentionable: false,
                 members: &[agent.public_key().to_bytes().to_vec()],
             },
             &event,

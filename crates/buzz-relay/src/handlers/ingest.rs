@@ -2755,6 +2755,12 @@ pub(crate) struct DeferredNipFi {
     /// (`<= 70 ms`) across the entire session lifetime.
     pub admitted_at_storage: Option<(i64, i32)>,
     pub owner: Option<[u8; 32]>,
+    /// Whether a virtual issuer admitted the session or request.
+    pub virtual_issuer: bool,
+    /// Grant generation that virtual-issuer admission captured.
+    pub grant_generation: Option<i64>,
+    /// Earliest upstream authority deadline `(secs, nanos)` from the verified assertion.
+    pub authority_deadline: Option<(i64, i32)>,
 }
 
 impl DeferredNipFi {
@@ -2764,6 +2770,7 @@ impl DeferredNipFi {
         admitted_at_storage: Option<(i64, i32)>,
     ) -> Self {
         let iat = assertion.issued_at();
+        let deadline = assertion.upstream_authority_deadline();
         Self {
             issuer: assertion.identity().issuer().to_string(),
             iat_secs: iat.timestamp(),
@@ -2771,6 +2778,12 @@ impl DeferredNipFi {
             admitted_at_mono,
             admitted_at_storage,
             owner: assertion.owner().map(|pk| pk.to_bytes()),
+            virtual_issuer: assertion.is_virtual_issuer(),
+            grant_generation: assertion.grant_generation(),
+            authority_deadline: Some((
+                deadline.timestamp(),
+                deadline.timestamp_subsec_nanos() as i32,
+            )),
         }
     }
 
@@ -2789,7 +2802,14 @@ impl DeferredNipFi {
                 "error: missing NIP-FI admission instant".into(),
             ));
         };
+        if self.virtual_issuer && self.grant_generation.is_none() {
+            return Err(IngestError::Internal(
+                "error: missing NIP-FI virtual grant generation".into(),
+            ));
+        }
         Ok(NipFiAdmissionContext {
+            grant_generation: self.grant_generation,
+            authority_deadline: self.authority_deadline,
             issuer: &self.issuer,
             iat_secs: self.iat_secs,
             iat_nanos: self.iat_nanos,
@@ -3020,6 +3040,9 @@ struct ChannelCreateRequest {
     labels: Vec<String>,
     unlisted: bool,
     admin_adds: bool,
+    /// The handle the kind:9007 named; a group without one gets its default.
+    handle: Option<String>,
+    mentionable: bool,
     members: Vec<Vec<u8>>,
 }
 
@@ -3087,6 +3110,20 @@ async fn ingest_event_in_mode(
             .await,
     )?;
 
+    if matches!(
+        kind_u32,
+        buzz_core::kind::KIND_NIP_FI_ALLOWLIST_ADD | buzz_core::kind::KIND_NIP_FI_ALLOWLIST_REMOVE
+    ) {
+        return Err(IngestError::Rejected(
+            "invalid: allowlist commands require the allowlist management endpoint".into(),
+        ));
+    }
+
+    if kind_u32 == buzz_core::kind::KIND_NIP_FI_ASSERTION {
+        return Err(IngestError::Rejected(
+            "invalid: NIP-FI assertions cannot be published".into(),
+        ));
+    }
     if kind_u32 == KIND_AUTH {
         return Err(IngestError::Rejected(
             "invalid: AUTH events cannot be submitted".into(),
@@ -3919,16 +3956,25 @@ async fn ingest_event_in_mode(
                 })?,
                 None => channel_type.default_visibility(),
             };
-        let labels = super::side_effects::channel_labels_from_tags(&event)
-            .transpose()
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
-            .unwrap_or_default();
+        let labels = super::side_effects::channel_labels_from_tags(
+            &event,
+            channel_type == buzz_db::channel::ChannelType::Group,
+        )
+        .transpose()
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
+        .unwrap_or_default();
         let unlisted = super::side_effects::create_flag_from_tags(&event, "unlisted")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let mention = super::groups::mention_settings(
+            channel_type.as_str(),
+            &event,
+            state.config.mentionable_groups,
+        )
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         // Checked after the shape checks above, so each of those keeps its
         // own reason. Only creation is gated; existing groups keep every rule.
         if channel_type == buzz_db::channel::ChannelType::Group && !state.config.groups_enabled {
@@ -3957,6 +4003,8 @@ async fn ingest_event_in_mode(
                 labels,
                 unlisted,
                 admin_adds,
+                handle: mention.handle,
+                mentionable: mention.mentionable.unwrap_or(false),
                 members,
             });
         } else {
@@ -4102,6 +4150,52 @@ async fn ingest_event_in_mode(
     if kind_u32 == KIND_STREAM_MESSAGE {
         validate_link_preview_tags(&event, &tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    }
+    // A message's, edit's or forum post's `g` tags mention groups (NOSTR.md,
+    // Mentionable groups). Other kinds keep `g` for other uses.
+    // A group can stop taking mentions after a message that mentions it was
+    // stored, and a message once stored is never reported as failed. So a
+    // refused live retry of a stored message (its full stored key, a
+    // soft-deleted row included) answers as a duplicate, and a refused
+    // release carries the refusal into its transaction, which checks the key
+    // there. A schedule's admission stays strict: nothing is stored for it.
+    let mut group_refusal = None;
+    if let Some(ch) = channel_id {
+        if let Err(refusal) =
+            super::groups::check_group_mentions(state, tenant.community(), &event).await
+        {
+            if !matches!(refusal, IngestError::Rejected(_)) {
+                return Err(refusal);
+            }
+            match mode {
+                IngestMode::ScheduledCheck => return Err(refusal),
+                IngestMode::ScheduledRelease(_) => group_refusal = Some(refusal),
+                IngestMode::Live => {
+                    if !state
+                        .db
+                        .event_key_stored_for_event_write(tenant.community(), &event)
+                        .await
+                        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+                    {
+                        return Err(refusal);
+                    }
+                    emit(
+                        tracer,
+                        TraceAction::WriteDuplicate {
+                            msg_id: msg_id_label(event.id.as_bytes()),
+                            channel: channel_label(ch),
+                            claimed_community: claimed_community_from_event(&event),
+                        },
+                        state_for_request(tenant, auth.pubkey()),
+                    );
+                    return Ok(IngestResult {
+                        event_id: event_id_hex,
+                        accepted: true,
+                        message: "duplicate:".into(),
+                    });
+                }
+            }
+        }
     }
 
     let migration_media = if migration_write {
@@ -4347,6 +4441,8 @@ async fn ingest_event_in_mode(
             labels: &create.labels,
             unlisted: create.unlisted,
             admin_adds: create.admin_adds,
+            handle: create.handle.as_deref(),
+            mentionable: create.mentionable,
             members: &create.members,
         };
         match state
@@ -4358,7 +4454,9 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_)
+                | buzz_db::DbError::GroupNameTaken(_)
+                | buzz_db::DbError::GroupHandleTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 // A setting the create may not have (for example
@@ -4460,7 +4558,10 @@ async fn ingest_event_in_mode(
         // failure stores nothing, so the client is told and can resend it.
         // A refusal decided under the lock (for example, restoring a channel
         // that is not archived) is the client's error; anything else is ours.
-        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
+        let group = channel_row
+            .as_ref()
+            .is_some_and(|channel| super::groups::is_group(&channel.channel_type));
+        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state, group)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
@@ -4468,7 +4569,8 @@ async fn ingest_event_in_mode(
                 }
                 Some(
                     taken @ (buzz_db::DbError::ChannelNameTaken(_)
-                    | buzz_db::DbError::GroupNameTaken(_)),
+                    | buzz_db::DbError::GroupNameTaken(_)
+                    | buzz_db::DbError::GroupHandleTaken(_)),
                 ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
@@ -4590,6 +4692,7 @@ async fn ingest_event_in_mode(
             dm_message,
             thread_params,
             release,
+            group_refusal,
         )
         .await?
         {
@@ -5874,6 +5977,12 @@ mod postgres_tests {
             assert!(
                 admitted(kind),
                 "kind {kind} is listed as user-published but is rejected"
+            );
+        }
+        for &kind in event_kinds::MANAGEMENT_ONLY {
+            assert!(
+                !admitted(kind),
+                "management command {kind} must not be publishable through ingest"
             );
         }
         for &kind in event_kinds::RELAY_SIGNED {
@@ -9396,7 +9505,7 @@ mod postgres_tests {
             agent.public_key().as_bytes(),
             None,
             None,
-            token_owner,
+            token_owner.map(|key| crate::nip_fi_http::TokenOwner { key, grant: None }),
         )
         .await
         .map_err(|refusal| {

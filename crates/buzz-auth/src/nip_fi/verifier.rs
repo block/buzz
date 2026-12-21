@@ -1105,7 +1105,7 @@ pub(super) fn parse_unique_claims(token: &str) -> Result<Map<String, Value>, Ver
 /// verifier that reads the first occurrence — a parser-differential ambiguity
 /// (NIP-FI.md, "rejects ambiguous protected-header or claim members"). This
 /// visitor rejects the second occurrence outright.
-fn parse_unique_object(bytes: &[u8]) -> Result<Map<String, Value>, VerifierError> {
+pub(super) fn parse_unique_object(bytes: &[u8]) -> Result<Map<String, Value>, VerifierError> {
     struct UniqueObject;
 
     impl<'de> Visitor<'de> for UniqueObject {
