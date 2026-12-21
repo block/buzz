@@ -2105,3 +2105,64 @@ async fn workflow_being_created_keeps_its_owner() {
     .unwrap();
     assert!(kept, "the workflow's owner is kept");
 }
+
+/// Profile cleanup keeps an event while another writer is reacting to it: the
+/// writer has inserted the reaction and locked the event, uncommitted, when
+/// cleanup reaches the event. RED-on-revert: skip the event's `FOR UPDATE`
+/// and recheck, and cleanup deletes the event, orphaning the reaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn reaction_being_added_keeps_its_event() {
+    let f = Fixture::new().await;
+    let profile = f.event(f.community, &f.human, 0, vec![], "human").await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let created_at =
+        chrono::DateTime::from_timestamp(profile.created_at.as_secs() as i64, 0).unwrap();
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reactions (community_id,event_created_at,event_id,pubkey,emoji)
+         VALUES ($1,$2,$3,$4,'+')",
+    )
+    .bind(f.community)
+    .bind(created_at)
+    .bind(profile.id.to_bytes().as_slice())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .execute(writer.conn())
+    .await
+    .unwrap();
+    assert!(crate::store::reference_check::lock_event(
+        writer.conn(),
+        community,
+        profile.id.to_bytes().as_slice(),
+        created_at,
+        true,
+    )
+    .await
+    .unwrap());
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("new reactions rows"), "{error}");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(f.community)
+            .bind(profile.id.to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(kept, "the reacted-to event is kept");
+}
