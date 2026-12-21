@@ -19,10 +19,10 @@ application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
 Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
-NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
-[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served, and
-[`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
-it on ([Rollout](#read-state-signal-rollout)). Version 1
+NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). It lists
+[`buzz-v1-thread-follow`](#thread-follows) and [`buzz-v1-carry-state`](#writes)
+wherever it serves `/buzz/v1`, and [`buzz-v1-read-state-signal`](#read-state-signal)
+once the operator enables it ([Rollout](#read-state-signal-rollout)). Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
 finds a version other than 2 shows no read state. Use the requesting origin
 plus this relative prefix. Discovery is a configured
@@ -112,7 +112,10 @@ not this API.
 - **`unread`**
   - conversation: its preview is someone else's and arrived after your read
     position, or you flagged it unread. A reply that is not broadcast never
-    makes a conversation unread.
+    makes a conversation unread. Neither does a broadcast reply that is the
+    preview once your read position in its thread has reached it: reading it
+    in its thread reads the conversation, without moving the conversation's
+    position. A newer preview is unread as usual.
   - thread: its newest reply is someone else's and arrived after your read
     position, and you were last part of it (posted, were replied to, were
     tagged, by a reply that [earns attention](#what-earns-attention)) within
@@ -396,10 +399,14 @@ again.
   is not unread has no line, and neither has a row flagged unread with no
   message after its anchor. Load history around the anchor to open there; the
   line does not need the whole history loaded.
-- **Mute through this API.** `state` is where a mute is read and `set_state`
-  where it is written, on every device. A client that still keeps mutes in its
-  own synced preferences moves them here once: one `set_state` per muted
-  conversation (100 per request), then stops writing them there.
+- **Mute through this API.** Read `state` and always use `set_state` for
+  live mutes and unmutes. Move mutes from synced preferences once, then
+  stop writing them there. Send one intent per muted conversation, up to
+  100 per request. Use the existing NIP-11 `supported_extensions` list.
+  If it includes `buzz-v1-carry-state`, use `carry_state` for the import
+  and [all its retries](#compatibility). Otherwise use the legacy
+  `set_state` import. That path can overwrite a newer choice, including
+  when an old replica answers discovery during a rolling upgrade.
 - **Leave follows on NIP-RS for now.** A client keeps reading and writing a
   person's follows in its own synced follows, as before, and sends no
   `set_follow` yet, not even for a follow or unfollow the person makes now.
@@ -449,6 +456,7 @@ buzz-mobile for the mobile app.
  {"type":"mark_unread","target":{"channel_id":"<uuid>","root_id":"<64-hex>"}},
  {"type":"mark_unread","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
  {"type":"carry_unread","target":{"channel_id":"<uuid>"}},
+ {"type":"carry_state","target":{"channel_id":"<uuid>"},"state":"muted"},
  {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"},
  {"type":"set_follow","target":{"channel_id":"<uuid>","root_id":"<64-hex>"},"follow":"followed"}
 ]}
@@ -462,7 +470,8 @@ The two keep independent read positions.
   before the current position changes only the flag. A channel anchor is a
   message of the channel's timeline (top-level, or a broadcast reply); a thread
   anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`.
+  its `preview.id`. A thread mark that reaches the broadcast reply its
+  conversation shows as preview also reads the conversation (see `unread`).
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -484,13 +493,22 @@ The two keep independent read positions.
   that moves a position backward. Messages from before the account started
   stay read (the floor below); only the flag shows. A position it moves back
   records the message, which rows return as `unread_from` until the position
-  moves again.
+  moves again. On a thread, moving back before the broadcast reply its
+  conversation shows as preview makes the conversation unread again.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
-  changes nothing. A `set_state` or `set_follow` does not end it.
-- **`set_state`** sets `default` or `muted`. On a followed thread either one
-  ends the follow.
+  changes nothing. A `carry_state`, `set_state` or `set_follow` does not end it.
+- **`carry_state`** (extension `buzz-v1-carry-state`) is the one-time
+  carryover of mute state from an older client. It sets `default` or `muted`
+  while `state_set_at IS NULL`. An upgraded relay stamps the scope on every
+  explicit `set_state` or `set_follow`, even if the value stays the same.
+  A later `carry_state` returns `applied` and changes nothing, preserving
+  a recorded unmute. Older writers leave unstamped choices unprotected
+  even after migration `20261219191535`. A `carry_state` never sets
+  `state_set_at` or closes the NIP-RS unread carryover.
+- **`set_state`** sets `default` or `muted` and records `state_set_at`. On a
+  followed thread either one ends the follow.
 - **`set_follow`** (extension `buzz-v1-thread-follow`) sets a thread to `followed`,
   `unfollowed` or `auto`. It is `invalid` on a channel target, and an
   `unfollowed` is `invalid` on a thread in a DM. See
@@ -549,8 +567,10 @@ position back, a retried `mark_through` that lands after it
 reads that message again: retry before sending later intents for the scope,
 not after. Earlier committed outcomes survive later failures.
 `rows` holds the updated conversation and thread rows of the applied targets,
-in the list's row shape; a target in a channel you have not joined, or a thread
-the list would not show, has no row.
+in the list's row shape. A thread target whose move read or unread its
+conversation's broadcast preview also returns the conversation's row. A
+target in a channel you have not joined, or a thread the list would not
+show, has no row.
 Mention rows in a marked scope are not returned: flip them locally or reload
 `GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
 updated `totals`. `rows` is omitted when the rows could not be read after the
@@ -584,10 +604,10 @@ The client carries that unread state over once, with `carry_unread`:
    thread on the list after the 30-day window, which is why only threads the
    client already lists are carried.
 3. The person's first applied mark or unread (any intent but `carry_unread`,
-   `set_state` and `set_follow`) closes the carryover for the account. A
-   `set_state` or `set_follow` leaves it open, so moving mutes over first is
-   safe, and so would be a follow: a carried flag on a muted
-   scope shows only once it is unmuted. From then on `carry_unread`
+   `carry_state`, `set_state` and `set_follow`) closes the carryover for the
+   account. A `carry_state`, `set_state` or `set_follow` leaves it open, so
+   moving mutes over first is safe, and so would be a follow: a carried flag on
+   a muted scope shows only once it is unmuted. From then on `carry_unread`
    is applied and changes nothing, so a retry that lands late, or a second
    device that upgrades later, cannot undo what the person did since.
    Accounts that already exist when migration 0123 applies start with the
@@ -632,7 +652,7 @@ relay and agree on every device.
 |---|---|---|
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
 | `thread_heads` | thread with a reply | newest reply with its arrival and text |
-| `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
+| `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state and when it was last explicitly set (`state_set_at`), manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, the counter value below which markers must reset, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
 
@@ -786,7 +806,7 @@ These are accepted. Each is rare, and the counters above watch the first two.
   deadlines and an eight-second request deadline bound the work.
 
 Apply every migration this build ships (or the equivalent desired schema),
-including 20261209170110. They include search's 0125 and 0126, described in
+including 20261209170110 and 20261219191535. They include search's 0125 and 0126, described in
 [the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
@@ -803,7 +823,12 @@ default, no CHECK and no index; only "mark unread from here" writes them, with
 the position it moved back to. A relay built before 20261209170110 never reads
 or writes them. A read returns the message only while the position is still
 that one, so a value left behind once a relay of either build moves the
-position is never returned.
+position is never returned. 20261219191535 adds one nullable column,
+`personal_read_frontiers.state_set_at`, with no default, no CHECK and no index;
+only `set_state` and `set_follow` write it, and `carry_state` skips any row
+where it is set. A relay built before 20261219191535 leaves the column
+untouched, even during a rolling upgrade or after a rollback. If the column
+is null, a choice written by that relay remains open to a late `carry_state`.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -868,7 +893,13 @@ Phone builds stay installed for weeks, so a relay that blanked them for a new
 version would break read state for everyone who has not updated.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
-`message_id`, and `carry_unread`. Rows carry `read_through` and `unread_from`
+`message_id`, and `carry_unread`. For a [mute import](#what-a-client-does),
+choose the intent before the first write. During a rolling upgrade, one
+replica can advertise `buzz-v1-carry-state` and another can reject
+`carry_state` as `invalid`. Keep that import pending. If later discovery omits
+the extension, wait until it returns. Retry only as `carry_state`. Retrying as
+`set_state` could undo an unmute made between the two requests.
+Rows carry `read_through` and `unread_from`
 from relays with migration 20261209170110; the version is unchanged, so a client looks
 for the keys, and a row without them leaves the line to the client.
 

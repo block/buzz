@@ -1305,6 +1305,96 @@ async fn activity_mark_through_takes_only_an_anchor_of_its_timeline() {
     assert_eq!(f.list().await.marker.expect("marker").seq, marker.seq + 1);
 }
 
+/// Reading a broadcast reply in its thread reads the conversation it heads.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_broadcast_reply_read_in_its_thread_reads_the_conversation() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    assert!(f.conversation().await.unread);
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+
+    assert_eq!(
+        f.mark_through(Some(&root), &broadcast).await,
+        IntentOutcome::Applied
+    );
+    let row = f.conversation().await;
+    assert!(!row.unread);
+    // `since` reports the conversation the thread read changed.
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("conversation reported");
+    assert!(!conversation.unread);
+
+    // Mark unread from the reply in its thread brings it back.
+    let unread_from = ReadIntent::MarkUnread {
+        target: f.target(Some(&root)),
+        message_id: Some(broadcast.id.to_hex()),
+    };
+    assert_eq!(f.intent(unread_from).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    assert_eq!(
+        f.mark_through(Some(&root), &broadcast).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+
+    // A flag on the conversation still shows, and the next message is unread.
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: None,
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    assert_eq!(
+        f.mark_through(None, &broadcast).await,
+        IntentOutcome::Applied
+    );
+    f.post(&f.other, "next", 40).await;
+    assert!(f.conversation().await.unread);
+}
+
+/// My own reply in a thread moves my position there without bumping my
+/// counter. If that reads the conversation's broadcast head, `since` must
+/// still report the conversation so rows and totals agree.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_my_reply_reads_a_broadcast_head_for_since() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    f.reply(&f.me, &root, "mine", 35).await;
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("conversation reported");
+    assert!(!conversation.unread);
+    assert_eq!(page.totals.expect("totals").channel, 0);
+}
+
 /// Pages walk the whole list once, in order, across kinds.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -3314,6 +3404,13 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
             IntentOutcome::Applied,
         ),
         (
+            ReadIntent::CarryState {
+                target: here(),
+                state: ReadState::Muted,
+            },
+            IntentOutcome::Applied,
+        ),
+        (
             ReadIntent::SetFollow {
                 target: f.target(Some(&ping)),
                 follow: Follow::Followed,
@@ -3780,4 +3877,124 @@ async fn activity_an_intent_reports_whether_it_changed_anything() {
     for (what, intent, changed) in steps {
         assert_eq!(f.changed(intent).await, changed, "{what}");
     }
+}
+
+/// `carry_state` applies only when no explicit `set_state` (or `set_follow`)
+/// has ever been recorded for that scope (`state_set_at IS NULL`):
+/// - fresh conversation (no row) and a conversation with only a read mark both
+///   accept `carry_state` and keep `state_set_at` NULL;
+/// - `set_state` after `carry_state` applies and stamps `state_set_at`;
+/// - `carry_state` after `set_state` mute or unmute is `applied` as a no-op
+///   (`changed = false`) and preserves the explicit state;
+/// - `carry_state` after `set_follow` on a thread is likewise a no-op.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
+    let f = fixture().await;
+    let fresh = f.channel().await;
+    let read_only = f.channel().await;
+    let muted_first = f.channel().await;
+    let unmuted_first = f.channel().await;
+    let read_msg = f.event(&f.other, 9, "read me", 10, vec![]);
+    f.store(&read_msg, read_only, None).await;
+    let root = f.post(&f.other, "thread root", 20).await;
+    f.reply(&f.other, &root, "thread reply", 30).await;
+    f.list().await;
+
+    let target = |channel_id| ReadTarget {
+        channel_id,
+        root_id: None,
+    };
+    let carry = |channel_id, state| ReadIntent::CarryState {
+        target: target(channel_id),
+        state,
+    };
+    let set = |channel_id, state| ReadIntent::SetState {
+        target: target(channel_id),
+        state,
+    };
+    let state_set_at = |channel_id: Uuid, root_id: &[u8]| {
+        let pool = f.pool.clone();
+        let community = f.community.as_uuid();
+        let actor = f.me.public_key().to_bytes();
+        let root_id = root_id.to_vec();
+        async move {
+            sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                "SELECT state_set_at FROM personal_read_frontiers \
+                 WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+            )
+            .bind(community)
+            .bind(actor.as_slice())
+            .bind(channel_id)
+            .bind(root_id.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("frontier row")
+        }
+    };
+
+    // 1. Carry on a conversation with no state (no row yet): applies, leaves state_set_at NULL.
+    assert!(f.changed(carry(fresh, ReadState::Muted)).await);
+    assert_eq!(f.row(&fresh.to_string()).await.state, "muted");
+    assert!(state_set_at(fresh, &[]).await.is_none());
+    // Repeating carry before any set_state is an idempotent no-op.
+    assert!(!f.changed(carry(fresh, ReadState::Muted)).await);
+    assert_eq!(f.row(&fresh.to_string()).await.state, "muted");
+
+    // 2. Carry on a conversation that has a row from mark_through (state_set_at NULL): applies.
+    assert_eq!(
+        f.intent(ReadIntent::MarkThrough {
+            target: target(read_only),
+            message_id: read_msg.id.to_hex(),
+        })
+        .await,
+        IntentOutcome::Applied
+    );
+    assert!(state_set_at(read_only, &[]).await.is_none());
+    assert!(f.changed(carry(read_only, ReadState::Muted)).await);
+    assert_eq!(f.row(&read_only.to_string()).await.state, "muted");
+    assert!(state_set_at(read_only, &[]).await.is_none());
+
+    // 3. set_state after carry: applies, stamps state_set_at, and blocks later carry_state.
+    assert!(f.changed(set(fresh, ReadState::Default)).await);
+    assert_eq!(f.row(&fresh.to_string()).await.state, "default");
+    assert!(state_set_at(fresh, &[]).await.is_some());
+    assert!(!f.changed(carry(fresh, ReadState::Muted)).await);
+    assert_eq!(f.row(&fresh.to_string()).await.state, "default");
+
+    // 4. Carry after set_state mute: no-op for both muted and default.
+    assert!(f.changed(set(muted_first, ReadState::Muted)).await);
+    assert!(state_set_at(muted_first, &[]).await.is_some());
+    assert!(!f.changed(carry(muted_first, ReadState::Muted)).await);
+    assert!(!f.changed(carry(muted_first, ReadState::Default)).await);
+    assert_eq!(f.row(&muted_first.to_string()).await.state, "muted");
+
+    // 5. Carry after set_state unmute (even with no prior row): no-op, stays unmuted.
+    assert!(f.changed(set(unmuted_first, ReadState::Default)).await);
+    assert!(state_set_at(unmuted_first, &[]).await.is_some());
+    assert!(!f.changed(carry(unmuted_first, ReadState::Muted)).await);
+    assert_eq!(f.row(&unmuted_first.to_string()).await.state, "default");
+
+    // 6. Carry after set_follow on a thread: no-op, follow is preserved.
+    let thread_target = f.target(Some(&root));
+    assert!(
+        f.changed(ReadIntent::SetFollow {
+            target: thread_target.clone(),
+            follow: Follow::Followed,
+        })
+        .await
+    );
+    assert!(state_set_at(f.channel, root.id.as_bytes()).await.is_some());
+    assert!(
+        !f.changed(ReadIntent::CarryState {
+            target: thread_target,
+            state: ReadState::Muted,
+        })
+        .await
+    );
+    let thread_row = f.row(&root.id.to_hex()).await;
+    assert_eq!(
+        (thread_row.state, thread_row.follow),
+        ("default", Some("followed"))
+    );
 }
