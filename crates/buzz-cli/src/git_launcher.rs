@@ -232,6 +232,7 @@ fn check_clone_config(args: &[String]) -> Result<(), CliError> {
         };
         let section = value
             .trim_start_matches('=')
+            .trim()
             .split('.')
             .next()
             .unwrap_or_default();
@@ -333,7 +334,7 @@ fn several_remotes(
 
 /// Git's own order: `branch.<b>.pushRemote`, `remote.pushDefault`,
 /// `branch.<b>.remote`, then the only remote or `origin`.
-fn default_remote(dir: &Path, service: &str) -> Result<Option<String>, CliError> {
+fn default_remote(dir: &Path, service: &str, remotes: &str) -> Result<String, CliError> {
     let mut head = git(dir);
     head.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let branch = output(head)?;
@@ -648,6 +649,10 @@ mod tests {
                 "url.https://other/.insteadOf=https://h.example/git/o/r",
             ][..],
             &["-qcinclude.path=other"],
+            &[
+                "-c",
+                " url.https://other/.insteadOf=https://h.example/git/o/r",
+            ],
             &["--config=IncludeIf.gitdir:*.path=other"],
             &[
                 "--conf",
