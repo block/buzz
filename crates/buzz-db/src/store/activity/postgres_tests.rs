@@ -2525,6 +2525,7 @@ async fn activity_late_write_restores_no_erased_preview() {
     f.store(&edit, f.channel, None).await;
     let late = super::writer::LateWrite {
         head: Some((&head, f.received(&head).await)),
+        other: None,
         edit: Some((&edit, *head.id.as_bytes())),
         reply: Some((*root.id.as_bytes(), &reply, f.received(&reply).await)),
     };
@@ -4217,4 +4218,50 @@ async fn activity_a_row_an_older_relay_cleared_is_repaired_once() {
     assert_eq!(f.newest(None).await, (None, None));
     assert_eq!(f.newest(Some(&root)).await, (None, None));
     assert_eq!(wanting().await, (0, 0));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mixed_batch_promotes_the_live_message_with_its_edit() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 1).await;
+    let other = f.event(&f.other, 9, "first", 10, vec![]);
+    let head = f.event(&f.me, 9, "second", 20, vec![]);
+    for event in [&other, &head] {
+        f.lose(event, Some((&root, true))).await;
+    }
+    let edit = f.event(
+        &f.other,
+        40003,
+        "edited",
+        30,
+        vec![Tag::parse(["e", &other.id.to_hex()]).expect("tag")],
+    );
+    f.lose(&edit, None).await;
+    let first = f.received(&other).await;
+    let second = f.received(&head).await;
+    for deleted in [false, true] {
+        if deleted {
+            f.delete(&head).await;
+        }
+        f.forget().await;
+        let late = super::writer::LateWrite {
+            head: Some((&head, second)),
+            other: Some((&other, first)),
+            reply: Some((*root.id.as_bytes(), &head, second)),
+            ..Default::default()
+        };
+        super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+        let want = if deleted {
+            (hex(&other), None)
+        } else {
+            (hex(&head), hex(&other))
+        };
+        assert_eq!(f.newest(None).await, want);
+        assert_eq!(f.newest(Some(&root)).await, want);
+        assert_eq!(
+            f.head_text().await.as_deref(),
+            Some(if deleted { "edited" } else { "second" })
+        );
+    }
 }
