@@ -140,50 +140,154 @@ pub fn resolve(dir: &Path, args: &[String]) -> Result<Option<Target>, CliError> 
         ));
     }
 
-    // An explicit URL names the repository.
-    let urls: Vec<&String> = rest.iter().filter(|a| is_http(a)).collect();
-    match urls.as_slice() {
-        [] => {}
-        [url] => {
-            // Git rewrites argv URLs too; route only what it will contact.
-            let mut get = git(dir);
-            get.args(["ls-remote", "--get-url", url]);
-            let rewritten = output(get)?.unwrap_or_default();
-            if rewritten != **url {
-                return Err(CliError::Usage(format!(
-                    "{url} is rewritten by a url.*.insteadOf rule; pass the URL Git will use"
-                )));
-            }
-            return Ok(Some(Target {
-                raw: (*url).clone(),
-                url: (*url).clone(),
-                service,
-                remote: None,
-            }));
-        }
-        _ => {
+    if sub == "clone" {
+        check_clone_config(rest)?;
+    }
+    let operand = if sub == "push" {
+        push_repository(rest)?
+    } else {
+        let mut urls = rest.iter().filter(|a| is_http(a));
+        let url = urls.next();
+        if urls.next().is_some() {
             return Err(CliError::Usage(
                 "`buzz git` reaches one repository per command; this one names several URLs".into(),
-            ))
+            ));
         }
+        url.or_else(|| rest.iter().find(|a| remotes.lines().any(|r| r == *a)))
+    };
+    let remote = match operand {
+        Some(name) => name.clone(),
+        None if sub == "clone" => return Ok(None),
+        None => default_remote(dir, service, &remotes)?,
+    };
+    if is_http(&remote) {
+        return explicit_target(dir, remote, service).map(Some);
     }
-    if sub == "clone" {
+    if sub == "clone" || !remotes.lines().any(|r| r == remote) {
         return Ok(None);
     }
-
-    // A named remote, else the one this branch uses.
-    let named = rest
-        .iter()
-        .find(|a| remotes.lines().any(|r| r == a.as_str()))
-        .cloned();
-    let remote = match named {
-        Some(remote) => remote,
-        None => match default_remote(dir, service)? {
-            Some(remote) => remote,
-            None => return Ok(None),
-        },
-    };
     remote_target(dir, &remote, service)
+}
+
+// Git consumes the first positional argument as the repository, even when
+// it is a local path. Later arguments are refspecs, never remote names.
+fn push_repository(args: &[String]) -> Result<Option<&String>, CliError> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return Ok(args.next());
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            return Ok(Some(arg));
+        }
+        let takes_value = if arg.starts_with("--") {
+            let name = arg.split('=').next().unwrap_or(arg);
+            if "--exec".starts_with(name)
+                || "--receive-pack".starts_with(name)
+                || "--repo".starts_with(name)
+            {
+                return Err(CliError::Usage(
+                    "push destination and program overrides are unsupported".into(),
+                ));
+            }
+            "--push-option".starts_with(arg.as_str())
+        } else {
+            // Short flags can be bundled. Anything after -o is its value.
+            arg.split_once('o')
+                .is_some_and(|(_, value)| value.is_empty())
+        };
+        if takes_value && args.next().is_none() {
+            return Err(CliError::Usage("missing push option value".into()));
+        }
+    }
+    Ok(None)
+}
+
+// Clone writes command-line config into the new repository before routing.
+// Includes can introduce the same rewrites as a direct url.* rule.
+fn check_clone_config(args: &[String]) -> Result<(), CliError> {
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            break;
+        }
+        let value = if arg.starts_with("--") {
+            let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
+            if !"--config".starts_with(key) {
+                continue;
+            }
+            value
+        } else if arg.starts_with('-') {
+            let Some((_, value)) = arg.split_once('c') else {
+                continue;
+            };
+            value
+        } else {
+            continue;
+        };
+        let value = if value.is_empty() {
+            args.get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing clone config".into()))?
+        } else {
+            value
+        };
+        let section = value
+            .trim_start_matches('=')
+            .split('.')
+            .next()
+            .unwrap_or_default();
+        if ["url", "include", "includeif"]
+            .iter()
+            .any(|s| section.eq_ignore_ascii_case(s))
+        {
+            return Err(CliError::Usage(
+                "clone config cannot include files or rewrite URLs".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn explicit_target(dir: &Path, url: String, service: &'static str) -> Result<Target, CliError> {
+    let mut get = git(dir);
+    get.args(["ls-remote", "--get-url", "--", &url]);
+    if output(get)?.as_deref() != Some(&url) {
+        return Err(CliError::Usage(
+            "pass the URL Git will use after insteadOf rewriting".into(),
+        ));
+    }
+    if service == RECEIVE {
+        // ls-remote ignores pushInsteadOf. A full-length carrier route
+        // would otherwise override a shorter rule that selects a fork.
+        let rules = git(dir)
+            .args([
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^url\..*\.pushinsteadof$",
+            ])
+            .output()
+            .map_err(|e| CliError::Other(format!("cannot read Git push rules: {e}")))?;
+        if !rules.status.success() && rules.status.code() != Some(1) {
+            return Err(CliError::Other("cannot read Git push rules".into()));
+        }
+        for entry in rules.stdout.split(|b| *b == 0) {
+            if entry
+                .splitn(2, |b| *b == b'\n')
+                .nth(1)
+                .is_some_and(|prefix| url.as_bytes().starts_with(prefix))
+            {
+                return Err(CliError::Usage(
+                    "pushInsteadOf matches this URL; use a named remote".into(),
+                ));
+            }
+        }
+    }
+    Ok(Target {
+        raw: url.clone(),
+        url,
+        service,
+        remote: None,
+    })
 }
 
 /// Whether Git can fetch from more than one remote here: a `fetch`, `pull`
@@ -228,8 +332,7 @@ fn several_remotes(
 }
 
 /// Git's own order: `branch.<b>.pushRemote`, `remote.pushDefault`,
-/// `branch.<b>.remote`, `origin` for a push; the branch remote, else
-/// `origin`, for everything else.
+/// `branch.<b>.remote`, then the only remote or `origin`.
 fn default_remote(dir: &Path, service: &str) -> Result<Option<String>, CliError> {
     let mut head = git(dir);
     head.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -251,11 +354,13 @@ fn default_remote(dir: &Path, service: &str) -> Result<Option<String>, CliError>
         // `.` means the local repository: there is no remote to scope.
         chosen = branch_key("remote")?;
     }
-    let remote = chosen.unwrap_or_else(|| "origin".into());
-    if remote == "." {
-        return Ok(None);
-    }
-    Ok(config(dir, &format!("remote.{remote}.url"))?.map(|_| remote))
+    Ok(chosen.unwrap_or_else(|| {
+        let mut names = remotes.lines();
+        match (names.next(), names.next()) {
+            (Some(only), None) => only.to_owned(),
+            _ => "origin".into(),
+        }
+    }))
 }
 
 fn remote_target(
@@ -485,6 +590,79 @@ mod tests {
 
     fn url(dir: &Path, a: &[&str]) -> Option<(String, &'static str)> {
         resolve(dir, &args(a)).unwrap().map(|t| (t.url, t.service))
+    }
+
+    #[test]
+    fn push_operand_excludes_option_values_and_refspecs() {
+        let r = repo();
+        let d = r.path();
+        assert_eq!(url(d, &["push", "../backup.git", "main"]), None);
+        assert_eq!(url(d, &["push", "--", "../backup.git", "origin"]), None);
+        for flag in ["-o", "-vo", "--push-option", "--push-o"] {
+            assert_eq!(
+                url(d, &["push", flag, "upstream", "origin", "fork"]),
+                Some(("https://h.example/git/o/r".into(), RECEIVE))
+            );
+        }
+        assert_eq!(
+            url(d, &["push", "-oupstream", "fork"]).unwrap().0,
+            "https://h.example/git/o/fork"
+        );
+        assert!(resolve(d, &args(&["push", "--exec", "upstream", "origin"])).is_err());
+    }
+
+    #[test]
+    fn configured_urls_and_the_sole_remote_are_scoped() {
+        let r = repo();
+        let d = r.path();
+        sh(d, &["remote", "remove", "origin"]);
+        sh(d, &["remote", "remove", "fork"]);
+        assert_eq!(url(d, &["fetch"]).unwrap().0, "https://h.example/git/o/up");
+        let repo_url = "https://h.example/git/o/other";
+        sh(d, &["config", "branch.main.remote", repo_url]);
+        assert_eq!(url(d, &["fetch"]), Some((repo_url.into(), UPLOAD)));
+        sh(d, &["config", "branch.main.pushRemote", repo_url]);
+        assert_eq!(url(d, &["push"]), Some((repo_url.into(), RECEIVE)));
+        for prefix in ["https://h.example/git/o/", repo_url] {
+            sh(
+                d,
+                &[
+                    "config",
+                    "url.https://h.example/git/fork/.pushInsteadOf",
+                    prefix,
+                ],
+            );
+            assert!(resolve(d, &args(&["push", repo_url, "main"])).is_err());
+            assert!(resolve(d, &args(&["push"])).is_err());
+            assert_eq!(url(d, &["fetch"]), Some((repo_url.into(), UPLOAD)));
+        }
+    }
+
+    #[test]
+    fn clone_rejects_local_rewrites_and_includes() {
+        let r = repo();
+        let u = "https://h.example/git/o/r";
+        for opts in [
+            &[
+                "-c",
+                "url.https://other/.insteadOf=https://h.example/git/o/r",
+            ][..],
+            &["-qcinclude.path=other"],
+            &["--config=IncludeIf.gitdir:*.path=other"],
+            &[
+                "--conf",
+                "URL.https://other/.insteadOf=https://h.example/git/o/r",
+            ],
+        ] {
+            let mut argv = args(&["clone"]);
+            argv.extend(args(opts));
+            argv.push(u.into());
+            assert!(resolve(r.path(), &argv).is_err(), "{opts:?}");
+        }
+        assert_eq!(
+            url(r.path(), &["clone", "-c", "core.filemode=false", u]),
+            Some((u.into(), UPLOAD))
+        );
     }
 
     #[test]

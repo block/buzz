@@ -36,10 +36,11 @@ Each command reaches exactly one repository:
 1. An `https://` URL on the command line, like `clone`, or `fetch <url>`.
 2. A named remote, like `fetch upstream` or `push fork main`.
 3. Git's own default. For `push`, that is `branch.<b>.pushRemote`, then
-   `remote.pushDefault`, then `branch.<b>.remote`, then `origin`. For other
-   commands, it is `branch.<b>.remote`, then `origin`.
+   `remote.pushDefault`, then `branch.<b>.remote`. Other commands use
+   `branch.<b>.remote`. These settings may name a URL directly. With no
+   configured choice, Git selects the sole remote or falls back to `origin`.
 
-`push` gets a `git-receive-pack` credential for the URL from
+A push to a named remote gets a `git-receive-pack` credential for the URL from
 `git remote get-url --push`, so `pushurl` and `pushInsteadOf` decide the
 repository. Every other command gets a `git-upload-pack` credential for the
 fetch URL. That includes local commands such as `checkout`, `log -p` or
@@ -70,11 +71,9 @@ from the one Git contacts:
   on-demand recursion never reaches a submodule's remote.
 - A URL that a user `insteadOf`/`pushInsteadOf` rule rewrites in a way the
   per-invocation route cannot take over.
-
-Known gap: a push to an explicit URL (`buzz git push https://…`) combined with
-a user `pushInsteadOf` rule is not route-checked. The helper's or CI proxy's
-scope check still refuses an out-of-scope repository, so no credential crosses
-scope.
+- A push to an explicit URL matching a `pushInsteadOf` prefix. Use a named
+  remote so Git can report its effective push destination before signing.
+- Clone configuration that sets URL rewrite rules or includes another file.
 
 ## Limits
 
