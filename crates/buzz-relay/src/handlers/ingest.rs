@@ -3956,10 +3956,13 @@ async fn ingest_event_in_mode(
                 })?,
                 None => channel_type.default_visibility(),
             };
-        let labels = super::side_effects::channel_labels_from_tags(&event)
-            .transpose()
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
-            .unwrap_or_default();
+        let labels = super::side_effects::channel_labels_from_tags(
+            &event,
+            channel_type == buzz_db::channel::ChannelType::Group,
+        )
+        .transpose()
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
+        .unwrap_or_default();
         let unlisted = super::side_effects::create_flag_from_tags(&event, "unlisted")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
@@ -4147,6 +4150,52 @@ async fn ingest_event_in_mode(
     if kind_u32 == KIND_STREAM_MESSAGE {
         validate_link_preview_tags(&event, &tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    }
+    // A message's, edit's or forum post's `g` tags mention groups (NOSTR.md,
+    // Mentionable groups). Other kinds keep `g` for other uses.
+    // A group can stop taking mentions after a message that mentions it was
+    // stored, and a message once stored is never reported as failed. So a
+    // refused live retry of a stored message (its full stored key, a
+    // soft-deleted row included) answers as a duplicate, and a refused
+    // release carries the refusal into its transaction, which checks the key
+    // there. A schedule's admission stays strict: nothing is stored for it.
+    let mut group_refusal = None;
+    if let Some(ch) = channel_id {
+        if let Err(refusal) =
+            super::groups::check_group_mentions(state, tenant.community(), &event).await
+        {
+            if !matches!(refusal, IngestError::Rejected(_)) {
+                return Err(refusal);
+            }
+            match mode {
+                IngestMode::ScheduledCheck => return Err(refusal),
+                IngestMode::ScheduledRelease(_) => group_refusal = Some(refusal),
+                IngestMode::Live => {
+                    if !state
+                        .db
+                        .event_key_stored_for_event_write(tenant.community(), &event)
+                        .await
+                        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+                    {
+                        return Err(refusal);
+                    }
+                    emit(
+                        tracer,
+                        TraceAction::WriteDuplicate {
+                            msg_id: msg_id_label(event.id.as_bytes()),
+                            channel: channel_label(ch),
+                            claimed_community: claimed_community_from_event(&event),
+                        },
+                        state_for_request(tenant, auth.pubkey()),
+                    );
+                    return Ok(IngestResult {
+                        event_id: event_id_hex,
+                        accepted: true,
+                        message: "duplicate:".into(),
+                    });
+                }
+            }
+        }
     }
 
     let migration_media = if migration_write {
@@ -4509,7 +4558,10 @@ async fn ingest_event_in_mode(
         // failure stores nothing, so the client is told and can resend it.
         // A refusal decided under the lock (for example, restoring a channel
         // that is not archived) is the client's error; anything else is ours.
-        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
+        let group = channel_row
+            .as_ref()
+            .is_some_and(|channel| super::groups::is_group(&channel.channel_type));
+        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state, group)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
@@ -4640,6 +4692,7 @@ async fn ingest_event_in_mode(
             dm_message,
             thread_params,
             release,
+            group_refusal,
         )
         .await?
         {

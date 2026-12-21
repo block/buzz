@@ -1680,7 +1680,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         .unwrap_or_else(|error| panic!("{change:?}: owner change: {error:?}"));
         assert!(hidden.accepted, "{change:?}: {}", hidden.message);
 
-        let error = super::side_effects::persist_edit_metadata(&tenant, &rename, &state)
+        let error = super::side_effects::persist_edit_metadata(&tenant, &rename, &state, false)
             .await
             .err()
             .unwrap_or_else(|| panic!("{change:?}: the rename must be refused"));
