@@ -5,6 +5,38 @@ use crate::{event::EventQuery, test_support, Scope};
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn ordinary_assignment_hashtags_are_visible() {
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "plain_hashtags").await;
+    let db = Db::from_pool(pool);
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "hashtags.example")
+        .await
+        .unwrap()
+        .id;
+    let keys = Keys::generate();
+    let mut query = EventQuery::for_community(community);
+    query.git_reader = Some(Reader {
+        pubkey: keys.public_key().to_bytes(),
+        channel_ids: None,
+    });
+    let mut counts = Vec::new();
+    for label in ["assignment", "unassignment"] {
+        let note = EventBuilder::new(Kind::TextNote, format!("#{label}"))
+            .tag(Tag::parse(["t", label]).unwrap())
+            .sign_with_keys(&keys)
+            .unwrap();
+        db.insert_event(Scope::Home(community), &note)
+            .await
+            .unwrap();
+        query.ids = Some(vec![note.id.to_bytes().to_vec()]);
+        counts.push(db.count_events(query.scope(), &query).await.unwrap());
+    }
+    assert_eq!(counts, [1, 1]);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn repository_scope_is_stamped_and_missing_roots_can_resolve_on_read() {
     let (pool, _database) =
         test_support::ScratchDb::migrated(&test_support::database_url(), "repo_scope").await;
@@ -151,7 +183,7 @@ async fn distinct_ancestry_budget_accepts_shared_parents_and_rejects_cycles() {
     sqlx::query(
         "CREATE TEMP TABLE events (
             community_id uuid, id bytea PRIMARY KEY, kind int, tags jsonb,
-            d_tag text, pubkey bytea, created_at timestamptz
+            d_tag text, pubkey bytea, created_at timestamptz, repo_coordinate text
          ) ON COMMIT DROP",
     )
     .execute(&mut *tx)

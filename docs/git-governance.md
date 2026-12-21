@@ -281,7 +281,10 @@ withholds an event while it cannot confirm the scope. Deploy the new readers
 everywhere before relying on private discussion in a mixed-version community.
 
 The relay checks up to 128 distinct events, including the event being classified.
-A shared ancestor counts once. Missing parents, cycles, and ancestry beyond the
+A shared ancestor counts once. A stamped ancestor counts as one event and
+ends that branch of the walk. Its stored scope survives erasure of earlier
+events. An erased, unstamped ancestor of a kind that can carry repository
+scope leaves the result unresolved. Missing parents, cycles, and ancestry beyond the
 budget leave scope unresolved, even when the event has a repository tag of its own.
 
 ## What the proofs cover

@@ -213,7 +213,9 @@ fn is_parent_link(kind: i32, tag: &serde_json::Value) -> bool {
     })
 }
 
-// Resolve from signed tags and keep soft-deleted ancestors as evidence.
+// A stored classification survives erasure of tags or earlier parents. Keep
+// the incoming edge (root/reply checks) and direct issue tags (assignments),
+// but never follow links or recompute the coordinate of a stamped ancestor.
 // UNION deduplicates shared ancestors across paths before applying the budget.
 // scope-lint: manual: every ancestry lookup joins on {event}.community_id
 fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
@@ -223,7 +225,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
             "SELECT DISTINCT CASE WHEN link.tag->>1 ~ '^[0-9a-fA-F]{{64}}$'
                         THEN decode(link.tag->>1, 'hex') END AS id
              FROM jsonb_array_elements({source}.tags) AS link(tag)
-             WHERE {}
+             WHERE {source}.stamp IS NULL AND ({})
              LIMIT {probe_limit}",
             parent_link_sql(source)
         )
@@ -231,14 +233,14 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
     let ancestry_parents = parent_ids("ancestor");
     let node_parents = parent_ids("source");
     q.push(format!(
-        "(WITH RECURSIVE ancestry(id, kind, tags, d_tag, pubkey) AS (
-            SELECT {event}.id, {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey
+        "(WITH RECURSIVE ancestry(id, kind, tags, d_tag, pubkey, stamp) AS (
+            SELECT {event}.id, {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey, NULL::text
             UNION
-            SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey
+            SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey, parent.repo_coordinate
             FROM ancestry ancestor
             CROSS JOIN LATERAL ({ancestry_parents}) edge
             LEFT JOIN LATERAL (
-                SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey
+                SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey, parent.repo_coordinate
                 FROM events parent
                 WHERE parent.community_id = {event}.community_id AND parent.id = edge.id
                 ORDER BY parent.created_at DESC LIMIT 1
@@ -258,7 +260,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
             SELECT reach.child, edges.parent FROM reach JOIN edges ON edges.child = reach.parent
         ),
         refs AS (
-            SELECT source.id,
+            SELECT source.id, source.stamp,
                    regexp_match(ref.tag->>1, '^(3061[78]):([0-9a-fA-F]{{64}}):([^:]+)$') AS parts
             FROM nodes source
             CROSS JOIN LATERAL jsonb_array_elements(source.tags) AS ref(tag)
@@ -274,13 +276,16 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
             -- Ref-state is addressed by registry name, as its own stamp is.
             SELECT id, CASE parts[1] WHEN '30617' THEN '30617:' || lower(parts[2]) || ':' || parts[3]
                                      WHEN '30618' THEN '30618:' || parts[3]
-                   END AS value FROM refs
+                   END AS value FROM refs WHERE stamp IS NULL
+            UNION ALL
+            SELECT id, CASE WHEN stamp ~ '^(30617:[0-9a-f]{{64}}:|30618:)[^:]+$' THEN stamp END
+            FROM nodes WHERE stamp <> ''
             UNION ALL
             SELECT id, CASE WHEN d_tag <> '' AND d_tag NOT LIKE '%:%' THEN
                        CASE kind WHEN 30617 THEN '30617:' || encode(pubkey, 'hex') || ':' || d_tag
                                  ELSE '30618:' || d_tag END
                    END
-            FROM nodes WHERE kind IN (30617, 30618)
+            FROM nodes WHERE stamp IS NULL AND kind IN (30617, 30618)
         ),
         conflicting_thread_roots AS (
             SELECT 1 FROM nodes note
@@ -310,7 +315,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
         ),
         invalid_assignment AS (
             SELECT 1 FROM nodes note
-            WHERE note.kind = 1
+            WHERE note.kind = 1 AND note.stamp IS NULL
               AND EXISTS (
                 SELECT 1 FROM jsonb_array_elements(note.tags) AS label(tag)
                 WHERE label.tag->>0 = 't' AND label.tag->>1 IN ('assignment', 'unassignment')
@@ -329,14 +334,20 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
         )
         SELECT CASE
             WHEN EXISTS (SELECT 1 FROM nodes WHERE kind IS NULL)
+              OR EXISTS (SELECT 1 FROM nodes WHERE stamp IS NULL
+                         AND pubkey = ''::bytea AND kind = ANY("
+    ));
+    q.push_bind(scope_kinds());
+    q.push(format!(
+        "))
               OR (SELECT count(*) FROM nodes) > {MAX_ANCESTRY_NODES} THEN NULL
             WHEN EXISTS (SELECT 1 FROM reach WHERE child = parent)
-              OR EXISTS (SELECT 1 FROM invalid_assignment)
+              OR (count(value) > 0 AND EXISTS (SELECT 1 FROM invalid_assignment))
               OR (count(value) > 0 AND EXISTS (SELECT 1 FROM conflicting_thread_roots))
               OR count(*) <> count(value)
               OR count(DISTINCT value) > 1 THEN NULL
             WHEN count(value) > 0 THEN min(value)
-            WHEN EXISTS (SELECT 1 FROM nodes WHERE kind = ANY("
+            WHEN EXISTS (SELECT 1 FROM nodes WHERE stamp IS NULL AND kind = ANY("
     ));
     q.push_bind(NIP34_KINDS.to_vec());
     q.push(
@@ -344,7 +355,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
           WHEN EXISTS (
             SELECT 1 FROM nodes source
             CROSS JOIN LATERAL jsonb_array_elements(source.tags) AS hint(tag)
-            WHERE source.kind = 1111 AND hint.tag->>0 IN ('k', 'K') AND hint.tag->>1 = ANY(",
+            WHERE source.stamp IS NULL AND source.kind = 1111 AND hint.tag->>0 IN ('k', 'K') AND hint.tag->>1 = ANY(",
     );
     q.push_bind(NIP34_KINDS.map(|kind| kind.to_string()).to_vec());
     q.push(")) THEN NULL ELSE '' END FROM coordinates)");

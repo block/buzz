@@ -35,7 +35,10 @@ how reviews and checks count, the receipts it writes) is described in
 what goes over the wire.
 
 Buzz checks up to 128 distinct events when resolving NIP-34 ancestry for
-reads, including the event being read. Shared ancestors count once. Ancestry
+reads, including the event being read. Shared ancestors count once. A stamped ancestor counts as one event and
+ends that branch of the walk. Its stored scope survives erasure of earlier
+events. An erased, unstamped ancestor of a kind that can carry repository
+scope leaves the result unresolved. Ancestry
 beyond the budget leaves the repository scope unresolved, and the relay
 withholds the event from every reader even when it carries its own repository
 tag. See [Discussion scope and rollout](../git-governance.md#discussion-scope-and-rollout).
