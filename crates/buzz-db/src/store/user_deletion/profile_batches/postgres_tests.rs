@@ -1955,3 +1955,40 @@ async fn absent_agent_group_over_the_maximum_needs_operator_review() {
         .is_err());
     assert_eq!(export(&f.pool).await, before);
 }
+
+/// Profile cleanup takes the community deletion lock in shared mode, like a
+/// serving writer, so it finishes while a write holds the lock open.
+/// RED-on-revert: take the lock exclusive, and the cleanup waits for the
+/// writer's transaction and misses the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn cleanup_finishes_while_a_writer_holds_the_community_lock() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let mut writer = f.pool.begin().await.unwrap();
+    crate::deletion::guard_community_write(
+        &mut writer,
+        buzz_core::CommunityId::from_uuid(f.community),
+    )
+    .await
+    .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("cleanup must not wait for the writer")
+        .unwrap();
+    writer.rollback().await.unwrap();
+    let left: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(f.human.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!left, "the human's identity row is removed");
+}
