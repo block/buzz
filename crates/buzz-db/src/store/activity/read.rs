@@ -260,11 +260,11 @@ fn mentioned_since_sql() -> String {
 /// the person changed their own row; a thread, the last two. A post moves its
 /// author's read position without their counter, and an `audience=agents` post
 /// does not move the shared row, so a read position moved to a message that
-/// arrived since the marker reports it too. Archiving a channel, or hiding a
-/// DM or bringing it back, changes what the totals count, so each reports its
-/// conversation and the read recounts; a read of threads alone does not look
-/// for it. Only channels of the types the list shows, so a busy system
-/// channel doesn't make every member recount,
+/// arrived since the marker reports it too. Archiving or unarchiving a
+/// channel, or hiding a DM or bringing it back, changes what the totals count,
+/// so each reports its conversation and the read recounts; a read of threads
+/// alone does not look for it. Only channels of the types the list shows, so a
+/// busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
 /// shows it. A conversation also changed when the person's position in its
 /// broadcast head's thread moved ([`HEAD_READ_IN_THREAD`]). The third branch
@@ -282,8 +282,8 @@ fn changed_sql() -> String {
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
         AND (cm.sync_modified_at >= $4 OR ($6 AND (c.archived_at >= $4
-            OR cm.hidden_at >= $4 OR cm.unhidden_at >= $4 OR h.updated_at >= $4 OR f.seq > $3
-            OR f.through_timestamp >= $4)))
+            OR c.unarchived_at >= $4 OR cm.hidden_at >= $4 OR cm.unhidden_at >= $4
+            OR h.updated_at >= $4 OR f.seq > $3 OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined

@@ -3896,10 +3896,10 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
 }
 
 /// The totals leave out a DM I hid and an archived channel, while their rows
-/// stay listed and unread. Hiding and archiving report their conversation to
-/// `since`, which recounts. A reply, a re-open or `fork_dm` that brings the DM
-/// back reports it too, and it counts again; re-opening a shown DM reports
-/// nothing.
+/// stay listed and unread. Hiding, archiving and restoring report their
+/// conversation to `since`, which recounts. A reply, a re-open or `fork_dm`
+/// that brings the DM back reports it too, and it counts again; re-opening a
+/// shown DM reports nothing.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
@@ -4134,4 +4134,28 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
         "the DM landed in is reported"
     );
     assert_eq!(forked.totals.expect("fresh totals").dm, 2);
+
+    // Restoring an archived channel after the overlap window reports it and
+    // counts its unread conversation, thread and mention again.
+    age_visibility().await;
+    let marker = f.list().await.marker.expect("marker");
+    assert!(
+        f.read(&since(marker)).await.totals.is_none(),
+        "quiet before the restore"
+    );
+    f.db.unarchive_channel(crate::Scope::Channel(f.community, archived))
+        .await
+        .expect("unarchive channel");
+    let restored = f.read(&since(marker)).await;
+    let ids: Vec<&str> = restored.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [archived.to_string().as_str()],
+        "the restored channel is reported"
+    );
+    let totals = restored.totals.expect("fresh totals");
+    assert_eq!(
+        (totals.dm, totals.channel, totals.thread, totals.mention),
+        (2, 2, 1, 1)
+    );
 }
