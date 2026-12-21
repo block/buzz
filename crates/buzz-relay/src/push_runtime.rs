@@ -130,55 +130,62 @@ async fn matcher_loop(state: &AppState) {
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, the
 /// batch's named-only channels (system channels and any type added later), and
-/// its listed channels, where a mention reaches a non-member, and the members
-/// (hex) of the mentionable groups the batch's events tag with `g`, at most
-/// [`MENTIONABLE_GROUP_READ_CAP`] per group and message, read only when some
-/// lease opted into groups. A message's group recipients are the members
-/// whose current membership began no later than the relay received it, so a
-/// match that runs late never wakes someone who joined in the meantime. `None` when that read failed: only jobs that tag a group
-/// wait for a retry.
+/// its listed channels, where a mention reaches a non-member. The members of
+/// the groups the jobs tag are not part of it: they are read afterward, only
+/// for jobs that some opted-in lease waits on (see [`process_match_batch`]).
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
-    group_members: Option<GroupMembers>,
-    /// The group read found the relay's group capacity full rather than
-    /// failing: deferred group work is requeued without spending an attempt.
-    group_saturated: bool,
+    /// The relay's `mentionable_groups` switch. Off, no lease waits on a group.
+    groups_enabled: bool,
 }
 
 use buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP;
 
 /// The members (hex) of a group at the moment the relay received a message,
-/// keyed by the group and that moment in microseconds.
+/// keyed by the group and that moment in microseconds. A group recipient is a
+/// member whose current membership began no later than the relay received the
+/// message, so a match that runs late never wakes someone who joined in the
+/// meantime.
 type GroupMembers = HashMap<(uuid::Uuid, i64), Vec<String>>;
 
-/// How long a batch's group member read may take: waiting for a turn,
-/// connection checkout and the statement, which the database also stops.
+/// How long a batch's group member read may take: connection checkout and
+/// statement, which the database also stops.
 const GROUP_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Group member reads this pod runs at once. Group work has its own small
-/// share of the writer pool, so however slow it gets it can never take the
-/// connections ordinary matching and delivery need.
-static GROUP_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Test hook: a community listed here has its group member reads held until
+/// the gate is notified, then failed, so a test can observe what the matcher
+/// does while a read is outstanding, and when one fails.
+#[cfg(test)]
+static GROUP_READ_GATES: std::sync::Mutex<
+    Option<HashMap<buzz_core::CommunityId, Arc<tokio::sync::Notify>>>,
+> = std::sync::Mutex::new(None);
 
-/// Whether any of `leases` opted into groups.
-fn any_group_lease(leases: &[buzz_db::push::MatchLease]) -> bool {
-    leases.iter().any(|lease| lease.groups)
-}
-
-/// The members of the mentionable groups `batch`'s jobs tag, at most
+/// The members of the mentionable groups `jobs` tag, at most
 /// [`MENTIONABLE_GROUP_READ_CAP`] per group, with each group's eligibility in
-/// the same statement. Nothing is read while the relay's switch is off or no
-/// lease opted into groups.
-async fn group_members_for_batch(
+/// the same statement. One read serves the whole batch, within
+/// [`GROUP_READ_DEADLINE`]; the matcher is a single serial loop, so no other
+/// group read runs beside it on this pod.
+async fn group_members_for_jobs(
     state: &AppState,
-    batch: &buzz_db::push::ClaimedMatchBatch,
-    leases: &[buzz_db::push::MatchLease],
+    community: buzz_core::CommunityId,
+    jobs: &[&buzz_db::push::BatchedMatch],
 ) -> anyhow::Result<GroupMembers> {
-    let mut received: Vec<(uuid::Uuid, chrono::DateTime<chrono::Utc>)> = batch
-        .jobs
+    #[cfg(test)]
+    {
+        let gate = GROUP_READ_GATES.lock().ok().and_then(|gates| {
+            gates
+                .as_ref()
+                .and_then(|gates| gates.get(&community).cloned())
+        });
+        if let Some(gate) = gate {
+            gate.notified().await;
+            anyhow::bail!("group read failed by test");
+        }
+    }
+    let mut received: Vec<(uuid::Uuid, chrono::DateTime<chrono::Utc>)> = jobs
         .iter()
         .flat_map(|job| {
             crate::handlers::groups::mentioned_groups_lenient(&job.event)
@@ -186,25 +193,18 @@ async fn group_members_for_batch(
                 .map(|group| (group, job.event.received_at))
         })
         .collect();
-    if !state.config.mentionable_groups || received.is_empty() || !any_group_lease(leases) {
-        return Ok(HashMap::new());
-    }
     received.sort_unstable();
     received.dedup();
     let mut groups: Vec<uuid::Uuid> = received.iter().map(|(group, _)| *group).collect();
     groups.dedup();
-    let deadline = tokio::time::Instant::now() + GROUP_READ_DEADLINE;
-    let _turn = tokio::time::timeout_at(deadline, GROUP_READS.acquire())
-        .await
-        .map_err(|_| GroupReadSaturated)??;
     let mut members = GroupMembers::new();
     for (group, at, pubkey) in state
         .db
         .mentionable_group_members_capped(
-            Scope::Channels(batch.community, groups),
+            Scope::Channels(community, groups),
             &received,
             MENTIONABLE_GROUP_READ_CAP,
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            GROUP_READ_DEADLINE,
         )
         .await?
     {
@@ -214,44 +214,6 @@ async fn group_members_for_batch(
             .push(hex::encode(pubkey));
     }
     Ok(members)
-}
-
-/// The relay's group read capacity stayed full for the whole deadline: no
-/// read was tried, so the group work waits without spending an attempt.
-#[derive(Debug)]
-struct GroupReadSaturated;
-
-impl std::fmt::Display for GroupReadSaturated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("group read capacity full")
-    }
-}
-
-impl std::error::Error for GroupReadSaturated {}
-
-/// Whether a job whose group work was deferred goes back without spending an
-/// attempt: only when the group read never ran because capacity was full,
-/// and only while the event can still wake anyone. Capacity is a property
-/// of load, not of the job, so a burst must never use up the attempts that
-/// end in the literal fallback; past the event's useful window every wake
-/// would expire anyway.
-fn requeue_uncounted(job: &buzz_db::push::BatchedMatch, context: &MatchContext) -> bool {
-    context.group_saturated
-        && job.event.event.created_at.as_secs() as i64 + EVENT_USEFUL_SECS > Utc::now().timestamp()
-}
-
-/// How long a job requeued on full group capacity waits: an eighth of its
-/// event's age, between 2 s and 60 s, then ±20% by `jitter` in [0, 1). The
-/// attempt is refunded, so the event's age is what grows the wait: while
-/// capacity stays full, each job comes back less often, down to about once
-/// a minute (48-72 s apart at the cap), and jobs requeued together spread
-/// out instead of returning as one wave.
-fn requeue_delay(job: &buzz_db::push::BatchedMatch, jitter: f64) -> TimeDelta {
-    let age_ms = (Utc::now().timestamp() - job.event.event.created_at.as_secs() as i64)
-        .max(0)
-        .saturating_mul(1000);
-    let base_ms = (age_ms / 8).clamp(2_000, 60_000) as f64;
-    TimeDelta::milliseconds((base_ms * (0.8 + 0.4 * jitter.clamp(0.0, 1.0))) as i64)
 }
 
 /// The people an event mentions as push sees it. Literal: its `p` tags, for
@@ -373,38 +335,30 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
-    // A failed or slow group read holds back only the opted-in leases of the
-    // jobs that tag a group; its deadline covers its turn, the connection
-    // and the statement, so the rest of the batch never waits on it long.
-    let (group_members, group_saturated) = match group_members_for_batch(state, batch, &leases)
-        .await
-    {
-        Ok(members) => (Some(members), false),
-        Err(e) => {
-            let saturated = e.is::<GroupReadSaturated>();
-            warn!(community = %batch.community, saturated, "push group member read failed: {e}");
-            (None, saturated)
-        }
-    };
     Ok(MatchContext {
         leases,
         memberships,
         named_only,
         listed,
-        group_members,
-        group_saturated,
+        groups_enabled: state.config.mentionable_groups,
     })
 }
 
-/// Whether a matched job's group work waits, and if so whether its retry
-/// spends an attempt.
-#[derive(Clone, Copy)]
-enum Deferred {
-    No,
-    Counted,
-    Uncounted(TimeDelta),
-}
-
+/// Match one claimed batch in two stages, so an ordinary alert never waits on
+/// a group read:
+///
+/// 1. The ordinary pass matches every lease that does not wait on a group
+///    mention, on literal `p` tags, and enqueues those wakes.
+/// 2. Only then, and only for jobs that some opted-in lease waits on (a `g`
+///    tag push reads, and a lease that opted in and could be woken by it),
+///    the group pass reads the groups' members once for the batch, within
+///    [`GROUP_READ_DEADLINE`], and matches those leases.
+///
+/// If the group read fails, the job is retried for the group pass alone: the
+/// retry records that its ordinary pass is done, even if it matched nothing,
+/// and does not run it again. On the job's last attempt the opted-in leases
+/// are matched on literal `p` tags instead, so a direct mention is never lost
+/// to a group read that keeps failing.
 async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
     let community = batch.community;
     let context = match load_match_context(state, &batch).await {
@@ -428,6 +382,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
                     batch.claim_id,
                     &ids,
                     Utc::now() + TimeDelta::seconds(2),
+                    false,
                 )
                 .await
             {
@@ -436,14 +391,16 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             return;
         }
     };
+    let id_of = |job: &buzz_db::push::BatchedMatch| job.event.event.id.as_bytes().to_vec();
+    let last_attempt =
+        |job: &buzz_db::push::BatchedMatch| job.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS;
     let mut completed = Vec::new();
+    // Retried with the ordinary pass not (or not known to be) done, and
+    // retried for the group pass alone.
     let mut retry = Vec::new();
-    // Deferred by a full group capacity: back without spending an attempt,
-    // each after its own backoff.
-    let mut requeue: Vec<(Vec<u8>, TimeDelta)> = Vec::new();
-    // Jobs whose wakes are pending the set-wise enqueue below: their
-    // completion is decided by the flush, not by match evaluation.
-    let mut pending = Vec::new();
+    let mut retry_group = Vec::new();
+    // Jobs whose ordinary pass is done, with whether it owes wakes.
+    let mut passed: Vec<(&buzz_db::push::BatchedMatch, bool)> = Vec::new();
     let mut wakes: Vec<buzz_db::push::WakeRequest> = Vec::new();
     for job in &batch.jobs {
         let match_queue_seconds = Utc::now()
@@ -452,63 +409,143 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             .max(0) as f64
             / 1_000.0;
         metrics::histogram!("buzz_push_match_queue_seconds").record(match_queue_seconds);
-        let event_id = job.event.event.id.as_bytes().to_vec();
-        let final_attempt = job.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS;
-        let uncounted = requeue_uncounted(job, &context);
-        // A saturated group read never forces the literal fallback: the job
-        // is requeued with its attempt refunded instead.
-        match match_job_outcome(job, &context, final_attempt && !uncounted) {
-            Ok(outcome) => {
-                let result = if outcome.wakes.is_empty() {
-                    "unmatched"
-                } else {
-                    "matched"
-                };
-                metrics::counter!("buzz_push_match_jobs_total", "result" => result).increment(1);
-                if outcome.group_deferred {
-                    metrics::counter!("buzz_push_match_jobs_total", "result" => "group_deferred")
-                        .increment(1);
-                }
-                if outcome.wakes.is_empty() {
-                    if outcome.group_deferred && uncounted {
-                        requeue.push((event_id, requeue_delay(job, rand::random::<f64>())));
-                    } else if outcome.group_deferred {
-                        retry.push(event_id);
-                    } else {
-                        completed.push(event_id);
-                    }
-                } else {
-                    let deferred = match (outcome.group_deferred, uncounted) {
-                        (false, _) => Deferred::No,
-                        (true, false) => Deferred::Counted,
-                        (true, true) => {
-                            Deferred::Uncounted(requeue_delay(job, rand::random::<f64>()))
-                        }
-                    };
-                    pending.push((event_id, job.attempt, deferred));
-                    wakes.extend(outcome.wakes);
-                }
+        if job.ordinary_done {
+            passed.push((job, false));
+            continue;
+        }
+        match match_job(job, &context, Pass::Ordinary) {
+            Ok(owed) => {
+                passed.push((job, !owed.is_empty()));
+                wakes.extend(owed);
             }
             Err(e) => {
                 metrics::counter!("buzz_push_match_jobs_total", "result" => "error").increment(1);
                 warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
-                if final_attempt {
+                if last_attempt(job) {
                     // A poison event/lease must not retry forever or pin
                     // delivered outbox retention through the rematch guard.
-                    completed.push(event_id);
+                    completed.push(id_of(job));
                 } else {
-                    retry.push(event_id);
+                    retry.push(id_of(job));
                 }
             }
         }
     }
-    // One transaction for every wake in the batch (T2b). InactiveLease and
-    // Duplicate outcomes are per-request non-errors; only a failed enqueue
-    // transaction sends the contributing jobs back for an idempotent rematch
-    // (the outbox dedup key absorbs any wakes that did commit elsewhere).
+    // One transaction for every ordinary wake in the batch (T2b). Only a
+    // failed enqueue sends the contributing jobs back for an idempotent
+    // rematch (the outbox dedup key absorbs any wakes that did commit).
+    let ordinary_ok = enqueue_wakes(state, community, &wakes).await;
+    let mut group_jobs: Vec<(&buzz_db::push::BatchedMatch, bool)> = Vec::new();
+    for (job, matched) in passed {
+        if matched && !ordinary_ok {
+            if last_attempt(job) {
+                completed.push(id_of(job));
+            } else {
+                retry.push(id_of(job));
+            }
+        } else if needs_group_pass(job, &context) {
+            group_jobs.push((job, matched));
+        } else {
+            let result = if matched { "matched" } else { "unmatched" };
+            metrics::counter!("buzz_push_match_jobs_total", "result" => result).increment(1);
+            completed.push(id_of(job));
+        }
+    }
+    if !group_jobs.is_empty() {
+        // A failed or slow read holds back only these jobs, and its deadline
+        // bounds how long this matcher spends on it.
+        let read: Vec<&buzz_db::push::BatchedMatch> =
+            group_jobs.iter().map(|(job, _)| *job).collect();
+        let members = match group_members_for_jobs(state, community, &read).await {
+            Ok(members) => Some(members),
+            Err(e) => {
+                warn!(%community, "push group member read failed: {e}");
+                None
+            }
+        };
+        let mut group_wakes = Vec::new();
+        let mut owing = Vec::new();
+        for (job, matched) in group_jobs {
+            let pass = match &members {
+                Some(members) => Pass::Group(Some(members)),
+                None if last_attempt(job) => Pass::Group(None),
+                None => {
+                    metrics::counter!("buzz_push_match_jobs_total", "result" => "group_deferred")
+                        .increment(1);
+                    retry_group.push(id_of(job));
+                    continue;
+                }
+            };
+            match match_job(job, &context, pass) {
+                Ok(owed) => {
+                    let result = if matched || !owed.is_empty() {
+                        "matched"
+                    } else {
+                        "unmatched"
+                    };
+                    metrics::counter!("buzz_push_match_jobs_total", "result" => result)
+                        .increment(1);
+                    owing.push((job, !owed.is_empty()));
+                    group_wakes.extend(owed);
+                }
+                Err(e) => {
+                    metrics::counter!("buzz_push_match_jobs_total", "result" => "error")
+                        .increment(1);
+                    warn!(event_id=%job.event.event.id, attempt=job.attempt, "push match failed: {e}");
+                    if last_attempt(job) {
+                        completed.push(id_of(job));
+                    } else {
+                        retry_group.push(id_of(job));
+                    }
+                }
+            }
+        }
+        let group_ok = enqueue_wakes(state, community, &group_wakes).await;
+        for (job, owed) in owing {
+            if owed && !group_ok && !last_attempt(job) {
+                retry_group.push(id_of(job));
+            } else {
+                completed.push(id_of(job));
+            }
+        }
+    }
+    if let Err(e) = state
+        .db
+        .complete_push_match_batch(Scope::Community(community), batch.claim_id, &completed)
+        .await
+    {
+        warn!(%community, "push match batch completion failed: {e}");
+    }
+    for (ids, ordinary_done) in [(&retry, false), (&retry_group, true)] {
+        if let Err(e) = state
+            .db
+            .retry_push_match_batch(
+                Scope::Community(community),
+                batch.claim_id,
+                ids,
+                Utc::now() + TimeDelta::seconds(2),
+                ordinary_done,
+            )
+            .await
+        {
+            warn!(%community, "push match batch retry failed: {e}");
+        }
+    }
+}
+
+/// Enqueue `wakes` in one transaction. InactiveLease and Duplicate outcomes
+/// are per-request non-errors; `false` means the transaction failed.
+async fn enqueue_wakes(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    wakes: &[buzz_db::push::WakeRequest],
+) -> bool {
+    if wakes.is_empty() {
+        return true;
+    }
     match state
         .db
-        .enqueue_push_wakes(Scope::Community(community), &wakes)
+        .enqueue_push_wakes(Scope::Community(community), wakes)
         .await
     {
         Ok(outcomes) => {
@@ -520,96 +557,84 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
                 };
                 metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
             }
-            // The wakes owed now are queued; a job whose group work was
-            // deferred is matched again, and the outbox dedupes these.
-            for (event_id, _, deferred) in pending {
-                match deferred {
-                    Deferred::No => completed.push(event_id),
-                    Deferred::Counted => retry.push(event_id),
-                    Deferred::Uncounted(delay) => requeue.push((event_id, delay)),
-                }
-            }
+            true
         }
         Err(e) => {
             metrics::counter!("buzz_push_wake_enqueue_errors_total").increment(1);
             warn!(%community, "push wake batch enqueue failed: {e}");
-            for (event_id, attempt, _) in pending {
-                if attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS {
-                    completed.push(event_id);
-                } else {
-                    retry.push(event_id);
-                }
-            }
-        }
-    }
-    if let Err(e) = state
-        .db
-        .complete_push_match_batch(Scope::Community(community), batch.claim_id, &completed)
-        .await
-    {
-        warn!(%community, "push match batch completion failed: {e}");
-    }
-    if let Err(e) = state
-        .db
-        .retry_push_match_batch(
-            Scope::Community(community),
-            batch.claim_id,
-            &retry,
-            Utc::now() + TimeDelta::seconds(2),
-        )
-        .await
-    {
-        warn!(%community, "push match batch retry failed: {e}");
-    }
-    // Rare (capacity stayed full) and at most a batch: one call per job keeps
-    // each job's own backoff.
-    for (event_id, delay) in requeue {
-        if let Err(e) = state
-            .db
-            .requeue_push_match_batch(
-                Scope::Community(community),
-                batch.claim_id,
-                &[event_id],
-                Utc::now() + delay,
-            )
-            .await
-        {
-            warn!(%community, "push match batch requeue failed: {e}");
+            false
         }
     }
 }
 
-/// What matching one job decided: the wakes it owes now, and whether its
-/// group work is deferred (the group member read failed, so leases that
-/// opted into groups were skipped and the job must be matched again).
-struct MatchOutcome {
-    wakes: Vec<buzz_db::push::WakeRequest>,
-    group_deferred: bool,
+/// Which leases a matching pass reads, and as whom they see the mentions.
+#[derive(Clone, Copy)]
+enum Pass<'a> {
+    /// Every lease that does not wait on a group, on literal `p` tags.
+    Ordinary,
+    /// The leases that wait on a group. With the members of the groups the
+    /// job tags, each member counts as `p`-tagged; with `None` (the last
+    /// attempt after a failed read), only literal `p` tags count.
+    Group(Option<&'a GroupMembers>),
 }
 
-/// [`match_job_outcome`] for a job that is not on its last attempt, keeping
-/// only the wakes.
-#[cfg(test)]
+/// Whether the job's channel is listed, where a mention reaches a non-member.
+fn job_listed(job: &buzz_db::push::BatchedMatch, context: &MatchContext) -> bool {
+    job.event
+        .channel_id
+        .is_some_and(|channel| context.listed.contains(&channel))
+}
+
+/// Whether the lease author is in the job's channel; any author is for an
+/// event with no channel.
+fn job_member(
+    job: &buzz_db::push::BatchedMatch,
+    context: &MatchContext,
+    lease: &buzz_db::push::MatchLease,
+) -> bool {
+    job.event.channel_id.is_none_or(|channel| {
+        context
+            .memberships
+            .contains(&(channel, lease.author.clone()))
+    })
+}
+
+/// Whether `lease` waits on the group read for a job: the relay's switch is
+/// on, the job tags a group push reads (`tags_groups`), the lease opted in,
+/// and a group could wake its author: they are in the channel, or it is
+/// listed. An opted-in outsider in a DM or private channel waits for nothing.
+fn waits_on_group(
+    job: &buzz_db::push::BatchedMatch,
+    context: &MatchContext,
+    lease: &buzz_db::push::MatchLease,
+    tags_groups: bool,
+    listed: bool,
+) -> bool {
+    context.groups_enabled
+        && tags_groups
+        && lease.groups
+        && (listed || job_member(job, context, lease))
+}
+
+/// Whether some authorized lease waits on the group read for `job`. When none
+/// does, the batch skips the read for it.
+fn needs_group_pass(job: &buzz_db::push::BatchedMatch, context: &MatchContext) -> bool {
+    let tags_groups = !crate::handlers::groups::mentioned_groups_lenient(&job.event).is_empty();
+    let listed = job_listed(job, context);
+    context.leases.iter().any(|lease| {
+        waits_on_group(job, context, lease, tags_groups, listed)
+            && reader_authorized_for_event(&job.event.event, &hex::encode(&lease.author))
+    })
+}
+
+/// Pure match evaluation of one pass: no DB access. Returns the wake requests
+/// this job owes for the leases `pass` reads, which the caller flushes
+/// set-wise for the whole batch.
 fn match_job(
     job: &buzz_db::push::BatchedMatch,
     context: &MatchContext,
+    pass: Pass<'_>,
 ) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
-    match_job_outcome(job, context, false).map(|outcome| outcome.wakes)
-}
-
-/// Pure match evaluation: no DB access. Returns the wake requests this job
-/// owes, which the caller flushes set-wise for the whole batch. When the
-/// batch's group member read failed and the job tags a group, leases that
-/// opted into groups are skipped and the outcome says so: every other
-/// lease's wakes (a direct `p` included) are owed now, and the outbox
-/// dedupes them when the job is matched again. On the job's last attempt
-/// (`final_attempt`) those leases are matched on literal `p` tags instead,
-/// so a direct mention is never lost to a group read that keeps failing.
-fn match_job_outcome(
-    job: &buzz_db::push::BatchedMatch,
-    context: &MatchContext,
-    final_attempt: bool,
-) -> anyhow::Result<MatchOutcome> {
     let mut wakes = Vec::new();
     // A subscription that opted into groups reads the members of the
     // mentionable groups the event tags as `p`-tagged for every mention
@@ -620,42 +645,26 @@ fn match_job_outcome(
     let event_author = job.event.event.pubkey.to_hex();
     let literal = Recipients::literal(&job.event);
     let tags_groups = !crate::handlers::groups::mentioned_groups_lenient(&job.event).is_empty();
-    let grouped = match (&context.group_members, tags_groups) {
-        (Some(members), true) => Some(Recipients::with_groups(&job.event, members, &event_author)),
+    let grouped = match pass {
+        Pass::Group(Some(members)) => {
+            Some(Recipients::with_groups(&job.event, members, &event_author))
+        }
         _ => None,
     };
-    // The group read failed for a job that tags a group: opted-in leases
-    // wait for a retry, unless this is the last one.
-    let group_deferred = tags_groups && context.group_members.is_none() && !final_attempt;
-    let mut deferred_any = false;
-    let listed = job
-        .event
-        .channel_id
-        .is_some_and(|channel| context.listed.contains(&channel));
+    let listed = job_listed(job, context);
     for lease in &context.leases {
         let author_hex = hex::encode(&lease.author);
         if !reader_authorized_for_event(&job.event.event, &author_hex) {
             continue;
         }
-        let member = job.event.channel_id.is_none_or(|channel| {
-            context
-                .memberships
-                .contains(&(channel, lease.author.clone()))
-        });
-        // Only a lease a group could wake waits for the group read: its
-        // author is in the channel, or the channel is listed. An outsider's
-        // opt-in in a DM or private channel holds nothing back.
-        if lease.groups && group_deferred && (member || listed) {
-            deferred_any = true;
+        // The two passes split the leases between them: a lease belongs to
+        // exactly one.
+        let waits = waits_on_group(job, context, lease, tags_groups, listed);
+        if waits != matches!(pass, Pass::Group(_)) {
             continue;
         }
-        // A lease that opted into groups sees group members as `p`-tagged;
-        // every other lease, and an opted-in one on a job's last attempt
-        // after the group read failed, sees literal `p` tags only.
-        let recipients = match &grouped {
-            Some(grouped) if lease.groups => grouped,
-            _ => &literal,
-        };
+        let member = job_member(job, context, lease);
+        let recipients = grouped.as_ref().unwrap_or(&literal);
         // A non-member is woken only in a listed channel, and only when
         // mentioned: decided before the lease's subscriptions are parsed.
         if !member && !(listed && recipients.readers.contains(author_hex.as_str())) {
@@ -704,10 +713,22 @@ fn match_job_outcome(
             expires_at,
         });
     }
-    Ok(MatchOutcome {
-        wakes,
-        group_deferred: deferred_any,
-    })
+    Ok(wakes)
+}
+
+/// What a batch owes `job` when nothing fails: the ordinary pass, then,
+/// when some lease waits on a group, the group pass reading `members`.
+#[cfg(test)]
+fn match_both(
+    job: &buzz_db::push::BatchedMatch,
+    context: &MatchContext,
+    members: &GroupMembers,
+) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
+    let mut wakes = match_job(job, context, Pass::Ordinary)?;
+    if needs_group_pass(job, context) {
+        wakes.extend(match_job(job, context, Pass::Group(Some(members)))?);
+    }
+    Ok(wakes)
 }
 
 /// How many `p` tags `event` carries, duplicates included and workflow
@@ -788,12 +809,13 @@ async fn wake_authorized(
 
 /// Send-time counterpart of the matcher's channel rule: the lease author is a
 /// member, or the channel is still listed and the event mentions them: by
-/// `p`, or, for a lease that opted into groups, by a `g` tag push reads. As
-/// for `p`, the stored event is the only input beyond membership and
-/// listing: no group is read at send time, so a group mention costs delivery
-/// what a `p` mention does. Someone removed from the group in the seconds
-/// before delivery can still get the push, for a listed channel they can
-/// read either way.
+/// `p`, or, for a lease that opted into groups, by a `g` tag naming a group
+/// they were in when the relay received the event (one bounded read, only on
+/// this path). The `g` path never admits anyone the matcher would not have
+/// woken through a group, so it is no wider than `p`: a channel member who
+/// matched through a broad filter and then left is not let through by a `g`
+/// tag for a group they were never in. Someone removed from a group in the
+/// seconds before delivery still counts as a member when it arrived.
 async fn channel_authorizes_wake(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
@@ -815,24 +837,43 @@ async fn channel_authorizes_wake(
         return Ok(false);
     }
     let author_hex = hex::encode(&wake.author);
-    Ok(state
+    let Some(stored) = state
         .db
         .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
         .await?
-        .is_some_and(|stored| {
-            mentions_reader(&stored.event, &author_hex)
-                || (wake.lease_groups && group_tag_mentions(state, &stored, &wake.author))
-        }))
+    else {
+        return Ok(false);
+    };
+    Ok(mentions_reader(&stored.event, &author_hex)
+        || (wake.lease_groups && was_in_tagged_group(state, wake, &stored).await?))
 }
 
-/// Whether `event` carries a `g` tag push reads (an admitted kind, a
-/// canonical group id, at most 32) that could mention `reader`: the relay's
-/// switch is on and `reader` is not the event's author, whom their own group
-/// mention never mentions. Membership was read when the event was matched.
-fn group_tag_mentions(state: &AppState, event: &buzz_core::StoredEvent, reader: &[u8]) -> bool {
-    state.config.mentionable_groups
-        && event.event.pubkey.to_bytes().as_slice() != reader
-        && !crate::handlers::groups::mentioned_groups_lenient(event).is_empty()
+/// Whether the wake's recipient, never the event's author, was a member of a
+/// group `stored` tags with a `g` tag push reads (an admitted kind, a
+/// canonical group id, at most 32) when the relay received it. No read
+/// happens while the relay's switch is off or the event tags no group.
+async fn was_in_tagged_group(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    stored: &buzz_core::StoredEvent,
+) -> buzz_db::Result<bool> {
+    if !state.config.mentionable_groups
+        || stored.event.pubkey.to_bytes().as_slice() == wake.author.as_slice()
+    {
+        return Ok(false);
+    }
+    let groups = crate::handlers::groups::mentioned_groups_lenient(stored);
+    if groups.is_empty() {
+        return Ok(false);
+    }
+    state
+        .db
+        .member_of_any_at(
+            Scope::Channels(wake.community, groups),
+            &wake.author,
+            stored.received_at,
+        )
+        .await
 }
 
 /// Match-time counterpart of REQ's filter-level `#p` authorization gate.
@@ -1278,6 +1319,14 @@ mod tests {
     use std::{future::IntoFuture, sync::Arc};
     use tokio::sync::Mutex;
 
+    /// [`match_both`] where no group has members.
+    fn match_plain(
+        job: &buzz_db::push::BatchedMatch,
+        context: &MatchContext,
+    ) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
+        match_both(job, context, &GroupMembers::new())
+    }
+
     #[test]
     fn gift_wrap_match_requires_self_p_filter_and_recipient() {
         let recipient = nostr::Keys::generate();
@@ -1338,8 +1387,7 @@ mod tests {
                 (future, "later-type".to_owned()),
             ]),
             listed: Default::default(),
-            group_members: Some(Default::default()),
-            group_saturated: false,
+            groups_enabled: true,
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1349,10 +1397,11 @@ mod tests {
             buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event.sign_with_keys(&sender).unwrap(), channel),
                 attempt: 1,
+                ordinary_done: false,
             }
         };
         let wakes = |keys: &nostr::Keys, filter: Value, channel| {
-            match_job(&job(channel), &context(keys, filter))
+            match_plain(&job(channel), &context(keys, filter))
                 .unwrap()
                 .len()
         };
@@ -1434,8 +1483,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
-            group_members: Some(Default::default()),
-            group_saturated: false,
+            groups_enabled: true,
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1454,8 +1502,9 @@ mod tests {
             let job = buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(channel)),
                 attempt: 1,
+                ordinary_done: false,
             };
-            match_job(&job, &context)
+            match_plain(&job, &context)
                 .unwrap()
                 .into_iter()
                 .map(|wake| wake.author)
@@ -1485,8 +1534,7 @@ mod tests {
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
-                group_members: Some(Default::default()),
-                group_saturated: false,
+                groups_enabled: true,
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1502,8 +1550,9 @@ mod tests {
             let job = buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(channel)),
                 attempt: 1,
+                ordinary_done: false,
             };
-            match_job(&job, &context).unwrap().len()
+            match_plain(&job, &context).unwrap().len()
         };
         assert_eq!(gated(&[&agent]), 1, "one mention under the gate");
         assert_eq!(gated(&[&agent, &owner]), 0, "two mentions over the gate");
@@ -1536,8 +1585,7 @@ mod tests {
             memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
-            group_members: Some(Default::default()),
-            group_saturated: false,
+            groups_enabled: true,
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1551,8 +1599,9 @@ mod tests {
             let job = buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(channel)),
                 attempt: 1,
+                ordinary_done: false,
             };
-            match_job(&job, &context(filter)).unwrap().len()
+            match_plain(&job, &context(filter)).unwrap().len()
         };
         let mine = serde_json::json!({"kinds": [9], "#p": [me]});
         let broad = serde_json::json!({"kinds": [9]});
@@ -1658,18 +1707,23 @@ mod tests {
         );
     }
 
-    /// A failed group member read holds back only the leases that opted into
-    /// groups, for jobs that tag a group: every other lease's wakes, a direct
-    /// `p` included, are owed at once, and the job is matched again for the
-    /// rest. On its last attempt the opted-in leases are matched on literal
-    /// `p` tags, so a direct mention is never lost to the group read.
-    /// An opted-in outsider in a channel that is not listed defers nothing.
-    /// Mutations: fail the whole job on a failed group read, skip the
-    /// literal leases while deferring, keep deferring on the last attempt,
-    /// or defer before the channel check → RED.
+    /// The two passes split the leases between them, so a group wake is
+    /// never matched twice and an ordinary alert never needs the group read.
+    /// A lease that opted in waits for the group pass only when the job tags
+    /// a group, the relay's switch is on, and a group could wake its author
+    /// (they are in the channel, or it is listed). The group pass without
+    /// members, the last attempt's fallback after a failed read, matches
+    /// literal `p` tags.
+    /// Mutations: put opted-in leases in the ordinary pass, drop the channel
+    /// check from `waits_on_group`, ignore the relay's switch, or let the
+    /// fallback read group members → RED.
     #[test]
-    fn a_failed_group_read_defers_only_opted_in_leases() {
-        let (opted, legacy) = (nostr::Keys::generate(), nostr::Keys::generate());
+    fn the_passes_split_the_leases_and_the_fallback_matches_literal_p() {
+        let (opted, legacy, outsider) = (
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+        );
         let channel = uuid::Uuid::new_v4();
         let lease = |keys: &nostr::Keys, groups: bool| buzz_db::push::MatchLease {
             author: keys.public_key().to_bytes().to_vec(),
@@ -1682,16 +1736,19 @@ mod tests {
             expires_at: Utc::now().timestamp() + 3600,
             groups,
         };
-        let context = MatchContext {
-            leases: vec![lease(&opted, true), lease(&legacy, false)],
+        let context = |listed: bool, groups_enabled: bool| MatchContext {
+            leases: vec![
+                lease(&opted, true),
+                lease(&legacy, false),
+                lease(&outsider, true),
+            ],
             memberships: [&opted, &legacy]
                 .into_iter()
                 .map(|keys| (channel, keys.public_key().to_bytes().to_vec()))
                 .collect(),
             named_only: NamedOnlyChannels::default(),
-            listed: Default::default(),
-            group_members: None,
-            group_saturated: false,
+            listed: listed.then_some(channel).into_iter().collect(),
+            groups_enabled,
         };
         let job = |tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
@@ -1705,147 +1762,86 @@ mod tests {
             buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(channel)),
                 attempt: 1,
+                ordinary_done: false,
             }
         };
-        let authors = |outcome: &MatchOutcome| -> Vec<Vec<u8>> {
-            outcome
-                .wakes
+        let authors = |wakes: Vec<buzz_db::push::WakeRequest>| -> Vec<Vec<u8>> {
+            let mut authors: Vec<Vec<u8>> = wakes.into_iter().map(|wake| wake.author).collect();
+            authors.sort();
+            authors
+        };
+        let keys = |members: &[&nostr::Keys]| -> Vec<Vec<u8>> {
+            let mut keys: Vec<Vec<u8>> = members
                 .iter()
-                .map(|wake| wake.author.clone())
-                .collect()
+                .map(|member| member.public_key().to_bytes().to_vec())
+                .collect();
+            keys.sort();
+            keys
         };
         let group = uuid::Uuid::new_v4().to_string();
-        let (opted_hex, legacy_hex) = (opted.public_key().to_hex(), legacy.public_key().to_hex());
-        let both = job(&[&["g", &group], &["p", &opted_hex], &["p", &legacy_hex]]);
+        let (opted_hex, legacy_hex, outsider_hex) = (
+            opted.public_key().to_hex(),
+            legacy.public_key().to_hex(),
+            outsider.public_key().to_hex(),
+        );
+        let tagged = job(&[
+            &["g", &group],
+            &["p", &opted_hex],
+            &["p", &legacy_hex],
+            &["p", &outsider_hex],
+        ]);
 
-        let outcome = match_job_outcome(&both, &context, false).unwrap();
-        assert!(outcome.group_deferred, "the opted-in lease waits");
+        // Private channel: the member's opt-in waits for the group pass, the
+        // outsider's does not (no group could wake them), and the legacy
+        // lease is matched at once, its direct mention included.
+        let private = context(false, true);
+        assert!(needs_group_pass(&tagged, &private));
         assert_eq!(
-            authors(&outcome),
-            vec![legacy.public_key().to_bytes().to_vec()]
+            authors(match_job(&tagged, &private, Pass::Ordinary).unwrap()),
+            keys(&[&legacy])
+        );
+        assert_eq!(
+            authors(match_job(&tagged, &private, Pass::Group(None)).unwrap()),
+            keys(&[&opted]),
+            "the fallback matches the opted-in lease on its literal p tag"
         );
 
-        let last = match_job_outcome(&both, &context, true).unwrap();
-        assert!(!last.group_deferred, "the last attempt defers nothing");
+        // Listed channel: the outsider is mentioned in a channel where a
+        // mention reaches a non-member, so their opt-in waits too.
+        let listed = context(true, true);
         assert_eq!(
-            last.wakes.len(),
-            2,
-            "both direct mentions, the opted-in one literally"
+            authors(match_job(&tagged, &listed, Pass::Group(None)).unwrap()),
+            keys(&[&opted, &outsider])
+        );
+        assert_eq!(
+            authors(match_job(&tagged, &listed, Pass::Ordinary).unwrap()),
+            keys(&[&legacy])
         );
 
-        let direct = match_job_outcome(&job(&[&["p", &opted_hex]]), &context, false).unwrap();
-        assert!(!direct.group_deferred, "no group: nothing to defer");
+        // Nothing waits when the job tags no group, or the switch is off.
+        let direct = job(&[&["p", &opted_hex]]);
+        assert!(!needs_group_pass(&direct, &private));
         assert_eq!(
-            authors(&direct),
-            vec![opted.public_key().to_bytes().to_vec()]
+            authors(match_job(&direct, &private, Pass::Ordinary).unwrap()),
+            keys(&[&opted])
+        );
+        let off = context(false, false);
+        assert!(!needs_group_pass(&tagged, &off));
+        assert_eq!(
+            authors(match_job(&tagged, &off, Pass::Ordinary).unwrap()),
+            keys(&[&opted, &legacy])
         );
 
-        // An opted-in outsider in a channel that is not listed (a DM, a
-        // private channel): no group could wake them there, so the message
-        // waits for nothing.
-        let outsider = nostr::Keys::generate();
+        // Only an opted-in outsider in a channel that is not listed (a DM, a
+        // private channel): no group could wake them, so no read is needed.
         let dm = MatchContext {
             leases: vec![lease(&outsider, true), lease(&legacy, false)],
             memberships: [(channel, legacy.public_key().to_bytes().to_vec())]
                 .into_iter()
                 .collect(),
-            named_only: NamedOnlyChannels::default(),
-            listed: Default::default(),
-            group_members: None,
-            group_saturated: false,
+            ..context(false, true)
         };
-        let outcome = match_job_outcome(&both, &dm, false).unwrap();
-        assert!(
-            !outcome.group_deferred,
-            "an outsider's opt-in defers nothing"
-        );
-        assert_eq!(
-            authors(&outcome),
-            vec![legacy.public_key().to_bytes().to_vec()]
-        );
-    }
-
-    /// A group read that found the relay's capacity full spends no attempt
-    /// while the event can still wake anyone, so a burst never pushes a job
-    /// to the literal fallback that would drop a group-only member's wake.
-    /// A failed read, or a saturated one past the event's useful window,
-    /// counts as before.
-    /// The requeue backs off with the event's age, capped at a minute.
-    /// Mutations: requeue a failed (unsaturated) read uncounted, ignore the
-    /// useful window, let the last attempt fall back while saturated, or
-    /// drop the growth or the cap from the backoff → RED.
-    #[test]
-    fn a_full_group_capacity_requeues_without_spending_attempts() {
-        let (member, legacy) = (nostr::Keys::generate(), nostr::Keys::generate());
-        let channel = uuid::Uuid::new_v4();
-        let lease = |keys: &nostr::Keys, groups: bool| buzz_db::push::MatchLease {
-            author: keys.public_key().to_bytes().to_vec(),
-            installation_id: "phone".into(),
-            generation: 1,
-            subscriptions: serde_json::json!([{
-                "filter": {"kinds": [9], "#p": [keys.public_key().to_hex()]},
-                "class": "default", "suppress": {"p_tags_max": 20},
-            }]),
-            expires_at: Utc::now().timestamp() + 3600,
-            groups,
-        };
-        let context = |saturated: bool| MatchContext {
-            leases: vec![lease(&member, true), lease(&legacy, false)],
-            memberships: [&member, &legacy]
-                .into_iter()
-                .map(|keys| (channel, keys.public_key().to_bytes().to_vec()))
-                .collect(),
-            named_only: NamedOnlyChannels::default(),
-            listed: Default::default(),
-            group_members: None,
-            group_saturated: saturated,
-        };
-        let job = |age_secs: u64| {
-            let event = EventBuilder::new(Kind::Custom(9), "hi @team")
-                .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
-                .tag(Tag::parse(["g", &uuid::Uuid::new_v4().to_string()]).unwrap())
-                .custom_created_at(nostr::Timestamp::from(
-                    nostr::Timestamp::now().as_secs() - age_secs,
-                ))
-                .sign_with_keys(&nostr::Keys::generate())
-                .unwrap();
-            buzz_db::push::BatchedMatch {
-                event: buzz_core::StoredEvent::new(event, Some(channel)),
-                attempt: buzz_db::push::MAX_MATCH_ATTEMPTS,
-            }
-        };
-        let fresh = job(0);
-        assert!(requeue_uncounted(&fresh, &context(true)));
-        assert!(
-            !requeue_uncounted(&fresh, &context(false)),
-            "a failed read counts"
-        );
-        assert!(
-            !requeue_uncounted(&job(EVENT_USEFUL_SECS as u64 + 60), &context(true)),
-            "past the useful window nothing could be woken"
-        );
-        // On the last attempt, a saturated read still defers the group work
-        // instead of falling back to literal `p`.
-        let saturated = context(true);
-        let final_attempt = fresh.attempt >= buzz_db::push::MAX_MATCH_ATTEMPTS;
-        let outcome = match_job_outcome(
-            &fresh,
-            &saturated,
-            final_attempt && !requeue_uncounted(&fresh, &saturated),
-        )
-        .unwrap();
-        assert!(
-            outcome.group_deferred,
-            "the group member's wake still waits"
-        );
-
-        // The wait grows with the event's age and is capped, with ±20% jitter.
-        let delay = |age: u64, jitter: f64| requeue_delay(&job(age), jitter).num_milliseconds();
-        assert_eq!(delay(0, 0.5), 2_000, "floor");
-        assert_eq!(delay(160, 0.5), 20_000, "an eighth of the age");
-        assert_eq!(delay(3_000, 0.5), 60_000, "cap");
-        assert!(delay(160, 0.5) > delay(40, 0.5), "older waits longer");
-        assert_eq!((delay(3_000, 0.0), delay(3_000, 1.0)), (48_000, 72_000));
+        assert!(!needs_group_pass(&tagged, &dm));
     }
 
     /// A member of a mentionable group the event tags with `g` counts as
@@ -1877,6 +1873,15 @@ mod tests {
             uuid::Uuid::new_v4(),
         );
         let received = Utc::now();
+        let members: GroupMembers = [team, crew]
+            .into_iter()
+            .map(|group| {
+                (
+                    (group, received.timestamp_micros()),
+                    vec![me.clone(), other_hex.clone()],
+                )
+            })
+            .collect();
         let context = |sub: Value, member_of: Option<uuid::Uuid>| MatchContext {
             leases: vec![buzz_db::push::MatchLease {
                 author: reader.public_key().to_bytes().to_vec(),
@@ -1892,21 +1897,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: [open].into_iter().collect(),
-            group_members: Some(
-                [
-                    (
-                        (team, received.timestamp_micros()),
-                        vec![me.clone(), other_hex.clone()],
-                    ),
-                    (
-                        (crew, received.timestamp_micros()),
-                        vec![me.clone(), other_hex.clone()],
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            group_saturated: false,
+            groups_enabled: true,
         };
         let wakes = |sub: Value, channel: uuid::Uuid, member: bool, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi @team")
@@ -1922,8 +1913,9 @@ mod tests {
             let job = buzz_db::push::BatchedMatch {
                 event: stored,
                 attempt: 1,
+                ordinary_done: false,
             };
-            match_job(&job, &context(sub, member.then_some(channel)))
+            match_both(&job, &context(sub, member.then_some(channel)), &members)
                 .unwrap()
                 .len()
         };
@@ -1989,18 +1981,23 @@ mod tests {
                     stored
                 },
                 attempt: 1,
+                ordinary_done: false,
             }
         };
         let any_kind = opted(serde_json::json!({"#p": [me]}));
         assert_eq!(
-            match_job(&job_of(9002), &context(any_kind.clone(), Some(private)))
-                .unwrap()
-                .len(),
+            match_both(
+                &job_of(9002),
+                &context(any_kind.clone(), Some(private)),
+                &members
+            )
+            .unwrap()
+            .len(),
             0,
             "kind:9002 mentions nobody"
         );
         assert_eq!(
-            match_job(&job_of(9), &context(any_kind, Some(private)))
+            match_both(&job_of(9), &context(any_kind, Some(private)), &members)
                 .unwrap()
                 .len(),
             1,
@@ -2076,9 +2073,10 @@ mod tests {
                 stored
             },
             attempt: 1,
+            ordinary_done: false,
         };
         assert_eq!(
-            match_job(&own, &context(mine.clone(), Some(private)))
+            match_both(&own, &context(mine.clone(), Some(private)), &members)
                 .unwrap()
                 .len(),
             0,
@@ -2218,9 +2216,37 @@ mod shutdown_tests {
 
 #[cfg(test)]
 mod postgres_tests {
-    use super::{channel_authorizes_wake, load_match_context, match_job};
+    use super::{
+        channel_authorizes_wake, group_members_for_jobs, load_match_context, match_both,
+        needs_group_pass, process_match_batch, GroupMembers, MatchContext, GROUP_READ_GATES,
+    };
     use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
+    use std::{collections::HashMap, sync::Arc};
+
+    /// The batch's context and, read as the matcher reads it, the members of
+    /// the groups the jobs tag that some lease waits on.
+    async fn context_and_members(
+        state: &crate::state::AppState,
+        batch: &buzz_db::push::ClaimedMatchBatch,
+    ) -> (MatchContext, GroupMembers) {
+        let context = load_match_context(state, batch)
+            .await
+            .expect("match context");
+        let waiting: Vec<_> = batch
+            .jobs
+            .iter()
+            .filter(|job| needs_group_pass(job, &context))
+            .collect();
+        let members = if waiting.is_empty() {
+            GroupMembers::new()
+        } else {
+            group_members_for_jobs(state, batch.community, &waiting)
+                .await
+                .expect("group read")
+        };
+        (context, members)
+    }
 
     /// Real workflow messages from `RelayActionSink` against mobile-shaped
     /// leases. The owner's attribution `p` tag wakes no one; a mention of the
@@ -2338,6 +2364,7 @@ mod postgres_tests {
             jobs.push(buzz_db::push::BatchedMatch {
                 event: stored,
                 attempt: 1,
+                ordinary_done: false,
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
@@ -2345,9 +2372,7 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             jobs,
         };
-        let context = load_match_context(&state, &batch)
-            .await
-            .expect("match context");
+        let (context, members) = context_and_members(&state, &batch).await;
         // The Home lease read is cross-scope: it must return every author's
         // lease, not only one user's, or a job completes with no wake.
         let mut lease_authors: Vec<Vec<u8>> = context
@@ -2366,7 +2391,7 @@ mod postgres_tests {
             .jobs
             .iter()
             .map(|job| {
-                match_job(job, &context)
+                match_both(job, &context, &members)
                     .expect("match")
                     .into_iter()
                     .map(|wake| wake.author)
@@ -2491,6 +2516,7 @@ mod postgres_tests {
             jobs.push(buzz_db::push::BatchedMatch {
                 event: stored,
                 attempt: 1,
+                ordinary_done: false,
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
@@ -2499,14 +2525,12 @@ mod postgres_tests {
             jobs,
         };
 
-        let context = load_match_context(&state, &batch)
-            .await
-            .expect("match context");
+        let (context, members) = context_and_members(&state, &batch).await;
         let woken: Vec<Vec<(Vec<u8>, String)>> = batch
             .jobs
             .iter()
             .map(|job| {
-                match_job(job, &context)
+                match_both(job, &context, &members)
                     .expect("match")
                     .into_iter()
                     .map(|wake| (wake.author, wake.installation_id))
@@ -2631,6 +2655,7 @@ mod postgres_tests {
             jobs.push(buzz_db::push::BatchedMatch {
                 event: stored,
                 attempt: 1,
+                ordinary_done: false,
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
@@ -2638,13 +2663,11 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             jobs,
         };
-        let context = load_match_context(&state, &batch)
-            .await
-            .expect("match context");
+        let (context, members) = context_and_members(&state, &batch).await;
         let woken: Vec<usize> = batch
             .jobs
             .iter()
-            .map(|job| match_job(job, &context).expect("match").len())
+            .map(|job| match_both(job, &context, &members).expect("match").len())
             .collect();
         assert_eq!(
             woken,
@@ -2970,6 +2993,7 @@ mod postgres_tests {
             buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(open)),
                 attempt: 1,
+                ordinary_done: false,
             }
         };
         let g = || ["g".to_string(), team_id.clone()];
@@ -2979,9 +3003,9 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             jobs: vec![job(vec![g()]), job(vec![g(), p(&legacy)])],
         };
-        let context = load_match_context(&on, &batch).await.expect("context");
+        let (context, members) = context_and_members(&on, &batch).await;
         let authors = |job: &buzz_db::push::BatchedMatch| -> Vec<Vec<u8>> {
-            let mut authors: Vec<Vec<u8>> = match_job(job, &context)
+            let mut authors: Vec<Vec<u8>> = match_both(job, &context, &members)
                 .expect("match")
                 .into_iter()
                 .map(|wake| wake.author)
@@ -3121,6 +3145,7 @@ mod postgres_tests {
             buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(open)),
                 attempt: 1,
+                ordinary_done: false,
             }
         };
 
@@ -3139,9 +3164,9 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             jobs: vec![early, late],
         };
-        let context = load_match_context(&on, &batch).await.expect("context");
+        let (context, members) = context_and_members(&on, &batch).await;
         let woken = |job: &buzz_db::push::BatchedMatch| -> Vec<Vec<u8>> {
-            let mut authors: Vec<Vec<u8>> = match_job(job, &context)
+            let mut authors: Vec<Vec<u8>> = match_both(job, &context, &members)
                 .expect("match")
                 .into_iter()
                 .map(|wake| wake.author)
@@ -3175,11 +3200,15 @@ mod postgres_tests {
     /// carries its lease's opt-in (none), so delivery does not let the group
     /// stand in for the membership they lost. The same wake for a lease that
     /// opted in is delivered.
+    /// A channel member on an opted-in lease who is in none of the tagged
+    /// groups was matched through a broad filter; once they leave the stream,
+    /// the `g` tag does not stand in for the membership they lost.
     /// An older relay's rewrite of the lease (a new generation, no
     /// groups_generation) drops the opt-in.
     /// Mutation: drop the `lease_groups` check at delivery, read it from
-    /// anything but the wake's lease row, or count a groups_generation that
-    /// is not the lease's generation → RED.
+    /// anything but the wake's lease row, count a groups_generation that
+    /// is not the lease's generation, or admit any `g` tag at delivery
+    /// without the membership read → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn a_queued_wake_does_not_reach_a_reader_who_left_unless_the_lease_opted_in() {
@@ -3211,7 +3240,11 @@ mod postgres_tests {
             .await
             .expect("listed")
             .is_empty());
-        let (legacy, opted) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (legacy, opted, bystander) = (
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+        );
         let team = make_group(&on, &tenant, &owner, &[&legacy, &opted]).await;
         edit_channel(&on, &tenant, &owner, team, &[&["mentionable", "true"]])
             .await
@@ -3234,7 +3267,7 @@ mod postgres_tests {
                     .expect("membership");
             }
         };
-        for (keys, groups) in [(&legacy, false), (&opted, true)] {
+        for (keys, groups) in [(&legacy, false), (&opted, true), (&bystander, true)] {
             membership(keys, true).await;
             let sub = if groups {
                 serde_json::json!({"filter": {"kinds": [9]}, "class": "default",
@@ -3287,17 +3320,19 @@ mod postgres_tests {
             jobs: vec![buzz_db::push::BatchedMatch {
                 event: buzz_core::StoredEvent::new(event, Some(stream)),
                 attempt: 1,
+                ordinary_done: false,
             }],
         };
-        let context = load_match_context(&on, &batch).await.expect("context");
-        let wakes = match_job(&batch.jobs[0], &context).expect("match");
-        assert_eq!(wakes.len(), 2, "both are stream members at match");
+        let (context, members) = context_and_members(&on, &batch).await;
+        let wakes = match_both(&batch.jobs[0], &context, &members).expect("match");
+        assert_eq!(wakes.len(), 3, "all are stream members at match");
         on.db
             .enqueue_push_wakes(Scope::Community(community), &wakes)
             .await
             .expect("enqueue");
         membership(&legacy, false).await;
         membership(&opted, false).await;
+        membership(&bystander, false).await;
 
         let claimed = on
             .db
@@ -3308,11 +3343,12 @@ mod postgres_tests {
             )
             .await
             .expect("claim");
-        assert_eq!(claimed.len(), 2);
+        assert_eq!(claimed.len(), 3);
         for wake in &claimed {
             let is_opted = wake.author == opted.public_key().to_bytes().to_vec();
+            let opted_in = is_opted || wake.author == bystander.public_key().to_bytes().to_vec();
             assert_eq!(
-                wake.lease_groups, is_opted,
+                wake.lease_groups, opted_in,
                 "the opt-in is read from the wake's lease"
             );
             assert_eq!(
@@ -3320,7 +3356,7 @@ mod postgres_tests {
                     .await
                     .expect("revalidate"),
                 is_opted,
-                "left the stream: only the opted-in lease is still mentioned"
+                "left the stream: only a group member on an opted-in lease is still mentioned"
             );
         }
 
@@ -3335,6 +3371,7 @@ mod postgres_tests {
         let mut expected = vec![
             (legacy.public_key().to_bytes().to_vec(), false),
             (opted.public_key().to_bytes().to_vec(), true),
+            (bystander.public_key().to_bytes().to_vec(), true),
         ];
         expected.sort();
         assert_eq!(
@@ -3348,10 +3385,13 @@ mod postgres_tests {
         );
         sqlx::query(
             "UPDATE push_leases SET generation = generation + 1, subscriptions = '[]'::jsonb \
-             WHERE community_id = $1 AND author = $2",
+             WHERE community_id = $1 AND author = ANY($2)",
         )
         .bind(community.as_uuid())
-        .bind(opted.public_key().to_bytes().to_vec())
+        .bind(vec![
+            opted.public_key().to_bytes().to_vec(),
+            bystander.public_key().to_bytes().to_vec(),
+        ])
         .execute(on.db.pool())
         .await
         .expect("older relay rewrite");
@@ -3376,8 +3416,8 @@ mod postgres_tests {
     /// The sender is never mentioned by their own group mention, and a
     /// channel member's wake survives their leaving the group.
     /// Mutations: drop the group expansion at match, the `g` path at
-    /// delivery, the sender or switch check in `group_tag_mentions`, or the
-    /// switch check in `mentionable_groups` → RED.
+    /// delivery, the sender or switch check in `was_in_tagged_group`, the
+    /// membership read there, or the switch check in `mentionable_groups` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn group_mentions_wake_current_group_members() {
@@ -3470,6 +3510,7 @@ mod postgres_tests {
                     .expect("load message")
                     .expect("stored message"),
                 attempt: 1,
+                ordinary_done: false,
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
@@ -3481,13 +3522,11 @@ mod postgres_tests {
             state: &crate::state::AppState,
             batch: &buzz_db::push::ClaimedMatchBatch,
         ) -> Vec<usize> {
-            let context = load_match_context(state, batch)
-                .await
-                .expect("match context");
+            let (context, members) = context_and_members(state, batch).await;
             batch
                 .jobs
                 .iter()
-                .map(|job| match_job(job, &context).expect("match").len())
+                .map(|job| match_both(job, &context, &members).expect("match").len())
                 .collect()
         }
         assert_eq!(
@@ -3529,16 +3568,35 @@ mod postgres_tests {
                 .expect("revalidate"),
             "switch off at delivery"
         );
-        // The group mentions its members, never its sender, who is one too.
+        // The group mentions its members, never its sender, who is one too,
+        // and never someone who was in none of the groups it tags.
         let owner_bytes = owner.public_key().to_bytes().to_vec();
-        assert!(super::group_tag_mentions(
-            &on,
-            &batch.jobs[0].event,
-            &reader_bytes
-        ));
+        let stored = &batch.jobs[0].event;
+        let wake_for = |author: &[u8]| buzz_db::push::ClaimedWake {
+            author: author.to_vec(),
+            ..wake.clone()
+        };
+        assert!(super::was_in_tagged_group(&on, &wake, stored)
+            .await
+            .expect("read"));
         assert!(
-            !super::group_tag_mentions(&on, &batch.jobs[0].event, &owner_bytes),
+            !super::was_in_tagged_group(&on, &wake_for(&owner_bytes), stored)
+                .await
+                .expect("read"),
             "the sender is not mentioned by their own group mention"
+        );
+        let stranger = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        assert!(
+            !super::was_in_tagged_group(&on, &wake_for(&stranger), stored)
+                .await
+                .expect("read"),
+            "someone in none of the tagged groups is not mentioned by them"
+        );
+        assert!(
+            !channel_authorizes_wake(&on, &wake_for(&stranger), open)
+                .await
+                .expect("revalidate"),
+            "a `g` tag alone lets no one through at delivery"
         );
         let remove = EventBuilder::new(Kind::Custom(9001), "")
             .tags([
@@ -3551,14 +3609,14 @@ mod postgres_tests {
             .await
             .expect("remove from group");
         assert!(removed.accepted, "{}", removed.message);
-        // Delivery reads no group, as it reads no roster for `p`: removed
-        // from the group seconds before delivery, the reader still gets the
-        // push for a listed channel they can read either way.
+        // Removed from the group after the message arrived, the reader still
+        // counts as a member at arrival and gets the push for a listed
+        // channel they can read either way.
         assert!(
             channel_authorizes_wake(&on, &wake, open)
                 .await
                 .expect("revalidate"),
-            "delivery does not re-read the group"
+            "they were a member when the message arrived"
         );
         // A channel member's wake is still delivered after they leave the
         // group: they can read the channel either way.
@@ -3694,6 +3752,7 @@ mod postgres_tests {
             jobs.push(buzz_db::push::BatchedMatch {
                 event: stored,
                 attempt: 1,
+                ordinary_done: false,
             });
         }
         let batch = buzz_db::push::ClaimedMatchBatch {
@@ -3701,13 +3760,11 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             jobs,
         };
-        let context = load_match_context(&state, &batch)
-            .await
-            .expect("match context");
+        let (context, members) = context_and_members(&state, &batch).await;
         let woken: Vec<usize> = batch
             .jobs
             .iter()
-            .map(|job| match_job(job, &context).expect("match").len())
+            .map(|job| match_both(job, &context, &members).expect("match").len())
             .collect();
         assert_eq!(
             woken,
@@ -3777,5 +3834,278 @@ mod postgres_tests {
             !authorizes(0, open, true).await,
             "a channel that turned private stops the wake"
         );
+    }
+
+    /// Real rows through `process_match_batch`. Ordinary alerts never wait on
+    /// the group read: while it is outstanding, a literal lease's wake is
+    /// already queued. A failed read retries the job for the group pass
+    /// alone: the queue row records that the ordinary pass is done, and the
+    /// retry wakes the group member without matching again a lease that
+    /// appeared in between (the stand-in for a mute lifted between
+    /// attempts). On the last attempt a failed read falls back to the
+    /// literal `p` tag, and the job is done.
+    /// Mutations: read the groups before enqueueing the ordinary wakes,
+    /// drop the `ordinary_done` mark from the retry, run the ordinary pass
+    /// for a marked job, or drop the literal fallback on the last attempt →
+    /// RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn ordinary_wakes_do_not_wait_on_the_group_read_and_a_retry_runs_only_the_group_work() {
+        use crate::handlers::group_state_postgres_tests::{
+            create_channel, edit_channel, http_auth, make_group,
+        };
+        use crate::handlers::ingest::ingest_event;
+
+        let base = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let mut state = (*base).clone();
+        let mut config = (*state.config).clone();
+        config.mentionable_groups = true;
+        state.config = std::sync::Arc::new(config);
+        let state = std::sync::Arc::new(state);
+        let host = format!("push-retry-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let owner = nostr::Keys::generate();
+        let (legacy, late, grouper) = (
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+            nostr::Keys::generate(),
+        );
+        let open = create_channel(&state, &tenant, &owner, &[]).await;
+        let team = make_group(&state, &tenant, &owner, &[&grouper]).await;
+        edit_channel(&state, &tenant, &owner, team, &[&["mentionable", "true"]])
+            .await
+            .expect("mentionable");
+        let lease = |keys: &nostr::Keys, member: bool, groups: bool| {
+            let state = state.clone();
+            let pubkey = keys.public_key().to_bytes().to_vec();
+            let hash = *keys.public_key().as_bytes();
+            async move {
+                if member {
+                    sqlx::query(
+                        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                         VALUES ($1, $2, $3, 'member')",
+                    )
+                    .bind(community.as_uuid())
+                    .bind(open)
+                    .bind(&pubkey)
+                    .execute(state.db.pool())
+                    .await
+                    .expect("join channel");
+                }
+                let sub = serde_json::json!({
+                    "filter": {"kinds": [9]}, "class": "default",
+                    "suppress": {"p_tags_max": 20},
+                });
+                let sub = if groups {
+                    serde_json::json!({
+                        "filter": {"kinds": [9], "#p": [hex::encode(&pubkey)]},
+                        "class": "default", "groups": true, "suppress": {"p_tags_max": 20},
+                    })
+                } else {
+                    sub
+                };
+                assert_eq!(
+                    buzz_db::push::replace_active_lease(
+                        state.db.pool(),
+                        community,
+                        &pubkey,
+                        "phone",
+                        buzz_db::push::LeaseVersion {
+                            source_event_id: &hash,
+                            source_created_at: 10,
+                            generation: 1,
+                            expires_at: i64::MAX / 2,
+                        },
+                        buzz_db::push::ActiveLease {
+                            endpoint_hash: &hash,
+                            endpoint_grant: "opaque-grant",
+                            max_class: "default",
+                            subscriptions: &serde_json::json!([sub]),
+                            groups,
+                        },
+                    )
+                    .await
+                    .expect("activate lease"),
+                    buzz_db::push::ReplaceLeaseOutcome::Accepted
+                );
+            }
+        };
+        lease(&legacy, true, false).await;
+        lease(&grouper, false, true).await;
+
+        let send = |tags: Vec<Tag>| {
+            let state = state.clone();
+            let tenant = tenant.clone();
+            let owner = owner.clone();
+            async move {
+                let event = EventBuilder::new(Kind::Custom(9), "hi @team")
+                    .tag(Tag::parse(["h", &open.to_string()]).unwrap())
+                    .tags(tags)
+                    .sign_with_keys(&owner)
+                    .unwrap();
+                let id = event.id;
+                let stored = ingest_event(&state, &tenant, event, http_auth(&owner))
+                    .await
+                    .expect("ingest message");
+                assert!(stored.accepted, "{}", stored.message);
+                state
+                    .db
+                    .get_event_by_id(Scope::Community(community), id.as_bytes())
+                    .await
+                    .expect("load message")
+                    .expect("stored message")
+            }
+        };
+        // Claim the job by hand: a queue row on `attempt`, fenced by a new
+        // claim, as the matcher's claim leaves it.
+        let claim = |event: buzz_core::StoredEvent, attempt: i32| {
+            let state = state.clone();
+            async move {
+                let claim_id = uuid::Uuid::new_v4();
+                let id = event.event.id.as_bytes().to_vec();
+                let ordinary_done: bool = sqlx::query_scalar(
+                    "INSERT INTO push_match_queue (community_id, event_id, state, attempts, \
+                         claim_id, lease_until) \
+                     VALUES ($1, $2, 'matching', $3, $4, now() + interval '1 minute') \
+                     ON CONFLICT (community_id, event_id) DO UPDATE SET state = 'matching', \
+                         attempts = EXCLUDED.attempts, claim_id = EXCLUDED.claim_id, \
+                         lease_until = EXCLUDED.lease_until \
+                     RETURNING COALESCE(ordinary_done, false)",
+                )
+                .bind(community.as_uuid())
+                .bind(&id)
+                .bind(attempt)
+                .bind(claim_id)
+                .fetch_one(state.db.pool())
+                .await
+                .expect("claim job");
+                buzz_db::push::ClaimedMatchBatch {
+                    community,
+                    claim_id,
+                    jobs: vec![buzz_db::push::BatchedMatch {
+                        event,
+                        attempt,
+                        ordinary_done,
+                    }],
+                }
+            }
+        };
+        let queued = |event_id: Vec<u8>| {
+            let state = state.clone();
+            async move {
+                let mut authors: Vec<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT author FROM push_wake_outbox WHERE community_id = $1 AND event_id = $2",
+                )
+                .bind(community.as_uuid())
+                .bind(event_id)
+                .fetch_all(state.db.pool())
+                .await
+                .expect("outbox");
+                authors.sort();
+                authors
+            }
+        };
+        let queue_row = |event_id: Vec<u8>| {
+            let state = state.clone();
+            async move {
+                sqlx::query_as::<_, (String, Option<bool>)>(
+                    "SELECT state, ordinary_done FROM push_match_queue \
+                     WHERE community_id = $1 AND event_id = $2",
+                )
+                .bind(community.as_uuid())
+                .bind(event_id)
+                .fetch_optional(state.db.pool())
+                .await
+                .expect("queue row")
+            }
+        };
+        let who = |keys: &[&nostr::Keys]| -> Vec<Vec<u8>> {
+            let mut keys: Vec<Vec<u8>> = keys
+                .iter()
+                .map(|keys| keys.public_key().to_bytes().to_vec())
+                .collect();
+            keys.sort();
+            keys
+        };
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        GROUP_READ_GATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(community, gate.clone());
+
+        // Attempt 1: the group read is held. The literal lease's wake is
+        // queued while it is outstanding; the read then fails.
+        let event = send(vec![Tag::parse(["g", &team.to_string()]).unwrap()]).await;
+        let event_id = event.event.id.as_bytes().to_vec();
+        let batch = claim(event.clone(), 1).await;
+        let matcher = {
+            let state = state.clone();
+            tokio::spawn(async move { process_match_batch(&state, batch).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while queued(event_id.clone()).await != who(&[&legacy]) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ordinary wake is queued while the group read is outstanding");
+        assert!(!matcher.is_finished(), "the group read is still held");
+        gate.notify_one();
+        matcher.await.expect("matcher");
+        assert_eq!(queued(event_id.clone()).await, who(&[&legacy]));
+        assert_eq!(
+            queue_row(event_id.clone()).await,
+            Some(("pending".to_string(), Some(true))),
+            "retried, with the ordinary pass recorded"
+        );
+
+        // Between the attempts, another literal lease appears. Attempt 2
+        // reads the groups for real and runs the group pass alone.
+        lease(&late, true, false).await;
+        GROUP_READ_GATES.lock().unwrap().take();
+        let batch = claim(event.clone(), 2).await;
+        assert!(batch.jobs[0].ordinary_done);
+        process_match_batch(&state, batch).await;
+        assert_eq!(
+            queued(event_id.clone()).await,
+            who(&[&legacy, &grouper]),
+            "the group member is woken; the lease that appeared since is not matched again"
+        );
+        assert_eq!(queue_row(event_id).await, None, "the job is done");
+
+        // The last attempt: the read fails and the opted-in lease is matched
+        // on its literal `p` tag, so a direct mention is not lost.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        gate.notify_one();
+        GROUP_READ_GATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(community, gate);
+        let direct = send(vec![
+            Tag::parse(["g", &team.to_string()]).unwrap(),
+            Tag::parse(["p", &grouper.public_key().to_hex()]).unwrap(),
+        ])
+        .await;
+        let direct_id = direct.event.id.as_bytes().to_vec();
+        let batch = claim(direct, buzz_db::push::MAX_MATCH_ATTEMPTS).await;
+        process_match_batch(&state, batch).await;
+        GROUP_READ_GATES.lock().unwrap().take();
+        assert_eq!(
+            queued(direct_id.clone()).await,
+            who(&[&legacy, &late, &grouper]),
+            "the direct mention is woken on the last attempt"
+        );
+        assert_eq!(queue_row(direct_id).await, None, "the job is done");
     }
 }

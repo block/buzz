@@ -11,6 +11,7 @@ CREATE TABLE push_match_queue (
     lease_until TIMESTAMPTZ,
     claim_id UUID,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ordinary_done BOOLEAN,
     PRIMARY KEY (community_id, event_id)
 );
 CREATE INDEX push_match_queue_due

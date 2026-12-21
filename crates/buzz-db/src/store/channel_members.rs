@@ -2369,6 +2369,48 @@ pub async fn mentionable_groups_among(
         .await?)
 }
 
+/// [`member_of_any_at`]'s statement: `$1` community, `$2` groups, `$3` the
+/// person, `$4` the instant. One primary-key probe per group.
+// scope-lint: manual: channel_members cm WHERE cm.community_id = $1
+const MEMBER_OF_ANY_AT_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM channel_members cm \
+     WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = $3 \
+       AND cm.role <> 'writer' AND ",
+    member_start_sql!("cm"),
+    " <= $4 AND (cm.removed_at IS NULL OR cm.removed_at > $4))"
+);
+
+/// Whether `pubkey` was a member (writers excluded) of any channel in
+/// `channel_ids` at `at`: its current membership began at or before that
+/// instant, and it had not been removed by then. A removal after `at` does
+/// not count against them, so a person who left the group between a
+/// message's arrival and its push still counts as a member at arrival. Push
+/// delivery uses this for a recipient who is not in the channel: the groups a
+/// message tags must have included them when the relay received it.
+pub async fn member_of_any_at(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    pubkey: &[u8],
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    if channel_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar(MEMBER_OF_ANY_AT_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .bind(pubkey)
+        .bind(at)
+        .fetch_one(&mut *connection)
+        .await?)
+}
+
 /// A large channel whose canonical active-member count may need its legacy
 /// discovery snapshot repaired.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3422,6 +3464,21 @@ impl Db {
     pub async fn mentionable_groups_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         mentionable_groups_among(&self.pool, community_id, channel_ids).await
+    }
+
+    /// Whether `pubkey` was a member of any channel in the scope at `at`.
+    /// See [`member_of_any_at`].
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "member_of_any_at", system = "postgresql")]
+    pub async fn member_of_any_at(
+        &self,
+        scope: Scope,
+        pubkey: &[u8],
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        member_of_any_at(&self.pool, community_id, channel_ids, pubkey, at).await
     }
 
     /// Up to `per_group` members of each mentionable group for each
@@ -6974,6 +7031,123 @@ mod postgres_tests {
         assert!(
             since.expect("the second rejoin stamps it") > first_rejoin,
             "each rejoin moves the start"
+        );
+    }
+
+    /// A first join is stamped when its row is written, not when its
+    /// transaction began. An add that waits on the channel's membership lock
+    /// while a message arrives is dated after that message, so a group
+    /// mention the relay received during the wait does not count for the new
+    /// member. The same message counts for the owners, who were there. A
+    /// removal after the message does not undo a member's start, and
+    /// `member_of_any_at` reads the same rule at delivery.
+    /// Mutation: restore `now()` (the transaction start) as the default of
+    /// `channel_members.joined_at` → RED.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_first_join_is_dated_at_the_write_not_the_transaction_start() {
+        let pool = setup_pool().await;
+        let (community, channel_id, owner_a, owner_b) =
+            channel_with_two_owners(&pool, "first-join-write-time").await;
+        sqlx::query(
+            "UPDATE channels SET channel_type = 'group', mentionable = true \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .execute(&pool)
+        .await
+        .expect("make the channel a mentionable group");
+        let newcomer = random_pubkey();
+
+        // The add begins and waits on the membership key; the message arrives
+        // while it waits; then the add proceeds.
+        let mut holder = pool.begin().await.expect("begin lock holder");
+        acquire_channel_membership_lock(&mut holder, community, channel_id)
+            .await
+            .expect("holder acquires membership key");
+        let (add_pool, target, actor) = (pool.clone(), newcomer.clone(), owner_a.clone());
+        let mut add = tokio::spawn(async move {
+            add_member(
+                &add_pool,
+                community,
+                channel_id,
+                &target,
+                MemberRole::Member,
+                Some(&actor),
+            )
+            .await
+        });
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(750), &mut add).await;
+        assert!(blocked.is_err(), "the add must wait on the membership key");
+        let received_at = Utc::now();
+        holder.rollback().await.expect("release membership key");
+        let record = add.await.expect("join add").expect("add");
+        assert!(
+            record.joined_at > received_at,
+            "the first join is dated at the write, after the message"
+        );
+
+        let at = |received_at: DateTime<Utc>| {
+            let pool = pool.clone();
+            async move {
+                let mut members: Vec<Vec<u8>> = mentionable_group_members_capped(
+                    &pool,
+                    community,
+                    &[channel_id],
+                    &[(channel_id, received_at)],
+                    MENTIONABLE_GROUP_READ_CAP,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .expect("group read")
+                .into_iter()
+                .map(|(_, _, pubkey)| pubkey)
+                .collect();
+                members.sort();
+                members
+            }
+        };
+        let mut owners = vec![owner_a.clone(), owner_b.clone()];
+        owners.sort();
+        assert_eq!(
+            at(received_at).await,
+            owners,
+            "a message received during the add's wait does not count for the new member"
+        );
+        let mut everyone = owners.clone();
+        everyone.push(newcomer.clone());
+        everyone.sort();
+        assert_eq!(at(Utc::now()).await, everyone, "a later message does");
+
+        let was_member = |pubkey: Vec<u8>, at: DateTime<Utc>| {
+            let pool = pool.clone();
+            async move {
+                member_of_any_at(&pool, community, &[channel_id], &pubkey, at)
+                    .await
+                    .expect("membership at")
+            }
+        };
+        assert!(!was_member(newcomer.clone(), received_at).await);
+        assert!(was_member(owner_a.clone(), received_at).await);
+        let after_join = Utc::now();
+        assert!(was_member(newcomer.clone(), after_join).await);
+        remove_member(&pool, community, channel_id, &newcomer, &owner_a)
+            .await
+            .expect("remove");
+        assert!(
+            was_member(newcomer.clone(), after_join).await,
+            "removed after the message: still a member when it arrived"
+        );
+        assert!(
+            !was_member(newcomer.clone(), Utc::now()).await,
+            "a message after the removal does not count"
+        );
+        assert!(
+            !member_of_any_at(&pool, community, &[], &owner_a, after_join)
+                .await
+                .expect("no groups"),
+            "no groups, no membership"
         );
     }
 

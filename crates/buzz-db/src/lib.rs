@@ -62,6 +62,9 @@ macro_rules! superseded_with_mentions_sql {
 /// rejoined, or rejoined before `member_since` existed. A group mention
 /// counts for a reader only if the relay received it at or after this. Every
 /// read of that rule goes through here, so the start is defined once.
+/// `joined_at` defaults to `clock_timestamp()`, the moment the row is written,
+/// so a first join made while waiting on the membership lock is dated after a
+/// message that arrived during the wait.
 ///
 /// The writing side is the `member_since = CASE WHEN channel_members.removed_at
 /// IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END`
