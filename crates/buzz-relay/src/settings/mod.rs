@@ -1133,6 +1133,17 @@ pub static KLIPY_API_KEY: Startup<Option<Text>> = secret(
     "Klipy GIF search API key; unset turns GIF search off.",
 );
 
+// ── Channel Import ─────────────────────────────────────────────────────────
+
+const CHANNEL_IMPORT: &str = "Channel import";
+
+pub static CHANNEL_IMPORT_ENABLED: Startup<bool> = startup(
+    "BUZZ_CHANNEL_IMPORT_ENABLED",
+    CHANNEL_IMPORT,
+    Parse::Lenient(false, exactly_true),
+    "Enable the opt-in /buzz/v1/imports historical channel import API (requires BUZZ_V1_ENABLED=true; exactly true).",
+);
+
 // ── Buzz v1 ────────────────────────────────────────────────────────────────
 
 const V1: &str = "Buzz v1";
@@ -1885,6 +1896,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &ADMIN_WEB_DIR,
     &WEB_DIR,
     &KLIPY_API_KEY,
+    &CHANNEL_IMPORT_ENABLED,
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
     &V1_READ_STATE_SIGNAL_ENABLED,

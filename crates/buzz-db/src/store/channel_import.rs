@@ -66,9 +66,14 @@ const _: () = assert!(
 /// publication before step 2 anchors `warm_until` strictly after commit.
 const IMPORT_WARMUP_PLACEHOLDER_SECS: i64 = 3600;
 
-/// Maximum future skew permitted for imported `kind:9` `created_at` timestamps
-/// (matching regular relay ingest and strictly inside `recent_pass::MAX_FUTURE`).
-pub const IMPORT_MAX_FUTURE_SECS: i64 = 900;
+/// Minimum historical age (seconds) required for imported `kind:9` `created_at`
+/// timestamps: the 30-day unread retention horizon
+/// ([`crate::activity::HORIZON_SECONDS`]) plus a 15-minute
+/// clock-skew margin. Gating recent imports keeps mobile unread catch-up (which
+/// scans up to 30 days back and enforces a per-channel page limit) from
+/// counting imported posts as unread or overflowing its catch-up window, and
+/// strictly rejects future-dated imports.
+pub const IMPORT_MIN_AGE_SECS: i64 = crate::activity::HORIZON_SECONDS + 900;
 
 /// Idle lifetime of an open import session in seconds. If a client abandons a
 /// session without completing or aborting it, resuming it re-arms the full
@@ -291,6 +296,12 @@ pub struct MappedImportEvent {
 pub struct PreparedImportBatch {
     /// Relay-signed events and thread metadata to persist atomically.
     pub items: Vec<PreparedImportItem>,
+    /// Source message IDs intentionally skipped in this batch (e.g., previously
+    /// imported replies whose parent is tombstoned) so no event is published,
+    /// while recording a `(event_id = NULL, event_created_at = NULL)` marker in
+    /// `channel_import_event_map` for job-wide duplicate checks and cross-batch
+    /// parent resolution.
+    pub skipped_source_message_ids: Vec<String>,
     /// Canonical local Blossom SHA-256 hashes already authorized for the
     /// authenticated importer to record in `media_publications` transactionally.
     pub media_publication_hashes: Vec<String>,
@@ -617,16 +628,16 @@ async fn insert_imported_events_batch_tx(
     channel_id: Uuid,
     db_now: DateTime<Utc>,
     items: &[PreparedImportItem],
+    skipped_source_message_ids: &[String],
     media_publication_hashes: &[String],
 ) -> Result<std::result::Result<(usize, usize), ()>> {
-    if items.is_empty() {
+    let total_source_entries = items.len().saturating_add(skipped_source_message_ids.len());
+    if total_source_entries == 0 {
         return Ok(Ok((0, 0)));
     }
-    if items.len() > MAX_IMPORT_BATCH_SIZE {
+    if total_source_entries > MAX_IMPORT_BATCH_SIZE {
         return Err(DbError::InvalidData(format!(
-            "import batch size {} exceeds maximum {}",
-            items.len(),
-            MAX_IMPORT_BATCH_SIZE
+            "import batch size {total_source_entries} exceeds maximum {MAX_IMPORT_BATCH_SIZE}"
         )));
     }
 
@@ -634,12 +645,15 @@ async fn insert_imported_events_batch_tx(
     crate::replica_fence::guard_event_created_at_floor_for_channel_import(tx, channel_id, job_id)
         .await?;
 
-    // Validate all events up front before executing any batch write.
-    let max_future_ts = db_now + chrono::Duration::seconds(IMPORT_MAX_FUTURE_SECS);
-    let mut seen_source_ids: HashSet<&str> = HashSet::with_capacity(items.len());
+    // Validate all events and skipped markers up front before executing any batch write.
+    let max_created_at_ts = db_now - chrono::Duration::seconds(IMPORT_MIN_AGE_SECS);
+    let mut seen_source_ids: HashSet<&str> = HashSet::with_capacity(total_source_entries);
     let mut in_batch_ids: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
 
-    let mut source_ids: Vec<&str> = Vec::with_capacity(items.len());
+    let mut map_source_ids: Vec<&str> = Vec::with_capacity(total_source_entries);
+    let mut map_event_ids: Vec<Option<Vec<u8>>> = Vec::with_capacity(total_source_entries);
+    let mut map_created_ats: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(total_source_entries);
+
     let mut event_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     let mut pubkeys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(items.len());
@@ -665,19 +679,26 @@ async fn insert_imported_events_batch_tx(
                 "imported channel event must be kind 9, got kind {kind_u16}"
             )));
         }
+        if !buzz_core::attention::is_imported(event) {
+            return Err(DbError::InvalidData(
+                "imported channel event must carry buzz:import-source tag".into(),
+            ));
+        }
         let created_at_secs = event.created_at.as_secs() as i64;
         let created_at = DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
-        if created_at > max_future_ts {
-            return Err(DbError::InvalidData(
-                "imported event created_at exceeds maximum future skew".into(),
-            ));
+        if created_at > max_created_at_ts {
+            return Err(DbError::InvalidTimestamp(created_at_secs));
         }
 
         let id_arr = event.id.to_bytes();
+        let id_vec = id_arr.to_vec();
         in_batch_ids.insert(id_arr);
-        source_ids.push(item.source_message_id.as_str());
-        event_ids.push(id_arr.to_vec());
+        map_source_ids.push(item.source_message_id.as_str());
+        map_event_ids.push(Some(id_vec.clone()));
+        map_created_ats.push(Some(created_at));
+
+        event_ids.push(id_vec);
         pubkeys.push(event.pubkey.to_bytes().to_vec());
         created_ats.push(created_at);
         kinds.push(kind_i32);
@@ -688,7 +709,24 @@ async fn insert_imported_events_batch_tx(
         not_befores.push(extract_not_before(event));
     }
 
-    // Reject duplicate source_message_ids across batches atomically before inserting any event.
+    for skip_id in skipped_source_message_ids {
+        if skip_id.is_empty() || skip_id.len() > 256 {
+            return Err(DbError::InvalidData(
+                "skipped source_message_id must be 1..=256 bytes".into(),
+            ));
+        }
+        if !seen_source_ids.insert(skip_id.as_str()) {
+            return Err(DbError::ChannelImportConflict(format!(
+                "duplicate source_message_id '{skip_id}' within batch"
+            )));
+        }
+        map_source_ids.push(skip_id.as_str());
+        map_event_ids.push(None);
+        map_created_ats.push(None);
+    }
+
+    // Reject duplicate source_message_ids across batches (both published and
+    // skipped) atomically before inserting any event or map row.
     let existing_source_id: Option<String> = sqlx::query_scalar(
         "SELECT source_message_id \
          FROM channel_import_event_map \
@@ -701,7 +739,7 @@ async fn insert_imported_events_batch_tx(
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(job_id)
-    .bind(&source_ids)
+    .bind(&map_source_ids)
     .fetch_optional(tx.conn())
     .await?;
     if let Some(dup) = existing_source_id {
@@ -802,58 +840,61 @@ async fn insert_imported_events_batch_tx(
     )
     .await?;
 
-    // Set `received_at = created_at` for historical imports so activity rebuilds
-    // (`store/activity/fill.rs`) never rank years-old posts above live messages
-    // or mark backfilled history unread today.
-    let inserted_rows = sqlx::query(
-        r#"
-        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-        SELECT
-            $1, u.id, u.pubkey, u.created_at, u.kind, u.tags, u.content, u.sig,
-            u.created_at, $2, u.d_tag, u.not_before
-        FROM UNNEST(
-            $3::bytea[],
-            $4::bytea[],
-            $5::timestamptz[],
-            $6::int4[],
-            $7::jsonb[],
-            $8::text[],
-            $9::bytea[],
-            $10::text[],
-            $11::int8[]
-        ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
-        ON CONFLICT DO NOTHING
-        RETURNING id, created_at
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(crate::channel_to_db(Some(channel_id)))
-    .bind(&event_ids)
-    .bind(&pubkeys)
-    .bind(&created_ats)
-    .bind(&kinds)
-    .bind(&tags_jsons)
-    .bind(&contents)
-    .bind(&sigs)
-    .bind(&d_tags)
-    .bind(&not_befores)
-    .fetch_all(tx.conn())
-    .await?;
+    let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
+    let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(items.len());
+    if !items.is_empty() {
+        // Set `received_at = LEAST(created_at, clock_timestamp())` for historical
+        // imports so activity reads never rank imported posts ahead of live
+        // messages or stamp an arrival time in the future of the writer's clock.
+        let inserted_rows = sqlx::query(
+            r#"
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+            SELECT
+                $1, u.id, u.pubkey, u.created_at, u.kind, u.tags, u.content, u.sig,
+                LEAST(u.created_at, clock_timestamp()), $2, u.d_tag, u.not_before
+            FROM UNNEST(
+                $3::bytea[],
+                $4::bytea[],
+                $5::timestamptz[],
+                $6::int4[],
+                $7::jsonb[],
+                $8::text[],
+                $9::bytea[],
+                $10::text[],
+                $11::int8[]
+            ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
+            ON CONFLICT DO NOTHING
+            RETURNING id, created_at
+            "#,
+        )
+        .bind(community_id.as_uuid())
+        .bind(crate::channel_to_db(Some(channel_id)))
+        .bind(&event_ids)
+        .bind(&pubkeys)
+        .bind(&created_ats)
+        .bind(&kinds)
+        .bind(&tags_jsons)
+        .bind(&contents)
+        .bind(&sigs)
+        .bind(&d_tags)
+        .bind(&not_befores)
+        .fetch_all(tx.conn())
+        .await?;
 
-    let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(inserted_rows.len());
-    let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(inserted_rows.len());
-    let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(inserted_rows.len());
-    for row in inserted_rows {
-        let id_vec: Vec<u8> = row.try_get("id")?;
-        let ts: DateTime<Utc> = row.try_get("created_at")?;
-        if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
-            inserted_set.insert(arr);
+        for row in inserted_rows {
+            let id_vec: Vec<u8> = row.try_get("id")?;
+            let ts: DateTime<Utc> = row.try_get("created_at")?;
+            if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
+                inserted_set.insert(arr);
+            }
+            inserted_ids.push(id_vec);
+            inserted_created_ats.push(ts);
         }
-        inserted_ids.push(id_vec);
-        inserted_created_ats.push(ts);
     }
 
-    // Persist immutable channel-scoped source-message mappings in one statement.
+    // Persist immutable channel-scoped source-message mappings (both published
+    // events and `(NULL, NULL)` skipped markers) in one statement.
     let map_res = sqlx::query(
         "INSERT INTO channel_import_event_map \
              (community_id, channel_id, job_id, source_message_id, event_id, event_created_at) \
@@ -864,9 +905,9 @@ async fn insert_imported_events_batch_tx(
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(job_id)
-    .bind(&source_ids)
-    .bind(&event_ids)
-    .bind(&created_ats)
+    .bind(&map_source_ids)
+    .bind(&map_event_ids)
+    .bind(&map_created_ats)
     .execute(tx.conn())
     .await;
     if let Err(err) = map_res {
@@ -1597,11 +1638,28 @@ impl Db {
 
             for mr in mapped_rows {
                 let source_id: String = mr.try_get("source_message_id")?;
-                let event_id: [u8; 32] = mr
-                    .try_get::<Vec<u8>, _>("event_id")?
+                let raw_event_id: Option<Vec<u8>> = mr.try_get("event_id")?;
+                let raw_created_at: Option<DateTime<Utc>> = mr.try_get("event_created_at")?;
+                let Some((id_vec, created_at)) = raw_event_id.zip(raw_created_at) else {
+                    // Explicitly skipped source message from an earlier batch
+                    // of this session (published no event); expose as non-live
+                    // so cross-batch children can skip or degrade cleanly.
+                    parent_map.insert(
+                        source_id,
+                        MappedImportEvent {
+                            event_id: [0u8; 32],
+                            created_at: db_now,
+                            root_event_id: None,
+                            root_created_at: None,
+                            depth: 0,
+                            is_live: false,
+                        },
+                    );
+                    continue;
+                };
+                let event_id: [u8; 32] = id_vec
                     .try_into()
                     .map_err(|_| DbError::InvalidData("mapped event_id must be 32 bytes".into()))?;
-                let created_at: DateTime<Utc> = mr.try_get("event_created_at")?;
                 let root_event_id: Option<[u8; 32]> = mr
                     .try_get::<Option<Vec<u8>>, _>("root_event_id")?
                     .map(|v| {
@@ -1699,6 +1757,7 @@ impl Db {
              WHERE m.community_id = $1 \
                AND m.channel_id = $2 \
                AND m.source_message_id = ANY($3) \
+               AND m.event_id IS NOT NULL \
                AND j.source_namespace = $4 \
                AND j.source_channel_id = $5",
         )
@@ -1849,6 +1908,7 @@ impl Db {
             channel_id,
             db_now,
             &prepared.items,
+            &prepared.skipped_source_message_ids,
             &prepared.media_publication_hashes,
         )
         .await?
@@ -2216,6 +2276,17 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(ts.map(|dt| dt.timestamp()))
+    }
+
+    /// Whether the search outbox has headroom below `bound` (the search
+    /// indexer's backfill queue ceiling) before admitting another historical
+    /// import batch. Returns `true` immediately when search outbox enqueueing
+    /// is disabled on this process.
+    pub async fn search_outbox_has_backfill_headroom(&self, bound: i64) -> Result<bool> {
+        if !crate::search_outbox::is_enabled() {
+            return Ok(true);
+        }
+        crate::search_backfill::outbox_below(&self.pool, bound).await
     }
 }
 

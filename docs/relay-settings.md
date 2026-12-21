@@ -201,6 +201,12 @@ Read once at startup.
 | `BUZZ_WEB_DIR` | `not set` | Serve the web UI from this directory (must hold index.html). |
 | `BUZZ_KLIPY_API_KEY` | secret | Klipy GIF search API key; unset turns GIF search off. |
 
+### Channel import
+
+| Env var | Default | Description |
+| --- | --- | --- |
+| `BUZZ_CHANNEL_IMPORT_ENABLED` | `false` | Enable the opt-in /buzz/v1/imports historical channel import API (requires BUZZ_V1_ENABLED=true; exactly true). |
+
 ### Buzz v1
 
 | Env var | Default | Description |

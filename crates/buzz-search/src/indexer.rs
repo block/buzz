@@ -620,12 +620,11 @@ impl Indexer {
     /// Defaults to four batches for one worker, or two batches per worker
     /// (whichever is larger) when multiple workers drain concurrently.
     fn effective_backfill_bound(&self, workers: usize) -> i64 {
-        let base = self.backfill_bound.unwrap_or(4 * self.batch_size);
-        if workers > 1 {
-            base.max(2 * workers as i64 * self.batch_size)
-        } else {
-            base
-        }
+        buzz_db::search_backfill::effective_backfill_bound(
+            self.batch_size,
+            workers,
+            self.backfill_bound,
+        )
     }
 
     /// Backfill for a drain of `workers` workers.

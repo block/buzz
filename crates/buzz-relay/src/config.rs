@@ -112,6 +112,13 @@ impl std::fmt::Debug for KlipyConfig {
     }
 }
 
+/// Configuration for the opt-in `/buzz/v1/imports` historical channel import API.
+#[derive(Debug, Clone, Default)]
+pub struct ChannelImportConfig {
+    /// Whether `/buzz/v1/imports` routes and NIP-11 advertisement are enabled.
+    pub enabled: bool,
+}
+
 /// Maximum configured jitter, leaving ten seconds of the hard-drain budget for
 /// WebSocket close-frame delivery after the final delayed cancellation.
 pub const MAX_DRAIN_JITTER_MS: u64 = 20_000;
@@ -386,6 +393,10 @@ pub struct Config {
     /// Relay-owned KLIPY integration. Unset means GIF search is not advertised
     /// and its proxy routes return 404.
     pub klipy: Option<KlipyConfig>,
+
+    /// Optional configuration for the opt-in `/buzz/v1/imports` bulk historical
+    /// import API. Disabled by default.
+    pub channel_import: ChannelImportConfig,
 
     /// Media storage configuration (S3/MinIO).
     pub media: buzz_media::MediaConfig,
@@ -810,6 +821,10 @@ impl Config {
             .map(|api_key| KlipyConfig {
                 api_key: api_key.into_owned(),
             });
+        let channel_import_enabled = env.get(&settings::CHANNEL_IMPORT_ENABLED).map_err(get)?;
+        let channel_import = ChannelImportConfig {
+            enabled: channel_import_enabled,
+        };
 
         let relay_owner_pubkey = env.get(&settings::RELAY_OWNER_PUBKEY).map_err(get)?;
         let relay_operator_api_origin =
@@ -1178,6 +1193,7 @@ impl Config {
             search_indexer_batch_size,
             allow_nip_oa_auth,
             klipy,
+            channel_import,
             media,
             media_read_mode,
             media_max_concurrent_uploads,
