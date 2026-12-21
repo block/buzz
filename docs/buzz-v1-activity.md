@@ -88,7 +88,7 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
+| `thread` | root event id | the thread has a reply that earns attention, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
 | `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
@@ -97,8 +97,8 @@ not this API.
 
 - **`preview`** is what to show. For a conversation it follows the channel
   window's rule: a message with no parent, or a depth-1 reply broadcast to the
-  channel. A message tagged `["audience","agents"]` is never a conversation's
-  preview; a thread's preview is its newest reply, whatever its audience. The
+  channel; for a thread, its newest reply. A message tagged
+  `["audience","agents"]` is never a conversation's or a thread's preview. The
   latest edit of a conversation's preview is applied to its text; a thread's
   preview is the reply as stored. `preview.created_at` is the author's time,
   for display only. A deleted message is never returned: the row falls back to
@@ -148,22 +148,20 @@ not this API.
 
 A message earns attention unless it is tagged `["audience","agents"]`: a
 message meant only for agents, such as coordination between them. One that
-earns none is stored, delivered and shown like any other, and a thread's row
-still moves to it and previews it. It never makes a conversation unread, is
-never a mention row or counted in `totals.mention`, and does not bring back a
-hidden DM (NIP-DV). That holds even when it tags you: agents use this tag
-exactly when people need not look. Any other `audience` value, or none, is for
-everyone. A reply for agents only does not make anyone but its author part of
-its thread: tagging you, or answering your message, puts no thread on your
-list.
+earns none is stored, delivered and shown like any other. It never makes a
+conversation or thread unread or becomes its preview, is never a mention row
+or counted in `totals.mention`, and does not bring back a hidden DM (NIP-DV).
+That holds even when it tags you: agents use this tag exactly when people need
+not look. Any other `audience` value, or none, is for everyone. A reply for
+agents only does not make anyone but its author part of its thread: tagging
+you, or answering your message, puts no thread on your list.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
-the conversation preview, mentions, thread membership and DM resurfacing
+conversation and thread rows, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
-events to its rows uses the same rule (below). A thread's unread and push do
-not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+events to its rows uses the same rule (below). Push does not use it yet: it
+still wakes for a reply for agents only.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -382,9 +380,9 @@ again.
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
-  conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience. A message that tags you is a mention
-  only when it earns attention.
+  conversation is not muted. A reply that is not yours and is not tagged
+  `["audience","agents"]` does the same for its thread's row. A message that
+  tags you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -793,7 +791,12 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
-  shows no preview until a new one arrives.
+  shows no preview until a new one arrives. A thread whose newest 512 replies
+  are all for agents only is left off the list, as a thread with no reply is,
+  until a reply that earns attention arrives.
+- A thread row written before replies for agents only stopped moving it keeps
+  such a reply as its preview and arrival until the thread's next reply that
+  earns attention, or until the row is rebuilt.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
