@@ -11,13 +11,12 @@ rules.
 - **Clients load what they draw.** Fetching and decoding a 5 MB photo to fill
   a 360 px tile wastes network, memory and battery, and slows scrolling. A
   client asks for the variant that fits its drawn size and fetches the
-  original only when someone zooms, downloads, or opens a photo in a viewer,
-  where it may load ahead of a zoom unless the user asked to save data.
+  original for zoom or download. A viewer may preload the original for
+  zoom only after the photo settles and only when Data Saver is off.
 - **The variant name says how an image is used.** Small, frequently drawn
   copies (thumbnails, emoji, timeline images) are worth keeping on disk for
-  a long time. Large copies are opened on demand and can be evicted soon
-  after. Clients base cache decisions on the variant they asked for, not on
-  file sizes.
+  a long time. Large copies can be evicted soon after use. Clients base
+  cache decisions on the variant they asked for, not on file sizes.
 - **The relay protects clients.** Caps on decoding exist so that one huge
   upload can't push a large file to everyone who sees it. An animation too
   large to resize as an emoji becomes a still frame, not the original.
@@ -51,7 +50,7 @@ suffixes:
 | Emoji | `.emoji.webp` | 128 | kept | at upload for emoji, else on first request | custom emoji |
 | Medium | `.medium.webp` | 1280 | original served | at upload for still attachments, else on first request | timeline images, mobile |
 | Large | `.large.webp` | 2560 | original served | on first request | gallery on high-density screens |
-| Original | `.<ext>` | as uploaded | as uploaded | — | zoom (preloaded when a viewer opens), download |
+| Original | `.<ext>` | as uploaded | as uploaded | — | zoom (viewer may preload after the photo settles with Data Saver off), download |
 
 An upload builds the thumbnails before it responds. Right after, from the
 same decode, it builds the variant its [usage](#upload-usage) reads, holding
@@ -193,25 +192,20 @@ other tag.
   variants still serve the thumbnail and the original. For emoji, a client
   may show a placeholder instead.
 - **Retry on 503** after `Retry-After`. It means the variant is being built;
-  falling back would fetch the large file the variant exists to avoid. After
-  a few retries, a client may load the original rather than keep waiting,
-  even with a smaller copy showing; the next load asks for the variant
-  again.
-- **Preload the original for zoom** when a viewer opens a photo, if the
-  client wants zoom to be instant. Start it once the photo has settled, not
-  for photos passed on the way, and keep the smaller copy showing until the
-  original draws.
-- **Respect data saver.** When the device asks to save data (such as iOS
-  Low Data Mode or Android Data Saver), prefer smaller variants and skip
-  downloads the user didn't ask for, such as preloading originals. How far
-  to go is up to the client: for example, medium for timeline images and
-  large rather than the original on zoom. Copies already saved can still
-  show.
+  falling back would fetch the large file the variant exists to avoid.
+- **Preloading for zoom is optional.** A viewer may preload the original
+  only after it settles on a photo. Skip photos passed while swiping.
+  Keep the preview visible until the original draws its first frame.
+- **Respect Data Saver.** When the device asks to save data, as in iOS Low
+  Data Mode or Android Data Saver, skip this preload. Cached copies can
+  still appear immediately.
+  Zooming past fit and downloading still use the original.
 - **Load only relay URLs as variants.** Images hosted elsewhere load as
   given.
 - **Cache by variant.** Thumbnail, emoji and medium are read often and
-  belong in a long-lived cache. Large and the original are opened on demand
-  and belong in a short-lived one.
+  belong in a long-lived cache. Large and the original belong in a
+  short-lived cache. Load them on demand except for the optional zoom
+  preload.
 
 ## Why these sizes
 
