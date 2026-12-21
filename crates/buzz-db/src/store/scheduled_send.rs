@@ -743,7 +743,7 @@ pub(super) async fn is_admission_fenced(
 /// the transaction's community carrying `generation`. Locks the grant row
 /// `FOR SHARE`, so a removal serializes with this transaction. Expiry plays
 /// no part.
-async fn is_grant_withdrawn(
+pub(super) async fn is_grant_withdrawn(
     tx: &mut CommunityTx,
     generation: Option<i64>,
     author: &[u8; 32],

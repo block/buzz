@@ -334,6 +334,27 @@ pub async fn get_thread_replies(
     limit: u32,
     cursor: Option<&[u8]>,
 ) -> Result<Vec<ThreadReply>> {
+    get_thread_replies_scoped(
+        pool,
+        community_id,
+        None,
+        root_event_id,
+        depth_limit,
+        limit,
+        cursor,
+    )
+    .await
+}
+
+pub(crate) async fn get_thread_replies_scoped(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Option<Uuid>,
+    root_event_id: &[u8],
+    depth_limit: Option<u32>,
+    limit: u32,
+    cursor: Option<&[u8]>,
+) -> Result<Vec<ThreadReply>> {
     let mut conn = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::SubscriptionHistory,
@@ -342,6 +363,7 @@ pub async fn get_thread_replies(
     get_thread_replies_on(
         &mut conn,
         community_id,
+        channel_id,
         root_event_id,
         depth_limit,
         limit,
@@ -357,6 +379,7 @@ pub async fn get_thread_replies(
 pub(crate) async fn get_thread_replies_on(
     conn: &mut sqlx::PgConnection,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     root_event_id: &[u8],
     depth_limit: Option<u32>,
     limit: u32,
@@ -421,6 +444,10 @@ pub(crate) async fn get_thread_replies_on(
         "#,
         );
 
+        if channel_id.is_some() {
+            sql.push_str(&format!(" AND tm.channel_id = ${param_idx}"));
+            param_idx += 1;
+        }
         if depth_limit.is_some() {
             sql.push_str(&format!(" AND tm.depth <= ${param_idx}"));
             param_idx += 1;
@@ -453,6 +480,9 @@ pub(crate) async fn get_thread_replies_on(
             .bind(community_id.as_uuid())
             .bind(root_event_id);
 
+        if let Some(ch) = channel_id {
+            q = q.bind(ch);
+        }
         if let Some(dl) = depth_limit {
             q = q.bind(dl as i32);
         }
@@ -944,11 +974,15 @@ impl Db {
         cursor: Option<&[u8]>,
     ) -> Result<Vec<crate::thread::ThreadReply>> {
         let community_id = scope.community_key()?;
+        let channel_id = match scope {
+            Scope::Channel(_, ch) => Some(ch),
+            _ => None,
+        };
         let (path, predicate): (&'static str, RoutePredicate) = match cursor {
             Some(_) => (
                 "thread_cursor",
                 RoutePredicate::CoveredPostVerified {
-                    proof: ChannelScoped::from_thread_metadata_join(),
+                    proof: ChannelScoped::from_thread_metadata_join(community_id, channel_id),
                 },
             ),
             None => ("thread_head", RoutePredicate::Bounded),
@@ -964,6 +998,7 @@ impl Db {
             match crate::thread::get_thread_replies_on(
                 &mut tx,
                 community_id,
+                channel_id,
                 root_event_id,
                 depth_limit,
                 limit,
@@ -1009,9 +1044,10 @@ impl Db {
                 }
             }
         }
-        crate::thread::get_thread_replies(
+        crate::thread::get_thread_replies_scoped(
             &self.pool,
             community_id,
+            channel_id,
             root_event_id,
             depth_limit,
             limit,
@@ -1150,7 +1186,7 @@ impl Db {
         match self
             .route_read(
                 path,
-                RoutePredicate::from_channel_cursor(channel_id, &cursor),
+                RoutePredicate::from_channel_cursor(community_id, channel_id, &cursor),
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
             .await?

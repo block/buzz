@@ -991,15 +991,16 @@ fn for_query_predicate_truth_table() {
 /// old paths route at budget-unset; only the new seams go dark).
 #[test]
 fn channel_cursor_predicate_is_not_budget_gated() {
+    let community = CommunityId::from_uuid(Uuid::new_v4());
     let channel = Uuid::new_v4();
     let cursor = Some((chrono::Utc::now(), vec![1u8; 32]));
     assert!(matches!(
-        RoutePredicate::from_channel_cursor(channel, &cursor),
+        RoutePredicate::from_channel_cursor(community, channel, &cursor),
         RoutePredicate::Covered { .. }
     ));
     // Head fetch (no cursor) is bounded — gated by the budget.
     assert!(matches!(
-        RoutePredicate::from_channel_cursor(channel, &None),
+        RoutePredicate::from_channel_cursor(community, channel, &None),
         RoutePredicate::Bounded
     ));
 }
@@ -1008,9 +1009,10 @@ fn channel_cursor_predicate_is_not_budget_gated() {
 /// floor check, so a read pinned to the home id is no covered-read proof.
 #[test]
 fn a_home_id_pin_is_no_covered_read_proof() {
+    let community = CommunityId::from_uuid(Uuid::new_v4());
     let cursor = Some((chrono::Utc::now(), vec![1u8; 32]));
     assert!(matches!(
-        RoutePredicate::from_channel_cursor(HOME_CHANNEL_ID, &cursor),
+        RoutePredicate::from_channel_cursor(community, HOME_CHANNEL_ID, &cursor),
         RoutePredicate::Bounded
     ));
 
