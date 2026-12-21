@@ -97,9 +97,13 @@ impl Db {
         .bind(actor.as_slice())
         .fetch_optional(&mut *tx)
         .await?;
-        if after > newest.unwrap_or(0) {
+        let newest = newest.unwrap_or(0);
+        // Every write moves `newest`, so at it nothing changed: no walk.
+        if after >= newest {
+            let reset = after > newest;
             return Ok(FollowPage {
-                reset: true,
+                next: if reset { 0 } else { after },
+                reset,
                 ..FollowPage::default()
             });
         }
@@ -117,12 +121,14 @@ impl Db {
         tx.commit().await?;
         let more = rows.len() > limit;
         let mut page = FollowPage {
-            next: after,
+            next: newest,
             more,
             ..FollowPage::default()
         };
         for row in rows.iter().take(limit) {
-            page.next = row.try_get("seq")?;
+            if more {
+                page.next = row.try_get("seq")?;
+            }
             page.follows.push(ThreadFollow {
                 channel_id: row.try_get("channel_id")?,
                 root_id: hex::encode(row.try_get::<Vec<u8>, _>("root_id")?),

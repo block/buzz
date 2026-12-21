@@ -611,7 +611,7 @@ and a read of every choice.
 entry. The choice applies only when the thread's state on the relay was chosen
 earlier, or at no recorded time; at the same second, an `unfollowed` applies
 over another choice and nothing else does. This is the NIP-RS merge rule, so
-the outcome is the same in whatever order writes arrive. An older choice is
+follows and unfollows end the same in whatever order they arrive. An older choice is
 `applied` and changes nothing. `at` more than 120 seconds ahead of the relay's
 clock is `invalid`, so a wrong clock cannot hold a thread for good. Without
 `at` the choice always applies, as if made now.

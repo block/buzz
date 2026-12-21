@@ -1030,7 +1030,7 @@ async fn activity_follows_read_back_without_a_reply() {
     f.list().await;
     let first = f.post(&f.other, "no reply yet", 10).await;
     let second = f.post(&f.other, "nor here", 20).await;
-    assert_eq!(f.follows(0).await, (vec![], 0));
+    assert_eq!(f.follows(0).await.0, []);
     f.follow_at(&second, Follow::Unfollowed, 30).await;
     f.follow_at(&first, Follow::Followed, 40).await;
     assert!(!f.listed(&first).await, "the list needs a reply");
@@ -1049,8 +1049,14 @@ async fn activity_follows_read_back_without_a_reply() {
     let read = f.post(&f.other, "only read", 50).await;
     f.mark_through(Some(&read), &read).await;
     f.follow_at(&second, Follow::Auto, 60).await;
-    let (follows, _) = f.follows(next).await;
+    let (follows, last) = f.follows(next).await;
     assert_eq!(follows, [(second.id.to_hex(), Follow::Auto, at(60))]);
+    // The position passes writes that are no choice, so they are walked once.
+    f.mark_through(Some(&read), &read).await;
+    let unread = f.post(&f.other, "read later", 70).await;
+    f.mark_through(Some(&unread), &unread).await;
+    let (follows, passed) = f.follows(last).await;
+    assert_eq!((follows, passed > last), (vec![], true));
 
     // Pages, and a position no account of mine reached.
     let scope = || crate::Scope::User(f.community, f.me.public_key());
