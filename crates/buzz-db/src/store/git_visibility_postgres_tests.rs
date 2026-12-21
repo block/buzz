@@ -718,3 +718,51 @@ async fn a_writer_role_change_traces_read_membership() {
     };
     check_discussion_trace(&steps, coverage).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn traced_count_caps_total_observations_even_when_all_are_visible() {
+    use tracing_subscriber::prelude::*;
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "count_cap").await;
+    let db = Db::from_pool(pool);
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "count.example")
+        .await
+        .unwrap()
+        .id;
+    sqlx::query(
+        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,repo_coordinate,channel_id)
+         SELECT $1, decode(lpad(to_hex(i),64,'0'),'hex'), $2, now(), 1, '[]'::jsonb, '',
+                decode(repeat('00',64),'hex'), now(), '', $3 FROM generate_series(1,1025) i",
+    )
+    .bind(community.as_uuid())
+    .bind(Keys::generate().public_key().to_bytes().to_vec())
+    .bind(crate::HOME_CHANNEL_ID)
+    .execute(db.pool()).await.unwrap();
+    let mut q = EventQuery::for_community(community);
+    q.kinds = Some(vec![1]);
+    q.git_reader = Some(Reader {
+        pubkey: [42; 32],
+        channel_ids: None,
+    });
+    trace::set_enabled(true);
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+    assert_eq!(db.count_events(q.scope(), &q).await.unwrap(), 1025);
+    let actions: Vec<_> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].clone())
+        .collect();
+    assert_eq!(
+        actions.iter().filter(|a| a["type"] == "deliver").count(),
+        1024
+    );
+    assert_eq!(actions.last().unwrap()["candidates"], 1025);
+}

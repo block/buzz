@@ -562,7 +562,7 @@ fn stamp<'a>(
         _ => {}
     }
     // ReplyWaitsForRoot: a reply follows its root, never its own tags.
-    if let (Some(root), Coord::Resolved { .. }) = (root, coord) {
+    if let (Some(root), Coord::Resolved { .. } | Coord::NotRepo) = (root, coord) {
         match m.derive(root, 1) {
             Derived::Absent | Derived::Is(Coord::Unresolved) => {
                 return Err(illegal(
@@ -665,7 +665,7 @@ fn deliver<'a>(
         };
     };
     if let Some(Some(ch)) = m.binding.get(repo) {
-        if m.evicted.contains(&(reader, *ch)) {
+        if m.private.get(ch) == Some(&true) && m.evicted.contains(&(reader, *ch)) {
             return Err(illegal(
                 i,
                 "NothingAfterEvict: delivered after the reader was evicted".into(),

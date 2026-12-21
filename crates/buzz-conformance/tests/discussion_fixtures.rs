@@ -597,3 +597,46 @@ fn a_read_resolves_a_pending_reply_only_through_its_root() {
         "a read resolved the reply away from its root's repository"
     );
 }
+
+#[test]
+fn ordinary_reply_cannot_bypass_a_missing_parent() {
+    reject_ordinary_reply("absent");
+}
+
+#[test]
+fn ordinary_reply_cannot_bypass_a_private_parent() {
+    reject_ordinary_reply("issue");
+}
+
+fn reject_ordinary_reply(parent: &str) {
+    let mut t = good();
+    t.push(stamp("bad", Coord::NotRepo, Phase::Ingest, Some(parent)));
+    assert!(matches!(check_discussion_trace(&t, ALL),
+        Err(TransitionError::IllegalTransition { detail, .. }) if detail.contains("ReplyWaitsForRoot")));
+}
+
+#[test]
+fn leaving_an_open_channel_does_not_revoke_public_reads() {
+    let mut t = good();
+    t.extend([
+        visibility(false),
+        member("x", true),
+        member("x", false),
+        S::new(A::Evict {
+            reader: who("x"),
+            channel: ch(),
+        }),
+        deliver("open", "issue", "x", repo(), req(false, false), D),
+        pass("open", History, "req_history", 1),
+    ]);
+    check_discussion_trace(&t, ALL).unwrap();
+}
+
+#[test]
+fn count_over_the_total_observation_budget_is_a_short_pass() {
+    let mut t = good();
+    t.extend((0..1024).map(|_| deliver("large", "note", "x", Coord::NotRepo, vec![], D)));
+    t.push(pass("large", Count, "count", 1025));
+    assert!(matches!(check_discussion_trace(&t, ALL),
+        Err(TransitionError::CoverageBreach { detail }) if detail.contains("judged 1025 candidates but traced 1024")));
+}

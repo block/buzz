@@ -158,12 +158,12 @@ What it still does not see:
   in both modes; the query around it is not. Replay therefore proves the
   traced shapes only. The untraced shapes are covered by the untraced laps
   and the existing unit tests, not by replay.
-- **Observation budget.** A traced history page or COUNT records every
-  delivered candidate and at most 1,024 withheld ones, and its `pass` still
-  counts every candidate. A pass over the budget therefore fails replay as a
-  short pass (`discussion_bad_over_budget_page.jsonl`). The failure is
-  deliberate: replay doesn't vouch for candidates it never saw, so a run
-  with that much withheld data proves nothing about that page.
+- **Observation budget.** A traced history page records all delivered
+  candidates and at most 1,024 withheld candidates. COUNT records at most
+  1,024 candidates in total, including visible rows. Both report the full
+  candidate count. Replay rejects a short pass as a coverage breach.
+- **Imports.** Imported messages have no stamp record. Replay reports a
+  missing parent for a traced reaction that depends on an unrecorded import.
 - **Reaction writes.** This checker covers the audience for reads. Authorization to submit a reaction to a repository event is a separate write-path follow-up.
 - **Ancestry budget.** The checker restates the relay's budget of 128
   distinct events, including the candidate, for a single-root chain. A trace

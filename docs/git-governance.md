@@ -410,9 +410,9 @@ inputs a delivery reports. Five limits apply (full list in
 - Traced reads run a different query. History and COUNT skip recent-pass
   splitting and the per-channel lateral, and page in a CTE. Those shapes are
   covered by the untraced laps and the existing unit tests, not by replay.
-- Over 1,024 withheld candidates the trace stops observing, and replay
-  reports that pass as a coverage breach rather than vouching for rows it
-  never saw.
+- History traces all delivered rows and up to 1,024 withheld rows. COUNT
+  traces up to 1,024 rows in total, even when every row is visible. Replay
+  reports a coverage breach when the trace omits a candidate.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:
