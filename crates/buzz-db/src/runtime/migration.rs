@@ -1781,6 +1781,7 @@ mod postgres_tests {
             ("idx_channels_group_name", "0122"),
             ("idx_channels_auto_join", "20261209192103"),
             ("idx_channels_group_handle", "20261215152500"),
+            ("idx_channels_dm_hash_live", "20261221184612"),
         ] {
             let named = |shapes: Vec<(String, String, String)>| {
                 shapes
@@ -1795,6 +1796,25 @@ mod postgres_tests {
                 named(index_shapes(&migrated, "channels").await),
                 "{index} parity mismatch: update \
                  schema/tables/public/channels.sql to match migration {migration}"
+            );
+        }
+        // The DM identity index (20261221184612) replaced `idx_channels_dm_hash`
+        // with a live-rows-only twin. Both bootstrap paths must hold the new
+        // one, valid and unique, and neither may keep the old one.
+        for (name, pool) in [("desired state", &desired), ("migrations", &migrated)] {
+            let flags: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+                "SELECT c.relname::text, i.indisunique, i.indisvalid, i.indisready \
+                 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE i.indrelid = 'public.channels'::regclass \
+                   AND c.relname IN ('idx_channels_dm_hash', 'idx_channels_dm_hash_live')",
+            )
+            .fetch_all(pool)
+            .await
+            .expect("read DM hash index flags");
+            assert_eq!(
+                flags,
+                vec![("idx_channels_dm_hash_live".to_string(), true, true, true)],
+                "the {name} must hold only the unique, valid idx_channels_dm_hash_live"
             );
         }
         assert_eq!(
