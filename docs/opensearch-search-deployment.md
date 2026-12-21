@@ -731,6 +731,57 @@ cause. The check takes a slot like a shadow search but is not counted in
 `min_pg_only_age_secs` is the age of the newest missed message when the search
 started, whatever its list; a few seconds suggests refresh lag.
 
+### Triaging missed messages
+
+`buzz-admin search-index lookup` prints what Postgres and one index hold now
+for up to 100 messages. It changes nothing and prints no message text:
+
+```bash
+buzz-admin search-index lookup --index <index_name> <community-id> <event-id>...
+```
+
+Without `--index` it looks in the active index. For each message it prints:
+
+- **`postgres`**: `live`, `deleted` or `absent`, with when the relay received
+  and deleted it, and the times of its latest live edit.
+- **`outbox`**: whether an index update is `pending` or `parked`.
+- **`index`**: `present`, with the names of the fields that are out of date
+  (`stale_fields`); `missing`, when a complete search did not see it; or
+  `error`, when the index could not answer. An error never means missing.
+
+`index_state` says whether the index still takes writes. One that is
+`retiring` does not, so a message it lacks may be in its replacement; one that
+is `retired` is gone, and only Postgres answers.
+
+`scripts/triage-search-shadow.mjs` runs the lookup for every missed id in a
+set of shadow lines and gives each a cause. It reads the relay's JSON log
+lines on stdin and ignores others. Put the command that reaches `buzz-admin`
+in your deployment after `--`:
+
+```bash
+node scripts/triage-search-shadow.mjs -- buzz-admin < shadow-lines.jsonl > report.json
+```
+
+Run it about every 15 minutes while you evaluate OpenSearch, on the lines
+logged since the last run and older than the freshness target (2 minutes, or
+`--freshness-secs`). Later, an edit, an owner link or a rebuild may have
+repaired the document, and what was lag can no longer be confirmed. The report
+counts causes by query shape and by the list the shadow line put the id in,
+and has an entry for each id:
+
+| Cause | Meaning |
+| --- | --- |
+| `confirmed_lag` | New at the search, and now in the same index with no edit since. |
+| `missing` | Not indexed at the search, and either still absent or too old then to be lag. One repaired since still counts. |
+| `parked` | An index update failed and is parked. |
+| `stale_filter_field` | The index held an out-of-date filter field. The reason names the ones still out of date. |
+| `edited` | Edited before the search, so OpenSearch holds the newer text. |
+| `text_difference` | Everything but the text is ruled out, so the backends match its words differently. Inferred: the query is not logged. |
+| `deleted` | Deleted since the search. |
+| `past_page` | Matched, and may rank below OpenSearch's page. Not looked up. |
+| `not_sampled` | Over the 20 unmatched ids looked up per kind of search where they gate nothing. |
+| `unresolved` | None of the above could be shown. The reason says why. Never count it as explained. |
+
 ## Changing the mapping
 
 The index name carries its mapping version (see

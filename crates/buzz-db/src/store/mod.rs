@@ -133,6 +133,8 @@ pub mod search;
 pub mod search_backfill;
 /// The deployment's search index generations: which index searches read.
 pub mod search_index;
+/// What Postgres holds for messages a search missed.
+pub mod search_lookup;
 /// The durable queue between event admission and the search index.
 pub mod search_outbox;
 #[cfg(test)]

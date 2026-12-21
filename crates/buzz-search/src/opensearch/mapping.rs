@@ -345,6 +345,49 @@ impl Mapping {
         })
     }
 
+    /// The fields a document of this mapping stores beside the message text.
+    fn stored_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::V4 | Self::V5 => &V4_STORED,
+            Self::V6 => &V6_STORED,
+            #[cfg(feature = "test-support")]
+            Self::Test => &TEST_STORED,
+        }
+    }
+
+    /// The request that returns the documents `ids` of `community` that a
+    /// search can see, each with its [`Self::stored_fields`] and never its
+    /// text, which versions 5+ keep in `_source`. The caller adds the
+    /// `timeout`.
+    pub(crate) fn documents_request(self, community: CommunityId, ids: &[&str]) -> Value {
+        json!({
+            "size": ids.len(),
+            "track_total_hits": false,
+            "_source": self.stored_fields(),
+            "query": { "bool": { "filter": [
+                { "term": { "community": community.as_uuid().to_string() } },
+                { "ids": { "values": ids } },
+            ] } }
+        })
+    }
+
+    /// The fields of `stored`, a hit's `_source`, that differ from what
+    /// `document` would store now. Names only, and never the text's: it is
+    /// not read back.
+    pub(crate) fn stale_fields(
+        self,
+        community: CommunityId,
+        document: &SearchDocument,
+        stored: &Value,
+    ) -> Vec<&'static str> {
+        let current = self.document_source(community, document);
+        self.stored_fields()
+            .iter()
+            .copied()
+            .filter(|field| stored[*field] != current[*field])
+            .collect()
+    }
+
     /// One hit of a search this mapping built.
     pub(crate) fn parse_hit(self, hit: &Value) -> Result<SearchHit, SearchError> {
         let fields = match self {
@@ -395,6 +438,44 @@ const TEST_FIELDS: Fields = Fields {
     author_is_agent: "from_agent",
     created_at: "sent_at",
 };
+
+const V4_STORED: [&str; 11] = [
+    "community",
+    "event_id",
+    "kind",
+    "author",
+    "channel",
+    "channel_type",
+    "author_is_agent",
+    "author_owner",
+    "thread_root",
+    "mentions",
+    "created_at",
+];
+const V6_STORED: [&str; 12] = [
+    "community",
+    "event_id",
+    "kind",
+    "author",
+    "channel",
+    "channel_type",
+    "author_is_agent",
+    "author_owner",
+    "thread_root",
+    "mentions",
+    "created_at",
+    "has",
+];
+#[cfg(feature = "test-support")]
+const TEST_STORED: [&str; 7] = [
+    "community",
+    "event_id",
+    "kind",
+    "pubkey",
+    "channel",
+    "from_agent",
+    "sent_at",
+];
 
 /// The test mapping's text query.
 #[cfg(feature = "test-support")]
@@ -543,5 +624,59 @@ mod tests {
         assert!(Mapping::V6.supports_has());
         assert!(!Mapping::V5.supports_has());
         assert!(!Mapping::V4.supports_has());
+    }
+
+    /// A lookup reads back, and compares, every stored field except the
+    /// text, whatever fields a mapping version adds.
+    #[test]
+    fn a_lookup_compares_every_stored_field_but_the_text() {
+        let community = CommunityId::from_uuid(uuid::Uuid::from_u128(1));
+        let document = SearchDocument {
+            event_id: [1; 32],
+            kind: 9,
+            pubkey: [2; 32],
+            channel_id: Some(uuid::Uuid::from_u128(2)),
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            content: "the text".into(),
+            channel_type: Some("stream".into()),
+            author_owner: Some([3; 32]),
+            thread_root: Some([4; 32]),
+            mentions: vec!["mention".into()],
+            has: vec!["link".into()],
+        };
+        for version in SUPPORTED_MAPPING_VERSIONS
+            .iter()
+            .copied()
+            .chain([TEST_MAPPING_VERSION])
+        {
+            let mapping = Mapping::of(version).expect("supported");
+            let Value::Object(stored) = mapping.document_source(community, &document) else {
+                panic!("a document is an object");
+            };
+            let text = if version == TEST_MAPPING_VERSION {
+                "body"
+            } else {
+                "content"
+            };
+            let mut expected: Vec<&str> = stored.keys().map(String::as_str).collect();
+            expected.retain(|field| *field != text);
+            expected.sort_unstable();
+            let mut read = mapping.stored_fields().to_vec();
+            read.sort_unstable();
+            assert_eq!(read, expected, "mapping {version}");
+            let request = mapping.documents_request(community, &["id"]);
+            assert_eq!(request["_source"], json!(mapping.stored_fields()));
+
+            for field in &read {
+                let mut stale = stored.clone();
+                stale[*field] = json!("stale");
+                stale.remove(text);
+                assert_eq!(
+                    mapping.stale_fields(community, &document, &stale.into()),
+                    [*field],
+                    "mapping {version}"
+                );
+            }
+        }
     }
 }

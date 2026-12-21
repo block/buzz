@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use buzz_core::{media::EDIT_GOVERNED_KINDS, CommunityId};
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::{CommunityTx, Result};
@@ -1212,7 +1212,7 @@ async fn claim_batch_inner(
             continue;
         }
 
-        let read = read_documents_with_xmin(&mut tx, &queued).await?;
+        let read = read_documents_with_xmin(tx.conn(), community, &queued).await?;
         let (version, idle_limit_ms, read_at): (i64, i64, DateTime<Utc>) = sqlx::query_as(
             "SELECT nextval('search_index_version'), \
                     (EXTRACT(EPOCH FROM current_setting('idle_in_transaction_session_timeout')::interval) \
@@ -1275,14 +1275,28 @@ fn new_messages(
     found.into_values().collect()
 }
 
+/// The latest live edit of the event aliased `e`, for a lateral join: the one
+/// whose text the index holds. `columns` are unqualified `events` columns.
+pub(super) fn latest_edit_sql(columns: &str) -> String {
+    // scope-lint: manual: the edit joins on community_id = e.community_id
+    format!(
+        "SELECT {columns} FROM events ed \
+         WHERE ed.community_id = e.community_id AND ed.channel_id = e.channel_id \
+           AND ed.kind = {KIND_MESSAGE_EDIT} AND ed.deleted_at IS NULL \
+           AND {target} = e.id \
+         ORDER BY ed.created_at DESC, ed.id DESC LIMIT 1",
+        target = crate::store::media::edit_target("ed"),
+    )
+}
+
 /// Read the current state of each live, searchable queued event, with the
 /// text of its latest live edit in place of its own, each with the `xmin`
 /// of its event row, as text.
-async fn read_documents_with_xmin(
-    tx: &mut CommunityTx,
+pub(super) async fn read_documents_with_xmin(
+    conn: &mut PgConnection,
+    community: CommunityId,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
 ) -> Result<Vec<(SearchDocument, String)>> {
-    let community = tx.community();
     let ids: Vec<&[u8]> = queued.keys().map(|id| id.as_slice()).collect();
     let created: Vec<DateTime<Utc>> = queued.values().copied().collect();
     // The (created_at, id) pair is the events key, so each lookup prunes to
@@ -1303,27 +1317,21 @@ async fn read_documents_with_xmin(
          FROM unnest($2::bytea[], $3::timestamptz[]) AS k(id, created_at) \
          JOIN events e \
            ON e.community_id = $1 AND e.created_at = k.created_at AND e.id = k.id \
-         LEFT JOIN LATERAL ( \
-             SELECT ed.content, ed.tags FROM events ed \
-             WHERE ed.community_id = e.community_id AND ed.channel_id = e.channel_id \
-               AND ed.kind = {KIND_MESSAGE_EDIT} AND ed.deleted_at IS NULL \
-               AND {target} = e.id \
-             ORDER BY ed.created_at DESC, ed.id DESC LIMIT 1 \
-         ) edit ON true \
+         LEFT JOIN LATERAL ({latest_edit}) edit ON true \
          LEFT JOIN channels c ON c.community_id = e.community_id AND c.id = e.channel_id \
          LEFT JOIN users u ON u.community_id = e.community_id AND u.pubkey = e.pubkey \
          LEFT JOIN thread_metadata t \
            ON t.community_id = e.community_id \
           AND t.event_created_at = e.created_at AND t.event_id = e.id \
          WHERE e.deleted_at IS NULL AND e.kind = ANY($4)",
-        target = crate::store::media::edit_target("ed"),
+        latest_edit = latest_edit_sql("content, tags"),
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())
         .bind(&ids)
         .bind(&created)
         .bind(SEARCHABLE_KINDS.as_slice())
-        .fetch_all(tx.conn())
+        .fetch_all(conn)
         .await?;
     let mut documents = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1429,10 +1437,10 @@ pub struct PromoteOutboxStatus {
 /// writer pool. Clone is cheap.
 #[derive(Debug, Clone)]
 pub struct SearchOutboxStore {
-    pool: PgPool,
+    pub(super) pool: PgPool,
     /// The pool and operation its checkouts are counted under: the serving
     /// writer's maintenance, or the search indexer pool's.
-    operation: crate::observability::WriterOperation,
+    pub(super) operation: crate::observability::WriterOperation,
 }
 
 impl crate::Db {
@@ -1681,7 +1689,7 @@ impl SearchOutboxStore {
     }
 }
 
-fn bytes32(bytes: Vec<u8>) -> Result<[u8; 32]> {
+pub(super) fn bytes32(bytes: Vec<u8>) -> Result<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| crate::DbError::InvalidData(format!("expected 32 bytes, got {}", bytes.len())))
 }

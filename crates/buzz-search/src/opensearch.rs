@@ -199,6 +199,11 @@ pub(crate) enum MissedHit {
     Matches,
 }
 
+/// The names of an indexed document's fields that differ from the document it
+/// should hold; `None` when there is none to compare with. An error when the
+/// cluster returned the document without its fields.
+pub(crate) type Comparison = Result<Option<Vec<&'static str>>, SearchError>;
+
 impl std::fmt::Debug for SearchIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchIndex")
@@ -930,44 +935,17 @@ impl SearchIndex {
             .map(|event| (document_id(query.community, event), *event))
             .collect();
         let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
-        let mut body = self.mapping()?.check_request(query, &ids);
+        let body = self.mapping()?.check_request(query, &ids);
         #[cfg(test)]
         std::thread::sleep(self.check_preparation);
-        let timeout = expires.saturating_duration_since(Instant::now());
-        if timeout < least {
+        if expires.saturating_duration_since(Instant::now()) < least {
             return Ok(None);
         }
-        body["timeout"] = format!("{}ms", timeout.as_millis()).into();
-        let exchange = async {
-            let response = self
-                .client
-                .search(SearchParts::Index(&[&self.index]))
-                .request_timeout(timeout)
-                .body(body)
-                .send()
-                .await
-                .map_err(transport_error)?;
-            checked("missed_hits_search", response).await
-        };
-        let body = tokio::time::timeout_at(expires.into(), exchange)
-            .await
-            .map_err(|_| SearchError::Timeout("missed hits search timed out"))??;
+        let hits = self
+            .complete_hits("missed_hits_search", body, expires)
+            .await?;
         let invalid = || SearchError::Engine("unexpected missed hits search shape".into());
-        // An id left out reads as not indexed, so the answer must say that it
-        // is complete. Serverless reports `_shards` as all zeros, so there
-        // only `timed_out` can catch a partial one.
-        if body["timed_out"].as_bool().ok_or_else(invalid)? {
-            return Err(SearchError::Timeout("missed hits search timed out"));
-        }
-        if body["_shards"]["failed"].as_u64().ok_or_else(invalid)? > 0 {
-            return Err(SearchError::Engine(
-                "missed hits search shards failed".into(),
-            ));
-        }
-        body["hits"]["hits"]
-            .as_array()
-            .ok_or_else(invalid)?
-            .iter()
+        hits.iter()
             .map(|hit| {
                 let event = hit["_id"]
                     .as_str()
@@ -989,6 +967,86 @@ impl SearchIndex {
             })
             .collect::<Result<_, _>>()
             .map(Some)
+    }
+
+    /// The documents of `community` with the given ids that a search of this
+    /// index can see, each compared with the document it should hold, if one
+    /// is given; an id left out of the answer is one the index does not hold.
+    /// One `_search` that ends at `expires`, not real time, like
+    /// [`Self::searchable`]. Anything but a complete answer is an error, a
+    /// missing index included.
+    pub(crate) async fn stored_documents(
+        &self,
+        community: CommunityId,
+        documents: &[([u8; 32], Option<&SearchDocument>)],
+        expires: Instant,
+    ) -> Result<HashMap<[u8; 32], Comparison>, SearchError> {
+        let mapping = self.mapping()?;
+        let by_id: HashMap<String, _> = documents
+            .iter()
+            .map(|(event, document)| (document_id(community, event), (*event, *document)))
+            .collect();
+        let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
+        let body = mapping.documents_request(community, &ids);
+        let invalid = || SearchError::Engine("unexpected document lookup shape".into());
+        self.complete_hits("document_lookup", body, expires)
+            .await?
+            .iter()
+            .map(|hit| {
+                let (event, document) = hit["_id"]
+                    .as_str()
+                    .and_then(|id| by_id.get(id))
+                    .ok_or_else(invalid)?;
+                let stored = &hit["_source"];
+                let stale = if stored.is_object() {
+                    Ok(document.map(|document| mapping.stale_fields(community, document, stored)))
+                } else {
+                    Err(invalid())
+                };
+                Ok((*event, stale))
+            })
+            .collect()
+    }
+
+    /// The hits of one `_search` of this index, which ends at `expires`. A
+    /// missing index, a search that timed out or failed on any shard, or an
+    /// answer that does not say whether it did, is an error: a caller reads a
+    /// document left out as one the index does not hold.
+    async fn complete_hits(
+        &self,
+        operation: &'static str,
+        mut body: Value,
+        expires: Instant,
+    ) -> Result<Vec<Value>, SearchError> {
+        let timeout = expires.saturating_duration_since(Instant::now());
+        body["timeout"] = format!("{}ms", timeout.as_millis()).into();
+        let exchange = async {
+            let response = self
+                .client
+                .search(SearchParts::Index(&[&self.index]))
+                .request_timeout(timeout)
+                .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            checked(operation, response).await
+        };
+        let mut body = tokio::time::timeout_at(expires.into(), exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("document search timed out"))??;
+        let invalid = || SearchError::Engine("unexpected document search shape".into());
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"].as_bool().ok_or_else(invalid)? {
+            return Err(SearchError::Timeout("document search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().ok_or_else(invalid)? > 0 {
+            return Err(SearchError::Engine("document search shards failed".into()));
+        }
+        match body["hits"]["hits"].take() {
+            Value::Array(hits) => Ok(hits),
+            _ => Err(invalid()),
+        }
     }
 }
 
