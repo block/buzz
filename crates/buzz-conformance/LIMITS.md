@@ -75,6 +75,7 @@ guard at entry — that's enforced by code review, not by the harness.
 
 The read checker sees what the trace carries, and no more:
 
+- Requests rejected during authentication never enter a Git handler and emit no `read` step.
 - **The relay names its own row.** A read is matched to its receipt by the
   `seq` the relay reports. Storage confirms that the row committed and what
   it says, so a missing, uncommitted, shared or misattributed record fails.

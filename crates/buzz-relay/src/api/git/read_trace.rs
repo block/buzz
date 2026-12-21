@@ -25,10 +25,6 @@ use buzz_core::governance::RepoCoordinate;
 use super::transport::{GitAuth, GitRepoParams};
 use crate::state::AppState;
 
-/// The most request bytes read looking for a filter: every filter line Git
-/// sends comes before the request's first flush packet.
-const FILTER_SCAN_BYTES: usize = 64 * 1024;
-
 /// One request's trace at a read door; empty when the tracer is off.
 pub(super) struct ReadTrace(Option<Armed>);
 
@@ -100,7 +96,11 @@ impl ReadTrace {
         if self.0.is_none() {
             return Ok((body, None));
         }
-        let (body, filter) = peek_filter(body).await;
+        let (body, filter) = peek_filter(
+            body,
+            super::transport::UPLOAD_PACK_MAX_DECODED_BYTES as usize,
+        )
+        .await;
         Ok((body?, filter))
     }
 
@@ -140,43 +140,55 @@ impl Armed {
     }
 }
 
-/// Read the request's pkt-lines up to its first flush packet, at most
-/// [`FILTER_SCAN_BYTES`], and return the body replayed whole with the
-/// `filter <spec>` argument it carries, if any.
-async fn peek_filter(body: Body) -> (Result<Body, Response>, Option<String>) {
+/// Scan through the first flush, then replay the entire request. Plain
+/// bodies bypass the gzip decoder's size check, so bound the peek here too.
+async fn peek_filter(body: Body, limit: usize) -> (Result<Body, Response>, Option<String>) {
     use futures_util::StreamExt;
 
     let mut stream = body.into_data_stream();
     let mut seen = Vec::new();
     let scan = async {
-        while seen.len() < FILTER_SCAN_BYTES && !reaches_flush(&seen) {
-            match stream.next().await {
-                Some(Ok(chunk)) => seen.extend_from_slice(&chunk),
-                Some(Err(_)) => {
-                    return Err((StatusCode::BAD_REQUEST, "could not read git request"));
-                }
-                None => break,
+        let mut offset = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|_| (StatusCode::BAD_REQUEST, "could not read git request"))?;
+            let take = chunk.len().min(limit - seen.len());
+            seen.extend_from_slice(&chunk[..take]);
+            if reaches_flush(&seen, &mut offset) {
+                return Ok(chunk.slice(take..));
+            }
+            if seen.len() == limit {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "git negotiation exceeds trace limit",
+                ));
             }
         }
-        Ok(())
+        Ok(axum::body::Bytes::new())
     };
     // The same read bound as the ls-refs peek.
     let scanned = tokio::time::timeout(super::transport::INFO_REFS_TIMEOUT, scan)
         .await
         .unwrap_or(Err((StatusCode::REQUEST_TIMEOUT, "git request timed out")));
-    if let Err(refused) = scanned {
-        return (Err(refused.into_response()), None);
-    }
+    let tail = match scanned {
+        Ok(tail) => tail,
+        Err(refused) => return (Err(refused.into_response()), None),
+    };
     let filter = filter_arg(&seen);
-    let replay =
-        futures_util::stream::once(async move { Ok::<_, axum::Error>(seen.into()) }).chain(stream);
+    let replay = futures_util::stream::iter(
+        [seen.into(), tail]
+            .into_iter()
+            .filter(|chunk: &axum::body::Bytes| !chunk.is_empty())
+            .map(Ok::<_, axum::Error>),
+    )
+    .chain(stream);
     (Ok(Body::from_stream(replay)), filter)
 }
 
 /// The pkt-lines of `bytes`, up to the first flush packet or a frame that
 /// does not parse: `None` for a flush.
-fn pkt_lines(bytes: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
-    let mut rest = bytes;
+fn pkt_lines<'a>(bytes: &'a [u8], offset: &'a mut usize) -> impl Iterator<Item = Option<&'a [u8]>> {
+    let mut rest = &bytes[*offset..];
     std::iter::from_fn(move || {
         let len = usize::from_str_radix(std::str::from_utf8(rest.get(..4)?).ok()?, 16).ok()?;
         match len {
@@ -185,12 +197,14 @@ fn pkt_lines(bytes: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
                 Some(None)
             }
             1 | 2 => {
+                *offset += 4;
                 rest = &rest[4..];
                 Some(Some(&[][..]))
             }
             3 => None,
             _ => {
                 let line = rest.get(4..len)?;
+                *offset += len;
                 rest = &rest[len..];
                 Some(Some(line))
             }
@@ -198,12 +212,12 @@ fn pkt_lines(bytes: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     })
 }
 
-fn reaches_flush(bytes: &[u8]) -> bool {
-    pkt_lines(bytes).any(|line| line.is_none())
+fn reaches_flush(bytes: &[u8], offset: &mut usize) -> bool {
+    pkt_lines(bytes, offset).any(|line| line.is_none())
 }
 
 fn filter_arg(bytes: &[u8]) -> Option<String> {
-    pkt_lines(bytes).flatten().find_map(|line| {
+    pkt_lines(bytes, &mut 0).flatten().find_map(|line| {
         let spec = line.strip_prefix(b"filter ")?;
         let spec = spec.strip_suffix(b"\n").unwrap_or(spec);
         Some(String::from_utf8_lossy(spec).into_owned())
@@ -230,7 +244,7 @@ mod tests {
             pkt("filter blob:none\n"),
         );
         assert_eq!(filter_arg(v2.as_bytes()).as_deref(), Some("blob:none"));
-        assert!(reaches_flush(v2.as_bytes()));
+        assert!(reaches_flush(v2.as_bytes(), &mut 0));
 
         let v0 = format!(
             "{}{}0000{}",
@@ -242,7 +256,7 @@ mod tests {
 
         let ls_refs = format!("{}0001{}0000", pkt("command=ls-refs\n"), pkt("symrefs\n"));
         assert_eq!(filter_arg(ls_refs.as_bytes()), None);
-        assert!(!reaches_flush(pkt("command=fetch\n").as_bytes()));
+        assert!(!reaches_flush(pkt("command=fetch\n").as_bytes(), &mut 0));
     }
 
     #[tokio::test(start_paused = true)]
@@ -251,9 +265,48 @@ mod tests {
             Ok::<_, std::io::Error>(pkt("command=fetch\n").into_bytes())
         })
         .chain(futures_util::stream::pending());
-        let (body, filter) = peek_filter(Body::from_stream(stalled)).await;
+        let (body, filter) = peek_filter(Body::from_stream(stalled), 1024).await;
         assert_eq!(filter, None);
         assert_eq!(body.unwrap_err().status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn requires_a_flush_within_the_scan_limit() {
+        let request = format!("{}0000tail", pkt("filter blob:none\n"));
+        let limit = request.len() - 4;
+        let no_flush = pkt("filter blob:none\n");
+        let (body, _) = peek_filter(Body::from(no_flush.clone()), no_flush.len() - 1).await;
+        assert_eq!(body.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let (body, filter) = peek_filter(Body::from(request.clone()), limit).await;
+        assert_eq!(filter.as_deref(), Some("blob:none"));
+        assert_eq!(
+            axum::body::to_bytes(body.unwrap(), usize::MAX)
+                .await
+                .unwrap(),
+            request.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn traces_a_filter_after_more_than_64_kib_of_wants() {
+        let mut wants = format!("{}0001", pkt("command=fetch\n"));
+        for id in 1..=1400 {
+            wants.push_str(&pkt(&format!("want {id:040x}\n")));
+        }
+        assert!(wants.len() > 64 * 1024);
+        let tail = format!("{}0000", pkt("filter blob:none\n"));
+        let request = format!("{wants}{tail}");
+        let chunks = [wants, tail].map(Ok::<_, std::io::Error>);
+        let (body, filter) = peek_filter(
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            request.len(),
+        )
+        .await;
+        assert_eq!(filter.as_deref(), Some("blob:none"));
+        let replayed = axum::body::to_bytes(body.unwrap(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(replayed, request.as_bytes());
     }
 
     #[tokio::test]
@@ -270,7 +323,7 @@ mod tests {
             .map(|c| Ok(c.to_vec()))
             .collect();
         let body = Body::from_stream(futures_util::stream::iter(chunks));
-        let (body, filter) = peek_filter(body).await;
+        let (body, filter) = peek_filter(body, 1024).await;
         assert_eq!(filter.as_deref(), Some("blob:none"));
         let replayed = axum::body::to_bytes(body.unwrap(), usize::MAX)
             .await

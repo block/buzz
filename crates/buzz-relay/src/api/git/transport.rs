@@ -66,7 +66,7 @@ const INFO_REFS_MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 /// cannot bypass the compressed-body `RequestBodyLimitLayer`. Negotiation
 /// bodies are pkt-lines of wants/haves (~50 bytes per ref); even a repo
 /// with a million refs stays far under this.
-const UPLOAD_PACK_MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const UPLOAD_PACK_MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// NIP-98 auth extractor for git routes.
 ///
