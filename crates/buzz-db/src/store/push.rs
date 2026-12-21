@@ -106,6 +106,9 @@ pub enum EnqueueWakeOutcome {
     Duplicate(Uuid),
     /// No current active, unexpired lease matched the supplied generation.
     InactiveLease,
+    /// The wake's matcher job is no longer held by the caller's claim (it
+    /// expired and another worker took the job), so nothing was inserted.
+    ClaimLost,
 }
 
 /// Durable wake fields not copied from the effective lease.
@@ -655,7 +658,9 @@ pub async fn enqueue_wakes(
     enqueue_wakes_settling(pool, community, requests, None).await
 }
 
-/// The queue rows an ordinary pass settles in the transaction of its wakes.
+/// The claim a matcher stage holds on the jobs its wakes belong to, and the
+/// queue rows it settles in the transaction of those wakes. The group stage
+/// settles nothing here (both lists empty) but is fenced the same way.
 pub struct SettledJobs<'a> {
     /// Fence of the claimed batch.
     pub claim_id: Uuid,
@@ -669,8 +674,14 @@ pub struct SettledJobs<'a> {
 /// [`enqueue_wakes`], and in the same transaction the fate of the jobs that
 /// produced them. Wakes and the queue state commit together, so the ordinary
 /// pass of a job is recorded as done exactly when its wakes are queued, even
-/// when it matched nothing. A job whose claim was lost is left to its new
-/// claimant. A failed transaction changes nothing.
+/// when it matched nothing. A failed transaction changes nothing.
+///
+/// The claim is verified in the transaction, before anything is inserted:
+/// the rows of every job a wake or a settlement names are locked `FOR UPDATE`
+/// while `claim_id` still holds them. A worker that stalled past its claim
+/// lease, whose job another worker has reclaimed or settled, inserts no wake
+/// for it (`ClaimLost`) and settles nothing; its other jobs proceed. The
+/// lock is held to commit, so a reclaim waits for this transaction.
 pub async fn enqueue_wakes_settling(
     pool: &PgPool,
     community: CommunityId,
@@ -688,10 +699,44 @@ pub async fn enqueue_wakes_settling(
     )
     .await?;
 
+    // 0. Verify the claim: lock the queue rows of the jobs this call names
+    //    that `claim_id` still holds. A wake whose job is not held is never
+    //    inserted. (Without a claim, nothing is fenced.)
+    let held: Option<std::collections::HashSet<Vec<u8>>> = match settled {
+        Some(settled) => {
+            let mut named: Vec<&[u8]> = requests
+                .iter()
+                .map(|r| r.event_id.as_slice())
+                .chain(settled.to_group.iter().map(Vec::as_slice))
+                .chain(settled.finished.iter().map(Vec::as_slice))
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT event_id FROM push_match_queue \
+                 WHERE community_id=$1 AND claim_id=$2 AND state='matching' \
+                   AND event_id = ANY($3) \
+                 ORDER BY event_id FOR UPDATE",
+            )
+            .bind(community.as_uuid())
+            .bind(settled.claim_id)
+            .bind(&named)
+            .fetch_all(tx.conn())
+            .await?;
+            Some(rows.into_iter().collect())
+        }
+        None => None,
+    };
+    let owned = |request: &WakeRequest| {
+        held.as_ref()
+            .is_none_or(|held| held.contains(&request.event_id))
+    };
+
     // 1. Lock and read the current lease row for every distinct requested
     //    (author, installation), in deterministic order.
     let mut pairs: Vec<(&[u8], &str)> = requests
         .iter()
+        .filter(|r| owned(r))
         .map(|r| (r.author.as_slice(), r.installation_id.as_str()))
         .collect();
     pairs.sort_unstable();
@@ -734,6 +779,7 @@ pub async fn enqueue_wakes_settling(
         .map(|r| {
             leases
                 .get(&(r.author.clone(), r.installation_id.clone()))
+                .filter(|_| owned(r))
                 .filter(|(generation, _)| *generation == r.lease_generation)
                 .map(|(_, endpoint_hash)| endpoint_hash.clone())
         })
@@ -859,6 +905,9 @@ pub async fn enqueue_wakes_settling(
         .iter()
         .zip(&resolved)
         .map(|(request, endpoint_hash)| {
+            if !owned(request) {
+                return Ok(EnqueueWakeOutcome::ClaimLost);
+            }
             let Some(endpoint_hash) = endpoint_hash else {
                 return Ok(EnqueueWakeOutcome::InactiveLease);
             };
@@ -2398,7 +2447,9 @@ mod postgres_tests {
         for task in tasks {
             ids.push(match task.await.expect("join") {
                 EnqueueWakeOutcome::Enqueued(id) | EnqueueWakeOutcome::Duplicate(id) => id,
-                EnqueueWakeOutcome::InactiveLease => panic!("lease unexpectedly inactive"),
+                EnqueueWakeOutcome::InactiveLease | EnqueueWakeOutcome::ClaimLost => {
+                    panic!("lease unexpectedly inactive")
+                }
             });
         }
         assert!(ids.iter().all(|id| *id == ids[0]));
@@ -3344,7 +3395,8 @@ mod postgres_tests {
     /// different rows, a handed-off job whose claim expires is reclaimed by the
     /// group stage only, and a stale fence settles nothing.
     /// Mutations: claim both stages' rows in one claim, drop the fence from the
-    /// settling update, or settle outside the transaction of the wakes → RED.
+    /// settling update, settle outside the transaction of the wakes, or insert
+    /// wakes without verifying the claim → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn the_ordinary_pass_hands_a_job_to_the_group_stage_in_one_transaction() {
@@ -3390,11 +3442,34 @@ mod postgres_tests {
                 .expect("queue row")
             }
         };
-        // A stale fence settles nothing, even with no wakes.
-        enqueue_wakes_settling(
+        // A stale fence settles nothing, and inserts no wake: a worker that
+        // lost its claim (the lease expired and another worker took the job)
+        // must not queue a wake for it. A wake for a job that is
+        // neither settled nor held is refused the same way.
+        let wake = |event_id: &[u8]| WakeRequest {
+            author: vec![91; 32],
+            installation_id: "install".into(),
+            lease_generation: 1,
+            event_id: event_id.to_vec(),
+            class: "default".into(),
+            expires_at: i64::MAX / 2,
+        };
+        let outbox_rows = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM push_wake_outbox WHERE community_id = $1",
+                )
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("outbox rows")
+            }
+        };
+        let stale = enqueue_wakes_settling(
             &pool,
             community,
-            &[],
+            &[wake(&ids[0]), wake(&ids[2])],
             Some(&SettledJobs {
                 claim_id: Uuid::new_v4(),
                 to_group: &ids[..1],
@@ -3403,14 +3478,21 @@ mod postgres_tests {
         )
         .await
         .expect("stale settle");
+        assert_eq!(
+            stale,
+            vec![EnqueueWakeOutcome::ClaimLost, EnqueueWakeOutcome::ClaimLost]
+        );
+        assert_eq!(outbox_rows().await, 0, "a stale claim queues no wake");
         assert_eq!(state(ids[0].clone()).await, Some(("matching".into(), None)));
         assert!(state(ids[1].clone()).await.is_some());
         // The real fence: the first job is handed off, the second is done,
-        // and the third goes back as ordinary work.
-        enqueue_wakes_settling(
+        // and the third goes back as ordinary work. The wake of a job this
+        // claim holds is queued with it; one for a job it does not hold
+        // (here an event that was never claimed) is not.
+        let outcomes = enqueue_wakes_settling(
             &pool,
             community,
-            &[],
+            &[wake(&ids[0]), wake(&[7; 32])],
             Some(&SettledJobs {
                 claim_id: batch.claim_id,
                 to_group: &ids[..1],
@@ -3419,6 +3501,9 @@ mod postgres_tests {
         )
         .await
         .expect("settle");
+        assert!(matches!(outcomes[0], EnqueueWakeOutcome::Enqueued(_)));
+        assert_eq!(outcomes[1], EnqueueWakeOutcome::ClaimLost);
+        assert_eq!(outbox_rows().await, 1);
         assert_eq!(
             state(ids[0].clone()).await,
             Some(("pending".into(), Some(true)))

@@ -55,17 +55,31 @@ pub struct Subscription {
     /// records its lease, not the subscription that matched. Accepted on the
     /// wire only; the relay stores it as the lease's `groups_generation`,
     /// never in the stored subscriptions. Without it, matching reads only
-    /// literal `p` tags. Whether the key was sent is kept (`Some(false)` is
-    /// not `None`), so a relay with the switch off can refuse the key as an
-    /// unknown field whatever its value, as a relay without groups does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<bool>,
+    /// literal `p` tags. Whether the key was sent is kept, null included
+    /// (`Some(None)` is not `None`), so a relay with the switch off can
+    /// refuse the key as an unknown field whatever its value, as a relay
+    /// without groups does, and one with it on can refuse a null.
+    #[serde(
+        default,
+        deserialize_with = "key_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub groups: Option<Option<bool>>,
+}
+
+/// Deserialize a key that is present, null or not, as `Some(..)`; an absent
+/// key stays `None` through `#[serde(default)]`.
+fn key_present<'de, D>(deserializer: D) -> Result<Option<Option<bool>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<bool>::deserialize(deserializer).map(Some)
 }
 
 impl Subscription {
     /// Whether the subscription opts into group mentions.
     pub(crate) fn opts_into_groups(&self) -> bool {
-        self.groups == Some(true)
+        self.groups == Some(Some(true))
     }
 }
 
@@ -299,6 +313,9 @@ fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result
              `filter`, `class`, `ignore`, `suppress`"
                 .into(),
         );
+    }
+    if sub.groups == Some(None) {
+        return Err("groups must be true or false".into());
     }
     if sub.opts_into_groups()
         && !sub
@@ -734,7 +751,7 @@ mod tests {
         assert!(!stored.to_string().contains("groups"), "{stored}");
         serde_json::from_value::<Vec<OlderSubscription>>(stored).expect("an older relay reads it");
         let (_, groups) = stored_subscriptions(&[Subscription {
-            groups: Some(false),
+            groups: Some(Some(false)),
             ..received[0].clone()
         }])
         .unwrap();
@@ -747,13 +764,13 @@ mod tests {
     /// Mutations: drop any of the three checks → RED.
     #[test]
     fn groups_needs_the_advertisement_a_bounded_limit_and_the_whole_lease() {
-        let sub = |groups: Option<bool>, max: Option<u64>| -> Value {
+        let sub = |groups: Option<Value>, max: Option<u64>| -> Value {
             let mut sub = serde_json::json!({
                 "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
                 "class": "default",
             });
             if let Some(groups) = groups {
-                sub["groups"] = Value::Bool(groups);
+                sub["groups"] = groups;
             }
             if let Some(max) = max {
                 sub["suppress"] = serde_json::json!({"p_tags_max": max});
@@ -775,20 +792,44 @@ mod tests {
         on.groups = true;
         let mut off = limits();
         off.groups = false;
-        assert!(validate_plaintext(&lease(vec![sub(Some(true), Some(20))]), &on).is_ok());
+        assert!(
+            validate_plaintext(&lease(vec![sub(Some(Value::Bool(true)), Some(20))]), &on).is_ok()
+        );
         assert!(validate_plaintext(&lease(vec![sub(None, None)]), &off).is_ok());
         assert_eq!(
-            validate_plaintext(&lease(vec![sub(Some(true), Some(20))]), &off).unwrap_err(),
+            validate_plaintext(&lease(vec![sub(Some(Value::Bool(true)), Some(20))]), &off)
+                .unwrap_err(),
             REFUSED_AS_UNKNOWN
         );
         for max in [None, Some(21)] {
-            assert!(validate_plaintext(&lease(vec![sub(Some(true), max)]), &on)
-                .unwrap_err()
-                .contains("p_tags_max of at most 20"));
+            assert!(
+                validate_plaintext(&lease(vec![sub(Some(Value::Bool(true)), max)]), &on)
+                    .unwrap_err()
+                    .contains("p_tags_max of at most 20")
+            );
         }
+        // With the switch on, a present key must be a boolean: null is refused.
         assert_eq!(
-            validate_plaintext(&lease(vec![sub(Some(true), Some(5)), sub(None, None)]), &on)
-                .unwrap_err(),
+            validate_plaintext(&lease(vec![sub(Some(Value::Null), Some(20))]), &on).unwrap_err(),
+            "groups must be true or false"
+        );
+        // A non-boolean never parses.
+        assert!(parse_plaintext(
+            &serde_json::json!({
+                "v": 1, "origin": "o", "generation": 1, "active": true,
+                "transport": "apns", "endpoint": "token",
+                "subscriptions": [sub(Some(Value::String("yes".into())), Some(20))],
+            })
+            .to_string(),
+            4096,
+        )
+        .is_err());
+        assert_eq!(
+            validate_plaintext(
+                &lease(vec![sub(Some(Value::Bool(true)), Some(5)), sub(None, None)]),
+                &on
+            )
+            .unwrap_err(),
             "groups must be set on every subscription of a lease or none"
         );
     }
@@ -796,11 +837,12 @@ mod tests {
     /// What a relay without groups says of the key (unknown keys refused).
     const REFUSED_AS_UNKNOWN: &str = "invalid lease schema: unknown field `groups`, expected one of `filter`, `class`, `ignore`, `suppress`";
 
-    /// With the switch off, `groups` is refused as an unknown field, true or
-    /// false, with the error a relay that predates groups gives. With it on,
-    /// an explicit `false` is the same as leaving the key out.
-    /// Mutations: treat an explicit `false` as absent, or refuse only `true`
-    /// → RED.
+    /// With the switch off, `groups` is refused as an unknown field whenever
+    /// the key is present (true, false or null), with the error a relay that
+    /// predates groups gives. With it on, an explicit `false` is the same as
+    /// leaving the key out, and null is refused.
+    /// Mutations: treat an explicit `false` or null as absent, or refuse only
+    /// `true` → RED.
     #[test]
     fn with_the_switch_off_groups_is_refused_as_an_unknown_field_whatever_its_value() {
         #[derive(Debug, serde::Deserialize)]
@@ -825,13 +867,13 @@ mod tests {
             endpoint: Option<String>,
             subscriptions: Option<Vec<OlderSubscription>>,
         }
-        let body = |groups: Option<bool>| -> String {
+        let body = |groups: Option<Value>| -> String {
             let mut sub = serde_json::json!({
                 "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
                 "class": "default", "suppress": {"p_tags_max": 20},
             });
             if let Some(groups) = groups {
-                sub["groups"] = Value::Bool(groups);
+                sub["groups"] = groups;
             }
             serde_json::json!({
                 "v": 1, "origin": "o", "generation": 1, "active": true,
@@ -843,8 +885,12 @@ mod tests {
         off.groups = false;
         let mut on = limits();
         on.groups = true;
-        for groups in [Some(false), Some(true)] {
-            let sent = body(groups);
+        for groups in [
+            Some(Value::Bool(false)),
+            Some(Value::Bool(true)),
+            Some(Value::Null),
+        ] {
+            let sent = body(groups.clone());
             let older =
                 serde_json::from_value::<OlderLease>(serde_json::from_str::<Value>(&sent).unwrap())
                     .unwrap_err();
@@ -858,8 +904,13 @@ mod tests {
         }
         let omitted = parse_plaintext(&body(None), 4096).unwrap();
         assert!(validate_plaintext(&omitted, &off).is_ok());
-        let explicit_false = parse_plaintext(&body(Some(false)), 4096).unwrap();
+        let explicit_false = parse_plaintext(&body(Some(Value::Bool(false))), 4096).unwrap();
         assert!(validate_plaintext(&explicit_false, &on).is_ok());
+        let null = parse_plaintext(&body(Some(Value::Null)), 4096).unwrap();
+        assert_eq!(
+            validate_plaintext(&null, &on).unwrap_err(),
+            "groups must be true or false"
+        );
     }
 
     #[test]

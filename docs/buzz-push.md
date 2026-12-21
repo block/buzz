@@ -69,9 +69,10 @@ subscriptions. The opt-in is the whole lease's: every subscription of a lease
 sets it or none does, since a queued wake records its lease, not the
 subscription that matched. Each `groups` subscription must also set
 `suppress.p_tags_max` to at most 20. A relay that does not advertise
-`buzz-push-groups` refuses the `groups` key, true or false, as an unknown
-field, exactly as a relay without groups does; clients send it only where
-advertised.
+`buzz-push-groups` refuses the `groups` key whenever it is present (true,
+false or null), as an unknown field, exactly as a relay without groups does;
+clients send it only where advertised. Where it is advertised, a present key
+must be a boolean: null is refused.
 
 The relay does not store the opt-in in the lease's subscriptions: it records
 the lease generation that opted in (`push_leases.groups_generation`) and
@@ -111,12 +112,23 @@ nothing. The ordinary stage never claims such a job again, so a reclaim after a
 shutdown or a lost claim cannot match the ordinary leases a second time: either
 the transaction did not commit and nothing was recorded, or the pass is
 recorded. A mute lifted since then cannot wake a phone for the earlier message.
+The transaction also verifies the claim before it inserts anything: it locks
+the queue rows of the jobs it names while its claim still holds them, and a
+wake for a job it no longer holds is not inserted. A worker that stalled past
+its 30 s claim, whose job another worker reclaimed or settled, therefore queues
+no wake and settles nothing, and its other jobs proceed.
+
+The final attempt cannot hand a job off: the group stage claims only rows below
+the attempt limit, so a released job would be reaped unmatched. On a job's last
+ordinary attempt the pass matches every lease on literal `p` tags, the opted-in
+ones included, and finishes the job.
 
 The group stage is a second loop on each relay with one batch in flight. It
 claims only released jobs, reads the members of the groups they tag once for
 the batch, and matches the waiting leases. The ordinary stage never awaits that
 read, so a slow read for one community cannot delay another's claims or wakes.
-Released work waits in the queue and is never dropped.
+Released work waits in the queue and is never dropped. Its wakes are inserted
+under the same claim verification as the ordinary stage's.
 
 The read takes at most 22 members of each mentioned group, with the group's
 eligibility (mentionable, unarchived, undeleted) in the same statement. Only
@@ -195,3 +207,9 @@ while they stay in the channel, whatever groups they are in.
 - While a read keeps failing, an opted-in lease that a message `p`-tags
   directly is woken on the literal match even when the tagged group would have
   suppressed it for exceeding `p_tags_max`.
+- Each group-stage retry after a deferral runs the literal match again for the
+  waiting leases, and a deferral leaves nothing recording that it already ran.
+  A waiting lease whose subscriptions changed in between (a mute lifted, say)
+  can be woken on literal `p` for the earlier message on a retry. The same class
+  exists on main, where a retry rematches the whole job. Closing it would need a
+  new queue column.

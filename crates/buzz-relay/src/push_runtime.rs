@@ -443,8 +443,10 @@ fn record_match_queue_seconds(job: &buzz_db::push::BatchedMatch) {
 /// could be woken by it) is released for the group stage with its ordinary
 /// pass recorded as done, even if it matched nothing. A job reclaimed after
 /// this matcher is cancelled therefore never matches the ordinary leases a
-/// second time: either nothing committed, or the pass is recorded. This stage
-/// never reads group members.
+/// second time: either nothing committed, or the pass is recorded. A job's
+/// final attempt is not handed off (the group stage cannot claim it): every
+/// lease matches on literal `p` tags and the job is finished. This stage never
+/// reads group members.
 async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
     let community = batch.community;
     let Some(context) = load_context_or_release(state, &batch).await else {
@@ -457,7 +459,15 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     let mut wakes: Vec<buzz_db::push::WakeRequest> = Vec::new();
     for job in &batch.jobs {
         record_match_queue_seconds(job);
-        match match_job(job, &context, Pass::Ordinary) {
+        // The final attempt cannot hand off: the group stage claims only
+        // rows below the attempt limit, so a released job would be reaped
+        // unmatched. Every lease matches on literal `p` tags here instead.
+        let pass = if last_attempt(job) {
+            Pass::Literal
+        } else {
+            Pass::Ordinary
+        };
+        match match_job(job, &context, pass) {
             Ok(owed) => {
                 passed.push((job, !owed.is_empty()));
                 wakes.extend(owed);
@@ -490,7 +500,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         to_group: &to_group,
         finished: &finished_ids,
     };
-    if enqueue_wakes(state, community, &wakes, Some(&settled)).await {
+    if enqueue_wakes(state, community, &wakes, &settled).await {
         for (job, matched) in passed {
             let result = if to_group.contains(&job_id(job)) {
                 "handed_to_group"
@@ -579,7 +589,15 @@ async fn process_group_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
                 }
             }
         }
-        let enqueued = enqueue_wakes(state, community, &wakes, None).await;
+        // Fenced like the ordinary stage: a wake is inserted only while this
+        // batch's claim still holds its job. Nothing is settled here; the
+        // completions below are fenced by the same claim.
+        let fence = buzz_db::push::SettledJobs {
+            claim_id: batch.claim_id,
+            to_group: &[],
+            finished: &[],
+        };
+        let enqueued = enqueue_wakes(state, community, &wakes, &fence).await;
         for (job, owed) in owing {
             if (deferred || (owed && !enqueued)) && !last_attempt(job) {
                 if deferred {
@@ -598,32 +616,23 @@ async fn process_group_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     retry_jobs(state, &batch, &retry).await;
 }
 
-/// Enqueue `wakes` in one transaction and, in the same one, settle the jobs
-/// they belong to (`settled`). InactiveLease and Duplicate outcomes are
-/// per-request non-errors; `false` means the transaction failed.
+/// Enqueue `wakes` in one transaction and, in the same one, verify the claim
+/// on the jobs they belong to and settle the ones in `settled`. InactiveLease,
+/// ClaimLost and Duplicate outcomes are per-request non-errors; `false` means
+/// the transaction failed.
 async fn enqueue_wakes(
     state: &AppState,
     community: buzz_core::CommunityId,
     wakes: &[buzz_db::push::WakeRequest],
-    settled: Option<&buzz_db::push::SettledJobs<'_>>,
+    settled: &buzz_db::push::SettledJobs<'_>,
 ) -> bool {
-    if wakes.is_empty() && settled.is_none_or(|s| s.to_group.is_empty() && s.finished.is_empty()) {
+    if wakes.is_empty() && settled.to_group.is_empty() && settled.finished.is_empty() {
         return true;
     }
-    let result = match settled {
-        Some(settled) => {
-            state
-                .db
-                .enqueue_push_wakes_settling(Scope::Community(community), wakes, settled)
-                .await
-        }
-        None => {
-            state
-                .db
-                .enqueue_push_wakes(Scope::Community(community), wakes)
-                .await
-        }
-    };
+    let result = state
+        .db
+        .enqueue_push_wakes_settling(Scope::Community(community), wakes, settled)
+        .await;
     match result {
         Ok(outcomes) => {
             for outcome in outcomes {
@@ -631,6 +640,7 @@ async fn enqueue_wakes(
                     buzz_db::push::EnqueueWakeOutcome::Enqueued(_) => "enqueued",
                     buzz_db::push::EnqueueWakeOutcome::Duplicate(_) => "duplicate",
                     buzz_db::push::EnqueueWakeOutcome::InactiveLease => "inactive_lease",
+                    buzz_db::push::EnqueueWakeOutcome::ClaimLost => "claim_lost",
                 };
                 metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
             }
@@ -654,6 +664,9 @@ enum Pass<'a> {
     /// job tags, each member counts as `p`-tagged; with `None` (the read
     /// failed, or the switch is off on this pod), only literal `p` tags count.
     Group(Option<&'a GroupMembers>),
+    /// Every lease, on literal `p` tags: the ordinary pass of a job's final
+    /// attempt, which cannot hand anything to the group stage.
+    Literal,
 }
 
 /// Whether the job's channel is listed, where a mention reaches a non-member.
@@ -705,10 +718,11 @@ fn waits_for_group_pass(job: &buzz_db::push::BatchedMatch, context: &MatchContex
 }
 
 /// Whether the ordinary stage hands `job` to the group stage: the switch is
-/// on and some lease waits on a group. Off, nothing is deferred, as before
-/// groups existed.
+/// on, some lease waits on a group, and this is not the job's final attempt
+/// (the group stage cannot claim it after that). Off, nothing is deferred, as
+/// before groups existed.
 fn needs_group_pass(job: &buzz_db::push::BatchedMatch, context: &MatchContext) -> bool {
-    context.groups_enabled && waits_for_group_pass(job, context)
+    context.groups_enabled && !last_attempt(job) && waits_for_group_pass(job, context)
 }
 
 /// Pure match evaluation of one pass: no DB access. Returns the wake requests
@@ -749,6 +763,7 @@ fn match_job(
         let skip = match pass {
             Pass::Ordinary => context.groups_enabled && waits,
             Pass::Group(_) => !waits,
+            Pass::Literal => false,
         };
         if skip {
             continue;
@@ -4187,8 +4202,12 @@ mod postgres_tests {
         gate
     }
 
-    fn release_group_reads() {
-        GROUP_READ_GATES.lock().unwrap().take();
+    /// Remove `community`'s gate only: tests run in parallel, and another
+    /// test's worker may still be about to enter its own held read.
+    fn release_group_reads(community: buzz_core::CommunityId) {
+        if let Some(gates) = GROUP_READ_GATES.lock().unwrap().as_mut() {
+            gates.remove(&community);
+        }
     }
 
     /// Real matcher loops. While community A's group read is held, a message
@@ -4232,7 +4251,7 @@ mod postgres_tests {
             "A's ordinary wake is queued"
         );
 
-        release_group_reads();
+        release_group_reads(a.community);
         gate.notify_one();
         eventually("A's job finishes in the group stage", || async {
             a.row(&held).await.is_none()
@@ -4274,7 +4293,7 @@ mod postgres_tests {
         // until it expires.
         matcher.abort();
         let _ = matcher.await;
-        release_group_reads();
+        release_group_reads(world.community);
         let late = nostr::Keys::generate();
         world.lease(&late, true, false).await;
         sqlx::query("UPDATE push_match_queue SET lease_until = now() - interval '1 second'")
@@ -4337,7 +4356,7 @@ mod postgres_tests {
             .expect("group job");
         assert_eq!(batch.jobs[0].attempt, 2);
         super::process_group_batch(&state, batch).await;
-        release_group_reads();
+        release_group_reads(world.community);
         assert_eq!(
             world.woken(&event).await,
             who(&[&world.legacy, &world.direct]),
@@ -4391,12 +4410,97 @@ mod postgres_tests {
             .expect("group job");
         assert_eq!(batch.jobs[0].attempt, buzz_db::push::MAX_MATCH_ATTEMPTS);
         super::process_group_batch(&state, batch).await;
-        release_group_reads();
+        release_group_reads(world.community);
         assert_eq!(
             world.woken(&event).await,
             who(&[&world.legacy, &world.direct])
         );
         assert_eq!(world.row(&event).await, None, "the job is done");
+    }
+
+    /// The ordinary claim of a job's final attempt cannot hand it off: the
+    /// group stage claims only rows below the attempt limit, so a released job
+    /// would be reaped unmatched. The pass matches every lease on literal `p`
+    /// instead, the opted-in one that a `p`+`g` message mentions included,
+    /// and the job is done. The attempts are seeded before the ordinary
+    /// claim, as seven failed attempts leave them.
+    /// Mutation: hand the job off (or skip the deferred leases) on the final
+    /// ordinary attempt → RED (no wake, the job is left for the reaper).
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn the_final_ordinary_attempt_wakes_a_direct_mention_instead_of_handing_off() {
+        use buzz_db::push::MatchStage;
+        let scratch = crate::test_support::ScratchDatabase::migrated("push_stages").await;
+        let state = scratch_state(&scratch, true).await;
+        let world = GroupWorld::new(&state).await;
+        let direct_tag = Tag::parse(["p", &world.direct.public_key().to_hex()]).unwrap();
+        let event = world.send(vec![direct_tag]).await;
+        world
+            .attempts(&event, buzz_db::push::MAX_MATCH_ATTEMPTS - 1)
+            .await;
+        let batch = world
+            .claim(&state, MatchStage::Ordinary)
+            .await
+            .expect("job");
+        assert_eq!(batch.jobs[0].attempt, buzz_db::push::MAX_MATCH_ATTEMPTS);
+        super::process_match_batch(&state, batch).await;
+        assert_eq!(
+            world.woken(&event).await,
+            who(&[&world.legacy, &world.direct]),
+            "the opted-in direct mention is woken on literal `p`"
+        );
+        assert_eq!(world.row(&event).await, None, "the job is done");
+    }
+
+    /// A worker whose claim lapsed (another worker reclaimed the job) can
+    /// still finish its group pass, but queues no wake for it: the group
+    /// stage verifies its claim in the transaction that inserts wakes.
+    /// Mutation: enqueue the group stage's wakes without the claim → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_group_worker_that_lost_its_claim_queues_no_wake() {
+        use buzz_db::push::MatchStage;
+        let scratch = crate::test_support::ScratchDatabase::migrated("push_stages").await;
+        let state = scratch_state(&scratch, true).await;
+        let world = GroupWorld::new(&state).await;
+        let direct_tag = Tag::parse(["p", &world.direct.public_key().to_hex()]).unwrap();
+        let event = world.send(vec![direct_tag]).await;
+        let batch = world
+            .claim(&state, MatchStage::Ordinary)
+            .await
+            .expect("job");
+        super::process_match_batch(&state, batch).await;
+        assert_eq!(world.woken(&event).await, who(&[&world.legacy]));
+
+        let stalled = world.claim(&state, MatchStage::Group).await.expect("first");
+        sqlx::query("UPDATE push_match_queue SET lease_until = now() - interval '1 second'")
+            .execute(state.db.pool())
+            .await
+            .expect("expire the claim");
+        let current = world
+            .claim(&state, MatchStage::Group)
+            .await
+            .expect("second");
+        assert_ne!(stalled.claim_id, current.claim_id);
+
+        // The stalled worker resumes: its read succeeds, its wakes are refused.
+        super::process_group_batch(&state, stalled).await;
+        assert_eq!(
+            world.woken(&event).await,
+            who(&[&world.legacy]),
+            "a worker that lost its claim queues nothing"
+        );
+        assert_eq!(
+            world.row(&event).await.map(|row| row.0),
+            Some("matching".to_string()),
+            "and settles nothing of the current claim"
+        );
+        super::process_group_batch(&state, current).await;
+        assert_eq!(
+            world.woken(&event).await,
+            who(&[&world.legacy, &world.direct, &world.grouper])
+        );
+        assert_eq!(world.row(&event).await, None);
     }
 
     /// The switch is off on the pod that claims a handed-off job. The
@@ -4452,6 +4556,6 @@ mod postgres_tests {
             who(&[&world.legacy, &late, &world.direct])
         );
         assert_eq!(world.row(&second).await, None, "nothing is handed off");
-        release_group_reads();
+        release_group_reads(world.community);
     }
 }
