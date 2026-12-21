@@ -269,7 +269,7 @@ impl UserDeletionStore {
                     // scope-lint: manual: SET LOCAL session settings read no table
                     sqlx::query(setting).execute(&mut *raw).await?;
                 }
-                lock(&mut raw, &plan.scope).await?;
+                lock(&mut raw, &plan.scope, !absent_bytes.is_empty()).await?;
                 if let Some((lease, id)) = stage {
                     super::validate_cleanup_stage(
                         &mut raw,
@@ -339,7 +339,7 @@ impl UserDeletionStore {
             // Original proven keys are inspection-only: removed identities must not shrink
             // final verification or become imported authority for a later invocation.
             let mut tx = conn.begin().await?;
-            lock(&mut tx, &plan.scope).await?;
+            lock(&mut tx, &plan.scope, false).await?;
             ownership::recheck(&mut tx, &plan.scope, &remaining_targets).await?;
             let remaining = plan::inspect(&mut tx, plan.scope.clone(), options.max_items).await?;
             if !remaining.ops.is_empty() || !remaining.blockers.is_empty() {
@@ -489,16 +489,24 @@ fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'
     Ok((key != scope.human).then_some(key))
 }
 
-async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
+/// Take the community deletion lock. Shared, like every serving writer, it
+/// keeps whole-community deletion and content batches out but never waits on
+/// or blocks normal writes; each delete matches its previewed fingerprint, so
+/// a row a writer changes meanwhile rolls the batch back for a rerun.
+/// `exclusive` is for a batch that deletes definitions because their agent
+/// has no user row: a fingerprint cannot see a user row being created, so
+/// such a batch keeps writers out until its absence check commits.
+async fn lock(conn: &mut PgConnection, scope: &Scope, exclusive: bool) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(crate::deletion::SCHEMA_DESTRUCTION_LOCK_KEY)
         .execute(&mut *conn)
         .await?;
-    // Shared, like every serving writer: it keeps whole-community deletion
-    // and content batches out, but never waits on or blocks normal writes.
-    // Each delete matches its previewed fingerprint, so a row a writer
-    // changes meanwhile rolls the batch back for a rerun.
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))")
+    let sql = if exclusive {
+        "SELECT pg_advisory_xact_lock(hashtextextended($1,0))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))"
+    };
+    sqlx::query(sql)
         .bind(crate::deletion::community_deletion_lock_key(
             buzz_core::CommunityId::from_uuid(scope.community),
         ))

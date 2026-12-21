@@ -888,7 +888,7 @@ async fn changed_source_rolls_back_batch_and_changed_owner_is_refused() {
         .await
         .unwrap();
     let mut raw = f.pool.begin().await.unwrap();
-    lock(&mut raw, &plan.scope).await.unwrap();
+    lock(&mut raw, &plan.scope, false).await.unwrap();
     let mut tx = crate::CommunityTx::admit(
         raw,
         &crate::deletion::DeletionStore::new(f.pool.clone()),
@@ -1991,4 +1991,57 @@ async fn cleanup_finishes_while_a_writer_holds_the_community_lock() {
     .await
     .unwrap();
     assert!(!left, "the human's identity row is removed");
+}
+
+/// A batch that deletes a definition because its agent has no user row keeps
+/// writers out until it commits, so a user row a writer is creating for that
+/// agent is seen and the definition kept. A fingerprint cannot catch this:
+/// creating the row leaves the definition unchanged. RED-on-revert: take the
+/// lock shared for such a batch, and the definition is deleted while the
+/// row's insert is still uncommitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn agent_row_being_created_keeps_the_definition() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), late.public_key().to_hex()]],
+            "late agent",
+        )
+        .await;
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        buzz_core::CommunityId::from_uuid(f.community),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+        .bind(f.other.public_key().to_bytes().as_slice()).execute(writer.conn()).await.unwrap();
+    let options = f.options(1);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("now has a user row"), "{error}");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(f.community)
+            .bind(definition.id.to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(kept);
 }
