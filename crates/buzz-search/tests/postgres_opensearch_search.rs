@@ -258,7 +258,11 @@ async fn the_indexer_lease_hands_over() {
 
 /// A relay that loses the indexer lease stops exporting the queue gauges it
 /// sampled while it held it, so a `max` across relays never reads a stale
-/// lag from a former lease holder.
+/// lag from a former lease holder, even from a sample whose read was still
+/// running when the lease was lost.
+/// Mutation: drop the lease term check after the read in
+/// `QueueGauges::sample` → RED (the late sample republishes the queue);
+/// drop `stand_down` from the indexer → RED (the gauges never reset).
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
@@ -270,15 +274,64 @@ async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
     let _recorder = metrics::set_default_local_recorder(&recorder);
     let db = sync_db().await;
     let (index, _) = sync_index().await;
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), index.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
+    // Paused, so the queued rows stay queued.
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(Arc::new(|| {
+            Some(IndexerFlags {
+                indexing: false,
+                backfill: false,
+                workers: 1,
+            })
+        }));
+    let gauges = indexer.queue_gauges();
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !leading.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the indexer takes the lease");
+
+    let community = Uuid::new_v4();
+    for n in 0..7u8 {
+        sqlx::query(
+            "INSERT INTO search_outbox (community_id, event_id, event_created_at, created_at) \
+             VALUES ($1, $2, now(), now() - interval '60 seconds')",
+        )
+        .bind(community)
+        .bind([n; 32].as_slice())
+        .execute(db.pool())
+        .await
+        .expect("queue a change");
+    }
+    gauges
+        .sample(&db.search_outbox_store())
+        .await
+        .expect("sample")
+        .expect("the lease holder publishes");
+    assert!(series(&scrape, OUTBOX_DEPTH_GAUGE) >= 7);
+    assert!(series(&scrape, INDEX_LAG_GAUGE) >= 60);
+
+    // A second sample starts while this relay leads, then waits for a
+    // connection, so its read is still running when the lease is lost.
+    let busy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_database_url())
+        .await
+        .expect("one-connection pool");
+    let held = busy.acquire().await.expect("hold the only connection");
+    let busy_outbox = Db::from_pool(busy.clone()).search_outbox_store();
+    let late = gauges.sample(&busy_outbox);
+    tokio::pin!(late);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut late)
+            .await
+            .is_err(),
+        "the sample waits for the held connection"
     );
-    wait_for_gauge(&scrape, INDEXER_ENABLED_GAUGE, 1).await;
-    // As the relay's sampler records while this relay holds the lease.
-    metrics::gauge!(OUTBOX_DEPTH_GAUGE).set(7.0);
-    metrics::gauge!(INDEX_LAG_GAUGE).set(42.0);
 
     // End the lease's session: a session advisory lock on one bigint key,
     // which pg_locks shows as its high and low halves.
@@ -296,11 +349,27 @@ async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
     .await
     .expect("end the lease session");
     assert_eq!(ended, 1);
-
     wait_for_gauge(&scrape, OUTBOX_DEPTH_GAUGE, 0).await;
     wait_for_gauge(&scrape, INDEX_LAG_GAUGE, 0).await;
-    indexer.abort();
-    let _ = indexer.await;
+
+    // The late sample finishes after the reset and publishes nothing.
+    drop(held);
+    let published = late.await.expect("late sample");
+    assert!(
+        published.is_none(),
+        "a sample read across a lost lease is dropped"
+    );
+    assert_eq!(series(&scrape, OUTBOX_DEPTH_GAUGE), 0);
+    assert_eq!(series(&scrape, INDEX_LAG_GAUGE), 0);
+
+    task.abort();
+    let _ = task.await;
+    busy.close().await;
+    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
+        .bind(community)
+        .execute(db.pool())
+        .await
+        .expect("clear the queued rows");
     index.delete().await.expect("delete index");
 }
 

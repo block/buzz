@@ -76,20 +76,43 @@ fn extract_error_type(body: &Value) -> Option<&'static str> {
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
 
-/// The longest action a refusal may name, and the most actions it may list:
-/// OpenSearch action names such as `indices:data/write/bulk[s]` are far
-/// shorter, and a refusal lists one or two.
-const MAX_DENIED_ACTION_LEN: usize = 96;
-const MAX_DENIED_ACTIONS: usize = 4;
+/// The permissions the relay's own calls need, as fine-grained access
+/// control and IAM policies name them. A refusal's action is logged only as
+/// one of these fixed strings, never as the upstream text.
+const KNOWN_DENIED_ACTIONS: &[&str] = &[
+    "indices:admin/aliases",
+    "indices:admin/aliases/get",
+    "indices:admin/create",
+    "indices:admin/delete",
+    "indices:admin/get",
+    "indices:admin/refresh",
+    "indices:admin/refresh[s]",
+    "indices:data/read/search",
+    "indices:data/write/bulk",
+    "indices:data/write/bulk[s]",
+    "indices:data/write/delete",
+    "indices:data/write/index",
+    "indices:data/write/update",
+    "indices:monitor/settings/get",
+    "indices:monitor/stats",
+    "cluster:monitor/health",
+    "cluster:monitor/state",
+    "es:ESHttpDelete",
+    "es:ESHttpGet",
+    "es:ESHttpHead",
+    "es:ESHttpPatch",
+    "es:ESHttpPost",
+    "es:ESHttpPut",
+];
 
-/// The action an OpenSearch refusal names, such as
-/// `indices:admin/aliases/get` from fine-grained access control or
-/// `es:ESHttpGet` from an IAM policy, so a log names the permission to
-/// grant. Only a whole action name made of the characters action names use
-/// passes; the rest of the reason, such as the user it names, never does.
+/// The action a 403 names, such as `indices:admin/aliases/get` from
+/// fine-grained access control or `es:ESHttpGet` from an IAM policy, so a
+/// log names the permission to grant. Every action it lists must be one of
+/// [`KNOWN_DENIED_ACTIONS`], or none is given; the rest of the reason, such
+/// as the user it names, never is.
 fn extract_denied_action(body: &Value) -> Option<String> {
     let error = &body["error"];
-    let action = match error["type"].as_str().map(classify_opensearch_error_type) {
+    let listed = match error["type"].as_str().map(classify_opensearch_error_type) {
         Some("security_exception" | "authorization_exception") => error["reason"]
             .as_str()
             .and_then(|reason| reason.strip_prefix("no permissions for ["))
@@ -101,26 +124,21 @@ fn extract_denied_action(body: &Value) -> Option<String> {
             .and_then(|message| message.split_once("not authorized to perform: "))
             .and_then(|(_, rest)| rest.split_whitespace().next()),
     }?;
-    let valid = |action: &str| {
-        !action.is_empty()
-            && action.len() <= MAX_DENIED_ACTION_LEN
-            && action
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_:/*[]-.".contains(&b))
-    };
-    let actions: Vec<&str> = action.split(", ").collect();
-    (actions.len() <= MAX_DENIED_ACTIONS && actions.iter().all(|a| valid(a)))
-        .then(|| actions.join(","))
+    let known = |action: &str| KNOWN_DENIED_ACTIONS.iter().copied().find(|k| *k == action);
+    let actions = listed.split(", ").map(known).collect::<Option<Vec<_>>>()?;
+    Some(actions.join(","))
 }
 
-/// The safe parts of a non-2xx response body: its OpenSearch error type and
-/// the action a refusal names. A stalled or oversized error body gives
+/// The safe parts of a non-2xx response body: its OpenSearch error type and,
+/// for a 403, the action it refused. A stalled or oversized error body gives
 /// neither, without blocking the caller.
 async fn read_error_detail(response: Response) -> (Option<&'static str>, Option<String>) {
+    let forbidden = response.status_code().as_u16() == 403;
     let Some(body) = read_error_body(response).await else {
         return (None, None);
     };
-    (extract_error_type(&body), extract_denied_action(&body))
+    let denied = forbidden.then(|| extract_denied_action(&body)).flatten();
+    (extract_error_type(&body), denied)
 }
 
 async fn read_error_body(response: Response) -> Option<Value> {
@@ -321,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_denied_action_passes_only_whole_action_names() {
+    fn extract_denied_action_passes_only_known_actions() {
         let fgac =
             |kind: &str, reason: &str| json!({ "error": { "type": kind, "reason": reason } });
         let user = "and User [name=arn:aws:iam::123456789012:role/relay, backend_roles=[]]";
@@ -341,8 +359,17 @@ mod tests {
                 json!({ "Message": "User: arn:aws:sts::123456789012:assumed-role/relay/x is not authorized to perform: es:ESHttpGet because no identity-based policy allows it" }),
                 Some("es:ESHttpGet"),
             ),
-            // Text that is not an action name never passes.
+            // Text that is not a known action never passes, nor do the
+            // actions listed with it.
             (fgac("security_exception", &format!("no permissions for [secret query text] {user}")), None),
+            (fgac("security_exception", &format!("no permissions for [private_sentinel] {user}")), None),
+            (
+                fgac(
+                    "security_exception",
+                    &format!("no permissions for [indices:data/write/bulk, private_sentinel] {user}"),
+                ),
+                None,
+            ),
             (fgac("security_exception", "no permissions for [indices:admin/aliases/get]"), None),
             // Only a refusal's reason is read.
             (fgac("illegal_argument_exception", &format!("no permissions for [a:b] {user}")), None),
@@ -353,38 +380,81 @@ mod tests {
         }
     }
 
+    /// Mutation: drop the 403 check in `read_error_detail` or the
+    /// [`KNOWN_DENIED_ACTIONS`] lookup → RED (`private_sentinel` is logged).
     #[tokio::test]
-    async fn refused_call_names_the_operation_and_denied_action() {
-        let app = axum::Router::new().fallback(|| async {
+    async fn refused_call_names_the_operation_and_only_a_known_denied_action() {
+        let user = "and User [name=arn:aws:iam::123456789012:role/relay]";
+        let fgac = |action: &str| {
+            json!({
+                "error": {
+                    "type": "security_exception",
+                    "reason": format!("no permissions for [{action}] {user}")
+                },
+                "status": 403
+            })
+        };
+        let iam = |action: &str| json!({ "Message": format!("User: arn:aws:iam::123456789012:role/relay is not authorized to perform: {action} on resource: example") });
+        let cases = [
             (
-                axum::http::StatusCode::FORBIDDEN,
-                axum::Json(json!({
-                    "error": {
-                        "type": "security_exception",
-                        "reason": "no permissions for [indices:admin/aliases/get] and User [name=arn:aws:iam::123456789012:role/relay]"
-                    },
-                    "status": 403
-                })),
-            )
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
+                403,
+                fgac("indices:admin/aliases/get"),
+                "alias_get: HTTP 403: security_exception: denied indices:admin/aliases/get",
+            ),
+            (
+                403,
+                iam("es:ESHttpGet"),
+                "alias_get: HTTP 403: denied es:ESHttpGet",
+            ),
+            // An action the relay never needs is upstream text: never logged.
+            (
+                403,
+                fgac("private_sentinel"),
+                "alias_get: HTTP 403: security_exception",
+            ),
+            (
+                403,
+                iam("private_sentinel more words"),
+                "alias_get: HTTP 403",
+            ),
+            // Only a 403 names a denied action.
+            (400, iam("es:ESHttpGet"), "alias_get: HTTP 400"),
+        ];
+        for (status, body, expected) in cases {
+            let app = axum::Router::new().fallback(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).expect("status"),
+                        axum::Json(body),
+                    )
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
+                .expect("config")
+                .expect("configured");
+            let index = SearchIndex::new(&config).expect("index");
 
-        let err = index.preflight().await.expect_err("403");
-        server.abort();
-        assert_eq!(
-            crate::indexer::IndexerError::from(err).to_string(),
-            "search index: opensearch: alias_get: HTTP 403: security_exception: denied indices:admin/aliases/get"
-        );
+            let err = index.preflight().await.expect_err("refused");
+            server.abort();
+            let kind = if status == 400 {
+                "opensearch rejected"
+            } else {
+                "opensearch"
+            };
+            assert_eq!(
+                crate::indexer::IndexerError::from(err).to_string(),
+                format!("search index: {kind}: {expected}"),
+                "HTTP {status}"
+            );
+        }
     }
 
     #[tokio::test]

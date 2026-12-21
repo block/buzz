@@ -406,6 +406,7 @@ pub struct Indexer {
     probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
+    queue_gauges: crate::outbox_metrics::QueueGauges,
     flags: Option<FlagsReader>,
 }
 
@@ -430,6 +431,7 @@ impl Indexer {
             probe_spacing: PROBE_SPACING,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
+            queue_gauges: Default::default(),
             flags: None,
         }
     }
@@ -438,6 +440,12 @@ impl Indexer {
     /// lags a lost lease by at most one pass.
     pub fn leading(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.leading)
+    }
+
+    /// The queue gauges, which publish only while [`Indexer::run`] holds the
+    /// indexer lease: the relay samples the queue through them.
+    pub fn queue_gauges(&self) -> crate::outbox_metrics::QueueGauges {
+        self.queue_gauges.clone()
     }
 
     /// Leave a new index alone for `settle` after its creation, and wait as
@@ -1402,9 +1410,7 @@ impl Indexer {
         metrics::gauge!(INDEXER_ENABLED_GAUGE).set(0.0);
         metrics::gauge!(BACKFILL_ENABLED_GAUGE).set(0.0);
         metrics::gauge!(BACKFILL_CURSOR_GAUGE).set(0.0);
-        // The relay samples the queue only while it holds the lease.
-        metrics::gauge!(crate::outbox_metrics::OUTBOX_DEPTH_GAUGE).set(0.0);
-        metrics::gauge!(crate::outbox_metrics::INDEX_LAG_GAUGE).set(0.0);
+        self.queue_gauges.stand_down();
     }
 
     /// Keep the lease holder's gauges over the queue reporting while
@@ -1629,6 +1635,7 @@ impl Indexer {
                             acquired,
                             visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
                         ));
+                        self.queue_gauges.lead();
                         self.leading.store(true, Ordering::Relaxed);
                         settled.clear();
                         building_backoff.clear();
