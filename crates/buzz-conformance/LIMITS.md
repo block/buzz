@@ -159,3 +159,41 @@ The integration replay is the **next** ratchet — once the read-seam
 emitter lands on Eva's integration branch the harness will drive the
 existing e2e suite with a `JsonlTracer` per request and assert
 `check_trace` for every captured trace.
+
+## Git check evidence replay
+
+The Git land checker compares admitted check statements, effective
+requirements, decisions and committed receipts from an instrumented run.
+For a captured admission, its fenced repo version identifies which
+decisions must see it, independent of emitter order. The checker can
+start from current runs read by a decision after tracing began, but it
+cannot independently establish whether that projection is complete. A
+missing current run is detectable only if another captured fact makes
+the omission observable. Older runs stay in storage and are pruned
+from the decision read, so a bounded snapshot does not bound growth of
+the evidence log.
+
+The land checker detects a repository version change between the decision
+read and a successful pointer swap. The swap trace records the version at
+the swap, and the receipt is emitted after commit. Neither gives replay a
+reservation release observation ordered against evidence admission. An
+admission emitted between the swap and receipt can therefore represent
+either an admission during a faulty reservation or a legal admission after
+release that emitted before the receipt. The `check-admission-unfenced`
+TLC seed covers the reservation rule. Replay covers the observed version
+and snapshot mismatches.
+
+The checker takes effective requirements and the update's original inputs
+from the deciding snapshot. It does not re-derive those requirements from
+the policy documents or verify the signed event, Git graph, database
+query, or SQL isolation. It checks conflicting terminal states observed
+in admitted history. Refused attempts and event-id replays do not produce
+an admission record. The guard covers armed append paths. Scenario
+requirements cover the actions named by the scenario, and a missing
+uncaptured append outside those paths can be invisible.
+
+The receipt comparison depends on emitting the committed receipt's actual
+check IDs. The relay projects them from the committed audit entry's
+`counted` field, not from the decision it remembered. Multi-process replay
+needs admission and decision traces collected into the same input to compare
+them.

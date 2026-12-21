@@ -82,10 +82,7 @@ fn evidence_reads_follow_matching_review_and_check_rules() {
         vec![labeled],
         vec![
             rule(&[MAIN], vec![Requirement::NoForce]),
-            rule(
-                &["refs/heads/other"],
-                vec![Requirement::Check { name: "ci".into() }],
-            ),
+            rule(&["refs/heads/other"], vec![ci_rule()]),
         ],
     );
     assert!(evidence_subject(&p, &ff()).is_none());
@@ -99,7 +96,62 @@ fn evidence_reads_follow_matching_review_and_check_rules() {
     assert!(evidence_subject(&p, &other)
         .unwrap()
         .checks
-        .contains_key("ci"));
+        .iter()
+        .any(|c| c.name == "ci"));
+}
+
+fn ci_rule() -> Requirement {
+    Requirement::Check {
+        name: "ci".into(),
+        context: CheckContext::Commit,
+        producer: None,
+    }
+}
+
+/// A required check keeps its producers, narrowed by a pin; one with none
+/// stays required, so it denies instead of being dropped.
+#[test]
+fn required_checks_name_their_producers() {
+    let pinned = |producer: &str, context| Requirement::Check {
+        name: "ci".into(),
+        context,
+        producer: Some(producer.into()),
+    };
+    let mut p = policy(
+        vec![],
+        vec![rule(
+            &[MAIN],
+            vec![
+                ci_rule(),
+                pinned(ALICE, CheckContext::Target),
+                pinned(CI, CheckContext::Merge),
+            ],
+        )],
+    );
+    p.trusted
+        .value
+        .insert("ci".into(), BTreeSet::from([CI.into(), BOB.into()]));
+    let update = ff();
+    let wanted = required_checks(&p, &update);
+    let got: Vec<_> = wanted
+        .iter()
+        .map(|c| (c.context, c.producers.iter().copied().collect::<Vec<_>>()))
+        .collect();
+    let (b, ci): (&str, &str) = (BOB, CI);
+    assert_eq!(
+        got,
+        vec![
+            (CheckContext::Commit, vec![b.min(ci), b.max(ci)]),
+            (CheckContext::Target, vec![]),
+            (CheckContext::Merge, vec![ci]),
+        ]
+    );
+    let subject = evidence_subject(&p, &update).unwrap();
+    assert_eq!(subject.checks.len(), 2, "nothing to read for an empty set");
+    drop(subject);
+    let mut c = Case::new(p);
+    c.rows = vec![check(1, CI, "ci", true)];
+    assert!(!c.lands(), "the target check has no producer");
 }
 
 fn row(seq: i64, actor: &str, git_ref: &str, head: &str, body: EvidenceBody) -> EvidenceRow {
@@ -112,10 +164,26 @@ fn row(seq: i64, actor: &str, git_ref: &str, head: &str, body: EvidenceBody) -> 
             git_ref: git_ref.into(),
             head: head.into(),
             base: OLD.into(),
+            context: CheckContext::Commit,
+            merge: None,
             body,
         },
         issuer: None,
     }
+}
+
+fn run(seq: i64, by: &str, run: u64, status: CheckStatus) -> EvidenceRow {
+    row(
+        seq,
+        by,
+        MAIN,
+        NEW,
+        EvidenceBody::CheckRun {
+            name: "ci".into(),
+            run,
+            status,
+        },
+    )
 }
 
 fn approve(seq: i64, by: &str) -> EvidenceRow {
@@ -128,6 +196,7 @@ fn approve(seq: i64, by: &str) -> EvidenceRow {
     )
 }
 
+/// A stored version 1 result.
 fn check(seq: i64, by: &str, name: &str, passed: bool) -> EvidenceRow {
     row(
         seq,
@@ -385,7 +454,7 @@ fn an_unrecorded_key_counts_as_a_person() {
 /// Seeds untrusted-check, trusted-for-any-check, first-pass-wins.
 #[test]
 fn checks_take_the_latest_trusted_result() {
-    let req = || vec![Requirement::Check { name: "ci".into() }];
+    let req = || vec![ci_rule()];
     let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], req())]));
     assert!(!c.lands());
     c.rows = vec![check(1, ALICE, "ci", true)];
@@ -405,6 +474,122 @@ fn checks_take_the_latest_trusted_result() {
     assert!(!c.lands(), "first-pass-wins");
     c.rows = vec![check(1, CI, "ci", false), check(2, CI, "ci", true)];
     assert!(c.lands());
+}
+
+/// The relay's half of the laps: run 2 starts after run 1 passed, run 1's
+/// pass is repeated late, and only run 2's own result counts. Seeds
+/// late-run-counts, arrival-picks-run and rerun-supersedes-other-check.
+#[test]
+fn checks_take_the_current_run() {
+    use CheckStatus::*;
+    let lint = Requirement::Check {
+        name: "lint".into(),
+        context: CheckContext::Commit,
+        producer: None,
+    };
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![ci_rule(), lint])]));
+    c.policy
+        .trusted
+        .value
+        .insert("lint".into(), BTreeSet::from([CI.into()]));
+    let lint_pass = row(
+        2,
+        CI,
+        MAIN,
+        NEW,
+        EvidenceBody::CheckRun {
+            name: "lint".into(),
+            run: 1,
+            status: Passed,
+        },
+    );
+    c.rows = vec![
+        run(1, CI, 1, Passed),
+        lint_pass.clone(),
+        run(3, CI, 2, Pending),
+    ];
+    assert!(!c.lands(), "ci's current run is pending");
+    c.rows.push(run(4, CI, 1, Passed));
+    assert!(!c.lands(), "late-run-counts / arrival-picks-run");
+    c.rows.push(run(5, CI, 2, Passed));
+    let d = c.decide();
+    assert!(
+        d.verdict.is_ok(),
+        "rerun-supersedes-other-check: lint keeps run 1"
+    );
+    let seqs = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(d.counted[MAIN].checks, seqs(&["2", "5"]));
+    // Any signed run is newer than a stored version 1 result.
+    c.rows = vec![lint_pass, check(9, CI, "ci", true), run(1, CI, 1, Failed)];
+    assert!(!c.lands());
+}
+
+/// A merge result binds the merge it publishes, at the ref and target tip;
+/// its head is provenance (seeds merge-oid-ignored and check-any-target).
+#[test]
+fn check_contexts_bind_the_fields_land_can_verify() {
+    let merge = Requirement::Check {
+        name: "ci".into(),
+        context: CheckContext::Merge,
+        producer: None,
+    };
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![merge])]));
+    let mut m = run(1, CI, 1, CheckStatus::Passed);
+    m.evidence.context = CheckContext::Merge;
+    m.evidence.head = "cccccccccccccccccccccccccccccccccccccccc".into();
+    m.evidence.merge = Some(NEW.into());
+    c.rows = vec![m.clone()];
+    assert!(c.lands());
+    let mut other = m.clone();
+    other.evidence.base = "dddddddddddddddddddddddddddddddddddddddd".into();
+    c.rows = vec![other];
+    assert!(!c.lands(), "check-any-target");
+    let mut other = m.clone();
+    other.evidence.merge = Some("dddddddddddddddddddddddddddddddddddddddd".into());
+    c.rows = vec![other];
+    assert!(!c.lands(), "merge-oid-ignored");
+    c.rows = vec![run(1, CI, 1, CheckStatus::Passed)];
+    assert!(!c.lands(), "a commit result does not satisfy a merge rule");
+}
+
+/// An unpinned rule needs every trusted key's current run to agree; a pin
+/// means no other key can satisfy or veto (seeds other-producer-satisfies-pin).
+#[test]
+fn a_pinned_producer_alone_decides_its_check() {
+    use CheckStatus::*;
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![ci_rule()])]));
+    c.policy
+        .trusted
+        .value
+        .insert("ci".into(), BTreeSet::from([CI.into(), BOB.into()]));
+    c.rows = vec![run(1, CI, 1, Passed)];
+    assert!(
+        c.lands(),
+        "a trusted key that has not reported does not block"
+    );
+    c.rows.push(run(2, BOB, 1, Failed));
+    let d = c.decide();
+    assert!(d.verdict.is_err(), "another trusted key's failure blocks");
+    let one = BTreeSet::from(["1".to_string()]);
+    assert_eq!(d.counted[MAIN].checks, one, "the pass is still credited");
+    let pin = |k: &str| Requirement::Check {
+        name: "ci".into(),
+        context: CheckContext::Commit,
+        producer: Some(k.into()),
+    };
+    c.policy.rules.value = vec![rule(&[MAIN], vec![pin(CI)])];
+    let d = c.decide();
+    assert!(
+        d.verdict.is_ok(),
+        "BOB can neither satisfy nor veto CI's pin"
+    );
+    assert_eq!(d.counted[MAIN].checks, one);
+    c.policy.rules.value = vec![rule(&[MAIN], vec![pin(BOB)])];
+    assert!(!c.lands(), "other-producer-satisfies-pin");
+    assert!(c.decide().counted[MAIN].checks.is_empty());
+    c.policy.rules.value = vec![rule(&[MAIN], vec![pin(ALICE)])];
+    c.rows.push(run(3, ALICE, 1, Passed));
+    assert!(!c.lands(), "a pin to an untrusted key is unmet");
 }
 
 /// Seed skip-unknown: what the gate has no input for denies.
@@ -570,7 +755,7 @@ fn a_restricted_relay_admits_an_agent_through_its_owner() {
 /// names the tip (ReceiptsMatchDecisions).
 #[test]
 fn counted_is_what_the_gate_credited() {
-    let req = vec![review(1), Requirement::Check { name: "ci".into() }];
+    let req = vec![review(1), ci_rule()];
     let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], req)]));
     let mut stale = approve(3, BOB);
     stale.evidence.base = "cccccccccccccccccccccccccccccccccccccccc".into();
