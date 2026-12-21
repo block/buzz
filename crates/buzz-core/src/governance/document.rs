@@ -152,6 +152,9 @@ pub enum Requirement {
     },
     /// Read owners from the old target tree.
     Codeowners,
+    /// Every commit the change brings to the ref carries a verified NIP-GS
+    /// signature, by any key.
+    SignedCommits,
 }
 
 impl Document {

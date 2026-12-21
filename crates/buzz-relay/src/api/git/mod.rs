@@ -8,6 +8,7 @@
 //! - `land` — The governed land: the transaction in which a change takes effect
 //! - `reads` — The record of every read of a governed repository
 //! - `scan` — The secret scan of everything a push brings, read before the land
+//! - `signers` — Who signed each commit a push brings, read before the land
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub mod policy;
 pub(crate) mod reads;
 mod scan;
 mod settings;
+pub(crate) mod signers;
 pub mod store;
 pub mod transport;
 

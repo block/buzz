@@ -40,6 +40,15 @@
 (* under the cap is refused, one issued before it stops landing, and g's  *)
 (* own role is not capped.  a may also make g, or its owner b, a writer   *)
 (* of ch1: either way g's grant then credits nothing, and g reads nothing. *)
+(* "signed" has every change to main need one approval and signed        *)
+(* commits.  d signed c1 and approves it alone; c approves the unsigned x1;  *)
+(* g signed c2, and c and g's owner b approve it.  Neither d nor b may      *)
+(* fill the slot: signing is their work, whoever pushes it.  b also moves  *)
+(* feat to c1 and main to c2 in one push, which c may approve: its receipt  *)
+(* names d for feat and d and g for main, so it shows which ref each        *)
+(* signer came with.  The commits                                           *)
+(* are shown already, as if a branch carried them, so reviewers can see    *)
+(* them; a change to main still brings them to main.                       *)
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
@@ -62,6 +71,12 @@ MCParent == [x \in Commits |->
 MCCodeOwners == [x \in Commits \cup {NoCommit} |->
                    CASE x = c0 -> {c} [] x = c1 -> {d} [] OTHER -> {}]
 
+\* Who signed what; only "signed" has signed commits.
+MCSignedBy == [x \in Commits |->
+                 CASE Scenario = "signed" /\ x = c1 -> d
+                   [] Scenario = "signed" /\ x = c2 -> g
+                   [] OTHER -> None]
+
 Rule(req, f, scope, n, chk) ==
     [req |-> req, ref |-> f, scope |-> scope, n |-> n, check |-> chk,
      context |-> "commit", pin |-> None]
@@ -73,7 +88,7 @@ CheckRule(chk, ctx, pin) ==
 MCContent ==
     [x \in {"none", "review", "fresh", "check", "owners", "rules", "secrets",
             "trust", "trust-two", "pay", "repo", "repo2", "main", "feat", "bind1", "bind2", "cap",
-            "check-runs", "check-target", "check-merge", "check-pin"} |->
+            "check-runs", "check-target", "check-merge", "check-pin", "signed"} |->
        CASE x = "none"    -> {}
          [] x = "review"  -> {Rule("review", main, "all", 1, None)}
          [] x = "fresh"   -> {Rule("review", main, "all", 1, None),
@@ -84,6 +99,8 @@ MCContent ==
          [] x = "check-merge" -> {CheckRule("ci", "merge", None)}
          [] x = "check-pin" -> {CheckRule("ci", "commit", ci)}
          [] x = "owners"  -> {Rule("codeowners", main, "all", 0, None)}
+         [] x = "signed"  -> {Rule("review", main, "all", 1, None),
+                              Rule("signed-commits", main, "all", 0, None)}
          [] x = "rules"   -> {Rule("require-patch", main, "all", 0, None),
                               Rule("no-force", v1, "pay", 0, None),
                               Rule("no-delete", v1, "pay", 0, None)}
@@ -114,7 +131,7 @@ Legacy(status, seq) ==
 MCAttested == S = "unattested"
 
 StartFloor ==
-    CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets"} -> S
+    CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets", "signed"} -> S
       [] S = "named" -> "fresh"
       [] S \in {"check-runs", "check-target", "check-merge", "check-pin"} -> S
       [] S \in {"check-legacy", "check-signed-legacy", "check-rotate"} -> "check"
@@ -152,8 +169,9 @@ MCInit ==
                        [] S = "alias" /\ r = r1 /\ f = feat -> c1
                        [] S = "alias" /\ r = r1 /\ f = v1 -> NoCommit
                        [] OTHER -> c0]],
-     visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "alias", "attest", "unattested"}
-                                   THEN {c0, c1} ELSE {c0}],
+     visible  |-> [r \in Repos |-> CASE S = "signed" /\ r = r1 -> {c0, c1, c2, x1}
+                                     [] r = r2 \/ S \in {"repush", "alias", "attest", "unattested"} -> {c0, c1}
+                                     [] OTHER -> {c0}],
      pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {},
      posts    |-> CASE S = "check-legacy" -> {Legacy("passed", 0), Legacy("failed", 1)}
                      [] S = "check-signed-legacy" -> {Legacy("failed", 0), Legacy("passed", 1)}
@@ -168,6 +186,8 @@ MCProposals ==
       [] S = "review"    -> {Push(a, One(feat, c1)), Push(g, One(feat, c2)),
                              Push(c, One(main, c1)), Push(c, One(main, c2))}
       [] S = "named"     -> {Push(b, One(main, c1)), Push(b, One(main, c2))}
+      [] S = "signed"    -> {Push(b, One(main, c1)), Push(b, One(main, x1)), Push(a, One(main, c2)),
+                             Push(b, {<<feat, c1>>, <<main, c2>>})}
       [] S \in {"fresh", "staleok"} ->
                             {Push(b, One(feat, c2)), Push(b, One(main, c1)), Push(b, One(main, c2))}
       [] S \in {"check", "owners"} -> {Push(b, One(feat, c1)), Push(b, One(main, c1))}
@@ -192,6 +212,7 @@ MCReviews ==
                          \cup Approves({b}, main, c2) \cup {<<d, r2, main, c1, None>>}
       [] S \in {"fresh", "staleok"} -> Approves({c}, main, c1) \cup Approves({c}, main, c2)
       [] S = "owners" -> Approves({c, d}, main, c1)
+      [] S = "signed" -> Approves({d}, main, c1) \cup Approves({c}, main, x1) \cup Approves({b, c}, main, c2)
       [] S = "repush" -> Approves({b}, main, c1)
       [] S = "alias"  -> Approves({a, b}, main, c1)
       [] S = "attest" -> Approves({g}, main, c1)

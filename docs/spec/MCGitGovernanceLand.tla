@@ -62,10 +62,10 @@ Cmds(p) == {[ref |-> main, old |-> C[seen[p]], new |-> C[p]]}
 Push(p) == [by |-> Agent[p], repo |-> r, cmds |-> Cmds(p), pre |-> FALSE]
 Rec(p, ok) ==
     [by |-> Agent[p], for |-> b, repo |-> r, cmds |-> Cmds(p), ok |-> ok,
-     rules |-> {<<main, {}>>}, evidence |-> {}, checks |-> {}]
+     rules |-> {<<main, {}>>}, signers |-> {}, evidence |-> {}, checks |-> {}]
 Stamped(x) ==
     [seq |-> x.seq, by |-> Agent[x.p], for |-> b, repo |-> r, cmds |-> Cmds(x.p),
-     ok |-> x.ok, rules |-> {<<main, {}>>}, evidence |-> {}, checks |-> {}]
+     ok |-> x.ok, rules |-> {<<main, {}>>}, signers |-> {}, evidence |-> {}, checks |-> {}]
 
 -----------------------------------------------------------------------------
 \* The protocol, with the history variables.
@@ -115,7 +115,8 @@ Gov == INSTANCE GitGovernance WITH
     People <- {a, b}, Agents <- {g1, g2}, Channels <- {ch}, Repos <- {r},
     RepoKey <- [x \in {r} |-> b], Branches <- {main}, Tags <- {},
     Commits <- {k1, k2}, Parent <- [x \in {k1, k2} |-> NoCommit], Secret <- {},
-    CodeOwners <- [x \in {k1, k2, NoCommit} |-> {}], CheckNames <- {}, Labels <- {},
+    CodeOwners <- [x \in {k1, k2, NoCommit} |-> {}],
+    SignedBy <- [x \in {k1, k2} |-> None], CheckNames <- {}, Labels <- {},
     Content <- [x \in {"none", "bind", "main"} |->
                   CASE x = "bind" -> ch [] x = "main" -> main [] OTHER -> {}],
     Init_ <- [commRole |-> Owned,
