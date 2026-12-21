@@ -129,6 +129,11 @@ community.
   or, from outside the app, the selected one.
 - A repeated or malformed `relay` makes the link invalid.
 
+Ship support for reading `relay=` before producing links that contain it.
+Copy link, agent tools and the `/open/` page must keep producing links without
+`relay=` for users whose clients cannot read it. Today Buzz mobile and
+`buzz messages thread --link` reject the extra key, and desktop ignores it.
+
 ### HTTPS URLs
 
 Agents naturally paste HTTPS clone URLs
