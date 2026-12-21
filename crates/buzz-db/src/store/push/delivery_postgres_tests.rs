@@ -1,4 +1,6 @@
-use super::postgres_tests::{activate, enqueue_one, make_community, quiesce_test_community};
+use super::postgres_tests::{
+    activate, enqueue_one, make_community, quiesce_test_community, version,
+};
 use super::*;
 
 #[tokio::test]
@@ -293,6 +295,141 @@ async fn concurrent_discovery_preserves_exclusive_claims_and_recovery_fencing() 
         complete_wake(&pool, community, old.id, recovered[0].claim_id)
             .await
             .unwrap()
+    );
+}
+
+/// A wake whose worker's claim alone ran out (the worker took too long) is
+/// still owed: send-time revalidation says so instead of suppressing it, the
+/// worker leaves it, and the next claim takes it under the same id. The
+/// checks that make a wake unsendable still fail it for good once its claim
+/// has run out too: a replaced lease generation, an expired wake and a
+/// revoked lease. Mutations: put the claim check back in the query's filter
+/// → RED (the expired claim is suppressed); report a claim that ran out
+/// before the other checks → RED (the dead wakes read as reclaimable).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_expired_claim_stays_reclaimable_but_dead_wakes_still_fail() {
+    let pool = PgPool::connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    let cases = [
+        ("claim ran out", None),
+        (
+            "lease replaced",
+            Some("UPDATE push_leases SET generation = generation + 1 WHERE community_id = $1"),
+        ),
+        (
+            "wake expired",
+            Some(
+                "UPDATE push_wake_outbox SET expires_at = EXTRACT(EPOCH FROM now())::bigint \
+                 WHERE community_id = $1",
+            ),
+        ),
+        ("lease revoked", None),
+    ];
+    let mut outcomes = Vec::new();
+    for (label, breaks) in cases {
+        let revoke = label == "lease revoked";
+        let (outcome, reclaimable) = expired_claim_outcome(&pool, breaks, revoke).await;
+        outcomes.push((label, outcome, reclaimable));
+    }
+    use RevalidateWakeOutcome::{ClaimExpired, Suppressed};
+    assert_eq!(
+        outcomes,
+        [
+            ("claim ran out", ClaimExpired, true),
+            ("lease replaced", Suppressed, false),
+            ("wake expired", Suppressed, false),
+            ("lease revoked", Suppressed, false),
+        ],
+        "(case, send-time outcome, whether the next claim takes it)"
+    );
+}
+
+/// A claimed wake whose claim has run out, after `breaks` (if any) runs on
+/// its community and, with `revoke`, its lease is revoked: what send-time
+/// revalidation says, and whether the next claim takes it.
+async fn expired_claim_outcome(
+    pool: &PgPool,
+    breaks: Option<&'static str>,
+    revoke: bool,
+) -> (RevalidateWakeOutcome, bool) {
+    let community = make_community(pool).await;
+    activate(pool, community, &[51; 32], "install", &[52; 32], 1).await;
+    let id = enqueue_one(pool, community, &[51; 32], &[53; 32], 1).await;
+    let until = Utc::now() + chrono::Duration::seconds(30);
+    let claim = claim_due_wakes(pool, community, 16, until).await.unwrap();
+    let expire = "UPDATE push_wake_outbox SET lease_until = now() - interval '1 second' \
+                  WHERE community_id = $1";
+    for statement in std::iter::once(expire).chain(breaks) {
+        sqlx::query(statement)
+            .bind(community.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    if revoke {
+        revoke_lease_of(pool, community, &[51; 32]).await;
+    }
+    let outcome = revalidate_wake_for_send(pool, community, id, claim[0].claim_id)
+        .await
+        .unwrap();
+    let reclaimed = claim_due_wakes(pool, community, 16, until).await.unwrap();
+    (outcome, reclaimed.iter().map(|wake| wake.id).eq([id]))
+}
+
+/// Revokes `author`'s "install" lease (activated at generation 1) through
+/// `revoke_lease`, the way an opt-out does, so the row is one the migrated
+/// schema's active/inactive check accepts.
+async fn revoke_lease_of(pool: &PgPool, community: CommunityId, author: &[u8]) {
+    let outcome = revoke_lease(pool, community, author, "install", version(2, 20, 2))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReplaceLeaseOutcome::Accepted);
+}
+
+/// When the read-state lookup in the final send-time check fails, its error
+/// is kept rather than returned, and the lease fence still runs after it: a
+/// live wake is still sendable and a revoked lease's wake still fails.
+/// Mutations: return the lookup's error → RED (no outcome at all); skip the
+/// revalidation when the lookup fails → RED (the revoked lease's wake reads
+/// as sendable).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_read_state_lookup_keeps_every_final_check() {
+    let pool = PgPool::connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE personal_read_frontiers RENAME TO personal_read_frontiers_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    for revoked in [false, true] {
+        let community = make_community(&pool).await;
+        activate(&pool, community, &[61; 32], "install", &[62; 32], 1).await;
+        let id = enqueue_one(&pool, community, &[61; 32], &[63; 32], 1).await;
+        let until = Utc::now() + chrono::Duration::seconds(30);
+        let claim = claim_due_wakes(&pool, community, 16, until).await.unwrap();
+        if revoked {
+            revoke_lease_of(&pool, community, &[61; 32]).await;
+        }
+        let probe = ReadStateProbe {
+            channel_id: Uuid::new_v4(),
+            event_id: vec![63; 32],
+            actor: vec![61; 32],
+        };
+        assert_eq!(claim[0].id, id);
+        let checked = revalidate_wake_after_read_state(&pool, community, &claim[0], &probe)
+            .await
+            .unwrap();
+        let sendable = matches!(checked.outcome, RevalidateWakeOutcome::Deliver { .. });
+        found.push((sendable, checked.read_state.is_err()));
+    }
+    assert_eq!(
+        found,
+        [(true, true), (false, true)],
+        "(sendable, lookup failed): a live wake, then a revoked lease's"
     );
 }
 

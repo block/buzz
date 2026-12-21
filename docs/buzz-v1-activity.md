@@ -160,7 +160,8 @@ the conversation preview, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
 events to its rows uses the same rule (below). A thread's unread and push do
 not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+agents only, and push still wakes for one unless the relay skips them (see
+[Push](#push)).
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -529,7 +530,7 @@ another device since, carryover or not.
 
 Two choices here are defaults that wait on product answers (Open
 questions, below): that unfollowing is muting, not leaving the list; and that
-`auto` exists. Following changes nothing about push.
+`auto` exists. Following adds no push (see [Push](#push)).
 
 Posting a message moves your own read position to it, in the thread and, for a
 top-level or broadcast message, in the channel. No intent is needed. It does not
@@ -560,6 +561,107 @@ user actually saw. `mark_through` takes the greatest; only
 `mark_unread` with a message moves a position back. Arrival is the accepting
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
+
+### Push
+
+A phone's push lease (NIP-PL) says what may wake it. Two relay settings, both
+off by default, hold back more. Both apply after a lease's filters match, from
+the lease author's own state, and never widen what a filter matches. Both
+apply only to a lease that says it can take them (see [Older
+phones](#older-phones-and-deploy-order)); every other lease wakes as if both
+were off. A message
+that tags the lease's author with `p` (in any letter case, as the mention feed
+counts it) always gets through both, except an agents-only thread title.
+
+With `BUZZ_PUSH_V1_MUTES_ENABLED=true` the relay skips a message where every
+scope it sits in is quiet for the lease's author through this API. It checks
+when it queues a wake and again just before it sends one, so a mute set in
+between still holds it back. The check before sending uses the message the
+relay already loads to check the wake, so a message that tags the person goes
+out without reading their mutes; the rest read them in the relay's last check
+before sending:
+
+| The message | Skipped when |
+|---|---|
+| top-level, in a conversation | the conversation is `muted` |
+| a reply | its thread is `muted` or unfollowed, or the conversation is `muted` and the thread is not awake for them |
+| a reply broadcast to the channel | the conversation is `muted` and the thread is not awake for them |
+
+A thread is awake in a muted conversation if they follow it or were part of it
+within the last 30 days, by the list's own rule: they replied, or a reply that
+[earns attention](#what-earns-attention) answered their message or tagged
+them. A reply that answers them counts at once. Their own reply counts once
+the relay has recorded it, a moment after it is stored, so another reply in
+that moment can still go quiet. Following adds nothing a lease would not
+already wake. Messages outside a channel are unchanged. If the relay cannot
+read this state when it matches, a message that tags the person still wakes
+them and the rest waits for a retry. A match is tried a bounded number of
+times, and if the state is still unreadable on the last try, the pushes it
+held back go out as if nothing were muted. If the relay cannot read it just
+before sending, the push goes out as if nothing were muted, once every other
+check passes, and the failed read uses up none of the wake's retries. A wake is tied to the lease generation it matched
+under, so a phone that renews its lease while such a match waits for its retry
+can get that message's push twice, or not at all.
+
+A DM is a conversation here like any other, so a muted DM is quiet for push.
+A DM message that tags the person still wakes them, by the rule above. Desktop
+tags only an agent partner, and current phones tag a person in a one-to-one
+DM only when the sender's phone does not yet know whether they are an agent,
+but older phone builds tag every DM partner on each message. A muted DM from such
+a phone still wakes the person: a known limit, since the relay cannot tell
+that tag from a typed mention.
+
+Push and the list differ here on purpose:
+
+- A conversation mute reaches its threads for push. In the list it does not.
+- A broadcast reply in an unmuted conversation still wakes the person though
+  its thread is muted, because it also sits in the conversation's timeline.
+- A tagged agents-only message wakes the person it tags. In the list it stays
+  quiet.
+
+The setting takes effect only while `BUZZ_V1_ENABLED` is on as well: the
+took-part times come from the activity writer, which runs only then. Turn it
+on only after every relay node runs with `BUZZ_V1_ENABLED` and the activity
+backfill has finished, once phones keep their mutes and follows here. On a
+rollback, turn it off before turning `BUZZ_V1_ENABLED` off.
+
+With `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED=true` the relay skips an agents-only
+message (`["audience","agents"]`) for every lease except those of the people it
+tags. An agents-only thread title (NIP-TT) stays quiet even for the people it
+tags, as NIP-TT says it never notifies.
+
+#### Older phones and deploy order
+
+Both settings apply only to a NIP-PL v2 lease that carries `skip_aware: true`,
+when the relay matches and again when it sends. A phone sets it only once it
+shows just the message that woke it. A wake carries no event id (NIP-PL), and a
+phone that answers one by showing the newest message its lease matches can show
+a newer skipped message and never show the one that woke it. A v1 lease, as
+every older phone sends, gets every push it got before, with either setting on.
+v1 is unchanged: a v1 lease that carries `skip_aware` is rejected as an unknown
+field, as before.
+
+A relay built before v2 rejects a v2 lease (`unsupported version`, or `unknown
+field` for `skip_aware`), and that phone would then get no pushes from it. So
+the relay lists `buzz-push-lease-v2` in NIP-11 `supported_extensions`, beside
+`buzz-push-v1`, only while `BUZZ_PUSH_LEASE_V2_ADVERTISED=true`, which is off by
+default. A phone sends v2 only to a relay that lists it. Turn the setting on
+only once every relay node behind the origin runs a build that accepts v2, so a
+phone that reads the document never reaches a node that rejects the lease. If a
+node rejects a v2 lease anyway, renewals included, the phone drops what it
+cached and sends that lease once more as v1.
+
+The relay stores the lease generation that opted in, and the opt-in counts only
+while that is still the lease's generation. A lease renewed as v1, by a phone
+that stopped sending v2 or through a node on an older build, wakes for
+everything again.
+
+To roll back to a build without this change, turn
+`BUZZ_PUSH_LEASE_V2_ADVERTISED` off first, then leave the
+`push_leases.skip_aware_generation` column in place and start the older build
+with `BUZZ_AUTO_MIGRATE=false`. That includes any older pod that restarts while
+the rollout is still in progress: with automatic migration on, an older build
+refuses to start on a database with a migration it does not know.
 
 ## Moving over from NIP-RS
 
