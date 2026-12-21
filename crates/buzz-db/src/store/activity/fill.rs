@@ -64,9 +64,10 @@ const LATE_ARRIVAL: &str = "interval '900 seconds'";
 /// looks only at the newest [`FILL_SCAN`] events, the ones a rebuild reads, so
 /// it costs at most that many rows and a rebuild always clears it. The same
 /// probe finds a message missing from `other`, for example after a relay from
-/// before that column replaced the head. It skips a row with no `other` yet, so
-/// the release that adds the column does not rebuild every row at once.
-fn channel_wanting() -> String {
+/// before that column replaced the head. `missing_other` extends that check
+/// when `other_received_at` is NULL (for a reader whose own head sits ahead of
+/// their read position), leaving legacy rows untouched on rollout.
+fn channel_wanting(missing_other: &str) -> String {
     format!(
         "(h.channel_id IS NULL
     OR EXISTS (SELECT 1 FROM events n
@@ -82,7 +83,8 @@ fn channel_wanting() -> String {
         LEFT JOIN thread_metadata tm ON tm.community_id = c.community_id
             AND tm.event_created_at = n.created_at AND tm.event_id = n.id
         WHERE (n.received_at > COALESCE(h.head_received_at, '-infinity')
-                OR (n.received_at > h.other_received_at AND n.pubkey <> h.head_pubkey))
+                OR (n.pubkey <> h.head_pubkey
+                    AND (n.received_at > h.other_received_at{missing_other})))
             AND n.kind IN ({kinds}) AND n.deleted_at IS NULL
             AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
             AND {earns})
@@ -104,7 +106,7 @@ fn channel_wanting() -> String {
 /// missing, behind the log, or names a deleted reply: the channel checks of
 /// [`channel_wanting`], over the thread's replies (the newest [`FILL_SCAN`]
 /// of them for the arrival probe, as a rebuild reads).
-fn thread_wanting(root: &str, channel: &str) -> String {
+fn thread_wanting(root: &str, channel: &str, missing_other: &str) -> String {
     format!(
         "(h.root_id IS NULL
     OR EXISTS (SELECT 1 FROM thread_metadata n
@@ -120,7 +122,8 @@ fn thread_wanting(root: &str, channel: &str) -> String {
         JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
             AND e.id = n.event_id
         WHERE (e.received_at > COALESCE(h.activity_at, '-infinity')
-                OR (e.received_at > h.other_received_at AND e.pubkey <> h.activity_pubkey))
+                OR (e.pubkey <> h.activity_pubkey
+                    AND (e.received_at > h.other_received_at{missing_other})))
             AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
             AND {earns})
     OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
@@ -173,7 +176,14 @@ pub(super) async fn wanting_channels(
     actor: &[u8; 32],
     only: Option<&[Uuid]>,
 ) -> Result<Vec<Uuid>> {
-    // scope-lint: manual: cm, c, h on community_id = $1; channel_wanting() probes key on c.community_id
+    // scope-lint: manual: cm, c, h, f, a on community_id = $1; channel_wanting() probes key on c.community_id
+    let missing_other = " OR (h.other_received_at IS NULL AND h.head_pubkey = $2 \
+        AND n.received_at > GREATEST(\
+            COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f \
+                WHERE f.community_id = $1 AND f.actor = $2 \
+                    AND f.channel_id = c.id AND f.root_id = ''::bytea), '-infinity'), \
+            COALESCE((SELECT a.started_at FROM personal_read_accounts a \
+                WHERE a.community_id = $1 AND a.actor = $2), 'infinity')))";
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -183,7 +193,7 @@ pub(super) async fn wanting_channels(
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
                 AND {wanting}
             ORDER BY c.id LIMIT $4"#,
-        wanting = channel_wanting(),
+        wanting = channel_wanting(missing_other),
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
@@ -203,10 +213,15 @@ pub(super) async fn wanting_threads(
     actor: &[u8; 32],
     only: Option<&[Vec<u8>]>,
 ) -> Result<Vec<(Uuid, Vec<u8>)>> {
-    // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
+    // scope-lint: manual: f, cm, c, h, a on community_id = $1; thread_wanting() probes bind community_id = $1
+    let missing_other = " OR (h.other_received_at IS NULL AND h.activity_pubkey = $2 \
+        AND e.received_at > GREATEST(\
+            COALESCE(f.through_timestamp, '-infinity'), \
+            COALESCE((SELECT a.started_at FROM personal_read_accounts a \
+                WHERE a.community_id = $1 AND a.actor = $2), 'infinity')))";
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
-                SELECT f.channel_id, f.root_id,
+                SELECT f.channel_id, f.root_id, f.through_timestamp,
                     row_number() OVER (ORDER BY f.engaged_at DESC NULLS LAST) AS probe_rank
                 FROM personal_read_frontiers f
                 -- Ranked only among threads the read lists, so a left or
@@ -225,7 +240,7 @@ pub(super) async fn wanting_threads(
                 WHEN f.probe_rank <= $6 THEN {wanting}
                 ELSE false END
             ORDER BY f.channel_id, f.root_id LIMIT $4"#,
-        wanting = thread_wanting("f.root_id", "f.channel_id"),
+        wanting = thread_wanting("f.root_id", "f.channel_id", missing_other),
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
@@ -410,7 +425,7 @@ impl Db {
                  WHERE c.community_id = $1 AND c.deleted_at IS NULL \
                     AND ($2::uuid IS NULL OR c.id > $2) AND {wanting} \
                  ORDER BY c.id LIMIT $3",
-                wanting = channel_wanting(),
+                wanting = channel_wanting(""),
             )))
             .bind(community.as_uuid())
             .bind(after)
@@ -447,7 +462,7 @@ impl Db {
                         AND ($4::bytea IS NULL OR tm.root_event_id > $4) \
                         AND {wanting} \
                      ORDER BY tm.root_event_id LIMIT $5",
-                    wanting = thread_wanting("tm.root_event_id", "tm.channel_id"),
+                    wanting = thread_wanting("tm.root_event_id", "tm.channel_id", ""),
                 )))
                 .bind(community.as_uuid())
                 .bind(from)

@@ -4820,3 +4820,76 @@ async fn activity_mixed_batch_promotes_the_live_message_with_its_edit() {
         );
     }
 }
+
+/// When a channel and thread have no prior `other` (only the author's own
+/// posts) and no deletion, losing the first peer broadcast reply before a
+/// scheduled broadcast reply is still repaired on the first list read, and a
+/// second read needs no further repair. Legacy rows where the author already
+/// read through their own post stay untouched (rollout safeguard).
+///
+/// Mutations: drop `missing_other` from `wanting_channels` or `wanting_threads`
+/// → RED (first read returns 0 unread); remove the position gate → RED (legacy
+/// row rebuilt on rollout).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_read_repairs_the_first_missed_reply_behind_a_scheduled_one() {
+    let f = fixture().await;
+    let me = f.me.public_key().to_bytes();
+    let wanting = async || {
+        let mut conn = f.pool.acquire().await.expect("connection");
+        let channels = fill::wanting_channels(&mut conn, f.community, &me, None)
+            .await
+            .expect("wanting channels");
+        let threads = fill::wanting_threads(&mut conn, f.community, &me, None)
+            .await
+            .expect("wanting threads");
+        (channels.len(), threads.len())
+    };
+
+    // Start with only my own posts in both channel and thread, and warm both rows.
+    let root = f.post(&f.me, "my topic", 10).await;
+    f.reply(&f.me, &root, "my opening reply", 20).await;
+    let initial = f.list().await.totals.expect("totals");
+    assert_eq!(
+        (initial.channel, initial.thread, initial.mention),
+        (0, 0, 0)
+    );
+    assert_eq!(f.newest(None).await.1, None);
+    assert_eq!(f.newest(Some(&root)).await.1, None);
+
+    // Peer's first broadcast reply tagging me misses the activity writer, then my
+    // scheduled broadcast reply advances `seen_at` and wins both previews.
+    let missed = f.event(&f.other, 9, "ping", 30, vec![f.tag_me()]);
+    f.lose(&missed, Some((&root, true))).await;
+    let scheduled = f.event(&f.me, 9, "on time", 40, vec![]);
+    f.release(&scheduled, Some((&root, true))).await;
+    assert_eq!(f.newest(None).await, (hex(&scheduled), None));
+    assert_eq!(f.newest(Some(&root)).await, (hex(&scheduled), None));
+
+    // First list read repairs both rows; second read needs no further repair.
+    let first = f.list().await.totals.expect("totals");
+    assert_eq!((first.channel, first.thread, first.mention), (1, 1, 1));
+    assert_eq!(f.newest(None).await, (hex(&scheduled), hex(&missed)));
+    assert_eq!(f.newest(Some(&root)).await, (hex(&scheduled), hex(&missed)));
+    assert_eq!(wanting().await, (0, 0));
+    let second = f.list().await.totals.expect("totals");
+    assert_eq!((second.channel, second.thread, second.mention), (1, 1, 1));
+
+    // Rollout safeguard: a live post moves my position past `missed`; simulating
+    // a pre-migration row (`other_* = NULL`) does not trigger a rebuild.
+    let live = f.event(&f.me, 9, "caught up", 50, vec![]);
+    f.store(&live, f.channel, Some((&root, true))).await;
+    for sql in [
+        "UPDATE channel_heads SET other_id = NULL, other_created_at = NULL, \
+            other_received_at = NULL WHERE community_id = $1",
+        "UPDATE thread_heads SET other_id = NULL, other_created_at = NULL, \
+            other_received_at = NULL WHERE community_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(f.community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .expect("simulate pre-migration row");
+    }
+    assert_eq!(wanting().await, (0, 0));
+}
