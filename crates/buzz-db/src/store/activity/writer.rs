@@ -235,11 +235,15 @@ pub(crate) fn stage(
     let top_level =
         thread.is_none_or(|meta| meta.depth == 0 || (meta.depth == 1 && meta.broadcast));
     let earns = buzz_core::attention::earns_attention(event);
-    // A message that earns no attention is never a conversation's preview.
+    // A message that earns no attention is never a conversation's or a
+    // thread's preview.
     if top_level && earns {
         keep_newer(&mut staged.head, message.clone());
     }
-    if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
+    if let Some(thread) = root
+        .filter(|_| earns)
+        .and_then(|root| staged.threads.get_mut(&root))
+    {
         keep_newer(&mut thread.newest, message);
     }
 

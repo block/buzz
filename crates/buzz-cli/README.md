@@ -290,6 +290,10 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `set-presence` | Set presence status |
 | | `set-status` | Set or clear your NIP-38 profile status; `--expires` takes a unix time or `30m`/`2h`/`1d`/`1w` |
 | | `status` | Read NIP-38 statuses (default: yours); expired or cleared are omitted |
+| `agents` | `archive` | Archive an identity (NIP-IA kind 9035) |
+| | `unarchive` | Unarchive an identity (kind 9036) |
+| | `archived` | Read the relay's verified archive snapshot |
+| | `delete-record` | Delete your record for an agent (kind 30177) from the relay |
 | `workflows` | `list` | List workflows |
 | | `get` | Get workflow definition |
 | | `create` | Create a workflow |
