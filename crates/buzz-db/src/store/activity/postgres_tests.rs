@@ -3894,3 +3894,268 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
         ("default", Some("followed"))
     );
 }
+
+/// The totals leave out a DM I hid and an archived channel, while their rows
+/// stay listed and unread. Hiding, archiving and restoring report their
+/// conversation to `since`, which recounts. A reply, a re-open or `fork_dm`
+/// that brings the DM back reports it too, and it counts again; re-opening a
+/// shown DM reports nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let normal = f.channel().await;
+    let archived = f.channel().await;
+    f.list().await;
+
+    let hello = f.event(&f.other, 9, "hello", 10, vec![]);
+    f.store(&hello, dm, None).await;
+    let news = f.event(&f.other, 9, "news", 11, vec![]);
+    f.store(&news, normal, None).await;
+    // A reply that tags me puts its thread on my list, unread.
+    let asked = f.event(&f.other, 9, "a question", 12, vec![]);
+    f.store(&asked, archived, None).await;
+    let answer = f.event(&f.other, 9, "over to you", 13, vec![f.tag_me()]);
+    f.store(&answer, archived, Some((&asked, false))).await;
+
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!(
+        (totals.dm, totals.channel, totals.thread, totals.mention),
+        (1, 2, 1, 1),
+        "everything counts before the hide and the archive"
+    );
+
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    assert!(
+        f.read(&since(marker)).await.totals.is_none(),
+        "nothing changed yet"
+    );
+
+    f.db.hide_dm(
+        crate::Scope::Channel(f.community, dm),
+        &f.me.public_key().to_bytes(),
+    )
+    .await
+    .expect("hide dm");
+    f.db.archive_channel(crate::Scope::Channel(f.community, archived))
+        .await
+        .expect("archive channel");
+
+    let changed = f.read(&since(marker)).await;
+    let mut ids: Vec<String> = changed.rows.iter().map(|row| row.id.clone()).collect();
+    ids.sort();
+    let mut expected = vec![dm.to_string(), archived.to_string()];
+    expected.sort();
+    assert_eq!(ids, expected, "the hide and the archive report their rows");
+    let totals = changed.totals.expect("fresh totals");
+    assert_eq!(
+        (totals.dm, totals.channel, totals.thread, totals.mention),
+        (0, 1, 0, 0)
+    );
+
+    let page = f.list().await;
+    assert_eq!(page.totals.expect("totals"), totals);
+    for id in [dm.to_string(), archived.to_string(), asked.id.to_hex()] {
+        let row = page.rows.iter().find(|row| row.id == id).expect("listed");
+        assert!(row.unread, "{id} stays listed and unread");
+    }
+
+    // Age the hide and the archive out of the window, so only the resurfacing
+    // can report anything.
+    f.age().await;
+    for sql in [
+        "UPDATE channels SET archived_at = archived_at - interval '1 hour' \
+         WHERE community_id = $1 AND archived_at IS NOT NULL",
+        "UPDATE channel_members SET hidden_at = hidden_at - interval '1 hour' \
+         WHERE community_id = $1 AND hidden_at IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(f.community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .expect("age hide and archive");
+    }
+    let marker = f.list().await.marker.expect("marker");
+    let quiet = f.read(&since(marker)).await;
+    assert!(
+        quiet.rows.is_empty() && quiet.totals.is_none(),
+        "nothing changed since the marker"
+    );
+
+    // The other member replies to their own message: no broadcast, no tag,
+    // so no mention, no thread row of mine and no new preview. The relay
+    // stores it and clears the hide in one transaction.
+    let reply = f.event(&f.other, 9, "and another thing", 20, vec![]);
+    let at = |event: &Event| {
+        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+    };
+    let mut tx = crate::begin_community_write_transaction(
+        &f.pool,
+        f.community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .expect("begin");
+    let author = f.other.public_key().to_bytes();
+    assert!(crate::dm::lock_dm_for_unhide(&mut tx, dm, &author)
+        .await
+        .expect("lock dm"));
+    let (_, inserted) = crate::event::insert_event_with_thread_metadata_in_transaction(
+        &mut tx,
+        &reply,
+        Some(dm),
+        Some(ThreadMetadataParams {
+            event_id: reply.id.as_bytes(),
+            event_created_at: at(&reply),
+            channel_id: dm,
+            parent_event_id: Some(hello.id.as_bytes()),
+            parent_event_created_at: Some(at(&hello)),
+            root_event_id: Some(hello.id.as_bytes()),
+            root_event_created_at: Some(at(&hello)),
+            depth: 1,
+            broadcast: false,
+        }),
+    )
+    .await
+    .expect("store reply");
+    assert!(inserted);
+    let unhidden = crate::dm::unhide_dm_for_recipients(&mut tx, dm, &author)
+        .await
+        .expect("resurface dm");
+    assert_eq!(unhidden, [f.me.public_key().to_bytes().to_vec()]);
+    tx.commit().await.expect("commit");
+    flush().await;
+
+    let resurfaced = f.read(&since(marker)).await;
+    let ids: Vec<&str> = resurfaced.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [dm.to_string().as_str()],
+        "the resurfaced DM is reported"
+    );
+    let totals = resurfaced.totals.expect("fresh totals");
+    assert_eq!((totals.dm, totals.channel), (1, 1));
+
+    // Hidden again, then re-opened without a message: reported too.
+    let me = f.me.public_key().to_bytes();
+    f.db.hide_dm(crate::Scope::Channel(f.community, dm), &me)
+        .await
+        .expect("hide dm");
+    f.age().await;
+    sqlx::query(
+        "UPDATE channel_members SET hidden_at = hidden_at - interval '1 hour', \
+             unhidden_at = unhidden_at - interval '1 hour' \
+         WHERE community_id = $1 AND hidden_at IS NOT NULL",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("age hide");
+    let marker = f.list().await.marker.expect("marker");
+    assert!(f.read(&since(marker)).await.totals.is_none(), "quiet again");
+    f.db.unhide_dm(crate::Scope::Channel(f.community, dm), &me)
+        .await
+        .expect("re-open dm");
+    let reopened = f.read(&since(marker)).await;
+    let ids: Vec<&str> = reopened.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [dm.to_string().as_str()],
+        "the re-opened DM is reported"
+    );
+    assert_eq!(reopened.totals.expect("fresh totals").dm, 1);
+
+    // Re-opening a DM that is already shown changes nothing to report.
+    let age_visibility = || async {
+        f.age().await;
+        sqlx::query(
+            "UPDATE channel_members SET hidden_at = hidden_at - interval '1 hour', \
+                 unhidden_at = unhidden_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
+        .await
+        .expect("age visibility");
+    };
+    age_visibility().await;
+    let marker = f.list().await.marker.expect("marker");
+    f.db.unhide_dm(crate::Scope::Channel(f.community, dm), &me)
+        .await
+        .expect("re-open a shown dm");
+    let shown = f.read(&since(marker)).await;
+    assert!(
+        shown.rows.is_empty() && shown.totals.is_none(),
+        "re-opening a shown DM reports nothing"
+    );
+
+    // Landing in an existing hidden DM through "add people" brings it back.
+    let other = f.other.public_key().to_bytes();
+    let allow: crate::dm::AgentAddPolicy<'static> = &|_: &str, _: &[u8]| Ok(());
+    let (pair, created) =
+        crate::dm::create_dm(&f.pool, f.community, &[&me, &other], &other, false, allow)
+            .await
+            .expect("create dm");
+    assert!(created);
+    let pair = pair.id;
+    let ping = f.event(&f.other, 9, "ping", 30, vec![]);
+    f.store(&ping, pair, None).await;
+    f.db.hide_dm(crate::Scope::Channel(f.community, pair), &me)
+        .await
+        .expect("hide pair");
+    age_visibility().await;
+    let marker = f.list().await.marker.expect("marker");
+    assert!(
+        f.read(&since(marker)).await.totals.is_none(),
+        "quiet before the fork"
+    );
+    let (landed, created, _) =
+        f.db.fork_dm(
+            crate::Scope::Channel(f.community, pair),
+            &me,
+            &[],
+            false,
+            allow,
+        )
+        .await
+        .expect("fork into the existing dm");
+    assert_eq!((landed.id, created), (pair, false));
+    let forked = f.read(&since(marker)).await;
+    let ids: Vec<&str> = forked.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [pair.to_string().as_str()],
+        "the DM landed in is reported"
+    );
+    assert_eq!(forked.totals.expect("fresh totals").dm, 2);
+
+    // Restoring an archived channel after the overlap window reports it and
+    // counts its unread conversation, thread and mention again.
+    age_visibility().await;
+    let marker = f.list().await.marker.expect("marker");
+    assert!(
+        f.read(&since(marker)).await.totals.is_none(),
+        "quiet before the restore"
+    );
+    f.db.unarchive_channel(crate::Scope::Channel(f.community, archived))
+        .await
+        .expect("unarchive channel");
+    let restored = f.read(&since(marker)).await;
+    let ids: Vec<&str> = restored.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [archived.to_string().as_str()],
+        "the restored channel is reported"
+    );
+    let totals = restored.totals.expect("fresh totals");
+    assert_eq!(
+        (totals.dm, totals.channel, totals.thread, totals.mention),
+        (2, 2, 1, 1)
+    );
+}
