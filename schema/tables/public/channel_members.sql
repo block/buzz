@@ -11,6 +11,9 @@ CREATE TABLE channel_members (
     removed_at  TIMESTAMPTZ,
     removed_by  BYTEA,
     hidden_at   TIMESTAMPTZ,
+    -- When `hidden_at` was last cleared (the DM came back), for `/buzz/v1`
+    -- `since` reads. NULL when never cleared.
+    unhidden_at TIMESTAMPTZ,
     sync_modified_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (community_id, channel_id, pubkey)
 );

@@ -11,7 +11,9 @@ rules.
 - **Clients load what they draw.** Fetching and decoding a 5 MB photo to fill
   a 360 px tile wastes network, memory and battery, and slows scrolling. A
   client asks for the variant that fits its drawn size and fetches the
-  original only when someone zooms or downloads.
+  original only for zoom or download. A viewer may preload the selected
+  photo's original for zoom while respecting the user's data-saving
+  preferences.
 - **The variant name says how an image is used.** Small, frequently drawn
   copies (thumbnails, emoji, timeline images) are worth keeping on disk for
   a long time. Large copies are opened on demand and can be evicted soon

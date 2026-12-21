@@ -662,9 +662,10 @@ async fn at_message(
     })
 }
 
-/// Whether the context is a thread whose broadcast reply is its
-/// conversation's head. Moving that thread's position then changes the
-/// conversation's unread too.
+/// Whether the context is a thread whose broadcast reply decides its
+/// conversation's unread for the actor (the conversation's head, or its
+/// `other` when the head is the actor's own). Moving that thread's position
+/// then changes the conversation's unread too.
 async fn head_in_thread(
     tx: &mut CommunityTx,
     account: Account<'_>,
@@ -676,7 +677,10 @@ async fn head_in_thread(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM channel_heads h
             JOIN thread_metadata tm ON tm.community_id = h.community_id
-                AND tm.event_created_at = h.head_created_at AND tm.event_id = h.head_id
+                AND tm.event_created_at = CASE WHEN h.head_pubkey = $4
+                    THEN h.other_created_at ELSE h.head_created_at END
+                AND tm.event_id = CASE WHEN h.head_pubkey = $4
+                    THEN h.other_id ELSE h.head_id END
             WHERE h.community_id = $1 AND h.channel_id = $2
                 AND tm.channel_id = $2 AND tm.root_event_id = $3
                 AND tm.depth = 1 AND tm.broadcast)",
@@ -684,6 +688,7 @@ async fn head_in_thread(
     .bind(account.community.as_uuid())
     .bind(context.channel)
     .bind(context.root)
+    .bind(account.actor)
     .fetch_one(tx.conn())
     .await?)
 }

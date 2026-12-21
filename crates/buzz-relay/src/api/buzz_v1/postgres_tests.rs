@@ -893,7 +893,7 @@ async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count(
 /// A reply for agents only earns no attention, end to end: signed messages
 /// go in through `POST /events` (ingest, thread metadata, mentions and the
 /// background writer), and the person reads `/buzz/v1` over HTTP. The thread
-/// row moves to the quiet reply, and the quiet tag is no mention.
+/// row stays on the answer, and the quiet tag is no mention.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn accessory_a_reply_for_agents_only_earns_no_attention() {
@@ -931,7 +931,7 @@ async fn accessory_a_reply_for_agents_only_earns_no_attention() {
             .unwrap_or_else(|| panic!("thread row: {page}"))
     };
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
-    assert_eq!(thread(&page)["preview"]["text"], "agent status", "{page}");
+    assert_eq!(thread(&page)["preview"]["text"], "an answer", "{page}");
     // The answer tagged me; the quiet reply did too, and is no mention.
     assert_eq!(page["totals"]["mention"], 1, "{page}");
     assert_eq!(f.unread_mentions().await, [answer.id.to_hex()]);
