@@ -4714,3 +4714,62 @@ async fn activity_a_row_an_older_relay_cleared_is_repaired_once() {
     assert_eq!(f.newest(Some(&root)).await, (None, None));
     assert_eq!(wanting().await, (0, 0));
 }
+
+/// Reading a broadcast reply in its thread still reads the conversation when
+/// the author's own scheduled message became the conversation's preview after
+/// it. `IntentResult::conversation`, `since`, and thread "mark unread from
+/// here" all agree.
+///
+/// Mutations: check only `head_*` in `HEAD_READ_IN_THREAD`, `changed_sql`, or
+/// `head_in_thread` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_broadcast_reply_behind_a_scheduled_message_is_read_in_its_thread() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 20, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    let scheduled = f.release_post("on time", 30).await;
+    assert_eq!(f.newest(None).await, (hex(&scheduled), hex(&broadcast)));
+    assert!(f.conversation().await.unread);
+
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    let read = f
+        .intent_result(ReadIntent::MarkThrough {
+            target: f.target(Some(&root)),
+            message_id: broadcast.id.to_hex(),
+        })
+        .await;
+    assert_eq!(read.outcome, IntentOutcome::Applied);
+    assert!(
+        read.conversation,
+        "write response must include conversation"
+    );
+    assert!(!f.conversation().await.unread);
+
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("since must report conversation");
+    assert!(!conversation.unread);
+    assert_eq!(page.totals.expect("totals").channel, 0);
+
+    let unread_from = f
+        .intent_result(ReadIntent::MarkUnread {
+            target: f.target(Some(&root)),
+            message_id: Some(broadcast.id.to_hex()),
+        })
+        .await;
+    assert_eq!(unread_from.outcome, IntentOutcome::Applied);
+    assert!(unread_from.conversation);
+    assert!(f.conversation().await.unread);
+}

@@ -480,8 +480,9 @@ The two keep independent read positions.
   before the current position changes only the flag. A channel anchor is a
   message of the channel's timeline (top-level, or a broadcast reply); a thread
   anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`. A thread mark that reaches the broadcast reply its
-  conversation shows as preview also reads the conversation (see `unread`).
+  its `preview.id`. A thread mark that reaches the broadcast reply deciding its
+  conversation's unread (its preview, or the newest message from someone else
+  behind your own scheduled preview) also reads the conversation (see `unread`).
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -503,8 +504,8 @@ The two keep independent read positions.
   that moves a position backward. Messages from before the account started
   stay read (the floor below); only the flag shows. A position it moves back
   records the message, which rows return as `unread_from` until the position
-  moves again. On a thread, moving back before the broadcast reply its
-  conversation shows as preview makes the conversation unread again.
+  moves again. On a thread, moving back before the broadcast reply deciding its
+  conversation's unread makes the conversation unread again.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
@@ -587,7 +588,7 @@ reads that message again: retry before sending later intents for the scope,
 not after. Earlier committed outcomes survive later failures.
 `rows` holds the updated conversation and thread rows of the applied targets,
 in the list's row shape. A thread target whose move read or unread its
-conversation's broadcast preview also returns the conversation's row. A
+conversation's broadcast message also returns the conversation's row. A
 target in a channel you have not joined, or a thread the list would not
 show, has no row.
 Mention rows in a marked scope are not returned: flip them locally or reload

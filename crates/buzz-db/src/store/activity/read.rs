@@ -148,16 +148,21 @@ fn conversations_sql() -> String {
     )
 }
 
-/// Whether the conversation's head `h` in channel `c` is a broadcast reply
-/// that the person's thread position has reached. The channel's own position
-/// stays put, so the next message is unread as usual.
+/// Whether the newest message in row `h` by someone other than `$2` is a
+/// broadcast reply that the person's thread position has reached. The
+/// channel's own position stays put, so the next message is unread as usual.
 const HEAD_READ_IN_THREAD: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
         JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
             AND t.channel_id = c.id AND t.root_id = tm.root_event_id
-        WHERE tm.community_id = $1 AND tm.event_created_at = h.head_created_at
-            AND tm.event_id = h.head_id AND tm.channel_id = c.id
+        WHERE tm.community_id = $1
+            AND tm.event_created_at = CASE WHEN h.head_pubkey = $2
+                THEN h.other_created_at ELSE h.head_created_at END
+            AND tm.event_id = CASE WHEN h.head_pubkey = $2
+                THEN h.other_id ELSE h.head_id END
+            AND tm.channel_id = c.id
             AND tm.depth = 1 AND tm.broadcast
-            AND t.through_timestamp >= h.head_received_at)";
+            AND t.through_timestamp >= CASE WHEN h.head_pubkey = $2
+                THEN h.other_received_at ELSE h.head_received_at END)";
 
 // scope-lint: manual: f, cm, c, h, e, o all bind community_id = $1; legacy adds a constant type list
 /// Threads the person followed, muted, flagged, or was part of within the
@@ -330,8 +335,12 @@ fn changed_sql() -> String {
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = f.channel_id
-    JOIN thread_metadata tm ON tm.community_id = $1 AND tm.event_created_at = h.head_created_at
-        AND tm.event_id = h.head_id AND tm.channel_id = f.channel_id
+    JOIN thread_metadata tm ON tm.community_id = $1
+        AND tm.event_created_at = CASE WHEN h.head_pubkey = $2
+            THEN h.other_created_at ELSE h.head_created_at END
+        AND tm.event_id = CASE WHEN h.head_pubkey = $2
+            THEN h.other_id ELSE h.head_id END
+        AND tm.channel_id = f.channel_id
         AND tm.root_event_id = f.root_id AND tm.depth = 1 AND tm.broadcast
     WHERE $6 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR f.through_timestamp >= $4)
