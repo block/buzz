@@ -13,7 +13,7 @@ use buzz_db::{
         self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, UnreadMentions,
         DEFAULT_LIMIT, MAX_LIMIT,
     },
-    personal_read::{parse_event_id, ReadIntent, ReadTarget, MAX_INTENTS},
+    personal_read::{parse_event_id, FollowPage, ReadIntent, ReadTarget, MAX_INTENTS},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,6 +41,14 @@ pub(super) struct MentionsQuery {
     limit: Option<usize>,
     /// Only the mentions not yet read.
     unread: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FollowsQuery {
+    /// The `next` of an earlier read: only what changed after it.
+    after: Option<u64>,
+    limit: Option<usize>,
 }
 
 /// Unique kinds in wire order; `None` when a name is unknown, repeated, or
@@ -309,23 +317,36 @@ pub(super) async fn release(
     principal: &auth::Principal,
     page: Page,
 ) -> Result<Page, Error> {
-    auth::recheck(state, headers, principal).await?;
     let mentioned = page
         .unread_mentions
         .iter()
         .flat_map(|unread| &unread.channels);
-    let channels: Vec<Uuid> = page
+    let channels = page
         .rows
         .iter()
         .map(|row| row.channel_id)
         .chain(mentioned.copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
+    recheck_members(state, headers, principal, channels).await?;
+    Ok(page)
+}
+
+/// Admission, and the actor's membership of every channel in `channels`, as
+/// they are now.
+async fn recheck_members(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    channels: BTreeSet<Uuid>,
+) -> Result<(), Error> {
+    auth::recheck(state, headers, principal).await?;
     let memberships = state
         .db
         .membership_pairs(
-            Scope::Channels(principal.tenant.community(), channels.to_vec()),
+            Scope::Channels(
+                principal.tenant.community(),
+                channels.iter().copied().collect(),
+            ),
             &[principal.actor.to_bytes().to_vec()],
         )
         .await
@@ -333,7 +354,58 @@ pub(super) async fn release(
     if memberships.len() != channels.len() {
         return Err(Error::unavailable());
     }
+    Ok(())
+}
+
+/// The person's thread choices, released as [`read`] releases rows.
+async fn read_follows(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    after: i64,
+    limit: usize,
+    roots: Option<&[[u8; 32]]>,
+) -> Result<FollowPage, Error> {
+    let page = state
+        .db
+        .personal_thread_follows(
+            Scope::User(principal.tenant.community(), principal.actor),
+            after,
+            limit,
+            roots,
+        )
+        .await
+        .map_err(|_| Error::unavailable())?;
+    let channels = page
+        .follows
+        .iter()
+        .map(|follow| follow.channel_id)
+        .collect();
+    recheck_members(state, headers, principal, channels).await?;
     Ok(page)
+}
+
+/// `GET /me/follows`: the person's thread choices, in the order they changed.
+pub(super) async fn follows(
+    State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    query: Result<Query<FollowsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, Error> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
+        let Query(query) = query.map_err(|_| Error::invalid())?;
+        let after = i64::try_from(query.after.unwrap_or(0)).map_err(|_| Error::invalid())?;
+        let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(Error::invalid());
+        }
+        let page = read_follows(&state, &headers, &principal, after, limit, None).await?;
+        auth::response(json!(page))
+    })
+    .await
+    .map_err(|_| Error::unavailable())?
 }
 
 /// Updated rows for the contexts a batch applied to. A context in a channel
@@ -392,6 +464,7 @@ pub(super) async fn write(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut outcomes = Vec::with_capacity(batch.intents.len());
     let mut applied = Vec::new();
+    let mut followed = BTreeSet::new();
     let mut changed = false;
     for item in batch.intents {
         let Ok(intent) = serde_json::from_value::<ReadIntent>(item) else {
@@ -408,6 +481,10 @@ pub(super) async fn write(
         .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false, false));
         if outcome["status"] == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
+        }
+        if outcome["status"] == "applied" && matches!(intent, ReadIntent::SetFollow { .. }) {
+            // An applied intent's root was valid.
+            followed.extend(intent.target().root_id.as_deref().and_then(parse_event_id));
         }
         if conversation {
             let channel = ReadTarget {
@@ -440,6 +517,15 @@ pub(super) async fn write(
         tokio::time::timeout_at(deadline, refreshed(&state, &headers, &principal, &applied)).await
     {
         body["rows"] = json!(rows);
+    }
+    // What each followed thread is now: a newer choice may have stood, and a
+    // thread with no reply has no row to say so.
+    if !followed.is_empty() {
+        let roots: Vec<[u8; 32]> = followed.into_iter().collect();
+        let read = read_follows(&state, &headers, &principal, 0, roots.len(), Some(&roots));
+        if let Ok(Ok(page)) = tokio::time::timeout_at(deadline, read).await {
+            body["follows"] = json!(page.follows);
+        }
     }
     auth::response(body)
 }

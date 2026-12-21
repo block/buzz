@@ -28,8 +28,10 @@ enum Op {
     Carry,
     /// Carried state from an older client (`carry_state`).
     CarryState(&'static str),
-    /// The stored state: `set_state`'s, or `set_follow`'s.
+    /// The stored state: `set_state`'s, or a `set_follow`'s without a time.
     State(&'static str),
+    /// A `set_follow` with the time the person chose it.
+    FollowAt(Follow, DateTime<Utc>),
 }
 
 /// An intent that names a message: what it does, and the message's id.
@@ -75,6 +77,17 @@ fn operands(intent: &ReadIntent) -> Option<Operands> {
         ReadIntent::SetState { state, .. } => Op::State(state.as_str()),
         // A follow is a thread's: a channel timeline has none.
         ReadIntent::SetFollow { target, .. } if target.root_id.is_none() => return None,
+        ReadIntent::SetFollow {
+            follow,
+            at: Some(at),
+            ..
+        } => {
+            let at = DateTime::from_timestamp(i64::from(*at), 0)?;
+            if at > Utc::now() + chrono::Duration::seconds(MAX_FOLLOW_LEAD_SECONDS) {
+                return None;
+            }
+            Op::FollowAt(*follow, at)
+        }
         ReadIntent::SetFollow { follow, .. } => Op::State(follow.stored()),
     };
     Some(Operands { root, op })
@@ -134,23 +147,35 @@ async fn access(
     match visibility.as_deref() {
         None => Ok(false),
         Some("open") => Ok(true),
-        Some(_) => Ok(sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT pubkey FROM channel_members WHERE community_id=$1 AND channel_id=$2
-             AND pubkey=$3 AND removed_at IS NULL AND role::text <> 'writer'",
-        )
-        .bind(community.as_uuid())
-        .bind(channel)
-        .bind(actor)
-        .fetch_optional(&mut *conn)
-        .await?
-        .is_some()),
+        Some(_) => member(conn, community, actor, channel).await,
     }
+}
+
+/// Whether the person is a member of the channel, as the list joins it.
+async fn member(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8],
+    channel: Uuid,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT pubkey FROM channel_members WHERE community_id=$1 AND channel_id=$2
+         AND pubkey=$3 AND removed_at IS NULL AND role::text <> 'writer'",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .bind(actor)
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some())
 }
 
 struct Message {
     id: Vec<u8>,
     received_at: DateTime<Utc>,
     root: Option<Vec<u8>>,
+    /// A reply by its own tags, with no thread row to name its root.
+    unresolved: bool,
     /// A depth-1 reply broadcast to the channel: part of both timelines.
     broadcast: bool,
 }
@@ -182,14 +207,10 @@ async fn message(
             .map_err(|_| crate::DbError::InvalidData("invalid message tags".into()))?;
         let markers =
             buzz_core::nip10::parse_thread_markers_from_parts(tags.iter().map(Vec::as_slice));
-        if markers.resolve().is_some() && root.is_none() {
-            return Err(crate::DbError::InvalidData(
-                "unresolved message ancestry".into(),
-            ));
-        }
         Ok(Message {
             id,
             received_at,
+            unresolved: markers.resolve().is_some() && root.is_none(),
             root,
             broadcast: row.try_get("broadcast")?,
         })
@@ -247,10 +268,11 @@ async fn valid_target(
         // Deleted roots still own living replies, and so do roots of a kind
         // that is never unread itself (a diff). Validate actual ancestry, not
         // absence of metadata: a missing index row is not a top-level proof.
+        // A reply is never a root, whether or not its own root is known.
         let Some(msg) = message(conn, community, channel, root, None).await? else {
             return Ok(false);
         };
-        if msg.root.as_ref().is_some_and(|r| r != &msg.id) {
+        if msg.unresolved || msg.root.as_ref().is_some_and(|r| r != &msg.id) {
             return Ok(false);
         }
     }
@@ -269,6 +291,7 @@ async fn unfollows_a_dm(
     let ReadIntent::SetFollow {
         target,
         follow: Follow::Unfollowed,
+        ..
     } = intent
     else {
         return Ok(false);
@@ -407,6 +430,45 @@ async fn carry_state(
     .map_err(Into::into)
 }
 
+/// A follow made at `at`: applies only over a choice made before it, so the
+/// order writes arrive in does not matter. `state_set_at` keeps the newest
+/// choice's time. Of two made at once an unfollow wins, as NIP-RS merges them.
+/// `engaged_at` is filled as in [`write`].
+async fn follow_at(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    follow: Follow,
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
+    sqlx::query_scalar(frontier_upsert!(
+        "INSERT INTO personal_read_frontiers AS f
+         (community_id, actor, channel_id, root_id, state, state_set_at, seq, engaged_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,
+            CASE WHEN $5 = 'followed' THEN 'epoch'::timestamptz END)
+         ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
+         SET state=EXCLUDED.state,
+             state_set_at=EXCLUDED.state_set_at,
+             engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
+             seq=EXCLUDED.seq
+         WHERE f.state_set_at IS NULL
+            OR f.state_set_at < EXCLUDED.state_set_at
+            OR (f.state_set_at = EXCLUDED.state_set_at
+                AND EXCLUDED.state = 'muted' AND f.state <> 'muted')"
+    ))
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
+    .bind(follow.stored())
+    .bind(at)
+    .bind(account.seq)
+    .fetch_one(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
 /// "Mark unread from here": the read position moves back to the instant
 /// before the message's arrival, and the context is flagged unread. It only
 /// moves back, so nothing before the message is read by it: a position
@@ -538,6 +600,11 @@ async fn anchor(
     id: &[u8],
 ) -> Result<Option<Message>> {
     let msg = message(conn, community, context.channel, id, Some(&ELIGIBLE_KINDS)).await?;
+    if msg.as_ref().is_some_and(|msg| msg.unresolved) {
+        return Err(crate::DbError::InvalidData(
+            "unresolved message ancestry".into(),
+        ));
+    }
     Ok(msg.filter(|msg| context.holds(msg)))
 }
 
@@ -617,6 +684,11 @@ async fn apply_one(
     if !valid_target(tx.conn(), account, context).await? {
         return Ok(IntentResult::BLOCKED);
     }
+    if matches!(intent, ReadIntent::SetFollow { .. })
+        && !member(tx.conn(), account.community, account.actor, context.channel).await?
+    {
+        return Ok(IntentResult::BLOCKED);
+    }
     if unfollows_a_dm(tx.conn(), account.community, intent).await? {
         return Ok(IntentResult::INVALID);
     }
@@ -634,6 +706,10 @@ async fn apply_one(
             return Ok(IntentResult::applied(changed));
         }
         Op::State(state) => Change::State(state),
+        Op::FollowAt(follow, at) => {
+            let changed = follow_at(tx, account, context, *follow, *at).await?;
+            return Ok(IntentResult::applied(changed));
+        }
     };
     let changed = write(tx, account, context, change).await?;
     Ok(IntentResult::applied(changed))

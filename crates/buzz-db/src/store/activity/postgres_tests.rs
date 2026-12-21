@@ -799,6 +799,7 @@ impl Fixture {
         self.intent(ReadIntent::SetFollow {
             target: self.target(Some(root)),
             follow,
+            at: None,
         })
         .await
     }
@@ -876,6 +877,7 @@ async fn activity_followed_threads_need_no_engagement() {
     let channel = ReadIntent::SetFollow {
         target: f.target(None),
         follow: Follow::Followed,
+        at: None,
     };
     assert_eq!(f.intent(channel).await, IntentOutcome::Invalid);
 
@@ -901,6 +903,248 @@ async fn activity_followed_threads_need_no_engagement() {
     ];
     expected.sort();
     assert_eq!(mentions, expected);
+}
+
+impl Fixture {
+    /// A follow chosen `at` seconds after the base. Whether it changed my row.
+    async fn follow_at(&self, root: &Event, follow: Follow, at: u64) -> bool {
+        self.changed(ReadIntent::SetFollow {
+            target: self.target(Some(root)),
+            follow,
+            at: Some((self.base + at) as u32),
+        })
+        .await
+    }
+
+    async fn leave(&self) {
+        self.db
+            .remove_member(
+                crate::Scope::Channel(self.community, self.channel),
+                &self.me.public_key().to_bytes(),
+                &self.me.public_key().to_bytes(),
+            )
+            .await
+            .expect("leave");
+    }
+
+    /// My thread choices after `after`, as `(root, follow, at)`.
+    async fn follows(&self, after: i64) -> (Vec<(String, Follow, i64)>, i64) {
+        let scope = crate::Scope::User(self.community, self.me.public_key());
+        let page = self
+            .db
+            .personal_thread_follows(scope, after, MAX_LIMIT, None)
+            .await
+            .expect("read follows");
+        assert!(!page.more && !page.reset);
+        let follows = page
+            .follows
+            .into_iter()
+            .map(|f| (f.root_id, f.follow, f.at))
+            .collect();
+        (follows, page.next)
+    }
+}
+
+/// A follow that says when it was chosen applies only over an older choice,
+/// in whatever order they arrive: a late import or a retry changes nothing.
+///
+/// Mutations: drop `follow_at`'s WHERE → RED (the late follow applies); drop
+/// its equal-time arm → RED (the unfollow of the same second is lost).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_dated_follow_never_undoes_a_newer_choice() {
+    use Follow::{Auto, Followed, Unfollowed};
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "topic", 10).await;
+    let stands = |follow, at: u64| vec![(root.id.to_hex(), follow, (f.base + at) as i64)];
+    for (follow, at, changed, then) in [
+        (Followed, 20, true, (Followed, 20)),
+        // The retry of an applied write.
+        (Followed, 20, false, (Followed, 20)),
+        (Unfollowed, 30, true, (Unfollowed, 30)),
+        // The first device's retry, after the second device's unfollow.
+        (Followed, 20, false, (Unfollowed, 30)),
+        // Made in the same second: the unfollow wins, whichever came first.
+        (Followed, 30, false, (Unfollowed, 30)),
+        (Followed, 40, true, (Followed, 40)),
+        (Unfollowed, 40, true, (Unfollowed, 40)),
+        (Auto, 50, true, (Auto, 50)),
+        // The same choice made again later moves only its time.
+        (Auto, 60, false, (Auto, 60)),
+    ] {
+        assert_eq!(
+            f.follow_at(&root, follow, at).await,
+            changed,
+            "{follow:?} {at}"
+        );
+        assert_eq!(
+            f.follows(0).await.0,
+            stands(then.0, then.1),
+            "{follow:?} {at}"
+        );
+    }
+
+    // A choice with no time is made now, so an earlier one never undoes it,
+    // and a mute import does not either.
+    f.follow(&root, Followed).await;
+    assert!(!f.follow_at(&root, Unfollowed, 70).await);
+    let carry = ReadIntent::CarryState {
+        target: f.target(Some(&root)),
+        state: ReadState::Muted,
+    };
+    assert!(!f.changed(carry).await);
+    assert_eq!(f.follows(0).await.0[0].1, Followed);
+
+    // An import with no known time (0) applies where nothing was chosen, and
+    // yields to any real choice.
+    let other = f.post(&f.other, "another", 80).await;
+    let import = |follow| ReadIntent::SetFollow {
+        target: f.target(Some(&other)),
+        follow,
+        at: Some(0),
+    };
+    assert!(f.changed(import(Followed)).await);
+    assert!(f.follow_at(&other, Unfollowed, 90).await);
+    assert!(!f.changed(import(Followed)).await);
+
+    // A time no honest clock could send is refused.
+    let ahead = ReadIntent::SetFollow {
+        target: f.target(Some(&other)),
+        follow: Followed,
+        at: Some((Timestamp::now().as_secs() + 600) as u32),
+    };
+    assert_eq!(f.intent(ahead).await, IntentOutcome::Invalid);
+}
+
+/// The choices read back, a thread with no reply included, in the order they
+/// changed and from where the last read ended. A channel I left hides its
+/// own.
+///
+/// Mutations: drop `state_set_at IS NOT NULL` from `follows_sql` → RED (the
+/// reset is not reported); drop its membership join → RED (the left channel's).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_follows_read_back_without_a_reply() {
+    let f = fixture().await;
+    f.list().await;
+    let first = f.post(&f.other, "no reply yet", 10).await;
+    let second = f.post(&f.other, "nor here", 20).await;
+    assert_eq!(f.follows(0).await, (vec![], 0));
+    f.follow_at(&second, Follow::Unfollowed, 30).await;
+    f.follow_at(&first, Follow::Followed, 40).await;
+    assert!(!f.listed(&first).await, "the list needs a reply");
+    let at = |at: u64| (f.base + at) as i64;
+    let (follows, next) = f.follows(0).await;
+    assert_eq!(
+        follows,
+        [
+            (second.id.to_hex(), Follow::Unfollowed, at(30)),
+            (first.id.to_hex(), Follow::Followed, at(40)),
+        ]
+    );
+    // Nothing since; then only what changed, a reset included. A mark on a
+    // thread never chosen is not a choice.
+    assert_eq!(f.follows(next).await, (vec![], next));
+    let read = f.post(&f.other, "only read", 50).await;
+    f.mark_through(Some(&read), &read).await;
+    f.follow_at(&second, Follow::Auto, 60).await;
+    let (follows, _) = f.follows(next).await;
+    assert_eq!(follows, [(second.id.to_hex(), Follow::Auto, at(60))]);
+
+    // Pages, and a position no account of mine reached.
+    let scope = || crate::Scope::User(f.community, f.me.public_key());
+    let page = f.db.personal_thread_follows(scope(), 0, 1, None).await;
+    let page = page.expect("page");
+    assert_eq!((page.follows.len(), page.more), (1, true));
+    let rest = f.follows(page.next).await.0;
+    assert_eq!(rest.len(), 1);
+    assert_ne!(rest[0].0, page.follows[0].root_id);
+    let ahead =
+        f.db.personal_thread_follows(scope(), i64::MAX, 1, None)
+            .await;
+    assert!(ahead.expect("page").reset);
+
+    f.leave().await;
+    assert_eq!(f.follows(0).await.0, []);
+}
+
+/// A follow no list would show is refused, not reported applied, and a
+/// target that is itself a reply is refused for good, not retried forever.
+///
+/// Mutations: drop the membership check in `apply_one` → RED (applied); drop
+/// `msg.unresolved` from `valid_target` → RED (applied to a reply).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_follow_is_refused_where_no_list_shows_it() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "topic", 10).await;
+    let marker = Tag::parse(["e", &root.id.to_hex(), "", "reply"]).expect("tag");
+    // Stored with no thread row, as before they existed.
+    let reply = f.event(&f.other, 9, "a reply", 20, vec![marker]);
+    f.store(&reply, f.channel, None).await;
+    assert_eq!(
+        f.follow(&reply, Follow::Followed).await,
+        IntentOutcome::Blocked
+    );
+    f.leave().await;
+    assert_eq!(
+        f.follow(&root, Follow::Followed).await,
+        IntentOutcome::Blocked
+    );
+    // Only a follow needs the membership: the channel is open.
+    assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
+}
+
+/// A followed thread I never took part in is checked for a stale row before
+/// the threads I did, however many those are.
+///
+/// Mutation: rank the probe by `engaged_at` alone → RED (the stale preview).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_repair_checks_followed_threads_first() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "their topic", 10).await;
+    let first = f.reply(&f.other, &root, "first", 20).await;
+    f.reply(&f.other, &root, "second", 30).await;
+    f.follow(&root, Follow::Followed).await;
+    // The second reply's write was lost.
+    sqlx::query(
+        "UPDATE thread_heads SET activity_id = $3, activity_text = 'first', \
+             activity_created_at = to_timestamp($4), seen_at = to_timestamp($4), \
+             activity_at = $5 \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(first.id.as_bytes().as_slice())
+    .bind(first.created_at.as_secs() as f64)
+    .bind(f.received(&first).await)
+    .execute(&f.pool)
+    .await
+    .expect("stale row");
+    // As many engaged threads as one read checks, their rows in place.
+    for sql in [
+        "INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, engaged_at) \
+         SELECT $1, $2, $3, sha256(n::text::bytea), now() FROM generate_series(1, 512) n",
+        "INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at) \
+         SELECT $1, sha256(n::text::bytea), $3, now(), now() FROM generate_series(1, 512) n \
+         WHERE $2::bytea IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(f.community.as_uuid())
+            .bind(f.me.public_key().to_bytes().as_slice())
+            .bind(f.channel)
+            .execute(&f.pool)
+            .await
+            .expect("engaged threads");
+    }
+    assert_eq!(
+        preview_text(&f.row(&root.id.to_hex()).await),
+        Some("second")
+    );
 }
 
 /// Leaving the list is reported to a `since` read: `auto` on a followed
@@ -1092,7 +1336,7 @@ async fn activity_a_relay_older_than_follows_reads_a_followed_thread() {
 /// followed stays unread as long as marks come after the carries. A mark sent
 /// with the carried thread's follow clears the flag, and the first mark closes
 /// the carryover for every thread not yet carried. A follow import
-/// (follow-up 10430-6) has to keep this order.
+/// has to keep this order.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_follow_keeps_carried_unread() {
@@ -1168,6 +1412,7 @@ async fn activity_a_dm_thread_cannot_be_unfollowed() {
     let unfollow = ReadIntent::SetFollow {
         target: f.target(Some(&asked)),
         follow: Follow::Unfollowed,
+        at: None,
     };
     let result =
         f.db.apply_personal_read_intent(
@@ -3558,6 +3803,7 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
             ReadIntent::SetFollow {
                 target: f.target(Some(&ping)),
                 follow: Follow::Followed,
+                at: None,
             },
             IntentOutcome::Applied,
         ),
@@ -4125,6 +4371,7 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
         f.changed(ReadIntent::SetFollow {
             target: thread_target.clone(),
             follow: Follow::Followed,
+            at: None,
         })
         .await
     );

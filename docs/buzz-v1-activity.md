@@ -20,8 +20,8 @@ Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
 NIP-11 `supported_extensions` (see [Compatibility](#compatibility)). It lists
-[`buzz-v1-thread-follow`](#thread-follows) and [`buzz-v1-carry-state`](#writes)
-wherever it serves `/buzz/v1`, and [`buzz-v1-read-state-signal`](#read-state-signal)
+[`buzz-v1-thread-follow`](#thread-follows), [`buzz-v1-follow-sync`](#follow-sync)
+and [`buzz-v1-carry-state`](#writes) wherever it serves `/buzz/v1`, and [`buzz-v1-read-state-signal`](#read-state-signal)
 once the operator enables it ([Rollout](#read-state-signal-rollout)). Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
 finds a version other than 2 shows no read state. Use the requesting origin
@@ -483,35 +483,26 @@ again.
   and [all its retries](#compatibility). Otherwise use the legacy
   `set_state` import. That path can overwrite a newer choice, including
   when an old replica answers discovery during a rolling upgrade.
-- **Leave follows on NIP-RS for now.** A client keeps reading and writing a
-  person's follows in its own synced follows, as before, and sends no
-  `set_follow` yet, not even for a follow or unfollow the person makes now.
-  Telling the relay about follows, the person's live changes and their
-  existing follows alike, is one later step (follow-up 10430-6). Until then
-  the relay holds no follows, and lists a thread by engagement, a mute or an
-  unread flag, as before. Two things are missing first:
-  - **A read of a follow by thread root** (follow-up 10430-5). The list shows
-    a thread only once it has a reply, so a follow on a message with no reply
-    yet cannot be read back from the relay (see [Limits](#limits)).
-  - **Writes that cannot overwrite a newer choice** (follow-up 10430-6): a
-    `set_follow` applied only while the thread's state on the relay is still
-    what the client last saw, retries included. NIP-RS keeps the newest
-    choice by when the person made it; the relay keeps whichever write
-    arrived last.
-
-  Sending follows before then would race in four ways:
-  - A delayed or retried `set_follow`, live or imported, would re-follow a
-    thread the person had since unfollowed on another device, because a
-    write replaces the stored state, and its replies would count as unread
-    again.
-  - On first use, a reply that arrived after the client took its NIP-RS
-    state but before the account started would already be below the
-    account's start, so an import could not keep it unread.
-  - A `mark_through` sent to restore what NIP-RS showed as read would clear
-    a manual unread the person had since set on another device, even when
-    the read position did not move.
-  - A `mark_through` sent along with a follow would do the same, even after
-    the carryover has closed.
+- **Follow through this API when `supported_extensions` lists
+  `buzz-v1-follow-sync`.** Without it, leave follows on NIP-RS and send no
+  `set_follow`: an undated one overwrites a newer choice. With it, merge the
+  relay's follows ([`GET /me/follows`](#follow-sync)) with the ones the
+  client holds: per thread, the greatest `at` wins, and of two at one second
+  the unfollow. Then send a `set_follow` with its own `at` for each choice the
+  relay lacks or has older. A follow made now, one made offline, a retry and
+  the first import from NIP-RS are all that one step, and any order is safe.
+  - Give a choice made now an `at` later than the one it replaces, even if
+    that is ahead of the device's clock.
+  - Read `/me/follows` from the start once, then from its `next` when you
+    read `since`. Keep `next` only once its page is applied.
+  - Retry `unknown`. Do not retry `blocked`. An `invalid` can come from a relay
+    that is not upgraded yet: keep the choice and send it in a later session,
+    and never send it again without `at`.
+  - Take the NIP-RS unread state ([Moving over](#moving-over-from-nip-rs))
+    after the account has started. A reply that arrives between the two is
+    otherwise below the account's start, and read.
+  - Keep writing follows to NIP-RS while clients that read them only there
+    are in use.
 - **Mark read only when the person reads.** A client sends `mark_through`
   when the person opens or scrolls a conversation or thread, never as a side
   effect of following, unfollowing or moving state over.
@@ -534,7 +525,7 @@ buzz-mobile for the mobile app.
  {"type":"carry_unread","target":{"channel_id":"<uuid>"}},
  {"type":"carry_state","target":{"channel_id":"<uuid>"},"state":"muted"},
  {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"},
- {"type":"set_follow","target":{"channel_id":"<uuid>","root_id":"<64-hex>"},"follow":"followed"}
+ {"type":"set_follow","target":{"channel_id":"<uuid>","root_id":"<64-hex>"},"follow":"followed","at":1731550000}
 ]}
 ```
 
@@ -588,8 +579,10 @@ The two keep independent read positions.
   followed thread either one ends the follow.
 - **`set_follow`** (extension `buzz-v1-thread-follow`) sets a thread to `followed`,
   `unfollowed` or `auto`. It is `invalid` on a channel target, and an
-  `unfollowed` is `invalid` on a thread in a DM. See
-  [Thread follows](#thread-follows).
+  `unfollowed` is `invalid` on a thread in a DM. It is `blocked` in a channel
+  the person is not a member of, open ones included, because no read shows
+  them its threads. `at` (extension `buzz-v1-follow-sync`) is when the person
+  chose it. See [Thread follows](#thread-follows).
 
 ### Thread follows
 
@@ -606,9 +599,47 @@ Only `set_follow` writes `followed`, and rows report it as state `default`
 with `follow: "followed"`, so a client that predates follows never meets a
 state it does not know. The relay names this addition `buzz-v1-thread-follow`
 in NIP-11 `supported_extensions`, listed only where `/buzz/v1` is served; a
-client sends `set_follow` only when it is listed. Clients send none yet:
-follows stay on NIP-RS until follow-ups 10430-5 and 10430-6 land
-([What a client does](#what-a-client-does)).
+client sends `set_follow` only when it is listed.
+
+<a id="follow-sync"></a>
+#### Follow sync
+
+Extension `buzz-v1-follow-sync`: a follow that says when the person chose it,
+and a read of every choice.
+
+**`at`** on a `set_follow` is that time, in Unix seconds, as in a NIP-RS follow
+entry. The choice applies only when the thread's state on the relay was chosen
+earlier, or at no recorded time; at the same second, an `unfollowed` applies
+over another choice and nothing else does. This is the NIP-RS merge rule, so
+the outcome is the same in whatever order writes arrive. An older choice is
+`applied` and changes nothing. `at` more than 120 seconds ahead of the relay's
+clock is `invalid`, so a wrong clock cannot hold a thread for good. Without
+`at` the choice always applies, as if made now.
+
+**`GET /buzz/v1/me/follows`** returns the threads the person followed,
+unfollowed or reset, in the order they last changed, in channels they are a
+member of. A thread with no reply, which the list leaves out, is included.
+
+| Parameter | Meaning |
+|---|---|
+| `after` | The `next` of an earlier read: only what changed after it. Default 0: all of them. |
+| `limit` | Threads per page, 1–500, default 100. |
+
+```json
+{"follows":[{"channel_id":"<uuid>","root_id":"<64-hex>","follow":"followed","at":1731550000}],
+ "next":412,"more":false,"reset":false}
+```
+
+`next` is the position to read from: the next page while `more` is true, and
+what changed since then later. A thread may be returned again unchanged,
+because a mark in it moves it too. `at` is 0 when no time was recorded.
+A thread muted with `set_state` is `unfollowed`, as its row is. `reset: true`
+means the relay has not reached `after`, as when it was restored from a
+backup: read from the start. Joining a channel does not return choices made in
+it before `after`; read from the start to get them.
+
+A `POST` that applied a `set_follow` also returns `follows`, in this shape: what
+each of those threads is now, which is the newer choice when that one stood.
 
 A follow also gives the row an engagement time of the Unix epoch when it has
 none, and keeps a real one. A relay older than follows reads a thread's unread
@@ -855,11 +886,11 @@ These are accepted. Each is rare, and the counters above watch the first two.
   once that time has passed.
 - Threads you neither followed, muted nor flagged leave the list 30 days
   after you were last part of them.
-- A follow on a thread with no reply yet cannot be read back: the list shows
-  a thread only once it has a reply, and no other read returns a follow. So
-  clients keep follows on NIP-RS and send no `set_follow` until a read by
-  thread root (follow-up 10430-5) and writes that cannot overwrite a newer
-  choice (follow-up 10430-6) exist.
+- A follow on a thread with no reply yet is returned by `/me/follows` only:
+  the list shows a thread once it has a reply.
+- A relay from before `buzz-v1-follow-sync` answers a `set_follow` with `at` as
+  `invalid` and has no `/me/follows`, so both can fail while a rolling upgrade
+  is under way.
 - Mention rows written before this migration have no arrival time and are not
   listed or counted until the backfill below fills them, for the last 30 days.
 - The unread mention total, and each page of the mention feed, examines at
@@ -870,12 +901,12 @@ These are accepted. Each is rare, and the counters above watch the first two.
   operator backfill rebuilds the person's rows; the rule applies to new
   writes.
 - A read looks for a missing thread row in every thread on the person's
-  list, but checks only the 512 most recently engaged threads for a stale
-  one. For a person on more than 512 threads, an older thread whose row is
+  list, but checks only 512 threads for a stale one: those the person
+  follows, then the most recently engaged. For a person on more, a thread
+  past those whose row is
   stale (its write was lost, the row exists) stays stale until its next
   write, or a read that names it. A thread on the list only because it is
-  followed, muted or flagged unread has no recent engagement time (a follow's
-  is the epoch) and is checked last. This is the same loss as the lost-write
+  muted or flagged unread has no recent engagement time and is checked last. This is the same loss as the lost-write
   limits above.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message

@@ -641,6 +641,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
                     expected.push("buzz-v1-carry-state");
+                    expected.push("buzz-v1-follow-sync");
                 }
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");
@@ -999,6 +1000,56 @@ async fn accessory_set_follow_round_trip() {
         (&json!(false), &json!("muted"))
     );
     assert!(row.get("follow").is_none(), "{page}");
+}
+
+/// `buzz-v1-follow-sync` over the wire: a dated follow of a message with no
+/// reply is answered with what the thread is now, and read back by
+/// `GET /me/follows`, whose `next` continues; an older choice changes nothing
+/// and says so.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_dated_follows_read_back() {
+    let f = Accessory::new().await;
+    f.join(&f.other).await;
+    let root = f.post("no reply yet", 10, false).await;
+    let empty = f.get("/buzz/v1/me/follows").await;
+    assert_eq!(
+        empty,
+        json!({"follows":[],"next":0,"more":false,"reset":false})
+    );
+    let target = json!({"channel_id": f.channel, "root_id": root});
+    let follow = |follow: &str, at: u64| json!({"type":"set_follow","target":target,"follow":follow,"at":at});
+    let stands = |follow: &str, at: u64| json!([{"channel_id": f.channel, "root_id": root, "follow": follow, "at": at}]);
+    let (older, newer) = (f.base, f.base + 20);
+    let result = f.write(json!([follow("unfollowed", newer)])).await;
+    assert_eq!(result["rows"], json!([]), "{result}");
+    assert_eq!(result["follows"], stands("unfollowed", newer), "{result}");
+    let result = f.write(json!([follow("followed", older)])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["follows"], stands("unfollowed", newer), "{result}");
+
+    let page = f.get("/buzz/v1/me/follows").await;
+    assert_eq!(page["follows"], stands("unfollowed", newer), "{page}");
+    let next = page["next"].as_i64().expect("next");
+    let path = format!("/buzz/v1/me/follows?after={next}&limit=1");
+    assert_eq!(f.get(&path).await["follows"], json!([]));
+    let result = f.write(json!([follow("followed", newer + 1)])).await;
+    assert_eq!(result["follows"], stands("followed", newer + 1), "{result}");
+    assert_eq!(f.get(&path).await["follows"], stands("followed", newer + 1));
+    assert_eq!(
+        f.get("/buzz/v1/me/follows?after=999999").await["reset"],
+        true
+    );
+
+    // Other writes carry no follows, and a bad query is refused.
+    let mark = json!({"type":"mark_through","target":target,"message_id":root});
+    assert!(f.write(json!([mark])).await.get("follows").is_none());
+    for query in ["after=-1", "limit=0", "limit=501", "roots=a"] {
+        let path = format!("/buzz/v1/me/follows?{query}");
+        let auth = proof(&f.actor, &f.host, &path, "GET", None);
+        let (status, _) = request(f.state.clone(), &f.host, &path, "GET", Some(&auth), b"").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
 }
 
 /// Reading a reply broadcast to the channel in its thread reads the
