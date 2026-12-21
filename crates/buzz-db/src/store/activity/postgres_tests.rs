@@ -9,6 +9,10 @@ use crate::{
         Follow, IntentOutcome, IntentResult, ReadIntent, ReadState, ReadTarget,
         DEFAULT_RETENTION_SECONDS,
     },
+    scheduled_send::{
+        mark_schedule_sent_in_transaction, ActiveSchedule, InstructionOutcome, MarkSentOutcome,
+        OwnerProvenance, PendingSchedule, ScheduleInstruction,
+    },
     Db,
 };
 use buzz_core::{channel::MemberRole, CommunityId};
@@ -2625,6 +2629,7 @@ async fn activity_late_write_restores_no_erased_preview() {
     f.store(&edit, f.channel, None).await;
     let late = super::writer::LateWrite {
         head: Some((&head, f.received(&head).await)),
+        other: None,
         edit: Some((&edit, *head.id.as_bytes())),
         reply: Some((*root.id.as_bytes(), &reply, f.received(&reply).await)),
     };
@@ -4172,4 +4177,802 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
         (totals.dm, totals.channel, totals.thread, totals.mention),
         (2, 2, 1, 1)
     );
+}
+
+impl Fixture {
+    /// My message at its scheduled time, as the relay sends it: stored in the
+    /// transaction that ends its schedule as sent.
+    async fn release(&self, event: &Event, reply: Option<(&Event, bool)>) {
+        let schedule_id = Uuid::new_v4().simple().to_string();
+        let due = event.created_at.as_secs() as i64;
+        let instruction = self.event(&self.me, 30360, &schedule_id, 0, vec![]);
+        let stored = self
+            .db
+            .store_schedule_instruction(
+                self.community,
+                &ScheduleInstruction {
+                    event: &instruction,
+                    schedule_id: &schedule_id,
+                    generation: 1,
+                    active: Some(ActiveSchedule {
+                        not_before: due,
+                        channel_id: self.channel,
+                        owner: None,
+                        owner_provenance: OwnerProvenance::None,
+                    }),
+                    max_pending: 100,
+                    nip_fi: None,
+                    disconnect_modes: &[],
+                },
+                due,
+            )
+            .await
+            .expect("store instruction");
+        assert_eq!(stored, InstructionOutcome::Stored);
+
+        let at = |event: &Event| {
+            DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+        };
+        let mut tx = self
+            .db
+            .begin_event_write_transaction(crate::WriteScope::Channel(self.community, self.channel))
+            .await
+            .expect("release transaction");
+        let (_, inserted) = crate::event::insert_event_with_thread_metadata_in_transaction(
+            &mut tx,
+            event,
+            Some(self.channel),
+            reply.map(|(parent, broadcast)| ThreadMetadataParams {
+                event_id: event.id.as_bytes(),
+                event_created_at: at(event),
+                channel_id: self.channel,
+                parent_event_id: Some(parent.id.as_bytes()),
+                parent_event_created_at: Some(at(parent)),
+                root_event_id: Some(parent.id.as_bytes()),
+                root_event_created_at: Some(at(parent)),
+                depth: 1,
+                broadcast,
+            }),
+        )
+        .await
+        .expect("store released message");
+        assert!(inserted);
+        let status = self.event(&self.other, 30361, &schedule_id, 0, vec![]);
+        let ended = mark_schedule_sent_in_transaction(
+            &mut tx,
+            &PendingSchedule {
+                author: &self.me.public_key().to_bytes(),
+                schedule_id: &schedule_id,
+                generation: 1,
+            },
+            None,
+            300,
+            || Ok((due, status)),
+        )
+        .await
+        .expect("end the schedule");
+        assert!(matches!(ended, MarkSentOutcome::Sent(_)), "{ended:?}");
+        tx.commit().await.expect("commit release");
+        flush().await;
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    /// My top-level message, sent for me at its scheduled time.
+    async fn release_post(&self, text: &str, offset: u64) -> Event {
+        let event = self.event(&self.me, 9, text, offset, vec![]);
+        self.release(&event, None).await;
+        event
+    }
+
+    /// `(preview, unread, id read through)` of a row.
+    async fn seen(&self, id: &str) -> (String, bool, Option<String>) {
+        let row = self.row(id).await;
+        let text = preview_text(&row).expect("a preview").to_owned();
+        (text, row.unread, anchor(&row).0)
+    }
+}
+
+/// A scheduled message becomes the conversation's preview and is never unread
+/// for its author, but it does not read what came before it. A list, a `since`
+/// read and a rebuilt row all agree. A post the author makes themselves does
+/// read what came before it.
+///
+/// Mutations: end a schedule without `activity::released` → RED (the first
+/// release moves the position); drop `other` from the read → RED (`unseen`
+/// reads as read after the release); let it be the reader's own → RED (`on
+/// time` is unread); drop it from the fill → RED (after `forget`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_scheduled_message_leaves_earlier_messages_unread() {
+    let f = fixture().await;
+    let marker = f.list().await.marker.expect("marker");
+    let channel = f.channel.to_string();
+    let seen = |text: &str, unread: bool, through: &Event| (text.into(), unread, hex(through));
+
+    f.post(&f.other, "hello", 10).await;
+    let mine = f.post(&f.me, "mine", 20).await;
+    assert_eq!(f.seen(&channel).await, seen("mine", false, &mine));
+
+    // Nothing unread before it: the message itself is not unread for me.
+    f.release_post("on time", 30).await;
+    assert_eq!(f.seen(&channel).await, seen("on time", false, &mine));
+    // Nor when a relay from before `other` made it the head, after the message
+    // that followed it was deleted.
+    sqlx::query(
+        "UPDATE channel_heads SET other_id = head_id, other_created_at = head_created_at, \
+            other_received_at = head_received_at WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("name the head twice");
+    assert_eq!(f.seen(&channel).await, seen("on time", false, &mine));
+
+    let unseen = f.event(&f.other, 9, "unseen", 40, vec![f.tag_me()]);
+    f.store(&unseen, f.channel, None).await;
+    assert_eq!(f.seen(&channel).await, seen("unseen", true, &mine));
+    let later = f.release_post("later", 50).await;
+    assert_eq!(f.seen(&channel).await, seen("later", true, &mine));
+    assert_eq!(f.mention_ids(true).await, [(unseen.id.to_hex(), true)]);
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!((totals.channel, totals.mention), (1, 1));
+    // The same in a `since` read, and once the shared row is rebuilt.
+    let since = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert_eq!(since.rows.len(), 1);
+    assert!(since.rows[0].unread);
+    f.forget().await;
+    assert_eq!(f.seen(&channel).await, seen("later", true, &mine));
+
+    // Reading to the preview clears it, and so does a post of my own.
+    assert_eq!(f.mark_through(None, &later).await, IntentOutcome::Applied);
+    assert_eq!(f.seen(&channel).await, seen("later", false, &later));
+    f.post(&f.other, "more", 60).await;
+    f.release_post("again", 70).await;
+    assert_eq!(f.seen(&channel).await, seen("again", true, &later));
+    let back = f.post(&f.me, "back", 80).await;
+    assert_eq!(f.seen(&channel).await, seen("back", false, &back));
+    assert!(f.mention_ids(true).await.is_empty());
+}
+
+/// The same in a thread. A scheduled reply also makes its author part of a
+/// thread they had not been in.
+///
+/// Mutations: drop the thread from `released`'s kept rows → RED (`theirs` is
+/// not listed); drop `other` from the read → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_scheduled_reply_leaves_earlier_replies_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let thread = root.id.to_hex();
+    let mine = f.reply(&f.me, &root, "a detail", 20).await;
+    f.reply(&f.other, &root, "an answer", 30).await;
+    let release = |text: &str, offset| f.event(&f.me, 9, text, offset, vec![]);
+
+    let bump = release("bump", 40);
+    f.release(&bump, Some((&root, false))).await;
+    assert_eq!(f.seen(&thread).await, ("bump".into(), true, hex(&mine)));
+    let totals = f.list().await.totals.expect("totals");
+    assert_eq!((totals.channel, totals.thread), (0, 1));
+    assert_eq!(
+        f.mark_through(Some(&root), &bump).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(f.seen(&thread).await, ("bump".into(), false, hex(&bump)));
+    // What was read before it stays read.
+    f.release(&release("nudge", 45), Some((&root, false))).await;
+    assert_eq!(f.seen(&thread).await, ("nudge".into(), false, hex(&bump)));
+
+    // A broadcast reply is in both timelines and moves neither.
+    f.reply(&f.other, &root, "one more", 50).await;
+    let theirs = f.post(&f.other, "a new topic", 60).await;
+    let both = release("to both", 70);
+    f.release(&both, Some((&root, true))).await;
+    assert_eq!(f.seen(&thread).await, ("to both".into(), true, hex(&bump)));
+    assert_eq!(
+        f.seen(&f.channel.to_string()).await,
+        ("to both".into(), true, hex(&root))
+    );
+
+    let first = release("my first here", 80);
+    f.release(&first, Some((&theirs, false))).await;
+    let joined = f.row(&theirs.id.to_hex()).await;
+    assert_eq!(preview_text(&joined), Some("my first here"));
+    assert!(!joined.unread, "no one else has replied");
+}
+
+impl Fixture {
+    /// Store more events of `kind` than one rebuild reads, without the writer
+    /// seeing them. They are signed at `offset` and arrive now, as replies to
+    /// `root` when it is given.
+    async fn burst(&self, kind: i32, root: Option<&Event>, offset: u64) {
+        sqlx::query(
+            "INSERT INTO events (community_id, id, pubkey, created_at, received_at, kind, tags, \
+                content, sig, channel_id) \
+             SELECT $1, sha256(convert_to($4::text || g, 'UTF8')), $2, to_timestamp($4), \
+                clock_timestamp(), $6, '[]', '+', ''::bytea, $3 \
+             FROM generate_series(1, $5) g",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.other.public_key().to_bytes().as_slice())
+        .bind(self.channel)
+        .bind((self.base + offset) as i64)
+        .bind(FILL_SCAN + 1)
+        .bind(kind)
+        .execute(&self.pool)
+        .await
+        .expect("store a burst of events");
+        let Some(root) = root else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO thread_metadata (community_id, event_created_at, event_id, channel_id, \
+                parent_event_id, root_event_id, depth) \
+             SELECT $1, created_at, id, channel_id, $4, $4, 1 FROM events \
+             WHERE community_id = $1 AND channel_id = $2 AND created_at = to_timestamp($3)",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.channel)
+        .bind((self.base + offset) as i64)
+        .bind(root.id.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await
+        .expect("store their thread entries");
+    }
+
+    /// Store `event` with its hand-off to the writer lost.
+    async fn lose(&self, event: &Event, reply: Option<(&Event, bool)>) {
+        set_writer_enabled(false);
+        self.store(event, self.channel, reply).await;
+        set_writer_enabled(true);
+    }
+
+    /// Have the stored `event` arrive at `at`.
+    async fn arrive(&self, event: &Event, at: DateTime<chrono::Utc>) {
+        sqlx::query("UPDATE events SET received_at = $3 WHERE community_id = $1 AND id = $2")
+            .bind(self.community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .bind(at)
+            .execute(&self.pool)
+            .await
+            .expect("set arrival");
+    }
+
+    /// The ids of the row's newest message and of the newest by anyone other
+    /// than its author, as stored.
+    async fn newest(&self, root: Option<&Event>) -> (Option<String>, Option<String>) {
+        let (table, id, key, value) = match root {
+            Some(root) => (
+                "thread_heads",
+                "activity_id",
+                "encode(root_id, 'hex')",
+                root.id.to_hex(),
+            ),
+            None => (
+                "channel_heads",
+                "head_id",
+                "channel_id::text",
+                self.channel.to_string(),
+            ),
+        };
+        let row: (Option<Vec<u8>>, Option<Vec<u8>>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {id}, other_id FROM {table} WHERE community_id = $1 AND {key} = $2"
+        )))
+        .bind(self.community.as_uuid())
+        .bind(value)
+        .fetch_one(&self.pool)
+        .await
+        .expect("stored row");
+        (row.0.map(hex::encode), row.1.map(hex::encode))
+    }
+}
+
+/// Relays can write a row's messages in any order. The row still ends up with
+/// its newest message and the newest by anyone other than that one's author.
+///
+/// Mutation: break any branch of `other_sql` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_any_write_order_keeps_the_newest_two_authors() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 1).await;
+    let third = Keys::generate();
+    // Newest last: `m5` is the head, and `m3` the newest by anyone else.
+    let authors = [&f.other, &third, &f.me, &f.other, &f.me, &f.me];
+    let mut messages = Vec::new();
+    for (i, author) in authors.into_iter().enumerate() {
+        let event = f.event(author, 9, &format!("m{i}"), 10 + i as u64, vec![]);
+        f.lose(&event, Some((&root, true))).await;
+        let received = f.received(&event).await;
+        messages.push((event, received));
+    }
+    let want = (hex(&messages[5].0), hex(&messages[3].0));
+    let mut order: Vec<usize> = (0..messages.len()).collect();
+    for round in 0..60 {
+        // A different order each round, the same on every run.
+        order.rotate_left(1 + round % 5);
+        order.swap(round % 6, (round / 6) % 6);
+        f.forget().await;
+        for &i in &order {
+            let (event, received) = &messages[i];
+            let late = super::writer::LateWrite {
+                head: Some((event, *received)),
+                reply: Some((*root.id.as_bytes(), event, *received)),
+                ..Default::default()
+            };
+            super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+        }
+        assert_eq!(f.newest(None).await, want, "channel, written {order:?}");
+        assert_eq!(
+            f.newest(Some(&root)).await,
+            want,
+            "thread, written {order:?}"
+        );
+    }
+}
+
+/// Someone else's message is still unread when another relay writes it only
+/// after the scheduled one that followed it. A `since` read reports its channel
+/// and thread, though `other` is all that changed on them.
+///
+/// Mutation: leave `updated_at` alone when only `other` changes, on either row
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_message_written_after_a_scheduled_one_is_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 40).await;
+    f.reply(&f.me, &root, "a detail", 41).await;
+    let sent = f.event(&f.me, 9, "on time", 60, vec![]);
+    f.release(&sent, Some((&root, true))).await;
+    f.age().await;
+    let marker = f.list().await.marker.expect("marker");
+    let late = f.event(&f.other, 9, "late", 50, vec![]);
+    f.lose(&late, Some((&root, true))).await;
+    let received = f.received(&sent).await - chrono::Duration::microseconds(1);
+    f.arrive(&late, received).await;
+    let late = super::writer::LateWrite {
+        head: Some((&late, received)),
+        reply: Some((*root.id.as_bytes(), &late, received)),
+        ..Default::default()
+    };
+    super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+    let since = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    for id in [f.channel.to_string(), root.id.to_hex()] {
+        let row = since.rows.iter().find(|row| row.id == id);
+        let row = row.expect("the row changed");
+        assert_eq!(preview_text(row), Some("on time"));
+        assert!(row.unread);
+    }
+}
+
+/// A read repairs `other` as it repairs the head. It finds a message whose
+/// hand-off was lost, or that a relay from before the column passed over, and
+/// falls back to the one before when `other` is deleted.
+///
+/// Mutations: drop `other` from the arrival probe of `channel_wanting` or
+/// `thread_wanting` → RED (`lost`); drop its liveness check there or in the
+/// rebuild → RED (after the first deletion).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_read_repairs_what_a_scheduled_message_followed() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let (channel, thread) = (f.channel.to_string(), root.id.to_hex());
+    let seen = f.post(&f.other, "seen", 20).await;
+    let seen_reply = f.reply(&f.other, &root, "seen reply", 20).await;
+    f.mark_through(None, &seen).await;
+    f.mark_through(Some(&root), &seen_reply).await;
+    let expect = async |unread: bool, step: &str| {
+        let want = |text: &str, through: &Event| (text.to_owned(), unread, hex(through));
+        assert_eq!(f.seen(&channel).await, want("later", &seen), "{step}");
+        assert_eq!(
+            f.seen(&thread).await,
+            want("later reply", &seen_reply),
+            "{step}"
+        );
+    };
+
+    let first = f.post(&f.other, "first", 30).await;
+    let first_reply = f.reply(&f.other, &root, "first reply", 30).await;
+    f.delete(&first).await;
+    f.delete(&first_reply).await;
+    let lost = f.event(&f.other, 9, "lost", 40, vec![]);
+    f.lose(&lost, None).await;
+    let lost_reply = f.event(&f.other, 9, "lost reply", 41, vec![]);
+    f.lose(&lost_reply, Some((&root, false))).await;
+    f.release_post("later", 50).await;
+    let reply = f.event(&f.me, 9, "later reply", 51, vec![]);
+    f.release(&reply, Some((&root, false))).await;
+    expect(true, "a lost one is found").await;
+
+    let last = f.event(&f.other, 9, "last", 45, vec![]);
+    let last_reply = f.event(&f.other, 9, "last reply", 46, vec![]);
+    for (event, reply) in [(&last, None), (&last_reply, Some((&root, false)))] {
+        f.lose(event, reply).await;
+        // Between the lost one and the scheduled one.
+        let after = f.received(&lost_reply).await + chrono::Duration::microseconds(1);
+        f.arrive(event, after).await;
+    }
+    expect(true, "a newer lost one is found").await;
+    assert_eq!(f.newest(None).await.1, hex(&last));
+    assert_eq!(f.newest(Some(&root)).await.1, hex(&last_reply));
+    f.delete(&last).await;
+    f.delete(&last_reply).await;
+    expect(true, "the one before it is still unread").await;
+    f.delete(&lost).await;
+    f.delete(&lost_reply).await;
+    expect(false, "nothing unread is left").await;
+}
+
+/// Deleting `other` leaves the newest message on its row, even when more has
+/// happened since than a rebuild reads: reactions in the channel, and diffs in
+/// the thread.
+///
+/// Mutation: clear the whole row when only `other` is deleted → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_deleting_a_message_behind_the_newest_keeps_the_newest() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "my question", 10).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    let aside = f.post(&f.other, "an aside", 20).await;
+    f.reply(&f.me, &root, "thanks", 30).await;
+    let newest = f.post(&f.me, "all done", 30).await;
+    f.burst(7, None, 40).await;
+    f.burst(40008, Some(&root), 50).await;
+    f.list().await;
+    f.delete(&answer).await;
+    f.delete(&aside).await;
+    let (channel, thread) = (f.channel.to_string(), root.id.to_hex());
+    assert_eq!(
+        f.seen(&channel).await,
+        ("all done".into(), false, hex(&newest))
+    );
+    assert_eq!(f.seen(&thread).await.0, "thanks");
+    assert_eq!(f.newest(None).await.1, None);
+    assert_eq!(f.newest(Some(&root)).await.1, None);
+}
+
+/// A relay from before `other` clears a deleted head and leaves `other` behind.
+/// One read repairs the row. If `other` is live it is now the head, and the row
+/// gets a new `other`. If it is deleted too it is cleared, so the row does not
+/// ask for a rebuild on every read.
+///
+/// Mutations: clear `other` only on a row with a head → RED (still wanting);
+/// keep a live one on a row without a head → RED (the head names itself).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_row_an_older_relay_cleared_is_repaired_once() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "a question", 10).await;
+    let first = f.reply(&f.other, &root, "first", 20).await;
+    let mine = f.post(&f.me, "mine", 30).await;
+    let my_reply = f.reply(&f.me, &root, "my reply", 30).await;
+    let gone = f.post(&f.other, "gone", 40).await;
+    let gone_reply = f.reply(&f.other, &root, "gone reply", 40).await;
+    let clear_heads = async || {
+        for sql in [
+            "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL, \
+                head_received_at = NULL, head_pubkey = NULL, head_text = NULL, seen_at = NULL \
+             WHERE community_id = $1",
+            "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL, \
+                activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
+                seen_at = NULL \
+             WHERE community_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(f.community.as_uuid())
+                .execute(&f.pool)
+                .await
+                .expect("clear the head as an older relay does");
+        }
+    };
+    let me = f.me.public_key().to_bytes();
+    let wanting = async || {
+        let mut conn = f.pool.acquire().await.expect("connection");
+        let channels = fill::wanting_channels(&mut conn, f.community, &me, None).await;
+        let threads = fill::wanting_threads(&mut conn, f.community, &me, None).await;
+        (
+            channels.expect("channels").len(),
+            threads.expect("threads").len(),
+        )
+    };
+
+    // `other` is live, and is the newest message left.
+    f.delete(&gone).await;
+    f.delete(&gone_reply).await;
+    clear_heads().await;
+    assert_eq!(f.newest(None).await, (None, hex(&mine)));
+    f.list().await;
+    assert_eq!(f.newest(None).await, (hex(&mine), hex(&root)));
+    assert_eq!(f.newest(Some(&root)).await, (hex(&my_reply), hex(&first)));
+
+    // Every message is deleted, `other` included.
+    for event in [&root, &first, &mine, &my_reply] {
+        f.delete(event).await;
+    }
+    clear_heads().await;
+    assert_eq!(f.newest(None).await, (None, hex(&root)));
+    assert_eq!(wanting().await, (1, 1));
+    f.list().await;
+    assert_eq!(f.newest(None).await, (None, None));
+    assert_eq!(f.newest(Some(&root)).await, (None, None));
+    assert_eq!(wanting().await, (0, 0));
+}
+
+/// Reading a broadcast reply in its thread still reads the conversation when
+/// the author's own scheduled message became the conversation's preview after
+/// it. `IntentResult::conversation`, `since`, and thread "mark unread from
+/// here" all agree.
+///
+/// Mutations: check only `head_*` in `HEAD_READ_IN_THREAD`, `changed_sql`, or
+/// `head_in_thread` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_broadcast_reply_behind_a_scheduled_message_is_read_in_its_thread() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 20, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    let scheduled = f.release_post("on time", 30).await;
+    assert_eq!(f.newest(None).await, (hex(&scheduled), hex(&broadcast)));
+    assert!(f.conversation().await.unread);
+
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    let read = f
+        .intent_result(ReadIntent::MarkThrough {
+            target: f.target(Some(&root)),
+            message_id: broadcast.id.to_hex(),
+        })
+        .await;
+    assert_eq!(read.outcome, IntentOutcome::Applied);
+    assert!(
+        read.conversation,
+        "write response must include conversation"
+    );
+    assert!(!f.conversation().await.unread);
+
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("since must report conversation");
+    assert!(!conversation.unread);
+    assert_eq!(page.totals.expect("totals").channel, 0);
+
+    let unread_from = f
+        .intent_result(ReadIntent::MarkUnread {
+            target: f.target(Some(&root)),
+            message_id: Some(broadcast.id.to_hex()),
+        })
+        .await;
+    assert_eq!(unread_from.outcome, IntentOutcome::Applied);
+    assert!(unread_from.conversation);
+    assert!(f.conversation().await.unread);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mixed_batch_promotes_the_live_message_with_its_edit() {
+    let f = fixture().await;
+    let root = f.post(&f.me, "root", 1).await;
+    let other = f.event(&f.other, 9, "first", 10, vec![]);
+    let head = f.event(&f.me, 9, "second", 20, vec![]);
+    for event in [&other, &head] {
+        f.lose(event, Some((&root, true))).await;
+    }
+    let edit = f.event(
+        &f.other,
+        40003,
+        "edited",
+        30,
+        vec![Tag::parse(["e", &other.id.to_hex()]).expect("tag")],
+    );
+    f.lose(&edit, None).await;
+    let first = f.received(&other).await;
+    let second = f.received(&head).await;
+    for deleted in [false, true] {
+        if deleted {
+            f.delete(&head).await;
+        }
+        f.forget().await;
+        let late = super::writer::LateWrite {
+            head: Some((&head, second)),
+            other: Some((&other, first)),
+            reply: Some((*root.id.as_bytes(), &head, second)),
+            ..Default::default()
+        };
+        super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
+        let want = if deleted {
+            (hex(&other), None)
+        } else {
+            (hex(&head), hex(&other))
+        };
+        assert_eq!(f.newest(None).await, want);
+        assert_eq!(f.newest(Some(&root)).await, want);
+        assert_eq!(
+            f.head_text().await.as_deref(),
+            Some(if deleted { "edited" } else { "second" })
+        );
+    }
+}
+
+/// When a channel and thread have no prior `other` (only the author's own
+/// posts) and no deletion, losing the first peer broadcast reply before a
+/// scheduled broadcast reply is still repaired on the first list read, and a
+/// second read needs no further repair. Legacy rows where the author already
+/// read through their own post stay untouched (rollout safeguard).
+///
+/// Mutations: drop `missing_other` from `wanting_channels` or `wanting_threads`
+/// → RED (first read returns 0 unread); remove the position gate → RED (legacy
+/// row rebuilt on rollout).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_read_repairs_the_first_missed_reply_behind_a_scheduled_one() {
+    let f = fixture().await;
+    let me = f.me.public_key().to_bytes();
+    let wanting = async || {
+        let mut conn = f.pool.acquire().await.expect("connection");
+        let channels = fill::wanting_channels(&mut conn, f.community, &me, None)
+            .await
+            .expect("wanting channels");
+        let threads = fill::wanting_threads(&mut conn, f.community, &me, None)
+            .await
+            .expect("wanting threads");
+        (channels.len(), threads.len())
+    };
+
+    // Start with only my own posts in both channel and thread, and warm both rows.
+    let root = f.post(&f.me, "my topic", 10).await;
+    f.reply(&f.me, &root, "my opening reply", 20).await;
+    let initial = f.list().await.totals.expect("totals");
+    assert_eq!(
+        (initial.channel, initial.thread, initial.mention),
+        (0, 0, 0)
+    );
+    assert_eq!(f.newest(None).await.1, None);
+    assert_eq!(f.newest(Some(&root)).await.1, None);
+
+    // Peer's first broadcast reply tagging me misses the activity writer, then my
+    // scheduled broadcast reply advances `seen_at` and wins both previews.
+    let missed = f.event(&f.other, 9, "ping", 30, vec![f.tag_me()]);
+    f.lose(&missed, Some((&root, true))).await;
+    let scheduled = f.event(&f.me, 9, "on time", 40, vec![]);
+    f.release(&scheduled, Some((&root, true))).await;
+    assert_eq!(f.newest(None).await, (hex(&scheduled), None));
+    assert_eq!(f.newest(Some(&root)).await, (hex(&scheduled), None));
+
+    // First list read repairs both rows; second read needs no further repair.
+    let first = f.list().await.totals.expect("totals");
+    assert_eq!((first.channel, first.thread, first.mention), (1, 1, 1));
+    assert_eq!(f.newest(None).await, (hex(&scheduled), hex(&missed)));
+    assert_eq!(f.newest(Some(&root)).await, (hex(&scheduled), hex(&missed)));
+    assert_eq!(wanting().await, (0, 0));
+    let second = f.list().await.totals.expect("totals");
+    assert_eq!((second.channel, second.thread, second.mention), (1, 1, 1));
+
+    // Rollout safeguard: a live post moves my position past `missed`; simulating
+    // a pre-migration row (`other_* = NULL`) does not trigger a rebuild.
+    let live = f.event(&f.me, 9, "caught up", 50, vec![]);
+    f.store(&live, f.channel, Some((&root, true))).await;
+    for sql in [
+        "UPDATE channel_heads SET other_id = NULL, other_created_at = NULL, \
+            other_received_at = NULL WHERE community_id = $1",
+        "UPDATE thread_heads SET other_id = NULL, other_created_at = NULL, \
+            other_received_at = NULL WHERE community_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(f.community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .expect("simulate pre-migration row");
+    }
+    assert_eq!(wanting().await, (0, 0));
+}
+
+/// A pre-upgrade `thread_heads` row whose cached reply was tagged
+/// `["audience","agents"]` gets demoted into `other_id` when the author's
+/// scheduled reply lands. It must never produce an unread badge, and the
+/// repair probe + cleanup must clear it so any earlier eligible reply is
+/// recovered.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
+    let f = fixture().await;
+    f.list().await;
+    let me = f.me.public_key().to_bytes();
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("tag");
+
+    // Thread 1: only earlier reply is agents-only.
+    let root1 = f.post(&f.me, "t1", 10).await;
+    let quiet1 = f.event(&f.other, 9, "agent note", 20, vec![agents_tag.clone()]);
+    f.store(&quiet1, f.channel, Some((&root1, false))).await;
+    let q1_at = f.received(&quiet1).await;
+    let q1_created = DateTime::from_timestamp(quiet1.created_at.as_secs() as i64, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO thread_heads (community_id, root_id, channel_id, activity_at, activity_id, \
+            activity_created_at, activity_pubkey, activity_text, seen_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $6, clock_timestamp()) \
+         ON CONFLICT (community_id, root_id) DO UPDATE SET \
+            activity_at = EXCLUDED.activity_at, activity_id = EXCLUDED.activity_id, \
+            activity_created_at = EXCLUDED.activity_created_at, \
+            activity_pubkey = EXCLUDED.activity_pubkey, activity_text = EXCLUDED.activity_text, \
+            other_id = NULL, other_created_at = NULL, other_received_at = NULL, \
+            seen_at = EXCLUDED.seen_at, updated_at = clock_timestamp()",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root1.id.as_bytes().as_slice())
+    .bind(f.channel)
+    .bind(q1_at)
+    .bind(quiet1.id.as_bytes().as_slice())
+    .bind(q1_created)
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .bind("agent note")
+    .execute(&f.pool)
+    .await
+    .expect("seed pre-upgrade thread head");
+    let sched1 = f.event(&f.me, 9, "scheduled 1", 30, vec![]);
+    f.release(&sched1, Some((&root1, false))).await;
+    assert_eq!(f.newest(Some(&root1)).await, (hex(&sched1), hex(&quiet1)));
+    assert!(!f.row(&root1.id.to_hex()).await.unread);
+    assert_eq!(f.newest(Some(&root1)).await, (hex(&sched1), None));
+
+    // Thread 2: an eligible reply precedes the pre-upgrade agents-only reply.
+    let root2 = f.post(&f.me, "t2", 40).await;
+    let earlier = f.reply(&f.other, &root2, "real reply", 50).await;
+    let quiet2 = f.event(&f.other, 9, "agent note 2", 60, vec![agents_tag]);
+    f.store(&quiet2, f.channel, Some((&root2, false))).await;
+    let q2_at = f.received(&quiet2).await;
+    let q2_created = DateTime::from_timestamp(quiet2.created_at.as_secs() as i64, 0).unwrap();
+    sqlx::query(
+        "UPDATE thread_heads SET activity_at = $3, activity_id = $4, activity_created_at = $5, \
+            activity_pubkey = $6, activity_text = 'agent note 2', \
+            other_id = NULL, other_created_at = NULL, other_received_at = NULL, \
+            seen_at = $5, updated_at = clock_timestamp() \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root2.id.as_bytes().as_slice())
+    .bind(q2_at)
+    .bind(quiet2.id.as_bytes().as_slice())
+    .bind(q2_created)
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("seed pre-upgrade thread head 2");
+    let sched2 = f.event(&f.me, 9, "scheduled 2", 70, vec![]);
+    f.release(&sched2, Some((&root2, false))).await;
+    assert_eq!(f.newest(Some(&root2)).await, (hex(&sched2), hex(&quiet2)));
+    assert!(f.row(&root2.id.to_hex()).await.unread);
+    assert_eq!(f.newest(Some(&root2)).await, (hex(&sched2), hex(&earlier)));
+
+    let mut conn = f.pool.acquire().await.expect("connection");
+    let threads = fill::wanting_threads(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting threads");
+    assert!(threads.is_empty());
 }

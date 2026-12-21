@@ -110,17 +110,19 @@ not this API.
   it gets a reply, take the later of its `at` and its thread rows' `at`;
   thread rows carry `channel_id`.
 - **`unread`**
-  - conversation: its preview is someone else's and arrived after your read
-    position, or you flagged it unread. A reply that is not broadcast never
-    makes a conversation unread. Neither does a broadcast reply that is the
-    preview once your read position in its thread has reached it: reading it
-    in its thread reads the conversation, without moving the conversation's
-    position. A newer preview is unread as usual.
-  - thread: its newest reply is someone else's and arrived after your read
-    position, and you were last part of it (posted, were replied to, were
-    tagged, by a reply that [earns attention](#what-earns-attention)) within
-    30 days, or you follow it, however long ago that was. Or you flagged it
-    unread.
+  - conversation: someone else's message arrived after your read position, or
+    you flagged it unread. Only a message that could be its preview counts, so
+    a reply that is not broadcast never makes a conversation unread. Neither
+    does a broadcast reply that is the newest message from someone else once
+    your read position in its thread has reached it: reading it in its thread
+    reads the conversation, without moving the conversation's position. A newer
+    message from someone else is unread as usual. The preview itself can be your
+    own, when the relay sent it for you at its
+    [scheduled](#scheduled-messages) time.
+  - thread: someone else's reply arrived after your read position, and you
+    were last part of it (posted, were replied to, were tagged, by a reply that
+    [earns attention](#what-earns-attention)) within 30 days, or you follow it,
+    however long ago that was. Or you flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
@@ -381,8 +383,13 @@ again.
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours and is not tagged
-  `["audience","agents"]` does the same for its thread's row. A message that
-  tags you is a mention only when it earns attention.
+  `["audience","agents"]` does the same for its thread's row. A message of yours
+  becomes the preview too, and reads the row if this client sent it. If it came
+  from elsewhere, leave `unread` as it is: a post from another device read the
+  row, but one the relay sent at its [scheduled](#scheduled-messages) time did
+  not. Only the relay knows which, so if the row is unread, read `since` about
+  a second later. A message that tags you is a mention only when it earns
+  attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -473,8 +480,9 @@ The two keep independent read positions.
   before the current position changes only the flag. A channel anchor is a
   message of the channel's timeline (top-level, or a broadcast reply); a thread
   anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`. A thread mark that reaches the broadcast reply its
-  conversation shows as preview also reads the conversation (see `unread`).
+  its `preview.id`. A thread mark that reaches the broadcast reply deciding its
+  conversation's unread (its preview, or the newest message from someone else
+  behind your own scheduled preview) also reads the conversation (see `unread`).
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -496,8 +504,8 @@ The two keep independent read positions.
   that moves a position backward. Messages from before the account started
   stay read (the floor below); only the flag shows. A position it moves back
   records the message, which rows return as `unread_from` until the position
-  moves again. On a thread, moving back before the broadcast reply its
-  conversation shows as preview makes the conversation unread again.
+  moves again. On a thread, moving back before the broadcast reply deciding its
+  conversation's unread makes the conversation unread again.
 - **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
   the scope unread, as `mark_unread` without a message does, but only until
   the person's first mark or unread is applied. After that it is applied and
@@ -524,7 +532,7 @@ its `state` column, so it needs no new table and no migration:
 
 | `follow` | Stored `state` | The thread |
 |---|---|---|
-| `followed` | `followed` | is listed, and unread when its newest reply is someone else's and after your read position, with no 30-day engagement window and whether or not you ever posted in it |
+| `followed` | `followed` | is listed, and unread when someone else's reply arrived after your read position, with no 30-day engagement window and whether or not you ever posted in it |
 | `unfollowed` | `muted` | is listed and never unread; a mention in it is still unread and counted. `invalid` on a thread in a DM: NIP-RS says an unfollow does not suppress DMs |
 | `auto` | `default` | goes back to the engagement rule |
 
@@ -561,6 +569,15 @@ clear a manual unread, and while one is set, or a "mark unread from here"
 moved it back, it leaves the position alone too; only `mark_through` clears it.
 A retry of only the shared rows does not write it again either.
 
+<a id="scheduled-messages"></a>
+A message the relay sends for you at the time you scheduled (NIP-SL) does not
+move your read position, because you may be away when it goes out. Otherwise it
+is like any post of yours: it becomes the preview, makes you part of its thread
+and is never unread for you. So a row whose preview is your own message can be
+unread, for what others sent after `read_through`. `mark_through` with its
+`preview.id` reads it as usual. Clients cannot tell it from a live post: it is
+your own signed event, unchanged.
+
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
 same) or `invalid`, in request order. An ambiguous timeout or storage failure
@@ -571,7 +588,7 @@ reads that message again: retry before sending later intents for the scope,
 not after. Earlier committed outcomes survive later failures.
 `rows` holds the updated conversation and thread rows of the applied targets,
 in the list's row shape. A thread target whose move read or unread its
-conversation's broadcast preview also returns the conversation's row. A
+conversation's broadcast message also returns the conversation's row. A
 target in a channel you have not joined, or a thread the list would not
 show, has no row.
 Mention rows in a marked scope are not returned: flip them locally or reload
@@ -653,8 +670,8 @@ relay and agree on every device.
 
 | Table | One row per | Holds |
 |---|---|---|
-| `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
-| `thread_heads` | thread with a reply | newest reply with its arrival and text |
+| `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit; which message is the newest by anyone other than its author |
+| `thread_heads` | thread with a reply | newest reply with its arrival and text; which reply is the newest by anyone other than its author |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state and when it was last explicitly set (`state_set_at`), manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
@@ -671,14 +688,19 @@ first reads do not have to. The 15-minute window bounds that check; it is not
 a proof that every row is fresh, so the shared rows are not guaranteed to be
 rebuildable from the log in every case (Limits).
 
+A row's newest message decides unread for everyone but its author. For the
+author, the newest by anyone else decides it. Each row keeps both, so a read
+does not search the log for unread messages.
+
 - **On a message.** The storing transaction only records in memory what it
   stored. After it commits, a background writer in the same process coalesces
   per channel and writes the shared rows about 25 ms later, in its own
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
-  moves the author's read position and, for a reply that earns attention,
-  marks the thread as one the parent's author and the people tagged are part
-  of. Only a relay with
+  moves the author's read position (not for a
+  [scheduled](#scheduled-messages) message) and, for a reply that earns
+  attention, marks the thread as one the parent's author and the people tagged
+  are part of. Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -743,7 +765,7 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - **A lost write of a person's own row is not repaired.** People's own rows
   are written separately from the shared rows and before them, and nothing
   rebuilds them. If that write is lost (the process was killed before it ran,
-  or eight attempts failed), the author may see their own message as unread,
+  or eight attempts failed), the author may see earlier messages as unread,
   and a person replied to or tagged in it is not added to its thread: the
   thread is missing from their list until its next reply. The mention row is
   unaffected. These writes have no durable record; making them durable, or
@@ -797,6 +819,16 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - A thread row written before replies for agents only stopped moving it keeps
   such a reply as its preview and arrival until the thread's next reply that
   earns attention, or until the row is rebuilt.
+- A row can be unread for a moment after you post in it. Your read position is
+  written about 25 ms after the post, or later if that write is retried, and a
+  read that rebuilds the row before then still counts the earlier messages. The
+  next read is right.
+- Rows from before migration 20261219233015 do not have the newest message by
+  someone other than the head's author, and a relay from before it does not
+  update it. Where it is missing, the row is read for the head's author, as
+  before, until someone else posts there.
+- The operator backfill (Rollout) cannot tell a scheduled reply from a live
+  one, so it moves its author's read position to it.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
@@ -814,8 +846,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   deadlines and an eight-second request deadline bound the work.
 
 Apply every migration this build ships (or the equivalent desired schema),
-including 20261209170110 and 20261219191535. They include search's 0125 and 0126, described in
-[the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
+including 20261209170110, 20261219191535 and 20261219233015. They include
+search's 0125 and 0126, described in [the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
 adds nullable or defaulted columns to the three existing tables and makes
@@ -837,6 +869,10 @@ only `set_state` and `set_follow` write it, and `carry_state` skips any row
 where it is set. A relay built before 20261219191535 leaves the column
 untouched, even during a rolling upgrade or after a rollback. If the column
 is null, a choice written by that relay remains open to a late `carry_state`.
+20261219233015 adds the nullable columns `other_id`, `other_created_at` and
+`other_received_at` to `channel_heads` and `thread_heads`, with no default, no
+CHECK and no index. A relay built before it never reads or writes them, and no
+existing row is filled in.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -974,7 +1010,7 @@ written. A read repairs a missed message only within the 15-minute window
 above, so before re-enabling after more than 15 minutes run
 `buzz-admin warm-activity` for each community to bring the shared rows up to
 date. Nothing rebuilds people's own rows for messages sent while it was off:
-authors may see those messages as unread, and threads they pulled people into
+authors may see earlier messages as unread, and threads they pulled people into
 are missing from those people's lists until their next reply (Limits). v1
 clients lose access to read state and keep their unsent intents until it
 returns. Neither setting changes NIP-RS state or how NIP-RS requests are
