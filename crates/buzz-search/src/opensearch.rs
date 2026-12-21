@@ -39,12 +39,12 @@ mod relevance;
 pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
 pub use index::WriteAlias;
 pub(crate) use mapping::supported_versions_text;
-use mapping::Mapping;
 #[cfg(feature = "test-support")]
 pub use mapping::TEST_MAPPING_VERSION;
 pub use mapping::{supports_mapping_version, SUPPORTED_MAPPING_VERSIONS};
+use mapping::{Mapping, CHECK_FILTERS, CHECK_MATCHED, CHECK_NAMED};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -183,6 +183,17 @@ pub struct SearchIndex {
     mapping_version: Option<i32>,
     /// Settings of the index when this client creates it.
     index_settings: IndexSettings,
+}
+
+/// Why a search of an index did not return a document the index holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissedHit {
+    /// It fails the search's filters.
+    FailsFilters,
+    /// It passes the filters and does not match the text.
+    FailsText,
+    /// It matches the whole search.
+    Matches,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -891,6 +902,74 @@ impl SearchIndex {
             .as_u64()
             .map(|hits| Some(hits > 0))
             .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
+    }
+
+    /// How each of `events` that a search of this index can see fares against
+    /// `query`; an event the index does not hold is left out. One `_search`
+    /// bounded by `timeout`, not real time, so it sees what a user's search
+    /// would: a document written but not refreshed is left out too. Anything
+    /// but a complete answer is an error, a missing index included.
+    pub(crate) async fn why_missed(
+        &self,
+        query: &SearchQuery,
+        events: &[[u8; 32]],
+        timeout: Duration,
+    ) -> Result<HashMap<[u8; 32], MissedHit>, SearchError> {
+        let by_id: HashMap<String, [u8; 32]> = events
+            .iter()
+            .map(|event| (document_id(query.community, event), *event))
+            .collect();
+        let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
+        let body = self.mapping()?.check_request(query, &ids, timeout);
+        let exchange = async {
+            let response = self
+                .client
+                .search(SearchParts::Index(&[&self.index]))
+                .request_timeout(timeout)
+                .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            checked("missed_hits_search", response).await
+        };
+        let body = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("missed hits search timed out"))??;
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"] == true {
+            return Err(SearchError::Timeout("missed hits search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "missed hits search shards failed".into(),
+            ));
+        }
+        let invalid = || SearchError::Engine("unexpected missed hits search shape".into());
+        body["hits"]["hits"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|hit| {
+                let event = hit["_id"]
+                    .as_str()
+                    .and_then(|id| by_id.get(id))
+                    .ok_or_else(invalid)?;
+                let names = hit["matched_queries"].as_array().ok_or_else(invalid)?;
+                let has = |name: &str| names.iter().any(|matched| matched == name);
+                // Every hit matches this clause, so without its name the
+                // cluster is not reporting named queries.
+                if !has(CHECK_NAMED) {
+                    return Err(invalid());
+                }
+                let fate = match (has(CHECK_FILTERS), has(CHECK_MATCHED)) {
+                    (_, true) => MissedHit::Matches,
+                    (true, false) => MissedHit::FailsText,
+                    (false, false) => MissedHit::FailsFilters,
+                };
+                Ok((*event, fate))
+            })
+            .collect()
     }
 }
 

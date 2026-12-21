@@ -520,7 +520,7 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 | `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Right after a replacement it still describes the old generation, so check the new one with `buzz-admin search-index list` instead. Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_backfill_cursor_timestamp` | While a community backfills: the creation time, in Unix seconds, of the oldest message queued so far in that community. It falls toward the community's oldest message, so its slope gives an ETA while `buzz_search_backfill_remaining_communities` stays flat on one large community. For the endpoint, find the community with `SELECT community_id FROM search_backfill WHERE completed_at IS NULL AND cursor_created_at IS NOT NULL`, then read `SELECT min(created_at) FROM events WHERE community_id = '<id>' AND deleted_at IS NULL AND kind IN (<kinds>)`, where `<kinds>` are the searchable kinds the backfill visits, listed in `SEARCHABLE_KINDS` in `crates/buzz-db/src/store/search_outbox.rs`. It reads `0` once that community's backfill completes. Only the indexer lease holder sets it, after each backfill step; a relay that loses the lease sets it to `0`. A missing series means no backfill step ran within `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`. |
-| `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
+| `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the [`"search shadow comparison"` log line](#reading-the-shadow-log-line). |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned, labeled by `mode` and `sort`. `sort="newest"` should stay near `1.0` outside refresh lag and edited messages. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. `shadow_sampled_out` counts first-page shadow-eligible searches at `1` left unshadowed by `buzz.relay.search.shadow-sample-percent`; searches skipped as `unindexed_kinds` or `unsupported_syntax` keep those reasons. |
@@ -690,6 +690,44 @@ prefix expansion.
 A new message is searchable on OpenSearch only after the index refreshes:
 every `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` (default 30 seconds) on a
 self-hosted or managed cluster, on its own schedule on Serverless. Postgres finds it as soon as it is stored.
+
+### Reading the shadow log line
+
+At `1`, each shadowed search logs one `"search shadow comparison"` line. It
+holds event ids, counts and times, and never the query text, an author or the
+searcher. Beside the outcome, sizes and latencies it has:
+
+| Field | What it holds |
+| --- | --- |
+| `per_page` | The page size OpenSearch was asked for, after clamping. `recall_at_page` depends on it, so compare like with like. |
+| `filters` | Which of `authors`, `from` and `date_range` the search set, by name only, or `none`. |
+| `index_name` | The physical index the shadow searched. Look a missed id up in this one: another may be active by now. |
+| `searched_at` | When the shadow search started. |
+
+The line names the Postgres top-10 hits that OpenSearch's page lacks when
+OpenSearch found nothing, when a `newest` search's overlap is below 1, and
+when a `fulltext`/`relevance` search's `recall_at_page` is below 1. A
+`prefix`/`relevance` search with hits on both sides names none, because the
+backends differ there by design. So a line with ids can have the outcome
+`both_hits`: filter on `outcome` to count `pg_only` searches.
+
+Before logging ids, the relay asks the same index about them in one more
+search, and puts each id in one list, comma-joined in Postgres' order:
+
+| Field | The missed messages that |
+| --- | --- |
+| `pg_unindexed_ids` | no search could find: never indexed, or not refreshed yet. |
+| `pg_filter_mismatch_ids` | are indexed but fail the search's filters: a filter field in the index is out of date. |
+| `pg_unmatched_ids` | pass the filters but do not match the text, for example after an edit. |
+| `pg_late_ids` | match and belong on the page OpenSearch returned, so they became searchable just after the search. |
+| `pg_only_ids` | match, and may have ranked below the page. When the check did not run, every missed message. |
+
+`pg_only_check` says whether that search ran: `ok`, `skipped` (no shadow slot
+was free, or the shadow search had used its 2 seconds) or `failed`. The check
+takes a slot like a shadow search but is not counted in
+`buzz_search_requests_total` or `buzz_search_duration_seconds`.
+`min_pg_only_age_secs` is the age of the newest missed message, whatever its
+list; a few seconds suggests refresh lag.
 
 ## Changing the mapping
 

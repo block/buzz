@@ -41,3 +41,4 @@ nostr       = { workspace = true }
 axum        = { workspace = true }
 reqwest     = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -27,6 +27,10 @@
 //!
 //! Metrics and the shadow log line never carry query text.
 
+mod missed;
+#[cfg(test)]
+mod shadow_tests;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,7 +38,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
+use buzz_db::search::page_bounds;
 use buzz_db::search_outbox::SEARCHABLE_KINDS;
+use missed::{check_missed, missed_hits, newest_missed_age, HitKey, MissedIds, Page};
 
 use crate::opensearch::SearchIndex;
 use crate::target::IndexTarget;
@@ -138,13 +144,10 @@ impl Engine {
     }
 }
 
-/// Most `pg_only` event IDs logged on a shadow anomaly.
-const MAX_LOGGED_ANOMALY_IDS: usize = 3;
-
 /// What Postgres returned to the shadow comparison, along with how long
 /// Postgres took. `hits` is `None` when Postgres failed.
 pub(crate) struct PostgresObservation {
-    pub(crate) hits: Option<Vec<([u8; 32], i64)>>,
+    pub(crate) hits: Option<Vec<HitKey>>,
     pub(crate) elapsed: Duration,
 }
 
@@ -250,6 +253,7 @@ impl OpenSearchBackend {
             self.shadow_deadline,
             postgres_rx,
             permit,
+            Arc::clone(&self.shadow_slots),
         ));
         Ok(Route::Shadow(postgres_tx))
     }
@@ -338,12 +342,19 @@ pub(crate) async fn primary(
 /// drops the primary search before Postgres finishes (for example, a
 /// superseded typeahead request), the in-flight shadow search is cancelled
 /// and its slot released immediately.
+///
+/// When the line is to name Postgres hits that OpenSearch missed, one more
+/// request asks the same index why (see [`missed`]). It takes a slot of its
+/// own from `slots` and only the time OpenSearch has left of `deadline`: time
+/// spent waiting for Postgres does not count, or slow searches would never be
+/// checked.
 async fn shadow(
     index: IndexTarget,
     query: SearchQuery,
     deadline: Duration,
     mut postgres: oneshot::Receiver<PostgresObservation>,
     permit: OwnedSemaphorePermit,
+    slots: Arc<Semaphore>,
 ) {
     enum ShadowStep {
         SearchDone {
@@ -359,9 +370,12 @@ async fn shadow(
     }
 
     let started = Instant::now();
+    let searched_at = chrono::Utc::now();
+    let mut searched_index = None;
     let step = {
         let mut search = std::pin::pin!(tokio::time::timeout(deadline, async {
-            index.resolve().await?.search(&query, deadline).await
+            let index = searched_index.insert(index.resolve().await?);
+            index.search(&query, deadline).await
         }));
         tokio::select! {
             outcome = &mut search => ShadowStep::SearchDone {
@@ -395,16 +409,10 @@ async fn shadow(
         ShadowStep::Cancelled => return,
     };
 
-    let (opensearch_outcome, opensearch_page_ids, error_kind) = match outcome {
+    let (opensearch_outcome, opensearch_page, error_kind) = match outcome {
         Ok(Ok(result)) => (
             hits_outcome(&query, &result),
-            Some(
-                result
-                    .hits
-                    .iter()
-                    .map(|hit| hit.event_id)
-                    .collect::<Vec<_>>(),
-            ),
+            Some(hit_keys(&result, usize::MAX)),
             None,
         ),
         Ok(Err(error)) if error.is_timeout() => ("timeout", None, Some(error.kind())),
@@ -428,6 +436,9 @@ async fn shadow(
     let sort = sort_label(query.sort);
     let postgres_hits = postgres_obs.hits;
     let postgres_top_ids: Option<Vec<[u8; 32]>> = postgres_hits
+        .as_ref()
+        .map(|hits| hits.iter().map(|(id, _)| *id).collect());
+    let opensearch_page_ids: Option<Vec<[u8; 32]>> = opensearch_page
         .as_ref()
         .map(|hits| hits.iter().map(|(id, _)| *id).collect());
     let opensearch_top_ids: Option<&[[u8; 32]]> = opensearch_page_ids
@@ -462,21 +473,32 @@ async fn shadow(
         _ => None,
     };
 
-    let log_anomaly = comparison_outcome == "pg_only"
-        || (query.sort == SearchSort::Newest && overlap.is_some_and(|ratio| ratio < 1.0));
-    let (pg_only_ids, min_pg_only_age_secs) = if log_anomaly {
-        match (postgres_hits.as_deref(), opensearch_page_ids.as_deref()) {
-            (Some(pg), Some(os)) => anomaly_details(pg, os, chrono::Utc::now().timestamp()),
-            _ => (None, None),
+    let per_page = page_bounds(&query).per_page;
+    let mut min_pg_only_age_secs = None;
+    let mut missed_ids = MissedIds::default();
+    if logs_missed_ids(&query, comparison_outcome, overlap, recall_at_page) {
+        if let (Some(index), Some(postgres_top), Some(page)) =
+            (&searched_index, &postgres_hits, &opensearch_page)
+        {
+            let missed = missed_hits(postgres_top, page);
+            min_pg_only_age_secs = newest_missed_age(&missed, chrono::Utc::now().timestamp());
+            let page = Page {
+                hits: page,
+                per_page,
+                sort: query.sort,
+            };
+            let budget = deadline.saturating_sub(elapsed);
+            missed_ids = check_missed(index, &query, &missed, &page, budget, &slots).await;
         }
-    } else {
-        (None, None)
-    };
+    }
 
     let (word_count, last_word_len) = query_shape(&query.q);
     info!(
         community = %query.community,
+        index_name = searched_index.as_ref().map(SearchIndex::index_name),
+        searched_at = searched_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         page = query.page,
+        per_page,
         mode,
         sort,
         outcome = comparison_outcome,
@@ -489,22 +511,72 @@ async fn shadow(
         opensearch_outcome,
         error_kind,
         channel_scope_count = channel_scope_count(&query.channel_scope),
+        filters = filter_names(&query),
         word_count,
         last_word_len,
-        pg_only_ids,
+        pg_only_check = missed_ids.check,
+        pg_unindexed_ids = missed_ids.unindexed,
+        pg_filter_mismatch_ids = missed_ids.filter_mismatch,
+        pg_unmatched_ids = missed_ids.unmatched,
+        pg_late_ids = missed_ids.late,
+        pg_only_ids = missed_ids.other,
         min_pg_only_age_secs,
         "search shadow comparison"
     );
 }
 
-/// The ids and creation timestamps of a result's top [`OVERLAP_TOP`] hits, in order.
-pub(crate) fn top_hits(result: &SearchResult) -> Vec<([u8; 32], i64)> {
+/// The ids and creation times of a result's top [`OVERLAP_TOP`] hits, in order.
+pub(crate) fn top_hits(result: &SearchResult) -> Vec<HitKey> {
+    hit_keys(result, OVERLAP_TOP)
+}
+
+fn hit_keys(result: &SearchResult, most: usize) -> Vec<HitKey> {
     result
         .hits
         .iter()
-        .take(OVERLAP_TOP)
+        .take(most)
         .map(|hit| (hit.event_id, hit.created_at))
         .collect()
+}
+
+/// Whether the shadow line names the Postgres hits OpenSearch missed: when
+/// OpenSearch found nothing, and where both engines should return the same
+/// hits. A prefix relevance search with hits on both sides names none, since
+/// the engines differ there by design.
+fn logs_missed_ids(
+    query: &SearchQuery,
+    comparison_outcome: &str,
+    overlap: Option<f64>,
+    recall_at_page: Option<f64>,
+) -> bool {
+    let below_one = |ratio: Option<f64>| ratio.is_some_and(|ratio| ratio < 1.0);
+    comparison_outcome == "pg_only"
+        || match (query.mode, query.sort) {
+            (_, SearchSort::Newest) => below_one(overlap),
+            (SearchMode::FullText, SearchSort::Relevance) => below_one(recall_at_page),
+            (SearchMode::Prefix, SearchSort::Relevance) => false,
+        }
+}
+
+/// The optional filters `query` sets, by name only and never by value, or
+/// `none`.
+fn filter_names(query: &SearchQuery) -> String {
+    let set: Vec<&str> = [
+        (
+            "authors",
+            query.authors.as_ref().is_some_and(|ids| !ids.is_empty()),
+        ),
+        ("from", query.from.is_some()),
+        ("date_range", query.since.is_some() || query.until.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if set.is_empty() {
+        "none".into()
+    } else {
+        set.join(",")
+    }
 }
 
 fn mode_label(mode: SearchMode) -> &'static str {
@@ -567,33 +639,6 @@ fn recall_at_page(postgres_top: &[[u8; 32]], opensearch_page: &[[u8; 32]]) -> Op
     let os: HashSet<_> = opensearch_page.iter().collect();
     let found = postgres_top.iter().filter(|id| os.contains(id)).count();
     Some(found as f64 / postgres_top.len() as f64)
-}
-
-/// Up to [`MAX_LOGGED_ANOMALY_IDS`] hex event IDs present in `postgres_top`
-/// but absent from `opensearch_top`, plus the age in seconds of the newest
-/// missed hit (to separate refresh lag from real missing docs).
-fn anomaly_details(
-    postgres_top: &[([u8; 32], i64)],
-    opensearch_top: &[[u8; 32]],
-    now: i64,
-) -> (Option<String>, Option<i64>) {
-    let os: HashSet<_> = opensearch_top.iter().collect();
-    let mut missed_ids = Vec::with_capacity(MAX_LOGGED_ANOMALY_IDS);
-    let mut newest_missed_created_at: Option<i64> = None;
-    for &(id, created_at) in postgres_top {
-        if !os.contains(&id) {
-            if missed_ids.len() < MAX_LOGGED_ANOMALY_IDS {
-                missed_ids.push(hex::encode(id));
-            }
-            newest_missed_created_at =
-                Some(newest_missed_created_at.map_or(created_at, |prev| prev.max(created_at)));
-        }
-    }
-    if missed_ids.is_empty() {
-        return (None, None);
-    }
-    let min_age = newest_missed_created_at.map(|ts| now.saturating_sub(ts).max(0));
-    (Some(missed_ids.join(",")), min_age)
 }
 
 /// Shared ids over the larger top list; `None` when both are empty.
@@ -768,32 +813,6 @@ mod tests {
         os_page.push(id(2));
         assert_eq!(overlap(&[id(1), id(2)], &os_page[..10]), Some(0.0));
         assert_eq!(recall_at_page(&[id(1), id(2)], &os_page), Some(1.0));
-    }
-
-    #[test]
-    fn anomaly_details_caps_ids_and_reports_newest_missed_age() {
-        let id = |n: u8| [n; 32];
-        let now = 1_800_000_100;
-        let pg = vec![
-            (id(1), now - 500),
-            (id(2), now - 15),
-            (id(3), now - 300),
-            (id(4), now - 400),
-            (id(5), now - 50),
-        ];
-        // id(2) is present in OS; newest *missed* hit is id(5) at 50s ago.
-        let (ids, min_age) = anomaly_details(&pg, &[id(2)], now);
-        let ids = ids.expect("missed ids");
-        let parts: Vec<&str> = ids.split(',').collect();
-        assert_eq!(parts.len(), MAX_LOGGED_ANOMALY_IDS);
-        assert_eq!(parts[0], hex::encode(id(1)));
-        assert_eq!(parts[1], hex::encode(id(3)));
-        assert_eq!(parts[2], hex::encode(id(4)));
-        assert_eq!(min_age, Some(50));
-
-        // When OS contains every PG hit, anomaly details are empty.
-        let all: Vec<[u8; 32]> = pg.iter().map(|(id, _)| *id).collect();
-        assert_eq!(anomaly_details(&pg, &all, now), (None, None));
     }
 
     #[test]

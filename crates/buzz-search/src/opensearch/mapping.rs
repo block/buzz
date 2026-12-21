@@ -21,6 +21,7 @@
 use std::time::Duration;
 
 use buzz_core::CommunityId;
+use buzz_db::search::normalized_search_text;
 use buzz_db::search_outbox::SearchDocument;
 use serde_json::{json, Value};
 
@@ -93,6 +94,14 @@ pub(crate) struct SearchRequest {
     /// [`relevance::age_factor`]).
     pub age_at: Option<i64>,
 }
+
+/// Names of the clauses of [`Mapping::check_request`], which each hit lists
+/// in `matched_queries`. [`CHECK_NAMED`] is on a clause every hit matches.
+pub(super) const CHECK_NAMED: &str = "checked";
+/// The search's filters.
+pub(super) const CHECK_FILTERS: &str = "filters";
+/// The search's filters and text.
+pub(super) const CHECK_MATCHED: &str = "matched";
 
 const _: () = assert!(MAPPING_VERSION == 6, "add the new version to `Mapping`");
 
@@ -281,7 +290,7 @@ impl Mapping {
                     "_source": ["event_id", "kind", "pubkey", "channel", "sent_at"],
                     "query": { "bool": {
                         "filter": filters(query, &TEST_FIELDS),
-                        "must": [{ "match": { "body": { "query": text, "operator": "and" } } }]
+                        "must": [test_text_query(text)]
                     } },
                 });
                 body["sort"] = if relevance {
@@ -292,6 +301,53 @@ impl Mapping {
                 Some(SearchRequest { body, age_at: None })
             }
         }
+    }
+
+    /// The request that says how the documents `ids` of `query`'s community
+    /// fare against `query`: it returns each one the index holds, naming the
+    /// clauses the document matches ([`CHECK_FILTERS`] and
+    /// [`CHECK_MATCHED`]). The clauses are the ones [`Self::search_request`]
+    /// builds, so a document matches here exactly when it matches there.
+    pub(crate) fn check_request(
+        self,
+        query: &SearchQuery,
+        ids: &[&str],
+        timeout: Duration,
+    ) -> Value {
+        let text = normalized_search_text(&query.q);
+        let (fields, text) = match self {
+            Self::V4 | Self::V5 | Self::V6 => (
+                &V4_FIELDS,
+                text.and_then(|text| {
+                    let relevance = query.sort == SearchSort::Relevance;
+                    relevance::text_query(&text, query.mode, relevance)
+                })
+                .map(|text| text.matched),
+            ),
+            #[cfg(feature = "test-support")]
+            Self::Test => (&TEST_FIELDS, text.map(|text| test_text_query(&text))),
+        };
+        let filter = filters(query, fields);
+        let mut named = vec![json!({ "bool": { "_name": CHECK_FILTERS, "filter": filter } })];
+        // A search with no words matches nothing.
+        if let Some(text) = text {
+            named.push(json!({
+                "bool": { "_name": CHECK_MATCHED, "filter": filter, "must": [text] }
+            }));
+        }
+        json!({
+            "size": ids.len(),
+            "track_total_hits": false,
+            "timeout": format!("{}ms", timeout.as_millis()),
+            "_source": false,
+            "query": { "bool": {
+                "filter": [
+                    { "term": { "community": query.community.as_uuid().to_string() } },
+                    { "ids": { "_name": CHECK_NAMED, "values": ids } },
+                ],
+                "should": named,
+            } }
+        })
     }
 
     /// One hit of a search this mapping built.
@@ -344,6 +400,12 @@ const TEST_FIELDS: Fields = Fields {
     author_is_agent: "from_agent",
     created_at: "sent_at",
 };
+
+/// The test mapping's text query.
+#[cfg(feature = "test-support")]
+fn test_text_query(text: &str) -> Value {
+    json!({ "match": { "body": { "query": text, "operator": "and" } } })
+}
 
 /// A search's filters: the community first, then scope, kinds, authors and
 /// time.
