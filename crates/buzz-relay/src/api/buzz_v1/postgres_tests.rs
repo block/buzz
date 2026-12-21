@@ -640,6 +640,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
+                    expected.push("buzz-v1-carry-thread-unread");
                 }
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");

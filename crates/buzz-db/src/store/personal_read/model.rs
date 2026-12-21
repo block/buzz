@@ -127,6 +127,12 @@ pub enum ReadIntent {
         /// Channel or canonical thread unread under NIP-RS.
         target: ReadTarget,
     },
+    /// Import an ordinary thread unread for 30 days while carryover is open.
+    /// Advertised as `buzz-v1-carry-thread-unread` in NIP-11.
+    CarryThreadUnread {
+        /// Canonical thread, with a required root.
+        target: ReadTarget,
+    },
     /// Mute or reset a context. On a followed thread either one ends the
     /// follow.
     SetState {
@@ -154,6 +160,7 @@ impl ReadIntent {
             | ReadIntent::MarkRead { target, .. }
             | ReadIntent::MarkUnread { target, .. }
             | ReadIntent::CarryUnread { target }
+            | ReadIntent::CarryThreadUnread { target }
             | ReadIntent::SetState { target, .. }
             | ReadIntent::SetFollow { target, .. } => target,
         }
@@ -238,6 +245,12 @@ mod tests {
         assert!(matches!(
             parse(json!({"type":"carry_unread","target":target})),
             Ok(ReadIntent::CarryUnread { .. })
+        ));
+        assert!(matches!(
+            parse(
+                json!({"type":"carry_thread_unread","target":{"channel_id":Uuid::nil(),"root_id":"ab".repeat(32)}})
+            ),
+            Ok(ReadIntent::CarryThreadUnread { .. })
         ));
         assert!(parse(json!({"type":"carry_unread","target":target,"message_id":"ab"})).is_err());
         assert!(matches!(

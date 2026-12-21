@@ -5,7 +5,6 @@ use buzz_db::personal_read::{
     CarriedThreadCleanupOptions, DEFAULT_CLEANUP_BATCH_SIZE, MAX_CLEANUP_BATCH_SIZE,
 };
 use buzz_db::Scope;
-use chrono::{DateTime, Utc};
 use clap::Args as ClapArgs;
 
 use crate::{connect_db, parse_pubkey_hex, resolve_admin_tenant};
@@ -36,15 +35,6 @@ pub struct ClearCarriedThreadsArgs {
     /// Maximum thread rows updated per transaction (1..=1000).
     #[arg(long, default_value_t = DEFAULT_CLEANUP_BATCH_SIZE as u16, value_parser = clap::value_parser!(u16).range(1..=(MAX_CLEANUP_BATCH_SIZE as i64)))]
     pub batch_size: u16,
-
-    /// Allow clearing `marked_unread = true` thread rows (with
-    /// `carried_unread_at IS NULL`) ONLY for accounts whose `carry_closed_at`
-    /// is still NULL and whose `started_at` is at or after this RFC3339 UTC
-    /// timestamp. The timestamp MUST be after the last relay older than
-    /// migration 0123 stopped serving. Never touches rows with `unread_from_*`
-    /// set.
-    #[arg(long)]
-    pub legacy_accounts_started_after: Option<String>,
 }
 
 pub(crate) fn build_options(
@@ -69,22 +59,11 @@ pub(crate) fn build_options(
         return Err("--apply requires either --actor or --all-accounts".to_string());
     }
 
-    let legacy_accounts_started_after = match args.legacy_accounts_started_after.as_deref() {
-        Some(raw) => {
-            let parsed = DateTime::parse_from_rfc3339(raw)
-                .map_err(|e| format!("invalid --legacy-accounts-started-after RFC3339: {e}"))?
-                .with_timezone(&Utc);
-            Some(parsed)
-        }
-        None => None,
-    };
-
     Ok(CarriedThreadCleanupOptions {
         actor,
         all_accounts: args.all_accounts,
         apply: args.apply,
         batch_size: usize::from(args.batch_size),
-        legacy_accounts_started_after,
     })
 }
 
@@ -118,7 +97,6 @@ mod tests {
             all_accounts: false,
             apply: false,
             batch_size: DEFAULT_CLEANUP_BATCH_SIZE as u16,
-            legacy_accounts_started_after: None,
         }
     }
 
@@ -141,19 +119,17 @@ mod tests {
         })
         .is_err());
 
-        // Valid single-actor --apply with RFC3339 floor.
+        // Valid single-actor --apply.
         let built = build_options(&ClearCarriedThreadsArgs {
             actor: Some(ACTOR.to_string()),
             apply: true,
             batch_size: 100,
-            legacy_accounts_started_after: Some("2026-12-10T00:00:00Z".to_string()),
             ..base_args()
         })
         .expect("valid options");
         assert!(built.apply && !built.all_accounts);
         assert_eq!(built.batch_size, 100);
         assert_eq!(built.actor, Some([0xaa; 32]));
-        assert!(built.legacy_accounts_started_after.is_some());
 
         // Valid --all-accounts --apply.
         let all = build_options(&ClearCarriedThreadsArgs {
@@ -163,12 +139,5 @@ mod tests {
         })
         .expect("valid all-accounts apply");
         assert!(all.apply && all.all_accounts && all.actor.is_none());
-
-        // Malformed RFC3339 is rejected.
-        assert!(build_options(&ClearCarriedThreadsArgs {
-            legacy_accounts_started_after: Some("not-a-timestamp".to_string()),
-            ..base_args()
-        })
-        .is_err());
     }
 }

@@ -1,29 +1,7 @@
 //! Safe operator inspection and cleanup of carried unread markers on threads.
 //!
-//! Two shapes of rows can hold carried thread unread state:
-//!
-//! 1. Separated (`carried_unread_at IS NOT NULL`): written by relays with
-//!    migration `20261219190000`. Always distinct from manual `marked_unread`,
-//!    so clearing `carried_unread_at = NULL` cannot touch a manual "Mark as
-//!    unread".
-//! 2. Unseparated (`marked_unread = true` with `carried_unread_at IS NULL`):
-//!    includes both pre-`20261219190000` `carry_unread` rows and whole-thread
-//!    manual `mark_unread` rows (without `message_id`), which still write
-//!    `marked_unread = true, carried_unread_at = NULL`.
-//!    - Rows with `unread_from_message_id IS NOT NULL`, `unread_from_at IS NOT
-//!      NULL`, or `through_timestamp >= carry_closed_at` are proven manual
-//!      `mark_unread` and are never touched in any mode.
-//!    - When `personal_read_accounts.carry_closed_at IS NULL` and `started_at`
-//!      is at or after `legacy_accounts_started_after` (which must be after the
-//!      last relay older than migration `0123` stopped serving, because only
-//!      relays at or after `0123` close carryover atomically on every
-//!      `mark_unread`), no `mark_unread` has ever applied to that account, so
-//!      those thread rows are provably carried.
-//!    - When `carry_closed_at IS NOT NULL`, remaining `marked_unread = true`
-//!      rows without `unread_from_*` or `through_timestamp >= carry_closed_at`
-//!      are ambiguous (no stored fact separates pre-`20261219190000` carried
-//!      marks from whole-thread manual `mark_unread`). They are reported in
-//!      dry-run inspection and are never modified.
+//! Only explicit thread imports write `carried_unread_at`. A durable v2
+//! carry may be a hand mark even on an open account. Report those flags only.
 //!
 //! Every write requires an explicit scope (`--actor` or `--all-accounts`) and
 //! commits in bounded per-actor batches under [`crate::CommunityTx`] in
@@ -60,12 +38,6 @@ pub struct CarriedThreadCleanupOptions {
     pub apply: bool,
     /// Maximum thread rows updated per committed transaction (`1..=1000`).
     pub batch_size: usize,
-    /// Allow clearing `marked_unread = true` thread rows (where
-    /// `carried_unread_at IS NULL`) on accounts that still have
-    /// `carry_closed_at IS NULL` and `started_at >= this timestamp`. The floor
-    /// must be after the last relay older than migration `0123` stopped
-    /// serving.
-    pub legacy_accounts_started_after: Option<DateTime<Utc>>,
 }
 
 impl Default for CarriedThreadCleanupOptions {
@@ -75,7 +47,6 @@ impl Default for CarriedThreadCleanupOptions {
             all_accounts: false,
             apply: false,
             batch_size: DEFAULT_CLEANUP_BATCH_SIZE,
-            legacy_accounts_started_after: None,
         }
     }
 }
@@ -118,14 +89,9 @@ pub struct CarriedThreadCleanupReport {
     pub carried_unread_rows_matched: u64,
     /// Thread rows whose `carried_unread_at` was cleared.
     pub carried_unread_rows_cleared: u64,
-    /// Open-carry `marked_unread` thread rows eligible under
-    /// `legacy_accounts_started_after`.
-    pub legacy_open_carry_rows_matched: u64,
-    /// Open-carry `marked_unread` thread rows cleared.
-    pub legacy_open_carry_rows_cleared: u64,
     /// Proven manual `mark_unread` thread rows preserved untouched.
     pub legacy_proven_manual_rows_skipped: u64,
-    /// Ambiguous (and ineligible open-carry) thread rows left untouched.
+    /// Ambiguous (including open-carry) thread rows left untouched.
     pub legacy_ambiguous_rows_skipped: u64,
     /// Number of write transactions committed.
     pub batches_committed: u64,
@@ -150,16 +116,6 @@ fn validate_options(options: &CarriedThreadCleanupOptions) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Which class of eligible thread rows a single bounded write batch clears.
-#[derive(Clone, Copy)]
-enum BatchKind {
-    /// Post-20261219190000 separated `carried_unread_at IS NOT NULL` rows.
-    CarriedColumn,
-    /// `marked_unread = true` (with `carried_unread_at IS NULL`) rows while
-    /// `carry_closed_at IS NULL` and `started_at >= threshold`.
-    LegacyOpenCarry(DateTime<Utc>),
 }
 
 impl Db {
@@ -187,16 +143,7 @@ impl Db {
             report.carried_unread_rows_matched += info.carried_unread_rows;
             report.legacy_proven_manual_rows_skipped += info.legacy_proven_manual_rows;
 
-            let legacy_floor = options.legacy_accounts_started_after.filter(|&after| {
-                info.carry_closed_at.is_none() && info.started_at.is_some_and(|s| s >= after)
-            });
-            if legacy_floor.is_some() {
-                report.legacy_open_carry_rows_matched += info.legacy_open_carry_rows;
-            } else {
-                // Open-carry legacy rows without an explicit floor after the
-                // last pre-0123 relay stopped serving stay untouched.
-                report.legacy_ambiguous_rows_skipped += info.legacy_open_carry_rows;
-            }
+            report.legacy_ambiguous_rows_skipped += info.legacy_open_carry_rows;
             report.legacy_ambiguous_rows_skipped += info.legacy_ambiguous_rows;
 
             if !options.apply {
@@ -204,26 +151,9 @@ impl Db {
             }
             if info.carried_unread_rows > 0 {
                 let (cleared, batches) = self
-                    .clear_actor_batches(
-                        community,
-                        actor_bytes,
-                        BatchKind::CarriedColumn,
-                        options.batch_size,
-                    )
+                    .clear_actor_batches(community, actor_bytes, options.batch_size)
                     .await?;
                 report.carried_unread_rows_cleared += cleared;
-                report.batches_committed += batches;
-            }
-            if let Some(after) = legacy_floor.filter(|_| info.legacy_open_carry_rows > 0) {
-                let (cleared, batches) = self
-                    .clear_actor_batches(
-                        community,
-                        actor_bytes,
-                        BatchKind::LegacyOpenCarry(after),
-                        options.batch_size,
-                    )
-                    .await?;
-                report.legacy_open_carry_rows_cleared += cleared;
                 report.batches_committed += batches;
             }
         }
@@ -321,14 +251,13 @@ impl Db {
         &self,
         community: CommunityId,
         actor: &[u8; 32],
-        kind: BatchKind,
         batch_size: usize,
     ) -> Result<(u64, u64)> {
         let mut total_cleared = 0u64;
         let mut batches = 0u64;
         loop {
             let cleared = self
-                .clear_actor_one_batch(community, actor, kind, batch_size)
+                .clear_actor_one_batch(community, actor, batch_size)
                 .await?;
             if cleared == 0 {
                 break;
@@ -343,7 +272,6 @@ impl Db {
         &self,
         community: CommunityId,
         actor: &[u8; 32],
-        kind: BatchKind,
         batch_size: usize,
     ) -> Result<u64> {
         let mut tx = crate::begin_community_write_transaction(
@@ -355,11 +283,9 @@ impl Db {
         deadlines(tx.conn()).await?;
 
         // Canonical lock order: take personal_read_accounts FIRST, then lock
-        // personal_read_frontiers in (channel_id, root_id) order. Re-checking
-        // account fields after locking closes any TOCTOU window with a live
-        // mark_unread.
+        // personal_read_frontiers in (channel_id, root_id) order.
         let account = sqlx::query(
-            "SELECT started_at, carry_closed_at
+            "SELECT 1
              FROM personal_read_accounts
              WHERE community_id = $1 AND actor = $2
              FOR UPDATE",
@@ -369,18 +295,13 @@ impl Db {
         .fetch_optional(tx.conn())
         .await?;
 
-        let Some(account) = account else {
+        let Some(_) = account else {
             tx.rollback().await?;
             return Ok(0);
         };
-        let started_at: Option<DateTime<Utc>> = account.try_get("started_at")?;
-        let carry_closed_at: Option<DateTime<Utc>> = account.try_get("carry_closed_at")?;
-
         let limit = batch_size as i64;
-        let picked = match kind {
-            BatchKind::CarriedColumn => {
-                sqlx::query(
-                    "SELECT channel_id, root_id
+        let picked = sqlx::query(
+            "SELECT channel_id, root_id
                      FROM personal_read_frontiers
                      WHERE community_id = $1
                        AND actor = $2
@@ -389,40 +310,12 @@ impl Db {
                      ORDER BY channel_id, root_id
                      LIMIT $3
                      FOR UPDATE",
-                )
-                .bind(community.as_uuid())
-                .bind(actor.as_slice())
-                .bind(limit)
-                .fetch_all(tx.conn())
-                .await?
-            }
-            BatchKind::LegacyOpenCarry(after) => {
-                if carry_closed_at.is_some() || !started_at.is_some_and(|s| s >= after) {
-                    tx.rollback().await?;
-                    return Ok(0);
-                }
-                sqlx::query(
-                    "SELECT channel_id, root_id
-                     FROM personal_read_frontiers
-                     WHERE community_id = $1
-                       AND actor = $2
-                       AND root_id <> ''::bytea
-                       AND marked_unread
-                       AND carried_unread_at IS NULL
-                       AND unread_from_message_id IS NULL
-                       AND unread_from_at IS NULL
-                     ORDER BY channel_id, root_id
-                     LIMIT $3
-                     FOR UPDATE",
-                )
-                .bind(community.as_uuid())
-                .bind(actor.as_slice())
-                .bind(limit)
-                .fetch_all(tx.conn())
-                .await?
-            }
-        };
-
+        )
+        .bind(community.as_uuid())
+        .bind(actor.as_slice())
+        .bind(limit)
+        .fetch_all(tx.conn())
+        .await?;
         if picked.is_empty() {
             tx.rollback().await?;
             return Ok(0);
@@ -448,9 +341,8 @@ impl Db {
         .fetch_one(tx.conn())
         .await?;
 
-        let updated = match kind {
-            BatchKind::CarriedColumn => sqlx::query(
-                "UPDATE personal_read_frontiers AS f
+        let updated = sqlx::query(
+            "UPDATE personal_read_frontiers AS f
                      SET carried_unread_at = NULL, seq = $3
                      FROM unnest($4::uuid[], $5::bytea[]) AS t(channel_id, root_id)
                      WHERE f.community_id = $1
@@ -459,38 +351,15 @@ impl Db {
                        AND f.root_id = t.root_id
                        AND f.root_id <> ''::bytea
                        AND f.carried_unread_at IS NOT NULL",
-            )
-            .bind(community.as_uuid())
-            .bind(actor.as_slice())
-            .bind(new_seq)
-            .bind(&channels)
-            .bind(&roots)
-            .execute(tx.conn())
-            .await?
-            .rows_affected(),
-            BatchKind::LegacyOpenCarry(_) => sqlx::query(
-                "UPDATE personal_read_frontiers AS f
-                     SET marked_unread = false, seq = $3
-                     FROM unnest($4::uuid[], $5::bytea[]) AS t(channel_id, root_id)
-                     WHERE f.community_id = $1
-                       AND f.actor = $2
-                       AND f.channel_id = t.channel_id
-                       AND f.root_id = t.root_id
-                       AND f.root_id <> ''::bytea
-                       AND f.marked_unread
-                       AND f.carried_unread_at IS NULL
-                       AND f.unread_from_message_id IS NULL
-                       AND f.unread_from_at IS NULL",
-            )
-            .bind(community.as_uuid())
-            .bind(actor.as_slice())
-            .bind(new_seq)
-            .bind(&channels)
-            .bind(&roots)
-            .execute(tx.conn())
-            .await?
-            .rows_affected(),
-        };
+        )
+        .bind(community.as_uuid())
+        .bind(actor.as_slice())
+        .bind(new_seq)
+        .bind(&channels)
+        .bind(&roots)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
 
         tx.commit().await?;
         Ok(updated)

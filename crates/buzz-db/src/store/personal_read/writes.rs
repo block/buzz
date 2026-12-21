@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{observability, CommunityTx, Db, Result, Scope};
 
-/// `carry_unread` intents ignored because the person's carryover had already
+/// Carry intents ignored because the person's carryover had already
 /// closed. Each one is a scope that NIP-RS showed unread and the relay does
 /// not: a client that let another intent ahead of its carryover, a late
 /// retry, or a second device upgrading after the first.
@@ -26,6 +26,7 @@ enum Op {
     At(At),
     Unread,
     Carry,
+    CarryThread,
     /// The stored state: `set_state`'s, or `set_follow`'s.
     State(&'static str),
 }
@@ -69,6 +70,8 @@ fn operands(intent: &ReadIntent) -> Option<Operands> {
             message_id: None, ..
         } => Op::Unread,
         ReadIntent::CarryUnread { .. } => Op::Carry,
+        ReadIntent::CarryThreadUnread { .. } if root.is_empty() => return None,
+        ReadIntent::CarryThreadUnread { .. } => Op::CarryThread,
         ReadIntent::SetState { state, .. } => Op::State(state.as_str()),
         // A follow is a thread's: a channel timeline has none.
         ReadIntent::SetFollow { target, .. } if target.root_id.is_none() => return None,
@@ -550,6 +553,7 @@ async fn apply(
         && !matches!(
             intent,
             ReadIntent::CarryUnread { .. }
+                | ReadIntent::CarryThreadUnread { .. }
                 | ReadIntent::SetState { .. }
                 | ReadIntent::SetFollow { .. }
         );
@@ -602,12 +606,14 @@ async fn apply_one(
     let change = match &operands.op {
         Op::At(at) => return at_message(tx, account, context, at).await,
         Op::Unread => Change::Unread,
-        Op::Carry if !account.carry_open => {
+        Op::Carry | Op::CarryThread if !account.carry_open => {
             // Still applied, so the client stops retrying it.
             metrics::counter!(CARRY_AFTER_CLOSE).increment(1);
             return Ok(IntentResult::applied(false));
         }
-        Op::Carry => Change::Carry,
+        // Older clients include hand marks in v2 carries. Keep those durable.
+        Op::Carry => Change::Unread,
+        Op::CarryThread => Change::Carry,
         Op::State(state) => Change::State(state),
     };
     let changed = write(tx, account, context, change).await?;

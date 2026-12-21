@@ -580,9 +580,10 @@ pub(crate) async fn nip11_document(
             });
             // An addition to version 2 is named here, only where `buzz_v1`
             // is served (`docs/buzz-v1-activity.md`).
-            info.supported_extensions
-                .get_or_insert_default()
-                .push("buzz-v1-thread-follow".to_owned());
+            info.supported_extensions.get_or_insert_default().extend([
+                "buzz-v1-thread-follow".to_owned(),
+                "buzz-v1-carry-thread-unread".to_owned(),
+            ]);
             if state.config.buzz_v1_read_state_signal_enabled {
                 info.supported_extensions
                     .get_or_insert_default()
