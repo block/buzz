@@ -717,17 +717,19 @@ search, and puts each id in one list, comma-joined in Postgres' order:
 | Field | The missed messages that |
 | --- | --- |
 | `pg_unindexed_ids` | no search could find: never indexed, or not refreshed yet. |
-| `pg_filter_mismatch_ids` | are indexed but fail the search's filters: a filter field in the index is out of date. |
+| `pg_filter_mismatch_ids` | are indexed but fail the search's filters: a filter field in the index is out of date. The filters here include the channels and kinds searched, which `filters` does not name. |
 | `pg_unmatched_ids` | pass the filters but do not match the text, for example after an edit. |
 | `pg_late_ids` | match and belong on the page OpenSearch returned, so they became searchable just after the search. |
 | `pg_only_ids` | match, and may have ranked below the page. When the check did not run, every missed message. |
 
 `pg_only_check` says whether that search ran: `ok`, `skipped` (no shadow slot
-was free, or the shadow search had used its 2 seconds) or `failed`. The check
-takes a slot like a shadow search but is not counted in
+was free, or less than 100 ms was left of the shadow search's 2 seconds) or
+`failed`, with the kind of error in `pg_only_check_error`. After `skipped` and
+`failed`, `pg_only_ids` holds every missed message and says nothing about the
+cause. The check takes a slot like a shadow search but is not counted in
 `buzz_search_requests_total` or `buzz_search_duration_seconds`.
-`min_pg_only_age_secs` is the age of the newest missed message, whatever its
-list; a few seconds suggests refresh lag.
+`min_pg_only_age_secs` is the age of the newest missed message when the search
+started, whatever its list; a few seconds suggests refresh lag.
 
 ## Changing the mapping
 

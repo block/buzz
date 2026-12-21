@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 
@@ -58,6 +58,8 @@ pub(super) struct MissedIds {
     /// Whether the check ran (`ok`, `skipped` or `failed`); `None` when
     /// nothing was missed.
     pub(super) check: Option<&'static str>,
+    /// Why a `failed` check failed, as a [`crate::SearchError::kind`].
+    pub(super) error: Option<String>,
     /// The index does not hold them, as far as a search can see.
     pub(super) unindexed: Option<String>,
     /// Indexed, but failing the query's filters: a stale filter field.
@@ -100,6 +102,7 @@ impl MissedIds {
         }
         Self {
             check: Some("ok"),
+            error: None,
             unindexed: joined(unindexed.into_iter()),
             filter_mismatch: joined(filter_mismatch.into_iter()),
             unmatched: joined(unmatched.into_iter()),
@@ -125,7 +128,7 @@ pub(super) fn missed_hits(postgres_top: &[HitKey], opensearch_page: &[HitKey]) -
         .collect()
 }
 
-/// Age in seconds of the newest missed hit, to separate refresh lag from
+/// Age in seconds at `now` of the newest missed hit, to separate refresh lag from
 /// documents that are really missing.
 pub(super) fn newest_missed_age(missed: &[HitKey], now: i64) -> Option<i64> {
     let newest = missed.iter().map(|&(_, created_at)| created_at).max()?;
@@ -134,28 +137,30 @@ pub(super) fn newest_missed_age(missed: &[HitKey], now: i64) -> Option<i64> {
 
 /// Ask `index`, the one the shadow searched, why its page does not hold
 /// `missed`. The check takes a shadow slot of its own, only if one is free,
-/// and may use `budget`, the time OpenSearch has left; without a slot or at
-/// least [`MIN_BUDGET`] it is skipped. A failed check says nothing about any id.
+/// and ends at `expires`, when OpenSearch's time is up; without a slot, or
+/// with less than [`MIN_BUDGET`] left once its request is ready, it is
+/// skipped. A failed check says nothing about any id.
 pub(super) async fn check_missed(
     index: &SearchIndex,
     query: &SearchQuery,
     missed: &[HitKey],
     page: &Page<'_>,
-    budget: Duration,
+    expires: Instant,
     slots: &Arc<Semaphore>,
 ) -> MissedIds {
     if missed.is_empty() {
         return MissedIds::default();
     }
-    if budget < MIN_BUDGET {
-        return MissedIds::unchecked("skipped", missed);
-    }
     let Ok(_permit) = Arc::clone(slots).try_acquire_owned() else {
         return MissedIds::unchecked("skipped", missed);
     };
     let ids: Vec<[u8; 32]> = missed.iter().map(|(id, _)| *id).collect();
-    match index.why_missed(query, &ids, budget).await {
-        Ok(found) => MissedIds::classified(missed, page, &found),
-        Err(_) => MissedIds::unchecked("failed", missed),
+    match index.why_missed(query, &ids, expires, MIN_BUDGET).await {
+        Ok(Some(found)) => MissedIds::classified(missed, page, &found),
+        Ok(None) => MissedIds::unchecked("skipped", missed),
+        Err(error) => MissedIds {
+            error: Some(error.kind()),
+            ..MissedIds::unchecked("failed", missed)
+        },
     }
 }

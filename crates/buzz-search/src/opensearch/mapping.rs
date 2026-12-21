@@ -307,13 +307,9 @@ impl Mapping {
     /// fare against `query`: it returns each one the index holds, naming the
     /// clauses the document matches ([`CHECK_FILTERS`] and
     /// [`CHECK_MATCHED`]). The clauses are the ones [`Self::search_request`]
-    /// builds, so a document matches here exactly when it matches there.
-    pub(crate) fn check_request(
-        self,
-        query: &SearchQuery,
-        ids: &[&str],
-        timeout: Duration,
-    ) -> Value {
+    /// builds, so a document matches here exactly when it matches there. The
+    /// caller adds the `timeout`, once it knows what this left of its time.
+    pub(crate) fn check_request(self, query: &SearchQuery, ids: &[&str]) -> Value {
         let text = normalized_search_text(&query.q);
         let (fields, text) = match self {
             Self::V4 | Self::V5 | Self::V6 => (
@@ -338,7 +334,6 @@ impl Mapping {
         json!({
             "size": ids.len(),
             "track_total_hits": false,
-            "timeout": format!("{}ms", timeout.as_millis()),
             "_source": false,
             "query": { "bool": {
                 "filter": [

@@ -46,7 +46,7 @@ use mapping::{Mapping, CHECK_FILTERS, CHECK_MATCHED, CHECK_NAMED};
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_config::Region;
 use aws_credential_types::provider::SharedCredentialsProvider;
@@ -183,6 +183,9 @@ pub struct SearchIndex {
     mapping_version: Option<i32>,
     /// Settings of the index when this client creates it.
     index_settings: IndexSettings,
+    /// How long preparing a check of missed hits takes at least.
+    #[cfg(test)]
+    pub(crate) check_preparation: Duration,
 }
 
 /// Why a search of an index did not return a document the index holds.
@@ -254,6 +257,8 @@ impl SearchIndex {
             unrecorded: false,
             mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
             index_settings: config.index_settings.clone(),
+            #[cfg(test)]
+            check_preparation: Duration::ZERO,
         })
     }
 
@@ -377,7 +382,7 @@ impl SearchIndex {
         version: i64,
         budget: Duration,
     ) -> Result<BulkOutcome, SearchError> {
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = Instant::now() + budget;
         // Deletes need no document shape, so only documents need a supported
         // mapping. Each source is built to measure it, then dropped: requests
         // build their own, so the batch is never held as JSON.
@@ -401,7 +406,7 @@ impl SearchIndex {
         let mut any_processed = false;
         while let Some(range) = pending.pop_front() {
             let (documents, removed) = split_items(documents, removed, &range);
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(Instant::now());
             if range.start > 0 && left.is_zero() && !stopped {
                 stopped = true;
                 outcome
@@ -905,22 +910,34 @@ impl SearchIndex {
     }
 
     /// How each of `events` that a search of this index can see fares against
-    /// `query`; an event the index does not hold is left out. One `_search`
-    /// bounded by `timeout`, not real time, so it sees what a user's search
-    /// would: a document written but not refreshed is left out too. Anything
-    /// but a complete answer is an error, a missing index included.
+    /// `query`; an event the index does not hold is left out. One `_search`,
+    /// not real time, so it sees what a user's search would: a document
+    /// written but not refreshed is left out too. Anything but a complete
+    /// answer is an error, a missing index included.
+    ///
+    /// All of it, preparing the request included, ends at `expires`. `None`,
+    /// with nothing sent, when less than `least` is left once the request is
+    /// ready.
     pub(crate) async fn why_missed(
         &self,
         query: &SearchQuery,
         events: &[[u8; 32]],
-        timeout: Duration,
-    ) -> Result<HashMap<[u8; 32], MissedHit>, SearchError> {
+        expires: Instant,
+        least: Duration,
+    ) -> Result<Option<HashMap<[u8; 32], MissedHit>>, SearchError> {
         let by_id: HashMap<String, [u8; 32]> = events
             .iter()
             .map(|event| (document_id(query.community, event), *event))
             .collect();
         let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
-        let body = self.mapping()?.check_request(query, &ids, timeout);
+        let mut body = self.mapping()?.check_request(query, &ids);
+        #[cfg(test)]
+        std::thread::sleep(self.check_preparation);
+        let timeout = expires.saturating_duration_since(Instant::now());
+        if timeout < least {
+            return Ok(None);
+        }
+        body["timeout"] = format!("{}ms", timeout.as_millis()).into();
         let exchange = async {
             let response = self
                 .client
@@ -932,20 +949,21 @@ impl SearchIndex {
                 .map_err(transport_error)?;
             checked("missed_hits_search", response).await
         };
-        let body = tokio::time::timeout(timeout, exchange)
+        let body = tokio::time::timeout_at(expires.into(), exchange)
             .await
             .map_err(|_| SearchError::Timeout("missed hits search timed out"))??;
-        // Serverless reports `_shards` as all zeros, so there only
-        // `timed_out` can catch a partial answer.
-        if body["timed_out"] == true {
+        let invalid = || SearchError::Engine("unexpected missed hits search shape".into());
+        // An id left out reads as not indexed, so the answer must say that it
+        // is complete. Serverless reports `_shards` as all zeros, so there
+        // only `timed_out` can catch a partial one.
+        if body["timed_out"].as_bool().ok_or_else(invalid)? {
             return Err(SearchError::Timeout("missed hits search timed out"));
         }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+        if body["_shards"]["failed"].as_u64().ok_or_else(invalid)? > 0 {
             return Err(SearchError::Engine(
                 "missed hits search shards failed".into(),
             ));
         }
-        let invalid = || SearchError::Engine("unexpected missed hits search shape".into());
         body["hits"]["hits"]
             .as_array()
             .ok_or_else(invalid)?
@@ -969,7 +987,8 @@ impl SearchIndex {
                 };
                 Ok((*event, fate))
             })
-            .collect()
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 }
 

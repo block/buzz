@@ -71,8 +71,13 @@ impl Answer {
                 })
             })
             .collect();
-        Self::body(json!({ "timed_out": false, "hits": { "hits": hits } }))
+        Self::body(whole(hits.into()))
     }
+}
+
+/// A search that every shard answered in time.
+fn whole(hits: Value) -> Value {
+    json!({ "timed_out": false, "_shards": { "failed": 0 }, "hits": { "hits": hits } })
 }
 
 const STALE: &[&str] = &[];
@@ -95,6 +100,11 @@ impl Drop for Cluster {
 
 impl Cluster {
     async fn start(search: Answer, check: Answer) -> Self {
+        Self::start_preparing(search, check, Duration::ZERO).await
+    }
+
+    /// A cluster whose client takes `preparation` to prepare a check.
+    async fn start_preparing(search: Answer, check: Answer, preparation: Duration) -> Self {
         let checks = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&checks);
         let app = axum::Router::new().fallback(
@@ -121,7 +131,7 @@ impl Cluster {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve cluster");
         });
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+        let mut index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
             url,
             basic_auth: None,
             aws_sigv4: None,
@@ -129,6 +139,7 @@ impl Cluster {
             index_settings: Default::default(),
         })
         .expect("index client");
+        index.check_preparation = preparation;
         let mut backend = OpenSearchBackend::new(index, Selection::Fixed(BackendSetting::Shadow));
         backend.set_shadow_deadline(DEADLINE);
         Self {
@@ -498,9 +509,49 @@ async fn the_check_is_skipped_when_the_search_used_its_deadline() {
     panic!("every search ran past its deadline");
 }
 
-/// Time spent waiting for Postgres does not count against the check.
-/// Mutation: take the budget from the wall clock since the shadow started
-/// → RED.
+/// Preparing the check's request counts against the deadline too: the check
+/// gets what is left after it, and is skipped when that is too little.
+/// Mutations: take the time left before the request is ready → RED; keep the
+/// slot of a skipped check → RED.
+#[tokio::test]
+async fn preparing_the_check_counts_against_the_deadline() {
+    let logs = Logs::capture();
+    let deadline = Duration::from_millis(2_000);
+    let start = |preparation| async move {
+        let found = Answer::found(&[(1, UNMATCHED)]);
+        let mut cluster = Cluster::start_preparing(Answer::page(&[]), found, preparation).await;
+        cluster.backend.set_shadow_deadline(deadline);
+        cluster
+    };
+
+    let slow = start(deadline - Duration::from_millis(50)).await;
+    let line = slow
+        .line(&logs, &relevance(), &[(id(2), NOW), (id(1), NOW)])
+        .await;
+    assert_ids(
+        &line,
+        "skipped".into(),
+        &[("pg_only_ids", hex_ids(&[2, 1]))],
+    );
+    assert_eq!(line["pg_only_check_error"], Value::Null);
+    assert!(slow.checks().is_empty());
+    assert_eq!(slow.free_slots(), SHADOW_MAX_IN_FLIGHT);
+
+    let preparation = Duration::from_millis(500);
+    let quick = start(preparation).await;
+    let line = quick.line(&logs, &relevance(), &[(id(1), NOW)]).await;
+    assert_ids(&line, "ok".into(), &[("pg_unmatched_ids", hex_ids(&[1]))]);
+    let timeout: u128 = quick.checks()[0].1["timeout"]
+        .as_str()
+        .and_then(|timeout| timeout.strip_suffix("ms")?.parse().ok())
+        .expect("a timeout in ms");
+    assert!(timeout <= (deadline - preparation).as_millis(), "{timeout}");
+}
+
+/// Time spent waiting for Postgres counts neither against the check nor in
+/// the age of what it missed.
+/// Mutations: take the budget from the wall clock since the shadow started
+/// → RED; take the age after the wait → RED.
 #[tokio::test]
 async fn a_slow_postgres_does_not_skip_the_check() {
     let logs = Logs::capture();
@@ -509,53 +560,79 @@ async fn a_slow_postgres_does_not_skip_the_check() {
     cluster.backend.set_shadow_deadline(deadline);
     let postgres = cluster.start_shadow(&relevance());
     tokio::time::sleep(deadline + Duration::from_millis(200)).await;
-    observe(postgres, &[(id(1), NOW)]);
+    let sent = chrono::Utc::now().timestamp() - 3_600;
+    observe(postgres, &[(id(1), sent)]);
     let line = logs.next_line().await;
     assert_ids(&line, "ok".into(), &[("pg_unmatched_ids", hex_ids(&[1]))]);
+    let searched_at = line["searched_at"].as_str().expect("searched_at");
+    let searched_at = chrono::DateTime::parse_from_rfc3339(searched_at).expect("RFC 3339 time");
+    assert_eq!(
+        line["min_pg_only_age_secs"],
+        searched_at.timestamp() - sent,
+        "{line}"
+    );
 }
 
 /// Anything but a complete answer fails the check, and says nothing about any
 /// id: every one is logged in rank order and none as unindexed.
 /// Mutations: read a failed request, a timed-out search, failed shards or a
-/// body without hits as "not found" → RED; trust a cluster that reports no
+/// body without hits as "not found" → RED; read one that does not say it is
+/// complete as complete → RED; trust a cluster that reports no
 /// named queries → RED.
 #[tokio::test]
 async fn a_failed_check_never_calls_an_id_missing() {
     let logs = Logs::capture();
-    let whole = |hits: Value| json!({ "timed_out": false, "hits": { "hits": hits } });
     let doc = format!("{}:{}", uuid::Uuid::nil(), hex::encode(id(1)));
     let error = |status| Answer {
         status,
         ..Answer::body(json!({ "error": { "type": "some_exception" }, "status": status }))
     };
+    // A whole answer that found nothing, but for one value.
+    let without = |path: &str, value: Value| {
+        let mut body = whole(json!([]));
+        *body.pointer_mut(path).expect("a value of the answer") = value;
+        Answer::body(body)
+    };
     let answers = [
-        ("an error", error(500)),
-        ("no index", error(404)),
+        ("an error", error(500), "HTTP 500"),
+        ("no index", error(404), "HTTP 404"),
         (
             "timed out",
-            Answer::body(json!({ "timed_out": true, "hits": { "hits": [] } })),
+            without("/timed_out", json!(true)),
+            "search timed out",
         ),
         (
             "failed shards",
-            Answer::body(json!({ "_shards": { "failed": 1 }, "hits": { "hits": [] } })),
+            without("/_shards/failed", json!(1)),
+            "shards failed",
         ),
-        ("no hits", Answer::body(json!({ "timed_out": false }))),
+        (
+            "no timed_out",
+            without("/timed_out", Value::Null),
+            "unexpected",
+        ),
+        ("no shards", without("/_shards", Value::Null), "unexpected"),
+        ("no hits", without("/hits", Value::Null), "unexpected"),
         (
             "no named queries",
             Answer::body(whole(json!([{ "_id": doc }]))),
+            "unexpected",
         ),
         (
             "unnamed hit",
             Answer::body(whole(json!([{ "_id": doc, "matched_queries": [] }]))),
+            "unexpected",
         ),
     ];
-    for (what, answer) in answers {
+    for (what, answer, kind) in answers {
         let cluster = Cluster::start(Answer::page(&[]), answer).await;
         let line = cluster
             .line(&logs, &relevance(), &[(id(2), NOW), (id(1), NOW)])
             .await;
         assert_eq!(cluster.checks().len(), 1, "{what}");
         assert_ids(&line, "failed".into(), &[("pg_only_ids", hex_ids(&[2, 1]))]);
+        let error = line["pg_only_check_error"].as_str().unwrap_or_default();
+        assert!(error.contains(kind), "{what}: {error}");
     }
 }
 
@@ -571,8 +648,10 @@ async fn a_hanging_check_ends_at_the_deadline() {
         .set_shadow_deadline(Duration::from_millis(500));
     let started = Instant::now();
     let line = cluster.line(&logs, &relevance(), &[(id(1), NOW)]).await;
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(3));
     assert_ids(&line, "failed".into(), &[("pg_only_ids", hex_ids(&[1]))]);
+    let error = line["pg_only_check_error"].as_str().unwrap_or_default();
+    assert!(error.contains("timed out"), "{error}");
     assert_eq!(cluster.free_slots(), SHADOW_MAX_IN_FLIGHT);
 }
 

@@ -138,6 +138,8 @@ fn observe() -> (Observed, metrics_exporter_prometheus::PrometheusRecorder) {
             .with_writer(move || writer.clone())
             .finish(),
     );
+    // Another test's thread may have cached the callsite as disabled.
+    tracing::callsite::rebuild_interest_cache();
     let observed = Observed {
         written,
         scrape: recorder.handle(),

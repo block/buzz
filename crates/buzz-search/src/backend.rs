@@ -480,15 +480,17 @@ async fn shadow(
         if let (Some(index), Some(postgres_top), Some(page)) =
             (&searched_index, &postgres_hits, &opensearch_page)
         {
+            // The wait for Postgres is not OpenSearch's time, so the check
+            // has all that its search left of the deadline.
+            let expires = Instant::now() + deadline.saturating_sub(elapsed);
             let missed = missed_hits(postgres_top, page);
-            min_pg_only_age_secs = newest_missed_age(&missed, chrono::Utc::now().timestamp());
+            min_pg_only_age_secs = newest_missed_age(&missed, searched_at.timestamp());
             let page = Page {
                 hits: page,
                 per_page,
                 sort: query.sort,
             };
-            let budget = deadline.saturating_sub(elapsed);
-            missed_ids = check_missed(index, &query, &missed, &page, budget, &slots).await;
+            missed_ids = check_missed(index, &query, &missed, &page, expires, &slots).await;
         }
     }
 
@@ -515,6 +517,7 @@ async fn shadow(
         word_count,
         last_word_len,
         pg_only_check = missed_ids.check,
+        pg_only_check_error = missed_ids.error,
         pg_unindexed_ids = missed_ids.unindexed,
         pg_filter_mismatch_ids = missed_ids.filter_mismatch,
         pg_unmatched_ids = missed_ids.unmatched,
