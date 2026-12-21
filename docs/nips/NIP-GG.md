@@ -154,8 +154,10 @@ and unique `id`s. `labels` on a rule selects repositories by label and is
 allowed only in `floor`, where every value it names must be in the floor's
 schema. A floor has at most 128 label definitions with 1-128 values each,
 `default` must be one of them, and optional `max_grant` maps label values in
-`values` to a grant level (`read`, `push` or `manage`); omitting `max_grant`
-or leaving it empty sets no cap and preserves legacy floor bytes. When a
+`values` to a grant level (`read`, `push` or `manage`). Omitting `max_grant` or
+setting it to `{}` sets no cap. Only omission preserves legacy floor bytes.
+The relay signs the submitted content verbatim, so older readers reject
+even an empty `max_grant` map as an unknown field. When a
 repository's effective labels (its `labels:<repo>` head, or the floor's
 defaults when absent) match more than one `max_grant` entry, the lowest
 level applies. `max_grant_seconds` is 1 to 31,536,000.

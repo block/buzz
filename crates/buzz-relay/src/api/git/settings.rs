@@ -216,8 +216,11 @@ impl DefaultBranchSnapshot {
                 }),
             },
             async |tx, authority| {
-                // The floor's grant cap can decide whether a grant counts.
+                // The floor and the repo's labels together determine the grant cap.
                 let floor = buzz_db::governance::head(tx, &DocumentId::Floor)
+                    .await
+                    .map_err(backend)?;
+                let labels = buzz_db::governance::head(tx, &DocumentId::Labels(self.repo.clone()))
                     .await
                     .map_err(backend)?;
                 Ok(super::gate::Decision {
@@ -236,7 +239,7 @@ impl DefaultBranchSnapshot {
                     heads: Some(super::gate::Heads {
                         floor: floor.map(|e| e.id),
                         trusted: None,
-                        labels: None,
+                        labels: labels.map(|e| e.id),
                         rules: None,
                     }),
                 })

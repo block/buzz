@@ -2513,9 +2513,28 @@ mod external_infra {
                     .unwrap();
             }
         };
+        use buzz_core::governance::ExpectedHead;
+
+        // Only the explicit dev label permits a manage grant under this floor.
+        let initial = f.floor().await;
+        let floor = f.govern(
+            &f.owner,
+            "floor",
+            &ExpectedHead::Event(initial.to_hex()),
+            r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["prod","dev"],"default":"prod","max_grant":{"prod":"read"}}},"max_grant_seconds":3600}}"#,
+        ).await;
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let labels = f
+            .govern(
+                &f.owner,
+                &format!("labels:{repo}"),
+                &ExpectedHead::Absent,
+                r#"{"version":1,"body":{"type":"labels","values":{"tier":"dev"}}}"#,
+            )
+            .await;
+
         // An owner's credential does not lend the owner's authority: a bot
         // writes as a member, and members do not manage.
-        f.floor().await;
         let bot = Keys::generate();
         f.add(&bot).await;
         let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &bot.public_key(), "").unwrap();
@@ -2563,23 +2582,16 @@ mod external_infra {
         );
         let manage = f.grant(&f.maintainer, &agent, "manage", 1800).await;
         assert_eq!(f.set(&agent, "main", None).await.0, StatusCode::OK);
-        // The floor's grant cap admitted that grant, so the receipt names it.
-        let (floor_in_force, floor_named): (Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT (SELECT g.detail->'state'->>'id' FROM audit_log g WHERE g.community_id = $1 \
-               AND g.action = 'governance_changed' AND g.detail->>'document' = 'floor' \
-               ORDER BY g.seq DESC LIMIT 1), \
-             (SELECT l.detail->'heads'->>'floor' FROM audit_log l WHERE l.community_id = $1 \
-               AND l.action = 'git_landed' ORDER BY l.seq DESC LIMIT 1)",
+        let heads: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail->'heads' FROM audit_log WHERE community_id = $1 \
+             AND action = 'git_landed' ORDER BY seq DESC LIMIT 1",
         )
         .bind(community.as_uuid())
         .fetch_one(&f.pool)
         .await
         .unwrap();
-        assert!(floor_in_force.is_some());
-        assert_eq!(
-            floor_named, floor_in_force,
-            "a grant-reliant default-branch receipt names the floor that capped it"
-        );
+        assert_eq!(heads["floor"], floor.to_hex());
+        assert_eq!(heads["labels"], labels.to_hex());
         // Revoking both grants leaves no route, not even a read.
         f.revoke(&manage).await;
         f.revoke(&push).await;
