@@ -264,7 +264,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
             WHERE source.kind = ANY("
     ));
     q.push_bind(scope_kinds());
-    q.push(format!(
+    q.push(
         ") AND source.kind NOT IN (30617, 30618)
               AND (ref.tag->>0 = 'a' OR (ref.tag->>0 = 'A' AND source.kind = 1111))
               AND split_part(ref.tag->>1, ':', 1) IN ('30617', '30618')
@@ -275,7 +275,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
                                      WHEN '30618' THEN '30618:' || parts[3]
                    END AS value FROM refs WHERE stamp IS NULL
             UNION ALL
-            SELECT id, CASE WHEN stamp ~ '^(30617:[0-9a-f]{{64}}:|30618:)[^:]+$' THEN stamp END
+            SELECT id, CASE WHEN stamp ~ '^(30617:[0-9a-f]{64}:|30618:)[^:]+$' THEN stamp END
             FROM nodes WHERE stamp <> ''
             UNION ALL
             SELECT id, CASE WHEN d_tag <> '' AND d_tag NOT LIKE '%:%' THEN
@@ -333,7 +333,7 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
             WHEN EXISTS (SELECT 1 FROM nodes WHERE kind IS NULL)
               OR EXISTS (SELECT 1 FROM nodes WHERE stamp IS NULL
                          AND pubkey = ''::bytea AND kind = ANY("
-    ));
+    );
     q.push_bind(scope_kinds());
     q.push(format!(
         "))
