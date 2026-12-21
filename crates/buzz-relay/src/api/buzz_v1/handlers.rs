@@ -151,6 +151,9 @@ struct Listing<'a> {
     next: Option<String>,
     marker: Option<String>,
     reset: bool,
+    /// Only on a `since` read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mentions_changed: Option<bool>,
 }
 
 /// A page of the mention feed: only rows and where they continue.
@@ -205,6 +208,7 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
                 next,
                 marker: page.marker.map(Marker::encode),
                 reset: page.reset,
+                mentions_changed: (shape == Shape::Since).then_some(page.mentions_changed),
             }),
         }
         .map_err(|_| Error::unavailable())?;
@@ -214,6 +218,7 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
         if shape == Shape::Since {
             page = Page {
                 reset: true,
+                mentions_changed: true,
                 ..Page::default()
             };
             continue;
@@ -399,10 +404,15 @@ pub(super) async fn write(
     // One signal per request that changed read state, to every connection
     // of this person that asked for it, the writing device's included. An
     // `applied` intent that changed nothing tells no other device anything.
-    if changed {
-        super::signal::spawn(&state, &principal.tenant, principal.actor);
-    }
+    let signal = changed
+        .then(|| super::signal::spawn(&state, &principal.tenant, principal.actor))
+        .flatten();
     let mut body = json!({ "outcomes": outcomes });
+    // The content of the signal that covers this request and no other, so
+    // the device that sent it can tell its own.
+    if let Some(signal) = signal {
+        body["signal"] = json!(signal);
+    }
     // Committed outcomes stand even when their rows cannot be read in the
     // remaining budget: omit them. The person's other devices learn of the
     // change from their next `since` read.
@@ -536,8 +546,9 @@ mod tests {
         assert_eq!(
             since,
             json!({"rows":[],"removed":[],"totals":null,"next":null,"marker":null,
-                "reset":true})
+                "reset":true,"mentions_changed":true})
         );
+        assert!(cut.get("mentions_changed").is_none(), "`since` reads only");
 
         // The mention feed is only rows and where they continue, cut the same way.
         let feed =
@@ -638,7 +649,7 @@ mod tests {
             })
             .collect();
         let outcomes = vec![json!({"status":"unknown","retryable":true}); MAX_INTENTS];
-        let body = json!({ "outcomes": outcomes, "rows": rows });
+        let body = json!({ "outcomes": outcomes, "rows": rows, "signal": "ab".repeat(16) });
         let bytes = serde_json::to_vec(&body).unwrap().len();
         assert!(bytes <= auth::MAX_RESPONSE_BYTES, "{bytes} bytes");
     }

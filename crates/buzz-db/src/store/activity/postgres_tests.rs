@@ -2822,6 +2822,151 @@ async fn activity_one_mention_reads_on_its_own() {
     assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
 }
 
+/// A `since` read says whether the mention feed may show a mention
+/// differently, so an open feed is not read again for a read elsewhere.
+/// Mutations, each RED: drop a branch of `mentions_changed_sql` (the rejoin,
+/// `seq`, `through_timestamp`, the broadcast reply or the thread's
+/// own root), let any scope of the channel match, or compute it only when the
+/// read counts.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_says_whether_a_mention_changed() {
+    let f = fixture().await;
+    f.list().await;
+    let tag = |root: &Event| Tag::parse(["e", &root.id.to_hex(), "", "root"]).expect("tag");
+    let target = |channel: Uuid, root: Option<&Event>| ReadTarget {
+        channel_id: channel,
+        root_id: root.map(|root| root.id.to_hex()),
+    };
+    let through = |target: ReadTarget, message: &Event| ReadIntent::MarkThrough {
+        target,
+        message_id: message.id.to_hex(),
+    };
+    let read = |target: ReadTarget, message: &Event| ReadIntent::MarkRead {
+        target,
+        message_id: message.id.to_hex(),
+    };
+    let unread_from = |target: ReadTarget, message: &Event| ReadIntent::MarkUnread {
+        target,
+        message_id: Some(message.id.to_hex()),
+    };
+    // Age every stamp out of the commit-skew window, then take a marker.
+    let marker = async || {
+        f.age().await;
+        sqlx::query(
+            "UPDATE event_mentions SET read_at = read_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
+        .await
+        .expect("age mention reads");
+        f.list().await.marker.expect("marker")
+    };
+    let since = async |marker: Marker, kinds: &[RowKind]| {
+        let query = Query {
+            kinds: kinds.to_vec(),
+            select: Select::Since(marker),
+        };
+        f.read(&query).await
+    };
+    let after = async |intent: ReadIntent| {
+        let marker = marker().await;
+        assert!(f.changed(intent).await);
+        since(marker, &RowKind::LIST).await.mentions_changed
+    };
+
+    // A mention that arrives brings totals, and is no change of one.
+    let start = marker().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    let page = since(start, &RowKind::LIST).await;
+    assert!(page.totals.is_some() && !page.mentions_changed);
+    let start = marker().await;
+    assert!(!since(start, &RowKind::LIST).await.mentions_changed, "idle");
+
+    let home = || target(f.channel, None);
+    let elsewhere = f.channel().await;
+    let noise = f.event(&f.other, 9, "noise", 30, vec![]);
+    f.store(&noise, elsewhere, None).await;
+    assert!(!after(through(target(elsewhere, None), &noise)).await);
+    assert!(after(read(home(), &shout)).await, "read on its own");
+    assert!(after(unread_from(home(), &shout)).await, "unread from here");
+    assert!(
+        after(through(home(), &shout)).await,
+        "read with its channel"
+    );
+
+    // A read of threads alone counts nothing for a channel's change, and
+    // still says that its mention changed.
+    let start = marker().await;
+    assert!(f.changed(unread_from(home(), &shout)).await);
+    let page = since(start, &[RowKind::Thread]).await;
+    assert!(page.totals.is_none() && page.mentions_changed);
+
+    // My own post reads the channel without moving my counter, once it is no
+    // longer marked unread. Any `kinds` says so.
+    assert!(f.changed(through(home(), &shout)).await);
+    let start = marker().await;
+    f.post(&f.me, "on it", 40).await;
+    assert!(since(start, &RowKind::LIST).await.mentions_changed);
+    assert!(since(start, &[RowKind::Thread]).await.mentions_changed);
+
+    // Coming back to a channel brings its mentions back.
+    let start = marker().await;
+    sqlx::query(
+        "UPDATE channel_members SET sync_modified_at = now() \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .execute(&f.pool)
+    .await
+    .expect("rejoin");
+    assert!(since(start, &RowKind::LIST).await.mentions_changed);
+
+    // In a channel whose only mention is in a thread, reading the channel's
+    // timeline leaves it alone; reading the thread does not.
+    let threaded = f.channel().await;
+    let root = f.event(&f.me, 9, "my root", 50, vec![]);
+    f.store(&root, threaded, None).await;
+    let reply = f.event(&f.other, 9, "for you", 60, vec![tag(&root), f.tag_me()]);
+    f.store(&reply, threaded, Some((&root, false))).await;
+    let plain = f.event(&f.other, 9, "plain", 70, vec![]);
+    f.store(&plain, threaded, None).await;
+    assert!(!after(through(target(threaded, None), &plain)).await);
+    assert!(after(through(target(threaded, Some(&root)), &reply)).await);
+
+    // So does my own reply, which a read without threads does not list.
+    let start = marker().await;
+    let mine = f.event(&f.me, 9, "thanks", 75, vec![tag(&root)]);
+    f.store(&mine, threaded, Some((&root, false))).await;
+    let page = since(start, &[RowKind::Channel]).await;
+    assert!(page.totals.is_none() && page.mentions_changed);
+
+    // "Unread from here" on a channel unreads a broadcast reply's mention, and
+    // on a thread its root's.
+    let echoing = f.channel().await;
+    let root = f.event(&f.me, 9, "my other root", 80, vec![]);
+    f.store(&root, echoing, None).await;
+    let echo = f.event(&f.other, 9, "for all", 90, vec![tag(&root), f.tag_me()]);
+    f.store(&echo, echoing, Some((&root, true))).await;
+    assert!(after(read(target(echoing, None), &echo)).await);
+    assert!(after(unread_from(target(echoing, None), &echo)).await);
+    let asking = f.channel().await;
+    let asked = f.event(&f.other, 9, "a question for you", 100, vec![f.tag_me()]);
+    f.store(&asked, asking, None).await;
+    let answer = f.event(&f.me, 9, "an answer", 110, vec![tag(&asked)]);
+    f.store(&answer, asking, Some((&asked, false))).await;
+    assert!(after(read(target(asking, Some(&asked)), &asked)).await);
+    assert!(after(unread_from(target(asking, Some(&asked)), &asked)).await);
+
+    // Starting over is a change of everything.
+    let old = Marker { seq: 0, micros: 0 };
+    let page = since(old, &RowKind::LIST).await;
+    assert!(page.reset && page.mentions_changed);
+}
+
 /// Marking a message unread brings it and everything after it back on every
 /// device, never reading what came before it.
 #[tokio::test]

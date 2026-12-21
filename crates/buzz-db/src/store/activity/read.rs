@@ -275,6 +275,50 @@ fn mentioned_since_sql() -> String {
     )
 }
 
+// scope-lint: manual: event_mentions, cm, c, f and tm all bind community_id = $1; legacy adds a constant type list
+/// Whether a mention the feed lists may have changed since the marker: the
+/// person rejoined its channel, or their row of a scope that reads it changed,
+/// which a mention read on its own stamps too. Those are the scopes whose
+/// "mark unread from here" unreads the mention: the channel for a top-level
+/// message or a broadcast reply, and the thread for a reply or the thread's
+/// own root. The row does not say where the position was before, so a mention
+/// it had already passed counts too. It walks the same bounded scan as
+/// [`unread_mentions_sql`], and probes at most three rows by key for each
+/// mention in a channel where one of those rows changed.
+fn mentions_changed_sql() -> String {
+    format!(
+        r#"SELECT EXISTS (SELECT 1
+    FROM (
+        SELECT event_id, event_created_at, channel_id, root_id
+        FROM event_mentions
+        WHERE community_id = $1 AND pubkey_hex = $3 AND received_at > $6::timestamptz
+            AND channel_id IS NOT NULL AND channel_id <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND event_kind = ANY($5)
+        ORDER BY received_at DESC, event_id LIMIT $7
+    ) m
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = m.channel_id
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+    JOIN channels c ON c.community_id = $1 AND c.id = m.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
+    WHERE m.channel_id = ANY(ARRAY(
+            SELECT channel_id FROM channel_members
+            WHERE community_id = $1 AND pubkey = $2 AND sync_modified_at >= $15
+            UNION SELECT channel_id FROM personal_read_frontiers
+            WHERE community_id = $1 AND actor = $2 AND (seq > $14 OR through_timestamp >= $15)
+        )) AND (cm.sync_modified_at >= $15 OR EXISTS (
+        SELECT 1 FROM personal_read_frontiers f
+        WHERE f.community_id = $1 AND f.actor = $2 AND f.channel_id = m.channel_id
+            AND f.root_id = ANY(ARRAY[''::bytea, m.root_id, m.event_id])
+            AND (f.seq > $14 OR f.through_timestamp >= $15)
+            AND (f.root_id <> ''::bytea OR m.root_id IS NULL OR EXISTS (
+                SELECT 1 FROM thread_metadata tm
+                WHERE tm.community_id = $1 AND tm.event_created_at = m.event_created_at
+                    AND tm.event_id = m.event_id AND tm.channel_id = m.channel_id
+                    AND tm.depth = 1 AND tm.broadcast)))))"#,
+        legacy = legacy_channel_type_sql("c.channel_type"),
+    )
+}
+
 // scope-lint: manual: every branch: cm/f, c, h, f and tm bind community_id = $1; legacy adds a constant type list
 /// The conversations and threads of the person's list that changed since a
 /// marker: `(channel, thread root or '', whether they joined it)`.
@@ -411,7 +455,7 @@ impl Binds<'_> {
         sql: String,
         scope: Scope<'q>,
     ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-        // scope-lint: manual: callers pass select_sql, totals_sql or unread_mentions_sql; $1 is the read's community
+        // scope-lint: manual: callers pass select_sql, totals_sql, unread_mentions_sql or mentions_changed_sql; $1 is the read's community
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(self.community)
             .bind(self.actor.as_slice())
@@ -544,6 +588,7 @@ fn micros(value: i64) -> Result<DateTime<Utc>> {
 fn reset() -> Page {
     Page {
         reset: true,
+        mentions_changed: true,
         ..Page::default()
     }
 }
@@ -877,6 +922,14 @@ impl Db {
         };
         if counted {
             page.totals = Some(totals(&mut tx, &binds, &conversations, &threads).await?);
+        }
+        // `counted` misses a change in a group `kinds` leaves out.
+        if since.is_some() && (counted || !(wants(0) && wants(1))) {
+            page.mentions_changed = binds
+                .bind(mentions_changed_sql(), Scope::default())
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get(0)?;
         }
         tx.commit().await?;
         Ok(page)

@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use nostr::{Alphabet, Filter, Kind, PublicKey, SingleLetterTag};
 use uuid::Uuid;
 
-use buzz_core::{filter::filters_match, CommunityId, StoredEvent};
+use buzz_core::{filter::filters_match, kind::KIND_READ_STATE_CHANGED, CommunityId, StoredEvent};
 
 /// Connection identifier — a UUID assigned to each WebSocket connection.
 pub type ConnId = Uuid;
@@ -368,10 +368,16 @@ impl LiveSubscription {
     }
 
     /// Whether some filter both matches `event` and has its channel in scope
-    /// for `route`; `Some(true)` when one does through an addressed scope.
+    /// for `route`; `Some(true)` when one does through an addressed scope. A
+    /// read-state signal reaches only a filter that names its kind: a client
+    /// that did not ask for it has no use for it.
     fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<bool> {
+        let must_name_kind = event.event.kind.as_u16() as u32 == KIND_READ_STATE_CHANGED;
         let mut matched = None;
         for (filter, scope) in &self.filters {
+            if must_name_kind && filter.kinds.is_none() {
+                continue;
+            }
             if let Some(addressed) = scope.matches_channel(event.channel_id, route) {
                 if filters_match(std::slice::from_ref(filter), event) {
                     matched = Some(matched.unwrap_or(false) | addressed);
@@ -1899,6 +1905,32 @@ mod tests {
             matches.is_empty(),
             "kindless sub should not receive events from other channels"
         );
+    }
+
+    /// Mutation: drop the kind check from `LiveSubscription::matches` → RED.
+    #[test]
+    fn read_state_signal_reaches_only_a_filter_that_names_its_kind() {
+        let registry = SubscriptionRegistry::new();
+        let me = "ab".repeat(32);
+        let mine = Filter::new().custom_tag(SingleLetterTag::lowercase(Alphabet::P), &me);
+        let signal = Kind::Custom(KIND_READ_STATE_CHANGED as u16);
+        let [kindless, wildcard, named] = [0; 3].map(|_| Uuid::new_v4());
+        let filters = [
+            (kindless, mine.clone()),
+            (wildcard, Filter::new()),
+            (named, mine.kind(signal)),
+        ];
+        for (conn, filter) in filters {
+            registry.register(conn, "s".to_string(), vec![filter], None);
+        }
+        let reached = |kind| -> HashSet<Uuid> {
+            let event = make_stored_event_with_p(kind, &me, None);
+            let matches = registry.fan_out(&event).into_iter();
+            matches.map(|(conn, _)| conn).collect()
+        };
+        assert_eq!(reached(signal), HashSet::from([named]));
+        // Any other kind still reaches them.
+        assert_eq!(reached(Kind::TextNote), HashSet::from([kindless, wildcard]));
     }
 
     #[test]

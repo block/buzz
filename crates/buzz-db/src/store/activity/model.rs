@@ -297,6 +297,9 @@ pub struct Page {
     pub marker: Option<Marker>,
     /// The marker was too old, or too much changed: start over.
     pub reset: bool,
+    /// `since` reads only: the mention feed may show a mention differently
+    /// than at the marker. A mention that only arrived is not a change.
+    pub mentions_changed: bool,
 }
 
 /// Database facts every query of one read shares.
