@@ -1,0 +1,9 @@
+import /etc/caddy/Caddyfile.relay
+
+# Webhook deliveries and the owner API. Caddy keeps the Host header, which the
+# gateway checks against BUZZ_WEBHOOK_PUBLIC_HOST and its management origin.
+{$BUZZ_WEBHOOK_HOST} {
+  encode zstd gzip
+
+  reverse_proxy webhook-gateway:8080
+}
