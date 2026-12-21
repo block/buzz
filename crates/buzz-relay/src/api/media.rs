@@ -749,11 +749,25 @@ async fn upload_blob_result(
     ) {
         metrics::counter!(
             "buzz_media_upload_usage_total",
-            "usage" => buzz_media::usage::Usage::label(&auth.auth_event)
+            "usage" => buzz_media::usage::Usage::label(&auth.auth_event),
+            "client" => upload_client(&headers)
         )
         .increment(1);
     }
     Ok(Json(descriptor))
+}
+
+/// The `client` label of `buzz_media_upload_usage_total`: which kind of Buzz
+/// client sent the upload, from its `X-Buzz-Client` header. A closed set, so a
+/// client can't mint label values; `none` when absent, `unknown` otherwise.
+fn upload_client(headers: &HeaderMap) -> &'static str {
+    match headers.get("x-buzz-client").map(|v| v.as_bytes()) {
+        None => "none",
+        Some(b"app") => "app",
+        Some(b"mcp") => "mcp",
+        Some(b"agent") => "agent",
+        Some(_) => "unknown",
+    }
 }
 
 /// Build the variant an upload's usage reads after its response, under the
@@ -1766,6 +1780,26 @@ mod tests {
     };
     use nostr::{JsonUtil, Timestamp};
     use uuid::Uuid;
+
+    #[test]
+    fn upload_client_is_a_closed_label() {
+        let labels: Vec<_> = [
+            None,
+            Some("app"),
+            Some("mcp"),
+            Some("agent"),
+            Some("cursor/1.2"),
+        ]
+        .map(|value| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-buzz-client", value.parse().unwrap());
+            }
+            upload_client(&headers)
+        })
+        .into();
+        assert_eq!(labels, ["none", "app", "mcp", "agent", "unknown"]);
+    }
 
     const VALID_HASH: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 

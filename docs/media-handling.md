@@ -176,7 +176,10 @@ one builds nothing ahead of a request. Every variant URL works for every
 upload, so a wrong or missing hint costs one build on request, never a
 missing image. `buzz_media_upload_usage_total` counts accepted image uploads
 by `usage`: one of the values, `none` without a tag, or `unknown` for any
-other tag.
+other tag. It is also labelled by `client`, from the `X-Buzz-Client` request
+header: `app`, `mcp`, `agent`, `none` without the header, or `unknown` for any
+other value. That separates uploads that can't send a hint yet from clients
+that should.
 
 ## Loading media in clients
 
