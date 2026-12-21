@@ -123,14 +123,20 @@ pub(crate) struct OpenSearchBackend {
 }
 
 /// Which engine a search runs on, as reported in metrics.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Engine {
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// Postgres full-text search.
     Postgres,
+    /// The OpenSearch index.
     OpenSearch,
 }
 
 impl Engine {
-    fn label(self) -> &'static str {
+    /// The name metrics and reports use.
+    pub fn label(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
             Self::OpenSearch => "opensearch",
@@ -204,6 +210,28 @@ impl OpenSearchBackend {
             (setting == BackendSetting::OpenSearch && postgres_only(query).is_none())
                 .then_some(&self.index),
         )
+    }
+
+    /// The index to run `query` on whatever the setting says, or why it
+    /// can't: for a search that names its engine, where a silent fallback to
+    /// Postgres would give the wrong engine's answer.
+    pub(crate) async fn named(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<crate::opensearch::SearchIndex, SearchError> {
+        if let Some(reason) = postgres_only(query) {
+            return Err(SearchError::Unsupported(reason));
+        }
+        let index = self.index.resolve().await?;
+        if !query.has.is_empty() {
+            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
+            if !index.supports_has() {
+                return Err(SearchError::Unsupported(
+                    "search_has requires mapping version 6 or newer",
+                ));
+            }
+        }
+        Ok(index)
     }
 
     /// Decide where `query` runs, starting the shadow search if it gets one.
@@ -296,7 +324,7 @@ fn postgres_only_parts(kinds: Option<&[i32]>, q: &str, mode: SearchMode) -> Opti
 /// these full-text searches stay on Postgres. It errs toward Postgres: a
 /// `-` that Postgres reads as part of a word still counts. Prefix searches
 /// read no syntax on either backend.
-fn uses_search_syntax(text: &str) -> bool {
+pub(crate) fn uses_search_syntax(text: &str) -> bool {
     text.contains('"')
         || text
             .split_whitespace()

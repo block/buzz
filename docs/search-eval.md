@@ -1,0 +1,129 @@
+# Search evaluation
+
+`buzz-admin search-eval` measures how well message search works, on Postgres,
+on OpenSearch, or on both. Use it to compare the two engines before moving
+searches from one to the other, and to check a change to the index or to
+ranking.
+
+- **It only reads.** It never changes which engine serves searches, and its
+  searches count in no search metric.
+- **It uses listed public channels only.** Private channels, direct messages
+  and unlisted channels are never read. Access is checked again each time a
+  message's text is read.
+- **It stores no text.** A report holds event ids, ranks, scores and who wrote
+  a message (a person or an agent). Queries are rebuilt from the messages.
+
+## Run it
+
+Run it where the relay runs, so it reads the same `DATABASE_URL`,
+`READ_DATABASE_URL`, `RELAY_URL`, `BUZZ_RELAY_PRIVATE_KEY` and
+`BUZZ_OPENSEARCH_*` variables. It evaluates the community of `RELAY_URL`;
+`--host` names another one. The report goes to standard output and errors to
+standard error.
+
+```bash
+# Both engines.
+buzz-admin search-eval probe > probe.json
+
+# Postgres alone. OpenSearch is not contacted.
+buzz-admin search-eval probe --postgres-only > baseline.json
+
+# The same probes again, for example after an index change.
+buzz-admin search-eval probe --report probe.json > after.json
+
+# Rules every engine must follow.
+buzz-admin search-eval invariants > invariants.json
+```
+
+A probe run makes up to 350 searches per engine, one at a time. It leaves out
+messages younger than an hour (`--min-age-secs`), so OpenSearch's indexing
+delay doesn't count against it. A search that fails is tried once more. If it
+fails again, its probe is left out of the scores and listed under `failed`.
+After five failures in a row the command gives up and prints no report.
+
+## Read a probe report
+
+A probe is a query made by rule from one message. The better an engine is, the
+nearer to the top that message ranks.
+
+| Shape | Query | What to expect |
+| --- | --- | --- |
+| `rare2` | The message's two rarest words | Both engines find it |
+| `rare3` | Its three rarest words | Both engines find it |
+| `url` | A link's host and longest path segment | Postgres finds it only if the message also holds the segment outside the link |
+| `accent` | A word without its accents, and another word | Postgres can't find it |
+| `stem` | The singular of a plural, and another word | Postgres can't find it |
+| `partial` | The two rarest words, the last one half typed | OpenSearch may miss it |
+| `partial1` | The rarest word, half typed | OpenSearch can't find it |
+
+Words joined to others, such as `search/index.rs` or `a.b.c`, are never used
+as query words. Postgres stores them as one word, so it would always miss.
+
+For each shape and engine, the report gives:
+
+- `mrr`: the mean of 1 / rank, counting a miss as 0
+- `top1` and `top3`: the share of messages ranked first, and in the first
+  three
+- `recall60`: the share found in the first 60 hits, which is all a client
+  fetches
+
+When both engines ran, `paired` gives OpenSearch minus Postgres with a 95%
+interval. Three means follow, each giving its shapes the same weight:
+
+- `gated_mean`: `rare2`, `rare3` and `url`
+- `gated_mean_without_url`: `rare2` and `rare3`. This is the one that compares
+  ranking alone, since Postgres stores a link's path as one word and so misses
+  nearly every `url` probe
+- `full_mean`: the gated shapes with `accent` and `stem`, which Postgres can't
+  answer whatever its ranking
+
+To print the scores as a table:
+
+```bash
+jq -r '.shapes[] | .shape as $s | .probes as $n | .engines | to_entries[]
+  | [$s, .key, $n, .value.mrr, .value.top3, .value.recall60] | @tsv' probe.json
+```
+
+## Read an invariants report
+
+| Rule | Meaning |
+| --- | --- |
+| `exact_text_first` | Searching a message's whole text finds it first |
+| `filter_subset` | Filtered hits satisfy the filter, and are found without it too |
+| `newest_same_set` | Sorted by newest, both engines find the same messages, in order |
+| `short_beats_scattered` | A short message with both words ranks above a long one where they are far apart |
+
+`canary` is the verdict per engine on the [canary](#post-the-canary), and
+`problems` lists each check that didn't pass, with its reason and event ids. A
+failure on live messages is a defect to explain, not a verdict. Two are
+expected:
+
+- Postgres fails `exact_text_first` on a message with a link: it reads the
+  `https:` apart from the rest in a query, but not in a message.
+- A check is `inconclusive` when a search matches 500 messages or more, since
+  neither engine returns more than that.
+
+## Post the canary
+
+The canary is eight short messages of made-up words, in
+[`canary.json`](../crates/buzz-search/src/eval/canary.json). Post them once
+per community. Until then, its checks are `inconclusive`.
+
+1. Create a listed open channel, for example `search-canary`.
+2. Post each message exactly as written: those marked `person` from a person's
+   key, and those marked `agent` from an agent that has an owner. For example,
+   with a person's key in `BUZZ_PRIVATE_KEY`:
+
+   ```bash
+   jq -r '.[] | select(.author == "person") | .text' canary.json |
+     while IFS= read -r text; do
+       buzz messages send --channel "$CHANNEL" --content "$text"
+     done
+   ```
+
+   Then the same with the agent's key and `"agent"`.
+3. Wait an hour, then run `buzz-admin search-eval invariants`.
+
+Don't edit, delete or quote these messages, and don't use their made-up words
+in any other listed channel. Each of those makes the canary unusable, and the
+report says which message did it.

@@ -1,0 +1,293 @@
+//! Measuring search quality: known-answer searches and rules any sound
+//! engine follows, run on Postgres and OpenSearch.
+//!
+//! A **probe** is a query made by rule from one message, scored by where
+//! that message ranks ([`Evaluator::probe`]). An **invariant** is a rule
+//! such as "every filtered hit satisfies the filter", checked on a seeded
+//! canary channel and on live messages ([`Evaluator::invariants`]).
+//!
+//! - **It reads listed public channels only**, and checks that again each
+//!   time it reads a message's text. See [`buzz_db::search_eval`].
+//! - **It stores no text.** Reports hold ids, shapes, word positions, ranks
+//!   and kinds of author. A query is rebuilt from its message when needed.
+//! - **It never changes what search serves.** Searches name their engine,
+//!   take no shadow slot, and record no search metrics.
+//!
+//! `docs/search-eval.md` says how to run it and read the results.
+
+mod canary;
+mod invariants;
+mod probes;
+mod report;
+mod run;
+mod score;
+mod stems;
+mod text;
+
+use std::collections::{HashMap, HashSet};
+
+use buzz_core::CommunityId;
+use buzz_db::search_eval::{EvalMessage, LISTED_MESSAGES_MAX};
+use buzz_db::search_outbox::SEARCHABLE_KINDS;
+use uuid::Uuid;
+
+pub use crate::backend::Engine;
+pub use canary::{canary_messages, CanaryAuthor, CanaryMessage};
+pub use invariants::{
+    Check, CheckCounts, Invariant, InvariantOptions, InvariantReport, Outcome, Source,
+};
+pub use probes::{EventId, Probe, Selector, Shape};
+pub use report::{
+    Age, AgentShare, Author, Difference, Dropped, EngineRank, FailedSearch, MeanReport, Paired,
+    ProbeReport, ProbeResult, Scores, ShapeReport, Splits, REPORT_VERSION,
+};
+pub use run::{ProbeOptions, ProbeSource};
+pub use score::{RANK_LIMIT, RESAMPLES};
+#[doc(hidden)]
+pub use {stems::STEM_PAIRS, text::FOLDED_LETTERS};
+
+use crate::{
+    AuthorFilter, ChannelScope, SearchError, SearchHit, SearchMode, SearchQuery, SearchResult,
+    SearchService, SearchSort,
+};
+
+/// Path label of the evaluation's hydration reads in database metrics.
+const HYDRATE_PATH: &str = "search_eval_hydrate";
+
+/// Youngest message an evaluation uses, unless told otherwise. An hour is
+/// far past the time OpenSearch takes to index a message.
+pub const DEFAULT_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Why an evaluation could not run. Never holds query or message text.
+#[derive(Debug, thiserror::Error)]
+pub enum EvalError {
+    /// Reading messages failed.
+    #[error(transparent)]
+    Db(#[from] buzz_db::DbError),
+    /// An engine kept failing, or can't run these searches at all.
+    #[error("{} search failed: {kind}", engine.label())]
+    Search {
+        /// The engine that failed.
+        engine: Engine,
+        /// [`SearchError::kind`] of the failure.
+        kind: String,
+    },
+    /// The run can't be done as asked.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Runs evaluations of one community's search. The command-line tool and the
+/// relay both use it.
+#[derive(Debug, Clone, Copy)]
+pub struct Evaluator<'a> {
+    /// The search service whose engines are compared. Its backend setting is
+    /// ignored: every search names its engine.
+    pub service: &'a SearchService,
+    /// The database hits are hydrated from.
+    pub db: &'a buzz_db::Db,
+    /// The community to search.
+    pub community: CommunityId,
+    /// The relay's own public key, whose messages count as an agent's.
+    pub relay: [u8; 32],
+}
+
+/// One page of hits as a client receives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Page {
+    /// How many hits the engine returned, before hydration dropped any.
+    raw: usize,
+    /// Event id and Unix seconds of each hydrated hit, best first.
+    hits: Vec<([u8; 32], i64)>,
+}
+
+impl Page {
+    /// Whether these are all the matches, given the page size asked for. A
+    /// full page may be cut from thousands, and hydration can shorten a full
+    /// page, so only the raw count can tell.
+    fn complete(&self, per_page: u32) -> bool {
+        self.raw < per_page as usize
+    }
+
+    fn ids(&self) -> HashSet<[u8; 32]> {
+        self.hits.iter().map(|(id, _)| *id).collect()
+    }
+}
+
+/// A search of the evaluation: page 1, over `channels`.
+#[derive(Debug, Clone)]
+struct EvalSearch<'a> {
+    q: String,
+    mode: SearchMode,
+    sort: SearchSort,
+    per_page: u32,
+    channels: &'a [Uuid],
+    authors: Option<Vec<[u8; 32]>>,
+    from: Option<AuthorFilter>,
+    since: Option<i64>,
+    until: Option<i64>,
+}
+
+impl<'a> EvalSearch<'a> {
+    fn new(q: String, mode: SearchMode, per_page: u32, channels: &'a [Uuid]) -> Self {
+        Self {
+            q,
+            mode,
+            sort: SearchSort::Relevance,
+            per_page,
+            channels,
+            authors: None,
+            from: None,
+            since: None,
+            until: None,
+        }
+    }
+}
+
+impl Evaluator<'_> {
+    /// Search on `engine`, hydrate the hits as a relay does, and put them
+    /// back in rank order.
+    async fn page(&self, engine: Engine, search: &EvalSearch<'_>) -> Result<Page, SearchError> {
+        let query = SearchQuery {
+            community: self.community,
+            q: search.q.clone(),
+            channel_scope: ChannelScope::Channels(search.channels.to_vec()),
+            kinds: Some(SEARCHABLE_KINDS.to_vec()),
+            authors: search
+                .authors
+                .as_ref()
+                .map(|authors| authors.iter().map(|author| author.to_vec()).collect()),
+            since: search.since,
+            until: search.until,
+            page: 1,
+            per_page: search.per_page,
+            mode: search.mode,
+            sort: search.sort,
+            from: search.from,
+            has: Vec::new(),
+        };
+        let scored = self.service.search_scored_on(engine, &query).await?;
+        let result = SearchResult {
+            hits: scored.hits.into_iter().map(|hit| hit.hit).collect(),
+            page: scored.page,
+        };
+        let keys: Vec<_> = result.hits.iter().map(hit_key).collect();
+        let events = self
+            .service
+            .hydrate_hits(
+                self.db,
+                buzz_db::Scope::Community(self.community),
+                HYDRATE_PATH,
+                &keys,
+                None,
+                &result,
+            )
+            .await?;
+        let hydrated = events
+            .iter()
+            .map(|event| event.event.id.to_bytes())
+            .collect();
+        Ok(Page {
+            raw: keys.len(),
+            hits: in_rank_order(keys, &hydrated),
+        })
+    }
+
+    /// [`Evaluator::page`], tried once more if it fails. A second failure is
+    /// the answer, as its [`SearchError::kind`].
+    async fn page_with_retry(
+        &self,
+        engine: Engine,
+        search: &EvalSearch<'_>,
+    ) -> Result<Page, EvalError> {
+        let failed = |error: SearchError| EvalError::Search {
+            engine,
+            kind: error.kind(),
+        };
+        match self.page(engine, search).await {
+            Err(error @ SearchError::Unsupported(_)) => Err(failed(error)),
+            Err(_) => self.page(engine, search).await.map_err(failed),
+            Ok(page) => Ok(page),
+        }
+    }
+
+    /// The messages of `keys` whose text may be read now, by id.
+    async fn listed(
+        &self,
+        keys: &[([u8; 32], i64)],
+    ) -> Result<HashMap<[u8; 32], EvalMessage>, EvalError> {
+        let mut found = HashMap::new();
+        for keys in keys.chunks(LISTED_MESSAGES_MAX) {
+            let messages = self
+                .service
+                .store
+                .listed_messages(self.community, keys, self.relay)
+                .await?;
+            found.extend(messages.into_iter().map(|m| (m.event_id, m)));
+        }
+        Ok(found)
+    }
+
+    /// Every listed public channel, which is where the evaluation searches.
+    async fn channels(&self) -> Result<Vec<Uuid>, EvalError> {
+        let channels = self
+            .service
+            .store
+            .listed_channel_ids(self.community)
+            .await?;
+        if channels.is_empty() {
+            return Err(EvalError::Invalid(
+                "the community has no listed public channel to search".into(),
+            ));
+        }
+        Ok(channels)
+    }
+
+    /// Fail before any work if one of `engines` isn't set up.
+    fn check_engines(&self, engines: &[Engine]) -> Result<(), EvalError> {
+        if engines.is_empty() {
+            return Err(EvalError::Invalid("name at least one engine".into()));
+        }
+        if engines.contains(&Engine::OpenSearch) && self.service.opensearch.is_none() {
+            return Err(EvalError::Invalid("OpenSearch is not configured".into()));
+        }
+        Ok(())
+    }
+}
+
+fn hit_key(hit: &SearchHit) -> ([u8; 32], i64) {
+    (hit.event_id, hit.created_at)
+}
+
+/// The keys that hydrated, in the order the engine ranked them.
+fn in_rank_order(keys: Vec<([u8; 32], i64)>, hydrated: &HashSet<[u8; 32]>) -> Vec<([u8; 32], i64)> {
+    keys.into_iter()
+        .filter(|(id, _)| hydrated.contains(id))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrated_hits_keep_rank_order() {
+        let keys = vec![([3; 32], 30), ([1; 32], 10), ([2; 32], 20)];
+        let hydrated = [[1; 32], [3; 32]].into_iter().collect();
+        assert_eq!(
+            in_rank_order(keys, &hydrated),
+            [([3; 32], 30), ([1; 32], 10)]
+        );
+    }
+
+    #[test]
+    fn a_full_page_that_hydrates_short_is_not_complete() {
+        let hits = vec![([1; 32], 1); 499];
+        assert!(!Page {
+            raw: 500,
+            hits: hits.clone()
+        }
+        .complete(500));
+        assert!(Page { raw: 499, hits }.complete(500));
+    }
+}

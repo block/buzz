@@ -217,7 +217,7 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
 /// The configured cluster. These commands name indexes with this build's
 /// mapping version, so run the `buzz-admin` of the relay release that
 /// should write the new index.
-fn search_index() -> Result<SearchIndex> {
+pub(crate) fn search_index() -> Result<SearchIndex> {
     let config = OpenSearchConfig::from_env()
         .map_err(anyhow::Error::msg)?
         .context("BUZZ_OPENSEARCH_URL is not set")?;

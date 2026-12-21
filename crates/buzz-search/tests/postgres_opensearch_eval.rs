@@ -1,0 +1,529 @@
+//! The search evaluation on real engines, through the entry points that
+//! `buzz-admin search-eval` calls.
+//!
+//! Needs Postgres (run through `scripts/postgres-test-run.sh -p buzz-search
+//! --tests`) and an OpenSearch cluster at `BUZZ_TEST_OPENSEARCH_URL`
+//! (default `http://localhost:9200`).
+
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
+#[allow(unused_macros, unused_imports)]
+mod search_suite;
+
+use std::collections::BTreeMap;
+
+use buzz_core::channel::{ChannelType, ChannelVisibility};
+use buzz_core::CommunityId;
+use buzz_db::channel::ChannelUpdate;
+use buzz_db::{Db, Scope, SearchStore};
+use buzz_search::eval::{
+    canary_messages, CanaryAuthor, Engine, Evaluator, Invariant, InvariantOptions, InvariantReport,
+    Outcome, ProbeOptions, ProbeReport, ProbeSource, Shape, Source, FOLDED_LETTERS, STEM_PAIRS,
+};
+use buzz_search::indexer::Indexer;
+use buzz_search::opensearch::SearchIndex;
+use buzz_search::SearchService;
+use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const DAY: i64 = 86_400;
+const BOTH: [Engine; 2] = [Engine::Postgres, Engine::OpenSearch];
+
+struct World {
+    pool: PgPool,
+    db: Db,
+    index: SearchIndex,
+    indexer: Indexer,
+    service: SearchService,
+    community: CommunityId,
+    channel: Uuid,
+    person: Keys,
+    agent: Keys,
+    now: i64,
+}
+
+impl World {
+    async fn new() -> Self {
+        let (pool, _) = search_suite::setup().await;
+        let index = search_suite::test_index().await;
+        let db = Db::from_pool(pool.clone());
+        let host = format!("{}.eval.example", Uuid::new_v4().simple());
+        let community = search_suite::mk_community(&pool, &host).await;
+        let (person, agent) = (Keys::generate(), Keys::generate());
+        for (keys, owner) in [(&person, None), (&agent, Some(person.public_key()))] {
+            sqlx::query(
+                "INSERT INTO users(community_id, pubkey, agent_owner_pubkey) VALUES ($1, $2, $3)",
+            )
+            .bind(community.as_uuid())
+            .bind(keys.public_key().to_bytes().to_vec())
+            .bind(owner.map(|key| key.to_bytes().to_vec()))
+            .execute(&pool)
+            .await
+            .expect("insert user");
+        }
+        let mut world = Self {
+            indexer: Indexer::new(db.clone(), index.clone()),
+            service: SearchService::with_opensearch(
+                SearchStore::from_pool(pool.clone()),
+                index.clone(),
+            ),
+            pool,
+            db,
+            index,
+            community,
+            channel: Uuid::nil(),
+            person,
+            agent,
+            now: chrono::Utc::now().timestamp(),
+        };
+        world.channel = world.open_channel("general").await;
+        world
+    }
+
+    async fn open_channel(&self, name: &str) -> Uuid {
+        self.db
+            .create_channel(
+                Scope::Home(self.community),
+                name,
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &self.person.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .expect("create channel")
+            .id
+    }
+
+    /// Store a message `age` seconds old. Admission refuses old messages,
+    /// so this writes the row itself, as the migration of an old one would.
+    async fn post(&self, keys: &Keys, channel: Uuid, text: &str, age: i64) -> [u8; 32] {
+        self.event(keys, channel, 9, text, age, Vec::new()).await
+    }
+
+    async fn event(
+        &self,
+        keys: &Keys,
+        channel: Uuid,
+        kind: u16,
+        text: &str,
+        age: i64,
+        tags: Vec<Tag>,
+    ) -> [u8; 32] {
+        let event = EventBuilder::new(Kind::Custom(kind), text)
+            .tags(tags)
+            .custom_created_at(Timestamp::from((self.now - age) as u64))
+            .sign_with_keys(keys)
+            .expect("sign");
+        sqlx::query(
+            "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+             channel_id) VALUES ($1, $2, $3, to_timestamp($4), $5, $6, $7, $8, $9)",
+        )
+        .bind(self.community.as_uuid())
+        .bind(event.id.to_bytes().to_vec())
+        .bind(event.pubkey.to_bytes().to_vec())
+        .bind(self.now - age)
+        .bind(i32::from(kind))
+        .bind(serde_json::to_value(&event.tags).expect("tags"))
+        .bind(text)
+        .bind(event.sig.serialize().to_vec())
+        .bind(channel)
+        .execute(&self.pool)
+        .await
+        .expect("insert event");
+        event.id.to_bytes()
+    }
+
+    /// Index every message stored so far.
+    async fn index_all(&self) {
+        sqlx::query(
+            "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
+             SELECT community_id, id, created_at FROM events WHERE community_id = $1",
+        )
+        .bind(self.community.as_uuid())
+        .execute(&self.pool)
+        .await
+        .expect("queue every event");
+        self.indexer.drain().await.expect("drain the search outbox");
+        self.index.refresh().await.expect("refresh the index");
+    }
+
+    /// Messages of every shape and age, each with words of its own.
+    async fn seed(&self) {
+        // The nth made-up word of a kind: letters only, eight of them.
+        let word = |kind: &str, n: usize| {
+            let letter = |n: usize| (b'a' + (n % 26) as u8) as char;
+            format!("{kind}{}{}{}qu", letter(n / 26), letter(n), letter(n * 7))
+        };
+        let plurals = ["servers", "policies", "invoices", "databases"];
+        for n in 0..60 {
+            let (one, two) = (word("bra", n), word("tol", n));
+            let text = match n % 4 {
+                0 => format!("the deploy of {one} waits for {two} again"),
+                1 => format!("the {} of {one} moved to {two} today", plurals[n / 4 % 4]),
+                2 => format!("the deploy of {one} é{two} is over"),
+                _ => format!("release notes on {one} are at https://{two}.example/docs/{two}ide"),
+            };
+            let keys = if n % 2 == 0 {
+                &self.person
+            } else {
+                &self.agent
+            };
+            let age = [2 * DAY, 30 * DAY, 200 * DAY][n % 3] + n as i64 * 3_000;
+            self.post(keys, self.channel, &text, age).await;
+        }
+    }
+
+    fn evaluator(&self) -> Evaluator<'_> {
+        Evaluator {
+            service: &self.service,
+            db: &self.db,
+            community: self.community,
+            relay: [9; 32],
+        }
+    }
+
+    async fn probe(&self, source: ProbeSource) -> ProbeReport {
+        self.evaluator()
+            .probe(&BOTH, source, &self.options())
+            .await
+            .expect("probe run")
+    }
+
+    fn options(&self) -> ProbeOptions {
+        ProbeOptions {
+            // More than there are messages, so all that were drawn are used.
+            probes: 700,
+            corpus: 600,
+            ..ProbeOptions::new(7, self.now)
+        }
+    }
+
+    async fn post_canary(&self) {
+        for (n, message) in canary_messages().expect("fixture").iter().enumerate() {
+            let keys = match message.author {
+                CanaryAuthor::Person => &self.person,
+                CanaryAuthor::Agent => &self.agent,
+            };
+            self.post(keys, self.channel, &message.text, DAY + n as i64 * 60)
+                .await;
+        }
+    }
+
+    async fn invariants(&self) -> InvariantReport {
+        let options = InvariantOptions {
+            messages: 20,
+            ..InvariantOptions::new(7, self.now)
+        };
+        self.evaluator()
+            .invariants(&BOTH, &options)
+            .await
+            .expect("invariants run")
+    }
+
+    async fn close(self) {
+        self.index.delete().await.expect("delete test index");
+        self.pool.close().await;
+    }
+}
+
+/// Recall and MRR of each shape on `engine`.
+fn scores(report: &ProbeReport, engine: Engine) -> BTreeMap<Shape, (f64, f64)> {
+    report
+        .shapes
+        .iter()
+        .filter_map(|shape| {
+            let scores = shape.engines.get(&engine)?;
+            Some((shape.shape, (scores.recall60, scores.mrr)))
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn each_shape_ranks_as_its_engine_can() {
+    let world = World::new().await;
+    world.seed().await;
+    world.index_all().await;
+
+    let report = world.probe(ProbeSource::Sample).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.dropped, Default::default());
+    for shape in &report.shapes {
+        assert!(shape.probes >= 5, "{:?}: {}", shape.shape, shape.probes);
+        assert!(shape.paired.is_some());
+    }
+    let (postgres, opensearch) = (
+        scores(&report, Engine::Postgres),
+        scores(&report, Engine::OpenSearch),
+    );
+    for shape in [Shape::Rare2, Shape::Rare3] {
+        assert_eq!(postgres[&shape], (1.0, 1.0), "postgres {shape:?}");
+        assert_eq!(opensearch[&shape], (1.0, 1.0), "opensearch {shape:?}");
+    }
+    // Postgres stores a link's path as one word, so it finds one segment
+    // only in a message that also holds it outside the link.
+    for shape in [Shape::Accent, Shape::Stem, Shape::Url] {
+        assert_eq!(postgres[&shape].0, 0.0, "postgres {shape:?}");
+        assert_eq!(opensearch[&shape].0, 1.0, "opensearch {shape:?}");
+    }
+    assert_eq!(postgres[&Shape::Partial1].0, 1.0);
+    assert_eq!(opensearch[&Shape::Partial1].0, 0.0);
+    assert_eq!(postgres[&Shape::Partial].0, 1.0);
+
+    // Nothing in the report can be read as message or query text.
+    let saved = serde_json::to_string(&report).expect("serialize");
+    for text in ["bra", "tol", "deploy", "server", "polic", "example", "docs"] {
+        assert!(!saved.contains(text), "the report holds {text:?}");
+    }
+
+    world.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_saved_report_runs_again_without_changed_targets() {
+    let world = World::new().await;
+    world.seed().await;
+    let hidden = world.open_channel("hidden-later").await;
+    for n in 0..12 {
+        let text = format!("the quarry of marlow{n}x sits beside the brook");
+        world.post(&world.person, hidden, &text, DAY + n * 60).await;
+    }
+    world.index_all().await;
+
+    let first = world.probe(ProbeSource::Sample).await;
+    let json = serde_json::to_string(&first).expect("serialize");
+    let saved = || ProbeSource::Saved(Box::new(ProbeReport::from_json(&json).expect("read")));
+    let again = world.probe(saved()).await;
+    assert_eq!(first.results, again.results);
+
+    let in_hidden: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id = $1 AND channel_id = $2")
+            .bind(world.community.as_uuid())
+            .bind(hidden)
+            .fetch_all(&world.pool)
+            .await
+            .expect("hidden messages");
+    let probes_of = |id: &[u8]| {
+        let of = |result: &&buzz_search::eval::ProbeResult| result.probe.event_id.0 == id;
+        first.results.iter().filter(of).count() as u32
+    };
+    let unlisted: u32 = in_hidden.iter().map(|id| probes_of(id)).sum();
+    assert!(unlisted > 0, "the sample reaches the second channel");
+    let mut others = first
+        .results
+        .iter()
+        .map(|result| result.probe.event_id.0)
+        .filter(|id| !in_hidden.iter().any(|hidden| hidden == id));
+    let edited = others.next().expect("a target");
+    let deleted = others.find(|id| *id != edited).expect("another target");
+
+    world
+        .db
+        .update_channel(
+            Scope::Channel(world.community, hidden),
+            ChannelUpdate {
+                unlisted: Some(true),
+                ..Default::default()
+            },
+            &world.person.public_key().to_bytes(),
+        )
+        .await
+        .expect("unlist");
+    let target = Tag::parse(["e", &hex::encode(edited)]).expect("e tag");
+    world
+        .event(
+            &world.person,
+            world.channel,
+            40003,
+            "rewritten",
+            60,
+            vec![target],
+        )
+        .await;
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(world.community.as_uuid())
+        .bind(&deleted[..])
+        .execute(&world.pool)
+        .await
+        .expect("delete");
+
+    let after = world.probe(saved()).await;
+    assert_eq!(after.dropped.edited, probes_of(&edited));
+    assert_eq!(after.dropped.unreadable, unlisted + probes_of(&deleted));
+    assert_eq!(
+        after.results.len() as u32 + after.dropped.edited + after.dropped.unreadable,
+        first.results.len() as u32
+    );
+
+    let mut foreign = first;
+    foreign.community = Uuid::new_v4();
+    assert!(world
+        .evaluator()
+        .probe(
+            &BOTH,
+            ProbeSource::Saved(Box::new(foreign)),
+            &world.options()
+        )
+        .await
+        .is_err());
+    world.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn postgres_alone_needs_no_opensearch_and_the_other_engine_is_never_guessed() {
+    let world = World::new().await;
+    world.seed().await;
+    let alone = SearchService::new(SearchStore::from_pool(world.pool.clone()));
+    let evaluator = Evaluator {
+        service: &alone,
+        ..world.evaluator()
+    };
+    let report = evaluator
+        .probe(&[Engine::Postgres], ProbeSource::Sample, &world.options())
+        .await
+        .expect("postgres run");
+    assert_eq!(report.engines, [Engine::Postgres]);
+    assert!(report.gated_mean.engines.contains_key(&Engine::Postgres));
+    assert!(report.gated_mean.paired.is_none());
+    assert!(!report.results.is_empty());
+    assert!(evaluator
+        .probe(&BOTH, ProbeSource::Sample, &world.options())
+        .await
+        .is_err());
+
+    // Nothing was indexed, so OpenSearch finds nothing: were its searches
+    // answered by Postgres, it would score the same.
+    let report = world.probe(ProbeSource::Sample).await;
+    assert!(report
+        .results
+        .iter()
+        .all(|result| { result.ranks[&Engine::OpenSearch].rank.is_none() }));
+    assert_eq!(scores(&report, Engine::Postgres)[&Shape::Rare2].0, 1.0);
+    world.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn both_engines_follow_every_rule_on_the_canary_and_live_messages() {
+    let world = World::new().await;
+    world.seed().await;
+    world.post_canary().await;
+    world.index_all().await;
+
+    let report = world.invariants().await;
+    // Postgres reads the `https:` of a link apart from the rest in a query,
+    // but not in a message, so it can't find a message by a text that holds
+    // a link.
+    let links: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT id FROM events WHERE community_id = $1 AND content LIKE '%https:%'",
+    )
+    .bind(world.community.as_uuid())
+    .fetch_all(&world.pool)
+    .await
+    .expect("messages with links");
+    for problem in &report.problems {
+        assert_eq!(
+            (problem.engine, problem.invariant, problem.source),
+            (Engine::Postgres, Invariant::ExactTextFirst, Source::Live),
+            "{problem:?}"
+        );
+        assert!(links.iter().any(|id| id[..] == problem.events[0].0));
+    }
+    for engine in BOTH {
+        assert_eq!(report.canary[&engine], Outcome::Pass);
+        for invariant in Invariant::ALL {
+            let checked = |source| {
+                report.counts.iter().any(|counts| {
+                    (counts.invariant, counts.source, counts.engine) == (invariant, source, engine)
+                        && counts.pass > 0
+                })
+            };
+            assert!(checked(Source::Canary), "{invariant:?} on {engine:?}");
+            // The long and the short message exist only on the canary.
+            assert_eq!(
+                checked(Source::Live),
+                invariant != Invariant::ShortBeatsScattered,
+                "{invariant:?} on {engine:?}"
+            );
+        }
+    }
+    world.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_canary_opensearch_lacks_fails_and_one_never_posted_is_inconclusive() {
+    let world = World::new().await;
+    world.seed().await;
+    world.index_all().await;
+    let missing = world.invariants().await;
+    for engine in BOTH {
+        assert_eq!(missing.canary[&engine], Outcome::Inconclusive);
+    }
+
+    // Posted, and never indexed.
+    world.post_canary().await;
+    let unindexed = world.invariants().await;
+    assert_eq!(unindexed.canary[&Engine::Postgres], Outcome::Pass);
+    assert_eq!(unindexed.canary[&Engine::OpenSearch], Outcome::Fail);
+    world.close().await;
+}
+
+/// The words `analyzer` of the message index makes from `text`.
+async fn analyzed(index: &str, analyzer: &str, text: &str) -> Vec<String> {
+    let url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+        .unwrap_or_else(|_| "http://localhost:9200".to_string());
+    let response: Value = reqwest::Client::new()
+        .post(format!("{}/{index}/_analyze", url.trim_end_matches('/')))
+        .json(&json!({ "analyzer": analyzer, "text": text }))
+        .send()
+        .await
+        .expect("analyze")
+        .json()
+        .await
+        .expect("analyze response");
+    response["tokens"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tokens: {response}"))
+        .iter()
+        .map(|token| token["token"].as_str().expect("token").to_string())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_index_folds_and_stems_as_the_probes_assume() {
+    let index = search_suite::test_index().await;
+    let names = index.message_indexes().await.expect("list indexes");
+    let [name] = names.as_slice() else {
+        panic!("one test index: {names:?}");
+    };
+
+    let join = |words: Vec<&str>| words.join(" ");
+    let plurals = join(STEM_PAIRS.iter().map(|(plural, _)| *plural).collect());
+    let singulars = join(STEM_PAIRS.iter().map(|(_, singular)| *singular).collect());
+    let plurals = analyzed(name, "message_stem", &plurals).await;
+    let singulars = analyzed(name, "message_stem", &singulars).await;
+    assert_eq!(plurals.len(), STEM_PAIRS.len());
+    assert_eq!(singulars.len(), STEM_PAIRS.len());
+    for (pair, (plural, singular)) in STEM_PAIRS.iter().zip(plurals.iter().zip(&singulars)) {
+        assert_eq!(plural, singular, "{pair:?}");
+    }
+
+    let (mut accented, mut expected) = (Vec::new(), Vec::new());
+    for (ascii, letters) in FOLDED_LETTERS {
+        for letter in letters.chars() {
+            accented.push(format!("mo{letter}ka"));
+            expected.push(format!("mo{ascii}ka"));
+        }
+    }
+    let folded = analyzed(name, "message", &accented.join(" ")).await;
+    assert_eq!(folded, expected);
+    index.delete().await.expect("delete test index");
+}

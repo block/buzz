@@ -143,7 +143,12 @@ impl SearchStore {
         search(self.primary_pool(), query, Some(reader)).await
     }
 
-    fn primary_pool(&self) -> &PgPool {
+    /// The ordinary search pool: the reader when there is one.
+    pub(super) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub(super) fn primary_pool(&self) -> &PgPool {
         self.writer.as_ref().unwrap_or(&self.pool)
     }
 

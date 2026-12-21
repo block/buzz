@@ -131,6 +131,10 @@ pub mod scheduled_send;
 pub mod search;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
+/// Sampling and access rechecks for search evaluation.
+pub mod search_eval;
+#[cfg(test)]
+mod search_eval_postgres_tests;
 /// The deployment's search index generations: which index searches read.
 pub mod search_index;
 /// The durable queue between event admission and the search index.

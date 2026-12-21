@@ -39,6 +39,8 @@ mod aws_credentials;
 pub mod backend;
 /// Search error types.
 pub mod error;
+/// Measuring search quality on both engines with known-answer searches.
+pub mod eval;
 /// Operator changes of the search index generation.
 pub mod generations;
 /// The OpenSearch indexer worker.
@@ -286,6 +288,32 @@ impl SearchService {
                     .await
             }
             None => Ok(self.store.search(query).await?.into()),
+        }
+    }
+
+    /// [`SearchService::search_scored`] on the named `engine`, whatever the
+    /// relay's setting says. Fails when that engine can't serve the search;
+    /// it never answers from the other one. Records no metrics.
+    pub(crate) async fn search_scored_on(
+        &self,
+        engine: backend::Engine,
+        query: &SearchQuery,
+    ) -> Result<ScoredResult, SearchError> {
+        match (engine, &self.opensearch) {
+            (backend::Engine::Postgres, _) if !query.has.is_empty() => {
+                Err(SearchError::Unsupported("search_has requires OpenSearch"))
+            }
+            (backend::Engine::Postgres, _) => Ok(self.store.search(query).await?.into()),
+            (backend::Engine::OpenSearch, None) => {
+                Err(SearchError::Unsupported("OpenSearch is not configured"))
+            }
+            (backend::Engine::OpenSearch, Some(opensearch)) => {
+                opensearch
+                    .named(query)
+                    .await?
+                    .search_scored(query, opensearch::SEARCH_TIMEOUT)
+                    .await
+            }
         }
     }
 
