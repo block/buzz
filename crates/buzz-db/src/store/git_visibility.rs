@@ -99,9 +99,6 @@ pub fn needs_audience_lookup(event: &nostr::Event) -> bool {
                     Some("a" | "A") => parts.get(1).is_some_and(|value| {
                         matches!(value.split(':').next(), Some("30617" | "30618"))
                     }),
-                    Some("t") if kind == 1 => parts.get(1).is_some_and(|value| {
-                        matches!(value.as_str(), "assignment" | "unassignment")
-                    }),
                     _ => false,
                 }
             }))

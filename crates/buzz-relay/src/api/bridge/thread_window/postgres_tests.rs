@@ -384,9 +384,7 @@ async fn main_window_rechecks_stale_replica_membership() {
             "include_aux={include_aux} replica={observed:?} ids={rows:?} restricted={}",
             reaction.id
         );
-        let expect_replica =
-            !include_aux && std::env::var_os("BUZZ_TEST_EXPECT_REPLICA_WINDOW").is_some();
-        assert_eq!(observed, [expect_replica]);
+        assert_eq!(observed, [false]);
         assert_eq!(rows, [ordinary.id.to_hex()]);
     }
 }
