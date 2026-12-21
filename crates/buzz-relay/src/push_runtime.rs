@@ -320,9 +320,21 @@ fn match_job(
         Some(channel) if context.listed.contains(&channel) => mentioned_readers(&job.event.event),
         _ => HashSet::new(),
     };
+    // An edit wakes only the readers it `p`-tags itself, whatever the lease
+    // filter, so an edit that mentions nobody new wakes nobody. Kept apart
+    // from `mentioned`, which also admits non-members.
+    let edit_mentions = (buzz_core::kind::event_kind_u32(&job.event.event)
+        == buzz_core::kind::KIND_STREAM_MESSAGE_EDIT)
+        .then(|| mentioned_readers(&job.event.event));
     for lease in &context.leases {
         let author_hex = hex::encode(&lease.author);
         if !reader_authorized_for_event(&job.event.event, &author_hex) {
+            continue;
+        }
+        if edit_mentions
+            .as_ref()
+            .is_some_and(|mentions| !mentions.contains(author_hex.as_str()))
+        {
             continue;
         }
         if let Some(channel) = job.event.channel_id {
@@ -1222,6 +1234,138 @@ mod tests {
             ),
             0,
             "system named by #h"
+        );
+    }
+
+    /// An edit wakes only the readers it `p`-tags, whatever the lease filter,
+    /// and a mention never lets a non-member of an unlisted channel in.
+    /// Mutations: drop the edit gate → RED (untagged and someone-else edits
+    /// wake a broad lease); test the gate against `mentioned` → RED (listed
+    /// mentions stop waking members of unlisted channels); widen `mentioned`
+    /// to every edit → RED (private non-member wakes).
+    #[test]
+    fn edit_wakes_only_the_readers_it_tags() {
+        let member = nostr::Keys::generate();
+        let outsider = nostr::Keys::generate();
+        let other = nostr::Keys::generate();
+        let sender = nostr::Keys::generate();
+        let open = uuid::Uuid::new_v4();
+        let private = uuid::Uuid::new_v4();
+        let hex = |keys: &nostr::Keys| keys.public_key().to_hex();
+        let context = |keys: &nostr::Keys, filter: Value| MatchContext {
+            leases: vec![buzz_db::push::MatchLease {
+                author: keys.public_key().to_bytes().to_vec(),
+                installation_id: "phone".into(),
+                generation: 1,
+                subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
+                expires_at: Utc::now().timestamp() + 3600,
+            }],
+            memberships: [open, private]
+                .into_iter()
+                .map(|channel| (channel, member.public_key().to_bytes().to_vec()))
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: [open].into_iter().collect(),
+        };
+        let wakes = |keys: &nostr::Keys,
+                     filter: Value,
+                     kind: u16,
+                     channel: uuid::Uuid,
+                     tags: &[&[&str]]| {
+            let event = EventBuilder::new(Kind::Custom(kind), "edited")
+                .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+                .tag(Tag::parse(["e", &"a".repeat(64)]).unwrap())
+                .tags(
+                    tags.iter()
+                        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+                )
+                .sign_with_keys(&sender)
+                .unwrap();
+            let job = buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(event, Some(channel)),
+                attempt: 1,
+            };
+            match_job(&job, &context(keys, filter)).unwrap().len()
+        };
+        let channel_wide = |channel: uuid::Uuid| serde_json::json!({"kinds": [9, 40003], "#h": [channel.to_string()]});
+        let tagged = |keys: &nostr::Keys| serde_json::json!({"kinds": [40003], "#p": [hex(keys)]});
+        let member_hex = hex(&member);
+        let outsider_hex = hex(&outsider);
+        let other_hex = hex(&other);
+        let tag_member: &[&str] = &["p", &member_hex];
+        let tag_outsider: &[&str] = &["p", &outsider_hex];
+
+        // Control: a plain message still wakes a channel-wide lease.
+        assert_eq!(
+            wakes(&member, channel_wide(open), 9, open, &[]),
+            1,
+            "kind 9"
+        );
+        // A channel-wide lease is not woken by an edit unless it tags the reader.
+        assert_eq!(
+            wakes(&member, channel_wide(open), 40003, open, &[]),
+            0,
+            "untagged edit"
+        );
+        assert_eq!(
+            wakes(
+                &member,
+                channel_wide(open),
+                40003,
+                open,
+                &[&["p", &other_hex]]
+            ),
+            0,
+            "edit tags someone else"
+        );
+        assert_eq!(
+            wakes(&member, channel_wide(open), 40003, open, &[tag_member]),
+            1,
+            "edit tags the member"
+        );
+        assert_eq!(
+            wakes(&member, tagged(&member), 40003, open, &[tag_member]),
+            1,
+            "self #p lease"
+        );
+        assert_eq!(
+            wakes(
+                &member,
+                channel_wide(private),
+                40003,
+                private,
+                &[tag_member]
+            ),
+            1,
+            "member of an unlisted channel"
+        );
+        assert_eq!(
+            wakes(
+                &member,
+                channel_wide(open),
+                40003,
+                open,
+                &[&["p", &member_hex, "", "owner"], &["buzz:workflow", "true"]]
+            ),
+            0,
+            "owner attribution is not a mention"
+        );
+        // A non-member is woken only where any mention would wake them.
+        assert_eq!(
+            wakes(&outsider, tagged(&outsider), 40003, open, &[tag_outsider]),
+            1,
+            "listed non-member"
+        );
+        assert_eq!(
+            wakes(
+                &outsider,
+                tagged(&outsider),
+                40003,
+                private,
+                &[tag_outsider]
+            ),
+            0,
+            "unlisted non-member"
         );
     }
 
