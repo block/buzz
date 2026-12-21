@@ -1151,7 +1151,8 @@ fn pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
 /// re-negotiates against the real `upload-pack` subprocess in its follow-up
 /// POST, so any subset the real upload-pack supports is safe. `object-format`
 /// is derived from the oid width (40 hex = sha1, 64 = sha256) rather than
-/// hardcoded. Caller guarantees [`fast_path_eligible`] returned true.
+/// hardcoded. The caller checks [`fast_path_eligible`] for v0. For v2,
+/// the manifest only needs at least one ref to infer the object format.
 fn build_upload_pack_advertisement(
     manifest: &super::manifest::Manifest,
     protocol_v2: bool,
@@ -5231,8 +5232,35 @@ mod track_c_tests {
         assert!(command.as_std().get_envs().any(|(key, value)| {
             key == "GIT_PROTOCOL" && value == Some(std::ffi::OsStr::new("version=2"))
         }));
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "-c",
+                "uploadpack.allowFilter=true",
+                "-c",
+                "uploadpackfilter.allow=false",
+                "-c",
+                "uploadpackfilter.blob:none.allow=true",
+                "-c",
+                "uploadpackfilter.tree.maxDepth=0",
+                "upload-pack",
+            ]
+        );
         headers.append("git-protocol", "version=2".parse().unwrap());
         assert!(!requested_git_v2(&headers));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ls_refs_peek_times_out_on_a_stalled_request() {
+        let stalled = futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+        let response = tokio::time::timeout(
+            INFO_REFS_TIMEOUT + std::time::Duration::from_secs(1),
+            peek_ls_refs(Body::from_stream(stalled)),
+        )
+        .await
+        .expect("ls-refs peek did not enforce its deadline")
+        .unwrap_err();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]
