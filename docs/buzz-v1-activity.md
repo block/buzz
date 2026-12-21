@@ -440,11 +440,20 @@ again.
   the position keeps the later arrival. If they were not shown it, do not send
   it. The row then stays unread, however old the message's `created_at`.
 
-  The `preview.id` you hold can be missing before the first read, or out of date
-  after a reconnect or once its message is deleted. So check the row that the
-  `POST` or the next `since` read returns. If the person was shown its preview
-  and you have not marked it, mark through that one too, whatever `unread` says:
-  a muted row is never unread, but a mention in it can be.
+  Both marks belong to the same read of that channel or thread. The
+  `preview.id` you hold can be missing before the first read or stale after
+  a reconnect or deletion. Check the row returned by that read's `POST` or
+  the next `since` during the same visit. If the person saw the preview
+  during that read and you have not marked it, mark through it too, even
+  when `unread` is false. A muted row can still have an unread mention.
+  Stop checking when the person leaves the channel or thread.
+
+  If the person marks that scope unread on this device (with or without
+  a `message_id`) or a returned row shows a later rewind (`unread_from`),
+  stop checking for that read immediately. Discard any unsent extra mark,
+  even if queued. Recheck both conditions just before sending it. For
+  a mark already sent with an unknown outcome, follow the retry order in
+  [Writes](#writes).
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
