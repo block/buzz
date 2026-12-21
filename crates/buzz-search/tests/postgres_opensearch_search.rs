@@ -256,6 +256,123 @@ async fn the_indexer_lease_hands_over() {
     index.delete().await.expect("delete index");
 }
 
+/// A relay that loses the indexer lease stops exporting the queue gauges it
+/// sampled while it held it, so a `max` across relays never reads a stale
+/// lag from a former lease holder, even from a sample whose read was still
+/// running when the lease was lost.
+/// Mutation: drop the lease term check after the read in
+/// `QueueGauges::sample` → RED (the late sample republishes the queue);
+/// drop `stand_down` from the indexer → RED (the gauges never reset).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
+    use buzz_search::outbox_metrics::{INDEX_LAG_GAUGE, OUTBOX_DEPTH_GAUGE};
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    // Paused, so the queued rows stay queued.
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(Arc::new(|| {
+            Some(IndexerFlags {
+                indexing: false,
+                backfill: false,
+                workers: 1,
+            })
+        }));
+    let gauges = indexer.queue_gauges();
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !leading.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the indexer takes the lease");
+
+    let community = Uuid::new_v4();
+    for n in 0..7u8 {
+        sqlx::query(
+            "INSERT INTO search_outbox (community_id, event_id, event_created_at, created_at) \
+             VALUES ($1, $2, now(), now() - interval '60 seconds')",
+        )
+        .bind(community)
+        .bind([n; 32].as_slice())
+        .execute(db.pool())
+        .await
+        .expect("queue a change");
+    }
+    gauges
+        .sample(&db.search_outbox_store())
+        .await
+        .expect("sample")
+        .expect("the lease holder publishes");
+    assert!(series(&scrape, OUTBOX_DEPTH_GAUGE) >= 7);
+    assert!(series(&scrape, INDEX_LAG_GAUGE) >= 60);
+
+    // A second sample starts while this relay leads, then waits for a
+    // connection, so its read is still running when the lease is lost.
+    let busy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_database_url())
+        .await
+        .expect("one-connection pool");
+    let held = busy.acquire().await.expect("hold the only connection");
+    let busy_outbox = Db::from_pool(busy.clone()).search_outbox_store();
+    let late = gauges.sample(&busy_outbox);
+    tokio::pin!(late);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut late)
+            .await
+            .is_err(),
+        "the sample waits for the held connection"
+    );
+
+    // End the lease's session: a session advisory lock on one bigint key,
+    // which pg_locks shows as its high and low halves.
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+             SELECT pg_terminate_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND classid = $1::bigint::oid AND objid = $2::bigint::oid \
+         ) ended",
+    )
+    .bind(0x4255_5A5A_i64)
+    .bind(0x5345_4152_i64)
+    .fetch_one(db.pool())
+    .await
+    .expect("end the lease session");
+    assert_eq!(ended, 1);
+    wait_for_gauge(&scrape, OUTBOX_DEPTH_GAUGE, 0).await;
+    wait_for_gauge(&scrape, INDEX_LAG_GAUGE, 0).await;
+
+    // The late sample finishes after the reset and publishes nothing.
+    drop(held);
+    let published = late.await.expect("late sample");
+    assert!(
+        published.is_none(),
+        "a sample read across a lost lease is dropped"
+    );
+    assert_eq!(series(&scrape, OUTBOX_DEPTH_GAUGE), 0);
+    assert_eq!(series(&scrape, INDEX_LAG_GAUGE), 0);
+
+    task.abort();
+    let _ = task.await;
+    busy.close().await;
+    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
+        .bind(community)
+        .execute(db.pool())
+        .await
+        .expect("clear the queued rows");
+    index.delete().await.expect("delete index");
+}
+
 /// The lease holder keeps indexing while every serving writer connection is
 /// checked out: it runs its queries on its own pool, and the connection that
 /// won the lease left the serving pool. Two messages, one after the other,
@@ -1230,13 +1347,17 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // How many communities a scrape reports with a backfill left, if any.
-    let remaining = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_backfill_remaining_communities ")
-                .map(str::to_owned)
-        })
+    // A gauge's value in a scrape, if it reports one.
+    let gauge = |name: &str| {
+        let prefix = format!("{name} ");
+        scrape
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
     };
+    // How many communities a scrape reports with a backfill left, if any.
+    let remaining = || gauge("buzz_search_backfill_remaining_communities");
+    let cursor = || gauge("buzz_search_backfill_cursor_timestamp");
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
@@ -1295,13 +1416,13 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     // throttling holds the backfill at its first batch.
     proxy.set(Bulk::Throttle).await;
     let late = search_suite::mk_community(db.pool(), "third.example").await;
+    let mut late_events = Vec::new();
     for n in 0..3 {
-        db.insert_event(
-            Scope::Home(late),
-            &message_at(&keys, &format!("gaugeword {n}"), -n),
-        )
-        .await
-        .expect("insert");
+        let event = message_at(&keys, &format!("gaugeword {n}"), -n);
+        db.insert_event(Scope::Home(late), &event)
+            .await
+            .expect("insert");
+        late_events.push(event);
     }
     // Unqueue its writes and forget any backfill a pass already ran, which
     // may have completed while the community was still empty.
@@ -1320,8 +1441,20 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     })
     .await
     .expect("the new community's backfill counts");
+    // The first batch queued the two newest messages, so the cursor is the
+    // older of them.
+    assert_eq!(
+        cursor(),
+        Some(late_events[1].created_at.as_secs().to_string()),
+        "the cursor names the oldest message queued so far"
+    );
     proxy.set(Bulk::Pass).await;
     settled().await;
+    assert_eq!(
+        cursor().as_deref(),
+        Some("0"),
+        "a completed backfill has no cursor"
+    );
     assert!(
         !scrape.render().contains("community="),
         "no series per community"
