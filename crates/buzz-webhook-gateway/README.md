@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, Linear, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `linear`, `pagerduty`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -94,9 +94,9 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
-registration first and give PagerDuty the returned webhook URL. Once PagerDuty
-provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
+Buildkite and GitHub registrations require a secret on creation. For Linear and PagerDuty,
+create the registration first and give the provider the returned webhook URL. Once the
+provider shows the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
 it later through the same route. Use this route for immediate rotation.
 
@@ -541,6 +541,18 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
+
+Linear integrations use `"provider":"linear"`. A Linear workspace admin creates
+the webhook in Linear under Settings → API, with the delivery URL, a team or all
+public teams, and the resource types to send; then adds Linear's signing secret
+to the integration. The gateway verifies `Linear-Signature`, the hex
+HMAC-SHA256 of the raw body, and rejects a delivery whose `webhookTimestamp`
+(Unix milliseconds) is outside `BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS`. The
+delivery ID is `Linear-Delivery`. The event type is `Linear-Event` and the
+body's `action`, lowercased, for example `issue.update`, `comment.create` or
+`projectupdate.create`. Filters and message expressions can use `payload.data`,
+`payload.updatedFrom`, `payload.actor` and `payload.url`. Linear expects a
+response within 5 seconds and retries a failed delivery three times.
 
 Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
