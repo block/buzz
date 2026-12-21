@@ -727,11 +727,15 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.mention_ids(false).await, []);
 }
 
-/// A message for agents only earns no attention: a tag in it is no mention,
-/// and it pulls no one else into its thread. Mutations: drop the attention
-/// check from the mention reads → RED (the quiet tag is listed and counted);
-/// drop it from the writer's engagement of tagged and answered people → RED
-/// (a quiet reply lists a thread for the person it tags or answers).
+/// A message for agents only earns no attention: it neither moves its
+/// thread's row nor makes it unread, a tag in it is no mention, and it pulls
+/// no one else into its thread. Mutations: drop the attention check from the
+/// writer's thread reply → RED (the row moves to the quiet reply); from the
+/// thread rebuild → RED (the rebuilt row previews it); from the thread
+/// freshness probe → RED (the warm finds the row wanting); from the mention
+/// reads → RED (the quiet tag is listed and counted); from the writer's
+/// engagement of tagged and answered people → RED (a quiet reply lists a
+/// thread for the person it tags or answers).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_agents_only_replies_earn_no_attention() {
@@ -739,24 +743,35 @@ async fn activity_agents_only_replies_earn_no_attention() {
     f.list().await;
     let agents = || Tag::parse(["audience", "agents"]).expect("tag");
     let root = f.post(&f.me, "my question", 10).await;
-    f.reply(&f.other, &root, "an answer", 20).await;
+    let answer = f.reply(&f.other, &root, "an answer", 20).await;
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    f.mark_through(Some(&root), &answer).await;
     let thread = f.row(&root.id.to_hex()).await;
-    assert!(thread.unread);
 
-    // A quiet reply that tags me moves the row and is its preview. The tag
-    // is no mention: neither counted nor in the feed.
+    // A quiet reply that tags me leaves the row as it was: not moved, not
+    // unread, still previewing the answer, as written and as rebuilt. The
+    // tag is no mention: neither counted nor in the feed.
     let status = f.event(&f.other, 9, "agent status", 30, vec![f.tag_me(), agents()]);
     f.store(&status, f.channel, Some((&root, false))).await;
-    let page = f.list().await;
-    let moved = page
-        .rows
-        .iter()
-        .find(|row| row.id == root.id.to_hex())
-        .expect("thread row");
-    assert!(moved.sort_at > thread.sort_at);
-    assert_eq!(preview_text(moved), Some("agent status"));
-    let totals = page.totals.expect("totals");
-    assert_eq!(totals.mention, 0);
+    let unmoved = |row: &Row| {
+        (
+            row.sort_at,
+            row.unread,
+            preview_text(row).map(str::to_owned),
+        )
+    };
+    let expected = (thread.sort_at, false, Some("an answer".to_owned()));
+    assert_eq!(unmoved(&f.row(&root.id.to_hex()).await), expected);
+    sqlx::query("DELETE FROM thread_heads WHERE community_id = $1 AND root_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(root.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("drop the thread row");
+    assert_eq!(unmoved(&f.row(&root.id.to_hex()).await), expected);
+    let warmed = f.db.warm_activity(f.community).await.expect("warm");
+    assert_eq!(warmed.threads, 0, "a quiet reply leaves the row fresh");
+    assert_eq!(f.list().await.totals.expect("totals").mention, 0);
     assert_eq!(f.mention_ids(false).await, []);
 
     // A quiet reply that answers me, or tags me, puts no thread on my
@@ -836,13 +851,12 @@ async fn activity_followed_threads_need_no_engagement() {
     assert_eq!(f.list().await.totals.expect("totals").thread, 1);
     f.mark_through(Some(&theirs), &aloud).await;
     assert!(!f.row(&theirs.id.to_hex()).await.unread);
-    // Any newer reply from someone else makes it unread, as for every thread:
-    // thread unread follows the newest reply, an agents-only one included.
+    // A newer reply from someone else makes it unread, as for every thread,
+    // unless it is for agents only.
     let agents = Tag::parse(["audience", "agents"]).expect("tag");
     let quiet = f.event(&f.other, 9, "agent status", 30, vec![agents]);
     f.store(&quiet, f.channel, Some((&theirs, false))).await;
-    assert!(f.row(&theirs.id.to_hex()).await.unread);
-    f.mark_through(Some(&theirs), &quiet).await;
+    assert!(!f.row(&theirs.id.to_hex()).await.unread);
     f.reply(&f.other, &theirs, "more thoughts", 40).await;
     assert!(f.row(&theirs.id.to_hex()).await.unread);
 
