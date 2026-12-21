@@ -123,9 +123,8 @@ The value is the community's `wss://` origin, percent-encoded, as in
 `buzz://join?relay=…`. HTTPS `/open/` links don't need it: their host names the
 community.
 
-- If the viewer has joined that community, the link opens there.
-- If not, the client says the community isn't available. A link never makes a
-  client connect to or join a community.
+- The link opens only in that community, and only if the viewer has joined it.
+  It never makes a client connect to or join a community.
 - Without `relay=`, the link opens in the community the message was received in
   or, from outside the app, the selected one.
 - A repeated or malformed `relay` makes the link invalid.
