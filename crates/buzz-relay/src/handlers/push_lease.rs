@@ -55,9 +55,18 @@ pub struct Subscription {
     /// records its lease, not the subscription that matched. Accepted on the
     /// wire only; the relay stores it as the lease's `groups_generation`,
     /// never in the stored subscriptions. Without it, matching reads only
-    /// literal `p` tags.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub groups: bool,
+    /// literal `p` tags. Whether the key was sent is kept (`Some(false)` is
+    /// not `None`), so a relay with the switch off can refuse the key as an
+    /// unknown field whatever its value, as a relay without groups does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<bool>,
+}
+
+impl Subscription {
+    /// Whether the subscription opts into group mentions.
+    pub(crate) fn opts_into_groups(&self) -> bool {
+        self.groups == Some(true)
+    }
 }
 
 /// The largest `p_tags_max` a `groups` subscription may set. A group
@@ -208,12 +217,12 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
 pub(crate) fn stored_subscriptions(
     subscriptions: &[Subscription],
 ) -> Result<(Value, bool), String> {
-    let groups = subscriptions.iter().any(|sub| sub.groups);
+    let groups = subscriptions.iter().any(Subscription::opts_into_groups);
     let stored: Vec<Subscription> = subscriptions
         .iter()
         .cloned()
         .map(|sub| Subscription {
-            groups: false,
+            groups: None,
             ..sub
         })
         .collect();
@@ -259,7 +268,9 @@ pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Re
         validate_subscription(subscription, limits)?;
     }
     // The group opt-in is the whole lease's (see `Subscription::groups`).
-    if subscriptions.iter().any(|sub| sub.groups) && !subscriptions.iter().all(|sub| sub.groups) {
+    if subscriptions.iter().any(Subscription::opts_into_groups)
+        && !subscriptions.iter().all(Subscription::opts_into_groups)
+    {
         return Err("groups must be set on every subscription of a lease or none".into());
     }
     Ok(())
@@ -280,19 +291,24 @@ fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result
     if sub.suppress.as_ref().is_some_and(|s| s.p_tags_max == 0) {
         return Err("p_tags_max must be positive".into());
     }
-    if sub.groups {
-        if !limits.groups {
-            return Err("groups requires buzz-push-groups".into());
-        }
-        if !sub
+    if sub.groups.is_some() && !limits.groups {
+        // Without the switch the key is refused as any unknown key is, the
+        // way a relay that predates groups refuses it, whichever its value.
+        return Err(
+            "invalid lease schema: unknown field `groups`, expected one of \
+             `filter`, `class`, `ignore`, `suppress`"
+                .into(),
+        );
+    }
+    if sub.opts_into_groups()
+        && !sub
             .suppress
             .as_ref()
             .is_some_and(|s| s.p_tags_max <= GROUP_P_TAGS_MAX)
-        {
-            return Err(format!(
-                "groups requires suppress.p_tags_max of at most {GROUP_P_TAGS_MAX}"
-            ));
-        }
+    {
+        return Err(format!(
+            "groups requires suppress.p_tags_max of at most {GROUP_P_TAGS_MAX}"
+        ));
     }
     Ok(())
 }
@@ -718,7 +734,7 @@ mod tests {
         assert!(!stored.to_string().contains("groups"), "{stored}");
         serde_json::from_value::<Vec<OlderSubscription>>(stored).expect("an older relay reads it");
         let (_, groups) = stored_subscriptions(&[Subscription {
-            groups: false,
+            groups: Some(false),
             ..received[0].clone()
         }])
         .unwrap();
@@ -731,13 +747,13 @@ mod tests {
     /// Mutations: drop any of the three checks → RED.
     #[test]
     fn groups_needs_the_advertisement_a_bounded_limit_and_the_whole_lease() {
-        let sub = |groups: bool, max: Option<u64>| -> Value {
+        let sub = |groups: Option<bool>, max: Option<u64>| -> Value {
             let mut sub = serde_json::json!({
                 "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
                 "class": "default",
             });
-            if groups {
-                sub["groups"] = Value::Bool(true);
+            if let Some(groups) = groups {
+                sub["groups"] = Value::Bool(groups);
             }
             if let Some(max) = max {
                 sub["suppress"] = serde_json::json!({"p_tags_max": max});
@@ -759,22 +775,91 @@ mod tests {
         on.groups = true;
         let mut off = limits();
         off.groups = false;
-        assert!(validate_plaintext(&lease(vec![sub(true, Some(20))]), &on).is_ok());
-        assert!(validate_plaintext(&lease(vec![sub(false, None)]), &off).is_ok());
+        assert!(validate_plaintext(&lease(vec![sub(Some(true), Some(20))]), &on).is_ok());
+        assert!(validate_plaintext(&lease(vec![sub(None, None)]), &off).is_ok());
         assert_eq!(
-            validate_plaintext(&lease(vec![sub(true, Some(20))]), &off).unwrap_err(),
-            "groups requires buzz-push-groups"
+            validate_plaintext(&lease(vec![sub(Some(true), Some(20))]), &off).unwrap_err(),
+            REFUSED_AS_UNKNOWN
         );
         for max in [None, Some(21)] {
-            assert!(validate_plaintext(&lease(vec![sub(true, max)]), &on)
+            assert!(validate_plaintext(&lease(vec![sub(Some(true), max)]), &on)
                 .unwrap_err()
                 .contains("p_tags_max of at most 20"));
         }
         assert_eq!(
-            validate_plaintext(&lease(vec![sub(true, Some(5)), sub(false, None)]), &on)
+            validate_plaintext(&lease(vec![sub(Some(true), Some(5)), sub(None, None)]), &on)
                 .unwrap_err(),
             "groups must be set on every subscription of a lease or none"
         );
+    }
+
+    /// What a relay without groups says of the key (unknown keys refused).
+    const REFUSED_AS_UNKNOWN: &str = "invalid lease schema: unknown field `groups`, expected one of `filter`, `class`, `ignore`, `suppress`";
+
+    /// With the switch off, `groups` is refused as an unknown field, true or
+    /// false, with the error a relay that predates groups gives. With it on,
+    /// an explicit `false` is the same as leaving the key out.
+    /// Mutations: treat an explicit `false` as absent, or refuse only `true`
+    /// → RED.
+    #[test]
+    fn with_the_switch_off_groups_is_refused_as_an_unknown_field_whatever_its_value() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderSubscription {
+            filter: Map<String, Value>,
+            class: String,
+            #[serde(default)]
+            ignore: Vec<Map<String, Value>>,
+            suppress: Option<Suppress>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderLease {
+            v: u64,
+            origin: String,
+            generation: u64,
+            active: bool,
+            transport: Option<String>,
+            endpoint: Option<String>,
+            subscriptions: Option<Vec<OlderSubscription>>,
+        }
+        let body = |groups: Option<bool>| -> String {
+            let mut sub = serde_json::json!({
+                "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+                "class": "default", "suppress": {"p_tags_max": 20},
+            });
+            if let Some(groups) = groups {
+                sub["groups"] = Value::Bool(groups);
+            }
+            serde_json::json!({
+                "v": 1, "origin": "o", "generation": 1, "active": true,
+                "transport": "apns", "endpoint": "token", "subscriptions": [sub],
+            })
+            .to_string()
+        };
+        let mut off = limits();
+        off.groups = false;
+        let mut on = limits();
+        on.groups = true;
+        for groups in [Some(false), Some(true)] {
+            let sent = body(groups);
+            let older =
+                serde_json::from_value::<OlderLease>(serde_json::from_str::<Value>(&sent).unwrap())
+                    .unwrap_err();
+            assert_eq!(format!("invalid lease schema: {older}"), REFUSED_AS_UNKNOWN);
+            let parsed = parse_plaintext(&sent, 4096).unwrap();
+            assert_eq!(
+                validate_plaintext(&parsed, &off).unwrap_err(),
+                REFUSED_AS_UNKNOWN,
+                "groups: {groups:?}"
+            );
+        }
+        let omitted = parse_plaintext(&body(None), 4096).unwrap();
+        assert!(validate_plaintext(&omitted, &off).is_ok());
+        let explicit_false = parse_plaintext(&body(Some(false)), 4096).unwrap();
+        assert!(validate_plaintext(&explicit_false, &on).is_ok());
     }
 
     #[test]

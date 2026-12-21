@@ -69,7 +69,9 @@ subscriptions. The opt-in is the whole lease's: every subscription of a lease
 sets it or none does, since a queued wake records its lease, not the
 subscription that matched. Each `groups` subscription must also set
 `suppress.p_tags_max` to at most 20. A relay that does not advertise
-`buzz-push-groups` refuses `groups`; clients send it only where advertised.
+`buzz-push-groups` refuses the `groups` key, true or false, as an unknown
+field, exactly as a relay without groups does; clients send it only where
+advertised.
 
 The relay does not store the opt-in in the lease's subscriptions: it records
 the lease generation that opted in (`push_leases.groups_generation`) and
@@ -95,13 +97,26 @@ sent: a lease still needs to be eligible and to pass the event's own read
 gates, and leases cannot select by `#g`.
 
 Matching runs in two stages, so an ordinary alert never waits on a group.
-First every lease that does not wait on a group is matched on literal `p` tags
-and its wakes are queued. A lease waits on a group only when the relay's switch
-is on, the message tags a group push reads, the lease opted in, and a group
-could wake its author (they are in the channel, or the channel is listed). An
-opted-in outsider in a DM or private channel waits for nothing. Only then does
-the relay read group members, once for the batch, and only if some lease
-waits. When none does, there is no read.
+The ordinary stage matches every lease that does not wait on a group on
+literal `p` tags and queues its wakes. A lease waits on a group only when the
+message tags a group push reads, the lease opted in, and a group could wake its
+author (they are in the channel, or the channel is listed). An opted-in
+outsider in a DM or private channel waits for nothing. With the relay's switch
+off, no lease waits and everything matches in the ordinary stage, as on a relay
+without groups. In the same transaction that queues the wakes, the ordinary
+stage settles each job: it deletes one nothing waits on, and releases one that
+a lease waits on to the group stage with the ordinary pass recorded
+(`push_match_queue.ordinary_done = true`), even when that pass matched
+nothing. The ordinary stage never claims such a job again, so a reclaim after a
+shutdown or a lost claim cannot match the ordinary leases a second time: either
+the transaction did not commit and nothing was recorded, or the pass is
+recorded. A mute lifted since then cannot wake a phone for the earlier message.
+
+The group stage is a second loop on each relay with one batch in flight. It
+claims only released jobs, reads the members of the groups they tag once for
+the batch, and matches the waiting leases. The ordinary stage never awaits that
+read, so a slow read for one community cannot delay another's claims or wakes.
+Released work waits in the queue and is never dropped.
 
 The read takes at most 22 members of each mentioned group, with the group's
 eligibility (mentionable, unarchived, undeleted) in the same statement. Only
@@ -117,23 +132,24 @@ members, from an index that holds just them, so a group's former members cost
 nothing. It has a 2 s deadline covering the connection and the statement. The
 statement runs under a matching `statement_timeout`, and a read cut off by the
 deadline closes its connection, so a slow read never holds a connection
-ordinary wakes need. The matcher is a single serial loop on each relay, so
-there is no second group read beside it.
+ordinary wakes need. The group stage is one loop on each relay with one batch
+in flight, so there is no second group read beside it.
 
-If the read fails or times out, the leases that waited are not matched on that
-attempt, and the job is retried for them alone. The retry does not match the
-other leases again: the queue row records that the ordinary pass is done
-(`push_match_queue.ordinary_done`), even when it matched nothing. So a mute
-lifted between attempts cannot wake a phone for the earlier message. Retries
-are bounded (the matcher's eight attempts). On the last attempt the opted-in
-leases are matched on literal `p` tags instead, so a direct mention is never
-lost to a group read that keeps failing. The group read can slow only the
-group work. It can delay the group wakes up to the retry limit, and it can
-never drop one without the literal fallback running. A relay from before
-`ordinary_done` ignores the column and matches the whole job again; the outbox
-dedupes the repeat. Members are read when the event is matched, usually
-within seconds of it being stored, but a retry can run later. Someone who
-joined or rejoined the group after the relay received the message is not
+Whenever the waiting leases cannot get their group pass, they are matched on
+literal `p` tags at once, in that same attempt, and the job is retried for the
+group pass alone. That happens when the read fails or times out, when the
+switch is off on the relay that claims the job (the switch was turned off after
+the ordinary stage released it), and on the last attempt. So a direct mention
+is never held back by a failing read. With the switch off, or on the last
+attempt, the literal match is final and the job is done; otherwise the retry
+(the job's eight attempts, two seconds apart) reads the groups again and adds
+the group members. The outbox's `(endpoint, event)` key dedupes a later group
+match of a lease that was already woken. Retries never run the ordinary stage:
+the queue row keeps `ordinary_done`. A relay from before `ordinary_done`
+ignores the column, claims every pending row and matches the whole job once;
+the outbox dedupes the repeat. Members are read when the event is matched,
+usually within seconds of it being stored, but a retry can run later. Someone
+who joined or rejoined the group after the relay received the message is not
 woken, however late the match runs.
 
 A wake for someone not in the channel is delivered while the channel is still
@@ -142,7 +158,10 @@ into groups, by a `g` tag naming a group they were a member of when the relay
 received the event. Delivery reads that one bounded fact (one key lookup per
 tagged group, at most 32) only for a recipient who is not in the channel, so a
 `g` tag never lets through someone who is in no group it names, which is more
-than `p` allows. Someone who left a tagged group after the message arrived
+than `p` allows. That read happens only for a wake on an opted-in lease that
+matched only through a group, to someone outside a listed channel, and that
+path already reads membership, the channel listing and the event, so it is the
+same cost class as the `p` path. Someone who left a tagged group after the message arrived
 still counts as having been in it. A channel member's queued wake is delivered
 while they stay in the channel, whatever groups they are in.
 
@@ -164,6 +183,15 @@ while they stay in the channel, whatever groups they are in.
   join within that margin of a message can go either way. Hosts keep the two
   within milliseconds, so this affects only a join landing at the same moment
   as a message.
-- Someone who left a tagged group and rejoined it in the seconds between match
-  and delivery has a new start after the message, so delivery drops their wake
-  (a channel member still gets it).
+- Delivery reads only the current membership row. A recipient outside the
+  channel who left a tagged group and rejoined it after the relay received the
+  message, whether in the seconds between match and delivery or earlier, has a
+  new start after the message, so delivery drops a wake for a message from
+  their earlier membership (a channel member still gets it). This is rare and
+  errs strict.
+- A lease replaced in the seconds between the two stages is matched by the
+  group stage on its current subscriptions, if it opted in and waits, instead
+  of by the ordinary stage.
+- While a read keeps failing, an opted-in lease that a message `p`-tags
+  directly is woken on the literal match even when the tagged group would have
+  suppressed it for exceeding `p_tags_max`.
