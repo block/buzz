@@ -2019,7 +2019,7 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
         "UPDATE channels SET archived_at = NOW() \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL AND archived_at IS NULL"
     } else {
-        "UPDATE channels SET archived_at = NULL, \
+        "UPDATE channels SET archived_at = NULL, unarchived_at = clock_timestamp(), \
              ttl_deadline = CASE \
                  WHEN ttl_seconds IS NOT NULL THEN NOW() + (ttl_seconds || ' seconds')::interval \
                  ELSE ttl_deadline \
