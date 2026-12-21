@@ -295,7 +295,7 @@ Each bound request carries exactly one `DPoP` header with a proof. A proof is a 
   - `jti` is an unpadded base64url string of 22 to 128 characters that decodes to at least 16 random bytes.
   - `htm` is the request method.
   - `htu` is the absolute URL of the endpoint: `{adapter_base}` followed by the route path, with the `https` scheme, a lowercase host, no default port, and no query or fragment. Adapters MUST compare it exactly with the URL built from their own public base URL. Operators MUST configure `{adapter_base}` in this form.
-  - `iat` is the signing time in Unix seconds. Adapters MUST reject a proof whose `iat` is more than 60 seconds old or more than 5 seconds in the future.
+  - `iat` is the signing time in Unix seconds. Adapters MUST reject a proof whose `iat` is more than 60 seconds old or more than 30 seconds in the future.
   - `ath` is the base64url SHA-256 of the session token, without padding. A proof without a token MUST NOT carry `ath`.
 - The key thumbprint is the [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638) SHA-256 thumbprint of the `jwk`, as base64url without padding. For `AKP`, the thumbprint includes `alg`, `kty`, and `pub` in that order, as [RFC 9964 §6](https://www.rfc-editor.org/rfc/rfc9964#section-6) defines. The resulting `dpop_jkt` remains 43 characters for either profile.
 
@@ -406,7 +406,7 @@ an identity provider can skip both operations and complete local cleanup.
 
 - A bound session resists a leaked session token, not a leaked key. A key stored in software can be copied by malware that runs as the user; a non-extractable hardware key resists that. This NIP does not define key attestation, so the adapter cannot tell the two apart.
 - `ES256` is not post-quantum cryptography. Moving to a larger elliptic curve alone does not provide post-quantum security. The ML-DSA-87 profile upgrades the device proof only; it does not upgrade NIP-98, NIP-42, NIP-FI issuer signatures, TLS, or the upstream identity provider. Operators SHOULD inventory those dependencies and plan their migration separately. See the [NSA's December 2026 transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
-- The 5-second `iat` future limit for proofs is tighter than the 120-second NIP-98 window. A client whose clock runs ahead by more than that gets `invalid_dpop_proof` on every bound request.
+- The 30-second `iat` future limit for proofs is tighter than the 120-second NIP-98 window. A client whose clock runs ahead by more than that gets `invalid_dpop_proof` on every bound request.
 - A block receipt confirms the adapter revoked access. Communities that admit users without federated identity can still accept the user’s or an agent’s key during cleanup or afterward.
 
 ## Privacy
