@@ -1486,6 +1486,126 @@ mod postgres_tests {
     use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
 
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn encrypted_leases_require_both_skip_opt_ins() {
+        use crate::handlers::{
+            group_state_postgres_tests::{create_channel, http_auth},
+            ingest::ingest_event,
+            push_lease,
+        };
+        use nostr::nips::nip44;
+        use std::sync::Arc;
+
+        let mut state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let config = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config);
+        config.push_enabled = true;
+        config.push_executor_key_id = "key".into();
+        config.relay_url = "wss://relay.example".into();
+        let host = format!("push-skip-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let member = nostr::Keys::generate();
+        let channel = create_channel(&state, &tenant, &member, &[]).await;
+        let now = nostr::Timestamp::now().as_secs() as i64;
+        let executor = state.relay_keypair.public_key();
+        let signed_lease = |install: &str, version: u64, generation: u64, aware: bool| {
+            let mut body = serde_json::json!({
+                "v": version, "origin": format!("wss://{host}"), "generation": generation,
+                "active": true, "transport": "apns", "endpoint": install,
+                "subscriptions": [{"filter":{"kinds":[9],"#h":[channel.to_string()]},"class":"default"}]
+            });
+            if aware {
+                body["skip_aware"] = true.into();
+            }
+            let ciphertext = nip44::encrypt(
+                member.secret_key(),
+                &executor,
+                body.to_string(),
+                nip44::Version::V2,
+            )
+            .unwrap();
+            EventBuilder::new(Kind::Custom(push_lease::KIND_PUSH_LEASE as u16), ciphertext)
+                .tag(Tag::parse(["d", install]).unwrap())
+                .tag(Tag::parse(["exec", "key"]).unwrap())
+                .tag(Tag::parse(["expiration", &(now + 3600).to_string()]).unwrap())
+                .custom_created_at(nostr::Timestamp::from_secs(now as u64 + generation - 2))
+                .sign_with_keys(&member)
+                .unwrap()
+        };
+        for lease in [
+            signed_lease("phone", 2, 1, true),
+            signed_lease("tablet", 1, 1, false),
+        ] {
+            assert_eq!(
+                push_lease::accept(&tenant, &state, &lease, now)
+                    .await
+                    .unwrap(),
+                buzz_db::push::AcceptLeaseOutcome::Accepted
+            );
+        }
+        let event = EventBuilder::new(Kind::Custom(9), "hello")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tag(Tag::parse(["audience", "agents"]).unwrap())
+            .sign_with_keys(&member)
+            .unwrap();
+        let id = event.id;
+        ingest_event(&state, &tenant, event, http_auth(&member))
+            .await
+            .unwrap();
+        let stored = state
+            .db
+            .get_event_by_id(Scope::Community(community), id.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let batch = buzz_db::push::ClaimedMatchBatch {
+            community,
+            claim_id: uuid::Uuid::new_v4(),
+            jobs: vec![buzz_db::push::BatchedMatch {
+                event: stored,
+                attempt: 1,
+            }],
+        };
+        let phone_opt_in = |context: &super::MatchContext| {
+            let phone = context
+                .leases
+                .iter()
+                .find(|lease| lease.installation_id == "phone")
+                .unwrap();
+            (phone.generation, phone.skip_aware)
+        };
+        for (enabled, expected) in [(true, vec!["tablet"]), (false, vec!["phone", "tablet"])] {
+            Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config)
+                .push_skip_agents_only_enabled = enabled;
+            let context = load_match_context(&state, &batch).await.unwrap();
+            assert_eq!(phone_opt_in(&context), (1, true));
+            let mut installs: Vec<_> = match_job(&batch.jobs[0], &context)
+                .unwrap()
+                .into_iter()
+                .map(|wake| wake.installation_id)
+                .collect();
+            installs.sort();
+            assert_eq!(installs, expected, "skip enabled = {enabled}");
+        }
+        let renewal = signed_lease("phone", 2, 2, false);
+        assert_eq!(
+            push_lease::accept(&tenant, &state, &renewal, now)
+                .await
+                .unwrap(),
+            buzz_db::push::AcceptLeaseOutcome::Accepted
+        );
+        let renewed = load_match_context(&state, &batch).await.unwrap();
+        assert_eq!(phone_opt_in(&renewed), (2, false));
+    }
+
     /// Real workflow messages from `RelayActionSink` against mobile-shaped
     /// leases. The owner's attribution `p` tag wakes no one; a mention of the
     /// agent wakes only the agent; a mention of the owner wakes the owner.
