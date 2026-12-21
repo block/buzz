@@ -127,8 +127,13 @@ The group stage is a second loop on each relay with one batch in flight. It
 claims only released jobs, reads the members of the groups they tag once for
 the batch, and matches the waiting leases. The ordinary stage never awaits that
 read, so a slow read for one community cannot delay another's claims or wakes.
-Released work waits in the queue and is never dropped. Its wakes are inserted
-under the same claim verification as the ordinary stage's.
+Released work waits in the queue for the group worker, and waiting for it
+spends no attempt. Its wakes are inserted under the same claim verification as
+the ordinary stage's. Once a job is claimed, a connection checkout failure
+counts toward the eight claims shared by both stages, as on main. The
+literal-`p` fallback below covers only roster-read failures after the context
+has loaded. A failed context load prevents matching, and a failed enqueue can
+still prevent delivery, as on main.
 
 The read takes at most 22 members of each mentioned group, with the group's
 eligibility (mentionable, unarchived, undeleted) in the same statement. Only
@@ -167,8 +172,10 @@ woken, however late the match runs.
 A wake for someone not in the channel is delivered while the channel is still
 listed and the stored event mentions them: by `p`, or, for a lease that opted
 into groups, by a `g` tag naming a group they were a member of when the relay
-received the event. Delivery reads that one bounded fact (one key lookup per
-tagged group, at most 32) only for a recipient who is not in the channel, so a
+received the event. The named channel must be a group: a stream tagged as a
+group, which a relay with the switch off can store, never counts. Delivery
+reads that one bounded fact (one key lookup per tagged group, at most 32) only
+for a recipient who is not in the channel, so a
 `g` tag never lets through someone who is in no group it names, which is more
 than `p` allows. That read happens only for a wake on an opted-in lease that
 matched only through a group, to someone outside a listed channel, and that

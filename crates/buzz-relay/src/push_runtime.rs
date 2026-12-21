@@ -3286,6 +3286,138 @@ mod postgres_tests {
         );
     }
 
+    /// Real rows, mixed switch: a relay with the switch off stores a message
+    /// in listed stream S tagged `["g", S]` and queues the member's wake on
+    /// the ordinary match. The member leaves S (a soft removal) before a relay
+    /// with the switch on delivers it. S is a stream, not a group, so the
+    /// `g` tag does not stand in for the membership they lost, even on an
+    /// opted-in lease whose membership in S began before the message.
+    /// Mutation: drop the `channel_type = 'group'` condition from
+    /// `MEMBER_OF_ANY_AT_SQL` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_stream_tagged_as_a_group_does_not_keep_a_departed_reader_woken() {
+        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+
+        let base = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let with_switch = |on: bool| {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.mentionable_groups = on;
+            state.config = std::sync::Arc::new(config);
+            std::sync::Arc::new(state)
+        };
+        let (on, off) = (with_switch(true), with_switch(false));
+        let host = format!("push-stream-g-{}.local", uuid::Uuid::new_v4().simple());
+        let community = on
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let owner = nostr::Keys::generate();
+        let reader = nostr::Keys::generate();
+        let stream = create_channel(&on, &tenant, &owner, &[]).await;
+        assert!(!on
+            .db
+            .listed_channels_among(Scope::Channels(community, vec![stream]))
+            .await
+            .expect("listed")
+            .is_empty());
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'member')",
+        )
+        .bind(community.as_uuid())
+        .bind(stream)
+        .bind(reader.public_key().to_bytes().to_vec())
+        .execute(on.db.pool())
+        .await
+        .expect("join");
+        let sub = serde_json::json!({"filter": {"kinds": [9]}, "class": "default",
+            "groups": true, "suppress": {"p_tags_max": 20}});
+        assert_eq!(
+            buzz_db::push::replace_active_lease(
+                on.db.pool(),
+                community,
+                &reader.public_key().to_bytes(),
+                "phone",
+                buzz_db::push::LeaseVersion {
+                    source_event_id: reader.public_key().as_bytes(),
+                    source_created_at: 10,
+                    generation: 1,
+                    expires_at: i64::MAX / 2,
+                },
+                buzz_db::push::ActiveLease {
+                    endpoint_hash: reader.public_key().as_bytes(),
+                    endpoint_grant: "opaque-grant",
+                    max_class: "default",
+                    subscriptions: &serde_json::json!([sub]),
+                    groups: true,
+                },
+            )
+            .await
+            .expect("activate lease"),
+            buzz_db::push::ReplaceLeaseOutcome::Accepted
+        );
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", &stream.to_string()]).unwrap())
+            .tag(Tag::parse(["g", &stream.to_string()]).unwrap())
+            .sign_with_keys(&owner)
+            .unwrap();
+        let stored =
+            crate::handlers::ingest::ingest_event(&off, &tenant, event.clone(), http_auth(&owner))
+                .await
+                .expect("ingest");
+        assert!(stored.accepted, "{}", stored.message);
+        let batch = buzz_db::push::ClaimedMatchBatch {
+            community,
+            claim_id: uuid::Uuid::new_v4(),
+            jobs: vec![buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(event, Some(stream)),
+                attempt: 1,
+            }],
+        };
+        let (context, members) = context_and_members(&off, &batch).await;
+        let wakes = match_both(&batch.jobs[0], &context, &members).expect("match");
+        assert_eq!(wakes.len(), 1, "the stream member is woken at match");
+        on.db
+            .enqueue_push_wakes(Scope::Community(community), &wakes)
+            .await
+            .expect("enqueue");
+        sqlx::query(
+            "UPDATE channel_members SET removed_at = clock_timestamp() \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(stream)
+        .bind(reader.public_key().to_bytes().to_vec())
+        .execute(on.db.pool())
+        .await
+        .expect("soft removal");
+
+        let claimed = on
+            .db
+            .claim_due_push_wakes(
+                Scope::Community(community),
+                10,
+                chrono::Utc::now() + chrono::TimeDelta::seconds(60),
+            )
+            .await
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        assert!(claimed[0].lease_groups, "the lease opted into groups");
+        assert!(
+            !channel_authorizes_wake(&on, &claimed[0], stream)
+                .await
+                .expect("revalidate"),
+            "membership in a stream tagged as a group is not group membership"
+        );
+    }
+
     /// Real rows: a lease that did not opt into groups is matched as a
     /// member of a listed stream by a message that tags a group they are in;
     /// they leave the stream with the wake still queued. The claimed wake

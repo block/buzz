@@ -2370,12 +2370,17 @@ pub async fn mentionable_groups_among(
 }
 
 /// [`member_of_any_at`]'s statement: `$1` community, `$2` groups, `$3` the
-/// person, `$4` the instant. One primary-key probe per group.
-// scope-lint: manual: channel_members cm WHERE cm.community_id = $1
+/// person, `$4` the instant. One primary-key probe per group. A tagged
+/// channel counts only if it is a group: a relay with the switch off stores
+/// any channel id in a `g` tag, and membership in a stream must not stand in
+/// for the one a reader lost. Membership alone decides otherwise, whether or
+/// not the group is mentionable now.
+// scope-lint: manual: channel_members cm WHERE cm.community_id = $1, channels c ON c.community_id = cm.community_id
 const MEMBER_OF_ANY_AT_SQL: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM channel_members cm \
+     JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
      WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = $3 \
-       AND cm.role <> 'writer' AND ",
+       AND cm.role <> 'writer' AND c.channel_type = 'group' AND ",
     member_start_sql!("cm"),
     " <= $4 AND (cm.removed_at IS NULL OR cm.removed_at > $4))"
 );
