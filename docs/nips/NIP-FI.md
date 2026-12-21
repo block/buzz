@@ -1020,11 +1020,12 @@ or open an authenticated session.
 Relays accepting per-request Git proofs advertise `buzz-git-exact-proof` in
 the NIP-11 `supported_extensions` array. This signals support for exact proofs
 regardless of whether the relay also accepts legacy repository-root proofs.
-Before signing, Desktop checks the relay's advertisement. When the entry is
-present it uses exact proofs. For older relays or unavailable discovery it
-uses the legacy repository-root form and retains the header-based repository
-command. A refusal MUST NOT trigger a retry with weaker evidence. The relay's
-own policy always determines which forms it accepts.
+A client supporting both forms checks the advertisement before signing
+and chooses one form per Git operation. If the entry is present, the client
+uses exact proofs. If the entry is absent or discovery fails, the client
+uses repository-root proofs. A failed lookup is retried on the next operation.
+A refusal MUST NOT trigger a retry with weaker evidence. The relay's own
+policy always determines which forms it accepts.
 
 Git smart-HTTP requests carry a standard NIP-98 event bound to the exact
 request. Its `u` tag MUST be the exact endpoint URL, and its `method` tag MUST

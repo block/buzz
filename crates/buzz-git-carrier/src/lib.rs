@@ -280,6 +280,9 @@ fn refuse(status: StatusCode, why: impl Into<String>) -> Response<reqwest::Body>
     let mut response = Response::new(reqwest::Body::from(format!("{}\n", why.into())));
     *response.status_mut() = status;
     response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    response
 }
 
 async fn handle<S: Signer>(state: &State<S>, req: Request<Incoming>) -> Response<reqwest::Body> {
@@ -527,7 +530,11 @@ mod tests {
         if let Some(secret) = secret {
             req = req.header(SECRET_HEADER, secret);
         }
-        req.send().await.unwrap().status().as_u16()
+        let response = req.send().await.unwrap();
+        if response.status() == StatusCode::FORBIDDEN {
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        }
+        response.status().as_u16()
     }
 
     #[test]

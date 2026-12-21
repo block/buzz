@@ -46,8 +46,10 @@ repository. Every other command gets a `git-upload-pack` credential for the
 fetch URL. That includes local commands such as `checkout`, `log -p` or
 `blame` run inside a clone with an HTTPS remote, so a partial clone can fetch
 missing objects, and so the Buzz desktop must act on that remote's relay.
-Commands that reach no HTTP remote (SSH, `file://`, or no remote at all) run
-plain Git with no credential.
+When the launcher resolves no HTTP remote, it runs plain Git without a Buzz
+credential. For fetch and pull, an explicit local path, SSH URL or `file://`
+URL can still cause the launcher to request a read handle for the default
+HTTPS remote. That handle is scoped to the default remote.
 
 `buzz git` refuses these, so that it never routes a different repository
 from the one Git contacts:
