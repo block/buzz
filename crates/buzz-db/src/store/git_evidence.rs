@@ -265,7 +265,8 @@ pub async fn prepare(
         let bound = kind == "approval" || !evidence.context.is_commit();
         let allowed: bool = sqlx::query_scalar(
             "WITH rows AS (
-                 SELECT e->'body'->>'type' AS kind, e->'body'->>'name' AS name,
+                 SELECT CASE e->'body'->>'type' WHEN 'check' THEN 'check_run' ELSE e->'body'->>'type' END AS kind,
+                     e->'body'->>'name' AS name,
                      COALESCE(e->>'context','commit') AS context,
                      e->>'git_ref' AS git_ref, e->>'base' AS base
                  FROM (SELECT detail->'evidence' AS e FROM audit_log

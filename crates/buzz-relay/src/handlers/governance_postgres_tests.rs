@@ -670,6 +670,81 @@ async fn insert_evidence(
     .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn legacy_check_can_fail_at_the_subject_limit() {
+    let (state, tenant, keys, subject) = fixture().await;
+    // The old relay stored checks without a run or context.
+    let mut legacy = serde_json::to_value(&subject).unwrap();
+    legacy["body"] = serde_json::json!({"type":"check","name":"ci","passed":true});
+    let mut rows = vec![(1, &keys, legacy)];
+    for n in 2..=256 {
+        let mut approval = subject.clone();
+        approval.git_ref = format!("refs/heads/r{n}");
+        rows.push((n, &keys, serde_json::to_value(approval).unwrap()));
+    }
+    insert_evidence(&state, &tenant, 100000, &rows).await;
+
+    let failure = |name: &str| EvidenceBody::CheckRun {
+        name: name.into(),
+        run: 1,
+        status: CheckStatus::Failed,
+    };
+    let submit = |name: &str| {
+        let event = Evidence {
+            body: failure(name),
+            ..subject.clone()
+        }
+        .builder()
+        .unwrap()
+        .sign_with_keys(&keys)
+        .unwrap();
+        ingest_event(&state, &tenant, event, auth(&keys))
+    };
+    submit("ci").await.unwrap();
+    let Err(error) = submit("new").await else {
+        panic!("admitted a new subject at capacity");
+    };
+    assert!(format!("{error:?}").contains("subject limit"), "{error:?}");
+
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let repo: RepoCoordinate = subject.repo.parse().unwrap();
+    let channel = buzz_db::governance::repo_channel(&mut tx, &repo)
+        .await
+        .unwrap();
+    let key = keys.public_key().to_hex();
+    let wanted = buzz_db::git_evidence::DecisionSubject {
+        git_ref: &subject.git_ref,
+        head: &subject.head,
+        base: &subject.base,
+        reviews: false,
+        checks: vec![buzz_db::git_evidence::WantedCheck {
+            name: "ci",
+            context: CheckContext::Commit,
+            producers: [key.as_str()].into(),
+        }],
+    };
+    let current =
+        buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, channel, &[wanted], false)
+            .await
+            .unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].evidence.body, failure("ci"));
+    tx.rollback().await.unwrap();
+
+    // Free one approval. Both versions of ci together consume just one slot.
+    sqlx::query("DELETE FROM audit_log WHERE community_id=$1 AND seq=100256")
+        .bind(tenant.community().as_uuid())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    submit("another").await.unwrap();
+}
+
 /// The land reads each producer's current run only, however many reruns
 /// the history holds, finds merge results by the merge they publish, and
 /// reads a stored version 1 row verbatim.
