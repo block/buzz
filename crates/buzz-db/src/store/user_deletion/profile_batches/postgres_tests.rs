@@ -2045,3 +2045,63 @@ async fn agent_row_being_created_keeps_the_definition() {
             .unwrap();
     assert!(kept);
 }
+
+/// Profile cleanup keeps a target user while another writer is adding a
+/// workflow the user owns: the writer has locked the user row and its insert
+/// is still uncommitted when cleanup reaches the user. RED-on-revert: drop
+/// the FOR UPDATE before the dependency check, and cleanup deletes the user,
+/// orphaning the workflow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn workflow_being_created_keeps_its_owner() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let owner = f.human.public_key().to_bytes();
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    crate::store::reference_check::require_user(
+        writer.conn(),
+        community,
+        owner.as_slice(),
+        "owner",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflows(community_id,name,owner_pubkey,definition,definition_hash)
+         VALUES($1,'late workflow',$2,'{}',$3)",
+    )
+    .bind(f.community)
+    .bind(owner.as_slice())
+    .bind(vec![0u8; 32])
+    .execute(writer.conn())
+    .await
+    .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("late workflow"), "{error}");
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(owner.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(kept, "the workflow's owner is kept");
+}

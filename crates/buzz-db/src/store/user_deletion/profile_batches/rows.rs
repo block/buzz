@@ -169,6 +169,16 @@ pub(super) async fn apply(
     replacements: &HashMap<String, nostr::Event>,
 ) -> Result<()> {
     if op.table.name == "users" {
+        // A writer locks a user row FOR KEY SHARE before adding a row that
+        // refers to it. Lock the targets FOR UPDATE first, so such a writer
+        // commits before the check below and a later one waits for this batch.
+        sqlx::query(
+            "SELECT 1 FROM users WHERE community_id=$1 AND pubkey=ANY($2::bytea[]) FOR UPDATE",
+        )
+        .bind(scope.community)
+        .bind(&scope.bytes)
+        .execute(tx.conn())
+        .await?;
         let blockers = plan::dependencies(tx.conn(), scope).await?;
         if !blockers.is_empty() {
             return Err(invalid(format!(
