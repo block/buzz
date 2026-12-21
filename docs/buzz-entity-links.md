@@ -111,44 +111,24 @@ Validation rules match the existing codebase: `owner` and `id` are
 
 ### Community (`relay=`)
 
-Status: **specified; no client reads or writes it yet**.
+Status: **specified, not yet implemented**.
 
-Every navigation link (`message`, `channel`, `repo`, `pr`, `issue` and
-`dm/new`) can name the community it belongs to:
+Any navigation link can name the community it belongs to:
 
 ```
 buzz://message?channel=<uuid>&id=<event>&relay=wss%3A%2F%2Frelay.example
 ```
 
-The value is the community's percent-encoded `wss://` origin, as in
-`buzz://join?relay=…`: a host and optional port, with no credentials, path,
-query or fragment. In an HTTPS `/open/` link the host already names the
-community, so those links don't carry `relay=`.
+The value is the community's `wss://` origin, percent-encoded, as in
+`buzz://join?relay=…`. HTTPS `/open/` links don't need it: their host names the
+community.
 
-How a client opens a link depends on the community it names:
-
-- **One the viewer has joined:** open it there. The client decides how to
-  switch, including whether to ask first when there is unsaved work.
-- **Any other:** say the community isn't available, without looking for the
-  target elsewhere. A link never makes a client connect to or join a community.
-  The CLI works with one configured relay, so it rejects a link naming another.
-- **None:** use the community the message was received in or, for a link from
-  outside the app, the selected one.
-- **A repeated or malformed `relay`:** treat the link as invalid rather than
-  guess.
-
-Naming a community grants nothing: its relay still decides what the viewer can
-read.
-
-Readers ship before writers. Buzz desktop ignores unknown query keys, but Buzz
-mobile and `buzz messages thread --link` reject a `message` link that has one.
-
-1. Desktop, mobile and the CLI read `relay=`.
-2. The `/open/` page adds it, using its own origin. It can start with desktop
-   visitors before mobile reads it.
-3. **Copy link** actions and agent tools stop sharing links without a
-   community. They use the HTTPS form, or `relay=` where a `buzz://` link is
-   needed.
+- If the viewer has joined that community, the link opens there.
+- If not, the client says the community isn't available. A link never makes a
+  client connect to or join a community.
+- Without `relay=`, the link opens in the community the message was received in
+  or, from outside the app, the selected one.
+- A repeated or malformed `relay` makes the link invalid.
 
 ### HTTPS URLs
 
