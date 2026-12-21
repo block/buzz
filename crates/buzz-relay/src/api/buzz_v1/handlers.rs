@@ -375,14 +375,23 @@ pub(super) async fn write(
         };
         // A deadline/DB failure after commit is ambiguous, not a false failure.
         // Earlier acknowledged commits survive all later projection/item failures.
-        let (outcome, intent_changed) = tokio::time::timeout_at(
+        let (outcome, intent_changed, conversation) = tokio::time::timeout_at(
             deadline,
             write_intent(&state, &headers, &principal, &intent),
         )
         .await
-        .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false));
+        .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false, false));
         if outcome["status"] == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
+        }
+        if conversation {
+            let channel = ReadTarget {
+                channel_id: intent.target().channel_id,
+                root_id: None,
+            };
+            if !applied.contains(&channel) {
+                applied.push(channel);
+            }
         }
         changed |= intent_changed;
         outcomes.push(outcome);
@@ -407,14 +416,15 @@ pub(super) async fn write(
 
 // Preserve earlier committed outcomes while distinguishing a definite denial
 // before the transaction from an ambiguous storage/timeout failure. The
-// outcome is the wire value; the flag is whether the intent changed read
-// state, which the wire does not say.
+// outcome is the wire value. The two flags, which the wire does not carry,
+// say whether the intent changed read state and whether it also changed its
+// conversation's row.
 pub(super) async fn write_intent(
     state: &AppState,
     headers: &HeaderMap,
     principal: &auth::Principal,
     intent: &ReadIntent,
-) -> (Value, bool) {
+) -> (Value, bool, bool) {
     if let Err(error) = auth::recheck(state, headers, principal).await {
         return (
             if error.terminal_denial() {
@@ -422,6 +432,7 @@ pub(super) async fn write_intent(
             } else {
                 json!({"status":"unknown","retryable":true})
             },
+            false,
             false,
         );
     }
@@ -433,8 +444,8 @@ pub(super) async fn write_intent(
         )
         .await
     {
-        Ok(result) => (json!(result.outcome), result.changed),
-        Err(_) => (json!({"status":"unknown","retryable":true}), false),
+        Ok(result) => (json!(result.outcome), result.changed, result.conversation),
+        Err(_) => (json!({"status":"unknown","retryable":true}), false, false),
     }
 }
 
@@ -619,7 +630,8 @@ mod tests {
             }),
             unread_from: Some("ab".repeat(32)),
         };
-        let rows: Vec<Row> = (0..MAX_INTENTS)
+        // Each thread intent can also return its conversation's row.
+        let rows: Vec<Row> = (0..2 * MAX_INTENTS)
             .map(|i| Row {
                 anchor: Some(anchor.clone()),
                 ..row(i, &text)
