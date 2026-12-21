@@ -414,3 +414,6 @@ mod user_mentions_postgres_tests;
 
 #[cfg(test)]
 mod parent_locks_postgres_tests;
+
+#[cfg(test)]
+mod wake_items_postgres_tests;

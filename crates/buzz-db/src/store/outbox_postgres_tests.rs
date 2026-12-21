@@ -902,3 +902,151 @@ async fn enqueue_keeps_to_the_transaction_scope() {
         "only the items inside their scope were queued"
     );
 }
+
+/// Queue `items` in `community` in one batch statement.
+async fn enqueue_batch(
+    db: &Db,
+    scope: WriteScope,
+    items: &[NewOutboxItem<'_>],
+) -> Result<u64, DbError> {
+    let mut tx = db
+        .begin_event_write_transaction(scope)
+        .await
+        .expect("admit enqueue");
+    match outbox::enqueue_batch_in_transaction(&mut tx, items).await {
+        Ok(queued) => {
+            tx.commit().await.expect("commit enqueue");
+            Ok(queued)
+        }
+        Err(error) => {
+            // Commit, not roll back: whatever the refused call left behind
+            // must show up in the table, so a prefix insert is caught.
+            tx.commit().await.expect("commit refused enqueue");
+            Err(error)
+        }
+    }
+}
+
+fn keyed_item<'a>(
+    payload: &'a serde_json::Value,
+    channel: Uuid,
+    kind: &'a str,
+    key: &'a str,
+) -> NewOutboxItem<'a> {
+    NewOutboxItem {
+        channel_id: Some(channel),
+        dedup_key: Some(key),
+        ..new_item(kind, payload)
+    }
+}
+
+/// A batch queues every item in its own channel with one statement, counts
+/// only the items it queued, and keeps the single enqueue's dedup rules: a key
+/// is per channel and kind, and held by an item already queued or earlier in
+/// the batch. Items with no key are never deduplicated.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn batch_enqueue_queues_per_channel_and_dedups_like_a_single_enqueue() {
+    let db = connect().await;
+    let pool = db.pool();
+    let kind = unique_kind();
+    let other_kind = unique_kind();
+    let community = create_community(pool).await;
+    let (c1, c2) = (Uuid::new_v4(), Uuid::new_v4());
+    let payload = json!({"n": 1});
+    let keyed = |channel: Uuid, kind| keyed_item(&payload, channel, kind, "a");
+    let batch = [
+        keyed(c1, &kind),
+        keyed(c1, &kind),
+        keyed(c2, &kind),
+        keyed(c1, &other_kind),
+        NewOutboxItem {
+            max_attempts: 7,
+            run_after: HOUR,
+            expires_after: Some(HOUR),
+            ..keyed_item(&payload, c1, &kind, "late")
+        },
+        new_item(&kind, &payload),
+        new_item(&kind, &payload),
+    ];
+    let scope = WriteScope::Community(community);
+    assert_eq!(enqueue_batch(&db, scope, &batch).await.unwrap(), 6);
+    assert_eq!(
+        enqueue_batch(&db, scope, &batch).await.unwrap(),
+        2,
+        "only the items with no key queue again"
+    );
+    assert_eq!(rows(pool, &kind).await.len(), 5 + 2);
+    assert_eq!(rows(pool, &other_kind).await.len(), 1);
+
+    // The delayed item carries its own attempts, delay and expiry.
+    let (attempts, delayed, expiring): (i32, bool, bool) = sqlx::query_as(
+        "SELECT max_attempts, next_attempt_at > now() + interval '50 minutes', \
+                expires_at > now() + interval '50 minutes' \
+         FROM outbox WHERE community_id = $1 AND kind = $2 AND dedup_key = 'late'",
+    )
+    .bind(community.as_uuid())
+    .bind(&kind)
+    .fetch_one(pool)
+    .await
+    .expect("read the delayed item");
+    assert_eq!((attempts, delayed, expiring), (7, true, true));
+
+    // Each item is claimed in its own scope with its payload.
+    let claimed = claim(pool, &Scope::Channel(community, c2), &kind, LEASE).await;
+    assert_eq!(claimed.items.len(), 1);
+    assert_eq!(claimed.items[0].payload, payload);
+    assert_eq!(claimed.items[0].max_attempts, 3);
+    assert_eq!(claimed.items[0].channel_id, Some(c2));
+    let home = claim(pool, &Scope::Home(community), &kind, LEASE).await;
+    assert_eq!(home.items.len(), 4);
+    assert!(home.items.iter().all(|item| item.channel_id.is_none()));
+}
+
+/// A batch is checked as a whole: one item outside the transaction's scope,
+/// or one that fails validation, queues nothing; an empty batch queues
+/// nothing; a batch over the bound is refused.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn batch_enqueue_refuses_a_bad_batch_whole() {
+    let db = connect().await;
+    let pool = db.pool();
+    let kind = unique_kind();
+    let community = create_community(pool).await;
+    let channel = Uuid::new_v4();
+    let payload = json!({});
+    let nul = json!({"a": "x\u{0}y"});
+    let in_channel = NewOutboxItem {
+        channel_id: Some(channel),
+        ..new_item(&kind, &payload)
+    };
+    let outside = new_item(&kind, &payload);
+    let channel_scope = WriteScope::Channel(community, channel);
+    let refused = enqueue_batch(&db, channel_scope, &[in_channel.clone(), outside.clone()]).await;
+    assert!(
+        matches!(refused, Err(DbError::InvalidData(_))),
+        "{refused:?}"
+    );
+    let bad = enqueue_batch(
+        &db,
+        WriteScope::Community(community),
+        &[in_channel.clone(), new_item(&kind, &nul)],
+    )
+    .await;
+    assert!(matches!(bad, Err(DbError::InvalidData(_))), "{bad:?}");
+    assert_eq!(enqueue_batch(&db, channel_scope, &[]).await.unwrap(), 0);
+    let many = vec![outside; outbox::MAX_BATCH as usize + 1];
+    let over = enqueue_batch(&db, WriteScope::Community(community), &many).await;
+    assert!(matches!(over, Err(DbError::InvalidData(_))), "{over:?}");
+    assert!(
+        rows(pool, &kind).await.is_empty(),
+        "a refused batch queues nothing"
+    );
+
+    assert_eq!(
+        enqueue_batch(&db, channel_scope, &[in_channel])
+            .await
+            .unwrap(),
+        1
+    );
+}
