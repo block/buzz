@@ -1260,7 +1260,14 @@ async fn handle_channel_window_filter(
 
     let scope = Scope::Channel(tenant.community(), ch_id);
     let include_aux = extension_flag(raw, "include_aux");
-    let (window, mut session) = if include_aux {
+    // A room reaction may also reference a private repository. Check current
+    // membership in the same snapshot that determines the page and cursor.
+    let kinds = kind_filter
+        .as_ref()
+        .map(|ks| ks.iter().map(|&k| k as i32).collect::<Vec<_>>());
+    let reader =
+        crate::handlers::req::git_metadata_reader(kinds.as_deref(), reader_pubkey_bytes, None);
+    let (window, mut session) = if include_aux || reader.is_some() {
         state
             .db
             .get_channel_window_with_primary_snapshot(
@@ -1268,6 +1275,7 @@ async fn handle_channel_window_filter(
                 limit,
                 cursor.clone(),
                 kind_filter.as_deref(),
+                reader.as_ref(),
             )
             .await
     } else {
@@ -1277,6 +1285,9 @@ async fn handle_channel_window_filter(
             .await
     }
     .map_err(|e| db_read_error("channel window error", &e))?;
+
+    #[cfg(test)]
+    let _ = WINDOW_ROUTES.try_with(|routes| routes.borrow_mut().push(session.is_replica()));
 
     // 1. Rows, in keyset order.
     let mut row_ids_hex = Vec::with_capacity(window.rows.len());
@@ -12813,4 +12824,9 @@ pub(crate) mod postgres_tests {
             assert_eq!(ids, [profile.id.to_hex()], "{events}");
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static WINDOW_ROUTES: std::cell::RefCell<Vec<bool>>;
 }

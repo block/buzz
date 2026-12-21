@@ -296,9 +296,7 @@ async fn post(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn auxiliary_windows_apply_current_repository_audience() {
+async fn repository_reactions() -> (Fixture, Uuid, Keys, Event, Event) {
     let f = Fixture::new().await;
     let repo_channel = Uuid::new_v4();
     private_channel(&f.state.db, f.community, repo_channel, &f.keys).await;
@@ -336,8 +334,8 @@ async fn auxiliary_windows_apply_current_repository_audience() {
     let ordinary = f.aux(7, &f.root, Some(f.channel)).await;
     let reaction = EventBuilder::new(Kind::Custom(7), "repository reaction")
         .tags([
-            Tag::parse(["e", &f.root.id.to_hex()]).unwrap(),
             Tag::parse(["e", &issue.id.to_hex()]).unwrap(),
+            Tag::parse(["e", &f.root.id.to_hex()]).unwrap(),
         ])
         .sign_with_keys(&f.keys)
         .unwrap();
@@ -346,6 +344,57 @@ async fn auxiliary_windows_apply_current_repository_audience() {
         .insert_event(Scope::Channel(f.community, f.channel), &reaction)
         .await
         .unwrap();
+    (f, repo_channel, outsider, ordinary, reaction)
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn main_window_rechecks_stale_replica_membership() {
+    let (mut f, repo_channel, _, ordinary, reaction) = repository_reactions().await;
+    let filter = json!({"top_level":true,"#h":[f.channel],"kinds":[7]});
+    assert!(ids(&f.query(&filter).await, Some(7)).contains(&reaction.id.to_hex().as_str()));
+
+    // Freeze membership on one reader connection before revoking it on the writer.
+    let replica = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMP TABLE channel_members AS SELECT * FROM public.channel_members WHERE community_id=$1")
+        .bind(f.community.as_uuid()).execute(&replica).await.unwrap();
+    sqlx::query("UPDATE channel_members SET removed_at=now() WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3")
+        .bind(f.community.as_uuid()).bind(repo_channel).bind(f.keys.public_key().to_bytes().as_slice())
+        .execute(&f.pool).await.unwrap();
+    let mut db = buzz_db::Db::from_pools(f.pool.clone(), replica);
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(60)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    Arc::make_mut(&mut f.state).db = db;
+    for include_aux in [false, true] {
+        let filter =
+            json!({"top_level":true,"#h":[f.channel],"kinds":[7],"include_aux":include_aux});
+        let routes = &crate::api::bridge::WINDOW_ROUTES;
+        let (response, observed) = routes
+            .scope(Default::default(), async {
+                let response = f.query(&filter).await;
+                (response, routes.with(|r| r.take()))
+            })
+            .await;
+        let rows = ids(&response, Some(7));
+        eprintln!(
+            "include_aux={include_aux} replica={observed:?} ids={rows:?} restricted={}",
+            reaction.id
+        );
+        let expect_replica =
+            !include_aux && std::env::var_os("BUZZ_TEST_EXPECT_REPLICA_WINDOW").is_some();
+        assert_eq!(observed, [expect_replica]);
+        assert_eq!(rows, [ordinary.id.to_hex()]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn auxiliary_windows_apply_current_repository_audience() {
+    let (f, repo_channel, outsider, ordinary, reaction) = repository_reactions().await;
     let deletion = f.aux(5, &reaction, None).await;
     let filters = [
         f.filter(),
@@ -354,6 +403,22 @@ async fn auxiliary_windows_apply_current_repository_audience() {
             "include_aux":true}),
     ];
 
+    let mut pages = Vec::new();
+    for include_aux in [false, true] {
+        let filter =
+            json!({"top_level":true,"#h":[f.channel],"kinds":[7],"include_aux":include_aux});
+        assert_eq!(ids(&f.query(&filter).await, Some(7)).len(), 2);
+        let (status, response) = f.post(&outsider, "/query", json!([filter])).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        pages.push(
+            ids(&response, Some(7))
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    assert_eq!(pages, vec![vec![ordinary.id.to_hex()]; 2]);
     for filter in &filters {
         let response = f.query(filter).await;
         assert_eq!(ids(&response, Some(7)).len(), 2, "{filter}");
