@@ -85,25 +85,20 @@ const ANCHOR_COLUMNS: &str = "true AS anchored, \
 const POSITION: &str = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
     COALESCE($4::timestamptz, 'infinity'))";
 
-/// When the newest message in row `h` by someone other than the reader `$2`
-/// arrived: the head, or `o` ([`OTHER`]) when the head is the reader's own. The
-/// second is usually read, because posting moves the author's position. It is
-/// not after a message the relay sent for them at a scheduled time, or a post
-/// made while the row was flagged unread. `at` and `pubkey` name the head's
-/// columns.
-fn newest_from_others_sql(at: &str, pubkey: &str) -> String {
+/// Only the head's author needs the alternate, and a live post usually
+/// advanced their position past it. An older relay can leave an alternate
+/// by the reader, so check its author as well as its liveness.
+/// OFFSET 0 keeps PostgreSQL from hashing all live events for this EXISTS.
+fn unread_from_others_sql(at: &str, pubkey: &str) -> String {
     format!(
-        "CASE WHEN h.{pubkey} <> $2 THEN h.{at} \
-            WHEN o.id IS NOT NULL THEN h.other_received_at ELSE '-infinity' END"
+        "CASE WHEN h.{pubkey} <> $2 THEN h.{at} > {POSITION}
+            WHEN h.{pubkey} = $2 AND h.other_received_at > {POSITION} THEN EXISTS (
+                SELECT 1 FROM events o WHERE o.community_id = $1
+                    AND o.created_at = h.other_created_at AND o.id = h.other_id
+                    AND o.deleted_at IS NULL AND o.pubkey <> $2 OFFSET 0)
+            ELSE false END"
     )
 }
-
-/// The message a row's `other` names, joined as `o` while it is live. It skips
-/// the reader's own: a relay from before that column can rebuild a row's head
-/// as the message its `other` already names.
-const OTHER: &str = "LEFT JOIN events o ON o.community_id = $1
-        AND o.created_at = h.other_created_at AND o.id = h.other_id
-        AND o.deleted_at IS NULL AND o.pubkey <> $2";
 
 // scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f, o, and tm and t in read_in_thread, bind community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
@@ -122,7 +117,7 @@ fn conversations_sql() -> String {
                 h.head_pubkey AS preview_pubkey, h.head_created_at AS preview_created_at,
                 h.head_text AS preview_text,
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
-                    OR (e.id IS NOT NULL AND {others} > {POSITION}
+                    OR (e.id IS NOT NULL AND {others}
                         AND NOT {read_in_thread})) AS unread,
                 COALESCE(f.state, 'default') AS state, {counted} AS counted, {anchor}
             FROM channel_members cm
@@ -134,13 +129,12 @@ fn conversations_sql() -> String {
             LEFT JOIN events x ON x.community_id = h.community_id
                 AND x.created_at = h.head_edit_at AND x.id = h.head_edit_id
                 AND x.deleted_at IS NULL
-            {OTHER}
             LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
                 AND f.channel_id = c.id AND f.root_id = ''::bytea
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
-        others = newest_from_others_sql("head_received_at", "head_pubkey"),
+        others = unread_from_others_sql("head_received_at", "head_pubkey"),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
         read_in_thread = HEAD_READ_IN_THREAD,
@@ -178,7 +172,7 @@ fn threads_sql() -> String {
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
             OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
-                AND e.id IS NOT NULL AND {others} > {POSITION})) AS unread,
+                AND e.id IS NOT NULL AND {others})) AS unread,
         f.state, {counted} AS counted, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -188,13 +182,12 @@ fn threads_sql() -> String {
     JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
         AND e.id = h.activity_id AND e.deleted_at IS NULL
-    {OTHER}
     WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND h.activity_at IS NOT NULL
         AND (f.state <> 'default' OR f.marked_unread
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
-        others = newest_from_others_sql("activity_at", "activity_pubkey"),
+        others = unread_from_others_sql("activity_at", "activity_pubkey"),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
         counted = COUNTED,
