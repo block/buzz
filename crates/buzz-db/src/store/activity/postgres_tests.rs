@@ -1305,6 +1305,96 @@ async fn activity_mark_through_takes_only_an_anchor_of_its_timeline() {
     assert_eq!(f.list().await.marker.expect("marker").seq, marker.seq + 1);
 }
 
+/// Reading a broadcast reply in its thread reads the conversation it heads.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_broadcast_reply_read_in_its_thread_reads_the_conversation() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    assert!(f.conversation().await.unread);
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+
+    assert_eq!(
+        f.mark_through(Some(&root), &broadcast).await,
+        IntentOutcome::Applied
+    );
+    let row = f.conversation().await;
+    assert!(!row.unread);
+    // `since` reports the conversation the thread read changed.
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("conversation reported");
+    assert!(!conversation.unread);
+
+    // Mark unread from the reply in its thread brings it back.
+    let unread_from = ReadIntent::MarkUnread {
+        target: f.target(Some(&root)),
+        message_id: Some(broadcast.id.to_hex()),
+    };
+    assert_eq!(f.intent(unread_from).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    assert_eq!(
+        f.mark_through(Some(&root), &broadcast).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+
+    // A flag on the conversation still shows, and the next message is unread.
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: None,
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    assert_eq!(
+        f.mark_through(None, &broadcast).await,
+        IntentOutcome::Applied
+    );
+    f.post(&f.other, "next", 40).await;
+    assert!(f.conversation().await.unread);
+}
+
+/// My own reply in a thread moves my position there without bumping my
+/// counter. If that reads the conversation's broadcast head, `since` must
+/// still report the conversation so rows and totals agree.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_my_reply_reads_a_broadcast_head_for_since() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.me, "root", 10).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    f.reply(&f.me, &root, "mine", 35).await;
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let conversation = page
+        .rows
+        .iter()
+        .find(|row| row.id == f.channel.to_string())
+        .expect("conversation reported");
+    assert!(!conversation.unread);
+    assert_eq!(page.totals.expect("totals").channel, 0);
+}
+
 /// Pages walk the whole list once, in order, across kinds.
 #[tokio::test]
 #[ignore = "requires Postgres"]

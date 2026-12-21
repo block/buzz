@@ -551,7 +551,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
         .unwrap();
     // Exercise the same per-item function the batch handler uses after admission.
     let result = super::handlers::write_intent(&state, &headers, &principal, &intent).await;
-    assert_eq!(result, (json!({"status":"blocked"}), false));
+    assert_eq!(result, (json!({"status":"blocked"}), false, false));
     // The message's author gets a row of their own from the background
     // writer; only the denied actor's matters here.
     let persisted: i64 = sqlx::query_scalar(
@@ -998,6 +998,54 @@ async fn accessory_set_follow_round_trip() {
         (&json!(false), &json!("muted"))
     );
     assert!(row.get("follow").is_none(), "{page}");
+}
+
+/// Reading a reply broadcast to the channel in its thread reads the
+/// conversation it heads, and the write returns the conversation row too.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_a_thread_read_returns_the_conversation_it_read() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "topic")
+        .tag(h.clone())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&root, &f.other).await;
+    let also = EventBuilder::new(Kind::Custom(9), "also to channel")
+        .tag(h)
+        .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+        .tag(Tag::parse(["broadcast", "1"]).unwrap())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&also, &f.other).await;
+    let channel = f.channel.to_string();
+    let conversation = |body: &Value| {
+        body["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == channel).cloned())
+    };
+    let list = f.get("/buzz/v1/me/activity").await;
+    assert_eq!(
+        conversation(&list).expect("listed")["unread"],
+        true,
+        "{list}"
+    );
+
+    let target = json!({"channel_id": f.channel, "root_id": root.id.to_hex()});
+    let result = f
+        .write(json!([{"type":"mark_through","target":target,"message_id":also.id.to_hex()}]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"}]),
+        "{result}"
+    );
+    let row = conversation(&result).expect("conversation returned");
+    assert_eq!(row["preview"]["id"], also.id.to_hex(), "{result}");
+    assert_eq!(row["unread"], false, "{result}");
 }
 
 /// In a DM an unfollow is `invalid` over the wire: it would be stored as a

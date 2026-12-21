@@ -15,6 +15,8 @@ use crate::{
 
 /// Most rows one read may name.
 const MAX_NAMED: usize = 200;
+// A write's response can name each intent's target and its conversation.
+const _: () = assert!(2 * crate::store::personal_read::MAX_INTENTS <= MAX_NAMED);
 
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
@@ -69,7 +71,7 @@ const ANCHOR_COLUMNS: &str = "true AS anchored, \
         AND f.through_timestamp = f.unread_from_at \
         THEN f.unread_from_message_id END AS unread_from_id";
 
-// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f binds community_id = $1
+// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f, and tm and t in read_in_thread, bind community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
 /// move it. The row shows no preview while its message, or the latest edit
@@ -88,7 +90,8 @@ fn conversations_sql() -> String {
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                            COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                            COALESCE($4::timestamptz, 'infinity'))
+                        AND NOT {read_in_thread})) AS unread,
                 COALESCE(f.state, 'default') AS state, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -106,8 +109,20 @@ fn conversations_sql() -> String {
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
+        read_in_thread = HEAD_READ_IN_THREAD,
     )
 }
+
+/// Whether the conversation's head `h` in channel `c` is a broadcast reply
+/// that the person's thread position has reached. The channel's own position
+/// stays put, so the next message is unread as usual.
+const HEAD_READ_IN_THREAD: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
+        JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
+            AND t.channel_id = c.id AND t.root_id = tm.root_event_id
+        WHERE tm.community_id = $1 AND tm.event_created_at = h.head_created_at
+            AND tm.event_id = h.head_id AND tm.channel_id = c.id
+            AND tm.depth = 1 AND tm.broadcast
+            AND t.through_timestamp >= h.head_received_at)";
 
 // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
 /// Threads the person followed, muted, flagged, or was part of within the
@@ -224,7 +239,7 @@ fn mentioned_since_sql() -> String {
     )
 }
 
-// scope-lint: manual: both branches: cm/f, c, h, f bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: every branch: cm/f, c, h, f and tm bind community_id = $1; legacy adds a constant type list
 /// The conversations and threads of the person's list that changed since a
 /// marker: `(channel, thread root or '', whether they joined it)`.
 ///
@@ -238,7 +253,10 @@ fn mentioned_since_sql() -> String {
 /// arrived since the marker reports it too. Only channels of the types the
 /// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
-/// shows it.
+/// shows it. A conversation also changed when the person's position in its
+/// broadcast head's thread moved ([`HEAD_READ_IN_THREAD`]). The third branch
+/// finds that from the moved thread rows, so an idle read probes no thread
+/// per channel.
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
@@ -263,6 +281,20 @@ fn changed_sql() -> String {
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     WHERE $7 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
+    LIMIT $5)
+    UNION ALL
+    (SELECT f.channel_id, ''::bytea AS root_id, false AS joined
+    FROM personal_read_frontiers f
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
+    JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = f.channel_id
+    JOIN thread_metadata tm ON tm.community_id = $1 AND tm.event_created_at = h.head_created_at
+        AND tm.event_id = h.head_id AND tm.channel_id = f.channel_id
+        AND tm.root_event_id = f.root_id AND tm.depth = 1 AND tm.broadcast
+    WHERE $6 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+        AND (f.seq > $3 OR f.through_timestamp >= $4)
     LIMIT $5)"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
     )
@@ -518,7 +550,8 @@ async fn changed(
         }
         if !root.is_empty() {
             changed.roots.push(root);
-        } else if conversations {
+        } else if conversations && !changed.channels.contains(&channel) {
+            // The first and third branches can both report a conversation.
             changed.channels.push(channel);
         }
     }
