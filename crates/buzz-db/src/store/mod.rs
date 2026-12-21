@@ -22,6 +22,8 @@ pub mod channel;
 pub mod channel_import;
 /// Channel membership and roster persistence.
 pub mod channel_members;
+/// A relay operator makes a person an owner of a channel.
+pub mod channel_owner_grant;
 /// Community lifecycle and host-map persistence.
 pub mod community;
 /// Monotonic community auth policy and operator acceptance receipts.
@@ -182,6 +184,9 @@ mod admission_postgres_tests;
 
 #[cfg(test)]
 mod agent_grant_postgres_tests;
+
+#[cfg(test)]
+mod channel_owner_grant_postgres_tests;
 
 #[cfg(test)]
 mod reference_check_postgres_tests;

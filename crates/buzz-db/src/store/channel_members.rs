@@ -1180,31 +1180,9 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        let rows = sqlx::query(
-            r#"
-            INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            SELECT $1, $2, t.pubkey, t.role::member_role, $5
-            FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
-            ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
-                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
-                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
-                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
-                removed_at = NULL,
-                removed_by = NULL,
-                role = EXCLUDED.role
-            RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
-            "#,
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&write_keys)
-        .bind(&write_roles)
-        .bind(invited_by)
-        .fetch_all(tx.conn())
-        .await?;
-        for row in rows {
-            let member = row_to_member_record(row)?;
+        for member in
+            upsert_member_roles(tx, channel_id, &write_keys, &write_roles, invited_by).await?
+        {
             written.insert(member.pubkey.clone(), member);
         }
     }
@@ -1220,6 +1198,43 @@ async fn put_members_on(
             Ok(PutMemberResult { member, prior_role })
         })
         .collect())
+}
+
+/// Upsert `keys` into `channel_id` with the matching `roles`, on a
+/// transaction that already holds [`lock_channel_for_member_put`]. A removed
+/// row is restored. The caller has decided every write; this only stores it.
+pub(super) async fn upsert_member_roles(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    keys: &[Vec<u8>],
+    roles: &[&str],
+    invited_by: Option<&[u8]>,
+) -> Result<Vec<MemberRecord>> {
+    let community_id = tx.community();
+    let rows = sqlx::query(
+        r#"
+        INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+        SELECT $1, $2, t.pubkey, t.role::member_role, $5
+        FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
+        ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+            sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                    AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            removed_at = NULL,
+            removed_by = NULL,
+            role = EXCLUDED.role
+        RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(keys)
+    .bind(roles)
+    .bind(invited_by)
+    .fetch_all(tx.conn())
+    .await?;
+    rows.into_iter().map(row_to_member_record).collect()
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].

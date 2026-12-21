@@ -1549,6 +1549,41 @@ async fn emit_typed_membership_notification(
     notification_kind: u32,
     extra_tags: &[Tag],
 ) -> anyhow::Result<()> {
+    let event = sign_typed_membership_notification(
+        state,
+        channel_id,
+        channel_type,
+        target_pubkey,
+        actor_pubkey,
+        notification_kind,
+        extra_tags,
+    )
+    .await?;
+
+    // Store with channel_id = None → globally scoped, reachable by global subscribers.
+    let (stored, was_inserted) = state
+        .db
+        .insert_event(Scope::Home(tenant.community()), &event)
+        .await
+        .map_err(|e| anyhow::anyhow!("membership notification insert failed: {}", e.kind()))?;
+    if !was_inserted {
+        return Ok(());
+    }
+
+    publish_membership_notification(tenant, state, channel_id, target_pubkey, &stored).await;
+    Ok(())
+}
+
+/// A relay-signed kind:44100 or 44101 for `target_pubkey`, unsent.
+pub(crate) async fn sign_typed_membership_notification(
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    channel_type: &str,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+    notification_kind: u32,
+    extra_tags: &[Tag],
+) -> anyhow::Result<Event> {
     let target_hex = hex::encode(target_pubkey);
     let actor_hex = hex::encode(actor_pubkey);
     let channel_id_str = channel_id.to_string();
@@ -1588,20 +1623,21 @@ async fn emit_typed_membership_notification(
         Some(at) => builder.custom_created_at(nostr::Timestamp::from(at)),
         None => builder,
     };
-    let event = builder
+    builder
         .sign_with_keys(&state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("failed to sign membership notification: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to sign membership notification: {e}"))
+}
 
-    // Store with channel_id = None → globally scoped, reachable by global subscribers.
-    let (stored, was_inserted) = state
-        .db
-        .insert_event(Scope::Home(tenant.community()), &event)
-        .await
-        .map_err(|e| anyhow::anyhow!("membership notification insert failed: {}", e.kind()))?;
-    if !was_inserted {
-        return Ok(());
-    }
-
+/// Send a stored membership notification to subscribers on every pod.
+pub(crate) async fn publish_membership_notification(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    target_pubkey: &[u8],
+    stored: &StoredEvent,
+) {
+    let target_hex = hex::encode(target_pubkey);
+    let notification_kind = stored.event.kind.as_u16();
     // Fan-out only — skip search indexing and workflow evaluation. Publish through
     // Redis before local fan-out so agents connected to other relay pods receive
     // the global membership notification and can subscribe to the new channel.
@@ -1626,7 +1662,7 @@ async fn emit_typed_membership_notification(
 
     // Routed through the guarded send path for uniformity; the access gate no-ops
     // for these globally-scoped (channel_id = None) events.
-    crate::handlers::event::fan_out_event_to_local_subscribers(state, tenant.community(), &stored)
+    crate::handlers::event::fan_out_event_to_local_subscribers(state, tenant.community(), stored)
         .await;
 
     info!(
@@ -1635,7 +1671,6 @@ async fn emit_typed_membership_notification(
         kind = notification_kind,
         "membership notification emitted"
     );
-    Ok(())
 }
 
 /// kind:9002 tags that only a channel owner or admin may change.

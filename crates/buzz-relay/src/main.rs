@@ -1355,6 +1355,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Admin action recovery worker started");
     }
 
+    // Channel owner grants: the grant transaction queues the roster refresh and
+    // channel notice, and this worker is the only code that publishes them.
+    outbox_workers.push((
+        "channel owner grant notice worker",
+        tokio::spawn(
+            buzz_relay::handlers::channel_owner_grant_notice::run_worker(
+                Arc::clone(&state),
+                outbox_shutdown.clone(),
+            ),
+        ),
+    ));
+
     // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
     // and the worker is the only code that claims and publishes a reminder. The
     // scan below queues an item for the pending reminders stored before relays
