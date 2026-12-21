@@ -195,6 +195,8 @@ and signs. `sign_event` is subject to the [operation policy](#operation-policy).
 | Method | Params | Result |
 |---|---|---|
 | `describe` | `[]` | JSON: identity, role, bound relays and methods |
+| `git_scope` | `[<repository URL>, <service>]` | JSON: `url`, `token`, `repo_url` |
+| `git_http_auth` | `[<HTTP method>, <exact request URL>]` | JSON: `authorization`, `federated_identity` |
 | `federated_identity` | `[<relay URL>]` | NIP-FI assertion, or empty string |
 | `auth_tag` | `[]` | JSON-encoded NIP-OA `auth` tag, or empty string |
 | `engram_d_tag` | `[<peer pubkey hex>, <slug>]` | NIP-AE `d` tag for that slug |
@@ -244,6 +246,25 @@ caller feature that needs either one, rather than an operation built on it,
 needs an explicit key.
 
 `pair` is described under [Pairing](#pairing).
+
+### Scoped Git credentials
+
+An authenticated parent calls `git_scope` for one repository on its bound
+relay and one service, `git-upload-pack` or `git-receive-pack`. The result
+contains the local provider endpoint (`url`), a secret ten-minute handle
+(`token`) and the normalized repository URL (`repo_url`). The caller retains
+the requested service. Never send the handle to the relay or store it in Git
+configuration.
+
+Only the handle can call `git_http_auth`, and it cannot call any other method.
+It is therefore absent from the parent's `describe` list of callable methods.
+For each discovery GET or pack POST, pass the method and exact upstream URL
+from [NIP-FI](nips/NIP-FI.md#git-smart-http-nip-98-payload-exemption).
+The provider rejects a different service, repository or method and checks
+the parent again before returning. Use `authorization` as the complete
+`Authorization` value and nonempty `federated_identity` as the complete
+`Nostr-Federated-Identity` value. Omit the latter header for an empty string.
+Never reuse a response for another request. See [Git scoped credentials](git-scoped-credentials.md).
 
 ## Pairing
 

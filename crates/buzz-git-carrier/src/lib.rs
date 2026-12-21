@@ -233,7 +233,6 @@ pub async fn start_trusting<S: Signer>(
     let secret = hex::encode(rand::random::<[u8; 32]>());
     let client = client()
         .timeout(REQUEST_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
         .tls_certs_merge(extra_root)
         .build()
         .map_err(|e| format!("cannot build the Git HTTP client: {e}"))?;
@@ -351,7 +350,16 @@ async fn handle<S: Signer>(state: &State<S>, req: Request<Incoming>) -> Response
             out = out.header(name, value);
         }
     }
-    let body = reqwest::Body::wrap_stream(response.bytes_stream());
+    // A receive-pack upload and finalization may exceed the idle interval
+    // before headers arrive. The overall request deadline still covers both.
+    let chunks = futures_util::stream::try_unfold(response, |mut response| async move {
+        let chunk = tokio::time::timeout(READ_TIMEOUT, response.chunk())
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)?;
+        Ok::<_, std::io::Error>(chunk.map(|bytes| (bytes, response)))
+    });
+    let body = reqwest::Body::wrap_stream(chunks);
     out.body(body).unwrap_or_else(|_| {
         refuse(
             StatusCode::BAD_GATEWAY,
@@ -532,6 +540,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receive_pack_can_wait_for_headers_but_not_a_stalled_body() {
+        use tokio::time::{advance, pause, resume};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let repo = format!("http://{}/git/o/r", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|_: axum::body::Bytes| async {
+            // Model slow finalization after the upload, before response headers.
+            pause();
+            advance(READ_TIMEOUT + Duration::from_secs(1)).await;
+            resume();
+            axum::body::Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >())
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let scope = Scope::parse(&repo, "git-receive-pack").unwrap();
+        let proxy = start(scope, Counting::default()).await.unwrap();
+        let response = client()
+            .build()
+            .unwrap()
+            .post(format!("{}/git-receive-pack", proxy.local_url()))
+            .header(SECRET_HEADER, &proxy.secret)
+            .body("pack")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        pause();
+        advance(READ_TIMEOUT + Duration::from_secs(1)).await;
+        resume();
+        let body = tokio::time::timeout(Duration::from_secs(5), response.bytes()).await;
+        assert!(body.expect("idle body did not time out").is_err());
+    }
+
+    #[tokio::test]
     async fn refusals_happen_before_the_signer_is_asked() {
         let (origin, seen) = upstream(None, None).await;
         let signer = Counting::default();
@@ -571,7 +613,7 @@ mod tests {
         let proxy = start(scope, signer.clone()).await.unwrap();
         let dst = tempfile::tempdir().unwrap();
         let config = proxy.git_config();
-        let (forward, forwarded) = upstream(None, None).await;
+        let (forward, forwarded) = upstream(None, Some(origin.clone())).await;
         let mut git = tokio::process::Command::new("git");
         git.env("http_proxy", &forward)
             .env_remove("NO_PROXY")

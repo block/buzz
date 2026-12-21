@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Stock-Git carrier: a loopback proxy that signs every Git smart-HTTP request"
 
 [dependencies]
+futures-util = { workspace = true }
 hex = { workspace = true }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
@@ -19,6 +20,7 @@ tokio = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 axum = { workspace = true }
 # A self-signed HTTPS upstream for the extra-root test
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
