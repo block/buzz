@@ -743,7 +743,7 @@ pub(super) async fn is_admission_fenced(
 /// the transaction's community carrying `generation`. Locks the grant row
 /// `FOR SHARE`, so a removal serializes with this transaction. Expiry plays
 /// no part.
-async fn is_grant_withdrawn(
+pub(super) async fn is_grant_withdrawn(
     tx: &mut CommunityTx,
     generation: Option<i64>,
     author: &[u8; 32],
@@ -1191,7 +1191,9 @@ pub async fn cancel_schedules_in_transaction(
     Ok(cancelled.len() as u64)
 }
 
-/// End a pending schedule as `sent` in the caller's transaction.
+/// End a pending schedule as `sent` in the caller's transaction, which has
+/// already stored its message. That message does not move its author's read
+/// position, since they may be away when it is sent.
 ///
 /// If `due_nip_fi` is present, acquires shared per-`(issuer, target)` advisory
 /// locks and re-checks `nip_fi_disconnects` inside the same transaction,
@@ -1275,6 +1277,7 @@ where
     )
     .await?
     {
+        crate::store::activity::released(tx, schedule.author);
         Ok(MarkSentOutcome::Sent(Box::new(status)))
     } else {
         Ok(MarkSentOutcome::AlreadyEnded)

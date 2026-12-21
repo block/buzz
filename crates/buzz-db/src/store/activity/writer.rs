@@ -90,6 +90,55 @@ fn keep_newer(slot: &mut Option<Message>, message: Message) {
     }
 }
 
+/// A row's newest message, and the newest by anyone other than its author. The
+/// first decides unread for everyone but its author, and the second decides it
+/// for the author. Messages can be added in any order.
+#[derive(Debug, Default)]
+struct Newest {
+    head: Option<Message>,
+    other: Option<Message>,
+}
+
+impl Newest {
+    fn add(&mut self, message: Message) {
+        let Some(head) = &self.head else {
+            self.head = Some(message);
+            return;
+        };
+        let same_author = message.pubkey == head.pubkey;
+        if message.newer_than(head) {
+            let head = self.head.replace(message);
+            if !same_author {
+                self.other = head;
+            }
+        } else if !same_author {
+            keep_newer(&mut self.other, message);
+        }
+    }
+
+    fn merge(&mut self, newer: Newest) {
+        for message in [newer.other, newer.head].into_iter().flatten() {
+            self.add(message);
+        }
+    }
+
+    /// Bind the two candidates for LIVE_PAIR after the community and row key.
+    fn bind_pair<'q>(
+        &'q self,
+        mut query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+        for message in [self.head.as_ref(), self.other.as_ref()] {
+            query = query
+                .bind(message.map(|m| m.id.as_slice()))
+                .bind(message.map(|m| m.created_at))
+                .bind(message.map(|m| m.received_at))
+                .bind(message.map(|m| m.pubkey.as_slice()))
+                .bind(message.map(|m| m.text.as_str()));
+        }
+        query
+    }
+}
+
 fn keep_later(slot: &mut Option<DateTime<Utc>>, at: DateTime<Utc>) {
     if slot.is_none_or(|mine| at > mine) {
         *slot = Some(at);
@@ -108,7 +157,7 @@ struct StagedEdit {
 struct StagedThread {
     /// Author time of the newest reply of any kind.
     seen: Option<DateTime<Utc>>,
-    newest: Option<Message>,
+    newest: Newest,
 }
 
 /// What one transaction contributes to one channel's rows.
@@ -118,8 +167,8 @@ pub(crate) struct Staged {
     attempts: u8,
     /// Author time of the newest channel event of any kind.
     seen: Option<DateTime<Utc>>,
-    /// Newest top-level message.
-    head: Option<Message>,
+    /// Newest top-level messages.
+    head: Newest,
     /// Edits of a possible head.
     edits: Vec<StagedEdit>,
     /// Newest reply per thread root.
@@ -235,16 +284,21 @@ pub(crate) fn stage(
     let top_level =
         thread.is_none_or(|meta| meta.depth == 0 || (meta.depth == 1 && meta.broadcast));
     let earns = buzz_core::attention::earns_attention(event);
-    // A message that earns no attention is never a conversation's preview.
+    // A message that earns no attention is never a conversation's or a
+    // thread's preview.
     if top_level && earns {
-        keep_newer(&mut staged.head, message.clone());
+        staged.head.add(message.clone());
     }
-    if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
-        keep_newer(&mut thread.newest, message);
+    if let Some(thread) = root
+        .filter(|_| earns)
+        .and_then(|root| staged.threads.get_mut(&root))
+    {
+        thread.newest.add(message);
     }
 
-    // The author has read their own message. A broadcast reply sits in both
-    // the thread and the channel timeline.
+    // The author has read their own message, unless the relay sent it for
+    // them ([`released`]). A broadcast reply sits in both the thread and the
+    // channel timeline.
     let mut scopes = vec![root];
     if root.is_some() && top_level {
         scopes.push(None);
@@ -264,6 +318,22 @@ pub(crate) fn stage(
         reply.and_then(|meta| Some((id32(meta.parent_event_id?)?, meta.parent_event_created_at?)))
     {
         staged.parent((root, parent, at));
+    }
+}
+
+/// The message stored on `tx` is one the relay sent for `author` at the time
+/// they scheduled. They may be away and not have read what came before it, so
+/// their read position stays where it is. They still become part of its thread,
+/// as with any message of theirs.
+pub(crate) fn released(tx: &mut CommunityTx, author: &[u8]) {
+    for staged in tx.staged_activity() {
+        staged.people.retain(|(person, root), read| {
+            if person.as_slice() != author {
+                return true;
+            }
+            *read = None;
+            root.is_some()
+        });
     }
 }
 
@@ -315,9 +385,7 @@ impl Staged {
 
     /// Fold a later transaction's contribution into this one, newer wins.
     fn merge(&mut self, other: Staged) {
-        if let Some(message) = other.head {
-            keep_newer(&mut self.head, message);
-        }
+        self.head.merge(other.head);
         if let Some(at) = other.seen {
             keep_later(&mut self.seen, at);
         }
@@ -353,9 +421,7 @@ impl Staged {
             if let Some(at) = thread.seen {
                 keep_later(&mut mine.seen, at);
             }
-            if let Some(message) = thread.newest {
-                keep_newer(&mut mine.newest, message);
-            }
+            mine.newest.merge(thread.newest);
         }
         for (key, read) in other.people {
             self.engage(key, read);
@@ -657,6 +723,8 @@ pub(crate) async fn flush() {
 #[derive(Default)]
 pub(super) struct LateWrite<'a> {
     pub(super) head: Option<(&'a Event, DateTime<Utc>)>,
+    /// Coalesced alternate for both the channel and thread.
+    pub(super) other: Option<(&'a Event, DateTime<Utc>)>,
     /// The edit and the message it edits.
     pub(super) edit: Option<(&'a Event, Id)>,
     /// The thread root and its newest reply.
@@ -682,7 +750,10 @@ pub(super) async fn write_late_for_test(
         text: preview_text(&event.content),
     };
     let staged = Staged {
-        head: late.head.map(|(event, received)| message(event, received)),
+        head: Newest {
+            head: late.head.map(|(event, received)| message(event, received)),
+            other: late.other.map(|(event, received)| message(event, received)),
+        },
         edits: late
             .edit
             .map(|(edit, target)| StagedEdit {
@@ -696,7 +767,10 @@ pub(super) async fn write_late_for_test(
         threads: late
             .reply
             .map(|(root, reply, received)| {
-                let newest = Some(message(reply, received));
+                let newest = Newest {
+                    head: Some(message(reply, received)),
+                    other: late.other.map(|(event, received)| message(event, received)),
+                };
                 (root, StagedThread { seen: None, newest })
             })
             .into_iter()
@@ -770,12 +844,18 @@ pub(super) async fn admitted_writes_for_test(
         text: preview_text(&event.content),
     };
     let staged = Staged {
-        head: Some(message(head)),
+        head: Newest {
+            head: Some(message(head)),
+            other: None,
+        },
         threads: BTreeMap::from([(
             root,
             StagedThread {
                 seen: None,
-                newest: Some(message(reply)),
+                newest: Newest {
+                    head: Some(message(reply)),
+                    other: None,
+                },
             },
         )]),
         ..Staged::default()
@@ -1037,6 +1117,29 @@ fn seen_sql(seen_new: &str, seen_first: &str) -> (String, String) {
     )
 }
 
+/// [`Newest::add`] in SQL: which message is `other` (the newest by anyone other
+/// than the head's author) once `EXCLUDED` is merged into the row `h`. The value
+/// is `0` for `h.other`, `1` for `h`'s head, `2` for the incoming head and `3`
+/// for the incoming `other`. `newer` is the condition under which the incoming
+/// head replaces `h`'s, and `at`, `id` and `pubkey` name the head's columns.
+///
+/// A relay from before these columns replaces a head without updating `other`,
+/// which can then be out of date or name a message by the new head's author. A
+/// read ignores the latter, and [`super::fill`] repairs the former.
+fn other_sql(newer: &str, at: &str, id: &str, pubkey: &str) -> String {
+    format!(
+        "(CASE WHEN {newer} AND h.{pubkey} <> EXCLUDED.{pubkey} \
+                THEN CASE WHEN (EXCLUDED.other_received_at, h.{id}) > (h.{at}, EXCLUDED.other_id) \
+                    THEN 3 ELSE 1 END \
+            WHEN NOT {newer} AND h.{pubkey} <> EXCLUDED.{pubkey} \
+                AND (EXCLUDED.{at}, h.other_id) \
+                    > (COALESCE(h.other_received_at, '-infinity'), EXCLUDED.{id}) THEN 2 \
+            WHEN (EXCLUDED.other_received_at, h.other_id) \
+                > (COALESCE(h.other_received_at, '-infinity'), EXCLUDED.other_id) THEN 3 \
+            ELSE 0 END)"
+    )
+}
+
 /// "Newer wins" for every part of a channel row, shared by ingest and fill,
 /// so their order never matters. Later arrival wins and, within one arrival
 /// time, the lower id; of two edits the later, then the higher id, as in the
@@ -1054,6 +1157,7 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
         > (COALESCE(h.head_edit_at, '-infinity'), COALESCE(h.head_edit_id, '\\x')))";
     let (seen, seen_changed) = seen_sql(seen_new, seen_first);
     let text = format!("({HEAD} OR {EDIT})");
+    let other = other_sql(HEAD, "head_received_at", "head_id", "head_pubkey");
     format!(
         "ON CONFLICT (community_id, channel_id) DO UPDATE SET \
             seen_at = {seen}, \
@@ -1066,8 +1170,17 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
             head_text = CASE WHEN {text} THEN EXCLUDED.head_text ELSE h.head_text END, \
             head_edit_at = CASE WHEN {text} THEN EXCLUDED.head_edit_at ELSE h.head_edit_at END, \
             head_edit_id = CASE WHEN {text} THEN EXCLUDED.head_edit_id ELSE h.head_edit_id END, \
-            updated_at = CASE WHEN {text} THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {text}"
+            other_id = CASE {other} WHEN 1 THEN h.head_id WHEN 2 THEN EXCLUDED.head_id \
+                WHEN 3 THEN EXCLUDED.other_id ELSE h.other_id END, \
+            other_created_at = CASE {other} WHEN 1 THEN h.head_created_at \
+                WHEN 2 THEN EXCLUDED.head_created_at WHEN 3 THEN EXCLUDED.other_created_at \
+                ELSE h.other_created_at END, \
+            other_received_at = CASE {other} WHEN 1 THEN h.head_received_at \
+                WHEN 2 THEN EXCLUDED.head_received_at WHEN 3 THEN EXCLUDED.other_received_at \
+                ELSE h.other_received_at END, \
+            updated_at = CASE WHEN {text} OR {other} > 0 \
+                THEN clock_timestamp() ELSE h.updated_at END \
+         WHERE {seen_changed} OR {text} OR {other} > 0"
     )
 }
 
@@ -1077,6 +1190,7 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
         > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
         OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
     let (seen, seen_changed) = seen_sql(seen_new, seen_first);
+    let other = other_sql(ACTIVITY, "activity_at", "activity_id", "activity_pubkey");
     format!(
         "ON CONFLICT (community_id, root_id) DO UPDATE SET \
             seen_at = {seen}, \
@@ -1090,19 +1204,42 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
                 THEN EXCLUDED.activity_pubkey ELSE h.activity_pubkey END, \
             activity_text = CASE WHEN {ACTIVITY} \
                 THEN EXCLUDED.activity_text ELSE h.activity_text END, \
-            updated_at = CASE WHEN {ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {ACTIVITY}"
+            other_id = CASE {other} WHEN 1 THEN h.activity_id WHEN 2 THEN EXCLUDED.activity_id \
+                WHEN 3 THEN EXCLUDED.other_id ELSE h.other_id END, \
+            other_created_at = CASE {other} WHEN 1 THEN h.activity_created_at \
+                WHEN 2 THEN EXCLUDED.activity_created_at WHEN 3 THEN EXCLUDED.other_created_at \
+                ELSE h.other_created_at END, \
+            other_received_at = CASE {other} WHEN 1 THEN h.activity_at \
+                WHEN 2 THEN EXCLUDED.activity_at WHEN 3 THEN EXCLUDED.other_received_at \
+                ELSE h.other_received_at END, \
+            updated_at = CASE WHEN {ACTIVITY} OR {other} > 0 \
+                THEN clock_timestamp() ELSE h.updated_at END \
+         WHERE {seen_changed} OR {ACTIVITY} OR {other} > 0"
     )
 }
 
-/// The staged head (`$3` at `$4`) is a live message.
-const LIVE: &str = "WHERE community_id = $1 AND created_at = $4 AND id = $3 \
-    AND deleted_at IS NULL";
+/// Validate each candidate independently. Keep a row even if neither
+/// survives so seen_at can advance. Only a surviving pair has an alternate.
+const LIVE_PAIR: &str = "
+    FROM (SELECT) one
+    LEFT JOIN (
+        SELECT id, created_at, $5::timestamptz AS received_at, $6::bytea AS pubkey, $7::text AS text
+        FROM events WHERE community_id = $1 AND id = $3 AND created_at = $4 AND deleted_at IS NULL
+    ) p ON true
+    LEFT JOIN (
+        SELECT id, created_at, $10::timestamptz AS received_at, $11::bytea AS pubkey, $12::text AS text
+        FROM events WHERE community_id = $1 AND id = $8 AND created_at = $9 AND deleted_at IS NULL
+    ) a ON true
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(p.id, a.id) AS id, COALESCE(p.created_at, a.created_at) AS created_at,
+            COALESCE(p.received_at, a.received_at) AS received_at,
+            COALESCE(p.pubkey, a.pubkey) AS pubkey, COALESCE(p.text, a.text) AS text,
+            CASE WHEN p.id IS NOT NULL THEN a.id END AS other_id,
+            CASE WHEN p.id IS NOT NULL THEN a.created_at END AS other_created_at,
+            CASE WHEN p.id IS NOT NULL THEN a.received_at END AS other_received_at
+    ) live";
 /// The staged edit (`$6` at `$5`) is a live message.
 const EDIT_LIVE: &str = "WHERE community_id = $1 AND created_at = $5 AND id = $6 \
-    AND deleted_at IS NULL";
-/// The thread's staged newest reply (`$5` at `$6`) is a live message.
-const REPLY_LIVE: &str = "WHERE community_id = $1 AND created_at = $6 AND id = $5 \
     AND deleted_at IS NULL";
 
 async fn apply_one(
@@ -1111,48 +1248,33 @@ async fn apply_one(
     channel: Uuid,
     staged: &Staged,
 ) -> Result<()> {
-    if staged.seen.is_some() || staged.head.is_some() {
-        // A head goes in with its latest stored edit. Another relay may have
-        // written that edit while this head was still on its way, and its
-        // upsert found no head to apply it to. One probe of the edit-target
-        // index.
-        //
-        // Only while the head is still live: a user deletion clears the
-        // previews of the messages it erases, and a write that arrives after
-        // it must not bring them back. A head that is gone is no head, so
-        // only `seen` moves.
-        // scope-lint: manual: inserts community_id $1; LIVE and the edit read bind community_id = $1; upsert on (community_id, channel_id)
+    if staged.head.head.is_some() || staged.seen.is_some() {
+        // An edit may have reached another relay before the winning message
+        // reached this row. Look it up once, after choosing the live winner.
+        // scope-lint: manual: inserts community_id $1; LIVE_PAIR and edit bind community_id = $1; conflict on community_id, channel_id
         let sql = format!(
-            "INSERT INTO channel_heads AS h (community_id, channel_id, head_id, \
-                head_created_at, head_received_at, head_pubkey, head_text, head_edit_at, \
-                head_edit_id, seen_at, updated_at) \
-             SELECT $1, $2, live.id, live.created_at, live.received_at, live.pubkey, \
-                CASE WHEN live.id IS NOT NULL THEN COALESCE(left(edit.content, $9), $7) END, \
-                edit.created_at, edit.id, NULL, clock_timestamp() \
-             FROM (SELECT) one \
-             LEFT JOIN LATERAL ( \
-                SELECT $3::bytea AS id, $4::timestamptz AS created_at, \
-                    $5::timestamptz AS received_at, $6::bytea AS pubkey \
-                FROM events {LIVE} \
-             ) live ON true \
-             LEFT JOIN LATERAL ( \
-                SELECT content, created_at, id FROM events \
-                WHERE community_id = $1 AND channel_id = $2 AND kind = 40003 \
-                    AND deleted_at IS NULL AND {target} = $3::bytea \
-                ORDER BY created_at DESC, id DESC LIMIT 1 \
-             ) edit ON live.id IS NOT NULL {merge}",
-            merge = channel_merge_sql(&not_future("$8::timestamptz"), "NULL::timestamptz"),
+            "INSERT INTO channel_heads AS h (community_id, channel_id, head_id,
+                head_created_at, head_received_at, head_pubkey, head_text, head_edit_at,
+                head_edit_id, other_id, other_created_at, other_received_at, seen_at, updated_at)
+             SELECT $1, $2, live.id, live.created_at, live.received_at, live.pubkey,
+                COALESCE(left(edit.content, $14), live.text), edit.created_at, edit.id,
+                live.other_id, live.other_created_at, live.other_received_at, NULL, clock_timestamp()
+             {LIVE_PAIR}
+             LEFT JOIN LATERAL (
+                SELECT content, created_at, id FROM events
+                WHERE community_id = $1 AND channel_id = $2 AND kind = 40003
+                    AND live.id IS NOT NULL AND deleted_at IS NULL AND {target} = live.id
+                ORDER BY created_at DESC, id DESC LIMIT 1
+             ) edit ON true {merge}",
+            merge = channel_merge_sql(&not_future("$13::timestamptz"), "NULL::timestamptz"),
             target = crate::store::media::MEDIA_EDIT_TARGET_SQL,
         );
-        let head = staged.head.as_ref();
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
-            .bind(channel)
-            .bind(head.map(|m| m.id.to_vec()))
-            .bind(head.map(|m| m.created_at))
-            .bind(head.map(|m| m.received_at))
-            .bind(head.map(|m| m.pubkey.to_vec()))
-            .bind(head.map(|m| m.text.as_str()))
+            .bind(channel);
+        staged
+            .head
+            .bind_pair(query)
             .bind(staged.seen)
             .bind(PREVIEW_CHARS as i32)
             .execute(&mut *conn)
@@ -1184,33 +1306,27 @@ async fn apply_one(
         .await?;
     }
     for (root, thread) in &staged.threads {
-        // The newest reply only while it is still live, as for a head.
-        // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
+        if thread.newest.head.is_none() && thread.seen.is_none() {
+            continue;
+        }
+        // scope-lint: manual: inserts community_id $1; LIVE_PAIR binds community_id = $1; conflict on community_id, root_id
         let sql = format!(
-            "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
-                activity_id, activity_created_at, activity_pubkey, activity_text, \
-                seen_at, updated_at) \
-             SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
-                NULL, clock_timestamp() \
-             FROM (SELECT) one \
-             LEFT JOIN LATERAL ( \
-                SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
-                    $7::bytea AS pubkey, $8::text AS text \
-                FROM events {REPLY_LIVE} \
-             ) live ON true {merge}",
-            merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
+            "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
+                activity_id, activity_created_at, activity_pubkey, activity_text,
+                other_id, other_created_at, other_received_at, seen_at, updated_at)
+             SELECT $1, $2, $14, live.received_at, live.id, live.created_at, live.pubkey, live.text,
+                live.other_id, live.other_created_at, live.other_received_at, NULL, clock_timestamp()
+             {LIVE_PAIR} {merge}",
+            merge = thread_merge_sql(&not_future("$13::timestamptz"), "NULL::timestamptz"),
         );
-        let newest = thread.newest.as_ref();
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
-            .bind(root.as_slice())
-            .bind(channel)
-            .bind(newest.map(|m| m.received_at))
-            .bind(newest.map(|m| m.id.to_vec()))
-            .bind(newest.map(|m| m.created_at))
-            .bind(newest.map(|m| m.pubkey.to_vec()))
-            .bind(newest.map(|m| m.text.as_str()))
+            .bind(root.as_slice());
+        thread
+            .newest
+            .bind_pair(query)
             .bind(thread.seen)
+            .bind(channel)
             .execute(&mut *conn)
             .await?;
     }
@@ -1345,6 +1461,37 @@ async fn apply_people(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever order messages are added in, and however they are split into
+    /// batches, the result is the newest and the newest by anyone other than
+    /// its author.
+    #[test]
+    fn newest_keeps_two_authors_in_any_order() {
+        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        // Newest last. Of two that arrived together, the lower id is newer.
+        let messages: Vec<Message> = [(1, 1, 0), (3, 9, 1), (2, 5, 1), (1, 2, 2), (1, 7, 3)]
+            .map(|(author, id, seconds)| Message {
+                id: [id; 32],
+                created_at: at,
+                received_at: at + chrono::Duration::seconds(seconds),
+                pubkey: [author; 32],
+                text: String::new(),
+            })
+            .to_vec();
+        let mut order: Vec<usize> = (0..messages.len()).collect();
+        for round in 0..200 {
+            order.rotate_left(1 + round % 4);
+            order.swap(round % 5, (round / 5) % 5);
+            let (mut first, mut rest) = (Newest::default(), Newest::default());
+            for (n, &i) in order.iter().enumerate() {
+                let half = if n < round % 6 { &mut first } else { &mut rest };
+                half.add(messages[i].clone());
+            }
+            first.merge(rest);
+            let ids = [&first.head, &first.other].map(|m| m.as_ref().map(|m| m.id[0]));
+            assert_eq!(ids, [Some(7), Some(5)], "added {order:?}");
+        }
+    }
 
     /// Three chunks' worth of channels, in channel order.
     fn three_chunks() -> BTreeMap<Uuid, Staged> {

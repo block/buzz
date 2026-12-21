@@ -551,7 +551,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
         .unwrap();
     // Exercise the same per-item function the batch handler uses after admission.
     let result = super::handlers::write_intent(&state, &headers, &principal, &intent).await;
-    assert_eq!(result, (json!({"status":"blocked"}), false));
+    assert_eq!(result, (json!({"status":"blocked"}), false, false));
     // The message's author gets a row of their own from the background
     // writer; only the denied actor's matters here.
     let persisted: i64 = sqlx::query_scalar(
@@ -640,6 +640,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
+                    expected.push("buzz-v1-carry-state");
                 }
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");
@@ -892,7 +893,7 @@ async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count(
 /// A reply for agents only earns no attention, end to end: signed messages
 /// go in through `POST /events` (ingest, thread metadata, mentions and the
 /// background writer), and the person reads `/buzz/v1` over HTTP. The thread
-/// row moves to the quiet reply, and the quiet tag is no mention.
+/// row stays on the answer, and the quiet tag is no mention.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn accessory_a_reply_for_agents_only_earns_no_attention() {
@@ -930,7 +931,7 @@ async fn accessory_a_reply_for_agents_only_earns_no_attention() {
             .unwrap_or_else(|| panic!("thread row: {page}"))
     };
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
-    assert_eq!(thread(&page)["preview"]["text"], "agent status", "{page}");
+    assert_eq!(thread(&page)["preview"]["text"], "an answer", "{page}");
     // The answer tagged me; the quiet reply did too, and is no mention.
     assert_eq!(page["totals"]["mention"], 1, "{page}");
     assert_eq!(f.unread_mentions().await, [answer.id.to_hex()]);
@@ -998,6 +999,54 @@ async fn accessory_set_follow_round_trip() {
         (&json!(false), &json!("muted"))
     );
     assert!(row.get("follow").is_none(), "{page}");
+}
+
+/// Reading a reply broadcast to the channel in its thread reads the
+/// conversation it heads, and the write returns the conversation row too.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_a_thread_read_returns_the_conversation_it_read() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "topic")
+        .tag(h.clone())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&root, &f.other).await;
+    let also = EventBuilder::new(Kind::Custom(9), "also to channel")
+        .tag(h)
+        .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+        .tag(Tag::parse(["broadcast", "1"]).unwrap())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&also, &f.other).await;
+    let channel = f.channel.to_string();
+    let conversation = |body: &Value| {
+        body["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == channel).cloned())
+    };
+    let list = f.get("/buzz/v1/me/activity").await;
+    assert_eq!(
+        conversation(&list).expect("listed")["unread"],
+        true,
+        "{list}"
+    );
+
+    let target = json!({"channel_id": f.channel, "root_id": root.id.to_hex()});
+    let result = f
+        .write(json!([{"type":"mark_through","target":target,"message_id":also.id.to_hex()}]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"}]),
+        "{result}"
+    );
+    let row = conversation(&result).expect("conversation returned");
+    assert_eq!(row["preview"]["id"], also.id.to_hex(), "{result}");
+    assert_eq!(row["unread"], false, "{result}");
 }
 
 /// In a DM an unfollow is `invalid` over the wire: it would be stored as a
@@ -1790,4 +1839,69 @@ async fn accessory_legacy_mention_read_and_retry() {
         ));
     }
     assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
+}
+
+/// HTTP contract for `carry_state`: applies on an unset channel, yields to
+/// explicit `set_state` mute/unmute without signalling, rejects invalid state
+/// without advancing `seq`, and returns `blocked` for an inaccessible channel.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_carry_state_guards_explicit_mutes_and_signals_only_changes() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    f.get("/buzz/v1/me/activity?kinds=channel").await;
+    let target = json!({ "channel_id": f.channel });
+    let carry = |state: &str| json!({"type":"carry_state","target":target,"state":state});
+    let set = |state: &str| json!({"type":"set_state","target":target,"state":state});
+
+    // Fresh channel: carry_state(muted) applies and signals once.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("muted"));
+    assert_eq!(f.signals(&mut phone).await.len(), 1);
+
+    // Repeat carry_state(muted): applied, no-op, zero signals.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("muted"));
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+
+    // Explicit set_state(default) unmutes and signals once.
+    let res = f.write(json!([set("default")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("default"));
+    assert_eq!(f.signals(&mut phone).await.len(), 1);
+
+    // Late carry_state(muted) after set_state(default): applied, no-op, stays default, zero signals.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("default"));
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+
+    // Invalid state and inaccessible channel return invalid/blocked without advancing seq.
+    let seq = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().to_bytes().as_slice())
+        .fetch_one(f.state.db.pool())
+        .await
+        .unwrap()
+    };
+    let before = seq().await;
+    let res = f
+        .write(json!([
+            carry("loud"),
+            {"type":"carry_state","target":{"channel_id":uuid::Uuid::new_v4()},"state":"muted"}
+        ]))
+        .await;
+    assert_eq!(
+        res["outcomes"],
+        json!([{"status":"invalid"}, {"status":"blocked"}])
+    );
+    assert_eq!(res["rows"], json!([]));
+    assert_eq!(seq().await, before);
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
 }
