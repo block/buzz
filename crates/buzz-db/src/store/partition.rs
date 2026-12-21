@@ -12,10 +12,19 @@ use crate::error::{DbError, Result};
 use crate::Db;
 
 mod gin_pending_lists;
+mod gin_tuning;
 mod maintenance;
 
 pub use gin_pending_lists::{
     GinPendingListCleanIndex, GinPendingListCleanOptions, GinPendingListCleanReport,
+};
+
+pub use gin_tuning::{
+    GinIndexTuneLeaf, GinIndexTuneOptions, GinIndexTuneReport, GinIndexTuning,
+    DEFAULT_GIN_LOCK_RETRIES, DEFAULT_GIN_LOCK_RETRY_BACKOFF_MS, DEFAULT_GIN_LOCK_TIMEOUT_MS,
+    EVENTS_TAGS_GIN_INDEX_NAME, MAX_GIN_LOCK_RETRIES, MAX_GIN_LOCK_RETRY_BACKOFF_MS,
+    MAX_GIN_LOCK_TIMEOUT_MS, MAX_GIN_PENDING_LIST_LIMIT_KB, MIN_GIN_LOCK_RETRY_BACKOFF_MS,
+    MIN_GIN_LOCK_TIMEOUT_MS, MIN_GIN_PENDING_LIST_LIMIT_KB,
 };
 
 pub use maintenance::{
