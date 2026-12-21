@@ -169,7 +169,7 @@ impl ProvenCaller {
         use crate::handlers::ingest::DeferredActionAdmission;
         use buzz_core::kind::{KIND_AGENT_ROLE_GRANT, KIND_SCHEDULE_INSTRUCTION};
 
-        if kind == KIND_AGENT_ROLE_GRANT {
+        if kind == KIND_AGENT_ROLE_GRANT || kind == buzz_core::kind::KIND_DM_OPEN {
             return Some(DeferredActionAdmission {
                 nip_fi: self.deferred_nip_fi(),
                 ..Default::default()

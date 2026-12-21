@@ -2744,6 +2744,7 @@ pub(crate) struct DeferredActionAdmission {
 /// admission time for deferred-action fencing and cancellation.
 #[derive(Clone, Debug)]
 pub(crate) struct DeferredNipFi {
+    pub device_primary: Option<[u8; 32]>,
     pub issuer: String,
     pub iat_secs: i64,
     pub iat_nanos: i32,
@@ -2773,6 +2774,7 @@ impl DeferredNipFi {
         let deadline = assertion.upstream_authority_deadline();
         Self {
             issuer: assertion.identity().issuer().to_string(),
+            device_primary: assertion.device_primary().map(|k| k.to_bytes()),
             iat_secs: iat.timestamp(),
             iat_nanos: iat.timestamp_subsec_nanos() as i32,
             admitted_at_mono,
@@ -3311,7 +3313,14 @@ async fn ingest_event_in_mode(
     // Command kinds are routed AFTER signature verification, timestamp check,
     // pubkey/auth match, and scope validation — never before.
     if buzz_core::kind::is_command_kind(kind_u32) {
-        return super::command_executor::handle_command(tenant, state, event, auth).await;
+        return super::command_executor::handle_admitted_command(
+            tenant,
+            state,
+            event,
+            auth,
+            deferred.and_then(|value| value.nip_fi.as_ref()),
+        )
+        .await;
     }
 
     // Product feedback is sidecarred directly into its private deployment table.
