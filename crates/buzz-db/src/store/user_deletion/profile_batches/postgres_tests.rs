@@ -2166,3 +2166,52 @@ async fn reaction_being_added_keeps_its_event() {
             .unwrap();
     assert!(kept, "the reacted-to event is kept");
 }
+
+/// An exclusive profile batch gives up after 3 seconds, so a writer queued
+/// behind its lock request gets through instead of timing out. RED-on-revert:
+/// give the exclusive batch the 30-second wait, and the queued writer times
+/// out while cleanup is still waiting for the first writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres"]
+async fn exclusive_batch_lets_a_queued_writer_through() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let absent = Keys::generate();
+    f.event(
+        f.community,
+        &f.human,
+        30177,
+        vec![vec!["d".into(), absent.public_key().to_hex()]],
+        "absent agent",
+    )
+    .await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let mut first = f.pool.begin().await.unwrap();
+    crate::deletion::guard_community_write(&mut first, community)
+        .await
+        .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let queued = async {
+        // Let cleanup's exclusive request get in line first.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut writer = f.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout='5s'")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let admitted = crate::deletion::guard_community_write(&mut writer, community).await;
+        writer.rollback().await.unwrap();
+        admitted
+    };
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        first.rollback().await.unwrap();
+    };
+    let (result, admitted, ()) = tokio::join!(run, queued, release);
+    admitted.expect("the queued writer gets through");
+    assert!(result.is_err(), "cleanup gives up on the exclusive lock");
+}

@@ -60,7 +60,8 @@ a successful partial preview. SQL statements and lock waits each have a
 mode, like normal writes, so they never block the community's writers. A plan
 that deletes agent definitions because their agent has no user row takes it
 exclusively instead, so no user row for that agent can appear before the
-batch commits. Large accounts can require a separately reviewed plan.
+batch commits. Its batches wait at most 3 seconds for locks, because writers
+queue behind a waiting exclusive request. Large accounts can require a separately reviewed plan.
 
 Before deleting profiles, the handler checks for remaining credentials, memberships,
 owned workflows, unresolved archive references and other authored content.

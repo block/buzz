@@ -261,15 +261,23 @@ impl UserDeletionStore {
             )?;
             if delete {
                 let mut raw = self.pool.begin().await?;
+                let exclusive = !absent_bytes.is_empty();
+                // While an exclusive request waits, later writers queue behind
+                // it, so it keeps the short wait. A shared request blocks no one.
+                let lock_timeout = if exclusive {
+                    "SET LOCAL lock_timeout='3s'"
+                } else {
+                    "SET LOCAL lock_timeout='30s'"
+                };
                 for setting in [
                     "SET LOCAL statement_timeout='30s'",
-                    "SET LOCAL lock_timeout='30s'",
+                    lock_timeout,
                     "SET LOCAL TIME ZONE 'UTC'",
                 ] {
                     // scope-lint: manual: SET LOCAL session settings read no table
                     sqlx::query(setting).execute(&mut *raw).await?;
                 }
-                lock(&mut raw, &plan.scope, !absent_bytes.is_empty()).await?;
+                lock(&mut raw, &plan.scope, exclusive).await?;
                 if let Some((lease, id)) = stage {
                     super::validate_cleanup_stage(
                         &mut raw,
