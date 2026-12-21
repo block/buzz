@@ -1017,6 +1017,15 @@ or open an authenticated session.
 
 ### Git smart-HTTP NIP-98 payload exemption
 
+Relays accepting per-request Git proofs advertise `buzz-git-exact-proof` in
+the NIP-11 `supported_extensions` array. This signals support for exact proofs
+regardless of whether the relay also accepts legacy repository-root proofs.
+Before signing, Desktop checks the relay's advertisement. When the entry is
+present it uses exact proofs. For older relays or unavailable discovery it
+uses the legacy repository-root form and retains the header-based repository
+command. A refusal MUST NOT trigger a retry with weaker evidence. The relay's
+own policy always determines which forms it accepts.
+
 Git smart-HTTP requests carry a standard NIP-98 event bound to the exact
 request. Its `u` tag MUST be the exact endpoint URL, and its `method` tag MUST
 be the real HTTP method. Each service has exactly two forms:
