@@ -87,7 +87,8 @@ const POSITION: &str = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
 
 /// Only the head's author needs the alternate, and a live post usually
 /// advanced their position past it. An older relay can leave an alternate
-/// by the reader, so check its author as well as its liveness.
+/// by the reader, or a pre-upgrade agents-only thread reply, so check its
+/// author, liveness and attention eligibility.
 /// OFFSET 0 keeps PostgreSQL from hashing all live events for this EXISTS.
 fn unread_from_others_sql(at: &str, pubkey: &str) -> String {
     format!(
@@ -95,8 +96,9 @@ fn unread_from_others_sql(at: &str, pubkey: &str) -> String {
             WHEN h.{pubkey} = $2 AND h.other_received_at > {POSITION} THEN EXISTS (
                 SELECT 1 FROM events o WHERE o.community_id = $1
                     AND o.created_at = h.other_created_at AND o.id = h.other_id
-                    AND o.deleted_at IS NULL AND o.pubkey <> $2 OFFSET 0)
-            ELSE false END"
+                    AND o.deleted_at IS NULL AND o.pubkey <> $2 AND {earns} OFFSET 0)
+            ELSE false END",
+        earns = earns_attention_sql("o.tags"),
     )
 }
 

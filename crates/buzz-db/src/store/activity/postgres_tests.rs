@@ -4893,3 +4893,86 @@ async fn activity_a_read_repairs_the_first_missed_reply_behind_a_scheduled_one()
     }
     assert_eq!(wanting().await, (0, 0));
 }
+
+/// A pre-upgrade `thread_heads` row whose cached reply was tagged
+/// `["audience","agents"]` gets demoted into `other_id` when the author's
+/// scheduled reply lands. It must never produce an unread badge, and the
+/// repair probe + cleanup must clear it so any earlier eligible reply is
+/// recovered.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
+    let f = fixture().await;
+    f.list().await;
+    let me = f.me.public_key().to_bytes();
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("tag");
+
+    // Thread 1: only earlier reply is agents-only.
+    let root1 = f.post(&f.me, "t1", 10).await;
+    let quiet1 = f.event(&f.other, 9, "agent note", 20, vec![agents_tag.clone()]);
+    f.store(&quiet1, f.channel, Some((&root1, false))).await;
+    let q1_at = f.received(&quiet1).await;
+    let q1_created = DateTime::from_timestamp(quiet1.created_at.as_secs() as i64, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO thread_heads (community_id, root_id, channel_id, activity_at, activity_id, \
+            activity_created_at, activity_pubkey, activity_text, seen_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $6, clock_timestamp()) \
+         ON CONFLICT (community_id, root_id) DO UPDATE SET \
+            activity_at = EXCLUDED.activity_at, activity_id = EXCLUDED.activity_id, \
+            activity_created_at = EXCLUDED.activity_created_at, \
+            activity_pubkey = EXCLUDED.activity_pubkey, activity_text = EXCLUDED.activity_text, \
+            other_id = NULL, other_created_at = NULL, other_received_at = NULL, \
+            seen_at = EXCLUDED.seen_at, updated_at = clock_timestamp()",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root1.id.as_bytes().as_slice())
+    .bind(f.channel)
+    .bind(q1_at)
+    .bind(quiet1.id.as_bytes().as_slice())
+    .bind(q1_created)
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .bind("agent note")
+    .execute(&f.pool)
+    .await
+    .expect("seed pre-upgrade thread head");
+    let sched1 = f.event(&f.me, 9, "scheduled 1", 30, vec![]);
+    f.release(&sched1, Some((&root1, false))).await;
+    assert_eq!(f.newest(Some(&root1)).await, (hex(&sched1), hex(&quiet1)));
+    assert!(!f.row(&root1.id.to_hex()).await.unread);
+    assert_eq!(f.newest(Some(&root1)).await, (hex(&sched1), None));
+
+    // Thread 2: an eligible reply precedes the pre-upgrade agents-only reply.
+    let root2 = f.post(&f.me, "t2", 40).await;
+    let earlier = f.reply(&f.other, &root2, "real reply", 50).await;
+    let quiet2 = f.event(&f.other, 9, "agent note 2", 60, vec![agents_tag]);
+    f.store(&quiet2, f.channel, Some((&root2, false))).await;
+    let q2_at = f.received(&quiet2).await;
+    let q2_created = DateTime::from_timestamp(quiet2.created_at.as_secs() as i64, 0).unwrap();
+    sqlx::query(
+        "UPDATE thread_heads SET activity_at = $3, activity_id = $4, activity_created_at = $5, \
+            activity_pubkey = $6, activity_text = 'agent note 2', \
+            other_id = NULL, other_created_at = NULL, other_received_at = NULL, \
+            seen_at = $5, updated_at = clock_timestamp() \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root2.id.as_bytes().as_slice())
+    .bind(q2_at)
+    .bind(quiet2.id.as_bytes().as_slice())
+    .bind(q2_created)
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("seed pre-upgrade thread head 2");
+    let sched2 = f.event(&f.me, 9, "scheduled 2", 70, vec![]);
+    f.release(&sched2, Some((&root2, false))).await;
+    assert_eq!(f.newest(Some(&root2)).await, (hex(&sched2), hex(&quiet2)));
+    assert!(f.row(&root2.id.to_hex()).await.unread);
+    assert_eq!(f.newest(Some(&root2)).await, (hex(&sched2), hex(&earlier)));
+
+    let mut conn = f.pool.acquire().await.expect("connection");
+    let threads = fill::wanting_threads(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting threads");
+    assert!(threads.is_empty());
+}

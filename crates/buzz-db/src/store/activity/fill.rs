@@ -131,7 +131,7 @@ fn thread_wanting(root: &str, channel: &str, missing_other: &str) -> String {
             AND e.id = h.activity_id AND e.deleted_at IS NULL))
     OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.other_created_at
-            AND e.id = h.other_id AND e.deleted_at IS NULL)))",
+            AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns})))",
         kinds = eligible_sql(),
         earns = earns_attention_sql("e.tags"),
     )
@@ -387,14 +387,16 @@ impl Db {
             .bind(&roots)
             .execute(tx.conn())
             .await?;
-            sqlx::query(
+            // scope-lint: manual: h and e bind community_id = $1
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE thread_heads h SET other_id = NULL, other_created_at = NULL, \
                     other_received_at = NULL, updated_at = clock_timestamp() \
                  WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.other_id IS NOT NULL \
                     AND (h.activity_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e \
                         WHERE e.community_id = $1 AND e.created_at = h.other_created_at \
-                            AND e.id = h.other_id AND e.deleted_at IS NULL))",
-            )
+                            AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns}))",
+                earns = earns_attention_sql("e.tags"),
+            )))
             .bind(community.as_uuid())
             .bind(&roots)
             .execute(tx.conn())
