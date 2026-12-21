@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, LaunchDarkly, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -94,7 +94,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -536,6 +536,21 @@ requests, and deduplicates identical signed bodies. Filters and message expressi
 can use `event.type`, `payload.pipeline`, and `payload.build`.
 Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
 and appear as failed deliveries in Buildkite's log.
+
+LaunchDarkly integrations use `"provider":"launchdarkly"` with the webhook's
+signing secret. Enable signing in LaunchDarkly: the gateway verifies the raw
+`X-LD-Signature` HMAC-SHA256 hex digest and rejects unsigned deliveries. It
+accepts only change-history entries with `kind` equal to `flag`, uses their
+authenticated `_id` for deduplication, and sets `event.type` to `flag`. Other
+entry kinds return `400 invalid_delivery`. LaunchDarkly does not sign a dispatch timestamp;
+deduplication is limited to the gateway's delivery retention window.
+
+Choose fields carefully: flag targeting rules and change descriptions may contain
+sensitive data. For a non-sensitive flag name, a subscription filter
+`event.type == "flag"` and message expression `"Flag changed: " + payload.name`
+post only the name. Confirm that field is appropriate for the destination channel.
+See [LaunchDarkly webhook documentation](https://launchdarkly.com/docs/home/integrations/webhooks)
+for the signing and payload contract.
 
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is

@@ -33,6 +33,7 @@ use uuid::Uuid;
 pub enum Provider {
     Buildkite,
     Github,
+    Launchdarkly,
     Pagerduty,
     Internal,
 }
@@ -43,6 +44,7 @@ impl Provider {
         match self {
             Provider::Buildkite => "buildkite",
             Provider::Github => "github",
+            Provider::Launchdarkly => "launchdarkly",
             Provider::Pagerduty => "pagerduty",
             Provider::Internal => "internal",
         }
@@ -53,6 +55,7 @@ impl Provider {
         match value {
             "buildkite" => Some(Provider::Buildkite),
             "github" => Some(Provider::Github),
+            "launchdarkly" => Some(Provider::Launchdarkly),
             "pagerduty" => Some(Provider::Pagerduty),
             "internal" => Some(Provider::Internal),
             _ => None,

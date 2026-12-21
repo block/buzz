@@ -445,6 +445,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launchdarkly_signed_audit_id_deduplicates_at_intake() {
+        let fx = fixture(Provider::Launchdarkly, 100).await;
+        set_secret(&fx, 2, b"secret", 0).await;
+        let post = |body: &[u8], secret: &[u8]| {
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header("x-ld-signature", hmac_hex(secret, body))
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        let body = br#"{"_id":"audit-42","kind":"flag","name":"Example"}"#;
+        assert_eq!(
+            post(body, b"wrong").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(br#"{}"#, b"secret").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(body, b"secret").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        let retry = br#"{"_id":"audit-42","kind":"flag","name":"Example updated"}"#;
+        assert_eq!(
+            post(retry, b"secret").await.unwrap().status(),
+            StatusCode::OK
+        );
+        let stored = fx.store.delivery(fx.id, "audit-42").unwrap();
+        assert_eq!(stored.delivery.event_type, "flag");
+        assert_eq!(stored.delivery.body, body);
+        let nonflag = br#"{"_id":"audit-43","kind":"member"}"#;
+        assert_eq!(
+            post(nonflag, b"secret").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(fx.store.delivery(fx.id, "audit-43").is_none());
+    }
+
+    #[tokio::test]
     async fn buildkite_signature_freshness_and_replay_are_enforced_by_router() {
         let fx = fixture(Provider::Buildkite, 100).await;
         set_secret(&fx, 2, b"secret", 0).await;
