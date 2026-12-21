@@ -370,10 +370,9 @@ pub(super) fn targets(start: &Value) -> Result<Vec<Vec<u8>>> {
         .collect()
 }
 
-/// Most rows of each cache one run's last step finds. It clears them in
-/// chunks of the batch size, so each exclusive section stays the size of a
-/// batch. More are left to the next run, and this one's check refuses with
-/// "rerun".
+/// Most rows of each cache one run's last step clears, so its exclusive
+/// section stays the size of a batch. More are left to the next run, and
+/// this one's check refuses with "rerun".
 const STALE_PREVIEWS: i64 = 1_000;
 
 /// Cached rows whose preview still names a target, by primary key.
@@ -383,19 +382,8 @@ pub(super) struct StalePreviews {
 }
 
 impl StalePreviews {
-    /// Split into parts of at most `size` rows, channels first, so each part
-    /// can be cleared in its own short locked transaction.
-    pub(super) fn chunks(&self, size: usize) -> Vec<StalePreviews> {
-        let size = size.max(1);
-        let channels = self.channels.chunks(size).map(|channels| StalePreviews {
-            channels: channels.to_vec(),
-            roots: Vec::new(),
-        });
-        let roots = self.roots.chunks(size).map(|roots| StalePreviews {
-            channels: Vec::new(),
-            roots: roots.to_vec(),
-        });
-        channels.chain(roots).collect()
+    pub(super) fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.roots.is_empty()
     }
 }
 

@@ -210,7 +210,6 @@ async fn reconnected_batch_still_bounds_lock_wait_and_loses_no_rows() {
         std::time::Duration::from_secs(5),
         execute::execute_owned_batch(
             &session,
-            db.pool(),
             &opts,
             &plan.start,
             &plan.batches[0],
@@ -227,7 +226,6 @@ async fn reconnected_batch_still_bounds_lock_wait_and_loses_no_rows() {
     // After the lock is available, the missing worklist must also fail closed.
     assert!(execute::execute_owned_batch(
         &session,
-        db.pool(),
         &opts,
         &plan.start,
         &plan.batches[0],
