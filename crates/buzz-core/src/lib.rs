@@ -57,6 +57,8 @@ pub mod private_managed_agent;
 pub mod relay;
 /// Application-generated row ids (UUIDv7).
 pub mod row_id;
+/// What the blind search comparisons share.
+pub mod side_by_side;
 /// Tenant identity — the server-resolved community key carried on scoped paths.
 pub mod tenant;
 /// NIP-CW thread-mode normalized newest-first window contract.

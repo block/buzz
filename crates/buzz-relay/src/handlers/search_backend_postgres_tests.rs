@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use buzz_core::TenantContext;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
@@ -1251,6 +1252,50 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         .expect_err("a message search at 2 goes to the failing cluster");
 }
 
+/// `POST /query` with one filter, signed by `reader`: the status and body.
+async fn bridge_query(
+    state: Arc<AppState>,
+    community: &Community,
+    reader: &Keys,
+    filter: Value,
+) -> (StatusCode, axum::body::Bytes) {
+    use tower::ServiceExt;
+
+    let host = community.tenant.host();
+    let body = serde_json::to_vec(&[filter]).expect("json");
+    let url = format!("https://{host}/query");
+    let sha = <sha2::Sha256 as sha2::Digest>::digest(&body);
+    let auth_event = EventBuilder::new(Kind::HttpAuth, "")
+        .tags([
+            Tag::parse(["u", &url]).expect("u"),
+            Tag::parse(["method", "POST"]).expect("method"),
+            Tag::parse(["payload", &hex::encode(sha)]).expect("payload"),
+        ])
+        .sign_with_keys(reader)
+        .expect("sign nip98");
+    let encoded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        serde_json::to_string(&auth_event).expect("json"),
+    );
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/query")
+        .header("host", host)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Nostr {encoded}"))
+        .body(axum::body::Body::from(body))
+        .expect("request");
+    let response = crate::router::build_router(state)
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, bytes)
+}
+
 /// Bridge `/query` `search_has` and NIP-11 `buzz-search-has` advertisement
 /// follow the live `buzz.relay.search.backend` switch:
 /// - Postgres (0) & Shadow (1): NIP-11 omits `buzz-search-has`, `/query` with
@@ -1262,10 +1307,6 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
 #[tokio::test]
 #[ignore = "requires Postgres, Redis and OpenSearch"]
 async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt;
-
     let f = Fixture::on_opensearch_current().await;
     let community = f.community().await;
     let host = community.tenant.host().to_string();
@@ -1283,43 +1324,8 @@ async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
         }
     };
 
-    let post_bridge_query = |filter: Value| {
-        let state = f.state.clone();
-        let host = host.clone();
-        let owner = community.owner.clone();
-        async move {
-            let body = serde_json::to_vec(&[filter]).expect("json");
-            let url = format!("https://{host}/query");
-            let sha = <sha2::Sha256 as sha2::Digest>::digest(&body);
-            let auth_event = EventBuilder::new(Kind::HttpAuth, "")
-                .tags([
-                    Tag::parse(["u", &url]).expect("u"),
-                    Tag::parse(["method", "POST"]).expect("method"),
-                    Tag::parse(["payload", &hex::encode(sha)]).expect("payload"),
-                ])
-                .sign_with_keys(&owner)
-                .expect("sign nip98");
-            let encoded = base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                serde_json::to_string(&auth_event).expect("json"),
-            );
-            let app = crate::router::build_router(state);
-            let req = Request::builder()
-                .method("POST")
-                .uri("/query")
-                .header("host", &host)
-                .header("content-type", "application/json")
-                .header("authorization", format!("Nostr {encoded}"))
-                .body(Body::from(body))
-                .expect("req");
-            let resp = app.oneshot(req).await.expect("response");
-            let status = resp.status();
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            (status, bytes)
-        }
-    };
+    let post_bridge_query =
+        |filter: Value| bridge_query(f.state.clone(), &community, &community.owner, filter);
 
     // 1. Postgres (0): NIP-11 does NOT advertise `buzz-search-has`; `/query` returns 400.
     f.set_backend(0);
@@ -1440,5 +1446,146 @@ async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
     let (status, _) = post_bridge_query(json!({ "kinds": [0], "search_has": ["link"] })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    f.delete().await;
+}
+
+/// `search_backend` names the engine of one search, whatever the relay
+/// serves from. Every message here is indexed under another word than the one
+/// Postgres holds, so a hit tells which engine answered.
+#[tokio::test]
+#[ignore = "requires Postgres, Redis and OpenSearch"]
+async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
+    let f = Fixture::on_opensearch_current().await;
+    let community = f.community().await;
+    let (in_postgres, in_index) = (word("pg"), word("os"));
+    let open = f.post(&community, community.open, &in_postgres).await;
+    f.index_as(&community, &open, &in_index, community.open)
+        .await;
+    let private = f.post(&community, community.private, &in_postgres).await;
+    f.index_as(&community, &private, &in_index, community.private)
+        .await;
+
+    let search =
+        |engine: &str, word: &str| json!({"kinds": [9], "search": word, "search_backend": engine});
+    let advertised = |state: Arc<AppState>| {
+        let host = community.tenant.host().to_owned();
+        async move {
+            let document = crate::nip11::nip11_document(&state, &host)
+                .await
+                .expect("nip11");
+            let extensions = document.supported_extensions.unwrap_or_default();
+            extensions.contains(&"buzz-search-backend".to_owned())
+        }
+    };
+    let refused = |state: Arc<AppState>, filter: Value| {
+        let community = &community;
+        async move {
+            let (status, body) =
+                bridge_query(state, community, &community.owner, filter.clone()).await;
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{filter}: {body}");
+            body
+        }
+    };
+
+    // Off by default, whatever the relay serves from.
+    for backend in 0..=2 {
+        f.set_backend(backend);
+        assert!(!advertised(f.state.clone()).await);
+        for engine in ["postgres", "opensearch"] {
+            let body = refused(f.state.clone(), search(engine, &in_postgres)).await;
+            assert!(body.contains("not enabled"), "{body}");
+        }
+    }
+
+    let mut state = (*f.state).clone();
+    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+        crate::settings::SEARCH_BACKEND_CHOICE_ENABLED.key,
+        crate::settings::flags::Value::Bool(true),
+    )]));
+    // On, but with one engine there is nothing to choose.
+    let mut postgres_only = state.clone();
+    postgres_only.search = Arc::new(SearchService::new(buzz_db::SearchStore::from_pool(
+        state.db.pool().clone(),
+    )));
+    let postgres_only = Arc::new(postgres_only);
+    assert!(!advertised(postgres_only.clone()).await);
+    refused(postgres_only, search("postgres", &in_postgres)).await;
+
+    let state = Arc::new(state);
+    let hits = |reader: Keys, filter: Value| {
+        let (state, community) = (state.clone(), &community);
+        async move {
+            let (status, body) = bridge_query(state, community, &reader, filter.clone()).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{filter}: {text}");
+            let events: Vec<nostr::Event> = serde_json::from_slice(&body).expect("events");
+            let mut ids: Vec<_> = events.into_iter().map(|event| event.id).collect();
+            ids.sort();
+            ids
+        }
+    };
+    let mut both = vec![open.id, private.id];
+    both.sort();
+    let owner = &community.owner;
+    let recorder = DebuggingRecorder::new();
+    let mut recorded = Recorded::new(&recorder);
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    for backend in 0..=2 {
+        f.set_backend(backend);
+        assert!(advertised(state.clone()).await);
+        // The named engine answers, and only it.
+        assert_eq!(
+            hits(owner.clone(), search("postgres", &in_postgres)).await,
+            both
+        );
+        assert_eq!(
+            hits(owner.clone(), search("opensearch", &in_index)).await,
+            both
+        );
+        assert!(hits(owner.clone(), search("postgres", &in_index))
+            .await
+            .is_empty());
+        assert!(hits(owner.clone(), search("opensearch", &in_postgres))
+            .await
+            .is_empty());
+
+        // The reader's own access holds on both.
+        let outsider = Keys::generate();
+        for (engine, word) in [("postgres", &in_postgres), ("opensearch", &in_index)] {
+            assert_eq!(
+                hits(outsider.clone(), search(engine, word)).await,
+                [open.id]
+            );
+        }
+
+        // What OpenSearch can't serve is refused, not answered by Postgres.
+        for text in [
+            format!("\"{in_postgres}\""),
+            format!("{in_postgres} -other"),
+        ] {
+            assert!(hits(owner.clone(), search("postgres", &text)).await == both);
+            refused(state.clone(), search("opensearch", &text)).await;
+        }
+        let people = json!({"kinds": [0], "search": "ada", "search_backend": "opensearch"});
+        refused(state.clone(), people).await;
+
+        // `search_has` needs an index that holds it, serving or not.
+        let has = |engine| json!({"kinds": [9], "search_has": ["link"], "search_backend": engine});
+        assert!(hits(owner.clone(), has("opensearch")).await.is_empty());
+        refused(state.clone(), has("postgres")).await;
+        refused(state.clone(), search("elastic", &in_postgres)).await;
+        let no_text = json!({"kinds": [9], "search_backend": "postgres"});
+        refused(state.clone(), no_text).await;
+    }
+    // Neither serving traffic nor a shadow comparison.
+    recorded.collect();
+    let counted: Vec<_> = recorded
+        .counters
+        .keys()
+        .chain(recorded.histograms.keys())
+        .filter(|name| name.starts_with("buzz_search_"))
+        .collect();
+    assert!(counted.is_empty(), "{counted:?}");
     f.delete().await;
 }

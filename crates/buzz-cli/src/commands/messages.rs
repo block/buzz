@@ -1,3 +1,4 @@
+mod compare;
 mod edit;
 mod group_mentions;
 mod mention_render;
@@ -1826,6 +1827,14 @@ pub async fn dispatch(
             )
             .await
         }
+        MessagesCmd::Compare {
+            query,
+            file,
+            summary: _,
+        } => match query {
+            Some(query) => compare::compare(client, &query, file).await,
+            None => compare::summary(file),
+        },
         MessagesCmd::Vote { event, direction } => {
             cmd_vote_on_post(client, &event, &direction).await
         }

@@ -1030,6 +1030,38 @@ fn extract_search_from(
     Ok(Some(kind))
 }
 
+/// Bridge-only `search_backend` extension, advertised as
+/// `buzz-search-backend`: the engine this search runs on, so a person can
+/// compare the two on their own searches. It is refused when unknown or on a
+/// filter without search text (or `search_has`), like `search_from`.
+fn extract_search_backend(
+    raw: &Value,
+    filter: &nostr::Filter,
+) -> Result<Option<buzz_search::backend::Engine>, &'static str> {
+    use buzz_search::backend::Engine;
+    let engine = match raw.get("search_backend") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(value)) if value == "postgres" => Engine::Postgres,
+        Some(Value::String(value)) if value == "opensearch" => Engine::OpenSearch,
+        Some(_) => return Err("search_backend must be \"postgres\" or \"opensearch\""),
+    };
+    let has_facets = extract_search_has(raw).is_ok_and(|facets| !facets.is_empty());
+    if filter.search.as_deref().is_none_or(str::is_empty) && !has_facets {
+        return Err("search_backend needs search text");
+    }
+    Ok(Some(engine))
+}
+
+/// Whether searches in `tenant` may name their engine: the community's
+/// setting is on, and there are two engines to choose from.
+pub(crate) fn search_backend_enabled(state: &AppState, tenant: &TenantContext) -> bool {
+    state.search.has_opensearch()
+        && state.feature_flags.for_community(
+            &crate::settings::SEARCH_BACKEND_CHOICE_ENABLED,
+            tenant.community(),
+        )
+}
+
 fn extract_search_page(raw: &Value) -> u32 {
     raw.get("page")
         .or_else(|| raw.get("search_page"))
@@ -2104,11 +2136,21 @@ async fn query_member_events(
     for (raw, filter) in raw_filters.iter().zip(&filters) {
         let has = extract_search_has(raw)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
-        if !has.is_empty() {
-            any_search_has = true;
-        }
         extract_search_from(raw, filter)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        let backend = extract_search_backend(raw, filter)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        if backend.is_some() && !search_backend_enabled(state, tenant) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "search_backend is not enabled",
+            ));
+        }
+        // A search that names its engine asks whether that engine supports
+        // `search_has`, not whether the serving one does.
+        if !has.is_empty() && backend.is_none() {
+            any_search_has = true;
+        }
     }
     if any_search_has {
         state
@@ -3184,11 +3226,23 @@ async fn handle_bridge_search(
             has: search_has,
         };
 
-        let search_result = state
-            .search
-            .search_with_git_reader(&search_query, git_reader.clone())
-            .await
-            .map_err(|e| search_read_error("search error", &e))?;
+        let search_backend = extract_search_backend(raw, filter)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        let search_result = match search_backend {
+            Some(engine) => {
+                state
+                    .search
+                    .search_on(engine, &search_query, git_reader.clone())
+                    .await
+            }
+            None => {
+                state
+                    .search
+                    .search_with_git_reader(&search_query, git_reader.clone())
+                    .await
+            }
+        }
+        .map_err(|e| search_read_error("search error", &e))?;
 
         // Fetch full events by exact hit keys. Hit ids are already raw 32-byte
         // arrays from the FTS layer — no hex decode.

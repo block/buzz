@@ -126,21 +126,6 @@ fn equal_weight_mean<'a>(
     Some(sum / shapes as f64)
 }
 
-/// `wins` out of `of` as a share, with its 95% Wilson interval. `None`
-/// without any.
-pub(super) fn wilson(wins: u32, of: u32) -> Option<(f64, [f64; 2])> {
-    const Z: f64 = 1.959_964;
-    if of == 0 {
-        return None;
-    }
-    let n = f64::from(of);
-    let share = f64::from(wins) / n;
-    let scale = 1.0 + Z * Z / n;
-    let center = (share + Z * Z / (2.0 * n)) / scale;
-    let half = Z * (share * (1.0 - share) / n + Z * Z / (4.0 * n * n)).sqrt() / scale;
-    Some((share, [center - half, center + half]))
-}
-
 /// The nearest-rank `quantile` of `sorted`.
 fn percentile(sorted: &[f64], quantile: f64) -> Option<f64> {
     let last = sorted.len().checked_sub(1)?;
@@ -201,16 +186,6 @@ mod tests {
         }
         values.add(id(2), Shape::Rare2, 0.0);
         assert_eq!(values.mean(&[Shape::Rare2]), Some(0.5));
-    }
-
-    #[test]
-    fn a_win_rate_has_its_wilson_interval() {
-        let low = |wins, of| wilson(wins, of).unwrap().1[0];
-        assert!((low(21, 30) - 0.521).abs() < 1e-3);
-        assert!((low(20, 30) - 0.488).abs() < 1e-3);
-        let (share, [low, high]) = wilson(1, 1).unwrap();
-        assert!(share == 1.0 && low > 0.2 && (high - 1.0).abs() < 1e-9);
-        assert!(wilson(0, 0).is_none());
     }
 
     #[test]

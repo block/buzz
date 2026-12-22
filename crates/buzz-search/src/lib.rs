@@ -188,6 +188,28 @@ impl SearchService {
         self.search_inner(query, reader).await
     }
 
+    /// Search on the named `engine`, whatever the relay's setting says: for
+    /// comparing the two engines. Fails with [`SearchError::Unsupported`] when
+    /// that engine can't serve the search; it never answers from the other
+    /// one. It starts no shadow search and records no search metrics, so
+    /// comparisons don't show up as serving traffic.
+    pub async fn search_on(
+        &self,
+        engine: backend::Engine,
+        query: &SearchQuery,
+        reader: Option<buzz_db::git_visibility::Reader>,
+    ) -> Result<SearchResult, SearchError> {
+        match self.named_index(engine, query).await? {
+            Some(index) => index.search(query, opensearch::SEARCH_TIMEOUT).await,
+            None => self.search_postgres(query, reader).await,
+        }
+    }
+
+    /// Whether this service has an OpenSearch index, serving or not.
+    pub fn has_opensearch(&self) -> bool {
+        self.opensearch.is_some()
+    }
+
     /// Hydrate event hits on their serving path, with a fresh Git visibility
     /// check on the dedicated primary search pool when applicable.
     pub async fn hydrate_hits(
@@ -235,12 +257,11 @@ impl SearchService {
             Some(opensearch) => opensearch.route(query)?,
         };
         let postgres = || {
-            primary(Engine::Postgres, query, async {
-                Ok(match git_reader {
-                    Some(reader) => self.store.search_git_visible(query, reader).await?,
-                    None => self.store.search(query).await?,
-                })
-            })
+            primary(
+                Engine::Postgres,
+                query,
+                self.search_postgres(query, git_reader),
+            )
         };
         match route {
             Route::Postgres => postgres().await,
@@ -268,6 +289,38 @@ impl SearchService {
         }
     }
 
+    async fn search_postgres(
+        &self,
+        query: &SearchQuery,
+        git_reader: Option<buzz_db::git_visibility::Reader>,
+    ) -> Result<SearchResult, SearchError> {
+        Ok(match git_reader {
+            Some(reader) => self.store.search_git_visible(query, reader).await?,
+            None => self.store.search(query).await?,
+        })
+    }
+
+    /// The index to run `query` on for the named `engine`, or `None` for
+    /// Postgres. Fails when that engine can't serve the search.
+    async fn named_index(
+        &self,
+        engine: backend::Engine,
+        query: &SearchQuery,
+    ) -> Result<Option<opensearch::SearchIndex>, SearchError> {
+        match (engine, &self.opensearch) {
+            (backend::Engine::Postgres, _) if !query.has.is_empty() => {
+                Err(SearchError::Unsupported("search_has requires OpenSearch"))
+            }
+            (backend::Engine::Postgres, _) => Ok(None),
+            (backend::Engine::OpenSearch, None) => {
+                Err(SearchError::Unsupported("OpenSearch is not configured"))
+            }
+            (backend::Engine::OpenSearch, Some(opensearch)) => {
+                Ok(Some(opensearch.named(query).await?))
+            }
+        }
+    }
+
     /// [`SearchService::search`] with each hit's score parts, for tests and
     /// ranking evaluation. It asks the backend that would serve the search,
     /// Postgres while the relay shadows, and records no metrics.
@@ -291,29 +344,15 @@ impl SearchService {
         }
     }
 
-    /// [`SearchService::search_scored`] on the named `engine`, whatever the
-    /// relay's setting says. Fails when that engine can't serve the search;
-    /// it never answers from the other one. Records no metrics.
+    /// [`SearchService::search_on`] with each hit's score parts.
     pub(crate) async fn search_scored_on(
         &self,
         engine: backend::Engine,
         query: &SearchQuery,
     ) -> Result<ScoredResult, SearchError> {
-        match (engine, &self.opensearch) {
-            (backend::Engine::Postgres, _) if !query.has.is_empty() => {
-                Err(SearchError::Unsupported("search_has requires OpenSearch"))
-            }
-            (backend::Engine::Postgres, _) => Ok(self.store.search(query).await?.into()),
-            (backend::Engine::OpenSearch, None) => {
-                Err(SearchError::Unsupported("OpenSearch is not configured"))
-            }
-            (backend::Engine::OpenSearch, Some(opensearch)) => {
-                opensearch
-                    .named(query)
-                    .await?
-                    .search_scored(query, opensearch::SEARCH_TIMEOUT)
-                    .await
-            }
+        match self.named_index(engine, query).await? {
+            Some(index) => index.search_scored(query, opensearch::SEARCH_TIMEOUT).await,
+            None => Ok(self.store.search(query).await?.into()),
         }
     }
 

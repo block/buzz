@@ -13,7 +13,7 @@ use super::report::{
     difference, read_report, Author, Difference, ProbeReport, FULL_SHAPES, REPORT_VERSION,
     SIDE_BY_SIDE_SHAPES,
 };
-use super::score::{wilson, ByMessage};
+use super::score::ByMessage;
 use super::{Engine, EvalError, EvalSearch, Evaluator, Page, BOTH_ENGINES, MAX_FAILURES_IN_A_ROW};
 
 /// Hits of each engine a judge sees: about what a client shows before
@@ -408,7 +408,7 @@ impl Picks {
             }
             picks.identical += u32::from(judgment.identical);
         }
-        picks.win_rate = wilson(picks.opensearch, picks.decisive())
+        picks.win_rate = buzz_core::side_by_side::wilson(picks.opensearch, picks.decisive())
             .map(|(rate, [low, high])| WinRate { rate, low, high });
         picks
     }
