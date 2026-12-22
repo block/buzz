@@ -307,6 +307,13 @@ impl ProbeReport {
         read_report(json)
     }
 
+    /// Failed searches of the shapes the switch decision reads. Half-typed
+    /// words are in no gate.
+    pub(super) fn judged_shape_failures(&self) -> usize {
+        let judged = |failed: &&FailedSearch| FULL_SHAPES.contains(&failed.probe.shape);
+        self.failed.iter().filter(judged).count()
+    }
+
     /// The probes of this run, to run again as they are.
     pub fn probes(&self) -> Vec<Probe> {
         let failed = self.failed.iter().map(|failed| &failed.probe);

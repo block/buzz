@@ -66,7 +66,8 @@ pub enum SearchEvalCommand {
         #[arg(long)]
         comparisons: Option<usize>,
         /// Query shapes to judge, in equal parts. Without it, all but
-        /// `partial` and `partial1`. Fixed when the file is made.
+        /// `partial` and `partial1`, which the verdict needs. Fixed when the
+        /// file is made.
         #[arg(long, value_delimiter = ',', value_parser = shape)]
         shapes: Vec<Shape>,
         #[command(flatten)]

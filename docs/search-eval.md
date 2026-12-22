@@ -123,6 +123,8 @@ buzz-admin search-eval side-by-side probe.json \
   --judgments judgments.json --comparisons 60 > side-by-side.json
 ```
 
+- The report can't have failed searches: the [verdict](#reach-a-verdict) needs it
+  run again, and the judging would be wasted.
 - For each query, grade every message 2 (what the searcher wanted), 1 (related)
   or 0 (not relevant), then pick the better list or a tie.
 - `--comparisons` is how many to judge, and is fixed when the file is made.
@@ -133,7 +135,9 @@ buzz-admin search-eval side-by-side probe.json \
 - It runs in a terminal only: the lists are for a person to read.
 - The judgments file holds ids, grades and picks, and no text. Every message is
   read again just before it is shown. If one was deleted or its channel
-  unlisted, the comparison is skipped and another takes its place.
+  unlisted, the comparison is skipped and another takes its place. The result
+  counts these as `hidden_hit`. If there are many, find out whether OpenSearch
+  keeps returning messages that are gone.
 - Two equal lists are recorded as a tie without asking.
 
 In the result, `gated.win_rate` is the share of picks OpenSearch won, ties left
@@ -163,10 +167,10 @@ day: if you ran one again, leave the first run out.
 | Gate | Passes when |
 | --- | --- |
 | `source` | There are reports from 7 different days, all later than the baseline. Neither they nor the baseline have failed searches |
-| `invariants` | No invariants report is older than the first probe report's day. OpenSearch passes the canary in every one, and has no failure on live messages, or `--live-failures-explained` says each is explained |
+| `invariants` | Every invariants report is later than the baseline, and from the first probe report's day or later. OpenSearch passes the canary in every one, and has no failure on live messages, or `--live-failures-explained` says each is explained |
 | `clear_win` | Over the clear-win shapes, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive`. Each shape needs 100 different messages |
 | `no_shape_worse` | For each shape, no interval goes further below zero than the tolerance. Each shape needs 100 different messages |
-| `side_by_side` | The judgments are of one of the probe reports, over every shape but the half-typed words. Every comparison is judged, at least 30 picks weren't ties, and the win rate's interval is above one half |
+| `side_by_side` | The judgments are of one of the probe reports, and every shape but the half-typed words was judged. Every comparison is judged, at least 30 picks weren't ties, and the win rate's interval is above one half |
 
 `partial` and `partial1` count in no gate. The verdict is `fail` if a gate
 fails, and `inconclusive` if one is inconclusive and none fails. `reasons` says

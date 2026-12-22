@@ -233,7 +233,9 @@ impl GateReport {
             let results: Vec<_> = report.results.iter().collect();
             scores(&results, input.clear_win_shapes, &[Engine::Postgres]).remove(&Engine::Postgres)
         });
-        let picks = input.judgments.map(|judged| judged.picks(&FULL_SHAPES));
+        // A judge who knows who leads may lean one way in the rest.
+        let judged = input.judgments.filter(|judged| judged.complete());
+        let picks = judged.map(|judged| judged.picks(&FULL_SHAPES));
         let gates = vec![
             source(input).of(Gate::Source),
             invariants(input).of(Gate::Invariants),
@@ -336,14 +338,19 @@ fn day(report: &ProbeReport) -> i64 {
     report.started_at.div_euclid(86_400)
 }
 
-fn source(input: &GateInput<'_>) -> Verdict {
-    let mut verdict = Verdict::new();
+/// The days with a report that scored a judged shape. An empty report is no
+/// evidence.
+fn scored_days(input: &GateInput<'_>) -> BTreeSet<i64> {
     let scored = |report: &&ProbeReport| {
         let mut results = report.results.iter();
         results.any(|result| FULL_SHAPES.contains(&result.probe.shape))
     };
-    // `check` allows one report a day.
-    let days = input.probes.iter().filter(scored).count();
+    input.probes.iter().filter(scored).map(day).collect()
+}
+
+fn source(input: &GateInput<'_>) -> Verdict {
+    let mut verdict = Verdict::new();
+    let days = scored_days(input).len();
     if days < MIN_REPORT_DAYS {
         verdict.unknown(format!(
             "days with a probe report: {days} of the {MIN_REPORT_DAYS} needed"
@@ -355,9 +362,8 @@ fn source(input: &GateInput<'_>) -> Verdict {
         .baseline
         .into_iter()
         .chain(input.probes)
-        .flat_map(|report| &report.failed)
-        .filter(|failed| FULL_SHAPES.contains(&failed.probe.shape))
-        .count();
+        .map(ProbeReport::judged_shape_failures)
+        .sum();
     if failed > 0 {
         verdict.unknown(format!("{failed} searches failed: run those reports again"));
     }
@@ -378,11 +384,14 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
     if input.invariants.is_empty() {
         verdict.unknown("no invariants report");
     }
-    let trial_start = input.probes.iter().map(day).min();
+    let first_day = scored_days(input).first().copied();
+    let baseline = input.baseline.map(|report| report.started_at);
     let mut live = 0;
     for report in input.invariants {
         let at = report.started_at;
-        if trial_start.is_some_and(|start| at.div_euclid(86_400) < start) {
+        if first_day.is_some_and(|first| at.div_euclid(86_400) < first)
+            || baseline.is_some_and(|baseline| at <= baseline)
+        {
             verdict.unknown(format!("the run at {at} is older than the trial"));
         }
         match report.canary.get(&Engine::OpenSearch) {
@@ -509,7 +518,7 @@ fn not_worse(verdict: &mut Verdict, name: &str, difference: Difference, toleranc
 
 fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
     let mut verdict = Verdict::new();
-    let (Some(judgments), Some(picks)) = (input.judgments, picks) else {
+    let Some(judgments) = input.judgments else {
         verdict.unknown("no judgments");
         return verdict;
     };
@@ -523,22 +532,25 @@ fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
         verdict.unknown("a judged search is not in its probe report");
         return verdict;
     }
-    let missing: Vec<_> = FULL_SHAPES
-        .iter()
-        .filter(|shape| !judgments.shapes.contains(shape))
-        .map(|shape| shape.label())
-        .collect();
-    if !missing.is_empty() {
-        verdict.unknown(format!("nobody judged {}", missing.join(", ")));
-        return verdict;
-    }
-    if !judgments.complete() {
+    let Some(picks) = picks else {
         // Stopping at a good moment would make a win likelier than it is.
         verdict.unknown(format!(
             "{} of {} comparisons are judged",
             judgments.judged.len(),
             judgments.comparisons
         ));
+        return verdict;
+    };
+    // Those judged, not those asked for: a shape's searches can all be missing
+    // from the report or skipped.
+    let judged: BTreeSet<_> = judgments.judged.iter().map(|j| j.probe.shape).collect();
+    let missing: Vec<_> = FULL_SHAPES
+        .iter()
+        .filter(|shape| !judged.contains(shape))
+        .map(|shape| shape.label())
+        .collect();
+    if !missing.is_empty() {
+        verdict.unknown(format!("nobody judged {}", missing.join(", ")));
         return verdict;
     }
     if picks.decisive() < MIN_DECISIVE_PICKS {
@@ -772,6 +784,7 @@ mod tests {
         let mut stopped_early = picks(31, 0, 9);
         stopped_early.judged.pop();
         assert_eq!(verdict(stopped_early), Outcome::Inconclusive);
+        assert_eq!(trial.report().picks, None, "the judge isn't done");
     }
 
     #[test]
@@ -848,9 +861,23 @@ mod tests {
         let mut trial = Trial::new(clear_win);
         trial.invariants[0].started_at -= DAY;
         assert_eq!(trial.verdict(Gate::Invariants), Outcome::Inconclusive);
+        // An empty report doesn't start the trial earlier.
+        let mut empty = probe_report(-1, clear_win);
+        empty.results.clear();
+        trial.baseline.started_at -= 5 * DAY;
+        trial.probes.push(empty);
+        assert_eq!(trial.verdict(Gate::Invariants), Outcome::Inconclusive);
+
+        // On the first day, but before the baseline.
+        let mut trial = Trial::new(clear_win);
+        trial.baseline.started_at = trial.probes[0].started_at - 60;
+        assert_eq!(trial.verdict(Gate::Invariants), Outcome::Pass);
+        trial.invariants[0].started_at = trial.baseline.started_at - 60;
+        assert_eq!(trial.verdict(Gate::Invariants), Outcome::Inconclusive);
 
         let side_by_side = |spoil: fn(&mut Judgments)| {
             let mut trial = Trial::new(clear_win);
+            trial.judgments = picks(42, 18, 0);
             spoil(&mut trial.judgments);
             trial.verdict(Gate::SideBySide)
         };
@@ -860,9 +887,26 @@ mod tests {
         assert_eq!(pilot, Outcome::Inconclusive);
         let other = side_by_side(|judgments| judgments.judged[0].probe.event_id.0 = [255; 32]);
         assert_eq!(other, Outcome::Inconclusive);
-        // Only shapes that Postgres can't match.
-        let easy = side_by_side(|judgments| judgments.shapes = vec![Shape::Accent, Shape::Stem]);
-        assert_eq!(easy, Outcome::Inconclusive);
+        // Asked for, but every link was skipped.
+        let no_links = side_by_side(|judgments| {
+            judgments.judged.retain(|j| j.probe.shape != Shape::Url);
+            judgments.comparisons = judgments.judged.len();
+        });
+        assert_eq!(no_links, Outcome::Inconclusive);
+    }
+
+    #[test]
+    fn a_half_typed_search_that_failed_that_day_can_be_judged() {
+        let mut trial = Trial::new(clear_win);
+        let mut late = trial.judgments.judged[0].clone();
+        late.probe = result(200, Shape::Partial1, None, None).probe;
+        trial.probes[0].failed.push(FailedSearch {
+            probe: late.probe.clone(),
+            engine: Engine::Postgres,
+            kind: "timeout".into(),
+        });
+        trial.judgments.judged.push(late);
+        assert_eq!(trial.report().verdict, Outcome::Pass);
     }
 
     #[test]

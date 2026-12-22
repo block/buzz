@@ -99,13 +99,20 @@ pub struct Judgments {
 }
 
 impl Judgments {
-    /// Start a session of `comparisons` over the probes of `report`.
+    /// Start a session of `comparisons` over the probes of `report`. Fails if
+    /// `report` has to be run again, which would waste the judging.
     pub fn new(
         report: &ProbeReport,
         shapes: &[Shape],
         comparisons: usize,
         seed: u64,
     ) -> Result<Self, EvalError> {
+        let failed = report.judged_shape_failures();
+        if failed > 0 {
+            return Err(EvalError::Invalid(format!(
+                "{failed} searches of the report failed: run it again, and judge the new one"
+            )));
+        }
         let shapes: BTreeSet<Shape> = shapes.iter().copied().collect();
         let session = Self {
             version: REPORT_VERSION,
@@ -149,7 +156,8 @@ impl Judgments {
 
     /// Whether `report` holds every judged probe.
     pub(super) fn probes_are_in(&self, report: &ProbeReport) -> bool {
-        let probes: HashSet<_> = report.results.iter().map(|r| key(&r.probe)).collect();
+        let probes = report.probes();
+        let probes: HashSet<_> = probes.iter().map(key).collect();
         let mut judged = self.judged.iter();
         judged.all(|judgment| probes.contains(&key(&judgment.probe)))
     }
@@ -549,6 +557,7 @@ fn graded_list(judgment: &Judgment, engine: Engine) -> Graded {
 mod tests {
     use super::super::probes::Selector;
     use super::super::report::tests::{report, result};
+    use super::super::report::FailedSearch;
     use super::*;
 
     fn probe(n: u8, shape: Shape) -> Probe {
@@ -614,6 +623,20 @@ mod tests {
         let (report, _) = session(&[Shape::Url], 10);
         assert!(Judgments::new(&report, &[Shape::Url], 11, 1).is_err());
         assert!(Judgments::new(&report, &[Shape::Url], 0, 1).is_err());
+    }
+
+    #[test]
+    fn a_report_that_has_to_run_again_is_not_judged() {
+        let (mut report, _) = session(&[Shape::Url], 10);
+        let failed = |shape| FailedSearch {
+            probe: probe(200, shape),
+            engine: Engine::Postgres,
+            kind: "timeout".into(),
+        };
+        report.failed.push(failed(Shape::Partial1));
+        assert!(Judgments::new(&report, &[Shape::Url], 10, 1).is_ok());
+        report.failed.push(failed(Shape::Rare2));
+        assert!(Judgments::new(&report, &[Shape::Url], 10, 1).is_err());
     }
 
     #[test]
