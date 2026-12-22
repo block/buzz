@@ -229,8 +229,8 @@ rollout; a malformed or out-of-range value refuses startup.
   stays until its deadline. Stored-Required communities already behave this
   way.
 - Denies are stored in PostgreSQL (`nip_fi_disconnects`) and restored on
-  restart, while healthy pods learn of new ones through best-effort Redis
-  pub/sub and can miss one until their next restore. See
+  restart. Healthy pods learn of new ones through best-effort Redis pub/sub,
+  and reread PostgreSQL about once a minute to pick up any they missed. See
   [Revocation during a deploy](#revocation-during-a-deploy).
 
 Raise the percentage in steps, holding each one for normal traffic.
@@ -345,10 +345,24 @@ What this covers, and what it does not:
   `POST /api/nip-fi/disconnect` still commits to PostgreSQL, closes local
   sessions, and returns `200`; remote pods restore and close their matching
   sessions once pub/sub reconnects.
-- **Not covered:** a pod that stays healthy still learns of a disconnect only
-  through live pub/sub, which is best effort. If a publication never reaches
-  it, that pod neither closes the target's open sessions nor refuses the
-  target at its own admission check until its next restore.
+- **A publication that never arrives:** pub/sub is best effort, and a pod
+  whose subscription stays connected cannot tell that it missed a disconnect.
+  Each restored pod therefore rereads the active entries from PostgreSQL on a
+  timer, 48 to 60 seconds after the previous read, and applies any it does
+  not hold: it closes the target's open sessions and refuses the target at
+  admission from then on. Until that reread, for up to about a minute, the
+  pod still admits the target. `buzz_nip_fi_deny_reread_applied_total` counts
+  the entries a reread applied; a rising value means publications are being
+  lost, so check Redis and
+  `buzz_nip_fi_disconnect_propagation_failures_total`. Each reread is one
+  query per configured issuer on every pod.
+- **A reread that fails:** `buzz_nip_fi_deny_reread_failures_total{reason}`
+  increases. With `reason="store"` PostgreSQL could not be read: the pod keeps
+  the entries it has, keeps admitting, and tries again at the next reread, so
+  a missed disconnect stays missed for as long as the reads fail. With
+  `reason="unreadable"` or `reason="capacity"` the reread found an entry the
+  pod could not decode or hold: the pod closes admission and restores, as
+  described in the next items.
 - **Redis or PostgreSQL down at startup:** if Redis is completely unreachable
   at boot, the relay exits before it binds, and the process supervisor restarts
   it. If the restore query from PostgreSQL fails, the pod runs and refuses
