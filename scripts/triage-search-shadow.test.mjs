@@ -249,15 +249,39 @@ test("an answer to another question is refused", () => {
     answered([message({ outbox: { parked: undefined } })]),
     answered([null]),
     null,
+    answered([message()], { index_state: undefined }),
+    answered([message()], { index_state: "new_state" }),
+    ...[
+      { received_at: null },
+      { received_at: undefined },
+      { received_at: "soon" },
+      { deleted_at: undefined },
+      { status: "deleted" },
+      { last_edit_activity: undefined },
+      { last_edit_activity: "soon" },
+      { latest_edit: editedAt(-5).latest_edit },
+    ].map((postgres) => answered([message({ postgres })])),
+    ...[undefined, null, "author", [null], ["someone@example.org"]].map((stale_fields) =>
+      answered([message({ index: { status: "present", stale_fields } })]),
+    ),
   ];
-  const noActivity = answered([message()]);
-  delete noActivity.messages[0].postgres.last_edit_activity;
   const judge = (lookup) => triage([line({ pg_unindexed_ids: id(1) })], () => lookup);
   assert.equal(judge(good).messages[0].cause, "confirmed_lag");
-  for (const lookup of [...bad, noActivity]) {
+  for (const lookup of bad) {
     const report = judge(lookup);
     assert.equal(report.messages[0].cause, "unresolved", JSON.stringify(lookup));
     assert.equal(report.failures.length, 1, JSON.stringify(lookup));
+    assert.doesNotMatch(JSON.stringify(report), /someone/);
+  }
+  // A row that is not live has nothing for its document to differ from.
+  const gone = { status: "deleted", deleted_at: at(100) };
+  const leftover = { status: "present", stale_fields: null };
+  for (const whole of [
+    message({ postgres: gone, index: leftover }),
+    message({ postgres: { status: "absent", received_at: null }, index: leftover }),
+    message({ index: { status: "error", error: "timeout" } }),
+  ]) {
+    assert.deepEqual(judge(answered([whole])).failures, [], JSON.stringify(whole));
   }
 });
 
@@ -378,7 +402,9 @@ test("a line without an index, or with odd values, reaches no command", () => {
 test("a freshness target that is no number of seconds is refused", () => {
   const script = fileURLToPath(new URL("./triage-search-shadow.mjs", import.meta.url));
   const run = (secs) =>
-    spawnSync(process.execPath, [script, "--freshness-secs", secs], { input: "" }).status;
+    spawnSync(process.execPath, [script, "--freshness-secs", secs], {
+      input: JSON.stringify(line()),
+    }).status;
   assert.equal(run("60"), 0);
   for (const secs of ["Infinity", "0", "-1", "soon"]) assert.equal(run(secs), 2, secs);
 });
@@ -436,11 +462,14 @@ test("the command runs the lookup and reports its failure", () => {
         assert.doesNotMatch(output, /someone|secretword/);
       }
     }
-    // Lines wrapped by a log exporter must not read as "nothing missed".
-    const wrapped = run("in-pod", JSON.stringify({ log: line({ pg_unindexed_ids: id(1) }) }));
-    assert.equal(wrapped.status, 1);
-    assert.match(wrapped.stderr, /none of the lines is a shadow line/);
-    assert.equal(run("in-pod", "").status, 0);
+    // Lines wrapped by a log exporter, or a fetch that returned nothing, must
+    // not read as "nothing missed".
+    const wrapped = JSON.stringify({ log: line({ pg_unindexed_ids: id(1) }) });
+    for (const input of [wrapped, "", "\n"]) {
+      const none = run("in-pod", input);
+      assert.equal(none.status, 1);
+      assert.match(none.stderr, /no shadow lines were given/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

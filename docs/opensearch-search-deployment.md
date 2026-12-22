@@ -783,16 +783,16 @@ the shadow line put the id in, and has an entry for each id:
 | `text_difference` | Everything but the text is ruled out, so the backends match its words differently. Inferred: the query is not logged. |
 | `deleted` | Deleted since the search. |
 | `past_page` | Matched, and may rank below OpenSearch's page. Not looked up. |
-| `not_sampled` | Over the 20 unmatched ids looked up per kind of search where they gate nothing. |
+| `not_sampled` | Over the 20 unmatched messages looked up per kind of search where they gate nothing. |
 | `unresolved` | None of the above could be shown. The reason says why. Never count it as explained. |
 
 An imported message counts as old from the start, because its receive time is
 its original date. One searched before its import is indexed is therefore
 `missing`, not lag.
 
-The script exits 1, with its ids `unresolved`, when a lookup fails or answers
-for another community or index, and also when no line it was given is a shadow
-line. It names a failure only by kind, because what the command printed may
+The script exits 1, with its ids `unresolved`, when a lookup fails, answers for
+another community or index, or answers in part. It also exits 1 when it was
+given no shadow line. It names a failure only by kind, because what the command printed may
 name an operator: run the lookup yourself to see the rest.
 
 ## Changing the mapping

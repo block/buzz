@@ -10,8 +10,8 @@
 //
 // Everything after `--` is the command to run in place of `buzz-admin`, for
 // example one that runs it inside a pod. Exits 0 when every lookup answered,
-// 1 when one failed (its ids are "unresolved" in the report) or when none of
-// the lines given is a shadow line, 2 on bad usage. A failure is named by kind
+// 1 when one failed (its ids are "unresolved" in the report) or when no shadow
+// line was given, 2 on bad usage. A failure is named by kind
 // only: what the command printed can name an operator, so run it yourself to
 // see that.
 //
@@ -54,7 +54,10 @@ const FILTER_FIELDS = {
 };
 const ROW_STATUSES = new Set(["live", "deleted", "absent"]);
 const INDEX_STATUSES = new Set(["present", "missing", "error"]);
+const INDEX_STATES = new Set(["building", "active", "retiring", "retired", "unrecorded"]);
+const FIELD_NAME = /^[a-z_]{1,40}$/;
 
+const isTime = (value) => typeof value === "string" && !Number.isNaN(Date.parse(value));
 const seconds = (from, to) => (Date.parse(to) - Date.parse(from)) / 1000;
 
 /** The shadow lines of `text`, and how many other lines it holds. */
@@ -144,7 +147,7 @@ const wellFormed = (entry) =>
   COMMUNITY.test(entry.community) &&
   INDEX_NAME.test(entry.index ?? "") &&
   EVENT_ID.test(entry.event_id) &&
-  !Number.isNaN(Date.parse(entry.searched_at));
+  isTime(entry.searched_at);
 
 /** The lookups `missed` needs: each message once per community and index. */
 export function batches(missed) {
@@ -291,8 +294,31 @@ export function cause(entry, found, lookup, freshness = FRESHNESS_SECS) {
 /** A failed lookup, in words that hold nothing the command printed. */
 class LookupFailure extends Error {}
 
-/** Refuse an answer that is not to `batch`: a command that drops `--index`
- * reads the active index, which proves nothing about the one searched. */
+/** Whether `row` has every time a cause is judged by. */
+function wholeRow(row) {
+  if (row?.status === "absent") return true;
+  const edited = row?.last_edit_activity;
+  return (
+    ROW_STATUSES.has(row?.status) &&
+    isTime(row.received_at) &&
+    (isTime(row.deleted_at) || (row.status === "live" && row.deleted_at === null)) &&
+    // Without it an edit since the search would go unseen.
+    (isTime(edited) || (edited === null && row.latest_edit === null))
+  );
+}
+
+/** Whether `index` says how the document of a `status` row stands. */
+function wholeDocument(index, status) {
+  if (index?.status !== "present") return INDEX_STATUSES.has(index?.status);
+  const stale = index.stale_fields;
+  return Array.isArray(stale)
+    ? stale.every((field) => typeof field === "string" && FIELD_NAME.test(field))
+    : stale === null && status !== "live";
+}
+
+/** Refuse an answer that is not to `batch`, or lacks something a cause is
+ * judged by: a command that drops `--index` reads the active index, which
+ * proves nothing about the one searched. */
 function checkAnswer(batch, lookup) {
   if (lookup?.community !== batch.community || lookup.index !== batch.index) {
     throw new LookupFailure("the lookup answered for another community or index");
@@ -304,14 +330,12 @@ function checkAnswer(batch, lookup) {
     batch.ids.every((id) => answered.has(id)) &&
     messages.every(
       ({ postgres, outbox, index }) =>
-        ROW_STATUSES.has(postgres?.status) &&
-        INDEX_STATUSES.has(index?.status) &&
+        wholeRow(postgres) &&
+        wholeDocument(index, postgres.status) &&
         typeof outbox?.pending === "boolean" &&
-        typeof outbox.parked === "boolean" &&
-        // Without it an edit since the search would go unseen.
-        "last_edit_activity" in postgres,
+        typeof outbox.parked === "boolean",
     );
-  if (!whole || Number.isNaN(Date.parse(lookup.checked_at))) {
+  if (!whole || !INDEX_STATES.has(lookup.index_state) || !isTime(lookup.checked_at)) {
     throw new LookupFailure("the lookup's answer is incomplete");
   }
 }
@@ -404,8 +428,8 @@ async function main() {
   );
   console.log(JSON.stringify({ lines: lines.length, ignored_lines: ignored, ...report }, null, 2));
   for (const { index, error } of report.failures) console.error(`${index}: ${error}`);
-  if (!lines.length && ignored) {
-    console.error("none of the lines is a shadow line, so this says nothing about misses");
+  if (!lines.length) {
+    console.error("no shadow lines were given, so this says nothing about misses");
     return 1;
   }
   return report.failures.length ? 1 : 0;

@@ -71,10 +71,18 @@ impl SearchOutboxStore {
             )),
         )
         .await?;
+        // Compiling a plan over every partition takes longer than running it.
+        sqlx::raw_sql("SET LOCAL statement_timeout = '10s'; SET LOCAL jit = off")
+            .execute(&mut *tx)
+            .await?;
         let ids: Vec<&[u8]> = events.iter().map(|id| id.as_slice()).collect();
 
-        // `idx_events_media_edit_target` holds live edits only, so deleted
-        // ones are found by their `e` tag, through `idx_events_tags_gin`.
+        // Live edits come from `idx_events_media_edit_target`, whatever case
+        // their target is in. It leaves out deleted ones, so those are found
+        // by their `e` tag, through `idx_events_tags_gin`, which needs the
+        // exact spelling: all lowercase or all uppercase, since no client is
+        // known to mix them. A plain `max(deleted_at)` would make
+        // Postgres walk the community's deletions instead, newest first.
         // scope-lint: manual: events WHERE e.community_id = $1, edits join on it; only SQL constants are formatted
         let sql = format!(
             "SELECT e.id, e.created_at, e.received_at, e.deleted_at, \
@@ -82,15 +90,23 @@ impl SearchOutboxStore {
              FROM events e \
              LEFT JOIN LATERAL ({latest_edit}) edit ON true \
              LEFT JOIN LATERAL ( \
-                 SELECT max(GREATEST(ed.received_at, ed.deleted_at)) AS last_at \
-                 FROM events ed \
-                 WHERE ed.community_id = e.community_id AND ed.channel_id = e.channel_id \
-                   AND ed.kind = {KIND_MESSAGE_EDIT} AND {target} = e.id \
-                   AND ed.tags @> jsonb_build_array(jsonb_build_array('e', encode(e.id, 'hex'))) \
+                 SELECT GREATEST( \
+                     (SELECT max(ed.received_at) FROM events ed \
+                      WHERE {edit_of} AND ed.deleted_at IS NULL), \
+                     (SELECT max(GREATEST(ed.received_at, ed.deleted_at)) FROM events ed \
+                      WHERE {edit_of} \
+                        AND (ed.tags @> jsonb_build_array(jsonb_build_array('e', hex)) \
+                          OR ed.tags @> jsonb_build_array(jsonb_build_array('e', upper(hex))))) \
+                 ) AS last_at \
+                 FROM encode(e.id, 'hex') AS hex \
              ) activity ON true \
              WHERE e.community_id = $1 AND e.id = ANY($2)",
             latest_edit = latest_edit_sql("created_at, received_at"),
-            target = super::media::edit_target("ed"),
+            edit_of = format_args!(
+                "ed.community_id = e.community_id AND ed.channel_id = e.channel_id \
+                 AND ed.kind = {KIND_MESSAGE_EDIT} AND {} = e.id",
+                super::media::edit_target("ed"),
+            ),
         );
         type EventRow = (
             Vec<u8>,
