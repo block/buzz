@@ -1088,6 +1088,15 @@ mod postgres_tests {
             .sql
             .as_str()
             .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
+        // 20261222170021 records the counter below which a marker resets.
+        let account_reset_column = "reset_seq bigint not null default 0, ";
+        assert!(MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261222170021)
+            .expect("activity reset migration")
+            .sql
+            .as_str()
+            .contains("ADD COLUMN IF NOT EXISTS reset_seq BIGINT NOT NULL DEFAULT 0"));
         // 20261209170110 records the message "mark unread from here" named.
         let read_anchor = MIGRATOR
             .iter()
@@ -1121,6 +1130,7 @@ mod postgres_tests {
                         .replacen(started_at_column, "", 1)
                         .replacen(account_seq_column, "", 1)
                         .replacen(account_carry_column, "", 1)
+                        .replacen(account_reset_column, "", 1)
                 } else if table == "personal_read_frontiers" {
                     assert!(schema_definition.contains(frontier_columns));
                     schema_definition

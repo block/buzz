@@ -760,7 +760,9 @@ impl Db {
         let since = match &query.select {
             Select::Since(since) => {
                 let at = micros(since.micros)?;
-                if at < horizon || since.seq > snapshot.seq {
+                // A marker from before a forced reset rebuilds the list once:
+                // the fresh marker carries the newer counter.
+                if at < horizon || since.seq > snapshot.seq || since.seq < snapshot.reset_seq {
                     return Ok(reset());
                 }
                 Some(Since {
@@ -1141,7 +1143,8 @@ async fn snapshot(
     actor: &[u8; 32],
 ) -> Result<Snapshot> {
     let row = sqlx::query(
-        "SELECT now() AS now, a.started_at, COALESCE(a.seq, 0) AS seq
+        "SELECT now() AS now, a.started_at, COALESCE(a.seq, 0) AS seq,
+            COALESCE(a.reset_seq, 0) AS reset_seq
          FROM (SELECT 1) one LEFT JOIN personal_read_accounts a
             ON a.community_id=$1 AND a.actor=$2",
     )
@@ -1152,6 +1155,7 @@ async fn snapshot(
     Ok(Snapshot {
         started_at: row.try_get("started_at")?,
         seq: row.try_get("seq")?,
+        reset_seq: row.try_get("reset_seq")?,
         now: row.try_get("now")?,
     })
 }

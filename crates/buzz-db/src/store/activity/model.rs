@@ -343,6 +343,8 @@ pub(super) struct Snapshot {
     pub(super) started_at: Option<DateTime<Utc>>,
     /// The account's change counter.
     pub(super) seq: i64,
+    /// The counter of the account's newest forced reset ([`super::force_reset`]).
+    pub(super) reset_seq: i64,
     /// Database time of the read.
     pub(super) now: DateTime<Utc>,
 }
