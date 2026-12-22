@@ -1955,12 +1955,12 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn the_lease_task_stops_while_a_worker_still_holds_the_lease() {
-        let url = std::env::var("BUZZ_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .expect("BUZZ_TEST_DATABASE_URL");
+        let url = std::env::var("BUZZ_TEST_DATABASE_URL").expect("BUZZ_TEST_DATABASE_URL");
         let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        // A key of its own, so that ending its session ends no other.
+        let key: i64 = rand::random();
         let leader = Db::from_pool(pool.clone())
-            .try_lock_session_leader(INDEXER_LOCK_KEY)
+            .try_lock_session_leader(key)
             .await
             .expect("lock")
             .expect("the lease is free");
@@ -1979,14 +1979,20 @@ mod postgres_tests {
         let busy_worker = lease.clone();
         assert!(lease.is_live().await);
 
-        sqlx::query(
-            "SELECT pg_terminate_backend(pid) FROM pg_locks \
-             WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid() \
-               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        // pg_locks shows a bigint key as its high and low halves.
+        let ended: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM ( \
+                 SELECT pg_terminate_backend(pid) FROM pg_locks \
+                 WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND ((classid::bigint << 32) | objid::bigint) = $1 \
+             ) ended",
         )
-        .execute(&pool)
+        .bind(key)
+        .fetch_one(&pool)
         .await
         .expect("end the lease session");
+        assert_eq!(ended, 1);
         assert!(!lease.is_live().await);
         tokio::time::timeout(Duration::from_secs(5), stopped)
             .await
