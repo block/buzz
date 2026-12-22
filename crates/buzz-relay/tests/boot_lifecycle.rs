@@ -125,7 +125,24 @@ impl Drop for RelayProcess {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
-            let _ = child.wait();
+            let status = child.wait();
+            if thread::panicking() {
+                // An incomplete HTTP response can hide a child crash. Keep
+                // stderr private and never wait for an open pipe on unwind.
+                let overflow = self
+                    .stderr
+                    .take()
+                    .filter(|capture| capture.is_finished())
+                    .and_then(|capture| capture.join().ok())
+                    .map(|capture| {
+                        String::from_utf8_lossy(&capture.retained).contains("stack overflow")
+                    });
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "relay child {} at cleanup: {status:?}, stack overflow marker: {overflow:?}",
+                    child.id()
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&self.scratch_dir);
     }
