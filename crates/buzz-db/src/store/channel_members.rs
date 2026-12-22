@@ -1389,7 +1389,7 @@ async fn remove_member_on(
         .await?
         .ok_or(DbError::MemberNotFound(channel_id))?;
     let removed_owner = agents.iter().any(|(_, role)| role == "owner");
-    if removed_owner && !actor_is_owner {
+    if removed_owner && !is_self_remove && !actor_is_owner {
         return Err(DbError::AccessDenied(
             "only owners may remove another owner".to_string(),
         ));

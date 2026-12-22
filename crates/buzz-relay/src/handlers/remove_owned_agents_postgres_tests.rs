@@ -164,6 +164,45 @@ async fn removing_a_person_from_an_open_channel_keeps_their_agent() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn member_can_leave_with_an_owner_agent_when_another_owner_remains() {
+    let state = state().await;
+    let tenant = community(&state, "leave-owner-agent").await;
+    let [owner, person, agent] = std::array::from_fn(|_| Keys::generate());
+    record_owner(&state, &tenant, &agent, &person).await;
+    for kind in [9001, 9022] {
+        let channel = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+        add(&state, &tenant, channel, &person, &owner).await;
+        state
+            .db
+            .put_member(
+                Scope::Channel(tenant.community(), channel),
+                &agent.public_key().to_bytes(),
+                Some(MemberRole::Owner),
+                Some(&owner.public_key().to_bytes()),
+            )
+            .await
+            .expect("add agent as second owner");
+
+        if kind == 9001 {
+            remove(&state, &tenant, channel, &person, &person).await;
+        } else {
+            let leave = EventBuilder::new(Kind::Custom(9022), "")
+                .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
+                .sign_with_keys(&person)
+                .unwrap();
+            let result = ingest_event(&state, &tenant, leave, http_auth(&person))
+                .await
+                .expect("leave");
+            assert!(result.accepted, "{}", result.message);
+        }
+        assert!(!active(&state, &tenant, channel, &person).await);
+        assert!(!active(&state, &tenant, channel, &agent).await);
+        assert!(active(&state, &tenant, channel, &owner).await);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn leaving_is_refused_atomically_if_person_and_agent_are_the_only_owners() {
     let state = state().await;
     let tenant = community(&state, "remove-agent-last-owner").await;
