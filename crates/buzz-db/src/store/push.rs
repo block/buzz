@@ -743,8 +743,12 @@ pub async fn enqueue_wakes_settling(
     pairs.dedup();
     let lock_authors: Vec<&[u8]> = pairs.iter().map(|(a, _)| *a).collect();
     let lock_installs: Vec<&str> = pairs.iter().map(|(_, i)| *i).collect();
-    let lease_rows = sqlx::query(
-        r#"
+    // No pair, no lock to take: every request is for a job this claim lost.
+    let lease_rows = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query(
+            r#"
         SELECT author, installation_id, generation, endpoint_hash
         FROM push_leases
         WHERE community_id = $1
@@ -756,12 +760,13 @@ pub async fn enqueue_wakes_settling(
         ORDER BY author, installation_id
         FOR UPDATE
         "#,
-    )
-    .bind(community.as_uuid())
-    .bind(&lock_authors)
-    .bind(&lock_installs)
-    .fetch_all(tx.conn())
-    .await?;
+        )
+        .bind(community.as_uuid())
+        .bind(&lock_authors)
+        .bind(&lock_installs)
+        .fetch_all(tx.conn())
+        .await?
+    };
     let mut leases: std::collections::HashMap<(Vec<u8>, String), (i64, Vec<u8>)> =
         std::collections::HashMap::with_capacity(lease_rows.len());
     for row in lease_rows {

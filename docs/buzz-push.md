@@ -223,6 +223,10 @@ expired lease, another worker reclaims it, and the same checks run again.
 - A lease replaced in the seconds between the two stages is matched by the
   group stage on its current subscriptions, if it opted in and waits, instead
   of by the ordinary stage.
+  A lease that opted in and was replaced by one that did not, in that same
+  window, is matched by neither stage: the ordinary stage skipped it because
+  it waited, and the group stage no longer sees a lease that waits. It can
+  miss even a direct `p` mention of that message.
 - While a read keeps failing, an opted-in lease that a message `p`-tags
   directly is woken on the literal match even when the tagged group would have
   suppressed it for exceeding `p_tags_max`.
