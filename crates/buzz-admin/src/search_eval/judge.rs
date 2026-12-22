@@ -7,12 +7,8 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use buzz_core::side_by_side::{age, printable, snippet};
 use buzz_search::eval::{Author, Engine, EventId, Judgments, Pick, ShownHit, SideBySide};
-
-/// Characters of a message shown, and how many of them come before the first
-/// word of the query.
-const SNIPPET: usize = 240;
-const BEFORE_MATCH: usize = 60;
 
 /// A judge's answer to one comparison.
 pub struct Answer {
@@ -35,7 +31,7 @@ pub fn ask(
     };
     // A message in both lists has one number, and is graded once.
     let mut numbered: Vec<EventId> = Vec::new();
-    writeln!(out, "\nSearch: {}", clean(&shown.query))?;
+    writeln!(out, "\nSearch: {}", printable(&shown.query))?;
     for (name, engine) in [("A", first), ("B", second)] {
         writeln!(out, "\nList {name}")?;
         let hits = shown.lists.get(&engine).map_or(&[][..], Vec::as_slice);
@@ -123,58 +119,8 @@ fn line(hit: &ShownHit, query: &str, now: i64) -> String {
         Author::Person => "person",
         Author::Agent => "agent",
     };
-    let hours = (now - hit.created_at).max(0) / 3_600;
-    let age = match hours {
-        0..48 => format!("{hours} h"),
-        _ => format!("{} days", hours / 24),
-    };
+    let age = age(hit.created_at, now);
     format!("[{author}, {age} old] {}", snippet(&hit.text, query))
-}
-
-/// The part of `text` around the first word of `query` in it, on one line.
-fn snippet(text: &str, query: &str) -> String {
-    let text: Vec<char> = clean(text).chars().collect();
-    // One character each, so positions in both are the same.
-    let lower: String = text
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    let words = query.split(|c: char| !c.is_alphanumeric());
-    let found = words
-        .filter(|word| !word.is_empty())
-        .filter_map(|word| lower.find(&word.to_lowercase()))
-        .min()
-        .map_or(0, |byte| lower[..byte].chars().count());
-    // Not past the last full window, so a match at the end has context.
-    let start = found
-        .saturating_sub(BEFORE_MATCH)
-        .min(text.len().saturating_sub(SNIPPET));
-    let end = text.len().min(start + SNIPPET);
-    let mut snippet: String = text[start..end].iter().collect();
-    if start > 0 {
-        snippet.insert(0, '…');
-    }
-    if end < text.len() {
-        snippet.push('…');
-    }
-    snippet
-}
-
-/// `text` on one line, without the characters that drive a terminal or
-/// reorder what it shows.
-fn clean(text: &str) -> String {
-    let shown: String = text
-        .chars()
-        .map(|c| {
-            let reorders = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || reorders {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    shown.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Read the session at `path`, or `None` if there is none yet.
@@ -268,19 +214,5 @@ mod tests {
         for stopped in ["q\n", "210\nq\n", "210\n", ""] {
             assert!(answer(Engine::Postgres, stopped).0.is_none(), "{stopped:?}");
         }
-    }
-
-    #[test]
-    fn a_snippet_is_around_the_first_match() {
-        let text = format!("{}\nMarmalade {}", "x ".repeat(200), "y ".repeat(200));
-        let snippet = snippet(&text, "jar marmalade");
-        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
-        assert_eq!(snippet.chars().count(), SNIPPET + 2);
-        assert_eq!(
-            snippet.find("Marmalade"),
-            Some(BEFORE_MATCH + '…'.len_utf8())
-        );
-        assert_eq!(super::snippet("ẞtraße Jar", "jar"), "ẞtraße Jar");
-        assert_eq!(super::snippet("", "jar"), "");
     }
 }

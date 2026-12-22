@@ -215,16 +215,18 @@ impl OpenSearchBackend {
         query: &SearchQuery,
     ) -> Result<crate::opensearch::SearchIndex, SearchError> {
         if let Some(reason) = postgres_only(query) {
-            return Err(SearchError::Unsupported(reason.label()));
+            return Err(SearchError::Unsupported(match reason {
+                PostgresOnly::UnindexedKinds => "OpenSearch can only search message kinds",
+                PostgresOnly::UnsupportedSyntax => {
+                    "OpenSearch cannot search for a phrase, an exclusion, or OR"
+                }
+            }));
         }
         let index = self.index.resolve().await?;
-        if !query.has.is_empty() {
-            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
-            if !index.supports_has() {
-                return Err(SearchError::Unsupported(
-                    crate::opensearch::HAS_REQUIRES_NEWER_MAPPING,
-                ));
-            }
+        if !query.has.is_empty() && !index.supports_has() {
+            return Err(SearchError::Unsupported(
+                crate::opensearch::HAS_REQUIRES_NEWER_MAPPING,
+            ));
         }
         Ok(index)
     }

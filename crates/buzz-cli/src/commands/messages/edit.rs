@@ -109,7 +109,8 @@ pub(super) async fn edit_message(
     Ok(())
 }
 
-fn latest_edit<'a>(original: &'a Event, edits: &'a [Event]) -> &'a Event {
+/// The text and tags `original` has now: its newest edit in `edits`, or itself.
+pub(super) fn latest_edit<'a>(original: &'a Event, edits: &'a [Event]) -> &'a Event {
     let channel = |event: &Event| {
         event
             .tags
