@@ -358,11 +358,19 @@ What this covers, and what it does not:
     hold: it closes the target's open sessions and refuses the target at
     admission from then on. The delay between two rereads is the configured
     value, shortened at random by up to 20% so pods do not read together.
-    Until its next reread, for up to the configured value, the pod still
-    admits the target. Each reread is one query per configured issuer on
-    every pod, so a shorter interval costs more database reads. A value
-    outside the range refuses startup. The setting is read at startup and
-    logged once when the pod starts consuming disconnects.
+    Until its next reread, for up to the configured value plus the time the
+    read takes, the pod still admits the target. Each reread is one query
+    per configured issuer on every pod, and two on a shadow pod or one that
+    sets `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`, which read both the
+    enforce and the shadow entries. Each query returns that issuer's active
+    entries, so a shorter interval or a larger active set costs more
+    database reads; `buzz_db_operation_duration_seconds` with
+    `operation="load_active_nip_fi_denies"` counts the queries and times
+    them. While a reread is reading, the pod keeps applying disconnects that
+    arrive over pub/sub and still notices a lost subscription, so a slow
+    database delays only the reread. The next delay starts when a reread
+    ends. A value outside the range refuses startup. The setting is read at
+    startup and logged once when the pod starts consuming disconnects.
     `buzz_nip_fi_deny_reread_applied_total` counts the entries a reread
     applied; a rising value means publications are being lost, so check Redis
     and `buzz_nip_fi_disconnect_propagation_failures_total`.

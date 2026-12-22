@@ -304,9 +304,11 @@ pub fn restore_sources(
 /// only when every entry was recorded; a store error or a capacity miss is
 /// `Err`, and the caller keeps admission closed.
 ///
-/// Entries are merged first; sessions are closed afterwards, only for targets
-/// the merge added or extended, on every exit, so a retry that finds an entry
-/// unchanged never hides a close.  A capacity or poison miss gets the same
+/// Each entry is merged and, when the merge added or extended it, its
+/// sessions are closed before the next await.  So a pass that is dropped
+/// part-way (a timed reread overtaken by a new generation) never leaves a
+/// merged deny whose sessions stay open: the next pass would find that entry
+/// unchanged and not close it.  A capacity or poison miss gets the same
 /// failsafe close as live delivery.  A failure does not end the pass: every
 /// remaining entry, issuer and source is still merged or closed, and one
 /// failure is returned: the first that leaves the map incomplete (an
@@ -328,12 +330,9 @@ async fn restore_stored_denies(
     let Some(deny_map) = state.nip_fi_deny_map.as_deref() else {
         return (0, Ok(()));
     };
-    let mut changed = Vec::new();
+    let mut changed = 0;
     let result = merge_stored_denies(state, deny_map, sources, &mut changed).await;
-    for message in &changed {
-        close_nip_fi_sessions(state, message, "restored");
-    }
-    (changed.len(), result)
+    (changed, result)
 }
 
 /// The restore failure that means the store could not be read.  It says
@@ -354,11 +353,12 @@ async fn merge_stored_denies(
     state: &crate::state::AppState,
     deny_map: &buzz_auth::NipFiDenyMap,
     sources: &[Arc<dyn buzz_auth::CommandReplayGuard>],
-    changed: &mut Vec<buzz_pubsub::NipFiDisconnect>,
+    changed: &mut usize,
 ) -> Result<(), &'static str> {
     use buzz_auth::CrossPodMergeResult;
     // Keep going past a failure so every reachable target is closed in this
-    // pass; a failure still fails the restore.
+    // pass; a failure still fails the restore.  The only await is the load:
+    // nothing may be awaited between a merge and its close.
     let mut result = Ok(());
     for source in sources {
         for issuer in deny_map.issuers() {
@@ -388,7 +388,8 @@ async fn merge_stored_denies(
                 // Judge expiry at the merge, not at the read before it.
                 match merge_nip_fi_disconnect(state, &message, chrono::Utc::now) {
                     NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged) => {
-                        changed.push(message)
+                        close_nip_fi_sessions(state, &message, "restored");
+                        *changed += 1;
                     }
                     NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Unchanged) => {}
                     NipFiDisconnectApplyResult::Applied(merge) => {
@@ -424,14 +425,18 @@ async fn merge_stored_denies(
 /// `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` is set, a restored pod rereads the
 /// stores on a timer ([`deny_reread_delay`]) and applies whatever it does not
 /// hold, closing those sessions.  A reread keeps admission open: the map
-/// stays valid while the stores are read.  Not set, the pod never rereads and
-/// a missed disconnect waits for its next restore.
+/// stays valid while the stores are read.  It is polled beside the live arms,
+/// so however long the stores take, a delivered disconnect is applied and a
+/// lost subscription is noticed at once; a new generation drops it, and the
+/// restore that follows reads the stores again.  Not set, the pod never
+/// rereads and a missed disconnect waits for its next restore.
 pub async fn run_nip_fi_disconnect_consumer(
     state: Arc<crate::state::AppState>,
     mut rx: tokio::sync::broadcast::Receiver<buzz_pubsub::NipFiDisconnect>,
     mut subscription: tokio::sync::watch::Receiver<buzz_pubsub::NipFiSubscription>,
     sources: Vec<Arc<dyn buzz_auth::CommandReplayGuard>>,
 ) {
+    use futures_util::future::{Fuse, FusedFuture as _, FutureExt as _};
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     let mode = state.config.nip_fi.mode;
     let Some(deny_map) = state.nip_fi_deny_map.clone() else {
@@ -532,16 +537,27 @@ pub async fn run_nip_fi_disconnect_consumer(
         // Pinned outside the loop so steady traffic cannot postpone a reread.
         // Without a configured interval the arm is disabled and never polled.
         let reread_delay = || reread_interval.map(|i| deny_reread_delay(i, rand::random()));
-        let reread = tokio::time::sleep(reread_delay().unwrap_or_default());
+        let reread_due = tokio::time::sleep(reread_delay().unwrap_or_default());
+        tokio::pin!(reread_due);
+        // The reread in flight, if any.  It is never awaited inside an arm:
+        // its loads have no deadline of their own, and the arms below must
+        // keep running meanwhile.  Leaving this scope drops it, which is safe
+        // because a merged deny is closed before the next await.
+        let reread = Fuse::terminated();
         tokio::pin!(reread);
         loop {
             tokio::select! {
-                () = &mut reread, if reread_interval.is_some() => {
-                    if !reread_nip_fi_denies(&state, &sources).await {
+                () = &mut reread_due, if reread_interval.is_some() && reread.is_terminated() => {
+                    reread.set(reread_nip_fi_denies(&state, &sources).fuse());
+                }
+                complete = &mut reread, if !reread.is_terminated() => {
+                    if !complete {
                         continue 'generation;
                     }
+                    // Counted from the end of the read, so a slow store
+                    // never has two rereads in flight or back to back.
                     if let Some(delay) = reread_delay() {
-                        reread.as_mut().reset(tokio::time::Instant::now() + delay);
+                        reread_due.as_mut().reset(tokio::time::Instant::now() + delay);
                     }
                 }
                 msg = rx.recv() => match msg {
@@ -588,7 +604,8 @@ fn deny_reread_delay(interval: std::time::Duration, jitter_unit: f64) -> std::ti
 
 /// One timed reread of the stored denies on a restored pod.  Returns whether
 /// the map is still complete; `false` sends the consumer back to a restore
-/// with admission closed.
+/// with admission closed.  Safe to drop at any await: see
+/// [`restore_nip_fi_denies`].
 ///
 /// A store that cannot be read leaves the map and admission as they were:
 /// the pod knows nothing new, the next reread retries, and a database outage
@@ -4704,11 +4721,26 @@ pub(crate) mod route_integration_tests {
         tokio::sync::watch::Sender<buzz_pubsub::NipFiSubscription>,
         tokio::task::JoinHandle<()>,
     ) {
+        restored_consumer_over(capacity, &[source], reread_interval).await
+    }
+
+    /// [`restored_consumer_rereading`] for a pod that restores from several
+    /// stores in order, as a shadow or accept-shadow pod does.
+    async fn restored_consumer_over(
+        capacity: usize,
+        sources: &[&Arc<FailingReplayGuard>],
+        reread_interval: Option<std::time::Duration>,
+    ) -> (
+        Arc<AppState>,
+        tokio::sync::broadcast::Sender<buzz_pubsub::NipFiDisconnect>,
+        tokio::sync::watch::Sender<buzz_pubsub::NipFiSubscription>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let mut config = crate::config::Config::for_test();
         config.nip_fi.registry.insert(test_issuer_policy());
         config.nip_fi.deny_reread_interval_secs = reread_interval.map(|i| i.as_secs());
         let mut state = build_test_app_state(capacity, config).await;
-        state.nip_fi_command_replay = Arc::clone(source) as _;
+        state.nip_fi_command_replay = Arc::clone(sources[0]) as _;
         let pod = Arc::new(state);
         pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
         let (tx, rx) = tokio::sync::broadcast::channel(16);
@@ -4718,7 +4750,7 @@ pub(crate) mod route_integration_tests {
             Arc::clone(&pod),
             rx,
             sub_rx,
-            vec![Arc::clone(source) as _],
+            sources.iter().map(|s| Arc::clone(*s) as _).collect(),
         ));
         tokio::time::pause();
         go_live(&sub_tx);
@@ -4895,6 +4927,159 @@ pub(crate) mod route_integration_tests {
         );
         assert!(is_denied(&pod, &bystander));
         consumer.abort();
+    }
+
+    /// A disconnect delivered while a timed reread is still reading the
+    /// stores is applied when it arrives, not when the read finishes.  The
+    /// read here takes as long as the writer's default `statement_timeout`.
+    #[tokio::test]
+    async fn live_disconnect_is_applied_while_a_reread_is_reading() {
+        let source = Arc::new(FailingReplayGuard::default());
+        let live = nostr::Keys::generate().public_key();
+        let (pod, tx, _sub_tx, consumer) = restored_consumer(10, &source).await;
+        let session = IssuerSessions::register(&pod, TEST_ISS, &live);
+        let message = store_deny(&buzz_auth::InMemoryCommandReplayGuard::default(), &live).await;
+        source
+            .load_stall_secs
+            .store(120, std::sync::atomic::Ordering::SeqCst);
+        // Past the longest reread delay, so the slow read has started.
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(
+            source.loads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the reread is reading"
+        );
+        tx.send(message).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let denied_on_arrival = is_denied(&pod, &live);
+        let closed_on_arrival = session.root.is_cancelled() && session.audio.is_cancelled();
+        // Control: the message is applied once the read finishes.
+        tokio::time::sleep(std::time::Duration::from_secs(130)).await;
+        assert!(is_denied(&pod, &live), "applied after the read");
+        session.assert_closed("closed after the read");
+        assert!(
+            denied_on_arrival && closed_on_arrival,
+            "a delivered disconnect waited for the reread's read: denied={denied_on_arrival} closed={closed_on_arrival}"
+        );
+        consumer.abort();
+    }
+
+    /// A subscription lost while a timed reread is reading the stores is
+    /// noticed when it happens: admission closes at once, not when the read
+    /// finishes.
+    /// Mutations: a reread awaited inside its arm leaves admission open for
+    /// the length of the read.
+    #[tokio::test]
+    async fn lost_subscription_is_noticed_while_a_reread_is_reading() {
+        let source = Arc::new(FailingReplayGuard::default());
+        let (pod, _tx, sub_tx, consumer) = restored_consumer(10, &source).await;
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        source
+            .load_stall_secs
+            .store(120, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(
+            source.loads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the reread is reading"
+        );
+        assert!(deny_map.is_restored(), "a reread keeps admission open");
+
+        sub_tx.send_modify(|s| s.live = false);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(
+            !deny_map.is_restored(),
+            "a lost subscription waited for the reread's read"
+        );
+        consumer.abort();
+    }
+
+    /// The delay to the next reread starts when a reread ends, so a slow
+    /// store spaces rereads out instead of running them back to back.
+    /// Mutations: a delay counted from the start of the read rereads again
+    /// before 600 s.
+    #[tokio::test]
+    async fn next_reread_is_due_from_the_end_of_a_slow_read() {
+        let source = Arc::new(FailingReplayGuard::default());
+        let (_pod, _tx, _sub_tx, consumer) = restored_consumer(10, &source).await;
+        let loads = || source.loads.load(std::sync::atomic::Ordering::SeqCst);
+        source
+            .load_stall_secs
+            .store(120, std::sync::atomic::Ordering::SeqCst);
+        // The reread starts 240 to 300 s in and reads for 120 s, so it ends
+        // at 360 s at the earliest and the next is due 240 s after that.
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(loads(), 2, "the slow reread is reading");
+        tokio::time::sleep(std::time::Duration::from_secs(599) - PAST_REREAD).await;
+        assert_eq!(loads(), 2, "no reread within 240 s of the slow one ending");
+        // It ends at 420 s at the latest and the next is due within 300 s.
+        tokio::time::sleep(std::time::Duration::from_secs(122)).await;
+        assert_eq!(loads(), 3, "the next reread");
+        consumer.abort();
+    }
+
+    /// A new generation that overtakes a timed reread drops it.  A deny the
+    /// reread had already merged from one store, while it was still reading
+    /// the next, has its sessions closed all the same: the restore that
+    /// follows finds that entry unchanged and would not close them.
+    /// Mutations: closing only after every load leaves the session open for
+    /// good.
+    #[tokio::test]
+    async fn reread_dropped_by_a_new_generation_has_closed_what_it_merged() {
+        let (first, second) = (
+            Arc::new(FailingReplayGuard::default()),
+            Arc::new(FailingReplayGuard::default()),
+        );
+        let revoked = nostr::Keys::generate().public_key();
+        let (pod, _tx, sub_tx, consumer) =
+            restored_consumer_over(10, &[&first, &second], Some(REREAD_INTERVAL)).await;
+        let session = IssuerSessions::register(&pod, TEST_ISS, &revoked);
+        let loads = |s: &FailingReplayGuard| s.loads.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Accepted elsewhere and never published here.  The reread reads the
+        // first store, merges the deny, then stalls on the second.
+        store_deny(&first.inner, &revoked).await;
+        second
+            .load_stall_secs
+            .store(120, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(
+            (loads(&first), loads(&second)),
+            (2, 2),
+            "reading the second"
+        );
+        assert!(is_denied(&pod, &revoked), "merged from the first store");
+
+        // The subscription reconnects: a new generation, and the reread is
+        // dropped with its second read unfinished.
+        second
+            .load_stall_secs
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        go_live(&sub_tx);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        restored(&pod).await;
+        assert_eq!((loads(&first), loads(&second)), (3, 3), "the restore");
+        session.assert_closed("the dropped reread closed what it merged");
+        consumer.abort();
+    }
+
+    /// Capacity, then store: a later store error never hides the miss.
+    #[tokio::test]
+    async fn restore_reports_capacity_ahead_of_a_later_store_error() {
+        let store = Arc::new(buzz_auth::InMemoryCommandReplayGuard::default());
+        for _ in 0..2 {
+            store_deny(&store, &nostr::Keys::generate().public_key()).await;
+        }
+        let full = store_pod(1, Arc::clone(&store) as _).await;
+        full.nip_fi_deny_map.as_deref().unwrap().begin_restore();
+        let failing = Arc::new(FailingReplayGuard {
+            load_fails: true.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            restore_nip_fi_denies(&full, &[Arc::clone(&store) as _, failing as _]).await,
+            Err("capacity")
+        );
     }
 
     /// While restores keep failing, delivered disconnects still close their
@@ -5474,6 +5659,8 @@ pub(crate) mod route_integration_tests {
         /// Fails loads for this issuer only.
         fail_issuer: Option<String>,
         loads: std::sync::atomic::AtomicUsize,
+        /// Delays every load by this many seconds before answering.
+        load_stall_secs: std::sync::atomic::AtomicU64,
     }
 
     impl buzz_auth::CommandReplayGuard for FailingReplayGuard {
@@ -5504,6 +5691,15 @@ pub(crate) mod route_integration_tests {
             now: chrono::DateTime<chrono::Utc>,
         ) -> buzz_auth::LoadDenies<'a> {
             self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let stall = self
+                .load_stall_secs
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if stall > 0 {
+                return Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(stall)).await;
+                    self.inner.load_denies(issuer, now).await
+                });
+            }
             if self.load_fails.load(std::sync::atomic::Ordering::SeqCst)
                 || self.fail_issuer.as_deref() == Some(issuer)
             {
