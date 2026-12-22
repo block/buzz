@@ -26,6 +26,8 @@ enum Op {
     At(At),
     Unread,
     Carry,
+    /// Carried state from an older client (`carry_state`).
+    CarryState(&'static str),
     /// The stored state: `set_state`'s, or `set_follow`'s.
     State(&'static str),
 }
@@ -69,6 +71,7 @@ fn operands(intent: &ReadIntent) -> Option<Operands> {
             message_id: None, ..
         } => Op::Unread,
         ReadIntent::CarryUnread { .. } => Op::Carry,
+        ReadIntent::CarryState { state, .. } => Op::CarryState(state.as_str()),
         ReadIntent::SetState { state, .. } => Op::State(state.as_str()),
         // A follow is a thread's: a channel timeline has none.
         ReadIntent::SetFollow { target, .. } if target.root_id.is_none() => return None,
@@ -343,8 +346,9 @@ async fn write(
     sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
-            marked_unread, state, seq, engaged_at)
-         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),$9,
+            marked_unread, state, state_set_at, seq, engaged_at)
+         VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,false),COALESCE($8,'default'),
+            CASE WHEN $8 IS NOT NULL THEN now() END,$9,
             CASE WHEN $8 = 'followed' THEN 'epoch'::timestamptz END)
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
          SET through_message_id=CASE
@@ -353,6 +357,7 @@ async fn write(
             through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
+            state_set_at=CASE WHEN $8 IS NOT NULL THEN now() ELSE f.state_set_at END,
             engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
             seq=EXCLUDED.seq"
     ))
@@ -363,6 +368,38 @@ async fn write(
     .bind(through.map(|msg| msg.received_at))
     .bind(through.map(|msg| msg.id.as_slice()))
     .bind(unread)
+    .bind(state)
+    .bind(account.seq)
+    .fetch_one(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// One-time carryover of a conversation or thread's state: sets `state` only
+/// while `state_set_at IS NULL` (no explicit `set_state` or `set_follow` has
+/// been recorded for this context). Leaves `state_set_at` NULL so a later
+/// `set_state` still applies and takes ownership.
+async fn carry_state(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+    state: &'static str,
+) -> Result<bool> {
+    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
+    sqlx::query_scalar(frontier_upsert!(
+        "INSERT INTO personal_read_frontiers AS f
+         (community_id, actor, channel_id, root_id, state, seq)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
+         SET state=EXCLUDED.state,
+             seq=EXCLUDED.seq
+         WHERE f.state_set_at IS NULL
+           AND f.state IS DISTINCT FROM EXCLUDED.state"
+    ))
+    .bind(account.community.as_uuid())
+    .bind(account.actor)
+    .bind(context.channel)
+    .bind(context.root)
     .bind(state)
     .bind(account.seq)
     .fetch_one(tx.conn())
@@ -533,6 +570,7 @@ async fn apply(
         && !matches!(
             intent,
             ReadIntent::CarryUnread { .. }
+                | ReadIntent::CarryState { .. }
                 | ReadIntent::SetState { .. }
                 | ReadIntent::SetFollow { .. }
         );
@@ -591,6 +629,10 @@ async fn apply_one(
             return Ok(IntentResult::applied(false));
         }
         Op::Carry => Change::Unread,
+        Op::CarryState(state) => {
+            let changed = carry_state(tx, account, context, state).await?;
+            return Ok(IntentResult::applied(changed));
+        }
         Op::State(state) => Change::State(state),
     };
     let changed = write(tx, account, context, change).await?;
@@ -613,7 +655,42 @@ async fn at_message(
         AtMessage::UnreadFrom => before(tx, account, context, &msg).await?,
         AtMessage::Read => return mark_read(tx, account, context, &msg).await,
     };
-    Ok(IntentResult::applied(changed))
+    let conversation = changed && head_in_thread(tx, account, context).await?;
+    Ok(IntentResult {
+        conversation,
+        ..IntentResult::applied(changed)
+    })
+}
+
+/// Whether the context is a thread whose broadcast reply decides its
+/// conversation's unread for the actor (the conversation's head, or its
+/// `other` when the head is the actor's own). Moving that thread's position
+/// then changes the conversation's unread too.
+async fn head_in_thread(
+    tx: &mut CommunityTx,
+    account: Account<'_>,
+    context: Context<'_>,
+) -> Result<bool> {
+    if context.root.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channel_heads h
+            JOIN thread_metadata tm ON tm.community_id = h.community_id
+                AND tm.event_created_at = CASE WHEN h.head_pubkey = $4
+                    THEN h.other_created_at ELSE h.head_created_at END
+                AND tm.event_id = CASE WHEN h.head_pubkey = $4
+                    THEN h.other_id ELSE h.head_id END
+            WHERE h.community_id = $1 AND h.channel_id = $2
+                AND tm.channel_id = $2 AND tm.root_event_id = $3
+                AND tm.depth = 1 AND tm.broadcast)",
+    )
+    .bind(account.community.as_uuid())
+    .bind(context.channel)
+    .bind(context.root)
+    .bind(account.actor)
+    .fetch_one(tx.conn())
+    .await?)
 }
 
 impl Db {

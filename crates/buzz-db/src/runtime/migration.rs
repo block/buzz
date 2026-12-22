@@ -1098,10 +1098,20 @@ mod postgres_tests {
         assert!(read_anchor.contains("ALTER TABLE personal_read_frontiers"));
         assert!(read_anchor.contains("ADD COLUMN unread_from_message_id BYTEA"));
         assert!(read_anchor.contains("ADD COLUMN unread_from_at TIMESTAMPTZ"));
+        // 20261219191535 records when `set_state` or `set_follow` last wrote `state`.
+        let state_set_at = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261219191535)
+            .expect("personal read state_set_at migration")
+            .sql
+            .as_str();
+        assert!(state_set_at.contains("ALTER TABLE personal_read_frontiers"));
+        assert!(state_set_at.contains("ADD COLUMN state_set_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, \
-            unread_from_message_id bytea, unread_from_at timestamptz, ";
+            unread_from_message_id bytea, unread_from_at timestamptz, \
+            state_set_at timestamptz, ";
         for (table, definition) in personal.tables {
             // `without_foreign_keys` also normalizes spacing, so apply it to both.
             let in_schema = schema.tables.get(&table).map(|schema_definition| {
@@ -1587,6 +1597,8 @@ mod postgres_tests {
             "artifact_heads",
             "artifact_revisions",
             "channel_members",
+            "push_leases",
+            "push_match_queue",
             "communities",
             "entity_deletion_stage_history",
             "user_deletion_fences",
@@ -1617,6 +1629,8 @@ mod postgres_tests {
             "reactions",
             "backfills",
             "backfill_audit",
+            "channel_import_jobs",
+            "channel_import_event_map",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2709,7 +2723,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2771,7 +2785,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

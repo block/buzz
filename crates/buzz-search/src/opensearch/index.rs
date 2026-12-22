@@ -84,7 +84,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("list_indexes", response).await?;
         let rows = body
             .as_array()
             .ok_or_else(|| SearchError::Engine("index listing is not a list".into()))?;
@@ -168,7 +168,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        checked(response).await.map(drop)
+        checked("alias_update", response).await.map(drop)
     }
 
     /// Verify the cluster is reachable and accepts our credentials before a
@@ -226,7 +226,7 @@ impl SearchIndex {
             }
             return Err(SearchError::Engine("index creation rejected".into()));
         }
-        checked(response).await.map(|_| true)
+        checked("create_index", response).await.map(|_| true)
     }
 
     /// Whether this physical index exists, wherever its write alias points.
@@ -247,7 +247,7 @@ impl SearchIndex {
         match response.status_code().as_u16() {
             200 => Ok(true),
             404 => Ok(false),
-            status => Err(SearchError::Engine(format!("HTTP {status}"))),
+            status => Err(SearchError::Engine(format!("index_exists: HTTP {status}"))),
         }
     }
 
@@ -263,7 +263,7 @@ impl SearchIndex {
         if response.status_code().as_u16() == 404 {
             return Ok(Vec::new());
         }
-        let body = checked(response).await?;
+        let body = checked("alias_get", response).await?;
         Ok(body
             .as_object()
             .into_iter()
@@ -283,7 +283,7 @@ impl SearchIndex {
         if response.status_code().as_u16() == 404 {
             return Ok(());
         }
-        checked(response).await.map(drop)
+        checked("delete_index", response).await.map(drop)
     }
 
     /// Make every write so far visible to search, instead of waiting for the
@@ -296,7 +296,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        checked(response).await.map(drop)
+        checked("refresh", response).await.map(drop)
     }
 }
 
