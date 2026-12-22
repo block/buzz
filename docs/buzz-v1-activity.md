@@ -364,8 +364,9 @@ A missed signal costs only the wait for the next foreground read. A message
 from someone else sends no signal, since a client already receives it on its
 channel subscriptions.
 
-`buzz_read_state_signals_total` counts them by `outcome`: `sent`, or
-`coalesced` for a write that joined a signal already waiting.
+`buzz_read_state_signals_total` counts them by `outcome`: `sent`,
+`failed` when Redis did not take it, so only connections to the sending node
+got it, or `coalesced` for a write that joined a signal already waiting.
 
 <a id="read-state-signal-rollout"></a>
 #### Rollout

@@ -72,7 +72,8 @@ async fn send(state: &AppState, tenant: &TenantContext, actor: &PublicKey, nonce
             return;
         }
     };
-    crate::handlers::event::deliver_relay_event(state, tenant, &StoredEvent::new(event, None))
-        .await;
-    metrics::counter!("buzz_read_state_signals_total", "outcome" => "sent").increment(1);
+    let stored = StoredEvent::new(event, None);
+    let published = crate::handlers::event::deliver_relay_event(state, tenant, &stored).await;
+    let outcome = if published { "sent" } else { "failed" };
+    metrics::counter!("buzz_read_state_signals_total", "outcome" => outcome).increment(1);
 }

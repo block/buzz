@@ -372,7 +372,7 @@ impl LiveSubscription {
     /// read-state signal reaches only a filter that names its kind: a client
     /// that did not ask for it has no use for it.
     fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<bool> {
-        let must_name_kind = event.event.kind.as_u16() as u32 == KIND_READ_STATE_CHANGED;
+        let must_name_kind = must_name_kind(event);
         let mut matched = None;
         for (filter, scope) in &self.filters {
             if must_name_kind && filter.kinds.is_none() {
@@ -842,6 +842,9 @@ impl SubscriptionRegistry {
             // Global event (channel_id = None) — use global indexes for sub-linear fan-out.
             // Only filters with a global scope are in these indexes, and
             // `push_match` re-checks the matching filter's scope.
+            // Skips the kindless lists, which can be long, for an event none of
+            // them can receive.
+            let must_name_kind = must_name_kind(event);
             let selector_keys = event_global_selectors(event)
                 .into_iter()
                 .flat_map(|selector| {
@@ -850,7 +853,8 @@ impl SubscriptionRegistry {
                         kind,
                         selector: selector.clone(),
                     })
-                });
+                })
+                .filter(|key| key.kind.is_some() || !must_name_kind);
             for key in selector_keys {
                 if let Some(candidates) = self
                     .global_selector_index
@@ -891,6 +895,7 @@ impl SubscriptionRegistry {
             if let Some(wildcards) = self
                 .global_wildcard_index
                 .get(&community_id)
+                .filter(|_| !must_name_kind)
                 .map(|entry| entry.value().clone())
             {
                 for (conn_id, sub_id) in wildcards {
@@ -1398,6 +1403,11 @@ fn addressed_event_keys(community_id: CommunityId, event: &StoredEvent) -> Vec<A
         }
     }
     keys
+}
+
+/// Whether only a filter that names `event`'s kind receives it.
+fn must_name_kind(event: &StoredEvent) -> bool {
+    event.event.kind.as_u16() as u32 == KIND_READ_STATE_CHANGED
 }
 
 /// The selectors a global event can be routed by: each distinct `#p` value
