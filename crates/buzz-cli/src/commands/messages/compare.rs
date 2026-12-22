@@ -2,15 +2,17 @@
 //! side by side, without saying which is which. Temporary: it goes when the
 //! relay has one engine again.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use buzz_core::side_by_side::{age, printable, snippet, wilson};
-use nostr::Event;
+use futures_util::{StreamExt, TryStreamExt};
+use nostr::{Event, EventId};
 use serde::{Deserialize, Serialize};
 
-use super::search_filter;
+use super::{channel_id_from_event, search_filter};
 use crate::commands::channels::relay_supports;
 use crate::{client::BuzzClient, error::CliError};
 
@@ -69,7 +71,12 @@ pub(super) async fn compare(
     file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     // The lists hold whatever the person can read, direct messages included,
-    // so they go to a person's screen, not to a program or a model.
+    // and are for them to judge, not for a program or a model.
+    if client.auth_tag_owner_hex().is_some() {
+        return Err(CliError::Usage(
+            "messages compare asks a person to choose: these are an agent's credentials".into(),
+        ));
+    }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(CliError::Usage(
             "messages compare asks a person to choose: run it in a terminal".into(),
@@ -78,7 +85,7 @@ pub(super) async fn compare(
     if query.trim().is_empty() {
         return Err(CliError::Usage("the search is empty".into()));
     }
-    let path = file.map_or_else(default_file, Ok)?;
+    let path = file.map_or_else(|| default_file(client), Ok)?;
     // Before the search, so an answer is never lost to a bad path.
     let mut results = open(&path)?;
     let lists = search_both(client, query).await?;
@@ -107,8 +114,8 @@ pub(super) async fn compare(
 }
 
 /// Print what the comparisons in `file` add up to.
-pub(super) fn summary(file: Option<PathBuf>) -> Result<(), CliError> {
-    let path = file.map_or_else(default_file, Ok)?;
+pub(super) fn summary(client: &BuzzClient, file: Option<PathBuf>) -> Result<(), CliError> {
+    let path = file.map_or_else(|| default_file(client), Ok)?;
     let text = std::fs::read_to_string(&path).map_err(|e| file_error(&path, &e))?;
     let summary = summarize(&text)?;
     let json = serde_json::to_string(&summary)
@@ -125,20 +132,33 @@ fn file_error(path: &Path, error: &std::io::Error) -> CliError {
     CliError::Other(format!("cannot use {}: {error}", path.display()))
 }
 
-fn default_file() -> Result<PathBuf, CliError> {
+/// One file for each relay and account, so a win rate never mixes them.
+fn default_file(client: &BuzzClient) -> Result<PathBuf, CliError> {
+    let relay = client.relay_url();
+    let host = relay.split_once("://").map_or(relay, |(_, host)| host);
+    let host = host.replace(
+        |c: char| !c.is_ascii_alphanumeric() && !".-".contains(c),
+        "_",
+    );
+    let account = &client.public_key().to_hex()[..16];
     dirs::data_dir()
-        .map(|dir| dir.join("buzz-cli").join("search-comparisons.jsonl"))
+        .map(|dir| {
+            dir.join("buzz-cli")
+                .join("search-comparisons")
+                .join(format!("{host}-{account}.jsonl"))
+        })
         .ok_or_else(|| CliError::Usage("no data directory here: pass --file".into()))
 }
 
 fn open(path: &Path) -> Result<File, CliError> {
-    let open = || {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        OpenOptions::new().append(true).create(true).open(path)
-    };
-    open().map_err(|e| file_error(path, &e))
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| options.open(path))
+        .map_err(|e| file_error(path, &e))
 }
 
 /// What each engine found, best first, with the text each message has now.
@@ -165,49 +185,70 @@ async fn search_both(client: &BuzzClient, query: &str) -> Result<Lists, CliError
     )?;
     // Postgres finds a message by the text it was posted with and OpenSearch
     // by its latest edit, so show the latest edit in both.
-    let mut ids: Vec<String> = postgres
+    let distinct: HashMap<EventId, &Event> = postgres
         .iter()
         .chain(&opensearch)
-        .map(|event| event.id.to_hex())
+        .map(|event| (event.id, event))
         .collect();
-    ids.sort();
-    ids.dedup();
-    let edits = if ids.is_empty() {
-        Vec::new()
-    } else {
-        events(
-            client,
-            &serde_json::json!({"kinds": [40003], "#e": ids, "limit": 500}),
-        )
-        .await?
-    };
-    let hits = |found: Vec<Event>| {
+    let texts: HashMap<EventId, String> =
+        futures_util::stream::iter(distinct)
+            .map(|(id, event)| async move {
+                Ok::<_, CliError>((id, current_text(client, event).await?))
+            })
+            .buffer_unordered(4)
+            .try_collect()
+            .await?;
+    let hits = |found: &[Event]| {
         found
             .iter()
             .map(|event| Hit {
                 id: event.id.to_hex(),
                 created_at: event.created_at.as_secs() as i64,
-                text: super::edit::latest_edit(event, &edits).content.clone(),
+                text: texts[&event.id].clone(),
             })
             .collect()
     };
     Ok(Lists {
-        postgres: hits(postgres),
-        opensearch: hits(opensearch),
+        postgres: hits(&postgres),
+        opensearch: hits(&opensearch),
     })
+}
+
+/// The answer to a search that names its engine. A relay that ignores
+/// `search_backend` answers with a bare array, which doesn't parse as this.
+#[derive(Deserialize)]
+struct Answer {
+    search_backend: String,
+    events: Vec<Event>,
 }
 
 async fn search(client: &BuzzClient, query: &str, engine: &str) -> Result<Vec<Event>, CliError> {
     let mut filter = search_filter(Some(query), None, None, None, None, Some(FETCHED))?;
     filter["search_backend"] = serde_json::json!(engine);
-    let mut found = events(client, &filter).await?;
-    found.truncate(SHOWN);
-    Ok(found)
+    let mut events = serde_json::from_str::<Answer>(&client.query(&filter).await?)
+        .ok()
+        .filter(|answer| answer.search_backend == engine)
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "the relay did not answer as {engine}, so nothing was compared: \
+                 part of it may be running an older version"
+            ))
+        })?
+        .events;
+    events.truncate(SHOWN);
+    Ok(events)
 }
 
-async fn events(client: &BuzzClient, filter: &serde_json::Value) -> Result<Vec<Event>, CliError> {
-    serde_json::from_str(&client.query(filter).await?)
-        .map_err(|e| CliError::Other(format!("invalid search response: {e}")))
+/// The text message `event` has now.
+async fn current_text(client: &BuzzClient, event: &Event) -> Result<String, CliError> {
+    if !buzz_core::media::EDIT_GOVERNED_KINDS.contains(&event.kind.as_u16()) {
+        return Ok(event.content.clone());
+    }
+    let json = serde_json::to_value(event)
+        .map_err(|e| CliError::Other(format!("invalid search result: {e}")))?;
+    let channel = channel_id_from_event(&event.id.to_hex(), &json)?;
+    let current = super::edit::current_version(client, event.id, channel).await?;
+    Ok(current.content)
 }
 
 /// Show both lists, Postgres' on top if `postgres_first`, and ask for a pick.
@@ -425,8 +466,39 @@ mod tests {
         extensions: Value,
         postgres: Vec<Event>,
         opensearch: Vec<Event>,
-        edits: Vec<Event>,
+        /// The edit each message has now.
+        edits: HashMap<String, Event>,
+        gone: Option<String>,
+        /// The engine it says answered, whichever was asked; `Null` for a
+        /// version that doesn't say.
+        answers_as: Option<Value>,
         asked: Mutex<Vec<Value>>,
+    }
+
+    impl Relay {
+        fn answer(&self, filter: &Value) -> (axum::http::StatusCode, String) {
+            let ok = |body: Value| (axum::http::StatusCode::OK, body.to_string());
+            let Some(engine) = filter["search_backend"].as_str() else {
+                let id = filter["ids"][0].as_str().unwrap();
+                assert_eq!(filter["effective_edit"], 1);
+                if self.gone.as_deref() == Some(id) {
+                    return (axum::http::StatusCode::NOT_FOUND, "{}".into());
+                }
+                let mut found = self.postgres.iter().chain(&self.opensearch);
+                let original = found.find(|event| event.id.to_hex() == id).unwrap();
+                let edit = self.edits.get(id);
+                return ok(json!({"effective_edit": 1, "original": original, "edit": edit}));
+            };
+            let events = match engine {
+                "postgres" => &self.postgres,
+                _ => &self.opensearch,
+            };
+            match &self.answers_as {
+                Some(Value::Null) => ok(json!(events)),
+                Some(other) => ok(json!({"search_backend": other, "events": events})),
+                None => ok(json!({"search_backend": engine, "events": events})),
+            }
+        }
     }
 
     async fn serve(relay: Relay) -> (BuzzClient, Arc<Relay>) {
@@ -442,13 +514,9 @@ mod tests {
                 "/query",
                 post(|State(relay): State<Arc<Relay>>, body: String| async move {
                     let filters: Vec<Value> = serde_json::from_str(&body).unwrap();
-                    let found = match filters[0]["search_backend"].as_str() {
-                        Some("postgres") => &relay.postgres,
-                        Some("opensearch") => &relay.opensearch,
-                        _ => &relay.edits,
-                    };
+                    let answer = relay.answer(&filters[0]);
                     relay.asked.lock().unwrap().extend(filters);
-                    serde_json::to_string(found).unwrap()
+                    answer
                 }),
             )
             .with_state(Arc::clone(&relay));
@@ -459,31 +527,41 @@ mod tests {
         (BuzzClient::new(url, credentials).unwrap(), relay)
     }
 
-    #[tokio::test]
-    async fn each_engine_is_asked_by_name_and_edits_are_shown() {
+    fn posted(count: usize) -> (Vec<Event>, Event) {
         let keys = Keys::generate();
         let channel = uuid::Uuid::new_v4().to_string();
-        let event = |kind, text: &str, edited: Option<&Event>| {
-            let mut tags = vec![Tag::parse(["h", &channel]).unwrap()];
-            tags.extend(edited.map(|event| Tag::parse(["e", &event.id.to_hex()]).unwrap()));
+        let event = |kind, text: &str, tags: Vec<[&str; 2]>| {
+            let tags = tags.into_iter().map(|tag| Tag::parse(tag).unwrap());
             EventBuilder::new(Kind::Custom(kind), text)
                 .tags(tags)
                 .sign_with_keys(&keys)
                 .unwrap()
         };
-        let found: Vec<Event> = (0..7)
-            .map(|n| event(9, &format!("jam {n}"), None))
+        let found: Vec<Event> = (0..count)
+            .map(|n| event(9, &format!("jam {n}"), vec![["h", &channel]]))
             .collect();
-        let edit = event(40003, "marmalade", Some(&found[6]));
-        let relay = |extensions| Relay {
-            extensions,
-            postgres: found.clone(),
-            opensearch: vec![found[6].clone()],
-            edits: vec![edit.clone()],
-            asked: Mutex::default(),
-        };
+        let target = found[count - 1].id.to_hex().to_uppercase();
+        let edit = event(40003, "marmalade", vec![["h", &channel], ["e", &target]]);
+        (found, edit)
+    }
 
-        let (client, asked) = serve(relay(json!([EXTENSION]))).await;
+    /// Seven messages in Postgres' list and the last, edited, in OpenSearch's.
+    fn relay() -> Relay {
+        let (found, edit) = posted(7);
+        Relay {
+            extensions: json!([EXTENSION]),
+            opensearch: vec![found[6].clone()],
+            edits: HashMap::from([(found[6].id.to_hex(), edit)]),
+            postgres: found,
+            gone: None,
+            answers_as: None,
+            asked: Mutex::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn each_engine_is_asked_by_name_and_edits_are_shown() {
+        let (client, relay) = serve(relay()).await;
         let lists = search_both(&client, "jam").await.unwrap();
         let texts = |hits: &[Hit]| hits.iter().map(|h| h.text.clone()).collect::<Vec<_>>();
         assert_eq!(
@@ -491,18 +569,90 @@ mod tests {
             ["jam 0", "jam 1", "jam 2", "jam 3", "jam 4"]
         );
         assert_eq!(texts(&lists.opensearch), ["marmalade"]);
-        let filters = std::mem::take(&mut *asked.asked.lock().unwrap());
-        let mut engines: Vec<_> = filters
+        // Each message shown is read by id for its latest edit: a batch of
+        // edits is cut short when some have many.
+        let asked = relay.asked.lock().unwrap();
+        let (searches, reads): (Vec<_>, Vec<_>) = asked
             .iter()
-            .map(|filter| filter["search_backend"].as_str())
-            .collect();
-        engines.sort();
-        assert_eq!(engines, [None, Some("opensearch"), Some("postgres")]);
+            .partition(|filter| filter.get("search_backend").is_some());
+        assert_eq!((searches.len(), reads.len()), (2, 6));
+    }
 
+    #[tokio::test]
+    async fn nothing_is_compared_unless_both_engines_say_they_answered() {
         // An older relay ignores `search_backend`, and would compare its one
         // engine with itself.
-        let (client, asked) = serve(relay(json!([]))).await;
+        let mut old = relay();
+        old.extensions = json!([]);
+        let (client, old) = serve(old).await;
         assert!(search_both(&client, "jam").await.is_err());
-        assert!(asked.asked.lock().unwrap().is_empty());
+        assert!(old.asked.lock().unwrap().is_empty());
+
+        // Behind one address, one relay can advertise it and another answer.
+        for answers_as in [Value::Null, json!("postgres")] {
+            let mut mixed = relay();
+            mixed.answers_as = Some(answers_as.clone());
+            let (client, _) = serve(mixed).await;
+            let error = search_both(&client, "jam").await.err().unwrap();
+            assert!(
+                error.to_string().contains("did not answer as"),
+                "{answers_as}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_is_gone_ends_the_comparison() {
+        let mut relay = relay();
+        relay.gone = Some(relay.postgres[2].id.to_hex());
+        let (client, _) = serve(relay).await;
+        assert!(search_both(&client, "jam").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_agents_credentials_are_refused_before_any_search() {
+        let (client, relay) = serve(relay()).await;
+        let (owner, agent) = (Keys::generate(), Keys::generate());
+        let json = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+        let tag = Tag::parse(serde_json::from_str::<Vec<String>>(&json).unwrap()).unwrap();
+        let credentials =
+            crate::credentials::Credentials::from_keys(agent).with_auth_tag(tag, json);
+        let client = BuzzClient::new(client.relay_url().into(), credentials).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("results.jsonl");
+        let error = compare(&client, "jam", Some(file.clone()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("an agent's"), "{error}");
+        assert!(relay.asked.lock().unwrap().is_empty() && !file.exists());
+    }
+
+    #[tokio::test]
+    async fn each_relay_and_account_has_a_private_file() {
+        let client = |url: &str, keys: &Keys| {
+            let credentials = crate::credentials::Credentials::from_keys(keys.clone());
+            BuzzClient::new(url.into(), credentials).unwrap()
+        };
+        let (one, two) = (Keys::generate(), Keys::generate());
+        let paths = [
+            default_file(&client("wss://a.example.org", &one)).unwrap(),
+            default_file(&client("wss://a.example.org", &two)).unwrap(),
+            default_file(&client("ws://a.example.org:3000/", &one)).unwrap(),
+        ];
+        assert_ne!(paths[0], paths[1]);
+        assert_ne!(paths[0], paths[2]);
+        let name = paths[2].file_name().unwrap().to_str().unwrap();
+        let account = &one.public_key().to_hex()[..16];
+        assert_eq!(name, format!("a.example.org_3000-{account}.jsonl"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("results.jsonl");
+        open(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

@@ -166,9 +166,14 @@ buzz messages compare "quarterly planning notes"
 
 - It shows the first five hits of each engine without saying which is whose, and
   asks for the better list or a tie. It finds only what that person can read.
-- The answer is added to a file on their computer: message ids, the number of
-  words, the length of the last word and the pick. No text is saved.
-- It runs in a terminal only, so that no program or model reads the lists.
+- The answer is added to a file on their computer, one for each relay and
+  account: message ids, the number of words, the length of the last word and the
+  pick. No text is saved.
+- The lists are for a person to judge, so it needs a terminal and refuses an
+  agent's credentials. It can't tell who types the answer.
+- Nothing is compared unless each engine confirms that it answered, so a relay
+  that is part-way through an upgrade gives an error. So does a message that was
+  deleted while the lists were being fetched. Run it again.
 - A search that OpenSearch can't serve, such as a `"quoted phrase"`, is an
   error. Postgres never answers in its place.
 

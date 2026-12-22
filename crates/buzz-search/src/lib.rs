@@ -205,6 +205,16 @@ impl SearchService {
         }
     }
 
+    /// Fail as [`SearchService::search_on`] would if `engine` can't serve
+    /// `query`, without searching.
+    pub async fn ensure_engine_serves(
+        &self,
+        engine: backend::Engine,
+        query: &SearchQuery,
+    ) -> Result<(), SearchError> {
+        self.named_index(engine, query).await.map(drop)
+    }
+
     /// Whether this service has an OpenSearch index, serving or not.
     pub fn has_opensearch(&self) -> bool {
         self.opensearch.is_some()

@@ -1257,12 +1257,16 @@ async fn bridge_query(
     state: Arc<AppState>,
     community: &Community,
     reader: &Keys,
-    filter: Value,
+    filters: Value,
 ) -> (StatusCode, axum::body::Bytes) {
     use tower::ServiceExt;
 
     let host = community.tenant.host();
-    let body = serde_json::to_vec(&[filter]).expect("json");
+    let filters = match filters {
+        Value::Array(filters) => filters,
+        filter => vec![filter],
+    };
+    let body = serde_json::to_vec(&filters).expect("json");
     let url = format!("https://{host}/query");
     let sha = <sha2::Sha256 as sha2::Digest>::digest(&body);
     let auth_event = EventBuilder::new(Kind::HttpAuth, "")
@@ -1458,12 +1462,31 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
     let f = Fixture::on_opensearch_current().await;
     let community = f.community().await;
     let (in_postgres, in_index) = (word("pg"), word("os"));
+    // Before the first post, which caches the channels the owner is in.
+    let friend = Keys::generate();
+    let (dm, _) = f
+        .state
+        .db
+        .open_dm(
+            Scope::Home(community.tenant.community()),
+            &[
+                &community.owner.public_key().to_bytes(),
+                &friend.public_key().to_bytes(),
+            ],
+            &community.owner.public_key().to_bytes(),
+            false,
+            &|_: &str, _: &[u8]| Ok(()),
+        )
+        .await
+        .expect("open the direct message");
     let open = f.post(&community, community.open, &in_postgres).await;
     f.index_as(&community, &open, &in_index, community.open)
         .await;
     let private = f.post(&community, community.private, &in_postgres).await;
     f.index_as(&community, &private, &in_index, community.private)
         .await;
+    let direct = f.post(&community, dm.id, &in_postgres).await;
+    f.index_as(&community, &direct, &in_index, dm.id).await;
 
     let search =
         |engine: &str, word: &str| json!({"kinds": [9], "search": word, "search_backend": engine});
@@ -1519,14 +1542,20 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
             let (status, body) = bridge_query(state, community, &reader, filter.clone()).await;
             let text = String::from_utf8_lossy(&body);
             assert_eq!(status, StatusCode::OK, "{filter}: {text}");
-            let events: Vec<nostr::Event> = serde_json::from_slice(&body).expect("events");
+            // The answer says which engine it is from, even when it is empty.
+            let answer: Value = serde_json::from_slice(&body).expect("answer");
+            assert_eq!(answer["search_backend"], filter["search_backend"]);
+            let events: Vec<nostr::Event> =
+                serde_json::from_value(answer["events"].clone()).expect("events");
             let mut ids: Vec<_> = events.into_iter().map(|event| event.id).collect();
             ids.sort();
             ids
         }
     };
-    let mut both = vec![open.id, private.id];
-    both.sort();
+    let mut all = vec![open.id, private.id, direct.id];
+    all.sort();
+    let mut friends = vec![open.id, direct.id];
+    friends.sort();
     let owner = &community.owner;
     let recorder = DebuggingRecorder::new();
     let mut recorded = Recorded::new(&recorder);
@@ -1537,11 +1566,11 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
         // The named engine answers, and only it.
         assert_eq!(
             hits(owner.clone(), search("postgres", &in_postgres)).await,
-            both
+            all
         );
         assert_eq!(
             hits(owner.clone(), search("opensearch", &in_index)).await,
-            both
+            all
         );
         assert!(hits(owner.clone(), search("postgres", &in_index))
             .await
@@ -1550,13 +1579,14 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
             .await
             .is_empty());
 
-        // The reader's own access holds on both.
+        // The reader's own access holds on both, to direct messages too.
         let outsider = Keys::generate();
         for (engine, word) in [("postgres", &in_postgres), ("opensearch", &in_index)] {
             assert_eq!(
                 hits(outsider.clone(), search(engine, word)).await,
                 [open.id]
             );
+            assert_eq!(hits(friend.clone(), search(engine, word)).await, friends);
         }
 
         // What OpenSearch can't serve is refused, not answered by Postgres.
@@ -1564,7 +1594,7 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
             format!("\"{in_postgres}\""),
             format!("{in_postgres} -other"),
         ] {
-            assert!(hits(owner.clone(), search("postgres", &text)).await == both);
+            assert!(hits(owner.clone(), search("postgres", &text)).await == all);
             refused(state.clone(), search("opensearch", &text)).await;
         }
         let people = json!({"kinds": [0], "search": "ada", "search_backend": "opensearch"});
@@ -1577,7 +1607,26 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
         refused(state.clone(), search("elastic", &in_postgres)).await;
         let no_text = json!({"kinds": [9], "search_backend": "postgres"});
         refused(state.clone(), no_text).await;
+
+        // So is a search that would find nothing without asking the engine.
+        let unreadable = Uuid::new_v4().to_string();
+        let phrase = format!("\"{in_postgres}\"");
+        for nothing in [json!({"limit": 0}), json!({"#h": [unreadable]})] {
+            let with = |mut filter: Value| {
+                let fields = nothing.as_object().expect("an object").clone();
+                filter.as_object_mut().expect("an object").extend(fields);
+                filter
+            };
+            refused(state.clone(), with(has("postgres"))).await;
+            refused(state.clone(), with(search("opensearch", &phrase))).await;
+            let found = hits(owner.clone(), with(search("postgres", &phrase))).await;
+            assert!(found.is_empty());
+        }
     }
+    // One answer can name only one engine.
+    let filters = json!([search("postgres", &in_postgres), {"kinds": [9], "limit": 1}]);
+    let body = refused(state.clone(), filters).await;
+    assert!(body.contains("only filter"), "{body}");
     // Neither serving traffic nor a shadow comparison.
     recorded.collect();
     let counted: Vec<_> = recorded

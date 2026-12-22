@@ -1033,7 +1033,9 @@ fn extract_search_from(
 /// Bridge-only `search_backend` extension, advertised as
 /// `buzz-search-backend`: the engine this search runs on, so a person can
 /// compare the two on their own searches. It is refused when unknown or on a
-/// filter without search text (or `search_has`), like `search_from`.
+/// filter without search text (or `search_has`), like `search_from`. The
+/// answer is `{"search_backend": engine, "events": [...]}`, so a caller can
+/// tell it from an older relay's, which ignores the field.
 fn extract_search_backend(
     raw: &Value,
     filter: &nostr::Filter,
@@ -1927,6 +1929,7 @@ pub async fn query_events(
         Ok(Json(value)) => value
             .get("changes")
             .or_else(|| value.get("summaries"))
+            .or_else(|| value.get("events"))
             .and_then(Value::as_array)
             .map(Vec::len),
         Err(_) => None,
@@ -2144,6 +2147,13 @@ async fn query_member_events(
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "search_backend is not enabled",
+            ));
+        }
+        // The answer names one engine, so it holds one search.
+        if backend.is_some() && filters.len() > 1 {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "search_backend must be in the only filter",
             ));
         }
         // A search that names its engine asks whether that engine supports
@@ -3131,6 +3141,7 @@ async fn handle_bridge_search(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    let mut named_engine = None;
 
     for (raw, filter) in raw_filters.iter().zip(filters) {
         let search_mode = extract_search_mode(raw);
@@ -3156,6 +3167,53 @@ async fn handle_bridge_search(
         }
 
         let limit = buzz_core::filter::clamp_limit(filter.limit, 100, 500);
+        let authors = filter.authors.as_ref().and_then(|au| {
+            if au.is_empty() {
+                None
+            } else {
+                Some(au.iter().map(|a| a.to_bytes().to_vec()).collect::<Vec<_>>())
+            }
+        });
+        let since = filter.since.map(|s| s.as_secs() as i64);
+        let until = filter.until.map(|u| u.as_secs() as i64);
+
+        let git_reader =
+            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
+        let mut search_query = buzz_search::SearchQuery {
+            community: tenant.community(),
+            q: search_text,
+            // Set below.
+            channel_scope: buzz_search::ChannelScope::Channels(Vec::new()),
+            kinds,
+            authors,
+            since,
+            until,
+            page: search_page,
+            per_page: limit,
+            mode: search_mode,
+            sort: extract_search_sort(raw),
+            from: extract_search_from(raw, filter)
+                .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?
+                .map(|kind| buzz_search::AuthorFilter {
+                    kind,
+                    relay: state.relay_keypair.public_key().to_bytes(),
+                }),
+            has: search_has,
+        };
+
+        // Before the searches that find nothing without asking an engine, so
+        // the answer never names one that can't serve the search.
+        let search_backend = extract_search_backend(raw, filter)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        if let Some(engine) = search_backend {
+            state
+                .search
+                .ensure_engine_serves(engine, &search_query)
+                .await
+                .map_err(|e| search_read_error("search error", &e))?;
+            named_engine = Some(engine);
+        }
+
         if limit == 0 {
             continue;
         }
@@ -3170,7 +3228,7 @@ async fn handle_bridge_search(
         // Scope by channel — push the #h tag (intersected with accessible
         // channels) if present, else the community-wide scope.
         let h_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
-        let filter_channel_scope =
+        search_query.channel_scope =
             if let Some(vs) = filter.generic_tags.get(&h_tag).filter(|vs| !vs.is_empty()) {
                 let valid: Vec<uuid::Uuid> = vs
                     .iter()
@@ -3193,41 +3251,6 @@ async fn handle_bridge_search(
                 }
             };
 
-        let authors = filter.authors.as_ref().and_then(|au| {
-            if au.is_empty() {
-                None
-            } else {
-                Some(au.iter().map(|a| a.to_bytes().to_vec()).collect::<Vec<_>>())
-            }
-        });
-        let since = filter.since.map(|s| s.as_secs() as i64);
-        let until = filter.until.map(|u| u.as_secs() as i64);
-
-        let git_reader =
-            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
-        let search_query = buzz_search::SearchQuery {
-            community: tenant.community(),
-            q: search_text,
-            channel_scope: filter_channel_scope,
-            kinds,
-            authors,
-            since,
-            until,
-            page: search_page,
-            per_page: limit,
-            mode: search_mode,
-            sort: extract_search_sort(raw),
-            from: extract_search_from(raw, filter)
-                .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?
-                .map(|kind| buzz_search::AuthorFilter {
-                    kind,
-                    relay: state.relay_keypair.public_key().to_bytes(),
-                }),
-            has: search_has,
-        };
-
-        let search_backend = extract_search_backend(raw, filter)
-            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
         let search_result = match search_backend {
             Some(engine) => {
                 state
@@ -3303,7 +3326,12 @@ async fn handle_bridge_search(
         }
     }
 
-    Ok(Json(Value::Array(events)))
+    Ok(Json(match named_engine {
+        Some(engine) => {
+            serde_json::json!({ "search_backend": engine.label(), "events": events })
+        }
+        None => Value::Array(events),
+    }))
 }
 
 /// Query parameters for the webhook trigger endpoint.

@@ -856,8 +856,8 @@ pub enum MessagesCmd {
     /// Shows the first 5 results of each, without saying which engine they
     /// are from, and asks which list is better. Your answer is added to a
     /// file on this computer with the message ids and the number of words,
-    /// but no text. For a person at a terminal, on a relay that advertises
-    /// `buzz-search-backend`.
+    /// but no text. For a person at a terminal, not with an agent's
+    /// credentials, on a relay that advertises `buzz-search-backend`.
     #[command(
         after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare --summary"
     )]
@@ -868,8 +868,8 @@ pub enum MessagesCmd {
         /// Print how often each engine was picked, instead of searching
         #[arg(long)]
         summary: bool,
-        /// Results file (default: `buzz-cli/search-comparisons.jsonl` in your
-        /// data directory)
+        /// Results file (default: one for each relay and account, under
+        /// `buzz-cli/search-comparisons` in your data directory)
         #[arg(long)]
         file: Option<std::path::PathBuf>,
     },

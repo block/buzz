@@ -1833,7 +1833,7 @@ pub async fn dispatch(
             summary: _,
         } => match query {
             Some(query) => compare::compare(client, &query, file).await,
-            None => compare::summary(file),
+            None => compare::summary(client, file),
         },
         MessagesCmd::Vote { event, direction } => {
             cmd_vote_on_post(client, &event, &direction).await
