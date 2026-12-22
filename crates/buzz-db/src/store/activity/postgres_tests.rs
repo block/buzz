@@ -2822,6 +2822,232 @@ async fn activity_one_mention_reads_on_its_own() {
     assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
 }
 
+/// A `since` read that found a change names the unread mentions, exactly those
+/// the feed shows unread, so an open feed is not read again. Mutations, each
+/// RED: leave out those the totals leave out, or name them only when the read
+/// counts.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_names_the_unread_mentions() {
+    let f = fixture().await;
+    f.list().await;
+    let target = |channel: Uuid, root: Option<&Event>| ReadTarget {
+        channel_id: channel,
+        root_id: root.map(|root| root.id.to_hex()),
+    };
+    let through = |target: ReadTarget, message: &Event| ReadIntent::MarkThrough {
+        target,
+        message_id: message.id.to_hex(),
+    };
+    let read = |target: ReadTarget, message: &Event| ReadIntent::MarkRead {
+        target,
+        message_id: message.id.to_hex(),
+    };
+    let unread_from = |target: ReadTarget, message: &Event| ReadIntent::MarkUnread {
+        target,
+        message_id: Some(message.id.to_hex()),
+    };
+    // Age every stamp out of the commit-skew window, then take a marker. The
+    // messages age with their mentions, so "unread from here" still finds them.
+    let marker = async || {
+        f.age().await;
+        sqlx::query(
+            "UPDATE events SET received_at = received_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
+        .await
+        .expect("age messages");
+        f.list().await.marker.expect("marker")
+    };
+    let since = async |marker: Marker, kinds: &[RowKind]| {
+        let query = Query {
+            kinds: kinds.to_vec(),
+            select: Select::Since(marker),
+        };
+        let page = f.read(&query).await;
+        if let Some(unread) = &page.unread_mentions {
+            let feed: Vec<String> = f.mention_ids(true).await.into_iter().map(|m| m.0).collect();
+            assert_eq!(unread.ids, feed, "as the feed shows them");
+        }
+        page
+    };
+    let named = |page: Page| page.unread_mentions.expect("a change names them").ids;
+    let after = async |intent: ReadIntent| {
+        let marker = marker().await;
+        assert!(f.changed(intent).await);
+        named(since(marker, &RowKind::LIST).await)
+    };
+    let ids = |events: &[&Event]| -> Vec<String> {
+        events.iter().map(|event| event.id.to_hex()).collect()
+    };
+
+    assert!(f.list().await.unread_mentions.is_none(), "`since` only");
+    let start = marker().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    let page = since(start, &RowKind::LIST).await;
+    let reach = page.unread_mentions.as_ref().expect("list").after;
+    assert_eq!(named(page), ids(&[&shout]));
+    let started: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT started_at FROM personal_read_accounts WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("account start");
+    assert_eq!(reach, started.timestamp(), "it reaches the account's start");
+    let start = marker().await;
+    let idle = since(start, &RowKind::LIST).await;
+    assert!(idle.unread_mentions.is_none(), "idle");
+
+    let home = || target(f.channel, None);
+    let elsewhere = f.channel().await;
+    let noise = f.event(&f.other, 9, "noise", 30, vec![]);
+    f.store(&noise, elsewhere, None).await;
+    let unread = after(through(target(elsewhere, None), &noise)).await;
+    assert_eq!(unread, ids(&[&shout]), "a read elsewhere");
+    assert!(after(read(home(), &shout)).await.is_empty(), "on its own");
+    assert_eq!(after(unread_from(home(), &shout)).await, ids(&[&shout]));
+    assert!(after(through(home(), &shout)).await.is_empty(), "channel");
+
+    // A read of threads alone counts nothing for a channel's change, and
+    // still names its mention.
+    let start = marker().await;
+    assert!(f.changed(unread_from(home(), &shout)).await);
+    let page = since(start, &[RowKind::Thread]).await;
+    assert!(page.totals.is_none());
+    assert_eq!(named(page), ids(&[&shout]));
+
+    // My own post reads the channel without moving my counter, once it is no
+    // longer marked unread.
+    assert!(f.changed(through(home(), &shout)).await);
+    let again = f.event(&f.other, 9, "you again", 35, vec![f.tag_me()]);
+    f.store(&again, f.channel, None).await;
+    assert_eq!(f.mention_ids(true).await.len(), 1);
+    let start = marker().await;
+    f.post(&f.me, "on it", 40).await;
+    assert!(named(since(start, &RowKind::LIST).await).is_empty());
+    assert!(named(since(start, &[RowKind::Thread]).await).is_empty());
+
+    // The totals leave out an archived channel and a hidden DM. The feed
+    // still shows their mentions unread, so they are still named.
+    let archived = f.channel().await;
+    let hidden = f.channel().await;
+    sqlx::query("UPDATE channels SET channel_type = 'dm' WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(hidden)
+        .execute(&f.pool)
+        .await
+        .expect("make it a DM");
+    let old = f.event(&f.other, 9, "before the archive", 50, vec![f.tag_me()]);
+    f.store(&old, archived, None).await;
+    let aside = f.event(&f.other, 9, "between us", 60, vec![f.tag_me()]);
+    f.store(&aside, hidden, None).await;
+    let start = marker().await;
+    f.db.archive_channel(crate::Scope::Channel(f.community, archived))
+        .await
+        .expect("archive channel");
+    f.db.hide_dm(
+        crate::Scope::Channel(f.community, hidden),
+        &f.me.public_key().to_bytes(),
+    )
+    .await
+    .expect("hide dm");
+    let page = since(start, &RowKind::LIST).await;
+    assert_eq!(page.totals.expect("totals").mention, 0);
+    let unread = page.unread_mentions.as_ref().expect("list");
+    assert_eq!(unread.channels, [hidden, archived].into());
+    assert_eq!(named(page), ids(&[&aside, &old]));
+    let unread = after(read(target(archived, None), &old)).await;
+    assert_eq!(unread, ids(&[&aside]), "read in the archived channel");
+
+    // Starting over names none: the client reads its open feed again.
+    let page = since(Marker { seq: 0, micros: 0 }, &RowKind::LIST).await;
+    assert!(page.reset && page.unread_mentions.is_none());
+}
+
+/// The unread mentions a `since` read names stop at a cap and at the scan's
+/// bound, and `after` says where, so a client does not take the older ones it
+/// did not name for read. Mutations, each RED: report the floor at either
+/// bound.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_says_how_far_back_its_unread_mentions_reach() {
+    let f = fixture().await;
+    let marker = f.list().await.marker.expect("marker");
+    let model = f.post(&f.other, "model", 10).await;
+    sqlx::query(
+        "UPDATE personal_read_accounts SET started_at = now() - interval '1 day' \
+         WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("start earlier");
+    // One unread mention a second, newest first.
+    let most = MAX_UNREAD_MENTIONS as i64;
+    let arrivals: Vec<(Vec<u8>, DateTime<chrono::Utc>)> = sqlx::query_as(
+        "WITH added AS ( \
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                received_at, channel_id) \
+            SELECT e.community_id, sha256(n::text::bytea), e.pubkey, \
+                now() - n * interval '1 second', e.kind, e.tags, e.content, e.sig, \
+                now() - n * interval '1 second', e.channel_id \
+            FROM events e, generate_series(1, $4) AS n WHERE e.community_id = $1 AND e.id = $3 \
+            RETURNING id, created_at, channel_id, received_at), \
+         tagged AS ( \
+            INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+            SELECT $1, $2, id, created_at, channel_id, 9, received_at FROM added) \
+         SELECT id, received_at FROM added ORDER BY received_at DESC",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_hex())
+    .bind(model.id.as_bytes().as_slice())
+    .bind(most + 100)
+    .fetch_all(&f.pool)
+    .await
+    .expect("add mentions");
+    let since = async || {
+        let query = Query {
+            select: Select::Since(marker),
+            ..all()
+        };
+        f.read(&query).await
+    };
+    let page = since().await;
+    assert_eq!(page.totals.expect("totals").mention, MAX_MENTIONS);
+    let unread = page.unread_mentions.expect("list");
+    let newest = &arrivals[..MAX_UNREAD_MENTIONS];
+    let ids: Vec<String> = newest.iter().map(|(id, _)| hex::encode(id)).collect();
+    assert_eq!(unread.ids, ids);
+    assert_eq!(unread.after, newest[newest.len() - 1].1.timestamp());
+
+    // A full scan of newer mentions that cannot be shown hides them all.
+    let oldest: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "WITH added AS ( \
+            INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+            SELECT $1, $2, sha256(('gone' || n)::bytea), now(), $3, 9, \
+                now() + n * interval '1 millisecond' \
+            FROM generate_series(1, $4) AS n RETURNING received_at) \
+         SELECT min(received_at) FROM added",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_hex())
+    .bind(f.channel)
+    .bind(MENTION_SCAN)
+    .fetch_one(&f.pool)
+    .await
+    .expect("add unshowable mentions");
+    let unread = since().await.unread_mentions.expect("list");
+    assert!(unread.ids.is_empty());
+    assert_eq!(unread.after, oldest.timestamp());
+}
+
 /// Marking a message unread brings it and everything after it back on every
 /// device, never reading what came before it.
 #[tokio::test]
@@ -2941,6 +3167,7 @@ async fn activity_a_thread_mention_is_read_with_its_thread() {
     .expect("age my part in it");
     f.quiet().await;
     let marker = f.list().await.marker.expect("marker");
+    assert_eq!(f.mention_ids(true).await, [(aside.id.to_hex(), true)]);
     assert_eq!(
         f.intent(mark_read(Some(&theirs), &aside)).await,
         IntentOutcome::Applied
@@ -2957,6 +3184,8 @@ async fn activity_a_thread_mention_is_read_with_its_thread() {
         .rows
         .iter()
         .any(|row| row.id == f.channel.to_string()));
+    let unread = changed.unread_mentions.expect("list");
+    assert!(unread.ids.is_empty(), "read: {unread:?}");
     let stamped: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM personal_read_frontiers \
          WHERE community_id = $1 AND actor = $2 AND root_id = $3 AND seq > 0",

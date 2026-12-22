@@ -2037,6 +2037,9 @@ pub struct AppState {
     /// through it lets tests wait for every send to finish and then count
     /// what arrived; nothing waits on it in production.
     pub read_state_signal_tasks: tokio_util::task::TaskTracker,
+    /// The read-state signals this process is about to send, one per person,
+    /// each by the content it will carry (`api::buzz_v1::signal`).
+    pub(crate) read_state_signals_pending: Arc<DashMap<(CommunityId, nostr::PublicKey), String>>,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
     pub(crate) nip_fi_candidate_lookups: Arc<crate::nip_fi_core::CandidateLookups>,
@@ -2348,6 +2351,7 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             read_state_signal_tasks: tokio_util::task::TaskTracker::new(),
+            read_state_signals_pending: Arc::default(),
             nip_fi_shadow_sessions: Arc::default(),
             nip_fi_candidate_lookups: Arc::new(crate::nip_fi_core::CandidateLookups::new(
                 shared_read_wait,
