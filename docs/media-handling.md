@@ -188,20 +188,15 @@ other tag.
   their widths. Use emoji for custom emoji and the thumbnail for avatars.
 - **Read the content type, not the URL.** A variant URL can return the
   original's bytes, for example a GIF from `.emoji.webp`.
-- **Don't load the same bytes twice.** Medium and large can carry the
-  original's bytes ([rules for every variant](#rules-for-every-variant)).
-  Before loading the original or a larger variant for a viewer, zoom or
-  preload, keep the copy already loaded or still downloading when any of
-  these holds:
-  - **Its bytes hash to the URL's SHA-256**, so it is the original. When
-    `imeta` has `size`, compare the length first, so a built variant is never
-    hashed.
-  - **Its decoded long edge is not the variant's.** A built variant's long
-    edge is exactly the variant's, so the copy is the original. A browser
-    `<img>` exposes this but not the bytes.
-  - **`imeta` `dim` fits within the variant's long edge**, so the original
-    has no more pixels than the copy. The author writes `dim`, so it may only
-    skip a larger download, never replace a variant with the original.
+- **Avoid downloading the same image twice.** Medium and large can already be
+  the original ([rules for every variant](#rules-for-every-variant)). When a
+  client can tell that the copy it has, or is still downloading, is the
+  original or has as many pixels, it should reuse that copy instead of loading
+  the original or a larger variant. How it tells is up to the client: the
+  bytes may match the hash in the URL, or the image may not be the size a
+  resized variant would be. This is best effort; when unsure, load the file
+  the view needs. The sender's `imeta` is only a hint: it may save a download,
+  but never justify loading the original where a variant would do.
 - **Fall back to the original** when a variant returns 404. Relays without
   variants still serve the thumbnail and the original. For emoji, a client
   may show a placeholder instead.
