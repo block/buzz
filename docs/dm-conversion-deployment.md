@@ -20,16 +20,17 @@ advertises conversions as soon as it runs the conversion release.
 
 ## Before the conversion release
 
-Deploy the reader release and wait until no older relay pod serves. Check every
-pod, not one answer from the public address: `/_status` on the health listener
-gives `build.source_sha` (see [deployment-identity.md](deployment-identity.md)),
-and that commit must contain #10584:
+Deploy the reader release. For each serving pod, read `build.source_sha` from
+`/_status` on its [health listener](deployment-identity.md#runtime-inspection).
+In an up-to-date checkout, set the shell variable `source_sha` to that pod's
+40-character commit SHA and run this check for #10584.
 
 ```sh
-git merge-base --is-ancestor <#10584 merge commit> <source_sha>
+git merge-base --is-ancestor bd8eacf3e3a3d8f916ff3917c891455adca07eca "$source_sha"
 ```
 
-NIP-11 also has `source_sha`, but it describes only the pod that answered.
+Proceed only if the command exits with status 0 for every serving pod.
+The public NIP-11 response describes only the pod that answered.
 
 ## Upgrading from an older version
 
