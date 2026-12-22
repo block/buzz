@@ -397,8 +397,9 @@ pub(crate) fn close_overflowed_mention_subscription(
 /// loss. The rest runs off the fan-out path: wait up to
 /// [`ADDRESSED_REPLAY_ROOM_WAIT`] for room, outside the lifecycle lock, then
 /// under it retire the holder, if it is still the registration that lost the
-/// frame, and queue `CLOSED` with [`crate::addressed::LINK_LOST`]. The client resubscribes and replays from
-/// before the loss; the connection's other subscriptions are untouched.
+/// frame, and queue `CLOSED` with [`crate::addressed::LINK_LOST`]. The client
+/// resubscribes and replays from before the loss; the connection's other
+/// subscriptions are untouched.
 /// Only when no room comes in time does the connection end (counted in
 /// `buzz_addressed_buffer_disconnects_total{stage="live"}`). A holder that a
 /// same-ID REQ replaced in the meantime was already retired by it, and one

@@ -203,8 +203,9 @@ read below and, once a page is full, to page back.
 `unsupported:` is final for that connection, because a relay process decides
 once, at start, whether group mentions are on: repeating the same REQ there
 gets the same answer. A client that is refused, by a REQ or by `POST /query`,
-MUST keep the reader's direct mentions working: it falls back to the plain
-filter, `buzz:mentions` alone, from its last valid cursor. It has no live
+MUST keep the reader's direct mentions working, from its last valid cursor: it
+sends the REQ again with `buzz:mentions` alone, and reads history with neither
+marker (`POST /query` does not know `buzz:mentions` alone). It has no live
 group mentions until it connects again and finds `reader_groups` advertised.
 It then returns to the pair and reads the group history of the gap.
 
