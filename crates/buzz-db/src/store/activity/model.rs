@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
@@ -14,6 +16,8 @@ pub const MAX_LIMIT: usize = 500;
 pub const MAX_SINCE_ROWS: usize = 1000;
 /// Largest unread mention total reported.
 pub const MAX_MENTIONS: u32 = 99;
+/// Most unread mentions a `since` read names.
+pub const MAX_UNREAD_MENTIONS: usize = 500;
 /// How far back a `since` marker may reach, and how long a thread in the
 /// default state stays live after the person last engaged with it.
 pub const HORIZON_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -297,6 +301,21 @@ pub struct Page {
     pub marker: Option<Marker>,
     /// The marker was too old, or too much changed: start over.
     pub reset: bool,
+    /// With a `since` read that may have found a mention read or unread.
+    pub unread_mentions: Option<UnreadMentions>,
+}
+
+/// The person's newest unread mentions, those the totals leave out included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnreadMentions {
+    /// Message ids, newest first.
+    pub ids: Vec<String>,
+    /// How far back `ids` reaches, Unix seconds: a mention whose `at` is later
+    /// and that is not named is read.
+    pub after: i64,
+    /// The channels of `ids`, for the membership recheck. Not on the wire.
+    #[serde(skip)]
+    pub channels: BTreeSet<Uuid>,
 }
 
 /// Database facts every query of one read shares.
