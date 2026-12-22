@@ -163,8 +163,9 @@ The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
 conversation and thread rows, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
-events to its rows uses the same rule (below). Push does not use it yet: it
-still wakes for a reply for agents only.
+events to its rows uses the same rule (below). An agents-only reply can
+still wake a phone unless [agents-only filtering](#push) is enabled and
+the lease opts in. A direct mention in a reply still qualifies.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -740,6 +741,34 @@ user actually saw. `mark_through` takes the greatest; only
 `mark_unread` with a message moves a position back. Arrival is the accepting
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
+
+### Push
+
+Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
+`BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
+relay skips messages tagged `["audience","agents"]` unless they mention
+the lease author directly with a `p` tag. Group membership and workflow
+owner attribution do not count as direct mentions. An
+agents-only thread title stays quiet even when it mentions the reader.
+Subscriptions, including the phone's DM mute choices, still determine
+which messages can match. Already queued wakes keep their delivery rules.
+
+#### Older phones and deploy order
+
+Before deploying the relay, apply the nullable lease migration. Leave
+`push_leases.skip_aware_generation` in place on rollback. Once SQLx records
+the migration, disable startup migrations on any older binary **before**
+restarting it. Set `BUZZ_AUTO_MIGRATE=false` or set `migrate.autoMigrate=false` in Helm.
+Otherwise the [older migrator](database.md#5-every-schema-change-is-backward-compatible-with-the-running-app)
+fails at startup with `VersionMissing`, even after all v2 leases expire.
+
+A renewal by an older relay changes the generation, so the previous
+opt-in no longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
+node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
+extension signals lease support alone. Before opting in, clients that
+need signed preview lookups must also check for `buzz-v1-push-eligible`.
+On rollback stop advertising first and serve existing leases until they
+expire.
 
 ## Moving over from NIP-RS
 

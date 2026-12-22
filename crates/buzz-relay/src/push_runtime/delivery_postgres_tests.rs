@@ -328,6 +328,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    skip_aware: false,
                     groups: false,
                 },
             )
@@ -521,6 +522,7 @@ async fn channel_member_wakes_follow_the_connection_gate() {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    skip_aware: false,
                     groups: false,
                 },
             )
@@ -719,6 +721,7 @@ impl GroupDelivery {
                         max_class: "default",
                         subscriptions: &subscription,
                         groups: opted_in,
+                        skip_aware: false,
                     },
                 )
                 .await

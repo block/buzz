@@ -206,6 +206,7 @@ async fn activate_lease(
                 endpoint_grant: "test-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                skip_aware: false,
                 groups: false,
             },
         )
