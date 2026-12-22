@@ -550,12 +550,14 @@ membership of the group, which begins at their most recent join: joining
 never brings in a group's earlier mentions, and leaving and rejoining moves
 the start to the rejoin. A group counts whether or not it is mentionable now,
 so mentions already received stay when `mentionable` is turned off. A member
-who leaves stops receiving the group's events, though delivery may continue
-briefly after leaving, and their earlier group mentions leave history too
-(after the same short delay), while the mentions that `p`-tag them stay. A
+who leaves stops receiving the group's events, and their earlier group
+mentions leave history too (after up to 10 seconds), while the mentions that `p`-tag them stay. A
 message does not mention its own author through a group. `POST /query` reads
 the same pair as history.
-With group mentions off, `buzz:mentions-groups` is an ordinary `#t` value. A relay advertises it as
+With group mentions off the relay refuses the pair (`unsupported: group
+mentions are not enabled`, HTTP 400 on `POST /query`), and the reader's direct
+mentions are read with `buzz:mentions` alone; `buzz:mentions-groups` alone is
+an ordinary `#t` value. A relay advertises the second marker as
 `live_mentions.reader_groups` in NIP-11, only while group mentions are on.
 
 A relay with group mentions on advertises `buzz-mentionable-groups` in

@@ -64,22 +64,19 @@ fn read_failed(
     db_read_error("query error", e)
 }
 
-/// Whether a filter of the request carries `buzz:mentions-groups`, which counts
-/// only while group mentions are on (`mentionable_groups`): with the switch off
-/// the value is an ordinary `#t` constraint, as on a relay without this
-/// feature.
+/// Whether a filter of the request is for [`query`]: it carries
+/// `buzz:mentions-groups` and group mentions are on (`mentionable_groups`), or
+/// it carries the marker pair and they are off, which [`query`] refuses. With
+/// them off a lone value is an ordinary `#t` constraint, as on a relay without
+/// this feature.
 pub(super) fn requested(filters: &[Value], mentionable_groups: bool) -> bool {
-    mentionable_groups
-        && filters.iter().any(|filter| {
-            filter
-                .get("#t")
-                .and_then(Value::as_array)
-                .is_some_and(|values| {
-                    values
-                        .iter()
-                        .any(|value| value.as_str() == Some(crate::addressed::GROUPS_MARKER))
-                })
-        })
+    filters.iter().any(|filter| {
+        let values = filter.get("#t").and_then(Value::as_array);
+        let has =
+            |marker| values.is_some_and(|values| values.iter().any(|v| v.as_str() == Some(marker)));
+        has(crate::addressed::GROUPS_MARKER)
+            && (mentionable_groups || has(crate::addressed::MARKER))
+    })
 }
 
 pub(crate) async fn query(

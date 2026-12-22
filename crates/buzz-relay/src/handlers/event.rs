@@ -24,7 +24,7 @@ use nostr::{Event, PublicKey};
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::state::AppState;
-use crate::subscription::FanoutMatch;
+use crate::subscription::{FanoutMatch, FanoutRoute};
 
 use super::ingest::{reject_with_transport, IngestAuth, IngestError};
 
@@ -177,7 +177,6 @@ pub async fn filter_fanout_by_access(
             key,
             generation: 0,
             addressed: false,
-            groups: Vec::new(),
             holder_addressed: false,
         })
         .collect();
@@ -320,7 +319,7 @@ async fn route_fanout_stages(
 /// Deliver one fan-out batch through [`route_fanout_stages`], serializing the
 /// event lazily once and sending ordinary/JWT frames immediately before any
 /// virtual grant check starts.
-async fn deliver_fanout_matches(
+pub(super) async fn deliver_fanout_matches(
     state: &AppState,
     community_id: CommunityId,
     stored: &StoredEvent,
@@ -390,7 +389,7 @@ async fn gate_addressed_recipients(
             // answer for the ID: the lookups below await, and a same-ID REQ
             // may have replaced the holder (delivery is fenced on its
             // generation).
-            if !found.addressed && found.groups.is_empty() {
+            if !found.addressed {
                 return None;
             }
             let conn_id = found.conn_id();
@@ -403,12 +402,7 @@ async fn gate_addressed_recipients(
     // One access read per reader, however many of its subscriptions match,
     // and several readers at once, so a cold cache after a rollout does not
     // hold the worker for one read per reader in turn.
-    let distinct: std::collections::HashSet<Vec<u8>> = readers
-        .iter()
-        .zip(&matches)
-        .filter(|(_, found)| found.addressed)
-        .filter_map(|(reader, _)| reader.clone())
-        .collect();
+    let distinct: std::collections::HashSet<Vec<u8>> = readers.iter().flatten().cloned().collect();
     let lookups = distinct.into_iter().map(|pubkey| async move {
         let verdict = match state
             .can_read_channel_cached(community_id, &pubkey, channel_id)
@@ -431,107 +425,23 @@ async fn gate_addressed_recipients(
             .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
             .collect()
             .await;
-    let author = stored_event.event.pubkey.to_bytes();
-    let member_groups = reader_group_sets(state, community_id, &readers, &matches).await;
     let mut passed = Vec::with_capacity(matches.len());
     let mut unverified = Vec::new();
     for (found, reader) in matches.into_iter().zip(&readers) {
-        if !found.addressed && found.groups.is_empty() {
+        if !found.addressed {
             passed.push(found);
             continue;
         }
         let Some(pubkey) = reader else {
             continue;
         };
-        // A channel scope's match was gated by channel access already; only
-        // an addressed match must prove it here.
-        if found.addressed {
-            match readable.get(pubkey).copied().flatten() {
-                Some(true) => {}
-                Some(false) => continue,
-                None => {
-                    unverified.push(found);
-                    continue;
-                }
-            }
-        }
-        // A match that came only through the reader's groups is a mention
-        // only while the reader is in one of the groups the event names, and
-        // never of the reader's own message.
-        if found.groups.is_empty() {
-            passed.push(found);
-            continue;
-        }
-        if pubkey.as_slice() == author.as_slice() {
-            continue;
-        }
-        match member_groups.get(pubkey) {
-            // Only a group the reader was in when the relay received the event
-            // counts: joining never brings in a group's earlier mentions.
-            Some(Some(mine))
-                if found.groups.iter().any(|group| {
-                    mine.get(group)
-                        .is_some_and(|start| *start <= stored_event.received_at)
-                }) =>
-            {
-                passed.push(found)
-            }
-            // Not in any group the event names: no mention for this reader.
-            // The subscription stays open; a reader who left a group simply
-            // stops receiving its events.
-            Some(Some(_)) => {}
-            // A failed lookup fails closed.
-            _ => unverified.push(found),
+        match readable.get(pubkey).copied().flatten() {
+            Some(true) => passed.push(found),
+            Some(false) => {}
+            None => unverified.push(found),
         }
     }
     (passed, unverified)
-}
-
-/// The groups each reader of a reader-groups match is in, among the groups
-/// the matches name: one check per reader, from the reader's cached member
-/// set (`groups::reader_groups_cached`, never a per-reader database confirm),
-/// several readers at once. `None` for a reader whose lookup failed.
-async fn reader_group_sets(
-    state: &AppState,
-    community_id: CommunityId,
-    readers: &[Option<Vec<u8>>],
-    matches: &[FanoutMatch],
-) -> std::collections::HashMap<
-    Vec<u8>,
-    Option<std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>>>,
-> {
-    use futures_util::StreamExt as _;
-    let mut by_reader: std::collections::HashMap<Vec<u8>, Vec<uuid::Uuid>> =
-        std::collections::HashMap::new();
-    for (reader, found) in readers.iter().zip(matches) {
-        if let (Some(pubkey), false) = (reader, found.groups.is_empty()) {
-            by_reader
-                .entry(pubkey.clone())
-                .or_default()
-                .extend(&found.groups);
-        }
-    }
-    let lookups = by_reader.into_iter().map(|(pubkey, groups)| async move {
-        let groups = match super::groups::reader_groups_cached(
-            state,
-            community_id,
-            &pubkey,
-            &groups,
-        )
-        .await
-        {
-            Ok(groups) => Some(groups),
-            Err(e) => {
-                warn!(error_kind = %e.kind(), "addressed fan-out: group membership lookup failed");
-                None
-            }
-        };
-        (pubkey, groups)
-    });
-    futures_util::stream::iter(lookups)
-        .buffer_unordered(ADDRESSED_ACCESS_LOOKUPS)
-        .collect()
-        .await
 }
 
 /// The access gate behind [`check_fanout_access`] for channel and global
@@ -761,6 +671,7 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
     community_id: CommunityId,
     stored: &StoredEvent,
 ) {
+    super::group_fanout::enqueue(state, community_id, stored, FanoutRoute::Local);
     let matches = state.sub_registry.fan_out_scoped(community_id, stored);
     match deliver_fanout_matches(state, community_id, stored, matches, None).await {
         Ok((delivered, drop_count)) => {
@@ -898,8 +809,9 @@ pub(crate) async fn deliver_pubsub_event(
     state: &Arc<AppState>,
     community_id: CommunityId,
     stored: &StoredEvent,
-    route: crate::subscription::FanoutRoute,
+    route: FanoutRoute,
 ) {
+    super::group_fanout::enqueue(state, community_id, stored, route);
     let matches = state
         .sub_registry
         .fan_out_routed(community_id, stored, route);
@@ -999,6 +911,7 @@ async fn dispatch_persistent_event_inner(
     };
     super::artifact_sync::publish_reliably(state, tenant, topic, stored_event).await;
 
+    super::group_fanout::enqueue(state, tenant.community(), stored_event, FanoutRoute::Local);
     let matches = state
         .sub_registry
         .fan_out_scoped(tenant.community(), stored_event);

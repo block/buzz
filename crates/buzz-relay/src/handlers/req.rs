@@ -668,8 +668,8 @@ pub async fn handle_admitted_req(
         })
         .collect();
     // The group side registers under one community-wide key per kind; each
-    // delivery is gated on the reader's cached groups (see
-    // `event::gate_addressed_recipients`).
+    // delivery is gated on the reader's membership of a group the event names
+    // (see `group_fanout`).
     if let Some(side) = &group_side {
         live_filters.push((
             side.live_filter(),

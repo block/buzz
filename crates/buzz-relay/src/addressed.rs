@@ -94,6 +94,12 @@ pub fn descriptor(send_buffer_size: usize, mentionable_groups: bool) -> serde_js
 /// not serve live mentions.
 pub const NOT_ENABLED: &str = "unsupported: live mention subscriptions are not enabled";
 
+/// The refusal of the marker pair while the relay has group mentions off: a
+/// REQ's CLOSED reason, and a `POST /query`'s 400. `unsupported:` tells a
+/// client that asking again on this connection cannot help; it reads its
+/// direct mentions with [`MARKER`] alone meanwhile (NIP-LM).
+pub const GROUPS_NOT_ENABLED: &str = "unsupported: group mentions are not enabled";
+
 /// The CLOSED reason for an addressed REQ past the per-connection limit.
 pub const TOO_MANY_SUBSCRIPTIONS: &str =
     "restricted: too many live mention subscriptions on this connection";
@@ -131,10 +137,19 @@ pub fn is_addressed_event(event: &nostr::Event, mentionable_groups: bool) -> boo
 
 /// Whether `filter` carries the reader-groups marker, which counts only while
 /// the relay has group mentions on (`mentionable_groups`). With the switch off
-/// the value is an ordinary `#t` constraint, as on a relay without this
-/// feature.
+/// a lone value is an ordinary `#t` constraint, as on a relay without this
+/// feature, and the pair is refused ([`asks_for_groups_while_off`]).
 pub fn has_groups_marker(filter: &Filter, mentionable_groups: bool) -> bool {
     mentionable_groups && marker_values(filter).is_some_and(|values| values.contains(GROUPS_MARKER))
+}
+
+/// Whether `filter` carries both markers while the relay has group mentions off
+/// (`mentionable_groups`). Only a client of this feature sends the pair, on
+/// the word of a relay that has it on: reading it as `buzz:mentions` with one
+/// more `#t` constraint would match nothing and look like no mentions at all,
+/// direct ones included, so it is refused.
+pub fn asks_for_groups_while_off(filter: &Filter, mentionable_groups: bool) -> bool {
+    !mentionable_groups && has_marker(filter) && has_groups_marker(filter, true)
 }
 
 /// Whether any of `filters` asks for the mentions of the reader's groups.
@@ -163,7 +178,7 @@ pub fn any_marker(filters: &[Filter], mentionable_groups: bool) -> bool {
 ///
 /// [`GROUPS_MARKER`] asks for the mentions of the reader's groups too. It is
 /// recognized only while the relay has group mentions on (`mentionable_groups`;
-/// with it off the value is an ordinary `#t` constraint and is not stripped).
+/// with it off the pair is refused with [`GROUPS_NOT_ENABLED`]).
 /// It must sit beside [`MARKER`]. It requires `#p` to be exactly `reader` (the
 /// authenticated pubkey, hex) and forbids `#g`; `kinds` may then also name the
 /// kinds that mention groups, and each side reads only its own kinds (see
@@ -173,6 +188,12 @@ pub fn parse_req(
     mentionable_groups: bool,
     reader: &str,
 ) -> Result<Filter, String> {
+    if filters
+        .iter()
+        .any(|f| asks_for_groups_while_off(f, mentionable_groups))
+    {
+        return Err(GROUPS_NOT_ENABLED.to_string());
+    }
     let [filter] = filters else {
         return Err(
             "invalid: a buzz:mentions filter must be the only filter in its REQ".to_string(),
@@ -407,23 +428,18 @@ mod tests {
             err.starts_with("invalid:") && err.contains("beside"),
             "{err}"
         );
-        // Switch off: the value is not a marker. The pair is a plain mentions
-        // filter that keeps the second value as an ordinary `#t` constraint,
-        // as on a relay without the feature.
-        let off = parse_req(
-            &[filter(groups_filter(serde_json::json!({})))],
-            false,
-            &reader(),
-        )
-        .expect("the pair is a mentions read with an extra #t");
-        let t = off
-            .generic_tags
-            .get(&SingleLetterTag::lowercase(Alphabet::T))
-            .unwrap();
-        assert_eq!(t.iter().collect::<Vec<_>>(), [GROUPS_MARKER]);
-        // And its own-pubkey and kinds rules are not the groups rules.
-        let other = groups_filter(serde_json::json!({"#p": [format!("{:064x}", 99)]}));
-        assert!(parse_req(&[filter(other)], false, &reader()).is_ok());
+        // Switch off: the pair is refused, whatever else is wrong with the REQ,
+        // so the client falls back instead of reading an empty page.
+        let pair = filter(groups_filter(serde_json::json!({})));
+        for filters in [
+            vec![pair.clone()],
+            vec![pair, filter(serde_json::json!({"kinds": [1]}))],
+        ] {
+            let err = parse_req(&filters, false, &reader()).expect_err("switch off");
+            assert_eq!(err, GROUPS_NOT_ENABLED);
+        }
+        // The marker alone is served as ever.
+        assert!(parse_req(&[filter(opted_in())], false, &reader()).is_ok());
         // `#p` someone else, two values, or beside the reader.
         for bad in [p(2).remove(1), format!("{:064x}", 99)] {
             let err = ok(groups_filter(serde_json::json!({"#p": [bad]}))).expect_err("p");
@@ -487,8 +503,8 @@ mod tests {
         assert!(!has_marker(&lone));
         assert!(!any_marker(std::slice::from_ref(&lone), false));
         assert!(!wants_reader_groups(std::slice::from_ref(&lone), false));
-        // The pair is a mentions REQ either way; only the groups side needs
-        // the switch.
+        // The pair is a mentions REQ either way, which `parse_req` refuses
+        // with the switch off.
         let pair = filter(groups_filter(serde_json::json!({})));
         assert!(any_marker(std::slice::from_ref(&pair), false));
         assert!(!wants_reader_groups(std::slice::from_ref(&pair), false));

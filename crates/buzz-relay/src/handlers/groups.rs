@@ -362,33 +362,6 @@ pub(crate) async fn require_person_joining(
     Ok(put_error(None, owner))
 }
 
-/// Which of `groups` `pubkey` is a member of now, each with when the reader's
-/// current membership began, from the reader's cached member set (any role but
-/// `writer`, which a group never gives; see `AppState::member_groups_cached`):
-/// the one group-membership check behind a live mention delivery through the
-/// reader's groups. A caller delivers a group mention only if the start is at
-/// or before the event's `received_at`.
-///
-/// It never confirms a miss against the database. A reader is checked for
-/// every event that names a group, so a confirm for each reader who is not in
-/// it would turn one group mention into one database read per subscribed
-/// non-member. The cache bounds a join's delay (10 seconds at most, less when
-/// the invalidation arrives), and a leave takes effect at the next event
-/// after the cache drops the group.
-pub(crate) async fn reader_groups_cached(
-    state: &AppState,
-    community: CommunityId,
-    pubkey: &[u8],
-    groups: &[uuid::Uuid],
-) -> Result<std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::Utc>>, buzz_db::DbError>
-{
-    let cached = state.member_groups_cached(community, pubkey).await?;
-    Ok(groups
-        .iter()
-        .filter_map(|group| Some((*group, *cached.get(group)?)))
-        .collect())
-}
-
 /// Refuses a group create whose creator or initial members include an agent.
 pub(crate) async fn require_people(
     state: &Arc<AppState>,

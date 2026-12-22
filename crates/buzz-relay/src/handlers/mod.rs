@@ -48,6 +48,8 @@ mod git_grant_postgres_tests;
 mod governance;
 #[cfg(test)]
 mod governance_postgres_tests;
+/// Live delivery of group mentions, off the ordinary fan-out path.
+pub mod group_fanout;
 #[cfg(test)]
 mod group_gates_postgres_tests;
 #[cfg(test)]

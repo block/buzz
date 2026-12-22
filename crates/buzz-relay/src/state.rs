@@ -1982,6 +1982,10 @@ pub struct AppState {
     /// [`AppState::mesh`].
     pub mesh: Arc<std::sync::OnceLock<crate::mesh_boot::MeshHandle>>,
 
+    /// Queue of the events whose group mentions this node still has to
+    /// deliver (see [`crate::handlers::group_fanout`]).
+    pub group_fanout: Arc<crate::handlers::group_fanout::GroupFanout>,
+
     /// NIP-FI federated-identity assertion verifier, shared across all HTTP
     /// ingress and WebSocket upgrade checks.
     ///
@@ -2338,6 +2342,7 @@ impl AppState {
             land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
             fi_tracer: Arc::new(buzz_conformance::nip_fi::NoopFiTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
+            group_fanout: Arc::default(),
             nip_fi_verifier,
             nip_fi_policy,
             nip_fi_jwks_source,
@@ -3646,6 +3651,18 @@ impl AppState {
                 read_at: Instant::now(),
             },
         );
+    }
+
+    /// Whether this node holds `pubkey`'s own member-channels read.
+    #[cfg(test)]
+    pub(crate) fn has_member_channels_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+    ) -> bool {
+        self.member_channels_cache
+            .get(&(community_id, pubkey.to_vec()))
+            .is_some()
     }
 
     /// Seeds both accessible-channel caches so `pubkey` reads exactly

@@ -1864,7 +1864,7 @@ pub async fn query_events(
     // extension key.
     let proof_bound = serde_json::from_slice::<Vec<Value>>(&body).is_ok_and(|filters| {
         membership_snapshot::requested(&filters)
-            || reader_mentions::requested(&filters, state.config.mentionable_groups)
+            || (state.config.mentionable_groups && reader_mentions::requested(&filters, true))
     });
 
     // NIP-FI admission. [FI-TRACE-AUTHORITY-UNIFORM]

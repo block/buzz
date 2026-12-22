@@ -8699,10 +8699,12 @@ mod postgres_tests {
     /// The group side of a mentions-through-my-groups read (`#g` matched in
     /// SQL over at most 32 of the reader's groups, bounded by `since`) reads
     /// the `tags` GIN index and tests `created_at`, rather than walking the
-    /// community's events. Run with sequential scans off so the tiny test
-    /// table plans as a large one would.
-    /// Mutation: drop the `g` tag pushdown (`tag_values`) or the `since` from
-    /// the group-side query → RED.
+    /// community's events. The statement is the one the relay runs, with each
+    /// group's membership start and the reader's own messages left out. Other
+    /// scans are off, so this shows the statement can use that index, not that
+    /// the planner picks it on a large table.
+    /// Mutation: drop the `g` tag pushdown (`tag_values`), the `since`, the
+    /// start test or the author exclusion from the group-side query → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn the_group_side_of_a_mentions_read_uses_the_tags_index_and_since() {
@@ -8720,6 +8722,31 @@ mod postgres_tests {
                 .await
                 .expect("insert a group mention");
         }
+        // The reader's own mention of the group, which the page leaves out.
+        let reader = Keys::generate();
+        let own = EventBuilder::new(Kind::Custom(9), "own")
+            .tags([Tag::parse(["g", &groups[0]]).unwrap()])
+            .sign_with_keys(&reader)
+            .unwrap();
+        insert_event(&pool, community, &own, Some(channel))
+            .await
+            .expect("insert the reader's own mention");
+        // One received before the reader's memberships began.
+        let start = Utc::now() - chrono::Duration::hours(1);
+        let early = EventBuilder::new(Kind::Custom(9), "early")
+            .tags([Tag::parse(["g", &groups[0]]).unwrap()])
+            .sign_with_keys(&keys)
+            .unwrap();
+        insert_event(&pool, community, &early, Some(channel))
+            .await
+            .expect("insert an early mention");
+        sqlx::query("UPDATE events SET received_at = $3 WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(early.id.as_bytes().as_slice())
+            .bind(start - chrono::Duration::hours(1))
+            .execute(&pool)
+            .await
+            .expect("received before the start");
         // Ordinary channel traffic the group predicate must not walk.
         for n in 0..800 {
             let event = EventBuilder::new(Kind::Custom(9), format!("chatter {n}"))
@@ -8736,6 +8763,8 @@ mod postgres_tests {
             limit: Some(200),
             exact_match: true,
             tag_values: vec![("g".to_owned(), groups.clone())],
+            group_starts: Some(groups.iter().map(|g| (g.clone(), start)).collect()),
+            exclude_author: Some(reader.public_key().to_bytes().to_vec()),
             channel_ids: Some(vec![channel]),
             channel_ids_include_global: false,
             ..EventQuery::for_community(community)
@@ -8775,7 +8804,12 @@ mod postgres_tests {
             plan.contains("created_at >="),
             "since is not applied in the plan: {plan}"
         );
-        // And the three mentions are what that statement returns.
+        assert!(
+            plan.contains("received_at") && plan.contains("pubkey"),
+            "the membership start or the author exclusion is missing: {plan}"
+        );
+        // And the three mentions are what that statement returns: not the
+        // reader's own, nor the one from before their memberships began.
         let found = query_events(&pool, &q).await.expect("group side read");
         assert_eq!(found.len(), 3);
     }

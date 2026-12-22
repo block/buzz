@@ -47,6 +47,7 @@ async fn relay(host: Option<&str>) -> Fixture {
 /// Run the relay's Redis link and multi-node delivery, as the binary does.
 async fn start_redis_delivery(f: &Fixture) {
     tokio::spawn(Arc::clone(&f.state.pubsub).run_subscriber());
+    super::group_fanout::spawn(&f.state);
     tokio::spawn(super::multinode_fanout::spawn(
         Arc::clone(&f.state),
         f.state.pubsub.subscribe_local(),
@@ -1382,9 +1383,9 @@ fn id_set(ids: Vec<String>) -> std::collections::BTreeSet<String> {
 /// stops getting its events, with the subscription left open.
 ///
 /// Mutation: drop the cap to the reader's groups from the group side (read
-/// every group) → carol reads the group's events; drop the `any group` key
-/// from `addressed_event_keys` → bob gets no live group mention; skip the
-/// membership gate in `gate_addressed_recipients` → carol gets it live; read
+/// every group) → carol reads the group's events; drop the
+/// `group_fanout::enqueue` calls → bob gets no live group mention; skip the
+/// membership filter in `group_fanout::deliver` → carol gets it live; read
 /// groups the reader was in only while mentionable → the earlier mentions
 /// vanish; close on leave or keep delivering after it → the last two
 /// assertions fail → RED.
@@ -1461,45 +1462,39 @@ async fn mentions_through_my_groups_are_read_and_delivered_for_current_members_o
     let theirs = group_mention(&f, &alice, channel, &[club]).await;
     assert_eq!(elsewhere.next_event().await, ("g".to_owned(), theirs));
 
-    // Joined behind the cache (as on another pod): the gate reads the cached
-    // member set and does not confirm against the database, so carol gets
-    // nothing until the cache drops her entry.
+    // Joined behind the cache (as on another pod): live delivery asks the
+    // database who is in the group, so carol's cached absence, primed just
+    // before the join so that it is fresh, does not hide the mention.
+    let carol_key = carol.public_key().to_bytes();
+    let carols_groups = || async {
+        f.state
+            .member_groups_cached(f.tenant.community(), &carol_key)
+            .await
+            .expect("carol's groups")
+    };
+    f.state
+        .invalidate_membership_local(f.tenant.community(), team, &carol_key);
+    assert!(!carols_groups().await.contains_key(&team));
     sqlx::query(
         "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
          VALUES ($1, $2, $3, 'member'::member_role)",
     )
     .bind(f.tenant.community().as_uuid())
     .bind(team)
-    .bind(carol.public_key().to_bytes().to_vec())
+    .bind(carol_key.to_vec())
     .execute(f.state.db.pool())
     .await
     .expect("add carol behind the cache");
-    let missed = group_mention(&f, &alice, channel, &[team]).await;
-    assert_eq!(live.next_event().await, ("g".to_owned(), missed.clone()));
-    assert!(
-        outsider
-            .events_within(Duration::from_secs(1))
-            .await
-            .is_empty(),
-        "no database confirm per non-member"
-    );
-    f.state
-        .invalidate_membership_local(f.tenant.community(), team, &carol.public_key().to_bytes());
-    let cached = f
-        .state
-        .member_groups_cached(f.tenant.community(), &carol.public_key().to_bytes())
-        .await
-        .unwrap();
-    assert!(
-        cached.contains_key(&team),
-        "carol's groups after invalidation: {cached:?}"
-    );
     let welcome = group_mention(&f, &alice, channel, &[team]).await;
     assert_eq!(
         outsider.next_event().await,
         ("g".to_owned(), welcome.clone())
     );
     assert_eq!(live.next_event().await, ("g".to_owned(), welcome.clone()));
+    // Her history follows once the cache drops her entry.
+    f.state
+        .invalidate_membership_local(f.tenant.community(), team, &carol_key);
+    assert!(carols_groups().await.contains_key(&team));
 
     // Bob leaves: the subscription stays open and the group's next event does
     // not reach him; a person mention still does.
@@ -1548,7 +1543,7 @@ async fn mentions_through_my_groups_are_read_and_delivered_for_current_members_o
     // never hers: she reads what the relay received once she was in.
     assert_eq!(
         id_set(ids(&frames)),
-        id_set(vec![missed, welcome, after]),
+        id_set(vec![welcome, after]),
         "{frames:?}"
     );
     let _ = (by_group, by_both, later);
@@ -1687,7 +1682,7 @@ async fn a_group_mention_from_before_the_reader_joined_never_reaches_their_histo
 /// of two. Live, a reader whose current membership began after the relay
 /// received a mention is not sent it, as a delayed delivery would see it.
 /// Mutations: drop the start comparison from the SQL (`narrow`) → the page is
-/// empty; from `gate_addressed_recipients` → carol is sent the early mention;
+/// empty; from `GROUP_READERS_AT_SQL` → carol is sent the early mention;
 /// from `GroupSide::matches` → the REQ post-filter keeps what the SQL left
 /// out → RED.
 #[tokio::test]
@@ -2097,79 +2092,257 @@ async fn the_groups_marker_is_refused_for_scoped_tokens() {
     assert!(matches!(ok.last(), Some(Frame::Eose)), "{ok:?}");
 }
 
-/// With the switch off, `buzz:mentions-groups` is not a marker: a lone value is
-/// an ordinary `#t` read and the pair is a mentions read with one more `#t`
-/// constraint, the same on the REQ and on `POST /query` as on a relay without
-/// the feature (nothing is refused, nothing group-shaped is read).
-/// Mutation: recognize the marker regardless of the switch in
-/// `has_groups_marker` or in `reader_mentions::requested` → RED.
+/// With the switch off the marker pair is refused on the REQ and on
+/// `POST /query` with the same stable reason, so a client that learned the pair
+/// from another pod falls back instead of reading nothing. A lone
+/// `buzz:mentions-groups` stays an ordinary `#t` read, and `buzz:mentions` alone
+/// is served, stored and live, as on a relay without the feature.
+/// Mutation: drop the refusal from `parse_req`, require the switch in
+/// `reader_mentions::requested`, or refuse the lone value → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn with_the_switch_off_the_groups_marker_is_an_ordinary_t_value() {
+async fn with_the_switch_off_the_marker_pair_is_refused_and_plain_mentions_work() {
     let f = relay_with_groups(false).await;
     start_redis_delivery(&f).await;
     let (alice, bob) = (Keys::generate(), Keys::generate());
     let channel = open_channel(&f, &alice, &[]).await;
     let marker = crate::addressed::GROUPS_MARKER;
     let h = channel.to_string();
-    let pair_hit = publish(
-        &f,
-        &alice,
-        9,
-        "mentions bob, tagged",
-        &[
-            &["h", &h],
-            &["p", &bob.public_key().to_hex()],
-            &["t", marker],
-        ],
-    )
-    .await;
-    let lone_hit = publish(&f, &alice, 9, "tagged only", &[&["h", &h], &["t", marker]]).await;
-    mention(&f, &alice, channel, &bob, "mentions bob, untagged").await;
+    let tagged = publish(&f, &alice, 9, "tagged only", &[&["h", &h], &["t", marker]]).await;
+    let direct = mention(&f, &alice, channel, &bob, "mentions bob").await;
     let lone = json!({"kinds": [9], "#t": [marker]});
-    let pair = groups_mentions(&bob);
 
-    // REQ: neither shape is closed; the lone value reads every event tagged
-    // with it, the pair reads the mentions of bob that carry it.
     let mut reader = Reader::connect(&f, &bob, None);
+    let frames = reader.req(&f, "pair", vec![groups_mentions(&bob)]).await;
+    assert_eq!(
+        frames,
+        vec![Frame::Closed {
+            reason: crate::addressed::GROUPS_NOT_ENABLED.to_owned()
+        }]
+    );
+    assert!(f.state.sub_registry.addressed_subscriptions().is_empty());
     let frames = reader.req(&f, "lone", vec![lone.clone()]).await;
     assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
-    assert_eq!(
-        id_set(ids(&frames)),
-        id_set(vec![pair_hit.clone(), lone_hit.clone()]),
-        "{frames:?}"
-    );
-    let frames = reader.req(&f, "pair", vec![pair.clone()]).await;
+    assert_eq!(ids(&frames), vec![tagged.clone()]);
+    let frames = reader.req(&f, "plain", vec![mentions(&bob)]).await;
     assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
-    assert_eq!(id_set(ids(&frames)), id_set(vec![pair_hit.clone()]));
+    assert_eq!(ids(&frames), vec![direct]);
+    let live = mention(&f, &alice, channel, &bob, "and live").await;
+    assert_eq!(reader.next_event().await, ("plain".to_owned(), live));
 
-    // POST /query: the same two reads, no 400.
     let run = |filter: Value| {
         let (f, bob) = (&f, &bob);
         async move {
             let body = serde_json::to_vec(&[filter]).expect("body");
-            let Json(page) = crate::api::bridge::query_as_member_for_test(
+            crate::api::bridge::query_as_member_for_test(
                 &f.state,
                 &f.tenant,
                 &body,
                 bob.public_key(),
             )
             .await
-            .expect("an ordinary read, not a refusal");
-            id_set(
-                page.as_array()
-                    .expect("array")
-                    .iter()
-                    .map(|e| e["id"].as_str().expect("id").to_owned())
-                    .collect(),
-            )
         }
     };
-    assert_eq!(
-        run(lone).await,
-        id_set(vec![pair_hit.clone(), lone_hit.clone()])
+    let (status, Json(body)) = run(groups_mentions(&bob)).await.expect_err("refused");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string()
+            .contains(crate::addressed::GROUPS_NOT_ENABLED),
+        "{body}"
     );
-    assert_eq!(run(pair).await, id_set(vec![pair_hit]));
+    let Json(page) = run(lone).await.expect("an ordinary read, not a refusal");
+    assert_eq!(page.as_array().map(Vec::len), Some(1));
+    assert_eq!(page[0]["id"], json!(tagged));
+}
+
+/// Drop what `f`'s node has cached about `reader`'s access, as after a deploy.
+fn cool(f: &Fixture, reader: &Keys) {
+    f.state.invalidate_membership_local(
+        f.tenant.community(),
+        Uuid::nil(),
+        &reader.public_key().to_bytes(),
+    );
+    f.state
+        .invalidate_all_accessible_channels_local(f.tenant.community());
+}
+
+/// A slow group membership read never holds up an ordinary mention: a group
+/// mention, then a direct one in the same channel, with cold caches. The
+/// direct one arrives while the group read is still held, on the relay that
+/// took the messages and on another one; the group mention follows once the
+/// read answers.
+/// Mutation: await `group_fanout::deliver` in the fan-out instead of queueing
+/// it → the direct mention never arrives on either relay → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_slow_group_check_does_not_delay_a_direct_mention_on_either_relay() {
+    let origin = relay_with_groups(true).await;
+    let mut receiver = relay(Some(&origin.host)).await;
+    let mut state = (*receiver.state).clone();
+    Arc::make_mut(&mut state.config).mentionable_groups = true;
+    receiver.state = Arc::new(state);
+    start_redis_delivery(&origin).await;
+    start_redis_delivery(&receiver).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&origin, &alice, &[]).await;
+    let team = new_group(&origin, &alice, &[&bob]).await;
+    let mut local = Reader::connect(&origin, &bob, None);
+    let mut remote = Reader::connect(&receiver, &bob, None);
+    for (reader, f) in [(&mut local, &origin), (&mut remote, &receiver)] {
+        let opened = reader.req(f, "g", vec![groups_mentions(&bob)]).await;
+        assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+        cool(f, &bob);
+    }
+
+    let held = super::group_fanout::test_seam::stall_reads(origin.tenant.community());
+    let grouped = group_mention(&origin, &alice, channel, &[team]).await;
+    let direct = mention(&origin, &alice, channel, &bob, "right after").await;
+    for reader in [&mut local, &mut remote] {
+        assert_eq!(reader.next_event().await, ("g".to_owned(), direct.clone()));
+        assert!(
+            reader
+                .events_within(Duration::from_millis(300))
+                .await
+                .is_empty(),
+            "the group read is still held"
+        );
+    }
+    held.close();
+    for reader in [&mut local, &mut remote] {
+        assert_eq!(reader.next_event().await, ("g".to_owned(), grouped.clone()));
+    }
+}
+
+/// An event that names a reader both by `p` and through a group is sent once,
+/// on the ordinary path: it does not wait for the group read, and the group
+/// queue does not send it again.
+/// Mutation: keep a match by both sides in `fan_out_groups` → two frames → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_reader_mentioned_both_ways_gets_one_frame_at_once() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob, &carol]).await;
+    let mut both = Reader::connect(&f, &bob, None);
+    both.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    let mut member = Reader::connect(&f, &carol, None);
+    member.req(&f, "g", vec![groups_mentions(&carol)]).await;
+
+    let held = super::group_fanout::test_seam::stall_reads(f.tenant.community());
+    let id = publish(
+        &f,
+        &alice,
+        9,
+        "both",
+        &[
+            &["h", &channel.to_string()],
+            &["p", &bob.public_key().to_hex()],
+            &["g", &team.to_string()],
+        ],
+    )
+    .await;
+    assert_eq!(both.next_event().await, ("g".to_owned(), id.clone()));
+    held.close();
+    // The group queue has handled the event once carol has it.
+    assert_eq!(member.next_event().await, ("g".to_owned(), id));
+    assert!(both
+        .events_within(Duration::from_millis(500))
+        .await
+        .is_empty());
+}
+
+/// Connected readers who are not in the group cost no read of their own: with
+/// cold caches, one group mention reads the membership of all of them in one
+/// question and then checks access only for the member.
+/// Mutation: run the access gate before the membership filter, or read each
+/// reader's own member set → the outsiders' sets are loaded → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn subscribers_outside_the_group_cause_no_read_of_their_own() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let outsiders: Vec<Keys> = (0..25).map(|_| Keys::generate()).collect();
+    let mut open = Vec::new();
+    for reader in outsiders.iter().chain([&bob]) {
+        let mut conn = Reader::connect(&f, reader, None);
+        let opened = conn.req(&f, "g", vec![groups_mentions(reader)]).await;
+        assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+        open.push(conn);
+    }
+    for reader in outsiders.iter().chain([&bob]) {
+        cool(&f, reader);
+    }
+    let id = group_mention(&f, &alice, channel, &[team]).await;
+    let mut member = open.pop().expect("bob");
+    assert_eq!(member.next_event().await, ("g".to_owned(), id));
+    let loaded = |reader: &Keys| {
+        f.state
+            .has_member_channels_cached(f.tenant.community(), &reader.public_key().to_bytes())
+    };
+    assert!(loaded(&bob), "control: the member's access was checked");
+    assert_eq!(outsiders.iter().filter(|o| loaded(o)).count(), 0);
+}
+
+/// A full group queue costs ordinary delivery nothing and loses nothing
+/// silently: the mention that does not fit closes the subscriptions that may
+/// have been owed it, with the reason clients already resubscribe on, and the
+/// history they then read holds it. A plain mentions subscription stays open
+/// and keeps receiving.
+/// Mutation: drop the event without `lose` → no CLOSED; await room in the
+/// queue instead of `try_send` → the direct mention never arrives → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recovers() {
+    let f = relay_with_groups(true).await;
+    let mut state = (*f.state).clone();
+    // Room for one event, and no worker to take it.
+    state.group_fanout = Arc::new(super::group_fanout::GroupFanout::new(1, 1));
+    let f = Fixture {
+        state: Arc::new(state),
+        ..f
+    };
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    // The Redis link, without the group workers.
+    tokio::spawn(Arc::clone(&f.state.pubsub).run_subscriber());
+    f.state
+        .pubsub
+        .link_state()
+        .wait_for(|link| link.up)
+        .await
+        .expect("Redis link up");
+    let mut grouped = Reader::connect(&f, &bob, None);
+    let opened = grouped.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
+    let mut plain = Reader::connect(&f, &bob, None);
+    plain.req(&f, "p", vec![mentions(&bob)]).await;
+
+    let queued = group_mention(&f, &alice, channel, &[team]).await;
+    let before = mention(&f, &alice, channel, &bob, "queue full").await;
+    assert_eq!(plain.next_event().await, ("p".to_owned(), before.clone()));
+    assert_eq!(grouped.next_event().await, ("g".to_owned(), before.clone()));
+    let lost = group_mention(&f, &alice, channel, &[team]).await;
+    assert_eq!(
+        grouped.next_frame(Duration::from_secs(10)).await,
+        Some(Frame::Closed {
+            reason: crate::addressed::LINK_LOST.to_owned()
+        })
+    );
+    let after = mention(&f, &alice, channel, &bob, "after the loss").await;
+    assert_eq!(plain.next_event().await, ("p".to_owned(), after.clone()));
+    let replay = grouped.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    assert!(matches!(replay.last(), Some(Frame::Eose)), "{replay:?}");
+    assert_eq!(
+        id_set(ids(&replay)),
+        id_set(vec![queued, before, lost, after]),
+        "history holds what live lost"
+    );
 }
 
 /// A message does not mention its own author through a group the author is in,
@@ -2179,8 +2352,8 @@ async fn with_the_switch_off_the_groups_marker_is_an_ordinary_t_value() {
 /// the page.
 /// Mutation: drop `exclude_author` from `GroupSide::narrow` → the stored REQ
 /// and `/query` pages are the author's own posts, not the mention; drop the
-/// author check from `GroupSide::matches` or from the live gate in
-/// `gate_addressed_recipients` → the own post is delivered or listed → RED.
+/// author check from `GroupSide::matches` or from
+/// `group_fanout::deliver` → the own post is delivered or listed → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_message_does_not_mention_its_own_author_through_a_group() {
@@ -2881,10 +3054,16 @@ async fn the_pair_needs_a_payload_bound_proof_in_dev_mode() {
     let (status, body) = post(&f, &plain, Some(("x-pubkey", bob.public_key().to_hex()))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // With group mentions off the pair is an ordinary filter, as on main.
+    // With group mentions off the pair is refused for what it asks, not for
+    // the caller's proof, so a client can tell the two apart.
     let off = relay_with_groups(false).await;
     let (status, body) = post(&off, &pair, Some(("x-pubkey", bob.public_key().to_hex()))).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string()
+            .contains(crate::addressed::GROUPS_NOT_ENABLED),
+        "{body}"
+    );
 }
 
 /// A strong pair read whose first group statement is shed stops there: the
