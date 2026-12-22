@@ -348,9 +348,9 @@ cannot match. `signal` is also missing when nothing changed or the relay does
 not send signals.
 
 The response has no `totals` and no `unread_mentions`. So a device that shows
-the mention badge still reads `since` once after its own writes settle, with
-or without the signal, unless it holds every mention the write could have
-changed.
+the mention badge still reads `since`, without `kinds`, once after its own
+writes settle, with or without the signal. It cannot work the badge out from
+the mentions it holds: a total of 99 may mean 99 or more.
 
 An intent changed read state when it moved a read position, set a state, a
 follow or the unread flag, read a mention that was unread, or made mentions
@@ -425,11 +425,16 @@ again.
     since may be unread and not named.
   - Mark a mention unread if it is named. Mark it read if it is not named and
     its `at` is later than `after`. Leave any other as it is. A mention you
-    added from its event has no `at`: use the event's `created_at`.
+    added from its event has no `at`: use the event's `created_at`, which is
+    the author's time and so approximate.
   - Keep your own marks on top: any read or unread you have not sent, or whose
     response had not arrived when you sent the request.
   - Do not fetch a named mention you do not hold. A new one arrives as its
-    event, and an older one with its page.
+    event, and an older one with its page. The exception is an open feed read
+    with `unread=true`, which lacks a mention that another device marked unread
+    again. Read its first page again when `ids` names one you do not hold and
+    either the feed's `next` is null or `ids` also names, after it, one you
+    hold.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
@@ -446,8 +451,10 @@ again.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
 - **Read the mention feed when it is opened**, and its first page again after
-  a reconnect or after you join a channel, at once if it is open or else when
-  it is reopened. While connected, add a mention to the top from the event that
+  a reconnect or after you join a channel: with the `since` read if it is open,
+  or else when it is reopened. A first page read again replaces the rows you
+  hold, except mentions that arrived after you sent the request; page on from
+  its `next`. While connected, add a mention to the top from the event that
   carries it.
 - **When you mark a row read, mark its mention rows read locally**: those in
   the same channel timeline, or the same thread, that arrived at or before the
