@@ -186,7 +186,7 @@ async fn token_owner_admission_survives_scan_with_nip_oa_disabled_until_owner_re
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn lifecycle_retains_the_cross_pod_roster_backstop_when_live_checks_do_not_enforce() {
+async fn lifecycle_retains_the_cross_pod_roster_backstop_in_every_mode() {
     use crate::nip_fi_session::NipFiWsRoute::{Audio, Root};
 
     let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
@@ -226,18 +226,38 @@ async fn lifecycle_retains_the_cross_pod_roster_backstop_when_live_checks_do_not
             .execute(&pool)
             .await
             .unwrap();
-        let closed = state.revalidate_live_communities().await;
-        assert_eq!(
-            closed > 0,
-            mode != 2,
-            "lifecycle closed requests in mode {mode}"
-        );
-        for session in sessions {
-            assert_eq!(
-                session.cancel.is_cancelled(),
-                mode != 2,
-                "socket in mode {mode}"
+        // In enforce mode, hold the lock through both the failed authorization
+        // lookup and the independent lifecycle sweep.
+        let users_lock = if mode == 2 {
+            let mut lock = pool.begin().await.unwrap();
+            sqlx::query("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let error = state
+                .db
+                .live_authorization_state_batch(&[buzz_db::LiveAuthorizationTarget {
+                    community_id: tenant,
+                    pubkey: [0x57; 32],
+                    session_owner_pubkey: None,
+                }])
+                .await
+                .expect_err("the periodic authorization query cannot read locked users");
+            assert!(
+                error.is_statement_cancelled(),
+                "expected a statement timeout on users: {error:?}"
             );
+            Some(lock)
+        } else {
+            None
+        };
+        let closed = state.revalidate_live_communities().await;
+        assert!(closed > 0, "lifecycle must sweep the roster in mode {mode}");
+        for session in sessions {
+            assert!(session.cancel.is_cancelled(), "socket in mode {mode}");
+        }
+        if let Some(lock) = users_lock {
+            lock.rollback().await.unwrap();
         }
     }
 }

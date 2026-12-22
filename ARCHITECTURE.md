@@ -263,9 +263,10 @@ Slow clients: `ConnectionState::send()` uses `try_send` — if the send buffer i
 
 Removal and ban still close sockets locally and publish a disconnect to other pods.
 One worker on each pod independently rechecks **admitted root and huddle sockets**
-against the writer every 5 seconds. It owns periodic roster, owner and ban checks;
-community archive and NIP-FI policy changes have a separate lifecycle sweep. An
-operator's switch to members-only still checks local connections immediately.
+against the writer every 5 seconds for roster, owner, and ban changes. A separate
+lifecycle sweep checks community archive, NIP-FI policy, and the members-only
+roster. An operator's switch to members-only still checks local connections
+immediately.
 
 The writer snapshot decides access in the socket's community: a committed removal
 or ban applies; a re-add or unban committed before the snapshot is visible too.
@@ -295,9 +296,10 @@ at the start of each scan. `off` skips scans, `log_only` reports would-be
 periodic denials without closing sockets, and `enforce` (default) closes on
 confirmed denial. Set `BUZZ_LIVE_AUTHORIZATION_MODE` for the environment
 fallback; LaunchDarkly serves integer values `0`, `1`, and `2`, respectively.
-In `off` and `log_only`, the community lifecycle sweep still enforces the
-existing members-only roster check across pods. In `enforce`, the authorization
-worker performs that check instead, avoiding a duplicate roster read.
+In all three modes, the independent community lifecycle sweep enforces the
+members-only roster across pods. Even in `enforce`, this separate roster read
+can revoke a nonmember after a policy switch when the authorization worker
+cannot read `users`, as long as the community policy and roster are readable.
 Immediate ban/removal disconnects, archive checks, and NIP-FI lifecycle policy
 checks are unchanged. No database migration is needed.
 
