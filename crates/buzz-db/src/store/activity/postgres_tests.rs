@@ -972,9 +972,12 @@ async fn activity_a_dated_follow_never_undoes_a_newer_choice() {
         (Auto, 50, true, (Auto, 50)),
         // The same choice made again later moves only its time.
         (Auto, 60, false, (Auto, 60)),
-        // Same-second total order: unfollowed > followed > auto, in any arrival order.
-        (Followed, 60, true, (Followed, 60)),
-        (Auto, 60, false, (Followed, 60)),
+        // Same-second total order: unfollowed > auto > followed, in any arrival order.
+        (Followed, 60, false, (Auto, 60)),
+        (Followed, 65, true, (Followed, 65)),
+        (Auto, 65, true, (Auto, 65)),
+        (Unfollowed, 65, true, (Unfollowed, 65)),
+        (Auto, 65, false, (Unfollowed, 65)),
     ] {
         assert_eq!(
             f.follow_at(&root, follow, at).await,
@@ -1049,25 +1052,30 @@ async fn activity_a_retried_follow_never_undoes_a_later_mute() {
     assert_eq!(stands[0].1, Follow::Unfollowed);
     assert!(stands[0].2 > ahead);
 
-    // Repeated undated state writes cannot push `state_set_at` past the 120 s
-    // clock-lead ceiling.
-    let ceiling = Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS;
-    sqlx::query(
-        "UPDATE personal_read_frontiers SET state_set_at = to_timestamp($3) \
-         WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(root.id.as_bytes().as_slice())
-    .bind(ceiling as f64)
-    .execute(&f.pool)
-    .await
-    .expect("at lead ceiling");
+    // At the 120 s lead limit, a different undated choice (unmute) still gets
+    // a strictly later visible second so retrying the old unfollow loses, while
+    // repeating that same undated choice does not keep advancing `state_set_at`.
+    let limit = Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS;
+    let unfollow = ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Unfollowed,
+        at: Some(limit as u32),
+    };
+    let unmute = ReadIntent::SetState {
+        target: f.target(Some(&root)),
+        state: ReadState::Default,
+    };
+    assert_eq!(f.intent(unfollow.clone()).await, IntentOutcome::Applied);
+    assert_eq!(f.follows(0).await.0[0].2, limit);
+    assert!(f.changed(unmute.clone()).await);
+    assert!(!f.changed(unfollow).await);
+    let after_unmute = f.follows(0).await.0;
+    assert_eq!(after_unmute[0].1, Follow::Auto);
+    assert_eq!(after_unmute[0].2, limit + 1);
     for _ in 0..5 {
-        let _ = f.changed(mute.clone()).await;
+        assert!(!f.changed(unmute.clone()).await);
     }
-    let after_storm =
-        Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS + 1;
-    assert!(f.follows(0).await.0[0].2 <= after_storm);
+    assert_eq!(f.follows(0).await.0[0].2, limit + 1);
 
     // As a relay before this rule stored it.
     let second = (f.base + 100) as i64;

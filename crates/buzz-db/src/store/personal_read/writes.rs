@@ -347,11 +347,11 @@ enum Change<'a> {
 /// equal arrival keeps the existing anchor. Whether the row's read state
 /// changed: the counter is stamped either way, so `since` repeats the row.
 ///
-/// A state set with no time of its own is the newest choice, so it is stamped
-/// at least a second past the one it replaces (capped at
-/// [`MAX_FOLLOW_LEAD_SECONDS`] ahead of the relay's clock), which a fast clock
-/// may have dated ahead: a retry of that one never undoes it, and a retry storm
-/// cannot push the stamp past the clock-lead ceiling.
+/// A state set with no time of its own is the newest choice: a different state
+/// is stamped at least a second past the one it replaces so a retry of a
+/// fast-clock choice never undoes it, even at the 120 s lead limit, while a
+/// repeated identical state keeps `GREATEST(now(), f.state_set_at)` so retries
+/// cannot advance the stamp ahead of the clock.
 ///
 /// A follow fills a missing engagement time with the epoch and keeps a real
 /// one. A relay older than follows computes a thread's unread from
@@ -386,9 +386,10 @@ async fn write(
             through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
-            state_set_at=CASE WHEN $8 IS NULL THEN f.state_set_at
-                ELSE LEAST(GREATEST(now(), f.state_set_at + interval '1 second'),
-                           now() + make_interval(secs => $10)) END,
+            state_set_at=CASE
+                WHEN $8 IS NULL THEN f.state_set_at
+                WHEN f.state = $8 THEN GREATEST(now(), f.state_set_at)
+                ELSE GREATEST(now(), f.state_set_at + interval '1 second') END,
             engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
             seq=EXCLUDED.seq"
     ))
@@ -401,7 +402,6 @@ async fn write(
     .bind(unread)
     .bind(state)
     .bind(account.seq)
-    .bind(MAX_FOLLOW_LEAD_SECONDS as f64)
     .fetch_one(tx.conn())
     .await
     .map_err(Into::into)
@@ -441,8 +441,9 @@ async fn carry_state(
 
 /// A follow made at `at`: applies only over a choice made before it, so the
 /// order writes arrive in does not matter. `state_set_at` keeps the newest
-/// choice's time. Of two made at once, `unfollowed` beats `followed` which
-/// beats `auto`, extending NIP-RS's merge rule to a total order.
+/// choice's time. Of two made at once, `unfollowed` beats `auto` which beats
+/// `followed`, extending NIP-RS's merge rule to a total order shared with
+/// desktop and mobile clients.
 /// A stored time is compared as `/me/follows` reports it, rounded up to a
 /// second, so the relay and its clients agree on which choice is newer.
 /// `engaged_at` is filled as in [`write`].
@@ -470,7 +471,7 @@ async fn follow_at(
             OR (date_trunc('second', f.state_set_at + interval '999999 microseconds')
                     = EXCLUDED.state_set_at
                 AND ((EXCLUDED.state = 'muted' AND f.state <> 'muted')
-                  OR (EXCLUDED.state = 'followed' AND f.state = 'default')))"
+                  OR (EXCLUDED.state = 'default' AND f.state = 'followed')))"
     ))
     .bind(account.community.as_uuid())
     .bind(account.actor)

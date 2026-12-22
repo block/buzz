@@ -488,7 +488,7 @@ again.
   `set_follow`: an undated one overwrites a newer choice. With it, merge the
   relay's follows ([`GET /me/follows`](#follow-sync)) with the ones the
   client holds: per thread, the greatest `at` wins, and of two at one second
-  `unfollowed` beats `followed` which beats `auto`. Then send a `set_follow`
+  `unfollowed` beats `auto` which beats `followed`. Then send a `set_follow`
   with its own `at` for each choice the relay lacks or has older. A follow made
   now, one made offline, a retry and the first import from NIP-RS are all that
   one step, and any order is safe.
@@ -625,14 +625,15 @@ and a read of every choice.
 
 **`at`** on a `set_follow` is that time, in Unix seconds, as in a NIP-RS follow
 entry. The choice applies only when the thread's state on the relay was chosen
-earlier, or at no recorded time; at the same second, `unfollowed` beats
-`followed` and `followed` beats `auto`. This extends the NIP-RS merge rule to a
-total order, so choices end the same in whatever order they arrive. An older
-choice is `applied` and changes nothing. `at` more than 120 seconds ahead of
-the relay's clock is `invalid`, so a wrong clock cannot hold a thread for good.
-Without `at` the choice always applies, as if made now, or a second after the
-choice it replaces when that one is dated later (capped at 120 seconds ahead of
-the relay's clock).
+earlier, or at no recorded time; at the same second, `unfollowed` beats `auto`
+and `auto` beats `followed`. This extends the NIP-RS merge rule to a total
+order, so choices end the same in whatever order they arrive. An older choice
+is `applied` and changes nothing. `at` more than 120 seconds ahead of the
+relay's clock is `invalid`, so a wrong clock cannot hold a thread for good.
+Without `at` the choice always applies: a different state is stamped at least a
+second after the choice it replaces when that one is dated later, while a
+repeated identical state keeps the later of `now` and the stored time so retries
+do not advance ahead of the clock.
 
 **`GET /buzz/v1/me/follows`** returns the threads the person followed,
 unfollowed or reset, in the order they last changed, in channels they are a
