@@ -63,7 +63,12 @@ async fn try_create(
     (id, try_publish(state, tenant, keys, 9007, &tags).await)
 }
 
-async fn count_events(state: &AppState, tenant: &TenantContext, channel: Uuid, kind: i32) -> i64 {
+pub(super) async fn count_events(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    kind: i32,
+) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = $3",
     )
@@ -77,7 +82,7 @@ async fn count_events(state: &AppState, tenant: &TenantContext, channel: Uuid, k
 
 /// The global membership notices (kind:44100, stored without a channel)
 /// that name `channel` in their `h` tag.
-async fn added_notices(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+pub(super) async fn added_notices(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE community_id = $1 AND kind = 44100 \
          AND tags @> $2::jsonb",
@@ -89,7 +94,7 @@ async fn added_notices(state: &AppState, tenant: &TenantContext, channel: Uuid) 
     .expect("count notices")
 }
 
-async fn member_rows(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+pub(super) async fn member_rows(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM channel_members WHERE community_id = $1 AND channel_id = $2",
     )
@@ -302,30 +307,34 @@ async fn the_create_fallback_never_makes_an_authority_channel_without_its_author
     assert_eq!(channels().await, 1);
 }
 
-/// The relay does not advertise the extension in this change, flag on or
-/// off: it can create authority channels but accepts no authority list yet,
-/// so it does not support the NIP.
-/// Mutation: advertise `buzz-membership-authority` from `nip11_document` → RED.
+/// The relay advertises `buzz-membership-authority` exactly while the flag is
+/// on: it then creates authority channels and accepts their lists, and with
+/// the flag off it does neither.
+/// Mutation: advertise the extension unconditionally, or never → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn nip11_does_not_advertise_the_extension_yet() {
+async fn nip11_advertises_the_extension_only_while_the_flag_is_on() {
     let on = with_flag(&state().await, true);
     let tenant = community(&on, "authority-nip11").await;
-    let document = serde_json::to_value(
-        crate::nip11::nip11_document(&on, tenant.host())
-            .await
-            .expect("NIP-11 document"),
-    )
-    .expect("serialize NIP-11");
-    let extensions = document["supported_extensions"]
-        .as_array()
-        .expect("supported_extensions");
-    assert!(
-        !extensions.contains(&serde_json::json!(
-            buzz_core::membership_authority::NIP11_EXTENSION
-        )),
-        "{extensions:?}"
-    );
+    for enabled in [true, false] {
+        let state = with_flag(&on, enabled);
+        let document = serde_json::to_value(
+            crate::nip11::nip11_document(&state, tenant.host())
+                .await
+                .expect("NIP-11 document"),
+        )
+        .expect("serialize NIP-11");
+        let extensions = document["supported_extensions"]
+            .as_array()
+            .expect("supported_extensions");
+        assert_eq!(
+            extensions.contains(&serde_json::json!(
+                buzz_core::membership_authority::NIP11_EXTENSION
+            )),
+            enabled,
+            "{extensions:?}"
+        );
+    }
 }
 
 /// With the flag off the tag is ignored, whatever it holds: the channel is
