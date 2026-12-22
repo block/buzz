@@ -275,9 +275,7 @@ pub(super) async fn mentions(
     .map_err(|_| Error::unavailable())?
 }
 
-/// Read rows and release them only after admission and the actor's
-/// membership of every row's channel are rechecked outside the read's
-/// snapshot.
+/// Read rows and [`release`] them.
 async fn read(
     state: &AppState,
     headers: &HeaderMap,
@@ -299,11 +297,28 @@ async fn read(
             }
             _ => Error::unavailable(),
         })?;
+    release(state, headers, principal, page).await
+}
+
+/// Release a page only after admission and the actor's membership of the
+/// channel of every row and unread mention are rechecked outside the read's
+/// snapshot.
+pub(super) async fn release(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    page: Page,
+) -> Result<Page, Error> {
     auth::recheck(state, headers, principal).await?;
+    let mentioned = page
+        .unread_mentions
+        .iter()
+        .flat_map(|unread| &unread.channels);
     let channels: Vec<Uuid> = page
         .rows
         .iter()
         .map(|row| row.channel_id)
+        .chain(mentioned.copied())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -627,6 +642,7 @@ mod tests {
             unread_mentions: Some(UnreadMentions {
                 ids: vec!["ab".repeat(32); activity::MAX_UNREAD_MENTIONS],
                 after: i64::MIN,
+                channels: BTreeSet::new(),
             }),
             ..page(&text, Some(&largest))
         };

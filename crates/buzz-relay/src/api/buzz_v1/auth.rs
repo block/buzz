@@ -80,8 +80,8 @@ pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
 pub(super) struct Principal {
     pub(super) tenant: TenantContext,
     pub(super) actor: nostr::PublicKey,
-    signed_at: Option<u64>,
-    token_owner: Option<crate::nip_fi_http::TokenOwner>,
+    pub(super) signed_at: Option<u64>,
+    pub(super) token_owner: Option<crate::nip_fi_http::TokenOwner>,
 }
 
 pub(super) async fn authorize(

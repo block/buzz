@@ -337,15 +337,20 @@ relay process in that time share the one signal. The wait does not grow with
 more writes, so a steady stream of them sends at most four signals a second
 per process.
 
-The device that wrote need not read `since` for its own write. The `POST`
-response carries `signal`, the `content` of the signal its write will send:
-when `rows` came back too, ignore the signal with exactly that content. The
-signal can arrive before the response, so compare when the delayed read is
-about to start, once your own `POST` has returned. When
-another write joins the same signal, its content changes and so matches no
-response, and a write that joined one gets no `signal`: read `since` for any
-signal you cannot match. `signal` is also missing when nothing changed or the
-relay does not send signals.
+The device that wrote need not read `since` because its own signal arrived.
+The `POST` response carries `signal`, the `content` of the signal its write
+will send: when `rows` came back too, ignore the signal with exactly that
+content. The signal can arrive before the response, so compare when the
+delayed read is about to start, once your own `POST` has returned. When another
+write joins the same signal, its content changes and so matches no response,
+and a write that joined one gets no `signal`: read `since` for any signal you
+cannot match. `signal` is also missing when nothing changed or the relay does
+not send signals.
+
+The response has no `totals` and no `unread_mentions`. So a device that shows
+the mention badge still reads `since` once after its own writes settle, with
+or without the signal, unless it holds every mention the write could have
+changed.
 
 An intent changed read state when it moved a read position, set a state, a
 follow or the unread flag, read a mention that was unread, or made mentions
@@ -423,8 +428,8 @@ again.
     added from its event has no `at`: use the event's `created_at`.
   - Keep your own marks on top: any read or unread you have not sent, or whose
     response had not arrived when you sent the request.
-  - Fetch a named mention you do not hold by its event id, and add it to the
-    feed as unread.
+  - Do not fetch a named mention you do not hold. A new one arrives as its
+    event, and an older one with its page.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
@@ -440,9 +445,10 @@ again.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
-- **Read the mention feed when it is opened**, and its first page again when
-  it is reopened after a reconnect. While connected, add a mention to the top
-  from the event that carries it.
+- **Read the mention feed when it is opened**, and its first page again after
+  a reconnect or after you join a channel, at once if it is open or else when
+  it is reopened. While connected, add a mention to the top from the event that
+  carries it.
 - **When you mark a row read, mark its mention rows read locally**: those in
   the same channel timeline, or the same thread, that arrived at or before the
   message you marked through.
@@ -886,8 +892,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
 - 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
-  anchors (about 0.19 MiB) on a `since` read. DB statement and lock
-  deadlines and an eight-second request deadline bound the work.
+  anchors and 500 unread mentions (about 0.22 MiB) on a `since` read. DB
+  statement and lock deadlines and an eight-second request deadline bound the
+  work.
 
 Apply every migration this build ships (or the equivalent desired schema),
 including 20261209170110, 20261219191535 and 20261219233015. They include

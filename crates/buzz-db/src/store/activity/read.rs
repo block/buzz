@@ -31,7 +31,7 @@ const COUNTED: &str = "(c.archived_at IS NULL \
 /// them.
 fn unread_mentions_sql() -> String {
     format!(
-        r#"SELECT m.event_id, m.received_at, {counted} AS counted
+        r#"SELECT m.event_id, m.channel_id, m.received_at, {counted} AS counted
     FROM (
         SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
@@ -71,8 +71,9 @@ fn mention_total_sql() -> String {
 /// names those the total leaves out too, since the feed shows them unread.
 fn mention_list_sql() -> String {
     format!(
-        "SELECT q.event_id, q.received_at, count(*) FILTER (WHERE q.counted) OVER () AS total \
-            FROM ({}) q ORDER BY q.received_at DESC, q.event_id LIMIT $18",
+        "SELECT q.event_id, q.channel_id, q.received_at, \
+            count(*) FILTER (WHERE q.counted) OVER () AS total FROM ({}) q \
+            ORDER BY q.received_at DESC, q.event_id LIMIT $18",
         unread_mentions_sql()
     )
 }
@@ -1180,8 +1181,16 @@ async fn unread_mentions(
         .iter()
         .map(|row| Ok(hex::encode(row.try_get::<Vec<u8>, _>("event_id")?)))
         .collect::<Result<_>>()?;
-    let after = last.unwrap_or(floor).timestamp();
-    Ok((UnreadMentions { ids, after }, total))
+    let channels = rows
+        .iter()
+        .map(|row| row.try_get("channel_id"))
+        .collect::<std::result::Result<_, _>>()?;
+    let unread = UnreadMentions {
+        ids,
+        after: last.unwrap_or(floor).timestamp(),
+        channels,
+    };
+    Ok((unread, total))
 }
 
 /// `mention` is the unread mention total, when the read already has it.

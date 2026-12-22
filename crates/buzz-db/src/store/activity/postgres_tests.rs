@@ -2958,6 +2958,8 @@ async fn activity_since_names_the_unread_mentions() {
     .expect("hide dm");
     let page = since(start, &RowKind::LIST).await;
     assert_eq!(page.totals.expect("totals").mention, 0);
+    let unread = page.unread_mentions.as_ref().expect("list");
+    assert_eq!(unread.channels, [hidden, archived].into());
     assert_eq!(named(page), ids(&[&aside, &old]));
     let unread = after(read(target(archived, None), &old)).await;
     assert_eq!(unread, ids(&[&aside]), "read in the archived channel");

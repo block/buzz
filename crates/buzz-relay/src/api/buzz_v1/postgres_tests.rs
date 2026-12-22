@@ -1613,6 +1613,36 @@ impl Accessory {
     }
 }
 
+/// An unread mention is released only to a current member of its channel,
+/// though no row of the page is in it: the person may have been removed since
+/// the read. Mutation: recheck only the rows' channels → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_unread_mentions_are_released_only_to_a_member() {
+    use buzz_db::activity::{Page, UnreadMentions};
+    let f = Accessory::new().await;
+    let principal = super::auth::Principal {
+        tenant: buzz_core::TenantContext::resolved(f.community, &f.host),
+        actor: f.other.public_key(),
+        signed_at: None,
+        token_owner: None,
+    };
+    let release = async || {
+        let page = Page {
+            unread_mentions: Some(UnreadMentions {
+                ids: vec!["ab".repeat(32)],
+                after: 0,
+                channels: [f.channel].into(),
+            }),
+            ..Page::default()
+        };
+        super::handlers::release(&f.state, &Default::default(), &principal, page).await
+    };
+    assert!(release().await.is_err(), "not a member");
+    f.join(&f.other).await;
+    assert!(release().await.is_ok(), "a member");
+}
+
 /// With the signal flag off, as on every relay until the whole fleet runs the
 /// signal code, a committed write publishes nothing, even to a connection that
 /// subscribed to it. Mutation: skip the flag check in `signal::spawn` → RED.

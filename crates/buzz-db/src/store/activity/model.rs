@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
@@ -311,6 +313,9 @@ pub struct UnreadMentions {
     /// How far back `ids` reaches, Unix seconds: a mention whose `at` is later
     /// and that is not named is read.
     pub after: i64,
+    /// The channels of `ids`, for the membership recheck. Not on the wire.
+    #[serde(skip)]
+    pub channels: BTreeSet<Uuid>,
 }
 
 /// Database facts every query of one read shares.
