@@ -10,7 +10,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_db::Scope;
 use buzz_db::{
     activity::{
-        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, DEFAULT_LIMIT, MAX_LIMIT,
+        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, UnreadMentions,
+        DEFAULT_LIMIT, MAX_LIMIT,
     },
     personal_read::{parse_event_id, ReadIntent, ReadTarget, MAX_INTENTS},
 };
@@ -151,9 +152,7 @@ struct Listing<'a> {
     next: Option<String>,
     marker: Option<String>,
     reset: bool,
-    /// Only on a `since` read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mentions_changed: Option<bool>,
+    unread_mentions: Option<&'a UnreadMentions>,
 }
 
 /// A page of the mention feed: only rows and where they continue.
@@ -174,14 +173,21 @@ enum Shape {
 /// The most a row's read anchor adds to its serialized row: both ids and the
 /// longest `at`.
 const ANCHOR_BYTES: usize = 196;
+/// The most `unread_mentions` adds to a response: each quoted id and its
+/// comma, and the object around them.
+const UNREAD_MENTIONS_BYTES: usize = activity::MAX_UNREAD_MENTIONS * 67 + 64;
 
 impl Shape {
     /// The response limit. A `since` read has room for every changed row's
-    /// read anchor on top of the usual limit, so a delta does not start over
-    /// only because its rows carry anchors.
+    /// read anchor and the unread mentions on top of the usual limit, so a
+    /// delta does not start over only because it carries them.
     fn limit(self) -> usize {
         match self {
-            Shape::Since => auth::MAX_RESPONSE_BYTES + activity::MAX_SINCE_ROWS * ANCHOR_BYTES,
+            Shape::Since => {
+                auth::MAX_RESPONSE_BYTES
+                    + activity::MAX_SINCE_ROWS * ANCHOR_BYTES
+                    + UNREAD_MENTIONS_BYTES
+            }
             Shape::Page | Shape::Mentions => auth::MAX_RESPONSE_BYTES,
         }
     }
@@ -208,7 +214,7 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
                 next,
                 marker: page.marker.map(Marker::encode),
                 reset: page.reset,
-                mentions_changed: (shape == Shape::Since).then_some(page.mentions_changed),
+                unread_mentions: page.unread_mentions.as_ref(),
             }),
         }
         .map_err(|_| Error::unavailable())?;
@@ -218,7 +224,6 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
         if shape == Shape::Since {
             page = Page {
                 reset: true,
-                mentions_changed: true,
                 ..Page::default()
             };
             continue;
@@ -546,9 +551,8 @@ mod tests {
         assert_eq!(
             since,
             json!({"rows":[],"removed":[],"totals":null,"next":null,"marker":null,
-                "reset":true,"mentions_changed":true})
+                "reset":true,"unread_mentions":null})
         );
-        assert!(cut.get("mentions_changed").is_none(), "`since` reads only");
 
         // The mention feed is only rows and where they continue, cut the same way.
         let feed =
@@ -616,10 +620,17 @@ mod tests {
         };
         assert!(row_bytes(&anchored) <= row_bytes(&plain) + ANCHOR_BYTES);
 
-        // A `since` read returns every row, each with the largest anchor.
+        // A `since` read returns every row, each with the largest anchor, and
+        // as many unread mentions as it names.
         let since = Shape::Since.limit();
-        let bytes = body(page(&text, Some(&largest)), &filter, Shape::Since, since)
-            .unwrap_or_else(|_| panic!("body"));
+        let fullest = Page {
+            unread_mentions: Some(UnreadMentions {
+                ids: vec!["ab".repeat(32); activity::MAX_UNREAD_MENTIONS],
+                after: i64::MIN,
+            }),
+            ..page(&text, Some(&largest))
+        };
+        let bytes = body(fullest, &filter, Shape::Since, since).unwrap_or_else(|_| panic!("body"));
         let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
         assert_eq!(parsed["reset"], json!(false));
         assert_eq!(

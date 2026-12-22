@@ -80,7 +80,8 @@ those views draw; filter and re-sort the rows on the client.
    "read_through":{"id":"<64-hex>|null","at":1731549000},"unread_from":"<64-hex>|null"}],
  "removed":[{"kind":"channel","id":"<uuid>"}],
  "totals":{"channel":2,"dm":0,"solo":0,"thread":1,"mention":1},
- "next":"<cursor>|null","marker":"<opaque>|null","reset":false}
+ "next":"<cursor>|null","marker":"<opaque>|null","reset":false,
+ "unread_mentions":null}
 ```
 
 ### Rows
@@ -203,9 +204,9 @@ The feed is read when a person opens it, and paged as they scroll. It has no
 `marker`, no `totals` and no `since`. A mention is a message, and a
 connected client already receives it as an event; whether it is unread changes
 only when a read position moves or a mention is read or unread on its own,
-which the client that did it knows and other devices learn from their next
-`since` read, whose `mentions_changed` says when to read the feed's first page
-again ([Staying current](#staying-current)).
+which the client that did it knows and other devices learn from the
+`unread_mentions` of their next `since` read
+([Staying current](#staying-current)).
 
 A page examines at most 2,000 of the person's mentions. With `unread=true`, or
 when many of them cannot be shown (deleted, or in a channel the person left),
@@ -252,27 +253,39 @@ change (rows changed in the 30 seconds before the marker are sent again).
   names the thread.
 
 It returns no mention rows. A mention that arrived since the marker brings
-fresh `totals`, and nothing else: the feed is read on its own.
+fresh `totals` and `unread_mentions`, and nothing else: the feed is read on its
+own.
 
-`mentions_changed` is a boolean on every `since` response and on no other. It
-is true when the feed may now show a mention you already had differently: one
-was read or unread, on its own or by a read position, you came back to a
-channel that holds one, or the response is a `reset`. Read an open feed's
-first page again then, and leave it alone when it is false. It can be true
-when nothing in the feed changed (a read of a channel or thread that holds a
-mention within `retention_seconds`, or a change in the 30 seconds before the
-marker), and is false for a read of a channel or thread that holds none. It
-does not cover what a client learns another way: a mention that arrived or
-whose message was deleted is an event, and a channel you left is in `removed`.
-It does not depend on `kinds`. A relay from before it does not send it: treat a
-missing one as true.
+<a id="unread-mentions"></a>
+`unread_mentions` names your mentions that are unread now, so an open
+[mention feed](#mentions) stays right on every page without being read again:
+
+```json
+"unread_mentions":{"ids":["<event id>", ...],"after":<unix seconds>}
+```
+
+`ids` holds at most the newest 500, newest first, and `after` says how far back
+they reach. A mention you hold whose `at` is later than `after` is unread if
+`ids` names it and read if not. One at or before `after` is unread if named and
+otherwise unknown: leave it as it is. `after` is your account's start or
+`retention_seconds` ago, whichever is later, unless the list stopped earlier,
+at 500 ids or at the 2,000 newest mentions the relay examines. `ids` includes
+mentions in an archived channel or a hidden DM, which the feed shows and
+`totals.mention` leaves out, so do not count `ids` for a badge.
+
+A `since` read returns it whenever it returns `totals`, and whenever `kinds`
+leaves out conversations or threads, whose changes such a read does not look
+for. Otherwise it is null and nothing changed: keep what you have. It is also
+null on a page of the list, and on a `reset`, after which an open feed is read
+again from its first page. [What a client does](#what-a-client-does) says how to
+apply it.
 
 It does not report a deletion that changes only a count, or a row whose only
 change is that it aged out. `reset: true` means the marker is older than 30
 days, more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
-would not fit in a 1 MiB response plus room for 1,000 rows' read anchors
-(about 0.19 MiB more): discard the list and read page one.
+would not fit in a 1 MiB response plus room for 1,000 rows' read anchors and
+500 unread mentions (about 0.22 MiB more): discard the list and read page one.
 
 `kinds` filters `rows` and the threads in `removed`. `removed` names the
 conversations you left whatever `kinds` asks for, so a view of threads alone
@@ -316,9 +329,8 @@ the two. A device that gets a signal reads `since` as it does on foreground,
 with at most one read in flight and one trailing read after it, each after a
 random 0–2 second delay. A signal that arrives before a `since` read starts is
 covered by that read; one that arrives while a read is in flight is covered by
-the trailing read. A device with the [mention feed](#mentions) open also reads
-that feed's first page again, with the same `unread` filter, when the `since`
-response has `mentions_changed`.
+the trailing read. The same read updates an open [mention feed](#mentions),
+from its `unread_mentions`.
 
 The relay waits 250 ms before it sends, and a person's writes to the same
 relay process in that time share the one signal. The wait does not grow with
@@ -401,8 +413,17 @@ again.
   connection and read `since` when it arrives (see
   [Read-state signal](#read-state-signal)), so an open device catches up
   without waiting for focus.
-- **When a `since` response has `mentions_changed` and the mention feed is
-  open, read the feed's first page again.**
+- **When a `since` response has [`unread_mentions`](#unread-mentions), apply it
+  to every mention you hold**, on every page of the feed you have loaded:
+  - Only to mentions you held before you sent the request. One that arrived
+    since may be unread and not named.
+  - Mark a mention unread if it is named. Mark it read if it is not named and
+    its `at` is later than `after`. Leave any other as it is. A mention you
+    added from its event has no `at`: use the event's `created_at`.
+  - Keep your own marks on top: any read or unread you have not sent, or whose
+    response had not arrived when you sent the request.
+  - Fetch a named mention you do not hold by its event id, and add it to the
+    feed as unread.
 - **While connected, apply new messages to the rows yourself**, from the
   events you already receive. A message becomes its conversation's preview and
   makes the row unread when it is top-level or a reply broadcast to the
@@ -618,9 +639,9 @@ target in a channel you have not joined, or a thread the list would not
 show, has no row.
 Mention rows in a marked scope are not returned: flip them locally or reload
 `GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
-updated `totals`. `rows` is omitted when the rows could not be read after the
-writes committed: the request's deadline passed, or the read or its access
-recheck failed. The outcomes stand either way. `signal`, when present, is the
+updated `totals` and `unread_mentions`. `rows` is omitted when the rows could
+not be read after the writes committed: the request's deadline passed, or the
+read or its access recheck failed. The outcomes stand either way. `signal`, when present, is the
 content of the [read-state signal](#read-state-signal) this request will send.
 
 A read position is the relay arrival time of its anchor, never the author's
@@ -848,9 +869,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - A row can be unread for a moment after you post in it. Your read position is
   written about 25 ms after the post, or later if that write is retried, and a
   read that rebuilds the row before then still counts the earlier messages. The
-  next read is right. If the write lands more than 30 seconds late,
-  `mentions_changed` can miss it, and an open mention feed shows those mentions
-  unread until it is next read.
+  next read is right. If the write lands more than 30 seconds late, a `since`
+  read can miss it, and an open mention feed shows those mentions unread until
+  something else changes or it is next read.
 - Rows from before migration 20261219233015 do not have the newest message by
   someone other than the head's author, and a relay from before it does not
   update it. Where it is missing, the row is read for the head's author, as
