@@ -643,13 +643,16 @@ async fn since_reaches_only_as_far_back_as_the_group_scan() {
     let model = f.post_g("model", 20, &[group]).await;
     f.quiet().await;
     let marker = f.read_g(&all()).await.marker.expect("marker");
-    // A full scan of newer group mentions, each already read.
+    // A full scan of newer group mentions, each already read. They arrive a
+    // minute on, so their oldest is not in the second the account started,
+    // which is where `after` is when nothing bounds the scan.
     let oldest: DateTime<chrono::Utc> = sqlx::query_scalar(
         "WITH added AS ( \
             INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
                 received_at, channel_id) \
             SELECT e.community_id, sha256(n::text::bytea), e.pubkey, now(), e.kind, e.tags, \
-                e.content, e.sig, now() + n * interval '1 millisecond', e.channel_id \
+                e.content, e.sig, now() + interval '1 minute' + n * interval '1 millisecond', \
+                e.channel_id \
             FROM events e, generate_series(1, $4) AS n WHERE e.community_id = $1 AND e.id = $2 \
             RETURNING id, created_at, received_at, channel_id), \
          marked AS ( \
