@@ -417,6 +417,8 @@ pub(crate) fn throttle_wait(retry_after: Option<u64>) -> Duration {
 struct Describe {
     pubkey: String,
     #[serde(default)]
+    role: String,
+    #[serde(default)]
     relays: Vec<String>,
     #[serde(default)]
     methods: Vec<String>,
@@ -430,6 +432,7 @@ pub struct Provider {
     token: String,
     same_user: bool,
     public_key: PublicKey,
+    agent: bool,
     methods: Vec<String>,
 }
 
@@ -514,12 +517,18 @@ impl Provider {
             token,
             same_user,
             public_key,
+            agent: describe.role == "agent",
             methods: describe.methods,
         })))
     }
 
     pub fn public_key(&self) -> PublicKey {
         self.public_key
+    }
+
+    /// Whether the desktop says the identity is an agent's.
+    pub fn is_agent(&self) -> bool {
+        self.agent
     }
 
     /// Sign `unsigned` as this identity; the result is checked.
