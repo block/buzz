@@ -19,6 +19,15 @@ pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 45_001, 45_003];
 
 /// NIP-PL addressable push-lease event kind.
 pub const KIND_PUSH_LEASE: u32 = 30_350;
+
+/// The NIP-11 `supported_extensions` name that offers lease plaintext v2,
+/// which adds [`LeasePlaintext::skip_aware`]. Every relay of this build
+/// accepts v2, but one built before it rejects a v2 lease, so the name is
+/// listed only once an operator says every relay node behind the origin
+/// accepts it (`BUZZ_PUSH_LEASE_V2_ADVERTISED`), and a client sends v2 only
+/// where it is listed. It is a name rather than a push-descriptor member
+/// because shipped phones reject a descriptor with a member they don't know.
+pub const LEASE_V2_EXTENSION: &str = "buzz-push-lease-v2";
 /// Largest integer represented exactly by interoperable JSON number implementations.
 pub const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
 
@@ -39,6 +48,10 @@ pub struct LeasePlaintext {
     pub transport: Option<String>,
     pub endpoint: Option<String>,
     pub subscriptions: Option<Vec<Subscription>>,
+    /// The installation can exclude skipped messages from opaque previews.
+    /// Only an active v2 lease can opt in, and the default is false.
+    #[serde(default)]
+    pub skip_aware: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -211,7 +224,10 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
     } else {
         &["v", "origin", "generation", "active"]
     };
-    let optional: &[&str] = &[];
+    // v1 stays exactly as it shipped; only an active v2 lease may carry
+    // `skip_aware`.
+    let v2 = object.get("v").and_then(Value::as_u64) == Some(2);
+    let optional: &[&str] = if active && v2 { &["skip_aware"] } else { &[] };
     if let Some(key) = required.iter().find(|key| !object.contains_key(**key)) {
         return Err(format!("missing {key}"));
     }
@@ -244,9 +260,9 @@ pub(crate) fn stored_subscriptions(
     Ok((stored, groups))
 }
 
-/// Validate a parsed v1 plaintext against the server-resolved descriptor policy.
+/// Validate a parsed v1 or v2 plaintext against the server-resolved descriptor policy.
 pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Result<(), String> {
-    if body.v != 1 {
+    if !matches!(body.v, 1 | 2) {
         return Err("unsupported version".into());
     }
     if body.generation == 0 || body.generation > MAX_SAFE_JSON_INTEGER {
@@ -612,6 +628,7 @@ pub async fn accept(
             endpoint_grant: &capability,
             max_class,
             subscriptions: &subscriptions,
+            skip_aware: body.skip_aware,
             groups,
         })
     } else {
@@ -723,6 +740,57 @@ mod tests {
             .unwrap_err(),
             "unknown field: endpoint"
         );
+    }
+
+    /// An active v2 lease may say it is skip-aware (NIP-PL `skip_aware`);
+    /// v1 stays exactly as it shipped and rejects the member, and a lease
+    /// without it parses as before and is not skip-aware. An inactive lease
+    /// keeps its minimal schema, the member must be a boolean, and no other
+    /// version is accepted. Mutations: let v1 carry the member → RED; drop it
+    /// from v2's optional list → RED; allow it on an inactive lease → RED;
+    /// default it to true → RED; accept any version → RED.
+    #[test]
+    fn active_v2_leases_may_say_they_are_skip_aware() {
+        let lease = |v: u8, extra: &str| {
+            format!(
+                r##"{{"v":{v},"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[]{extra}}}"##
+            )
+        };
+        let skip_aware = |body: &str| parse_plaintext(body, 4096).map(|lease| lease.skip_aware);
+        assert_eq!(skip_aware(&lease(1, "")), Ok(false), "v1 lease");
+        assert_eq!(skip_aware(&lease(2, "")), Ok(false), "v2 lease without it");
+        assert_eq!(skip_aware(&lease(2, r#","skip_aware":true"#)), Ok(true));
+        assert_eq!(skip_aware(&lease(2, r#","skip_aware":false"#)), Ok(false));
+        assert_eq!(
+            skip_aware(&lease(1, r#","skip_aware":true"#)),
+            Err("unknown field: skip_aware".to_string()),
+            "v1 is unchanged"
+        );
+        assert!(
+            skip_aware(&lease(2, r#","skip_aware":"yes""#))
+                .unwrap_err()
+                .starts_with("invalid lease schema"),
+            "a non-boolean is rejected"
+        );
+        assert_eq!(
+            parse_plaintext(
+                r##"{"v":2,"origin":"o","generation":1,"active":false,"skip_aware":true}"##,
+                1024,
+            )
+            .unwrap_err(),
+            "unknown field: skip_aware"
+        );
+        let version = |v: u8| {
+            let body = parse_plaintext(
+                &format!(r##"{{"v":{v},"origin":"o","generation":1,"active":false}}"##),
+                1024,
+            )
+            .expect("inactive lease parses");
+            validate_plaintext(&body, &limits())
+        };
+        assert_eq!(version(1), Ok(()));
+        assert_eq!(version(2), Ok(()));
+        assert_eq!(version(3), Err("unsupported version".to_string()));
     }
 
     /// The stored subscriptions of an opted-in lease carry no `groups` key,

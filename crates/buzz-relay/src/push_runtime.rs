@@ -159,6 +159,7 @@ async fn matcher_loop(state: &AppState, stage: MatchStage, handed_off: &tokio::s
 /// only for jobs that some opted-in lease waits on (see
 /// [`process_group_batch`]).
 struct MatchContext {
+    skip_agents_only: bool,
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
@@ -380,6 +381,7 @@ async fn load_match_context(
         .into_iter()
         .collect();
     Ok(MatchContext {
+        skip_agents_only: state.config.push_skip_agents_only_enabled,
         leases,
         memberships,
         named_only,
@@ -781,6 +783,20 @@ fn match_job(
         }
         _ => None,
     };
+    // Only remove wakes. A mention never bypasses membership, filters,
+    // ignore rules or the subscription's p-tag limit.
+    let event = &job.event.event;
+    let agents_only = context.skip_agents_only && !buzz_core::attention::earns_attention(event);
+    let title = agents_only && is_thread_title(event.kind.as_u16(), &event.tags);
+    let tagged: HashSet<_> = if agents_only && !title {
+        literal
+            .readers
+            .iter()
+            .map(|key| key.to_ascii_lowercase())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let listed = job_listed(job, context);
     for lease in &context.leases {
         let author_hex = hex::encode(&lease.author);
@@ -836,6 +852,9 @@ fn match_job(
             }
         }
         let Some(class) = class else { continue };
+        if agents_only && lease.skip_aware && (title || !tagged.contains(&author_hex)) {
+            continue;
+        }
         let event_deadline = job.event.event.created_at.as_secs() as i64 + EVENT_USEFUL_SECS;
         let expires_at = lease.expires_at.min(event_deadline);
         if expires_at <= Utc::now().timestamp() {
@@ -851,6 +870,22 @@ fn match_job(
         });
     }
     Ok(wakes)
+}
+
+/// Whether `event` claims to be a thread title (NIP-TT): a top-level kind 9
+/// with exactly one tag named `thread-title`, and that tag is
+/// `["thread-title", "1"]`.
+fn is_thread_title(kind: u16, tags: &nostr::Tags) -> bool {
+    let mut titles = tags.iter().filter(|tag| {
+        tag.as_slice()
+            .first()
+            .is_some_and(|name| name == "thread-title")
+    });
+    let one_claim = titles
+        .next()
+        .is_some_and(|tag| tag.as_slice() == ["thread-title", "1"])
+        && titles.next().is_none();
+    kind == 9 && one_claim && buzz_core::nip10::parse_thread_markers(tags).reply.is_none()
 }
 
 /// What a batch owes `job` when nothing fails: the ordinary pass, then,
@@ -919,6 +954,14 @@ fn push_filter_reads_channel(
     filter_channel_scope(filter, &[], named_only).contains(&channel)
 }
 
+pub(crate) fn push_admission(state: &AppState) -> buzz_db::operator_listener::DeliveryAdmission {
+    buzz_db::operator_listener::DeliveryAdmission {
+        require_membership: state.config.require_relay_membership,
+        allow_owner_membership: state.config.allow_nip_oa_auth,
+        require_allowlist: state.config.pubkey_allowlist_enabled,
+    }
+}
+
 /// Send-time authorization for every wake class: the lease author still
 /// passes the connection gate, and a channel wake still passes the channel
 /// rule.
@@ -926,11 +969,7 @@ async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
 ) -> buzz_db::Result<bool> {
-    let admission = buzz_db::operator_listener::DeliveryAdmission {
-        require_membership: state.config.require_relay_membership,
-        allow_owner_membership: state.config.allow_nip_oa_auth,
-        require_allowlist: state.config.pubkey_allowlist_enabled,
-    };
+    let admission = push_admission(state);
     if !state
         .db
         .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)
@@ -1454,6 +1493,92 @@ mod tests {
     }
 
     #[test]
+    fn agents_only_match_respects_each_installation_and_real_mentions() {
+        let reader = nostr::Keys::generate().public_key();
+        let channel = uuid::Uuid::new_v4();
+        let lease = |id: &str, skip_aware| buzz_db::push::MatchLease {
+            author: reader.to_bytes().to_vec(),
+            installation_id: id.to_owned(),
+            generation: 1,
+            subscriptions: serde_json::json!([{"filter":{"kinds":[9]}, "class":"default"}]),
+            expires_at: Utc::now().timestamp() + 3600,
+            skip_aware,
+            groups: false,
+        };
+        let mut context = MatchContext {
+            skip_agents_only: true,
+            groups_enabled: false,
+            leases: vec![lease("phone", true), lease("tablet", false)],
+            memberships: [(channel, reader.to_bytes().to_vec())]
+                .into_iter()
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+        };
+        let wakes = |ctx: &MatchContext, tags: &[&[&str]]| {
+            let job = channel_job(channel, tags);
+            match_plain(&job, ctx)
+                .unwrap()
+                .into_iter()
+                .map(|w| w.installation_id)
+                .collect::<Vec<_>>()
+        };
+        let agents: &[&str] = &["audience", "agents"];
+        let me = reader.to_hex();
+        let other = nostr::Keys::generate().public_key().to_hex();
+        let mention: &[&str] = &["p", &me];
+        let title: &[&str] = &["thread-title", "1"];
+        assert_eq!(wakes(&context, &[]), ["phone", "tablet"]);
+        assert_eq!(wakes(&context, &[agents]), ["tablet"]);
+        assert_eq!(wakes(&context, &[agents, &["p", &other]]), ["tablet"]);
+        assert_eq!(wakes(&context, &[agents, mention]), ["phone", "tablet"]);
+        assert_eq!(
+            wakes(&context, &[agents, &["p", &me.to_ascii_uppercase()]]),
+            ["phone", "tablet"]
+        );
+        assert_eq!(wakes(&context, &[agents, mention, title]), ["tablet"]);
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, mention, title, &["e", "bad", "", "reply"]]
+            ),
+            ["tablet"]
+        );
+        let root = "ab".repeat(32);
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, mention, title, &["e", &root, "", "reply"]]
+            ),
+            ["phone", "tablet"]
+        );
+        assert_eq!(
+            wakes(
+                &context,
+                &[agents, &["buzz:workflow", "true"], &["p", &me, "", "owner"]]
+            ),
+            ["tablet"]
+        );
+        context.skip_agents_only = false;
+        assert_eq!(wakes(&context, &[agents, title]), ["phone", "tablet"]);
+    }
+
+    fn channel_job(channel: uuid::Uuid, tags: &[&[&str]]) -> buzz_db::push::BatchedMatch {
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tags(
+                tags.iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+            )
+            .sign_with_keys(&nostr::Keys::generate())
+            .unwrap();
+        buzz_db::push::BatchedMatch {
+            event: buzz_core::StoredEvent::new(event, Some(channel)),
+            attempt: 1,
+        }
+    }
+
+    #[test]
     fn gift_wrap_match_requires_self_p_filter_and_recipient() {
         let recipient = nostr::Keys::generate();
         let other = nostr::Keys::generate();
@@ -1496,7 +1621,9 @@ mod tests {
         let future = uuid::Uuid::new_v4();
         let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
         let context = |keys: &nostr::Keys, filter: Value| MatchContext {
+            skip_agents_only: false,
             leases: vec![buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: author(keys),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -1588,6 +1715,7 @@ mod tests {
         let lease = |keys: &nostr::Keys| {
             let me = keys.public_key().to_hex();
             buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: author(keys),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -1601,6 +1729,7 @@ mod tests {
             }
         };
         let context = MatchContext {
+            skip_agents_only: false,
             leases: vec![lease(&owner), lease(&agent)],
             memberships: [&owner, &agent]
                 .into_iter()
@@ -1647,6 +1776,7 @@ mod tests {
         let gated = |mentioned: &[&nostr::Keys]| {
             let me = agent.public_key().to_hex();
             let context = MatchContext {
+                skip_agents_only: false,
                 leases: vec![buzz_db::push::MatchLease {
                     subscriptions: serde_json::json!([{
                         "filter": {"kinds": [9], "#p": [me]},
@@ -1697,7 +1827,9 @@ mod tests {
         let system = uuid::Uuid::new_v4();
         let me = outsider.public_key().to_hex();
         let context = |filter: Value| MatchContext {
+            skip_agents_only: false,
             leases: vec![buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: outsider.public_key().to_bytes().to_vec(),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -1848,6 +1980,7 @@ mod tests {
         );
         let channel = uuid::Uuid::new_v4();
         let lease = |keys: &nostr::Keys, groups: bool| buzz_db::push::MatchLease {
+            skip_aware: false,
             author: keys.public_key().to_bytes().to_vec(),
             installation_id: "phone".into(),
             generation: 1,
@@ -1859,6 +1992,7 @@ mod tests {
             groups,
         };
         let context = |listed: bool, groups_enabled: bool| MatchContext {
+            skip_agents_only: false,
             leases: vec![
                 lease(&opted, true),
                 lease(&legacy, false),
@@ -2004,7 +2138,9 @@ mod tests {
             })
             .collect();
         let context = |sub: Value, member_of: Option<uuid::Uuid>| MatchContext {
+            skip_agents_only: false,
             leases: vec![buzz_db::push::MatchLease {
+                skip_aware: false,
                 author: reader.public_key().to_bytes().to_vec(),
                 installation_id: "phone".into(),
                 generation: 1,
@@ -2054,6 +2190,35 @@ mod tests {
         let broad_literal = serde_json::json!({"filter": {"kinds": [9]}, "class": "default"});
         let (team_id, crew_id, quiet_id) = (team.to_string(), crew.to_string(), quiet.to_string());
         let team_tag: &[&str] = &["g", &team_id];
+
+        // Group expansion satisfies #p, but only a direct mention exempts
+        // an agents-only message from the installation's skip policy.
+        let mut both = context(mine.clone(), Some(private));
+        both.skip_agents_only = true;
+        both.leases[0].skip_aware = true;
+        let agents: &[&str] = &["audience", "agents"];
+        let direct: &[&str] = &["p", &me];
+        for (tags, ordinary, grouped) in [
+            (vec![team_tag], 0, 1),
+            (vec![agents, team_tag], 0, 0),
+            (vec![agents, team_tag, direct], 0, 1),
+            (vec![agents, direct], 1, 0),
+        ] {
+            let mut job = channel_job(private, &tags);
+            job.event.received_at = received;
+            assert_eq!(
+                match_job(&job, &both, Pass::Ordinary).unwrap().len(),
+                ordinary,
+                "{tags:?}"
+            );
+            assert_eq!(
+                match_job(&job, &both, Pass::Group(Some(&members)))
+                    .unwrap()
+                    .len(),
+                grouped,
+                "{tags:?}"
+            );
+        }
 
         assert_eq!(
             wakes(mine.clone(), private, true, &[team_tag]),
@@ -2366,6 +2531,137 @@ mod postgres_tests {
         (context, members)
     }
 
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn encrypted_leases_require_both_skip_opt_ins() {
+        use crate::handlers::{
+            group_state_postgres_tests::{create_channel, http_auth},
+            ingest::ingest_event,
+            push_lease,
+        };
+        use nostr::nips::nip44;
+
+        let mut state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let config = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config);
+        config.push_enabled = true;
+        config.mentionable_groups = true;
+        config.push_executor_key_id = "key".into();
+        config.relay_url = "wss://relay.example".into();
+        let host = format!("push-skip-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let tenant = buzz_core::TenantContext::resolved(community, &host);
+        let member = nostr::Keys::generate();
+        let channel = create_channel(&state, &tenant, &member, &[]).await;
+        let now = nostr::Timestamp::now().as_secs() as i64;
+        let executor = state.relay_keypair.public_key();
+        let signed_lease = |install: &str,
+                            version: u64,
+                            generation: u64,
+                            aware: bool,
+                            groups: bool| {
+            let mut body = serde_json::json!({
+                "v": version, "origin": format!("wss://{host}"), "generation": generation,
+                "active": true, "transport": "apns", "endpoint": install,
+                "subscriptions": [{"filter":{"kinds":[9],"#h":[channel.to_string()]},"class":"default"}]
+            });
+            if groups {
+                body["subscriptions"][0]["groups"] = true.into();
+                body["subscriptions"][0]["suppress"] = serde_json::json!({"p_tags_max":20});
+            }
+            if aware {
+                body["skip_aware"] = true.into();
+            }
+            let ciphertext = nip44::encrypt(
+                member.secret_key(),
+                &executor,
+                body.to_string(),
+                nip44::Version::V2,
+            )
+            .unwrap();
+            EventBuilder::new(Kind::Custom(push_lease::KIND_PUSH_LEASE as u16), ciphertext)
+                .tag(Tag::parse(["d", install]).unwrap())
+                .tag(Tag::parse(["exec", "key"]).unwrap())
+                .tag(Tag::parse(["expiration", &(now + 3600).to_string()]).unwrap())
+                .custom_created_at(nostr::Timestamp::from_secs(now as u64 + generation - 3))
+                .sign_with_keys(&member)
+                .unwrap()
+        };
+        for lease in [
+            signed_lease("phone", 2, 1, true, true),
+            signed_lease("tablet", 1, 1, false, false),
+        ] {
+            assert_eq!(
+                push_lease::accept(&tenant, &state, &lease, now)
+                    .await
+                    .unwrap(),
+                buzz_db::push::AcceptLeaseOutcome::Accepted
+            );
+        }
+        let event = EventBuilder::new(Kind::Custom(9), "hello")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .tag(Tag::parse(["audience", "agents"]).unwrap())
+            .sign_with_keys(&member)
+            .unwrap();
+        let id = event.id;
+        ingest_event(&state, &tenant, event, http_auth(&member))
+            .await
+            .unwrap();
+        let stored = state
+            .db
+            .get_event_by_id(Scope::Community(community), id.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let batch = buzz_db::push::ClaimedMatchBatch {
+            community,
+            claim_id: uuid::Uuid::new_v4(),
+            jobs: vec![buzz_db::push::BatchedMatch {
+                event: stored,
+                attempt: 1,
+            }],
+        };
+        let phone_opt_in = |context: &super::MatchContext| {
+            let phone = context
+                .leases
+                .iter()
+                .find(|lease| lease.installation_id == "phone")
+                .unwrap();
+            assert!(phone.subscriptions[0].get("groups").is_none());
+            (phone.generation, phone.skip_aware, phone.groups)
+        };
+        for (enabled, expected) in [(true, vec!["tablet"]), (false, vec!["phone", "tablet"])] {
+            Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config)
+                .push_skip_agents_only_enabled = enabled;
+            let context = load_match_context(&state, &batch).await.unwrap();
+            assert_eq!(phone_opt_in(&context), (1, true, true));
+            let mut installs: Vec<_> = match_both(&batch.jobs[0], &context, &GroupMembers::new())
+                .unwrap()
+                .into_iter()
+                .map(|wake| wake.installation_id)
+                .collect();
+            installs.sort();
+            assert_eq!(installs, expected, "skip enabled = {enabled}");
+        }
+        for (generation, aware, groups) in [(2, false, true), (3, true, false)] {
+            let renewal = signed_lease("phone", 2, generation, aware, groups);
+            assert_eq!(
+                push_lease::accept(&tenant, &state, &renewal, now)
+                    .await
+                    .unwrap(),
+                buzz_db::push::AcceptLeaseOutcome::Accepted
+            );
+            let renewed = load_match_context(&state, &batch).await.unwrap();
+            assert_eq!(phone_opt_in(&renewed), (generation as i64, aware, groups));
+        }
+    }
+
     /// Real workflow messages from `RelayActionSink` against mobile-shaped
     /// leases. The owner's attribution `p` tag wakes no one; a mention of the
     /// agent wakes only the agent; a mention of the owner wakes the owner.
@@ -2438,6 +2734,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: &[n as u8 + 42; 32],
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -2600,6 +2897,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: &[n as u8 + 42; 32],
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -2731,6 +3029,7 @@ mod postgres_tests {
                     expires_at: i64::MAX / 2,
                 },
                 buzz_db::push::ActiveLease {
+                    skip_aware: false,
                     endpoint_hash: &[42; 32],
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
@@ -3086,6 +3385,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: keys.public_key().as_bytes(),
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -3212,6 +3512,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: keys.public_key().as_bytes(),
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -3373,6 +3674,7 @@ mod postgres_tests {
                     expires_at: i64::MAX / 2,
                 },
                 buzz_db::push::ActiveLease {
+                    skip_aware: false,
                     endpoint_hash: reader.public_key().as_bytes(),
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
@@ -3533,6 +3835,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: keys.public_key().as_bytes(),
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
@@ -3720,6 +4023,7 @@ mod postgres_tests {
                     expires_at: i64::MAX / 2,
                 },
                 buzz_db::push::ActiveLease {
+                    skip_aware: false,
                     endpoint_hash: &[43; 32],
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
@@ -3954,6 +4258,7 @@ mod postgres_tests {
                     expires_at: i64::MAX / 2,
                 },
                 buzz_db::push::ActiveLease {
+                    skip_aware: false,
                     endpoint_hash: &[44; 32],
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
@@ -4221,6 +4526,7 @@ mod postgres_tests {
                         expires_at: i64::MAX / 2,
                     },
                     buzz_db::push::ActiveLease {
+                        skip_aware: false,
                         endpoint_hash: &hash,
                         endpoint_grant: "opaque-grant",
                         max_class: "default",

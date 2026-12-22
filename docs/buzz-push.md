@@ -7,6 +7,19 @@ stable specification after validating the design through launch and use.
 - Relays advertise `buzz-push-v1`, never `nip-pl`. Updated clients require it.
 - Compatible changes keep the capability name. Incompatible behavior that
   clients must distinguish gets a new version.
+- A relay lists `buzz-push-lease-v2` only while
+  `BUZZ_PUSH_LEASE_V2_ADVERTISED=true` (off by default). It means every
+  node behind the origin accepts v2 leases. Clients that need signed preview
+  lookups must also check for `buzz-v1-push-eligible` before opting in.
+  Keep advertisement off during mixed-version deployment. Clients send
+  v2 leases with optional `skip_aware` only where the relay advertises
+  lease v2. The relay uses an extension name because shipped mobile builds
+  reject a push descriptor with a member they don't know.
+- Retry a v2 publication or renewal once as v1 only for
+  `invalid: unsupported version` or `invalid: unknown field: skip_aware`.
+  Clear the cached v2 capability for that origin and use v1 until a fresh
+  NIP-11 document lists `buzz-push-lease-v2` again. Other rejections,
+  including stale generations and quota failures, do not trigger fallback.
 - Each gateway serves one server-configured Apple application and APNs transport.
   Enrollment, transcripts, grants, leases and discovery have no application-profile
   selector. The relay advertises transport classes in `class_support`.
@@ -249,3 +262,21 @@ and on a live event, and the sweep only lists active communities. It stays
   can be woken on literal `p` for the earlier message on a retry. The same class
   exists on main, where a retry rematches the whole job. Closing it would need a
   new queue column.
+
+## Preview selection
+
+A v2 phone opting into suppression uses the authenticated
+[push preview lookup](buzz-v1-activity.md#push-preview-eligibility) to narrow
+the messages it fetched after a wake. The phone may preview any returned
+message it has not already shown. If the lookup fails or returns no IDs,
+the phone must leave the message preview empty.
+
+The relay excludes pending, claimed and failed wakes. A phone that checks
+before completion may get no preview. A retry can end without confirmation
+from the gateway. A returned ID therefore proves neither acceptance nor
+delivery. The wake carries no message ID, so the phone cannot tell which
+message triggered it. Neither the gateway nor the push provider receives
+candidate IDs.
+
+For a nonmember of a listed channel, a group mention can trigger a wake,
+but the preview lookup still requires a direct mention.

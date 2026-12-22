@@ -9100,13 +9100,19 @@ pub(crate) mod postgres_tests {
         use crate::nip_fi_test_hooks::http_ban_recheck_hook::arm;
         use axum::http::{header, StatusCode};
 
-        for case in ["banned", "owner_banned", "unavailable"] {
-            for route in ["buzz_v1", "git_settings"] {
+        for case in ["banned", "owner_banned", "unavailable", "timeout"] {
+            let routes: &[&str] = if case == "timeout" {
+                &["preview"]
+            } else {
+                &["buzz_v1", "git_settings"]
+            };
+            for &route in routes {
                 let fixture = nip_fi_enforce_test_state().await.expect("local Postgres");
                 let mut state = (*fixture).clone();
                 let config = Arc::make_mut(&mut state.config);
                 config.require_relay_membership = true;
                 config.buzz_v1_enabled = true;
+                config.push_enabled = route == "preview";
                 state.nip_fi_verifier = Some(Arc::new(handler_test_verifier()));
                 let state = Arc::new(state);
                 let host = format!("ban-reread-{}.local", uuid::Uuid::new_v4().simple());
@@ -9136,7 +9142,10 @@ pub(crate) mod postgres_tests {
                 let owner_bytes = owner.public_key().to_bytes();
                 let refuse = tokio::spawn(async move {
                     arrived.await.expect("ban reread reached");
-                    if case == "banned" {
+                    if case == "timeout" {
+                        // Hold the owner check until the outer preview deadline fires.
+                        return;
+                    } else if case == "banned" {
                         db.ban_community_member(
                             Scope::Home(community),
                             &agent_bytes,
@@ -9164,10 +9173,16 @@ pub(crate) mod postgres_tests {
 
                 let path = match route {
                     "buzz_v1" => "/buzz/v1/me/activity".to_owned(),
+                    "preview" => "/buzz/v1/push/eligible".to_owned(),
                     _ => format!("/git/{}/repo/default-branch", owner.public_key().to_hex()),
                 };
                 let url = format!("https://{host}{path}");
-                let mut headers = make_nip98_headers(&agent, &url, "GET", b"");
+                let (method, payload): (&str, &[u8]) = if route == "preview" {
+                    ("POST", b"{}")
+                } else {
+                    ("GET", b"")
+                };
+                let mut headers = make_nip98_headers(&agent, &url, method, payload);
                 headers.insert(
                     buzz_auth::CLIENT_ATTACHED_HEADER,
                     format!("Bearer {}", signed_agent_assertion(&agent, &owner))
@@ -9177,11 +9192,11 @@ pub(crate) mod postgres_tests {
                 let ((status, headers, body), records, lines) =
                     crate::nip_fi_shadow::tests::enforce_records_during(oneshot_request_full(
                         state.clone(),
-                        "GET",
+                        method,
                         &path,
                         &host,
                         headers,
-                        b"",
+                        payload,
                     ))
                     .await;
                 refuse.await.expect("refusal task");
@@ -9191,9 +9206,14 @@ pub(crate) mod postgres_tests {
                 let (expected, reason) = match case {
                     "banned" => ("http admit/admit", None),
                     "owner_banned" => ("http owner/denied", Some("owner_banned")),
+                    "timeout" => ("", None),
                     _ => ("http owner/unavailable", Some("owner_ban_unavailable")),
                 };
-                assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                if case == "timeout" {
+                    assert!(!headers.contains_key(header::RETRY_AFTER));
+                } else {
+                    assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                }
                 if let Some(reason) = reason {
                     assert!(
                         lines.len() == 1 && lines[0].contains(&format!("reason=\"{reason}\"")),

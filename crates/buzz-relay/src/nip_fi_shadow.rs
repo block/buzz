@@ -599,15 +599,28 @@ pub(crate) async fn bind_tenant(
     state: &crate::state::AppState,
     headers: &HeaderMap,
 ) -> Option<buzz_core::TenantContext> {
+    bind_tenant_result(state, headers).await.ok().flatten()
+}
+
+/// Preserve transient lookup failures for callers with a request deadline.
+/// An authoritative miss still binds no tenant.
+pub(crate) async fn bind_tenant_result(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+) -> buzz_db::Result<Option<buzz_core::TenantContext>> {
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let tenant = match crate::nip_fi_policy::request_tenant(raw_host) {
-        Some(tenant) => tenant,
-        None => crate::tenant::bind_community(state, raw_host).await.ok(),
+        Some(tenant) => Ok(tenant),
+        None => match crate::tenant::bind_community(state, raw_host).await {
+            Ok(tenant) => Ok(Some(tenant)),
+            Err(crate::tenant::BindError::UnmappedHost) => Ok(None),
+            Err(crate::tenant::BindError::Lookup(error)) => Err(error),
+        },
     };
-    if tenant.is_none() {
+    if !matches!(tenant, Ok(Some(_))) {
         observe_unbound(state, headers).await;
     }
     tenant

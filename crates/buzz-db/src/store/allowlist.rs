@@ -31,7 +31,7 @@ impl Db {
     #[datastore_span(name = "is_pubkey_allowed", system = "postgresql")]
     pub async fn is_pubkey_allowed(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
         let community = scope.home_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authentication,
         )
@@ -53,7 +53,7 @@ impl Db {
     #[datastore_span(name = "has_allowlist_entries", system = "postgresql")]
     pub async fn has_allowlist_entries(&self, scope: Scope) -> Result<bool> {
         let community = scope.home_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authentication,
         )

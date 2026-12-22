@@ -465,6 +465,15 @@ pub struct Config {
     /// Whether NIP-PL push discovery, lease acceptance, enqueueing, matching, and delivery
     /// are enabled for this deployment. Defaults to false.
     pub push_enabled: bool,
+    /// Whether the push matcher skips a message with the signed
+    /// `["audience","agents"]` tag, unless it tags the lease author. Agents-only
+    /// thread titles stay quiet even then. Requires opt-in and defaults off.
+    pub push_skip_agents_only_enabled: bool,
+    /// Whether NIP-11 lists `buzz-push-lease-v2`, offering lease plaintext
+    /// v2 (`skip_aware`). Every relay of this build accepts v2; the operator
+    /// turns this on once every relay node behind the origin does. Off by
+    /// default.
+    pub push_lease_v2_advertised: bool,
     /// Descriptor key identifier accepted in kind:30350 `exec` tags.
     pub push_executor_key_id: String,
     /// Exact HTTP(S) gateway endpoint used to sign and submit APNs delivery capabilities.
@@ -1207,6 +1216,10 @@ impl Config {
             git_max_concurrent_ops,
             git_hook_hmac_secret,
             push_enabled,
+            push_skip_agents_only_enabled: env
+                .get(&settings::PUSH_SKIP_AGENTS_ONLY_ENABLED)
+                .map_err(get)?,
+            push_lease_v2_advertised: env.get(&settings::PUSH_LEASE_V2_ADVERTISED).map_err(get)?,
             push_executor_key_id,
             push_gateway_delivery_url,
             push_gateway_timeout,

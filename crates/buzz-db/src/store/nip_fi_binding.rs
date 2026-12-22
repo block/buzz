@@ -428,7 +428,7 @@ impl Db {
         registry: &[String],
     ) -> Result<Vec<String>> {
         scope.fleet_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
         )
