@@ -251,6 +251,9 @@ make_hook!(group_state_read_hook, after_group_state_read);
 // shared membership check passes, immediately before the fresh ban reread.
 // A ban or closed pool here makes only the reread refuse.
 make_hook!(http_ban_recheck_hook, before_http_ban_recheck);
+
+// After preview selection, before repeating membership and ban checks.
+make_hook!(preview_recheck_hook, before_preview_recheck);
 // `before_write_ban_check`: fires in ingest's write-restriction gates (plain
 // and cached) immediately before the restriction read.
 // `before_command_ban_check`: fires in the moderation and relay-admin command

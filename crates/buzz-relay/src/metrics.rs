@@ -382,6 +382,10 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_media_metrics();
     describe_auth_metrics();
     describe_ws_read_metrics();
+    metrics::describe_counter!(
+        "buzz_read_state_signals_total",
+        "Read-state signals by outcome: sent to a person's connections, failed to reach the other nodes, or coalesced into one already about to be sent"
+    );
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();

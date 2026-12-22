@@ -192,8 +192,43 @@ async fn nip_fi_assertion_guard(
     request: Request<Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
+    // Host policy can hit PostgreSQL before the handler binds its tenant.
+    // Include it and the final access check in the same preview budget.
+    let preview = request.method() == axum::http::Method::POST
+        && request.uri().path() == "/buzz/v1/push/eligible"
+        && state.config.buzz_v1_enabled
+        && state.config.push_enabled;
+    // Keep the resolved mode outside the cancelled future. Its task-local
+    // policy is gone by the time the outer deadline returns.
+    let mut protected = false;
+    let result = {
+        // Pass only a pinned reference through the timeout and task-local
+        // wrappers. Moving the full guard through them also grows the stack
+        // for ordinary requests, including nested scheduled event ingestion.
+        let guarded = std::pin::pin!(guard_request(state, slot, request, next, &mut protected));
+        if !preview {
+            return guarded.await;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        buzz_db::with_request_deadline(deadline, guarded).await
+    };
+    match result {
+        Ok(response) => response,
+        Err(_) if protected => http_denial(buzz_auth::DenialClass::AuthorizationUnavailable),
+        Err(_) => api::buzz_v1::preview_unavailable(),
+    }
+}
+
+async fn guard_request(
+    state: Arc<AppState>,
+    slot: crate::access::AccessSlot,
+    request: Request<Body>,
+    next: middleware::Next,
+    protected: &mut bool,
+) -> axum::response::Response {
     let global =
         crate::nip_fi_policy::with_virtual_evidence(state.config.nip_fi.mode, request.headers());
+    *protected = global.restricts();
     if global.is_off() || nip_fi_guard_exempts(&state, &request) {
         return next.run(request).await;
     }
@@ -243,6 +278,7 @@ async fn nip_fi_assertion_guard(
             return response;
         }
     };
+    *protected = policy.mode.restricts();
     if policy.policy_required && !crate::nip_fi_policy::required_dependencies_ready(&state) {
         return nip_fi_unavailable(&slot);
     }
