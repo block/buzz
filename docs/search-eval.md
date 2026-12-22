@@ -123,8 +123,9 @@ buzz-admin search-eval side-by-side probe.json \
   --judgments judgments.json --comparisons 100 > side-by-side.json
 ```
 
-- The report can't have failed searches: the [verdict](#reach-a-verdict) needs it
-  run again, and the judging would be wasted.
+- The report can't have failed searches, other than of `partial` and `partial1`.
+  The [verdict](#reach-a-verdict) would need it run again, and the judging would
+  be wasted.
 - For each query, grade every message 2 (what the searcher wanted), 1 (related)
   or 0 (not relevant), then pick the better list or a tie.
 - `--comparisons` is how many to judge, and is fixed when the file is made.
@@ -141,10 +142,11 @@ buzz-admin search-eval side-by-side probe.json \
 - Two equal lists are recorded as a tie without asking.
 
 In the result, `gated.win_rate` is the share of picks OpenSearch won, ties left
-out, with its 95% interval. It covers `rare2`, `rare3` and `url`, the shapes the
-[verdict](#reach-a-verdict) counts. `gated_with_folding` adds `accent` and
-`stem`, which Postgres can't answer whatever its ranking, and `shapes` gives
-each shape on its own.
+out, with its 95% interval. It covers `rare2`, `rare3` and `url`, the shapes
+whose picks the [verdict](#reach-a-verdict) counts. That is one more than in a
+probe report's `gated_mean`, which leaves out `url`. `gated_with_folding` adds
+`accent` and `stem`, which Postgres can't answer whatever its ranking, and
+`shapes` gives each shape on its own.
 
 The verdict needs 30 counted picks that weren't ties. Two comparisons in five
 are of `accent` and `stem`, and rare words often give equal lists, so ask for
@@ -169,11 +171,11 @@ are `inconclusive`. All are between 0 and 1, so `0.05` is five points of `mrr`
 or five in a hundred messages. The baseline is a `--postgres-only` report. Give
 one probe report a day: if you ran one again, leave the first run out.
 
-OpenSearch has to win on `rare2` and `rare3`. `url` is left out because Postgres
-misses nearly every one by the way it stores links, so a win there says little
-about ranking. It still counts in `no_shape_worse` and `side_by_side`.
-`--clear-win-shapes` changes the shapes to win on. If you need it, fix it with
-the margins.
+OpenSearch has to win on the mean of `rare2` and `rare3`. `url` is left out
+because Postgres misses nearly every one by the way it stores links, so a win
+there says little about ranking. It still counts in `no_shape_worse` and
+`side_by_side`. `--clear-win-shapes` changes the shapes in that mean. If you
+need it, fix it with the margins.
 
 | Gate | Passes when |
 | --- | --- |
